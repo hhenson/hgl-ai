@@ -415,7 +415,7 @@ pub(crate) mod tests {
             _: &Workspace,
             _: &str,
             _: Option<&CargoPaths>,
-            _: &[crate::recipe::Source],
+            _: crate::exec::FetchInputs<'_>,
             _: &Path,
             _: &Cancel,
         ) -> Result<Vec<(String, String)>, String> {

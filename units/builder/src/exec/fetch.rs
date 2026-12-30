@@ -472,14 +472,15 @@ pub(crate) struct Stage {
 
 /// The fetcher of one fetch.
 pub(crate) enum Tool {
-    Cargo(PathBuf),
+    /// Cargo and the manifest beside the lockfile.
+    Cargo(PathBuf, PathBuf),
     /// npm, and the lockfile's directory relative to the checkout.
     Npm(PathBuf, PathBuf, Stage),
 }
 
 /// One fetch: offline, else online then offline again, each in a fresh run directory.
 pub(crate) struct Fetch {
-    /// `cargo`, or `npm <dir>` (the lockfile's directory in the checkout).
+    /// `cargo` for the unit, or the tool and the lockfile's directory in the checkout.
     pub what: String,
     /// The log's file name in the build's log directory.
     pub log: String,
@@ -495,14 +496,14 @@ impl Fetch {
     pub(crate) fn command(&self, p: &Paths, run: &Path, offline: bool) -> Command {
         let mut vars = fetch_env::base(run);
         match &self.tool {
-            Tool::Cargo(cargo) => {
+            Tool::Cargo(cargo, manifest) => {
                 vars.extend(fetch_env::cargo(&p.layout.cargo, &p.rust));
                 let mut cmd = fetch_env::command(cargo, run, &vars);
                 cmd.args(["fetch", "--locked"]);
                 if offline {
                     cmd.arg("--offline");
                 }
-                cmd.arg("--manifest-path").arg(p.src.join("Cargo.toml"));
+                cmd.arg("--manifest-path").arg(manifest);
                 cmd
             }
             Tool::Npm(npm, rel, _) => {
@@ -553,7 +554,7 @@ struct Survey {
     escape: Option<String>,
 }
 
-fn survey(src: &Path) -> Result<Survey, String> {
+fn survey(src: &Path, find_npm: bool) -> Result<Survey, String> {
     let root = src
         .canonicalize()
         .map_err(|e| format!("the checkout: {e}"))?;
@@ -562,7 +563,7 @@ fn survey(src: &Path) -> Result<Survey, String> {
     let mut seen = 0usize;
     // Every directory is looked at for symlinks (a Cargo member may be anywhere); only
     // those `own` hold the checkout's own lockfiles.
-    let mut todo = vec![(src.to_path_buf(), 0usize, true)];
+    let mut todo = vec![(src.to_path_buf(), 0usize, find_npm)];
     while let Some((dir, depth, own)) = todo.pop() {
         let rd = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", shown(src, &dir)))?;
         for entry in rd {
@@ -729,8 +730,9 @@ fn stage_of(src: &Path) -> Result<Stage, String> {
 }
 
 /// Whether `name` is a fetch log's name in a build's log directory, as [`plan`],
-/// [`run`], [`prepare_shared`] and the source staging name them: `fetch-cargo`,
-/// `fetch-npm-N` (each also with `-offline`), `fetch-cargo-repair`, `fetch-prepare`, and
+/// [`run`], [`prepare_shared`] and the source staging name them: `fetch-cargo`, `fetch-cargo-N`,
+/// `fetch-npm-N` (each also with `-offline`), `fetch-cargo-repair`, `fetch-cargo-skipped`,
+/// `fetch-prepare`, and
 /// a source's `fetch-download-NAME` and `fetch-extract-NAME`, then `.log` (hgl-ai#611:
 /// `build log` reads them).
 pub(crate) fn is_fetch_log(name: &str) -> bool {
@@ -740,7 +742,7 @@ pub(crate) fn is_fetch_log(name: &str) -> bool {
     else {
         return false;
     };
-    if stem == "prepare" || stem == "cargo-repair" {
+    if matches!(stem, "prepare" | "cargo-repair" | "cargo-skipped") {
         return true;
     }
     if let Some(source) = stem
@@ -755,6 +757,11 @@ pub(crate) fn is_fetch_log(name: &str) -> bool {
     }
     let stem = stem.strip_suffix("-offline").unwrap_or(stem);
     stem == "cargo"
+        || stem.strip_prefix("cargo-").is_some_and(|n| {
+            !n.starts_with('0')
+                && n.parse::<usize>().is_ok_and(|i| (1..LOCKS).contains(&i))
+                && n.bytes().all(|b| b.is_ascii_digit())
+        })
         || stem.strip_prefix("npm-").is_some_and(|n| {
             !n.is_empty()
                 && n.len() <= 4
@@ -763,34 +770,164 @@ pub(crate) fn is_fetch_log(name: &str) -> bool {
         })
 }
 
-/// The fetches `p.src` needs: one for its `Cargo.lock`, one for each
-/// `package-lock.json`. Each checks offline before it fetches.
-pub(crate) fn plan(p: &Paths, tools: &Tools) -> Result<Vec<Fetch>, String> {
-    if p.layout.root.starts_with(&p.checkout) {
+/// Only literal paths relative to the step's working directory. Resolve aliases
+/// before deduplicating, and check containment before looking for a sibling lock.
+fn manifest(checkout: &Path, cwd: &str, arg: &str) -> Result<PathBuf, &'static str> {
+    let path = Path::new(arg);
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        || arg.contains([
+            '$', '`', '~', '*', '?', '[', '{', '\\', ';', '|', '&', '<', '>',
+        ])
+    {
+        return Err("expected a plain relative path without variables or '..'");
+    }
+    if path.file_name() != Some(std::ffi::OsStr::new("Cargo.toml")) {
+        return Err("expected Cargo.toml");
+    }
+    let path = checkout
+        .join(cwd)
+        .join(path)
+        .canonicalize()
+        .map_err(|_| "manifest unavailable")?;
+    if !path.starts_with(checkout) {
+        return Err("manifest outside the checkout");
+    }
+    if path.file_name() != Some(std::ffi::OsStr::new("Cargo.toml")) {
+        return Err("manifest resolves to a file other than Cargo.toml");
+    }
+    if !path.is_file() {
+        return Err("manifest is not a file");
+    }
+    let lock = path.with_file_name("Cargo.lock");
+    if !lock.is_file() {
+        return Err("no sibling Cargo.lock");
+    }
+    if !lock
+        .canonicalize()
+        .is_ok_and(|target| target.starts_with(checkout))
+    {
+        return Err("lockfile outside the checkout");
+    }
+    Ok(path)
+}
+
+fn cargo_manifests(
+    checkout: &Path,
+    src: &Path,
+    steps: &[&crate::recipe::Step],
+    log_dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let mut manifests = Vec::new();
+    if src.join("Cargo.lock").symlink_metadata().is_ok() {
+        manifests.push(src.join("Cargo.toml"));
+    }
+    use std::fmt::Write as _;
+    let mut skipped = String::new();
+    for step in steps {
+        let Some(script) = step.run_for(crate::build::Platform::Macos) else {
+            continue;
+        };
+        let mut words = shlex::Shlex::new(script);
+        while let Some(word) = words.next() {
+            let arg = if word == "--manifest-path" {
+                words.next().unwrap_or_default()
+            } else if let Some(arg) = word.strip_prefix("--manifest-path=") {
+                arg.to_owned()
+            } else {
+                continue;
+            };
+            match manifest(checkout, &step.cwd, &arg) {
+                Ok(path) if !manifests.contains(&path) => {
+                    manifests.push(path);
+                    if manifests.len() > LOCKS {
+                        return Err(format!(
+                            "the checkout has more than {LOCKS} Cargo lockfiles"
+                        ));
+                    }
+                }
+                Ok(_) => {}
+                Err(why) => {
+                    let arg = crate::redact::single_line(&arg, 160);
+                    let _ = writeln!(
+                        skipped,
+                        "{}: skipped --manifest-path {arg}: {why}",
+                        step.name
+                    );
+                }
+            }
+        }
+        if words.had_error {
+            let _ = writeln!(
+                skipped,
+                "{}: skipped remaining manifest paths because the command could not be tokenized",
+                step.name
+            );
+        }
+    }
+    if !skipped.is_empty() {
+        std::fs::write(log_dir.join("fetch-cargo-skipped.log"), skipped)
+            .map_err(|e| format!("fetch-cargo-skipped.log: {e}"))?;
+    }
+    Ok(manifests)
+}
+
+/// One fetch per Cargo lockfile and per npm package directory, each offline first.
+pub(crate) fn plan(
+    p: &Paths,
+    tools: &Tools,
+    steps: &[&crate::recipe::Step],
+    log_dir: &Path,
+) -> Result<Vec<Fetch>, String> {
+    let checkout = p
+        .checkout
+        .canonicalize()
+        .map_err(|e| format!("the checkout: {e}"))?;
+    let src = p.src.canonicalize().map_err(|e| format!("the unit: {e}"))?;
+    if !src.starts_with(&checkout) {
+        return Err("the unit is outside the checkout".into());
+    }
+    if p.layout.root.starts_with(&p.checkout) || p.layout.root.starts_with(&checkout) {
         return Err("the fetch cache is inside the checkout".into());
     }
-    let survey = survey(&p.src)?;
+    let manifests = cargo_manifests(&checkout, &src, steps, log_dir)?;
+    let mut unit = survey(&p.src, true)?;
+    if manifests.iter().any(|path| !path.starts_with(&src)) {
+        unit.escape = survey(&p.checkout, false)?.escape;
+    }
     let mut out = Vec::new();
-    let cargo_lock = p.src.join("Cargo.lock");
-    if std::fs::symlink_metadata(&cargo_lock).is_ok() {
+    for (i, manifest) in manifests.into_iter().enumerate() {
+        let cargo_lock = manifest.with_file_name("Cargo.lock");
         let lock = String::from_utf8(bounded_read(&cargo_lock)?)
             .map_err(|_| "Cargo.lock is not UTF-8".to_string())?;
-        bounded_read(&p.src.join("Cargo.toml"))?;
+        bounded_read(&manifest)?;
         // Validates the lockfile's names before anything uses them.
         crate::cache::deps::cargo_gaps(&p.layout.cargo, &lock)?;
         let cargo = tools
             .cargo
             .clone()
             .ok_or("the checkout has a Cargo.lock and cargo is not on PATH")?;
+        let what = if manifest == src.join("Cargo.toml") {
+            "cargo".into()
+        } else {
+            format!("cargo {}", shown(&checkout, &manifest))
+        };
+        let log = if i == 0 {
+            "fetch-cargo.log".into()
+        } else {
+            format!("fetch-cargo-{i}.log")
+        };
         out.push(Fetch {
-            what: "cargo".into(),
-            log: "fetch-cargo.log".into(),
-            tool: Tool::Cargo(cargo),
+            what,
+            log,
+            tool: Tool::Cargo(cargo, manifest),
             cargo_lock: Some(lock),
             npm_lock: None,
         });
     }
-    let stage = match (&survey.npm_dirs[..], tools.npm.as_deref()) {
+    let stage = match (&unit.npm_dirs[..], tools.npm.as_deref()) {
         ([], _) => None,
         (_, None) => {
             // The step that needs npm reports it missing; nothing to fill here.
@@ -800,7 +937,7 @@ pub(crate) fn plan(p: &Paths, tools: &Tools) -> Result<Vec<Fetch>, String> {
         (_, Some(_)) => Some(stage_of(&p.src)?),
     };
     if let (Some(stage), Some(npm)) = (&stage, tools.npm.as_deref()) {
-        for (i, dir) in survey.npm_dirs.iter().enumerate() {
+        for (i, dir) in unit.npm_dirs.iter().enumerate() {
             bounded_read(&dir.join("package.json"))?;
             // npm reads npm-shrinkwrap.json in place of package-lock.json: both must pass.
             let pkg_lock = dir.join("package-lock.json");
@@ -832,7 +969,7 @@ pub(crate) fn plan(p: &Paths, tools: &Tools) -> Result<Vec<Fetch>, String> {
         }
     }
     // Only a fetch reads through the checkout as the builder account.
-    match survey.escape {
+    match unit.escape {
         Some(why) if !out.is_empty() => Err(why),
         _ => Ok(out),
     }
@@ -1309,9 +1446,9 @@ mod tests {
     /// corrupt archive untouched, as real Cargo does).
     fn cargo(f: &Fixture) -> impl FnMut(&Command, &Path, &Path) -> StepRun + use<> {
         let home = f.paths.layout.cargo.clone();
-        let src = f.paths.src.clone();
         move |cmd, _, _| {
-            let lock = fs::read_to_string(src.join("Cargo.lock")).unwrap();
+            let manifest = Path::new(cmd.get_args().last().unwrap());
+            let lock = fs::read_to_string(manifest.with_file_name("Cargo.lock")).unwrap();
             if offline(cmd) {
                 let gaps = crate::cache::deps::cargo_gaps(&home, &lock).unwrap();
                 return if gaps.missing.is_empty() {
@@ -1339,7 +1476,7 @@ mod tests {
         f: &Fixture,
         runner: &mut dyn FnMut(&Command, &Path, &Path) -> StepRun,
     ) -> Result<(), String> {
-        let fetches = plan(&f.paths, &tools())?;
+        let fetches = plan(&f.paths, &tools(), &[], &f.logs)?;
         run(
             fetches,
             &f.paths,
@@ -1368,10 +1505,147 @@ mod tests {
         })
     }
 
+    fn step_recipe(script: &str) -> crate::Recipe {
+        crate::Recipe::parse(&format!(
+            "repo = 'demo'\n[[step]]\nname = 'test'\nmemcap_gb = 1\nrun = '{script}'"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn selected_manifests_fetch_each_lock_once_with_its_own_logs() {
+        for root in [false, true] {
+            let mut f = fixture();
+            let alias = f.dir.path().join("checkout");
+            std::os::unix::fs::symlink(&f.paths.src, &alias).unwrap();
+            f.paths.checkout = alias.clone();
+            f.paths.src = alias;
+            let src = f.paths.src.canonicalize().unwrap();
+            if !root {
+                fs::remove_file(src.join("Cargo.lock")).unwrap();
+            }
+            let nested = src.join("tools/check");
+            fs::create_dir_all(&nested).unwrap();
+            fs::write(nested.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+            fs::write(nested.join("Cargo.lock"), cargo_lock(&["ryu"])).unwrap();
+            let mut first = step_recipe("cargo test --manifest-path \"check/Cargo.toml\"");
+            first.steps[0].cwd = "tools".into();
+            let second = step_recipe(
+                "cargo check --manifest-path ./tools/check/Cargo.toml && cargo check --manifest-path Cargo.toml",
+            );
+            let steps = [&first.steps[0], &second.steps[0]];
+            let fetches = plan(&f.paths, &tools(), &steps, &f.logs).unwrap();
+            assert_eq!(fetches.len(), if root { 2 } else { 1 });
+            let mut cargo = cargo(&f);
+            let mut calls = Vec::new();
+            run(
+                fetches,
+                &f.paths,
+                &mut f.runs(),
+                &f.logs,
+                &Cancel::default(),
+                &mut |cmd, log, run| {
+                    let name = log.file_name().unwrap().to_str().unwrap();
+                    assert!(is_fetch_log(name), "{name}");
+                    calls.push((
+                        PathBuf::from(cmd.get_args().last().unwrap()),
+                        name.to_owned(),
+                    ));
+                    cargo(cmd, log, run)
+                },
+            )
+            .unwrap();
+            let mut expected = Vec::new();
+            if root {
+                expected.push((src.join("Cargo.toml"), "fetch-cargo.log".into()));
+            }
+            expected.push((
+                nested.join("Cargo.toml"),
+                if root {
+                    "fetch-cargo-1.log"
+                } else {
+                    "fetch-cargo.log"
+                }
+                .into(),
+            ));
+            let online: Vec<_> = calls
+                .iter()
+                .filter(|(_, log)| !log.ends_with("-offline.log"))
+                .cloned()
+                .collect();
+            assert_eq!(online, expected);
+            assert_eq!(calls.len(), expected.len() * 3);
+            assert!(
+                f.paths
+                    .layout
+                    .cargo
+                    .join(REG)
+                    .join("ryu-1.0.0.crate")
+                    .is_file()
+            );
+        }
+    }
+
+    #[test]
+    fn unsafe_manifest_paths_are_skipped_and_logged() {
+        let f = fixture();
+        fs::remove_file(f.paths.src.join("Cargo.lock")).unwrap();
+        let outside = f.dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("Cargo.toml"), "").unwrap();
+        fs::write(outside.join("Cargo.lock"), cargo_lock(&["itoa"])).unwrap();
+        std::os::unix::fs::symlink(outside, f.paths.src.join("link")).unwrap();
+        let recipe = step_recipe(
+            "cargo test --manifest-path sub/../Cargo.toml && cargo test --manifest-path $DIR/Cargo.toml && cargo test --manifest-path link/Cargo.toml",
+        );
+        let fetches = plan(&f.paths, &tools(), &[&recipe.steps[0]], &f.logs).unwrap();
+        assert!(fetches.is_empty());
+        let name = "fetch-cargo-skipped.log";
+        assert!(is_fetch_log(name));
+        let log = fs::read_to_string(f.logs.join(name)).unwrap();
+        assert_eq!(log.lines().count(), 3);
+        for arg in ["sub/../Cargo.toml", "$DIR/Cargo.toml", "link/Cargo.toml"] {
+            assert!(log.contains(arg), "{log}");
+        }
+    }
+
+    #[test]
+    fn invalid_manifest_names_and_unfinished_commands_are_logged() {
+        let f = fixture();
+        fs::write(f.paths.src.join("other.toml"), "").unwrap();
+        let recipe = step_recipe(
+            "cargo test --manifest-path other.toml && echo \" --manifest-path Cargo.toml",
+        );
+        let fetches = plan(&f.paths, &tools(), &[&recipe.steps[0]], &f.logs).unwrap();
+        assert_eq!(fetches.len(), 1);
+        assert_eq!(fetches[0].what, "cargo");
+        let log = fs::read_to_string(f.logs.join("fetch-cargo-skipped.log")).unwrap();
+        assert!(log.contains("other.toml: expected Cargo.toml"), "{log}");
+        assert!(log.contains("command could not be tokenized"), "{log}");
+    }
+
+    #[test]
+    fn the_unit_lock_counts_toward_the_manifest_limit() {
+        let f = fixture();
+        let mut script = String::new();
+        for i in 0..LOCKS {
+            let dir = f.paths.src.join(i.to_string());
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("Cargo.toml"), "").unwrap();
+            fs::write(dir.join("Cargo.lock"), cargo_lock(&[])).unwrap();
+            script.push_str(&format!("cargo test --manifest-path {i}/Cargo.toml && "));
+        }
+        let recipe = step_recipe(&script);
+        let err = plan(&f.paths, &tools(), &[&recipe.steps[0]], &f.logs)
+            .err()
+            .unwrap();
+        assert!(err.contains("more than 16 Cargo lockfiles"), "{err}");
+    }
+
     #[test]
     fn cargo_runs_in_its_run_directory_with_a_clean_environment() {
         let f = fixture();
-        let plan = plan(&f.paths, &tools()).unwrap();
+        let plan = plan(&f.paths, &tools(), &[], &f.logs).unwrap();
         assert_eq!(plan.len(), 1);
         let run = f.paths.layout.runs.join("run-x");
         for off in [true, false] {
@@ -1395,7 +1669,15 @@ mod tests {
                 want.push("--offline".into());
             }
             want.push("--manifest-path".into());
-            want.push(f.paths.src.join("Cargo.toml").display().to_string());
+            want.push(
+                f.paths
+                    .src
+                    .canonicalize()
+                    .unwrap()
+                    .join("Cargo.toml")
+                    .display()
+                    .to_string(),
+            );
             assert_eq!(a[program + 1..], want);
             // The checkout's .cargo/config.toml and rust-toolchain.toml are found from the
             // working directory: it is the run directory.
@@ -1433,7 +1715,7 @@ mod tests {
             toolchain: Some("stable-aarch64-apple-darwin".into()),
         };
         web(&f);
-        let plan = plan(&f.paths, &tools()).unwrap();
+        let plan = plan(&f.paths, &tools(), &[], &f.logs).unwrap();
         assert_eq!(plan.len(), 2);
         let run = f.paths.layout.runs.join("run-x");
         let bundle = fetch_env::ca_bundle().display();
@@ -1448,7 +1730,7 @@ mod tests {
                 for key in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"] {
                     assert!(a.contains(&format!("{key}={bundle}")), "{key}: {a:?}");
                 }
-                let cargo = matches!(fetch.tool, Tool::Cargo(_));
+                let cargo = matches!(fetch.tool, Tool::Cargo(..));
                 for want in [
                     "RUSTUP_HOME=/rustup",
                     "RUSTUP_TOOLCHAIN=stable-aarch64-apple-darwin",
@@ -1477,7 +1759,7 @@ mod tests {
         )
         .unwrap();
         fs::copy(web.join("package.json"), other.join("package.json")).unwrap();
-        let plan = plan(&f.paths, &tools()).unwrap();
+        let plan = plan(&f.paths, &tools(), &[], &f.logs).unwrap();
         assert_eq!(plan.len(), 3);
         let offline = |log: &str| log.replace(".log", "-offline.log");
         let mut names: Vec<String> = plan.iter().map(|p| p.log.clone()).collect();
@@ -1515,6 +1797,9 @@ mod tests {
             "fetch-npm-x.log",
             "fetch-npm-0.log.bak",
             "fetch-cargo-offline-offline.log",
+            "fetch-cargo-01.log",
+            "fetch-cargo-16.log",
+            "fetch-cargo-1/../x.log",
             "fetch-cargo-repair-offline.log",
             "fetch-prepare-offline.log",
             "fetch-npm-0/../x.log",
@@ -1599,7 +1884,7 @@ mod tests {
         let lock =
             cargo_lock(&["itoa"]).replace("name = \"itoa\"", "name = \"../../../../../../victim\"");
         fs::write(f.paths.src.join("Cargo.lock"), lock).unwrap();
-        let err = plan(&f.paths, &tools()).err().unwrap();
+        let err = plan(&f.paths, &tools(), &[], &f.logs).err().unwrap();
         assert_eq!(
             err,
             "Cargo.lock: a package name or version no registry allows"
@@ -1658,7 +1943,9 @@ mod tests {
     #[test]
     fn missing_cargo_is_an_error_not_a_silent_skip() {
         let f = fixture();
-        let err = plan(&f.paths, &Tools::default()).err().unwrap();
+        let err = plan(&f.paths, &Tools::default(), &[], &f.logs)
+            .err()
+            .unwrap();
         assert!(err.contains("cargo is not on PATH"), "{err}");
     }
 
@@ -1785,7 +2072,7 @@ mod tests {
         };
         // Cargo's online run is the hostile one; its verification then fails (the FIFO
         // and the link are not archives), which ends the fetch: the next actions run.
-        let fetches = plan(&f.paths, &tools()).unwrap();
+        let fetches = plan(&f.paths, &tools(), &[], &f.logs).unwrap();
         let mut runs = f.runs();
         let err = run(
             fetches,
@@ -1802,7 +2089,7 @@ mod tests {
         );
         assert_eq!(*planted.borrow(), 1);
         // The next fetch's sealing, the shared directories and the step home's links.
-        let npm = plan(&f.paths, &tools())
+        let npm = plan(&f.paths, &tools(), &[], &f.logs)
             .unwrap()
             .into_iter()
             .filter(|f| f.what.starts_with("npm"))
@@ -1931,7 +2218,7 @@ mod tests {
     fn npm_runs_on_a_staged_checkout_without_configuration() {
         let f = fixture();
         let web = web(&f);
-        let plan = plan(&f.paths, &tools()).unwrap();
+        let plan = plan(&f.paths, &tools(), &[], &f.logs).unwrap();
         let npm: Vec<_> = plan.iter().filter(|p| p.what.starts_with("npm")).collect();
         assert_eq!(npm.len(), 1);
         assert_eq!(npm[0].what, "npm crates/console/web");
@@ -2025,7 +2312,7 @@ mod tests {
             fs::write(&lock, &clean).unwrap();
             let _ = fs::remove_file(web.join("npm-shrinkwrap.json"));
             fs::write(web.join(file), text.to_string()).unwrap();
-            let err = plan(&f.paths, &tools()).err().unwrap();
+            let err = plan(&f.paths, &tools(), &[], &f.logs).err().unwrap();
             assert!(
                 err.contains("has a source the fetch does not take (git or other)"),
                 "{file}: {err}"
@@ -2061,7 +2348,7 @@ mod tests {
         );
         fs::write(f.paths.src.join("Cargo.lock"), lock).unwrap();
         assert_eq!(
-            plan(&f.paths, &tools()).err().unwrap(),
+            plan(&f.paths, &tools(), &[], &f.logs).err().unwrap(),
             "Cargo.lock: a source that is not HTTPS (registry, sparse or git)"
         );
     }
@@ -2256,7 +2543,7 @@ mod tests {
             serde_json::json!({"lockfileVersion": 1, "dependencies": {"a": {"version": "file:~/secret.tgz"}}}),
         ] {
             fs::write(&lock, text.to_string()).unwrap();
-            let err = plan(&f.paths, &tools()).err().unwrap();
+            let err = plan(&f.paths, &tools(), &[], &f.logs).err().unwrap();
             assert!(
                 err.ends_with("names a local path outside the checkout"),
                 "{text}: {err}"
@@ -2267,7 +2554,7 @@ mod tests {
             serde_json::json!({"lockfileVersion": 3, "packages": {"": {}, "node_modules/a": {"resolved": "file:../vendor/local-1.0.0.tgz"}}}).to_string(),
         )
         .unwrap();
-        assert!(plan(&f.paths, &tools()).is_ok());
+        assert!(plan(&f.paths, &tools(), &[], &f.logs).is_ok());
     }
 
     /// r5 round 3 (1): the staging volume's own lookup decides.
@@ -2309,7 +2596,7 @@ mod tests {
         let big = f.paths.src.join("assets/video.bin");
         fs::create_dir_all(big.parent().unwrap()).unwrap();
         fs::File::create(&big).unwrap().set_len(65 << 20).unwrap();
-        let plan = plan(&f.paths, &tools()).unwrap();
+        let plan = plan(&f.paths, &tools(), &[], &f.logs).unwrap();
         let run = f.dir.path().join("run");
         fs::create_dir_all(&run).unwrap();
         seal(&plan[1], &run).unwrap();
@@ -2329,7 +2616,7 @@ mod tests {
             npm: None,
             ..tools()
         };
-        let plan = plan(&f.paths, &t).unwrap();
+        let plan = plan(&f.paths, &t, &[], &f.logs).unwrap();
         assert_eq!(
             plan.iter().map(|p| p.what.as_str()).collect::<Vec<_>>(),
             ["cargo"]
@@ -2344,7 +2631,7 @@ mod tests {
         let member = f.paths.src.join("crates/evil");
         fs::create_dir_all(&member).unwrap();
         std::os::unix::fs::symlink(&secret, member.join("Cargo.toml")).unwrap();
-        let err = plan(&f.paths, &tools()).err().unwrap();
+        let err = plan(&f.paths, &tools(), &[], &f.logs).err().unwrap();
         assert_eq!(
             err,
             "crates/evil/Cargo.toml is a symlink out of the checkout"
@@ -2352,7 +2639,7 @@ mod tests {
         fs::remove_file(member.join("Cargo.toml")).unwrap();
         std::os::unix::fs::symlink("../../Cargo.toml", member.join("Cargo.toml")).unwrap();
         std::os::unix::fs::symlink("/nonexistent/x", member.join("dangling")).unwrap();
-        assert!(plan(&f.paths, &tools()).is_ok());
+        assert!(plan(&f.paths, &tools(), &[], &f.logs).is_ok());
     }
 
     #[test]
@@ -2362,7 +2649,7 @@ mod tests {
         fs::write(&outside, "secret").unwrap();
         fs::remove_file(f.paths.src.join("Cargo.lock")).unwrap();
         std::os::unix::fs::symlink(&outside, f.paths.src.join("Cargo.lock")).unwrap();
-        assert!(plan(&f.paths, &tools()).is_err());
+        assert!(plan(&f.paths, &tools(), &[], &f.logs).is_err());
     }
 
     #[test]
@@ -2370,7 +2657,7 @@ mod tests {
         let mut f = fixture();
         let home = f.paths.src.join("home");
         f.paths.layout = crate::cache::fetch_layout(&home).unwrap();
-        assert!(plan(&f.paths, &tools()).is_err());
+        assert!(plan(&f.paths, &tools(), &[], &f.logs).is_err());
     }
 
     #[test]
@@ -2378,7 +2665,7 @@ mod tests {
         let f = fixture();
         let cancel = Cancel::default();
         cancel.cancel();
-        let fetches = plan(&f.paths, &tools()).unwrap();
+        let fetches = plan(&f.paths, &tools(), &[], &f.logs).unwrap();
         let err = run(
             fetches,
             &f.paths,
@@ -2562,7 +2849,7 @@ mod tests {
             web.join("npm-shrinkwrap.json"),
         )
         .unwrap();
-        let fetches = plan(&f.paths, &tools()).unwrap();
+        let fetches = plan(&f.paths, &tools(), &[], &f.logs).unwrap();
         let npm: Vec<_> = fetches
             .iter()
             .filter(|x| x.what.starts_with("npm"))
@@ -2577,7 +2864,7 @@ mod tests {
             serde_json::json!({"lockfileVersion": 3, "packages": {"": {}}}).to_string(),
         )
         .unwrap();
-        let fetches = plan(&f.paths, &tools()).unwrap();
+        let fetches = plan(&f.paths, &tools(), &[], &f.logs).unwrap();
         assert_eq!(
             fetches.iter().filter(|x| x.what.starts_with("npm")).count(),
             1
@@ -2607,7 +2894,7 @@ mod tests {
             f.paths.src.join(".npmrc").canonicalize().unwrap()
         );
 
-        let fetches = plan(&f.paths, &tools()).unwrap();
+        let fetches = plan(&f.paths, &tools(), &[], &f.logs).unwrap();
         let npm = fetches
             .iter()
             .find(|x| x.what == "npm crates/console/web")
