@@ -22,35 +22,48 @@ fn gate_at(site: &Site, id: &str, unit: &str, base: &str) -> Value {
     site.worker.initial(site.h.as_ref(), id, ask)
 }
 
-#[tokio::test(start_paused = true)]
-async fn two_generations_share_compilation_and_neither_starts_tests() {
-    use crate::unit::REPOSITORY;
-    let recipe = include_str!("../../../../../../recipe.toml");
-    // Site supplies repo and unit.
-    let steps = &recipe[recipe.find("[[step]]").unwrap()..];
-    let site = Site::with_unit(REPOSITORY, steps, None, |_| {}).await;
+async fn repository_compile_site(steps: &str, suite_producer: &'static str) -> Site {
+    let site = Site::with_unit(crate::unit::REPOSITORY, steps, None, |_| {}).await;
     fs::write(
         site.root.path().join("task/src/tests.toml"),
         include_str!("../../../../../../tests.toml"),
     )
     .unwrap();
-    site.run(|ws, _, log, _| {
-        let file = Path::new(&ws.build).join("hgl_ai_checks");
-        fs::write(&file, "suite").unwrap();
-        let artifact = json!({"reason":"compiler-artifact","target":{"name":"hgl_ai_checks","kind":["lib"]},
-            "profile":{"test":true},"executable":file});
-        fs::write(log, format!("{artifact}\n")).unwrap();
+    site.run(move |ws, step, log, _| {
+        if step.name == suite_producer {
+            let file = Path::new(&ws.build).join("hgl_ai_checks");
+            fs::write(&file, "suite").unwrap();
+            let artifact = json!({"reason":"compiler-artifact","target":{"name":"hgl_ai_checks","kind":["lib"]},
+                "profile":{"test":true},"executable":file});
+            fs::write(log, format!("{artifact}\n")).unwrap();
+        }
         Script::pass()
     });
+    site
+}
+
+async fn kept_repository_compile(site: &Site, id: &str, options: impl FnOnce(&mut Value)) -> Value {
     let until = utc_stamp(site.h.clock().now() + chrono::Duration::hours(1));
+    let mut ask = gate(site, id, crate::unit::REPOSITORY)["asked"].take();
+    ask["request"]["env"]["v"] = 3.into();
+    let body = &mut ask["request"]["body"];
+    body["compile_only"] = json!({"keep":{"stack":id,"until":until}});
+    options(body);
+    let request = site.worker.initial(site.h.as_ref(), id, ask);
+    site.worker.submit(site.h.clone(), request).await.unwrap();
+    let row = site.ended(id).await;
+    site.worker.drained().await;
+    row
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_generations_share_compilation_and_neither_starts_tests() {
+    let recipe = include_str!("../../../../../../recipe.toml");
+    // Site supplies repo and unit.
+    let steps = &recipe[recipe.find("[[step]]").unwrap()..];
+    let site = repository_compile_site(steps, "compile").await;
     for id in [FIRST, SECOND] {
-        let mut ask = gate(&site, id, REPOSITORY)["asked"].take();
-        ask["request"]["env"]["v"] = 3.into();
-        ask["request"]["body"]["compile_only"] = json!({"keep":{"stack":id,"until":until}});
-        let r = site.worker.initial(site.h.as_ref(), id, ask);
-        site.worker.submit(site.h.clone(), r).await.unwrap();
-        let row = site.ended(id).await;
-        site.worker.drained().await;
+        let row = kept_repository_compile(&site, id, |_| {}).await;
         assert_eq!(row["proof"], "compiled", "{row}");
         assert_eq!(row["base_sha"], MAIN);
         assert_eq!(row["planned"], json!(["compile"]));
@@ -110,48 +123,39 @@ name = "sanitizer"
 on = ["nightly"]
 run = "run-sanitizer"
 [[step]]
+name = "standalone-build"
+compile = "build"
+run = """
+configure-library
+build-library
+"""
+[[step]]
 name = "other-platform"
 compile = "build"
 platforms = ["macos"]
 run = "build-macos"
 "#;
     for activated_roles in [false, true] {
-        let site = Site::with_unit(REPOSITORY, steps, None, |_| {}).await;
-        fs::write(
-            site.root.path().join("task/src/tests.toml"),
-            include_str!("../../../../../../tests.toml"),
-        )
-        .unwrap();
-        site.run(|ws, step, log, _| {
-            if step.name == "test-programs" {
-                let file = Path::new(&ws.build).join("hgl_ai_checks");
-                fs::write(&file, "suite").unwrap();
-                let artifact = json!({"reason":"compiler-artifact","target":{"name":"hgl_ai_checks","kind":["lib"]},
-                    "profile":{"test":true},"executable":file});
-                fs::write(log, format!("{artifact}\n")).unwrap();
-            }
-            assert!(!matches!(step.name.as_str(), "sdk" | "sanitizer" | "other-platform"));
-            Script::pass()
+        let activated = format!("repo='{HOME}'\nunit='{REPOSITORY}'\n{steps}");
+        let candidate = if activated_roles {
+            steps.replacen("compile = \"check\"", "compile = \"unknown\"", 1)
+        } else {
+            steps.to_owned()
+        };
+        let site = repository_compile_site(&candidate, "test-programs").await;
+        *site.script.main_recipe.lock().unwrap() = Some(if activated_roles {
+            activated
+        } else {
+            activated.replacen("compile = \"check\"\n", "", 1)
         });
-        let until = utc_stamp(site.h.clock().now() + chrono::Duration::hours(1));
         let quick: Vec<_> = crate::lane::generated_checks("gate")
             .map(|name| format!("checks-{name}"))
             .collect();
-        if !activated_roles {
-            // The candidate's compile role cannot authorize its multiline producer.
-            let activated = format!("repo='{HOME}'\nunit='{REPOSITORY}'\n{steps}");
-            *site.script.main_recipe.lock().unwrap() =
-                Some(activated.replacen("compile = \"check\"\n", "", 1));
-        }
-        let mut ask = gate(&site, FIRST, REPOSITORY)["asked"].take();
-        ask["request"]["env"]["v"] = 3.into();
-        let body = &mut ask["request"]["body"];
-        body["full"] = true.into();
-        body["compile_only"] = json!({"keep":{"stack":FIRST,"until":until},"quick_steps":quick});
-        let request = site.worker.initial(site.h.as_ref(), FIRST, ask);
-        site.worker.submit(site.h.clone(), request).await.unwrap();
-        let row = site.ended(FIRST).await;
-        site.worker.drained().await;
+        let row = kept_repository_compile(&site, FIRST, |body| {
+            body["full"] = true.into();
+            body["compile_only"]["quick_steps"] = json!(quick);
+        })
+        .await;
         if !activated_roles {
             assert!(
                 row["reason"].as_str().is_some_and(|reason| reason
@@ -162,6 +166,17 @@ run = "build-macos"
         }
         assert_eq!(row["proof"], "compiled", "{row}");
         assert!(row["pack_bytes"].as_u64().unwrap() > 0);
+        let ran = |name: &str| {
+            row["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|step| step["name"] == name && step["status"] == "pass")
+        };
+        assert!(ran("standalone-build"), "{row}");
+        for name in ["sdk", "sanitizer", "other-platform"] {
+            assert!(!ran(name), "{row}");
+        }
         let build = row["gate_plan"]["build"].as_array().unwrap();
         let proof = |name: &str| build.iter().find(|step| step["name"] == name).unwrap();
         assert_eq!(proof("clippy")["selection"], "full");

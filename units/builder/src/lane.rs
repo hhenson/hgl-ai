@@ -1303,15 +1303,20 @@ impl Lane {
         .map_err(anyhow::Error::msg)
     }
 
-    fn read_recipe(&self, ws: &Workspace, unit: &str, rev: &str) -> Result<Recipe> {
+    fn read_recipe(&self, ws: &Workspace, unit: &str, compiling: bool) -> Result<Recipe> {
         let text = self.git(
             &ws.src,
             &[
                 "show",
-                &format!("{rev}:{}", crate::unit::path(unit, "recipe.toml")),
+                &format!("HEAD:{}", crate::unit::path(unit, "recipe.toml")),
             ],
         )?;
-        let recipe = Recipe::parse(&text).map_err(crate::recipe::RecipeError::told)?;
+        let recipe = if compiling {
+            Recipe::compile_candidate(&text)
+        } else {
+            Recipe::parse(&text)
+        }
+        .map_err(crate::recipe::RecipeError::told)?;
         ensure!(
             recipe.unit.as_deref() == Some(unit),
             "recipe names another unit"
@@ -1433,11 +1438,12 @@ impl Lane {
         } else {
             None
         };
+        let compiling = b["compile_only"].is_object();
         let (landed, candidate) = match &reviewed {
             Some(plan) => (plan.recipe.clone(), plan.recipe.clone()),
             None => (
                 self.landed_recipe(&ws.src, repo, unit, main, false)?,
-                self.read_recipe(&ws, unit, "HEAD")?,
+                self.read_recipe(&ws, unit, compiling)?,
             ),
         };
         ensure!(candidate.repo == repo, "wrong candidate recipe repository");
@@ -1459,7 +1465,6 @@ impl Lane {
             ws.base_sha = Some(base.clone());
             meta.base = Some(base);
         }
-        let compiling = b["compile_only"].is_object();
         let kept_full = b["compile_only"]["keep"].is_object() && b["full"] == true;
         let whole = ((!compiling || kept_full) && whole::planned(unit, purpose))
             .then(|| {

@@ -720,11 +720,33 @@ impl Recipe {
         Ok(r)
     }
 
+    #[cfg(unix)]
+    fn without_compile(text: &str) -> Result<Self, RecipeError> {
+        let mut table: toml::Table =
+            toml::from_str(text).map_err(|e| RecipeError::Parse(e.to_string()))?;
+        if let Some(toml::Value::Array(steps)) = table.get_mut("step") {
+            for step in steps.iter_mut().filter_map(toml::Value::as_table_mut) {
+                step.remove("compile");
+            }
+        }
+        toml::Value::Table(table)
+            .try_into()
+            .map_err(|e: toml::de::Error| RecipeError::Parse(e.to_string()))
+    }
+
+    /// Compile-ahead only uses roles from the activated recipe.
+    #[cfg(unix)]
+    pub(crate) fn compile_candidate(text: &str) -> Result<Self, RecipeError> {
+        let recipe = Self::without_compile(text)?;
+        recipe.validate()?;
+        Ok(recipe)
+    }
+
     /// Resource needs are resolved by the tester. They introduce no edges
     /// in the builder's joint plan and stay intact in the packed file.
     #[cfg(unix)]
     pub(crate) fn test_plan(text: &str) -> Result<Self, RecipeError> {
-        let mut plan: Self = toml::from_str(text).map_err(|e| RecipeError::Parse(e.to_string()))?;
+        let mut plan = Self::without_compile(text)?;
         for step in &mut plan.steps {
             let mut names = BTreeSet::new();
             for need in step
@@ -1144,6 +1166,14 @@ time = "40m"
                 format!("repo='demo'\n[[step]]\nname='build'\nrun='true'\ncompile={compile}\n");
             let error = Recipe::parse(&text).unwrap_err();
             assert!(error.to_string().contains("compile"), "{error}");
+            #[cfg(unix)]
+            {
+                assert_eq!(
+                    Recipe::compile_candidate(&text).unwrap().steps[0].compile,
+                    None
+                );
+                assert_eq!(Recipe::test_plan(&text).unwrap().steps[0].compile, None);
+            }
         }
     }
 
