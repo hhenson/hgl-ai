@@ -1,6 +1,6 @@
 //! Account rotation, from routing/rotation.rs. A login identifies the account on
 //! its serving host. A guard supplies the collection age and the windows to gate.
-use crate::{Account, Cause, Refusal, Rules, standing::Against};
+use crate::{Account, Cause, Refusal, Rules, Task, standing::Against};
 use hgl_ai_kit::{Time, clock::parse_stamp};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,8 +58,22 @@ pub struct Guard {
     account: String,
     max_age_s: i64,
     limits: Vec<Limit>,
+    #[serde(default)]
+    waivers: Vec<Waiver>,
+}
+/// The owner's word that this guard's own stops do not hold a task.
+#[derive(Debug, Deserialize)]
+struct Waiver {
+    task: Task,
+    account: String,
 }
 impl Guard {
+    fn waives(&self, task: &Task) -> bool {
+        let same = |w: &Task| w.issue == task.issue && w.repo.eq_ignore_ascii_case(&task.repo);
+        let mut waivers = self.waivers.iter();
+        waivers.any(|w| w.account == self.account && same(&w.task))
+    }
+
     /// The limits that count for this model: all of them for the guard's own,
     /// and for another those of the whole account (#6621).
     fn limits(&self, model: &str) -> impl Iterator<Item = &Limit> {
@@ -273,10 +287,40 @@ impl Rules {
             })
     }
 
+    /// Until when the bridge starts no turn of this task's worker at the least, by the
+    /// windows of this account on this host. It goes by no reservation, and a waiver of
+    /// the task sets the stops aside. None: no window is in the way, or none has an end.
+    pub(crate) fn spent_until(
+        &self,
+        task: &Task,
+        o: &crate::allowance::Offered,
+        host: &str,
+        records: &[UsageRecord],
+        now: Time,
+    ) -> Option<Time> {
+        let account = self.accounts.get(&o.account).filter(|a| a.host == host)?;
+        let against = self.against_for(Some(task), &o.account, account, &o.model, records, now);
+        // All of it must end, so the last end that is known counts.
+        against.err()?.iter().filter_map(Against::resets).max()
+    }
+
     /// The fullest applicable bucket, for ordering accounts that pass, or all
     /// that usage holds against the model. The first of it is the refusal.
     pub(crate) fn against(
         &self,
+        login: &str,
+        account: &Account,
+        model: &str,
+        records: &[UsageRecord],
+        now: Time,
+    ) -> Result<f64, Vec<Against>> {
+        self.against_for(None, login, account, model, records, now)
+    }
+
+    /// The same, but without the stops that a waiver sets aside for this task.
+    fn against_for(
+        &self,
+        task: Option<&Task>,
         login: &str,
         account: &Account,
         model: &str,
@@ -340,7 +384,12 @@ impl Rules {
             }
         }
         // Guards that name one window are one stop, at the lowest figure.
-        let stops = lowest(accept.iter().flat_map(|g| g.limits(model)));
+        // A waiver of the model's own guard also sets the stops of the others aside.
+        let waives = |g: &Guard| task.is_some_and(|t| g.waives(t));
+        let waived = accept.iter().any(|g| own(g) && waives(g));
+        let stands = |g: &Guard| if own(g) { !waives(g) } else { !waived };
+        let standing = accept.iter().filter(|g| stands(g));
+        let stops = lowest(standing.flat_map(|g| g.limits(model)));
         for guard in accept {
             for limit in guard.limits(model) {
                 let own = |b: &&Bucket| b.scope == limit.scope && b.window == limit.window;
@@ -443,5 +492,56 @@ mod tests {
         let before = collected - chrono::Duration::seconds(1);
         assert_eq!(policy.next_release(&records, before), Some(collected));
         assert_eq!(policy.next_release(&records, collected), None);
+    }
+
+    #[test]
+    fn a_wait_counts_the_windows_that_hold_the_task_and_nothing_else() {
+        use serde_json::json;
+        let now = parse_stamp("20261223T160000Z").unwrap();
+        let (soon, late) = ("20261223T160500Z", "20261224T000000Z");
+        let task = |repo: &str, issue| Task {
+            repo: repo.into(),
+            issue,
+        };
+        let until = |spent: serde_json::Value, reservations: serde_json::Value, task: &Task| {
+            let rules: Rules = serde_json::from_value(json!({
+                "accounts":{"claude-b":{"host":"host-a","user":"hgl","runtime":"claude"}},
+                "usage_dispatch":{"reservations":reservations,"guards":{"g":{
+                    "runtime":"claude","profile":"claude-b","model":"model-a",
+                    "account":"000000000001","max_age_s":1800,
+                    "limits":[{"scope":"all","window":"5h"},
+                        {"scope":"all","window":"week","stop_at_pct":85}],
+                    "waivers":[{"task":{"repo":"Demo","issue":12},"account":"000000000001",
+                        "owner_comment":1}]}}}
+            }))
+            .unwrap();
+            let at = "20261223T160000Z";
+            let records = [serde_json::from_value(json!({
+                "place":1,"runtime":"claude","account":"000000000001","host":"host-a",
+                "login":"claude-b","user":"hgl","observed_at":at,"collected_at":at,
+                "buckets":spent
+            }))
+            .unwrap()];
+            let offered = crate::allowance::Offered {
+                account: "claude-b".into(),
+                model: "model-a".into(),
+            };
+            rules.spent_until(task, &offered, "host-a", &records, now)
+        };
+        let buckets = |week: f64| {
+            json!([{"scope":"all","window":"5h","used_pct":100,"resets_at":soon},
+                {"scope":"all","window":"week","used_pct":week,"resets_at":late}])
+        };
+        let (soon, late) = (parse_stamp(soon), parse_stamp(late));
+        let reserved = json!([{"runtime":"claude","account":"000000000001",
+            "since":"20261223T150000Z","until":"20261224T000000Z"}]);
+        let other = task("demo", 13);
+        // The bridge goes by no reservation.
+        assert_eq!(until(buckets(10.0), reserved, &other), soon);
+        // The rules' stop holds a task without a waiver.
+        assert_eq!(until(buckets(90.0), json!([]), &other), late);
+        assert_eq!(until(buckets(90.0), json!([]), &task("demo", 12)), soon);
+        // A waiver opens no spent window.
+        assert_eq!(until(buckets(100.0), json!([]), &task("demo", 12)), late);
     }
 }

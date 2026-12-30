@@ -716,40 +716,30 @@ last. Any failure refuses both refs.
    prove nothing. Pass only if every named (repository, number) differs
    from **both** the task and PR of **every** member in that repository.
    A relevant reviewer turn alone refuses, even before a withdrawal receipt.
-4. An event of the forge, a role, the coordinator, the builder or the tester
-   passes only if all of this holds (#7131). Anything uncertain refuses.
-   - Its own unit sent it, in a version that the receiver has.
-   - It names one repository throughout and, but for the work in the last
-     point, at least one issue or PR there. None is a member's task or PR, an
-     issue that the Forge facts cover or one that a member's bound risk record
-     names, in any repository and under both names of a moved issue. If a risk record does not know what a PR closes,
-     only turns can pass.
-   - No field that states a commit or a piece of work has a head, a merge or
-     the tree of the train, or a build or run that the attempt binds.
-   - Without an issue or a PR only a build or test run passes, and only if its
-     body states another repository than the train's, its own ID, a head or a
-     build, and the purpose `release`, `artifact` or `nightly`. The rules on
-     sender, version, commits and work apply to it too.
-
-   Documents get no exception. The receiver's README has the details
-   (`units/forge/README.md`, Later events).
+4. For any other bound event of a v5, v6 or v7 attempt apply the rule in
+   `units/forge/README.md`, Later events (#7131). Anything uncertain refuses.
+   An event that names an issue or a PR must give its repository in the
+   envelope's `about`. A repository in the body alone is not enough. The body
+   must pass the contract of its stated version. An issue that only a bound
+   risk record's memory of seen labels names is protected too.
 5. Recheck stream identity and coverage after reading, including an empty
    interval. Refuse truncation, recreation or regression. T is the EVT
    decision point. Arrivals after T have the existing race with commit.
 
-For example, in v7 `ok/units.json`, a receipt for PR 12 at 4105 refuses even though
+For example, in v7 `ok/units.json`, a receipt at 4105 refuses even though
 turns were read through 4110. With unchanged evidence, 200 valid turns
-at 4111–4310 for unrelated tasks allow both refs to advance. So does a later
-`evt.forge.issue` for an issue that no member rests on. Replacing
+at 4111–4310 for unrelated tasks allow both refs to advance. Replacing
 one with a turn naming PR 12, conflicting names or an unreadable place
 leaves both refs unchanged. If the first relevant turn is a review for
 `Demo` issue 13 at 4200, it matches `demo` issue 13. The receiver reports
 `after` 4110 and `found` 4200 in `receiver-refusal.v2`.
 
+Separately, a later `evt.forge.issue` that passes step 4 does not refuse the push.
+
 Use the line prefix `hgl-refused-v2 ` for refusals of recognized v5, v6 and
 v7 attempts with a readable nonce. Report the first blocking EVT message
-in sequence order, skipping only events that pass by steps 3 and 4. Omit `hub` for a
-gap, unreadable place or lost stream. Keep `hgl-refused ` and
+in sequence order, skipping only events that pass by steps 3 and 4. Omit
+`hub` for a gap, unreadable place or lost stream. Keep `hgl-refused ` and
 `receiver-refusal.v1` for earlier marks and unreadable attempts. In v1
 check bounds in attempt order and report the first match after the bound.
 
