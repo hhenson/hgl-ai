@@ -494,11 +494,11 @@ impl Lander {
         let mut failures = Vec::new();
         let mut recipes = BTreeMap::<String, Value>::new();
         let mut distinct = BTreeSet::new();
-        for i in (if later { n } else { 0 })..end {
+        let start = if later { n } else { 0 };
+        for (i, row) in book.rows.iter_mut().enumerate().take(end).skip(start) {
             // Once the tip was handed off, expiry of a lower diagnostic
             // pack has no bearing on the gate being tested.
-            if handed && i + 1 < n && book.rows[i].compiled {
-                let row = &book.rows[i];
+            if handed && i + 1 < n && row.compiled {
                 let ids = row
                     .jobs
                     .iter()
@@ -510,7 +510,6 @@ impl Lander {
                     .insert(row.member.staged.pr, format!("compiled: {ids}"));
                 continue;
             }
-            let row = &mut book.rows[i];
             let (prefix, ask) = work_at(j, &members, gate, later, i)?;
             let member = prefix.tip();
             if row.jobs.is_empty() {
