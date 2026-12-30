@@ -766,6 +766,18 @@ async fn flow_reads_the_locked_revision_and_cannot_downgrade() {
     r.assert_landed(&next);
 }
 
+// Mirror the adaptor's create-only delivery receipt, independent of EVT retention.
+async fn recorded(hub: &dyn Hub, event: Draft) -> u64 {
+    let sent = hub.publish(event).await.unwrap();
+    hub.doc_create(
+        &format!("doc.forge.seen.{}", sent.id),
+        json!(sent.place.seq),
+    )
+    .await
+    .unwrap();
+    sent.place.seq
+}
+
 #[tokio::test]
 async fn flow_checks_default_and_single_omission_gates_under_lock() {
     use hgl_ai_kit::About;
@@ -790,6 +802,7 @@ async fn flow_checks_default_and_single_omission_gates_under_lock() {
         ("component", true, false),
         ("wholerow", false, true),
         ("componentrow", true, true),
+        ("coldrow", false, true),
     ]
     .into_iter()
     .enumerate()
@@ -877,36 +890,30 @@ async fn flow_checks_default_and_single_omission_gates_under_lock() {
                 .await
                 .unwrap();
         }
-        events
-            .publish(
-                Draft::new("evt.forge.pr", json!({"kind":"pull-request-opened"}))
-                    .about(about.clone()),
+        recorded(
+            &events,
+            Draft::new("evt.forge.pr", json!({"kind":"pull-request-opened"})).about(about.clone()),
+        )
+        .await;
+        let review = recorded(
+            &events,
+            Draft::new(
+                "evt.forge.review",
+                json!({"kind":"review","review":1,"verdict":"approved","owner":true,"blocking":0}),
             )
-            .await
-            .unwrap();
-        let review = events
-            .publish(
-                Draft::new(
-                    "evt.forge.review",
-                    json!({"kind":"review","review":1,"verdict":"approved","owner":true,"blocking":0}),
-                )
-                .about(about.clone()),
-            )
-            .await
-            .unwrap()
-            .place
-            .seq;
+            .about(about.clone()),
+        )
+        .await;
         // Same-head comparison supplements keep the current visit.
-        events
-            .publish(
-                Draft::new(
-                    "evt.forge.pr",
-                    json!({"kind":"pull-request-opened","files":[],"whole":true}),
-                )
-                .about(about.clone()),
+        recorded(
+            &events,
+            Draft::new(
+                "evt.forge.pr",
+                json!({"kind":"pull-request-opened","files":[],"whole":true}),
             )
-            .await
-            .unwrap();
+            .about(about.clone()),
+        )
+        .await;
         let (docs, places) = gate_documents(hub, &land, i, None, Some((target, &tests))).await;
         if units {
             land["gate"] = json!([{"unit":target,"platform":"linux-x86_64","build":places[0],"verdict":places[1]}])
@@ -986,22 +993,22 @@ async fn flow_checks_default_and_single_omission_gates_under_lock() {
             wrong["land"]["members"][0]["judged"]["needs"][2]["proof"]["places"] =
                 json!([places[0]]);
             refused(&r, &wrong, "expected latest snapshot");
-
-            // Age out this indexed visit, keeping the gate records. Neither
-            // a same-SHA return nor a new zero can reuse the old citation.
+        }
+        if i >= 3 {
+            // Only the warm case has attempted a landing before this purge.
+            let cold = i == 4;
             let stream = hub.admin().get_stream("EVT").await.unwrap();
             let old = stream.get_raw_message(review).await.unwrap();
             stream.purge().sequence(places[0]).await.unwrap();
-            events
-                .publish(
-                    Draft::new(
-                        "evt.forge.pr",
-                        json!({"kind":"pull-request-synchronized","push":19}),
-                    )
-                    .about(about.clone()),
+            recorded(
+                &events,
+                Draft::new(
+                    "evt.forge.pr",
+                    json!({"kind":"pull-request-synchronized","push":19}),
                 )
-                .await
-                .unwrap();
+                .about(about.clone()),
+            )
+            .await;
             let key = format!("doc.forge.risk.{name}.1");
             let mut risk = events.doc_get(&key).await.unwrap().unwrap();
             risk.value["read"]["visit"] = json!({"by":"push","push":19});
@@ -1009,18 +1016,14 @@ async fn flow_checks_default_and_single_omission_gates_under_lock() {
                 .doc_update(&key, risk.value, risk.revision)
                 .await
                 .unwrap();
-            let latest = events
-                .publish(
-                    Draft::new(
-                        "evt.forge.review",
-                        json!({"kind":"review-threads","blocking":0}),
-                    )
-                    .about(about),
+            let snapshot = |blocking: u64| {
+                Draft::new(
+                    "evt.forge.review",
+                    json!({"kind":"review-threads","blocking":blocking}),
                 )
-                .await
-                .unwrap()
-                .place
-                .seq;
+                .about(about.clone())
+            };
+            let latest = recorded(&events, snapshot(u64::from(cold))).await;
             // A delayed copy of the expired review must not supersede the
             // new original. Bypass the publisher's short deduplication window.
             hub.admin()
@@ -1039,8 +1042,35 @@ async fn flow_checks_default_and_single_omission_gates_under_lock() {
                 }
             }
             body["land"]["members"][0]["judged"]["needs"][1]["proof"]["places"] = json!([latest]);
-            refused(&r, &body, "expected latest snapshot");
-            body["land"]["members"][0]["judged"]["needs"][2]["proof"]["places"] = json!([latest]);
+            if cold {
+                // The local minimum for the old ID is the delayed copy.
+                // It must not override the blocking snapshot from push 19.
+                body["land"]["members"][0]["judged"]["needs"][2]["proof"]["places"] =
+                    json!([through]);
+            }
+            refused(&r, &body, &format!("expected latest snapshot {latest}"));
+            if cold {
+                // A push can race the adaptor between publishing and recording.
+                let fresh = events.publish(snapshot(0)).await.unwrap();
+                for b in body["land"]["evidence"]["hub"].as_array_mut().unwrap() {
+                    if b["stream"] == "EVT" {
+                        b["after"] = json!(fresh.place.seq);
+                    }
+                }
+                body["land"]["members"][0]["judged"]["needs"][2]["proof"]["places"] =
+                    json!([fresh.place.seq]);
+                refused(&r, &body, "missing Forge delivery receipt");
+                events
+                    .doc_create(
+                        &format!("doc.forge.seen.{}", fresh.id),
+                        json!(fresh.place.seq),
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                body["land"]["members"][0]["judged"]["needs"][2]["proof"]["places"] =
+                    json!([latest]);
+            }
         }
         let next = mark(&r, &body);
         r.ok(&mut r.landing(&next));

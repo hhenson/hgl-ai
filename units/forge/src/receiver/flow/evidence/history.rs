@@ -96,6 +96,29 @@ struct Original {
     variants: u64,
 }
 
+// Record::finish creates doc.forge.seen.<id> once, after publishing.
+// Its EVT sequence can precede both retention and the first local scan.
+async fn original(source: &Reader, forge: &Bound, id: &str, seq: u64, first: u64) -> Result<bool> {
+    let mut receipt = forge.clone();
+    receipt.subject = format!("$KV.doc_forge.seen.{id}");
+    let (revision, _, bytes) = source
+        .next_value(&receipt, 1)
+        .await?
+        .with_context(|| format!("missing Forge delivery receipt for {id} at {seq}"))?;
+    receipt.after = revision;
+    source.unchanged(&[receipt]).await?;
+    let value: Value = serde_json::from_slice(&bytes)?;
+    let at = value
+        .as_u64()
+        .or_else(|| value["seq"].as_u64())
+        .context("invalid Forge delivery receipt")?;
+    ensure!(
+        at > 0 && (at == seq || at < first),
+        "Forge receipt for {id} expected original at {at}, received {seq}"
+    );
+    Ok(at == seq)
+}
+
 pub(super) async fn snapshots(
     source: &Reader,
     bounds: &[Bound],
@@ -164,6 +187,21 @@ pub(super) async fn snapshots(
         events.values().all(|m| ids.insert(&m.env.id)),
         "conflicting Forge event identities"
     );
+    if retained > 1 {
+        let forge = bounds
+            .iter()
+            .find(|b| b.stream == "KV_doc_forge")
+            .context("missing Forge stream identity")?;
+        events = stream::iter(events)
+            .map(|(seq, msg)| async move {
+                let keep = original(source, forge, &msg.env.id, seq, retained).await?;
+                Ok::<_, anyhow::Error>(keep.then_some((seq, msg)))
+            })
+            .buffer_unordered(16)
+            .try_filter_map(|item| async move { Ok(item) })
+            .try_collect()
+            .await?;
+    }
     Ok((retained > 1, events))
 }
 
@@ -207,11 +245,15 @@ pub(super) fn current(
                 None => continue,
             },
         };
+        // A close ends the snapshot, but the risk visit still names the
+        // last push if the PR reopens at that same verified head.
+        let same_reopen = order.closed() && kind == "pull-request-opened" && order.head() == head;
         match order.observe(change) {
             Transition::Merged => bail!("PR already merged"),
-            Transition::Closed | Transition::Start => {
+            Transition::Closed => latest = None,
+            Transition::Start => {
                 latest = None;
-                anchored = required.is_none();
+                anchored = required.is_none() || (same_reopen && anchored);
             }
             Transition::Ignore => continue,
             Transition::Supplement => {}

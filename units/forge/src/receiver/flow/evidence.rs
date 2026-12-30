@@ -526,6 +526,38 @@ mod tests {
     }
 
     #[test]
+    fn reopening_keeps_the_verified_push_but_requires_a_new_snapshot() {
+        let bytes = include_bytes!(
+            "../../../../../contracts/forge/evt.forge.review.v1.examples/ok/threads-resolved.json"
+        );
+        let review = Message::decode(bytes, Place::new(EVENTS, 52)).unwrap();
+        let m = review.to_json()["env"]["about"].clone();
+        let visit = json!({"by":"push","push":19});
+        let pr = |kind: &str| {
+            let mut msg = review.clone();
+            msg.env.kind = PR.into();
+            msg.body = json!({"kind":format!("pull-request-{kind}")});
+            msg
+        };
+        let mut push = pr("synchronized");
+        push.body["push"] = json!(19);
+        let mut history = BTreeMap::from([
+            (51, push),
+            (52, review.clone()),
+            (53, pr("closed")),
+            (54, pr("opened")),
+        ]);
+        let check = |events: &BTreeMap<u64, Message>, seq| {
+            current(events, "hgl-ai", &m, &[seq], Some(&visit))
+        };
+        assert!(check(&history, 52).is_err());
+        history.insert(55, review);
+        check(&history, 55).unwrap();
+        history.remove(&51);
+        assert!(check(&history, 55).is_err());
+    }
+
+    #[test]
     fn truncated_history_requires_the_current_boundary_before_the_snapshot() {
         let bytes = include_bytes!(
             "../../../../../contracts/forge/evt.forge.review.v1.examples/ok/threads-resolved.json"

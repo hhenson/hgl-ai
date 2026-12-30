@@ -973,8 +973,10 @@ checks stream identity and coverage before committing each interval and
 rereads retained originals for each affected PR under lock. A cold index
 can require several attempts on a large stream. After retention removes
 the start of the stream, the receiver requires a retained opening or push
-matching the bound risk visit before the snapshot. A redelivery of an
-indexed event cannot replace its expired original.
+matching the bound risk visit before the snapshot. It also checks the adaptor's
+create-only `doc.forge.seen` receipts for original delivery positions.
+A copy cannot replace an expired original, even on a cold index. Missing
+or inconsistent receipts refuse the landing.
 
 The final hub read checks the current rules revision. A failed read, a
 changed revision or an expired waiver refuses the push. The adaptor copies
