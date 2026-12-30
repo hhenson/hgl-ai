@@ -3,19 +3,24 @@
 //! that a long unit of work does not hold it up. A write that fails is tried at the next
 //! beat and stops nothing.
 
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::clock::utc_stamp;
 use crate::hub::{Hub, HubError, Result, Revision};
-use crate::settings::Every;
+use crate::settings::{Count, Every};
 use crate::way::{Alive, Check, Up};
 
 /// Seconds between two beats, where the host file does not say.
 const DEFAULT: u64 = 60;
 
-/// The most: a reader takes a service as silent after three beats.
+/// The most: a reader takes a service as silent only after `silent_after` beats.
 const MOST: u64 = 600;
+
+/// The beats that `[kit] silent_after` may ask for. At 1 each late write would count as
+/// silence.
+const BEATS: RangeInclusive<u64> = 2..=100;
 
 /// Why there is no beat, or not as the host file asks; for `health`.
 #[derive(Clone, Default)]
@@ -36,7 +41,8 @@ impl Trouble {
 
     pub(super) fn check(&self) -> Option<Check> {
         let why = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let fix = "mend [kit] alive_every of the host file, or what the hub refuses";
+        let fix =
+            "mend [kit] alive_every or silent_after of the host file, or what the hub refuses";
         why.as_ref().map(|why| Check::warn("alive", why, fix))
     }
 }
@@ -89,12 +95,18 @@ pub(super) fn start(
             started_at: up.started_at.clone(),
             at: String::new(),
             every_s: DEFAULT,
+            silent_after: Alive::SILENT_AFTER,
         },
-        every: Every::new(file, "alive_every", DEFAULT, MOST),
+        every: Every::new(file.clone(), "alive_every", DEFAULT, MOST),
+        silent_after: silent_after(file),
         last: None,
         trouble,
     };
     Some(Beats(tokio::spawn(beat.run())))
+}
+
+fn silent_after(file: Option<PathBuf>) -> Count {
+    Count::new(file, "silent_after", Alive::SILENT_AFTER, BEATS)
 }
 
 struct Beat {
@@ -102,6 +114,7 @@ struct Beat {
     name: String,
     record: Alive,
     every: Every,
+    silent_after: Count,
     /// The revision that this process wrote last.
     last: Option<Revision>,
     trouble: Trouble,
@@ -111,10 +124,13 @@ impl Beat {
     async fn run(mut self) {
         let clock = self.hub.clock();
         loop {
-            let refused = self.every.reread();
+            let refused = [self.every.reread(), self.silent_after.reread()];
+            let refused: Vec<_> = refused.into_iter().flatten().collect();
+            let refused = (!refused.is_empty()).then(|| refused.join("; "));
             let now = clock.now();
             self.record.at = utc_stamp(now);
             self.record.every_s = self.every.secs;
+            self.record.silent_after = self.silent_after.n;
             let failed = match self.write().await {
                 Ok(()) => None,
                 Err(e) => Some(format!("{} is not written: {e}", self.name)),
@@ -198,5 +214,54 @@ mod tests {
         }
         assert_eq!(with("[kit]\nalive_every = \"10m\"\n"), (None, 600));
         assert_eq!(with("[other]\n"), (None, 60));
+    }
+
+    #[test]
+    fn a_bad_count_of_beats_keeps_the_last_good_one_and_says_so() {
+        let dir = crate::testing::hub_process::OwnedDir::new("kit-alive").unwrap();
+        let file = dir.path().join("host.toml");
+        let mut beats = silent_after(Some(file.clone()));
+        assert_eq!((beats.reread(), beats.n), (None, 3), "no file");
+        let mut with = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            (beats.reread(), beats.n)
+        };
+        assert_eq!(with("[kit]\nsilent_after = 5\nlater = 1\n"), (None, 5));
+        for bad in [
+            "[kit]\nsilent_after = 1\n",
+            "[kit]\nsilent_after = 0\n",
+            "[kit]\nsilent_after = -4\n",
+            "[kit]\nsilent_after = 101\n",
+            "[kit]\nsilent_after = 4.0\n",
+            "[kit]\nsilent_after = \"soon\"\n",
+            "kit = 1\n",
+            "[kit",
+        ] {
+            let (why, n) = with(bad);
+            let why = why.expect(bad);
+            assert!(why.ends_with("; in force: 5"), "{why}");
+            assert!(!why.contains("soon"), "{why}");
+            assert_eq!(n, 5, "{bad}");
+        }
+        assert_eq!(with("[kit]\nsilent_after = 2\n"), (None, 2));
+        assert_eq!(with("[kit]\nsilent_after = 100\n"), (None, 100));
+        assert_eq!(with("[other]\n"), (None, 3));
+    }
+
+    /// A record of an older kit states no count, and each reader takes the same one.
+    #[test]
+    fn a_sign_holds_for_the_beats_that_it_states_and_else_for_three() {
+        let written: crate::Time = "2026-12-18T00:00:00Z".parse().unwrap();
+        let mut value = serde_json::json!({
+            "unit": "sample", "host": "host-a", "version": "v1", "id": "a",
+            "started_at": "20261218T000000Z", "at": "20261218T000000Z", "every_s": 60
+        });
+        let holds = |value: &serde_json::Value| {
+            let sign: Alive = serde_json::from_value(value.clone()).unwrap();
+            (sign.holds_until(written).unwrap() - written).num_seconds()
+        };
+        assert_eq!(holds(&value), 180);
+        value["silent_after"] = 5.into();
+        assert_eq!(holds(&value), 300);
     }
 }

@@ -276,16 +276,18 @@ on one host each read their own. Only a program that uses `Contracts`, `Schemas`
 A service writes `doc.<unit>.alive.<host>` (`alive.v1`) as it starts and then every
 `alive_every`, from a task of its own, until it ends. It proves that the process runs and
 reaches the hub, not that its work goes on: that is `req.<unit>.health`. A reader takes it as
-silent once `at` is older than three times `every_s`. `Alive::name(unit, host)` is its name.
+silent once `at` is older than `silent_after` times `every_s`. `Alive` has 3 where a record
+does not state `silent_after`. `Alive::name(unit, host)` is its name.
 
 ```toml
 [kit]
 alive_every = "60s"   # the default; from 1s to 600s
+silent_after = 3      # the default; from 2 to 100 beats
 ```
 
 - The table is read again at each beat, so a change needs no restart. A bad value keeps the
-  last good one. The value in force is `every_s` of the record.
-- A write that fails is logged and tried at the next beat. While one fails, or the setting is
+  last good one. The values in force are `every_s` and `silent_after` of the record.
+- A write that fails is logged and tried at the next beat. While one fails, or a setting is
   refused, health has the warning `alive`.
 - Of two processes of a unit on one host both write, and the last one stands; `id` is that of
   its `up`. A host with no name has no record.
