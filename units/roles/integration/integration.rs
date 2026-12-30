@@ -754,7 +754,7 @@ impl Fixture {
             let build_dir = std::env::var_os("HGL_AI_BUILD_DIR")
                 .expect("run the Roles integration recipe to build Tree");
             let target = PathBuf::from(build_dir).join("tree");
-            let output = Command::new(env!("CARGO"))
+            let status = Command::new(env!("CARGO"))
                 .current_dir(env!("CARGO_MANIFEST_DIR"))
                 .args([
                     "build",
@@ -766,14 +766,9 @@ impl Fixture {
                     "--target-dir",
                 ])
                 .arg(&target)
-                .env_remove("CARGO_BUILD_BUILD_DIR")
-                .output()
+                .status()
                 .unwrap();
-            assert!(
-                output.status.success(),
-                "could not build Tree: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert!(status.success(), "could not build Tree: {status}");
             target.join("debug/tree")
         });
         assert!(
