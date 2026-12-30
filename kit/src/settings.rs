@@ -6,6 +6,7 @@
 //! every error.
 
 use std::ffi::OsString;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -250,26 +251,8 @@ impl Every {
         }
     }
 
-    /// Other keys of the table are not refused: units with newer kits read the same file.
     fn read(&self) -> std::result::Result<u64, String> {
-        let Some(file) = &self.file else {
-            return Ok(self.default);
-        };
-        let table: toml::Table = match load_from(file, TABLE) {
-            Ok(table) => table,
-            Err(ConfigError::Read { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                return Ok(self.default);
-            }
-            // The errors' own texts quote the file.
-            Err(ConfigError::Read { source, .. }) => {
-                return Err(format!("the host file cannot be read: {}", source.kind()));
-            }
-            Err(ConfigError::Parse { .. }) => return Err("the host file is not TOML".into()),
-            Err(_) => return Err("[kit] of the host file is not a table".into()),
-        };
-        let Some(value) = table.get(self.key) else {
+        let Some(value) = kit_value(self.file.as_deref(), self.key)? else {
             return Ok(self.default);
         };
         let secs = value.as_str().and_then(parse_duration);
@@ -279,6 +262,77 @@ impl Every {
                 let (key, most) = (self.key, self.most);
                 format!("[kit] {key} is not a duration from 1s to {most}s")
             })
+    }
+}
+
+/// A whole number of `[kit]` of the host file, such as `silent_after`, read again at each
+/// use. A bad value keeps the last good one.
+pub(crate) struct Count {
+    file: Option<PathBuf>,
+    key: &'static str,
+    /// Where the file does not say.
+    default: u64,
+    range: RangeInclusive<u64>,
+    /// In force.
+    pub(crate) n: u64,
+}
+
+impl Count {
+    pub(crate) fn new(
+        file: Option<PathBuf>,
+        key: &'static str,
+        default: u64,
+        range: RangeInclusive<u64>,
+    ) -> Self {
+        Self {
+            file,
+            key,
+            default,
+            range,
+            n: default,
+        }
+    }
+
+    /// Why the file's value is not in force. It names the key and never the value.
+    pub(crate) fn reread(&mut self) -> Option<String> {
+        match self.read() {
+            Ok(n) => {
+                self.n = n;
+                None
+            }
+            Err(why) => Some(format!("{why}; in force: {}", self.n)),
+        }
+    }
+
+    fn read(&self) -> std::result::Result<u64, String> {
+        let Some(value) = kit_value(self.file.as_deref(), self.key)? else {
+            return Ok(self.default);
+        };
+        let n = value.as_integer().and_then(|n| u64::try_from(n).ok());
+        n.filter(|n| self.range.contains(n)).ok_or_else(|| {
+            let (key, least, most) = (self.key, self.range.start(), self.range.end());
+            format!("[kit] {key} is not a whole number from {least} to {most}")
+        })
+    }
+}
+
+/// The value of `key` in `[kit]` of the host file. `None`: the file does not say. Other
+/// keys of the table are not refused: units with newer kits read the same file.
+fn kit_value(file: Option<&Path>, key: &str) -> std::result::Result<Option<toml::Value>, String> {
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    match load_from::<toml::Table>(file, TABLE) {
+        Ok(mut table) => Ok(table.remove(key)),
+        Err(ConfigError::Read { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Ok(None)
+        }
+        // The errors' own texts quote the file.
+        Err(ConfigError::Read { source, .. }) => {
+            Err(format!("the host file cannot be read: {}", source.kind()))
+        }
+        Err(ConfigError::Parse { .. }) => Err("the host file is not TOML".into()),
+        Err(_) => Err("[kit] of the host file is not a table".into()),
     }
 }
 
