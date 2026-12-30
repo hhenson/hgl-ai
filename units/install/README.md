@@ -968,10 +968,9 @@ proxy are yours to check before the command, which cannot see them (#4030):
   the console a new key in that hub's login, by a reload. That key asks nothing, as at the
   first start, and the earlier one ends. Do not remove the file for less: a console that still
   runs loses its hub with that apply, until `install console FILE` runs again.
-- **The console sends no request yet**, whatever the contracts say (`ASK_NOTHING` in
-  `src/hub.rs`), until the corrections to its sign-in are read again (#3931). After that only
-  a key under its own login may, and the command puts none there without a user in
-  `sign_in`. One that the hub's login holds only reads.
+- **The console's own key** can send the requests named for it in the contracts (#3931).
+  The command puts a key under the console's own login only with a user in `sign_in`.
+  A console key held by the hub's login has no request permissions.
 - **The port is below 1024**, so no agent can take this one and stand in for the page while
   the console is stopped. That is all it holds. The session's cookie also goes to every other
   HTTPS port of the same name, and an agent behind one of those gets it. The cookie alone is

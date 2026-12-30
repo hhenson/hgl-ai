@@ -128,7 +128,10 @@ async fn binding_at(
         {
             if let Some(push) = doc.value["push"].as_u64()
                 && let Some(receipt) = h.doc_get(&receipt_key(token, pr, push)).await?
-                && receipt.value["issue"].as_u64() != Some(issue)
+                && (receipt.value["issue"].as_u64() != Some(issue)
+                    || receipt.value["issue_place"]
+                        .as_u64()
+                        .is_some_and(|observed| observed != place))
             {
                 continue;
             }
@@ -167,15 +170,29 @@ fn merge_push(visits: &mut Vec<Value>, incoming: &Value) {
 }
 
 fn merge_attribution(visit: &mut Value, incoming: &Value) {
-    let attribution_place = visit["issue_place"].as_u64().or(visit["place"].as_u64());
+    let attribution_place = visit["issue_seen_place"]
+        .as_u64()
+        .or(visit["issue_place"].as_u64())
+        .or(visit["place"].as_u64());
     let incoming_place = incoming["issue_place"]
         .as_u64()
         .or(incoming["place"].as_u64());
-    if incoming["issue"].is_u64()
-        && (!visit["issue"].is_u64() || incoming_place > attribution_place)
+    if !incoming["issue"].is_u64() || visit["issue"].is_u64() && incoming_place <= attribution_place
     {
+        return;
+    }
+    if visit["issue"] == incoming["issue"]
+        && (visit.get("issue_place").is_none() || visit["issue_at"].is_string())
+    {
+        // An already attributed visit keeps the first observation of that binding.
+        visit["issue_seen_place"] = json!(incoming_place);
+    } else {
         visit["issue"] = incoming["issue"].clone();
         visit["issue_place"] = json!(incoming_place);
+        visit["issue_at"] = incoming.get("issue_at").unwrap_or(&incoming["at"]).clone();
+        if let Some(fields) = visit.as_object_mut() {
+            fields.remove("issue_seen_place");
+        }
     }
 }
 
@@ -187,10 +204,18 @@ async fn remember_binding(h: &dyn Hub, token: &str, pr: u64, visit: &Value) -> R
     let Some(head) = visit["head"].as_str() else {
         return Ok(());
     };
-    if let (Some(issue), Some(place)) = (visit["issue"].as_u64(), visit["place"].as_u64()) {
+    if let Some(issue) = visit["issue"].as_u64() {
+        let (place, at) = if let Some(place) = visit["issue_place"].as_u64() {
+            (place, &visit["issue_at"])
+        } else {
+            (visit["place"].as_u64().unwrap_or_default(), &visit["at"])
+        };
+        if !at.is_string() {
+            return Ok(());
+        }
         let prefix = binding_prefix(token, issue, head);
         let key = format!("{prefix}{place}");
-        let value = json!({"pr":pr,"at":visit["at"],"place":place,"push":visit["push"]});
+        let value = json!({"pr":pr,"at":at,"place":place,"push":visit["push"]});
         store::cas(h, &key, value, None).await?;
     } else {
         let seen = legacy_head_key(token, pr, head);
@@ -327,6 +352,10 @@ async fn superseded(h: &dyn Hub, waiver: &Value) -> Result<bool> {
         return Ok(false);
     };
     let visits = push_visits(&doc.value);
+    let pr_is_task = issue == pr
+        && visits
+            .first()
+            .is_some_and(|latest| task.value["pr"]["head"] == latest["head"]);
     let mut changed = false;
     for visit in visits {
         let Some(push) = visit["push"].as_u64() else {
@@ -334,7 +363,7 @@ async fn superseded(h: &dyn Hub, waiver: &Value) -> Result<bool> {
         };
         let receipt = h.doc_get(&receipt_key(&token, pr, push)).await?;
         let visit = receipt.as_ref().map_or(visit, |doc| &doc.value);
-        if visit["issue"].as_u64() == Some(issue)
+        if (visit["issue"].as_u64() == Some(issue) || pr_is_task && visit["issue"].is_null())
             && visit["head"].as_str().is_some_and(|other| other != head)
             && visit["at"]
                 .as_str()
@@ -417,7 +446,8 @@ mod tests {
         assert_eq!(
             visits,
             vec![json!({
-                "push":1,"head":"a","at":"20261229T120000Z","place":10,"issue":692,"issue_place":20
+            "push":1,"head":"a","at":"20261229T120000Z","place":10,"issue":692,"issue_place":20,
+            "issue_at":"20261229T120001Z"
             })]
         );
     }

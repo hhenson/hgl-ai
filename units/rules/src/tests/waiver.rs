@@ -276,6 +276,13 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
                 .unwrap();
             assert_eq!(receipt.value["at"], "20261229T120001Z");
             assert_eq!(receipt.value["issue"], 692);
+            assert_eq!(receipt.value["issue_at"], "20261229T120002Z");
+            let prefix = format!("doc.rules.waiver-binding.demo.692.{}.", "c".repeat(40));
+            let keys = ctx.hub.doc_keys(&prefix).await.unwrap();
+            assert_eq!(keys.len(), 1);
+            let binding = ctx.hub.doc_get(&keys[0]).await.unwrap().unwrap();
+            assert_eq!(binding.value["at"], receipt.value["issue_at"]);
+            assert_eq!(binding.value["place"], receipt.value["issue_place"]);
         } else if stale_link {
             // Both PRs carried the waived head. The old task link is
             // insufficient to attribute the subsequent push to this waiver.
@@ -337,6 +344,54 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn an_untagged_push_can_end_a_waiver_when_the_pr_itself_is_the_task() {
+    let (hub, clock) = MemoryHub::scripted();
+    let ctx = context(&hub);
+    let forge = hub.connect("forge");
+    let state = hub.connect("state");
+    let mut doc = stored();
+    doc["waivers"]["restore"]["issue"] = json!(12);
+    let original = doc["waivers"]["restore"]["head"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let moved = "d".repeat(40);
+    clock.set("2026-12-29T11:59:59Z".parse().unwrap());
+    ctx.hub.doc_create(RULES, doc).await.unwrap();
+    for (n, head) in [(1, original), (2, moved.clone())] {
+        if n == 2 {
+            clock.advance(Duration::seconds(2));
+            state
+                .doc_create(
+                    "doc.state.task.demo.12",
+                    json!({"repo":"demo","issue":12,"pr":{"number":12,"head":moved}}),
+                )
+                .await
+                .unwrap();
+        }
+        let found = forge
+            .publish(
+                Draft::new(
+                    "evt.forge.pr",
+                    json!({"kind":"pull-request-synchronized","push":n}),
+                )
+                .id(format!("pr-task-push-{n}"))
+                .about(hgl_ai_kit::hub::About {
+                    repo: Some("demo".into()),
+                    pr: Some(12),
+                    head: Some(head),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let event = forge.read_at(&found.place).await.unwrap().unwrap();
+        assert_eq!(Rules.handle(&ctx, &event).await, Handled::Done);
+    }
+    assert!(current(&ctx).await.get("waivers").is_none());
 }
 
 #[tokio::test]
