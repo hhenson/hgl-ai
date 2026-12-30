@@ -24,9 +24,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 // `_IOWR('!', 0, struct seccomp_notif)` and the two after it.
-const RECEIVE: libc::c_ulong = 0xc050_2100;
-const SEND: libc::c_ulong = 0xc018_2101;
-const STILL_WAITING: libc::c_ulong = 0x4008_2102;
+const RECEIVE: libc::Ioctl = 0xc050_2100_u32 as libc::Ioctl;
+const SEND: libc::Ioctl = 0xc018_2101_u32 as libc::Ioctl;
+const STILL_WAITING: libc::Ioctl = 0x4008_2102_u32 as libc::Ioctl;
 // A pidfd of one thread, whose descriptors need not be its process's.
 const PIDFD_THREAD: libc::c_int = libc::O_EXCL;
 
