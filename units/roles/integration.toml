@@ -1,8 +1,27 @@
 repo = "hgl-ai"
 unit = "roles"
 
-[pack]
-targets = [
-    "integration",
-    "integration_engine",
-]
+[[step]]
+name = "clippy"
+run = "cargo clippy --test 'integration*' --all-features --locked -- -D warnings"
+needs = ["tool:cargo"]
+time = "30m"
+
+[[step]]
+name = "tree"
+run = 'cargo build --locked --manifest-path ../tree/Cargo.toml --bin tree --target-dir "$HGL_AI_BUILD_DIR/tree"'
+needs = ["tool:cargo"]
+time = "30m"
+
+[[step]]
+name = "pack"
+run = "cargo test --locked --features integration --no-run --message-format=json --test integration --test integration_engine"
+parser = "cargo"
+needs = ["step:clippy", "tool:cargo"]
+time = "30m"
+
+[[step]]
+name = "integration"
+run = 'HGL_AI_TEST_TREE="$HGL_AI_BUILD_DIR/tree/debug/tree" cargo test --locked --features integration --no-fail-fast --test integration --test integration_engine'
+needs = ["step:pack", "step:tree", "tool:cargo"]
+time = "60m"

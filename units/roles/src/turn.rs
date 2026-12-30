@@ -875,16 +875,22 @@ async fn execute(
         _ if control.ended().is_some() => Err(anyhow::anyhow!("ended before the run")),
         Ok(made) => run_held(env, j, &made, (&runs, idle), out, control).await,
         Err(e) => {
-            if let Some(head) = j.resume_head() {
-                anyhow::bail!("tree make for resume commit {head}: {e}");
-            }
-            let why = e.to_string();
             let way = match e.downcast_ref::<launch::Refusal>().map(|r| r.code.as_str()) {
-                Some("removed") => way::removed(j),
-                Some("not-clean") => way::renew(&j.key()),
+                Some("removed") => Some(way::removed(j)),
+                Some("not-clean") => Some(way::renew(&j.key())),
+                _ => None,
+            };
+            let why = match j.resume_head() {
+                Some(head) if !e.is::<launch::InUse>() => {
+                    format!("tree make for resume commit {head}: {e}")
+                }
+                _ if way.is_some() => e.to_string(),
                 _ => return Err(e),
             };
-            anyhow::bail!(way::with(&why, &way));
+            anyhow::bail!(match way {
+                Some(way) => way::with(&why, &way),
+                None => why,
+            });
         }
     };
     let early = control.ended();
