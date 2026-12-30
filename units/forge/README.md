@@ -1041,8 +1041,9 @@ hold a landing.
   another repository than the train's, its own ID, a head or a build, and the
   purpose `release`, `artifact` or `nightly`. The rule on commits and work above
   applies to it too.
-- If a risk record does not know what a PR closes, or a seen label did not fit
-  in it, only turns can pass.
+- If a risk record does not know what a PR closes, only turns can pass. A seen
+  label that did not fit in it holds no other event: it only matters for the
+  labels of the issues and PRs that the record covers, and they still refuse.
 - Documents get no exception: rules and freezes, risk, owner questions, builds
   and test runs. Nor do the locked PR, its labels, reviews and visit.
 

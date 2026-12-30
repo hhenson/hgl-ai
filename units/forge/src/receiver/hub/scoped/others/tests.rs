@@ -155,9 +155,6 @@ fn an_issue_that_only_the_memory_of_labels_names_refuses() {
     }
     rename(&mut wire, "kit", 70);
     read(&tasks, &bounds, &wire).unwrap();
-    // A row that did not fit can be of any issue.
-    docs[0]["seen"]["whole"] = json!(false);
-    assert!(related(&docs).is_none());
 }
 
 #[test]
@@ -463,6 +460,32 @@ async fn a_hold_label_on_a_member_or_its_task_refuses_the_racing_attempt() {
         let mut label = about(examples().remove(example), n);
         label["body"]["names"] = json!(["hold"]);
         refuses(label).await;
+    }
+}
+
+/// The record of PR 40 for issue 12, which also closes issue 41. Its memory lost
+/// a label for good, and that must not hold the landing for as long as it lives.
+#[tokio::test(start_paused = true)]
+async fn a_label_that_did_not_fit_holds_no_landing_and_hides_no_hold() {
+    let doc = example!(
+        "forge/doc.forge.risk.v1.examples/ok/seen-label-did-not-fit-removed-by-the-owner-since"
+    );
+    assert_eq!(doc["seen"]["whole"], false);
+    let mut mark = example!("lander/landing-attempt.v7.examples/ok/units");
+    mark["land"]["members"][0]["pr"] = json!(40);
+    mark["land"]["members"][0]["issue"] = json!(12);
+    let mut tasks = Tasks::read(&mark["land"], false).unwrap();
+    tasks.related = related(&[doc, risk(14, 13)]);
+    let (_, bounds) = evidence();
+
+    let busy = Busy::new(&bounds, None).await;
+    scan(&busy, &bounds, &tasks).await.unwrap();
+    for (example, n) in [(0, 12), (2, 40), (0, 41)] {
+        let mut hold = about(examples().remove(example), n);
+        hold["body"]["names"] = json!(["hold"]);
+        let busy = Busy::new(&bounds, Some(hold)).await;
+        let result = scan(&busy, &bounds, &tasks).await;
+        assert_eq!(passed(result), (4100, NEWEST), "{n}");
     }
 }
 

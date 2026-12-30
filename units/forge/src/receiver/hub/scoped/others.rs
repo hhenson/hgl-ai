@@ -18,8 +18,9 @@ pub(in crate::receiver) type Related = BTreeSet<(String, u64)>;
 pub(in crate::receiver) fn related(risks: &[Value]) -> Option<Related> {
     let mut all = Related::new();
     for doc in risks {
-        // A row that did not fit can be of any subject.
-        if doc["read"]["closing"]["state"] != "known" || doc["seen"]["whole"] == false {
+        // `seen.whole` does not count here. A label that did not fit only makes it
+        // harder to clear one on a subject of the record, and each is in the list.
+        if doc["read"]["closing"]["state"] != "known" {
             return None;
         }
         for part in [&doc["read"], &doc["kept"]] {
