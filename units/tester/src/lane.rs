@@ -145,6 +145,10 @@ pub struct Lane {
     apple: Arc<crate::exec::apple::Host>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("unknown build")]
+pub(crate) struct UnknownBuild;
+
 pub const BUILDS: &str = "doc.builder.build.";
 const TESTS: &str = "artifacts/pack/tests.toml";
 /// Builders can change during a transfer. Accept either bound on each reply.
@@ -1076,7 +1080,7 @@ impl Lane {
         let doc = h
             .doc_get(&format!("{BUILDS}{id}"))
             .await?
-            .context("unknown build")?;
+            .context(UnknownBuild)?;
         self.check_build(&doc.name, &doc.value)?;
         ensure!(doc.value["status"] == "pass", "build did not pass");
         Ok(doc.value)
@@ -2333,6 +2337,29 @@ mod piece_tests {
                 dir,
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_program_inventory_means_the_pack_is_gone() {
+        let Scripted {
+            h,
+            lane,
+            mut build,
+            dir,
+            ..
+        } = Scripted::new().await;
+        build["steps"] = json!([{"status":"pass","artifacts":[]}]);
+        let (send, _) = tokio::sync::watch::channel(Value::Null);
+        let result = lane
+            .program_pack(
+                Pieces::of(&h, &lane, &build),
+                dir.path(),
+                &mut BTreeMap::new(),
+                &Cancel::default(),
+                &send,
+            )
+            .await;
+        assert!(result.is_err_and(|e| e.is::<MissingPack>()));
     }
 
     #[tokio::test(start_paused = true)]

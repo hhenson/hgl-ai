@@ -164,10 +164,20 @@ async fn get(h: &dyn Hub, id: &str) -> Result<Doc> {
 async fn amend(
     h: &dyn Hub,
     id: &str,
+    change: impl FnMut(&mut Value) -> Result<bool>,
+) -> Result<Doc> {
+    crate::build::check_build_id(id)?;
+    amend_document(h, &key(id), "unknown run", change).await
+}
+
+async fn amend_document(
+    h: &dyn Hub,
+    name: &str,
+    missing: &'static str,
     mut change: impl FnMut(&mut Value) -> Result<bool>,
 ) -> Result<Doc> {
     loop {
-        let mut d = get(h, id).await?;
+        let mut d = h.doc_get(name).await?.context(missing)?;
         if !change(&mut d.value)? {
             return Ok(d);
         }
@@ -393,6 +403,25 @@ impl Unit for Tester {
         };
         result.unwrap_or_else(|e| Reply::refused(self.jobs.told(m, &e)))
     }
+    async fn answer_or_later(
+        &self,
+        ctx: &Ctx,
+        m: &Message,
+        reply: Reply,
+    ) -> hgl_ai_kit::hub::Result<bool> {
+        if m.env.kind == "req.tester.programs" && reply.state == hgl_ai_kit::State::Refused {
+            // During drain a journal write may have been interrupted. Give
+            // the delivery back even if replay itself is waiting on the hub.
+            tokio::select! {
+                biased;
+                _ = self.jobs.quieted() => Ok(false),
+                result = self.answer(ctx,m,reply) => result.map(|()|true),
+            }
+        } else {
+            self.answer(ctx, m, reply).await.map(|()| true)
+        }
+    }
+
     async fn answer(
         &self,
         ctx: &Ctx,

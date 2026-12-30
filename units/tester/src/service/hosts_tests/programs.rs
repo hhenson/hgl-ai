@@ -374,31 +374,48 @@ async fn dropping_the_reader_keeps_work_registered_until_cleanup() {
 
 #[tokio::test(start_paused = true)]
 async fn an_interrupted_end_is_published_before_answering() {
-    let mut two = Two::new();
-    let (h, tester) = two.tester("test-a", linux(), &[]);
-    let m = kept(&two, "a70105").await;
-    two.p.hub.cut("evt.tester.run", 1);
-    let run = tester
-        .jobs
-        .diagnose(h.as_ref(), &m, Cancel::default(), |_, _, _, _| async {
-            Ok(BTreeMap::from([("contract".into(), StepStatus::Pass)]))
-        });
-    tokio::pin!(run);
-    assert!(futures::poll!(&mut run).is_pending());
-    let name = super::super::programs::key(&m);
-    let d = h.doc_get(&name).await.unwrap().unwrap();
-    assert!(d.value.get("reply").is_some());
-    assert!(d.value.get("published").is_none());
-    two.p.clock.advance(chrono::Duration::seconds(1));
-    assert_eq!(
-        run.await.unwrap().value.unwrap()["programs"][0]["status"],
-        "passed"
-    );
-    assert_eq!(two.p.hub.stored().len(), 2);
-    assert_eq!(
-        h.doc_get(&name).await.unwrap().unwrap().value["published"],
-        true
-    );
+    for drain in [false, true] {
+        let mut two = Two::new();
+        let (h, tester) = two.tester("test-a", linux(), &[]);
+        let m = kept(&two, "a70105").await;
+        two.p.hub.cut("evt.tester.run", 1);
+        let run = tester
+            .jobs
+            .diagnose(h.as_ref(), &m, Cancel::default(), |_, _, _, _| async {
+                Ok(BTreeMap::from([("contract".into(), StepStatus::Pass)]))
+            });
+        tokio::pin!(run);
+        assert!(futures::poll!(&mut run).is_pending());
+        let name = super::super::programs::key(&m);
+        let d = h.doc_get(&name).await.unwrap().unwrap();
+        assert!(d.value.get("reply").is_some());
+        assert!(d.value.get("published").is_none());
+        let result = if drain {
+            tester.jobs.quiesce();
+            assert!(matches!(
+                futures::poll!(&mut run),
+                std::task::Poll::Ready(Err(_))
+            ));
+            assert!(
+                !tester
+                    .answer_or_later(&ctx(&h), &m, Reply::refused("draining"))
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(two.p.hub.stored().len(), 1);
+            let (_, replacement) = two.tester("test-a", linux(), &[]);
+            replacement.request(&ctx(&h), &m).await
+        } else {
+            two.p.clock.advance(chrono::Duration::seconds(1));
+            run.await.unwrap()
+        };
+        assert_eq!(result.value.unwrap()["programs"][0]["status"], "passed");
+        assert_eq!(two.p.hub.stored().len(), 2);
+        assert_eq!(
+            h.doc_get(&name).await.unwrap().unwrap().value["published"],
+            true
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -427,4 +444,26 @@ async fn replay_of_a_saved_reply_completes_both_events() {
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].decode().unwrap().body["event"], "started");
     assert_eq!(events[1].decode().unwrap().body["event"], "ended");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_maker_is_a_gone_pack() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let m = kept(&two, "a70105").await;
+    let builder = two.p.connect("builder");
+    let key = format!("{}{}", lane::BUILDS, m.body["build"].as_str().unwrap());
+    let mut d = builder.doc_get(&key).await.unwrap().unwrap();
+    d.value["reused"] =
+        json!({"from":"20261218-164114-a70106","host":d.value["host"],"how":"pass"});
+    builder.doc_update(&key, d.value, d.revision).await.unwrap();
+    let reply = tester
+        .jobs
+        .diagnose(h.as_ref(), &m, Cancel::default(), |_, _, _, _| async {
+            panic!("started")
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply.state, State::Refused);
+    assert_eq!(reply.value.unwrap()["kind"], "build_not_kept");
 }

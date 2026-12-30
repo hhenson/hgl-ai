@@ -53,11 +53,23 @@ impl Worker {
         id: &str,
         op: impl Fn() -> F,
     ) -> Result<T> {
+        // Give a healthy hub the first write even during a graceful drain.
+        // Only the recovery wait needs to give way to quiescence.
         let mut stop = self.stop.subscribe();
+        let first = tokio::select! {
+            biased;
+            outcome = op() => outcome,
+            _ = stop.wait_for(|s| *s) => bail!("tester stopping"),
+        };
+        let error = match first {
+            Err(e) if unreachable(&e) => e,
+            result => return result,
+        };
         tokio::select! {
             biased;
-            outcome = retry_unreachable(h,id,op) => outcome,
+            _ = self.quieted() => Err(error),
             _ = stop.wait_for(|s| *s) => bail!("tester stopping"),
+            outcome = retry_failed(h,id,h.clock().now(),op) => outcome,
         }
     }
     async fn program_event(
@@ -113,18 +125,15 @@ impl Worker {
     // already have installed exactly the checkpoint being saved.
     async fn save_progress(&self, h: &dyn Hub, name: &str, key: &str, value: Value) -> Result<()> {
         self.journal_retry(h, name, || async {
-            loop {
-                let mut d = h.doc_get(name).await?.context("missing programs journal")?;
-                if d.value[key] == value {
-                    return Ok(());
+            amend_document(h, name, "missing programs journal", |record| {
+                if record[key] == value {
+                    return Ok(false);
                 }
-                d.value[key] = value.clone();
-                match h.doc_update(name, d.value, d.revision).await {
-                    Ok(_) => return Ok(()),
-                    Err(HubError::Conflict { .. }) => continue,
-                    Err(e) => return Err(e.into()),
-                }
-            }
+                record[key] = value.clone();
+                Ok(true)
+            })
+            .await?;
+            Ok(())
         })
         .await
     }
@@ -223,7 +232,12 @@ impl Worker {
             }
         }
         ensure!(self.lane.here.runs(&b), "wrong tester platform");
-        self.lane.in_force(h, &b).await?;
+        if let Err(e) = self.lane.in_force(h, &b).await {
+            if e.is::<lane::UnknownBuild>() {
+                return Ok(None);
+            }
+            return Err(e);
+        }
         Ok(Some(b))
     }
 
