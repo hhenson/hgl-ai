@@ -215,6 +215,52 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_push_ends_an_oversized_ask_even_when_the_old_merge_is_cached() -> Result<()> {
+        let ask = formation::tests::member(2, "alpha").0;
+        let main = "a".repeat(40);
+        let pushed = "b".repeat(40);
+        let merge = Merges {
+            main: main.clone(),
+            head: ask.head.clone(),
+            tree: "c".repeat(40),
+            staged: None,
+            paths: None,
+        };
+        let mut merges = BTreeMap::from([(ask.request.clone(), merge)]);
+        let mut cache = BTreeMap::new();
+        for head in [&ask.head, &pushed] {
+            assert!(merges[&ask.request].matches(&main, &ask));
+            let mut scan = Scan::new(&mut cache, &[&ask]);
+            let mut failures = scan
+                .paths(&mut merges, &async || Ok(()), async |_| {
+                    Err(crate::standing::fails(1, "path list too large"))
+                })
+                .await?;
+            let failure = failures
+                .remove(&ask.request)
+                .context("missing path failure")?;
+            let mut judged = Judged {
+                main: Some(main.clone()),
+                ..Default::default()
+            };
+            assert!(!judged.check_head(&ask, Some(head), Some(failure)));
+            assert!(!judged.standing.can_join());
+            if head == &ask.head {
+                assert!(judged.standing.end().is_none());
+                assert_eq!(judged.standing.unmet()[0]["record"], "path list too large");
+            } else {
+                let (end, why) = judged
+                    .standing
+                    .end()
+                    .context("moved head must end the ask")?;
+                assert_eq!(end.kind, "BLOCKED");
+                assert!(why.contains("head moved"), "{why}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn late_path_overlaps_chain_forward_across_distinct_branches() -> Result<()> {
         let asks: Vec<_> = (1..=5)
             .map(|pr| formation::tests::member(pr, "alpha").0)

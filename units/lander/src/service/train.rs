@@ -737,19 +737,14 @@ impl Lander {
             }
             self.keep_lease(&lane.repo, r, s).await?;
             self.same_evt().await?;
-            let blocked = lane
-                .main_wait
-                .get(&ask.request)
-                .map(|(main, why)| (main.clone(), on(1, why)))
-                .or_else(|| path_failures.remove(&ask.request));
-            if let Some((main, why)) = blocked {
+            if let Some((main, why)) = lane.main_wait.get(&ask.request) {
                 let mut judged = Judged {
                     batch: Some(lane.batch),
-                    main: Some(main),
+                    main: Some(main.clone()),
                     ..Default::default()
                 };
                 judged.standing.word = lane.words.get(&ask.request).cloned();
-                judged.standing.take::<()>(1, Err(why));
+                judged.standing.take::<()>(1, Err(on(1, why)));
                 statuses.push((ask, *place, judged));
                 continue;
             }
@@ -767,7 +762,9 @@ impl Lander {
             // the pinned prefix and out of the parents of later admissions.
             let prefix = (active.is_some() && saved_wait.is_some())
                 .then(|| lane.train.replace(Train::default()));
-            let looked = self.look(lane, s, ask).await;
+            let looked = self
+                .look(lane, s, ask, path_failures.remove(&ask.request))
+                .await;
             if let Some(prefix) = prefix {
                 lane.train = prefix;
             }
@@ -776,7 +773,7 @@ impl Lander {
             // main. Only a standalone terminal judgement ends an entry.
             if judged.standing.end().is_some() && !ready.is_empty() {
                 let prefix = lane.train.replace(Train::default());
-                let standalone = self.look(lane, s, ask).await;
+                let standalone = self.look(lane, s, ask, None).await;
                 lane.train = prefix;
                 let (_, fresh, alone) = standalone?;
                 ensure!(alone.main == judged.main, "train base changed");
@@ -928,7 +925,7 @@ impl Lander {
                 // Line 9 explains why it could not join this prefix.
                 let wait = format!("waiting to join the train on {}: {reason}", member.main);
                 let prefix = lane.train.replace(Train::default());
-                let standalone = self.look(lane, s, ask).await;
+                let standalone = self.look(lane, s, ask, None).await;
                 lane.train = prefix;
                 let (_, _, mut alone) = standalone?;
                 ensure!(

@@ -390,6 +390,29 @@ impl Asking {
 }
 
 impl Judged {
+    /// A scan failure describes the queued head on one published main.
+    /// Check the live pull ref first, even when its merge was cached.
+    fn check_head(
+        &mut self,
+        ask: &LandAsk,
+        head: Option<&str>,
+        path_failure: Option<(String, anyhow::Error)>,
+    ) -> bool {
+        let why = match head {
+            None => anyhow::anyhow!("missing pull request head ref"),
+            Some(head) if head != ask.head => {
+                gone("BLOCKED", format!("the pull request head moved to {head}"))
+            }
+            Some(_) => match path_failure {
+                None => return true,
+                Some((main, why)) if self.main.as_ref() == Some(&main) => why,
+                Some(_) => on(1, "main changed during the train path scan"),
+            },
+        };
+        self.standing.take::<()>(1, Err(why));
+        false
+    }
+
     /// Where the gate of `on` stands. What line 5 says of it, unless it passed.
     fn note(&mut self, key: (&str, &str), on: &str, state: State, more: &str) -> Option<String> {
         Some(match state {
@@ -2663,6 +2686,7 @@ impl Lander {
         lane: &mut Lane,
         s: &Settings,
         ask: &LandAsk,
+        path_failure: Option<(String, anyhow::Error)>,
     ) -> Result<(Result<Asked, String>, View, Judged)> {
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         // The task and the closing issues, whose labels and state count. The
@@ -2692,7 +2716,9 @@ impl Lander {
         let timed = asked.as_ref().is_ok_and(|a| a.moved.is_some());
         let (view, task) = self.read_change(lane, s, ask, issues, timed).await?;
         let said = asked.as_ref().map_err(String::as_str);
-        let mut judged = self.judge(lane, s, ask, said, &view, task).await?;
+        let mut judged = self
+            .judge(lane, s, ask, said, (&view, task), path_failure)
+            .await?;
         judged.batch = Some(lane.batch);
         Ok((asked, view, judged))
     }
@@ -2826,7 +2852,7 @@ impl Lander {
         ahead: &mut Ahead,
     ) -> Result<Next> {
         self.same_evt().await?;
-        let (asked, mut view, mut judged) = self.look(lane, s, ask).await?;
+        let (asked, mut view, mut judged) = self.look(lane, s, ask, None).await?;
         if let Some(why) = self.unsure(lane, ask, &judged).await? {
             judged = Judged {
                 batch: judged.batch,
@@ -3185,8 +3211,8 @@ impl Lander {
         s: &Settings,
         ask: &LandAsk,
         asked: Result<&Asked, &str>,
-        view: &View,
-        task: Option<u64>,
+        (view, task): (&View, Option<u64>),
+        path_failure: Option<(String, anyhow::Error)>,
     ) -> Result<Judged> {
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         let (ws, forge) = (&remotes.ws, &remotes.forge);
@@ -3207,12 +3233,7 @@ impl Lander {
             main: Some(main.clone()),
             ..Default::default()
         };
-        if head.as_ref() != Some(&ask.head) {
-            let e = match head {
-                Some(head) => gone("BLOCKED", format!("the pull request head moved to {head}")),
-                None => anyhow::anyhow!("missing pull request head ref"),
-            };
-            j.standing.take::<()>(1, Err(e));
+        if !j.check_head(ask, head.as_deref(), path_failure) {
             return Ok(j);
         }
         let cached = lane.train.is_some()
