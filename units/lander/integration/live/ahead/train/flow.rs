@@ -298,7 +298,7 @@ fn enable_compiles(run: &Run) -> Result<()> {
     live::enable(run, 16, 4)?;
     let file = run.fleet.dir.path().join("host.toml");
     let mut text = std::fs::read_to_string(&file)?;
-    text.push_str("\n[lander.compile_ahead.demo]\nlength=1\nat_once=2\n");
+    text.push_str("\n[lander.compile_ahead.demo]\nlength=2\nat_once=3\n");
     std::fs::write(file, text)?;
     Ok(())
 }
@@ -327,9 +327,7 @@ async fn compiling_a_descendant_keeps_its_unreviewed_ancestor_in_the_queue() -> 
     Ok(())
 }
 
-#[tokio::test]
-async fn flow_compiles_past_a_conflicting_middle_head_on_the_pinned_tip() -> Result<()> {
-    let files = ["units/demo/src/a", "units/demo/src/a", "units/demo/src/b"];
+async fn pinned_compile(files: &[&str]) -> Result<(Run, Staged, Vec<Draft>)> {
     let recipe = "[[step]]\nname='compile'\nrun='build'\n";
     let tests = "[[step]]\nname='unit'\nrun='test'\n";
     let rig = rig_with(
@@ -341,7 +339,7 @@ async fn flow_compiles_past_a_conflicting_middle_head_on_the_pinned_tip() -> Res
     )
     .await?;
     let set = set_up(rig, Work::Silent, 6).await?;
-    let (run, later) = split_asks(set, &files, "", 1, None).await?;
+    let (run, later) = split_asks(set, files, "", 1, None).await?;
     caught_up(&run).await?;
     enable_compiles(&run)?;
     flow_needs(&run, &["tested"]).await?;
@@ -349,6 +347,38 @@ async fn flow_compiles_past_a_conflicting_middle_head_on_the_pinned_tip() -> Res
     let tip = live::saved_tip(&run).await?;
     assert_eq!(tip.pr, 34);
     assert_eq!(gates(&run.hub).len(), 1);
+    Ok((run, tip, later))
+}
+
+#[tokio::test]
+async fn a_mixed_successor_compiles_both_prefixes_in_either_waiver_order() -> Result<()> {
+    for waived in [35, 36] {
+        let files = ["units/demo/src/a", "units/demo/src/b", "units/demo/src/c"];
+        let (run, tip, later) = pinned_compile(&files).await?;
+        waive_test_need(&run, waived).await?;
+        for ask in later {
+            trial::accepted(&run, ask).await?;
+        }
+        caught_up(&run).await?;
+        run.until_or_refused(|hub| gates(hub).len() >= 3).await?;
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        assert_eq!(live::saved_tip(&run).await?, tip);
+        let mut requests = gates(&run.hub);
+        requests.sort_unstable();
+        assert_eq!(
+            requests,
+            [(34, tip.main), (35, tip.merge.clone()), (36, tip.merge)]
+        );
+        assert!(landings(&run.hub).is_empty());
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn flow_compiles_past_a_conflicting_middle_head_on_the_pinned_tip() -> Result<()> {
+    let files = ["units/demo/src/a", "units/demo/src/a", "units/demo/src/b"];
+    let (run, tip, later) = pinned_compile(&files).await?;
     for ask in later {
         trial::accepted(&run, ask).await?;
     }

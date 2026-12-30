@@ -405,19 +405,33 @@ impl Peer {
         events: &[&Message],
     ) -> Result<Progress> {
         let gate = j.train_gate().unwrap().clone();
-        let look = Look {
+        let mut look = self.look(&gate, proof, events);
+        look.later = later;
+        if later {
+            look.successor = j.train().len() - gate.members.len();
+        }
+        Box::pin(self.lander.ahead(j, look, train)).await
+    }
+
+    fn look<'a>(
+        &'a self,
+        gate: &'a TrainGate,
+        proof: &'a BTreeMap<String, Message>,
+        events: &'a [&'a Message],
+    ) -> Look<'a, StagedSource> {
+        Look {
             config: self.settings.compile_ahead["demo"],
             settings: &self.settings,
             remote: &StagedSource,
-            gate: &gate,
-            later,
-            successor: j.train().len() - gate.members.len(),
-            pinned: !later,
+            gate,
+            later: false,
+            successor: 0,
+            pinned: true,
+            landable: true,
             batch: Batch::Rules(3),
             events,
             compiled_events: proof,
-        };
-        Box::pin(self.lander.ahead(j, look, train)).await
+        }
     }
 
     fn sent(&self, kind: &str) -> usize {
@@ -733,20 +747,61 @@ async fn landing_promotes_only_the_predicted_base_and_takeover_recovers_the_gate
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
-async fn moved_head_fences_only_the_suffix_and_a_conflict_ends_only_its_ask() -> Result<()> {
-    let peer = Peer::open().await?;
-    let (mut j, mut all) = staged_pair(&peer).await?;
-    let first = j.ahead().rows[0].clone();
-    let old = j.ahead().rows[1].jobs[0].clone();
+async fn move_successor(peer: &Peer, j: &mut Journal, mut all: TrainGate) -> Result<()> {
     let moved = &mut all.members[1];
     moved.request = "ask-moved".into();
     moved.visit = "visit-moved".into();
     moved.staged.head = "f".repeat(40);
     moved.staged.merge = "e".repeat(40);
-    enqueue(&mut j, moved, 3, &peer.clock).await?;
+    enqueue(j, moved, 3, &peer.clock).await?;
     let gate = j.train_gate().cloned();
-    j.save_train(all.members, gate, Default::default()).await?;
+    j.save_train(all.members, gate, Default::default()).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn passed_front_waiting_for_review_restacks_a_moved_successor() -> Result<()> {
+    let peer = Peer::open().await?;
+    let (mut j, all) = staged_pair(&peer).await?;
+    let builder = peer.memory.connect("builder.lab1");
+    let built = record_compile(&builder, &j.ahead().rows[0], false).await?;
+    let proofs = BTreeMap::from([(j.ahead().rows[0].jobs[0].build().to_owned(), built.clone())]);
+    peer.step(&mut j, false, &proofs, &[]).await?;
+    let verdict = finish_run(&peer, &j.ahead().rows[0].jobs[0]).await?;
+    let gate = j.train_gate().unwrap().clone();
+    let old = j.ahead().rows[1].jobs[0].clone();
+    let events = [&built, &verdict];
+    for phase in 0..3 {
+        match phase {
+            1 => move_successor(&peer, &mut j, all.clone()).await?,
+            2 => {
+                peer.lander
+                    .clean_ahead(&mut j, &peer.settings.figures, false)
+                    .await?
+            }
+            _ => (),
+        }
+        let mut look = peer.look(&gate, &proofs, &events);
+        look.landable = false;
+        look.successor = 1;
+        let progress = Box::pin(peer.lander.ahead(&mut j, look, &mut Train::default())).await?;
+        assert!(matches!(progress, Progress::Passed(_)));
+        assert_eq!(peer.sent("ask.gate"), 1);
+        if phase == 1 {
+            assert_eq!(j.ahead().retired.as_slice(), std::slice::from_ref(&old));
+        }
+    }
+    assert_ne!(j.ahead().rows[1].jobs[0].build(), old.build());
+    assert_eq!(peer.sent("req.builder.run"), 3);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn moved_head_fences_only_the_suffix_and_a_conflict_ends_only_its_ask() -> Result<()> {
+    let peer = Peer::open().await?;
+    let (mut j, all) = staged_pair(&peer).await?;
+    let first = j.ahead().rows[0].clone();
+    let old = j.ahead().rows[1].jobs[0].clone();
+    move_successor(&peer, &mut j, all).await?;
     peer.step(&mut j, true, &BTreeMap::new(), &[]).await?;
     assert_eq!(j.ahead().retired, [old]);
     j.release().await?;
@@ -856,6 +911,13 @@ async fn cancellation_marks_a_claim_in_flight_and_uses_the_first_reason() -> Res
 
 #[tokio::test(start_paused = true)]
 async fn expiry_cannot_take_a_slot_already_used_by_the_successor() -> Result<()> {
+    for refused in [false, true] {
+        retry_after_successor_finishes(refused).await?;
+    }
+    Ok(())
+}
+
+async fn retry_after_successor_finishes(refused: bool) -> Result<()> {
     let mut peer = Peer::open().await?;
     let (mut j, _) = staged_pair(&peer).await?;
     let builder = peer.memory.connect("builder.lab1");
@@ -886,14 +948,25 @@ async fn expiry_cannot_take_a_slot_already_used_by_the_successor() -> Result<()>
         j.release().await?;
     }
     let mut j = peer.take("successor-failed").await?;
-    let row = &j.ahead().rows[1];
-    let red = record_compile(&builder, row, true).await?;
     let mut proofs = proofs;
-    proofs.insert(row.jobs[0].build().to_owned(), red);
+    if refused {
+        let mut book = j.ahead().clone();
+        let job = &mut book.rows[1].jobs[0];
+        job.refusal = Some("no builder".into());
+        job.hold = Some("refused twice: no builder".into());
+        j.save_ahead(&book).await?;
+    } else {
+        let row = &j.ahead().rows[1];
+        let red = record_compile(&builder, row, true).await?;
+        proofs.insert(row.jobs[0].build().to_owned(), red);
+    }
     let mut train = Train::default();
     peer.drive(&mut j, &mut train, true, &proofs, &[]).await?;
     assert!(train.failed_compile.is_none());
     assert_eq!(j.ahead().running(), 0);
+    if refused {
+        assert!(train.alarm.as_deref().unwrap().contains("refused twice"));
+    }
     j.release().await?;
     let mut j = peer.take("retry-prefix").await?;
     peer.step(&mut j, false, &proofs, &[]).await?;
@@ -902,9 +975,10 @@ async fn expiry_cannot_take_a_slot_already_used_by_the_successor() -> Result<()>
     assert_eq!(peer.sent("req.builder.run"), 3);
     // The failed compile kept no pack.
     let key = format!("doc.builder.build.{}", j.ahead().rows[1].jobs[0].build());
-    let mut doc = builder.doc_get(&key).await?.unwrap();
-    doc.value["reservation_ended"] = json!({"reason":"release","at":"20261218T164530Z"});
-    builder.doc_update(&key, doc.value, doc.revision).await?;
+    if let Some(mut doc) = builder.doc_get(&key).await? {
+        doc.value["reservation_ended"] = json!({"reason":"release","at":"20261218T164530Z"});
+        builder.doc_update(&key, doc.value, doc.revision).await?;
+    }
     peer.lander
         .clean_ahead(&mut j, &peer.settings.figures, true)
         .await?;

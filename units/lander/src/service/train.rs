@@ -1086,10 +1086,6 @@ impl Lander {
                         && let Some(c) = cfg
                         && !candidates.is_empty()
                         && !judged.targets[0].platforms.is_empty()
-                        && (judged.standing.needs(5)
-                            || crate::flow::Flow::gate(
-                                following.iter().filter_map(|c| c.flow.as_ref()).chain(flow),
-                            ))
                         && ready.len() == candidates.len() + successor.paths.len()
                         && (unchanged || successor.paths.len() < c.length.min(lane.batch.limit()))
                     {
@@ -1118,7 +1114,7 @@ impl Lander {
                                     .extend(judged.member_paths.iter().cloned());
                             }
                             Ok(_) => (),
-                            Err(e) if e.is::<Unmet>() => (),
+                            Err(e) if e.is::<Unmet>() || !judged.standing.needs(5) => (),
                             Err(e) => return Err(e),
                         }
                     }
@@ -1158,9 +1154,14 @@ impl Lander {
         });
         // Keep gate-free membership in memory only. A previous job must
         // drain before the queue can be dispatched without its gate.
-        let untested = !candidates.is_empty()
-            && candidates.iter().all(|c| c.flow.is_some())
-            && !crate::flow::Flow::gate(candidates.iter().filter_map(|c| c.flow.as_ref()));
+        let untested = gate_free(&candidates);
+        // A later tested member can require a gate for a waived prefix.
+        // Decide only after collecting the compatible group in queue order.
+        let successor_len = if gate_free(&following) {
+            0
+        } else {
+            following.len()
+        };
         let waived = untested
             && candidates
                 .iter()
@@ -1421,6 +1422,13 @@ impl Lander {
         let jobs = journal.train_jobs().clone();
         let spent = journal.train_spent();
         let mut kept_progress = None;
+        let landable = gate.as_ref().is_some_and(|g| {
+            statuses.iter().all(|(ask, _, judged)| {
+                !g.members.iter().any(|m| m.request == ask.request)
+                    || judged.standing.only_gate_open()
+                    || judged.standing.holds()
+            })
+        });
         if let (Some(config), Some(batch), Some(current)) = (cfg, train.live, gate.as_ref())
             && train.draining.is_none()
             && !plans.is_empty()
@@ -1430,24 +1438,20 @@ impl Lander {
             let events =
                 complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
             let remote = lane.remotes.as_ref().context("no Git remotes")?;
-            let combined = full_flow && !following.is_empty();
-            let look = |later| ahead::Look {
+            let look = ahead::Look {
                 config,
                 settings: s,
                 remote,
                 gate: current,
                 later,
-                pinned: pinned_first || combined,
+                pinned: pinned_first || (full_flow && successor_len > 0),
+                landable,
                 batch,
                 events: &events,
                 compiled_events: &compiled_events,
-                successor: successor.paths.len(),
+                successor: successor_len,
             };
-            let progress = Box::pin(self.ahead(journal, look(later), train)).await?;
-            if combined && matches!(progress, Progress::Waiting) && train.failed_compile.is_none() {
-                Box::pin(self.ahead(journal, look(true), train)).await?;
-            }
-            kept_progress = Some(progress);
+            kept_progress = Some(Box::pin(self.ahead(journal, look, train)).await?);
         } else if cfg.is_some()
             && journal.train_gate().is_none()
             && !journal.ahead().rows.is_empty()
@@ -1566,13 +1570,11 @@ impl Lander {
             };
             let previous_start = reviews.since;
             let mut missing = BTreeSet::new();
-            let mut landable = true;
             let mut minutes = 20;
             for (ask, _, judged) in &statuses {
                 if !gate.members.iter().any(|m| m.request == ask.request) {
                     continue;
                 }
-                landable &= judged.standing.only_gate_open() || judged.standing.holds();
                 if judged.standing.review_wait().is_some() {
                     missing.insert(ask.request.clone());
                     if let Some(flow) = &judged.standing.flow {
@@ -1982,6 +1984,12 @@ impl<'a> Candidate<'a> {
             rows: judged.rows.clone(),
         }
     }
+}
+
+fn gate_free(candidates: &[Candidate<'_>]) -> bool {
+    !candidates.is_empty()
+        && candidates.iter().all(|c| c.flow.is_some())
+        && !crate::flow::Flow::gate(candidates.iter().filter_map(|c| c.flow.as_ref()))
 }
 
 fn concerns(candidates: &[Candidate<'_>], m: &Message) -> bool {

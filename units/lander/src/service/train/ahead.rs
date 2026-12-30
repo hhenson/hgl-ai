@@ -406,6 +406,7 @@ pub(super) struct Look<'a, R> {
     pub later: bool,
     pub successor: usize,
     pub pinned: bool,
+    pub landable: bool,
     pub batch: Batch,
     pub events: &'a [&'a Message],
     pub compiled_events: &'a BTreeMap<String, Message>,
@@ -417,7 +418,28 @@ impl Lander {
     pub(super) async fn ahead(
         &self,
         j: &mut Journal,
-        look: Look<'_, impl CompileSource>,
+        mut look: Look<'_, impl CompileSource>,
+        train: &mut Train,
+    ) -> Result<Progress> {
+        let progress = self.ahead_pass(j, &look, train).await?;
+        // A full flow look already checked the successor. Keep its jobs
+        // current while the front waits for either tests or landing proofs.
+        if !look.later
+            && look.successor > 0
+            && train.failed_compile.is_none()
+            && (matches!(progress, Progress::Waiting)
+                || (!look.landable && matches!(progress, Progress::Passed(_))))
+        {
+            look.later = true;
+            self.ahead_pass(j, &look, train).await?;
+        }
+        Ok(progress)
+    }
+
+    async fn ahead_pass(
+        &self,
+        j: &mut Journal,
+        look: &Look<'_, impl CompileSource>,
         train: &mut Train,
     ) -> Result<Progress> {
         let Look {
@@ -431,7 +453,8 @@ impl Lander {
             batch,
             events,
             compiled_events,
-        } = look;
+            ..
+        } = *look;
         let n = gate.members.len();
         let mut book = j.ahead().clone();
         // Formation already applied both limits and revalidated the pinned suffix.
@@ -547,6 +570,7 @@ impl Lander {
                 // A completed build frees capacity even if its event or a
                 // lower prefix is still missing. Count every target first.
                 finished &= job.declined
+                    || (job.hold.is_some() && job.gate.is_none() && !job.accepted && b.is_none())
                     || b.is_some_and(|doc| {
                         matches!(
                             doc["status"].as_str(),
