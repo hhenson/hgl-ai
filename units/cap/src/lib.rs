@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use hgl_ai_kit::clock::host_monotonic;
+
 /// Prefix of every line this crate prints or reports.
 pub const PREFIX: &str = "hgl-ai cap";
 /// Exit status of a tree stopped with TERM (128 + 15).
@@ -1127,7 +1129,7 @@ impl CapCommand {
         let hard_deadline = self.spec.time.map(|time| HardDeadline {
             elapsed: time,
             started,
-            monotonic: monotonic_time().and_then(|start| start.checked_add(time)),
+            monotonic: host_monotonic().and_then(|start| start.checked_add(time)),
         });
         let pgid = self.group.then(|| child.id());
         Ok(CapChild {
@@ -1166,7 +1168,7 @@ struct HardDeadline {
 impl HardDeadline {
     fn expired(self, now: Instant) -> bool {
         if let Some(deadline) = self.monotonic
-            && let Some(current) = monotonic_time()
+            && let Some(current) = host_monotonic()
         {
             return current >= deadline;
         }
@@ -1176,25 +1178,6 @@ impl HardDeadline {
     fn as_millis(self) -> Option<u64> {
         self.monotonic?.as_millis().try_into().ok()
     }
-}
-
-fn monotonic_time() -> Option<Duration> {
-    #[cfg(target_os = "linux")]
-    let clock = libc::CLOCK_MONOTONIC;
-    #[cfg(target_os = "macos")]
-    let clock = libc::CLOCK_UPTIME_RAW;
-    let mut start = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: start is writable and the host supports this clock.
-    if unsafe { libc::clock_gettime(clock, &mut start) } != 0 {
-        return None;
-    }
-    Some(Duration::new(
-        start.tv_sec.try_into().ok()?,
-        start.tv_nsec.try_into().ok()?,
-    ))
 }
 
 fn limit_address_space(bytes: u64) -> io::Result<()> {
