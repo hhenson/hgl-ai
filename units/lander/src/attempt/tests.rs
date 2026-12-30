@@ -244,13 +244,17 @@ fn a_scoped_mark_without_its_scope_or_a_bound_is_refused() {
             }
         }
     }
-    // Each bound is of the stream that has its subject, and of one work record.
+    // The evidence counts only on its own stream, and work only by its exact key.
     for good in [&single, &units] {
         for (subject, field, value) in [
             ("evt.bridge.turn", "stream", "OTHER"),
             ("evt.bridge.turn", "stream", "KV_doc_rules"),
             ("$KV.doc_rules.rules", "stream", "EVT"),
             ("$KV.doc_rules.rules", "stream", "KV_doc_lander"),
+            ("$KV.doc_owner.thread.", "stream", "KV_doc_forge"),
+            ("$KV.doc_forge.risk.", "stream", "KV_doc_owner"),
+            ("$KV.doc_builder.build.", "stream", "KV_doc_tester"),
+            ("$KV.doc_tester.run.", "stream", "KV_doc_builder"),
             (
                 "$KV.doc_builder.build.",
                 "subject",

@@ -6,7 +6,7 @@
 use super::*;
 use crate::{builds, history, queue};
 use hgl_ai_kit::hub::EVENTS;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub(super) const SINGLE: u64 = 6;
 pub(super) const TRAIN: u64 = 7;
@@ -20,36 +20,11 @@ pub(crate) enum Mode {
     Units,
 }
 
-/// The grants of the receiver (contracts/receiver/hub.toml).
-const STREAMS: &[&str] = include!(concat!(env!("OUT_DIR"), "/streams.rs"));
-const WORK: [&str; 2] = ["$KV.doc_builder.build.", "$KV.doc_tester.run."];
-
-/// Whether the receiver takes a bound on this subject of this stream. It is
-/// `validate_bounds` of `units/forge` for one bound, until the kit has it (#7152).
-fn fits(b: &Bound) -> bool {
-    if !STREAMS.contains(&b.stream.as_str()) {
-        return false;
-    }
-    let mut tokens = b.subject.split('.').peekable();
-    while let Some(token) = tokens.next() {
-        let wild = token == "*" || token == ">" && tokens.peek().is_none();
-        if token.is_empty()
-            || token.contains(char::is_whitespace)
-            || !wild && token.contains(['*', '>', '\0'])
-        {
-            return false;
-        }
-    }
-    if b.stream == EVENTS {
-        return b.subject.starts_with("evt.")
-            && !b.subject.starts_with("evt.receiver.")
-            && !b.subject.contains(['*', '>']);
-    }
-    let bucket = b.stream.strip_prefix("KV_doc_");
-    bucket.is_some_and(|bucket| {
-        bucket != "receiver" && b.subject.starts_with(&format!("$KV.doc_{bucket}."))
-    })
-}
+/// The work behind a gate, each stream with the start of its keys.
+const WORK: [(&str, &str); 2] = [
+    ("KV_doc_builder", "$KV.doc_builder.build."),
+    ("KV_doc_tester", "$KV.doc_tester.run."),
+];
 
 /// The receiver refuses a train that names the scope of a single landing, and
 /// a member of another repository. The typed mark has no place for either.
@@ -70,52 +45,63 @@ pub(super) fn check_names(land: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The evidence that v6 and v7 need, each on its own stream. What else a mark
+/// may bind is for the receiver alone, which took each mark that is recovered.
 pub(super) fn check(repo: &str, hub: &[Bound], prs: impl Iterator<Item = u64>) -> Result<()> {
     let token = queue::token(repo)?;
     let mut streams = BTreeMap::new();
-    let mut subjects = BTreeSet::new();
+    let mut bounds = BTreeMap::new();
     for b in hub {
-        ensure!(fits(b), "a scoped bound on {} of {}", b.subject, b.stream);
         ensure!(
             *streams.entry(&b.stream).or_insert(b.created) == b.created,
             "scoped evidence from two creations of {}",
             b.stream
         );
         ensure!(
-            subjects.insert(b.subject.as_str()),
+            bounds
+                .insert(b.subject.as_str(), b.stream.as_str())
+                .is_none(),
             "repeated scoped bound on {}",
             b.subject
         );
     }
-    let need = |subject: &str| -> Result<()> {
+    let need = |stream: &str, subject: &str| -> Result<()> {
         ensure!(
-            subjects.contains(subject),
-            "missing scoped bound on {subject}"
+            bounds.get(subject).is_some_and(|found| *found == stream),
+            "missing scoped bound on {subject} of {stream}"
         );
         Ok(())
     };
     for kind in history::kinds(false, false) {
-        need(kind)?;
+        need(EVENTS, kind)?;
     }
-    need("$KV.doc_rules.rules")?;
-    need("$KV.doc_owner.thread.>")?;
+    need("KV_doc_rules", "$KV.doc_rules.rules")?;
+    need("KV_doc_owner", "$KV.doc_owner.thread.>")?;
     for pr in prs {
-        need(&format!("$KV.doc_forge.risk.{token}.{pr}"))?;
+        need("KV_doc_forge", &format!("$KV.doc_forge.risk.{token}.{pr}"))?;
     }
     // The designer's read rests on all three or on none.
-    if subjects.contains("evt.roles.done") || subjects.contains("evt.coordinator.decision") {
+    if ["evt.roles.done", "evt.coordinator.decision"]
+        .iter()
+        .any(|kind| bounds.contains_key(kind))
+    {
         for kind in history::kinds(true, false) {
-            need(kind)?;
+            need(EVENTS, kind)?;
         }
     }
     // Only an exact key names the work that the gate rests on.
-    for records in WORK {
-        let mut ids = subjects.iter().filter_map(|s| s.strip_prefix(records));
-        let first = ids.next().context("missing scoped work revision")?;
-        ensure!(
-            builds::valid_id(first) && ids.all(builds::valid_id),
-            "a scoped work revision without its key"
-        );
+    for (stream, records) in WORK {
+        let mut found = false;
+        for (subject, of) in &bounds {
+            if let Some(id) = subject.strip_prefix(records) {
+                ensure!(
+                    *of == stream && builds::valid_id(id),
+                    "a scoped work revision without its key"
+                );
+                found = true;
+            }
+        }
+        ensure!(found, "missing scoped work revision");
     }
     Ok(())
 }
