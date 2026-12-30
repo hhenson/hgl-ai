@@ -62,7 +62,8 @@ The settings have one `[[forge.ready]]` row for the repository and a gate row fo
 gate. They are written before the programs start. No other program starts again. One
 that ends fails the test; the adaptor's end is seen as a hang.
 
-It waits on events. `LANDING_GUARD` (default 600) is the number of seconds, from
-before the servers of a run start, after which it is stopped if it hangs. A failed run prints the
+It waits on events. `LANDING_GUARD` (default 780) is the number of seconds for all three
+runs together, after which the one under way is stopped. It is below the 15 minutes of the
+step, so that the logs are still printed. A failed run prints the
 programs' logs. A hung one prints also their health and the mark, or which server is
 not up yet.

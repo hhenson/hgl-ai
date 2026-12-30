@@ -266,15 +266,17 @@ async fn the_lander_and_the_receiver_land_tasks_by_each_kind_of_mark() {
     if pack().is_none() {
         return release::run().await;
     }
+    let guard = std::env::var("LANDING_GUARD").map_or(780, |s| s.parse().unwrap());
+    let (guard, started) = (Duration::from_secs(guard), tokio::time::Instant::now());
     for marks in [Marks::Strict, Marks::Units, Marks::Repository] {
         eprintln!("=== {marks:?}");
-        guarded(marks).await;
+        guarded(marks, guard.saturating_sub(started.elapsed())).await;
     }
 }
 
-/// One run, with a directory and servers of its own.
-async fn guarded(marks: Marks) {
-    let guard = std::env::var("LANDING_GUARD").map_or(600, |s| s.parse().unwrap());
+/// One run, with a directory and servers of its own. `left`: what the earlier runs left
+/// of the guard, which is one for all, as the step has one time limit.
+async fn guarded(marks: Marks, left: Duration) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut logs = Logs(root.into(), false);
@@ -283,7 +285,7 @@ async fn guarded(marks: Marks) {
     // Only a hang guard, over the start of the servers too: nothing depends on a time.
     // The programs live in `landing`, so they still answer here.
     tokio::select! {
-        () = tokio::time::sleep(Duration::from_secs(guard)) => {
+        () = tokio::time::sleep(left) => {
             match operator.get() {
                 Some(operator) => {
                     health(operator, "lander").await;
@@ -295,7 +297,7 @@ async fn guarded(marks: Marks) {
                 Some(forge) => eprintln!("--- the mark is at {:?}", forge_ref(forge, MARK).await),
                 None => eprintln!("--- Forgejo is not ready"),
             }
-            panic!("{marks:?}: not over in {guard} s");
+            panic!("{marks:?}: not over in the {left:?} left to it");
         }
         () = &mut landing => logs.1 = true,
     }
