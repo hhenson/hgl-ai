@@ -110,6 +110,7 @@ struct PendingReady {
     task: Task,
     place: u64,
     numbered: bool,
+    since: String,
     seat: Option<String>,
     legacy: Option<String>,
 }
@@ -120,6 +121,7 @@ impl PendingReady {
             task,
             place: e.msg.place.seq,
             numbered: e.pr().is_some(),
+            since: e.at.clone(),
             seat: e.seat_parts().map(|parts| fleet::address(&parts)),
             legacy: e.msg.env.seat.clone(),
         }
