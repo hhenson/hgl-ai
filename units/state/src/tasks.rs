@@ -1220,7 +1220,8 @@ impl Work {
                     }
                     "cleared" => {
                         self.end(&seat);
-                        self.waiting.remove(&Wait::Bound(note_address(&b["seat"])));
+                        self.reviews.remove(&inbox);
+                        self.waiting.remove(&Wait::Bound(inbox));
                         self.clear_allowance(&seat);
                         self.end_turns_of(&seat);
                     }
@@ -2021,7 +2022,7 @@ fn landed_line(stamp: &str, repo: &str, pr: u64, merge: &str) -> String {
 mod tests {
     use super::*;
     #[test]
-    fn landing_with_review_open_keeps_both_waits() {
+    fn landing_tracks_review_across_seat_clear_and_reassignment() {
         let review_since = "20261229T120000Z";
         let landing_since = "20261229T120100Z";
         let mut work = Work {
@@ -2036,7 +2037,6 @@ mod tests {
         .unwrap();
         start["body"]["role"] = json!("reviewer");
         start["body"]["seat"]["role"] = json!("review");
-        let seat = start["body"]["seat"].clone();
         let msg =
             Message::decode(&serde_json::to_vec(&start).unwrap(), Place::new("EVT", 1)).unwrap();
         let event = Event::new(&msg, landing_since.into());
@@ -2059,16 +2059,59 @@ mod tests {
             ])
         );
 
+        let mut cleared: Value = serde_json::from_str(include_str!(
+            "../../../contracts/bridge/evt.bridge.seat.v1.examples/ok/cleared-pending.json"
+        ))
+        .unwrap();
+        cleared["body"]["seat"] = start["body"]["seat"].clone();
+        let msg =
+            Message::decode(&serde_json::to_vec(&cleared).unwrap(), Place::new("EVT", 2)).unwrap();
+        work.read(
+            &task,
+            &Event::new(&msg, landing_since.into()),
+            &fleet,
+            true,
+            &table,
+        );
+        work.publish_waits(false);
+        let landing = json!({"on":"landing","since":landing_since});
+        assert_eq!(work.row["open_waits"], json!([landing]));
+
+        let replacement_since = "20261229T120200Z";
+        start["body"]["seat"]["role"] = json!("review-final");
+        start["body"]["id"] = json!("replacement");
+        let seat = &start["body"]["seat"];
+        work.wait(
+            Wait::Bound(note_address(seat)),
+            "review",
+            "",
+            replacement_since,
+        );
+        let msg =
+            Message::decode(&serde_json::to_vec(&start).unwrap(), Place::new("EVT", 3)).unwrap();
+        work.turn(
+            &task,
+            &Event::new(&msg, replacement_since.into()),
+            true,
+            &fleet,
+            &table,
+        );
+        work.publish_waits(false);
+        assert_eq!(
+            work.row["open_waits"],
+            json!([landing, {"on":"review","since":replacement_since}])
+        );
+
         let mut receipt: Value = serde_json::from_str(include_str!(
             "../../../contracts/roles/evt.roles.receipt.v2.examples/ok/v3-review-final-of-x.json"
         ))
         .unwrap();
-        receipt["body"]["reviewer"] = seat;
+        receipt["body"]["reviewer"] = seat.clone();
         let msg =
-            Message::decode(&serde_json::to_vec(&receipt).unwrap(), Place::new("EVT", 2)).unwrap();
+            Message::decode(&serde_json::to_vec(&receipt).unwrap(), Place::new("EVT", 4)).unwrap();
         work.read(
             &task,
-            &Event::new(&msg, landing_since.into()),
+            &Event::new(&msg, replacement_since.into()),
             &fleet,
             true,
             &table,
