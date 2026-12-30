@@ -1,0 +1,49 @@
+{
+  "v": 1,
+  "id": "20261218-164510-a70106",
+  "repo": "demo",
+  "head": "081758b904176822cd468d609fe391b124fd07d3",
+  "base_sha": "dd89230b3cad6c215c3fa63ace259db25906413a",
+  "tree": "1a2b3c4d1a2b3c4d1a2b3c4d1a2b3c4d1a2b3c4d",
+  "host": "test-a",
+  "platform": "linux",
+  "arch": "x86_64",
+  "executor": "local",
+  "recipe_rev": 7,
+  "started_at": "20261218T164510Z",
+  "ended_at": "20261218T164530Z",
+  "wall_ms": 20000,
+  "log_dir": "",
+  "steps": [
+    {
+      "name": "contract",
+      "status": "pass"
+    },
+    {
+      "name": "crate-lists",
+      "status": "pass"
+    }
+  ],
+  "tests": {
+    "passed": 2,
+    "failed": 0,
+    "skipped": 0
+  },
+  "status": "pass",
+  "build": "20261218-164114-a70105",
+  "builder": "lab1",
+  "full": true,
+  "kind": "release",
+  "purpose": "gate",
+  "unit": "builder",
+  "asked": {
+    "event": {
+      "kind": "evt.builder.built",
+      "id": "gate-compiled-kept",
+      "build": "20261218-164114-a70105",
+      "purpose": "gate",
+      "worktree_trigger": "full",
+      "unit": "builder"
+    }
+  }
+}

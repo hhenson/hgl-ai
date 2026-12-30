@@ -1,0 +1,9 @@
+{
+  "id": "gate-pack_expired",
+  "state": "refused",
+  "reason": "The reservation deadline has passed.",
+  "value": {
+    "build": "20261218-164114-a70105",
+    "kind": "pack_expired"
+  }
+}
