@@ -5,7 +5,7 @@
 use crate::{
     ATTEMPTS, RULES, edit, flow,
     runbook::{key_revision, revision_key},
-    schema, validate,
+    schema, validate, waiver,
 };
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
@@ -172,7 +172,12 @@ pub(crate) fn receipt(id: &str) -> String {
 // none of its room, and whoever finishes a plan works out the same ones.
 fn answer(state: &str, rev: Revision, document: &Value, keys: &Value) -> Value {
     let mut result = json!({"state":state,"revision":rev});
-    let warnings = validate::warnings(document, keys);
+    let mut warnings = validate::warnings(document, keys);
+    warnings.extend(
+        validate::rows(keys)
+            .filter_map(Value::as_str)
+            .filter_map(|key| waiver::consequence(document, key)),
+    );
     if !warnings.is_empty() {
         result["warnings"] = json!(warnings);
     }
@@ -385,7 +390,8 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                 check_archive(base.0, &old, archive.as_ref())?;
             }
         }
-        let mut stamp = utc_stamp(h.clock().now());
+        let now = h.clock().now();
+        let mut stamp = utc_stamp(now);
         let planned = match input {
             Input::Initialize => {
                 if base.0 != 0 {
@@ -465,14 +471,23 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                                     .retain(|key| key != "flow");
                             }
                         }
-                        Ok((doc, event))
+                        if m.body.get("revert").is_some() {
+                            waiver::prune(&mut doc, now);
+                        }
+                        let key = m.body["key"].as_str().unwrap_or_default();
+                        let checked = if key.starts_with("waivers.") || key.is_empty() {
+                            waiver::attribute(&old, &mut doc, &event, base.0, &stamp, now)
+                        } else {
+                            Ok(())
+                        };
+                        checked.map(|()| (doc, event))
                     }
                     Err(e) if passing(&e) => return Err(e),
                     plan => plan,
                 };
                 // Check owner fields before recording even a stale result.
                 if let Ok((next, _)) = &plan
-                    && let Err(err) = edit::authorize_change(m, &old, next)
+                    && let Err(err) = edit::authorize_change(m, &old, next, now)
                 {
                     break 'edit Err(err);
                 }
@@ -503,7 +518,14 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
             }
         };
         let prepared = async {
-            let (document, mut event) = planned?;
+            let (mut document, mut event) = planned?;
+            let expired = waiver::prune(&mut document, now);
+            if expired || event["verb"] == "revert" && old["waivers"] != document["waivers"] {
+                let keys = event["keys"].as_array_mut().unwrap();
+                if !keys.iter().any(|key| key == "waivers") {
+                    keys.push(json!("waivers"));
+                }
+            }
             if matches!(input, Input::Initialize) && event.get("reverted_to").is_some() {
                 // Restoring committed state neither enrolls accounts nor activates rules.
                 validate::typed(&document)?;

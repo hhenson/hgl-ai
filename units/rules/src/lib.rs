@@ -17,6 +17,7 @@ mod store;
 pub mod usage_dispatch;
 mod validate;
 mod view;
+mod waiver;
 mod ways;
 
 use hgl_ai_kit::{
