@@ -1,6 +1,7 @@
 //! The build record is the reservation. The final CAS publishes the proof and the
 //! byte charge together. Reconstruct charges from the hub, including after restart.
 use super::*;
+use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 
 fn live(r: &Value, now: &str) -> bool {
@@ -19,16 +20,49 @@ fn expire(r: &mut Value, now: &str) {
     }
 }
 
-fn size(dir: &Path) -> Result<u64> {
+async fn pinned(h: &dyn Hub, r: &Value) -> Result<bool> {
+    let Some(id) = r["gate"]["run"].as_str() else {
+        return Ok(false);
+    };
+    let Some(doc) = h.doc_get(&format!("doc.tester.run.{id}")).await? else {
+        return Ok(true);
+    };
+    let run = &doc.value;
+    Ok(!(run["id"] == id
+        && run["build"] == r["id"]
+        && run["purpose"] == "gate"
+        && run["asked"]["event"]["id"] == r["gate"]["event"]
+        && matches!(
+            run["status"].as_str(),
+            Some("pass" | "fail" | "stopped" | "not-run")
+        )))
+}
+
+fn size(dir: &Path, hash: &mut Sha256) -> Result<u64> {
     let mut total = 0u64;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+    ensure!(dir.symlink_metadata()?.is_dir(), "invalid pack directory");
+    let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    hash.update(entries.len().to_be_bytes());
+    for entry in entries {
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        hash.update(bytes.len().to_be_bytes());
+        hash.update(bytes);
         let kind = entry.file_type()?;
         let bytes = if kind.is_dir() {
-            size(&entry.path())?
+            hash.update([0]);
+            size(&entry.path(), hash)?
         } else {
             ensure!(kind.is_file(), "unexpected pack entry");
-            entry.metadata()?.len()
+            hash.update([1]);
+            let len = entry.metadata()?.len();
+            hash.update(len.to_be_bytes());
+            ensure!(
+                std::io::copy(&mut fs::File::open(entry.path())?, hash)? == len,
+                "pack changed"
+            );
+            len
         };
         total = total.checked_add(bytes).context("pack too large")?;
     }
@@ -200,7 +234,7 @@ impl Worker {
         Ok(true)
     }
 
-    async fn verify_pack(&self, h: &dyn Hub, r: &Value) -> Result<u64> {
+    pub(super) async fn verify_pack(&self, h: &dyn Hub, r: &Value) -> Result<(u64, String)> {
         let producer = work(r).to_owned();
         crate::build::check_build_id(&producer)?;
         let dir = self.lane.cfg.root.join("artifacts").join(&producer);
@@ -210,7 +244,8 @@ impl Worker {
             get(h, &producer).await?.value
         };
         tokio::task::spawn_blocking(move || {
-            let bytes = size(&dir)?;
+            let mut hash = Sha256::new();
+            let bytes = size(&dir, &mut hash)?;
             let artifacts = inventory["steps"]
                 .as_array()
                 .context("missing pack inventory")?
@@ -240,7 +275,11 @@ impl Worker {
             if let Some(expected) = inventory["pack_bytes"].as_u64() {
                 ensure!(bytes == expected, "changed pack size");
             }
-            Ok(bytes)
+            let digest = hex::encode(hash.finalize());
+            if let Some(expected) = inventory["pack_digest"].as_str() {
+                ensure!(digest == expected, "changed pack contents");
+            }
+            Ok((bytes, digest))
         })
         .await?
     }
@@ -257,8 +296,8 @@ impl Worker {
         for doc in rows.values() {
             let other = &doc.value;
             if other["host"] == self.lane.cfg.host
-                && live(other, &now)
                 && other["proof"] == "compiled"
+                && (live(other, &now) || pinned(h, other).await?)
             {
                 held.insert(
                     work(other),
@@ -294,6 +333,24 @@ impl Worker {
                     .any(|s| s["name"] == name && s["status"] == "pass")
             })
         };
+        let completed = |name: &str| {
+            passed(name)
+                || r["gate_plan"]["build"].as_array().is_some_and(|expected| {
+                    expected.iter().any(|e| {
+                        e["name"] == name
+                            && e["status"] == "skipped"
+                            && e["trigger_skip"].is_string()
+                            && r["steps"].as_array().is_some_and(|steps| {
+                                steps.iter().any(|s| {
+                                    s["name"] == name
+                                        && s["status"] == "skipped"
+                                        && s["trigger_skip"] == e["trigger_skip"]
+                                        && s["left_for"].is_null()
+                                })
+                            })
+                    })
+                })
+        };
         let mut quick = r["compile_only"]["quick_steps"]
             .as_array()
             .into_iter()
@@ -302,9 +359,11 @@ impl Worker {
             || !r["base_sha"].is_string()
             || !r["without"].is_null()
             || !passed("pack")
-            || r["planned"]
-                .as_array()
-                .is_some_and(|steps| steps.iter().any(|name| !name.as_str().is_some_and(passed)))
+            || r["planned"].as_array().is_some_and(|steps| {
+                steps
+                    .iter()
+                    .any(|name| !name.as_str().is_some_and(completed))
+            })
             || !quick.all(|name| name.as_str().is_some_and(passed))
         {
             r["status"] = "fail".into();
@@ -312,7 +371,7 @@ impl Worker {
             return self.save(h, d).await;
         }
         let _guard = self.pack_changes.lock().await;
-        let bytes = match self.verify_pack(h, &d.value).await {
+        let (bytes, digest) = match self.verify_pack(h, &d.value).await {
             Ok(bytes) => bytes,
             Err(error) if error.is::<HubError>() => return Err(error),
             Err(error) => {
@@ -322,6 +381,7 @@ impl Worker {
             }
         };
         if d.value["compile_only"]["keep"].is_object() {
+            d.value["pack_digest"] = digest.into();
             self.merge_end(h, d).await?;
             self.inherit_end(h, &mut d.value).await?;
             if d.value["reservation_ended"].is_null()
@@ -390,8 +450,12 @@ impl Worker {
         let mut aliases = BTreeSet::new();
         for doc in rows.values() {
             let r = &doc.value;
-            if r["host"] == self.lane.cfg.host && r["proof"] == "compiled" && work(r) == id {
+            if r["host"] == self.lane.cfg.host
+                && r["proof"] == "compiled"
+                && (work(r) == id || r["id"] == id)
+            {
                 if live(r, &now)
+                    || pinned(h, r).await?
                     || r["transfer_until"]
                         .as_i64()
                         .is_some_and(|end| end > h.clock().now().timestamp_millis())

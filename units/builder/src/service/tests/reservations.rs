@@ -526,3 +526,261 @@ fn only_ordinary_gates_hand_off_release_tests() {
         None
     );
 }
+
+const TESTS: &str = "repo='demo'\n[[step]]\nname='suite'\nrun='true'\n[[step]]\nname='night'\nrun='true'\non=['nightly']\n[[step]]\nname='train'\nrun='true'\non=['train']\n";
+
+async fn kept(w: &Worker, h: &dyn Hub) -> Message {
+    let mut d = prepared(w, h, FIRST, FIRST).await;
+    std::fs::write(file(w, FIRST), TESTS).unwrap();
+    let r = &mut d.value;
+    let head = "a".repeat(40);
+    let about = json!({"repo":"demo","pr":42,"head":head});
+    r["head"] = head.clone().into();
+    r["recipe_rev"] = 41.into();
+    r["steps"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"name":"compile","status":"pass"}));
+    r["gate_plan"] = json!({"build":[{"name":"compile","status":"pass"},{"name":"pack","status":"pass"}],"tests":null,"tree":r["tree"],"base":r["base_sha"],"recipe_rev":41});
+    let now = utc_stamp(h.clock().now());
+    let until = utc_stamp(h.clock().now() + chrono::Duration::minutes(5));
+    r["asked"] = json!({"request":{"env":{"id":"compile-demo","sender":"lander","v":3,"kind":"req.builder.run","time":now,"about":about,"until":until,"reply":"_INBOX.lander.keep"},
+        "body":{"id":FIRST,"repo":"demo","head":head,"issue":42,"base":r["base_sha"],"full":true,"purpose":"gate","unit":"demo","platform":"linux","arch":"x86_64","requester":"lander","compile_only":r["compile_only"]}}});
+    let m = json!({"env":{"id":"gate-demo","sender":"lander","v":1,"kind":"req.builder.gate","host":"host-a","time":now,"until":until,"reply":"_INBOX.lander.gate","about":about},
+        "body":{"build":FIRST,"unit":"demo","tree":r["tree"],"base_sha":r["base_sha"],"stack":FIRST,"platform":"linux","arch":"x86_64","recipe_rev":41,"test_rev":crate::digest(TESTS.as_bytes()),"plan":[{"name":"suite"},{"name":"train"}]}});
+    w.store_result(h, &mut d).await.unwrap();
+    publish(h, &d.value, &w.lane).await.unwrap();
+    Message::decode(m.to_string().as_bytes(), hgl_ai_kit::Place::new("REQ", 2)).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn gate_once_even_before_claim_and_after_release_restart_and_pruning() {
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path()).await;
+    let mut m = kept(&w, h.as_ref()).await;
+    let (a, b) = tokio::join!(w.request(h.clone(), &m), w.request(h.clone(), &m));
+    let a = a.unwrap();
+    assert_eq!(a.state, hgl_ai_kit::State::Accepted, "{a:?}");
+    assert_eq!(a.value, b.unwrap().value);
+    let run = a.value.unwrap()["id"].clone();
+    let r = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(r["gate"]["request"], m.to_json());
+    assert_eq!(r["gate"]["run"], run);
+    let shown = crate::render::status(&r);
+    for part in ["lander", "gate-demo", run.as_str().unwrap()] {
+        assert!(shown.contains(part), "{shown}");
+    }
+    w.end_pack(h.as_ref(), FIRST, Some(FIRST)).await.unwrap();
+    drop(w);
+    let w = worker(root.path()).await;
+    w.mark_gone(h.as_ref(), FIRST, false).await.unwrap();
+    assert!(file(&w, FIRST).exists());
+    let name = format!("doc.tester.run.{}", run.as_str().unwrap());
+    let mut row = json!({"id":run,"build":FIRST,"purpose":"gate","status":"running","asked":{"event":{"id":r["gate"]["event"]}}});
+    memory.rights(&json!({"unit":"tester","identity":"tester"}));
+    let tester = memory.connect("tester");
+    let rev = tester.doc_create(&name, row.clone()).await.unwrap();
+    w.sweep_packs(h.as_ref()).await.unwrap();
+    assert!(file(&w, FIRST).exists());
+    row["status"] = "not-run".into();
+    tester.doc_update(&name, row, rev).await.unwrap();
+    w.sweep_packs(h.as_ref()).await.unwrap();
+    assert!(!file(&w, FIRST).exists());
+    m.env.id = "another-gate".into();
+    assert_eq!(
+        w.request(h.clone(), &m).await.unwrap().value.unwrap()["id"],
+        run
+    );
+    assert_eq!(
+        get(h.as_ref(), FIRST).await.unwrap().value["gate"],
+        r["gate"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn gate_refusals_are_bound_and_survive_restart() {
+    let (memory, clock) = MemoryHub::scripted();
+    let (_, h) = on(memory);
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path()).await;
+    let original = kept(&w, h.as_ref()).await;
+    let mut late = original.clone();
+    late.env.until = Some(h.clock().now());
+    assert!(w.request(h.clone(), &late).await.unwrap().value.is_none());
+    for (key, value, kind) in [
+        ("host", json!("elsewhere"), "wrong_host"),
+        ("build", json!(SECOND), "not_compiled"),
+        ("unit", json!("elsewhere"), "wrong_scope"),
+        ("tree", json!("c".repeat(40)), "wrong_tree"),
+        ("base_sha", json!("b".repeat(40)), "wrong_base"),
+        ("stack", json!(SECOND), "stale_stack"),
+        ("arch", json!("aarch64"), "wrong_platform"),
+        ("plan", json!([]), "wrong_plan"),
+        ("test_rev", json!(9), "wrong_plan"),
+        ("recipe_rev", json!(9), "wrong_plan"),
+    ] {
+        let mut m = original.clone();
+        m.env.id = format!("bad-{key}");
+        if key == "host" {
+            m.env.host = Some("elsewhere".into());
+        } else {
+            m.body[key] = value;
+        }
+        let answer = w.request(h.clone(), &m).await.unwrap();
+        assert_eq!(answer.value.unwrap()["kind"], kind);
+        m.body["stack"] = "changed".into();
+        assert!(w.request(h.clone(), &m).await.unwrap().value.is_none());
+    }
+    for (index, plan) in [
+        json!([{"name":"suite"}]),
+        json!([{"name":"train"},{"name":"suite"}]),
+        json!([{"name":"suite"},{"name":"train"},{"name":"night"}]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut m = original.clone();
+        m.env.id = format!("plan-{index}");
+        m.body["plan"] = plan;
+        assert_eq!(
+            w.request(h.clone(), &m).await.unwrap().value.unwrap()["kind"],
+            "wrong_plan"
+        );
+    }
+    std::fs::remove_file(file(&w, FIRST)).unwrap();
+    let refused = w.request(h.clone(), &original).await.unwrap();
+    assert_eq!(refused.value.as_ref().unwrap()["kind"], "pack_missing");
+    std::fs::write(file(&w, FIRST), TESTS).unwrap();
+    drop(w);
+    let w = worker(root.path()).await;
+    assert_eq!(
+        w.request(h.clone(), &original).await.unwrap().value,
+        refused.value
+    );
+    clock.advance(chrono::Duration::minutes(1));
+    let mut m = original;
+    m.env.id = "expired".into();
+    assert_eq!(
+        w.request(h, &m).await.unwrap().value.unwrap()["kind"],
+        "pack_expired"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn released_first_cannot_be_gated() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path()).await;
+    let m = kept(&w, h.as_ref()).await;
+    w.end_pack(h.as_ref(), FIRST, Some(FIRST)).await.unwrap();
+    assert_eq!(
+        w.request(h, &m).await.unwrap().value.unwrap()["kind"],
+        "stale_stack"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_builtin_cannot_prove_compilation() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path()).await;
+    let mut d = prepared(&w, h.as_ref(), FIRST, FIRST).await;
+    d.value["compile_only"]["quick_steps"] = json!(["checks-change"]);
+    d.value["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"checks-change","status":"fail"}));
+    w.store_result(h.as_ref(), &mut d).await.unwrap();
+    assert_eq!(d.value["status"], "fail");
+    assert!(d.value["proof"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadline_during_admission_and_release_waiting_on_the_pack() {
+    let (memory, clock) = MemoryHub::scripted();
+    let (memory, h) = on(memory);
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path()).await;
+    let ask = kept(&w, h.as_ref()).await;
+    let barrier = memory.gate(&format!("get:{}", key(FIRST)));
+    let admit = w.request(h.clone(), &ask);
+    let expire = async {
+        barrier.reached().await;
+        let release = w.end_pack(h.as_ref(), FIRST, Some(FIRST));
+        tokio::pin!(release);
+        assert!(release.as_mut().now_or_never().is_none());
+        clock.advance(chrono::Duration::minutes(1));
+        barrier.open();
+        release.await.unwrap();
+    };
+    let (answer, ()) = tokio::join!(admit, expire);
+    assert_eq!(answer.unwrap().value.unwrap()["kind"], "pack_expired");
+    let r = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert!(r["gate"].is_null());
+    assert_eq!(r["reservation_ended"]["reason"], "deadline");
+}
+
+#[tokio::test(start_paused = true)]
+async fn packed_bytes_and_build_rows_must_still_match() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path()).await;
+    let mut m = kept(&w, h.as_ref()).await;
+    std::fs::write(file(&w, FIRST), TESTS.replace("suite", "other")).unwrap();
+    assert_eq!(
+        w.request(h.clone(), &m).await.unwrap().value.unwrap()["kind"],
+        "pack_missing"
+    );
+    std::fs::write(file(&w, FIRST), TESTS).unwrap();
+    m.env.id = "missing-result".into();
+    let mut d = get(h.as_ref(), FIRST).await.unwrap();
+    d.value["steps"].as_array_mut().unwrap().remove(0);
+    h.doc_update(&d.name, d.value, d.revision).await.unwrap();
+    assert_eq!(
+        w.request(h.clone(), &m).await.unwrap().value.unwrap()["kind"],
+        "wrong_plan"
+    );
+    assert!(get(h.as_ref(), FIRST).await.unwrap().value["gate"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn gate_of_reused_compile_checks_and_pins_the_producer() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path()).await;
+    let mut m = kept(&w, h.as_ref()).await;
+    let source = get(h.as_ref(), FIRST).await.unwrap();
+    let mut alias = prepared(&w, h.as_ref(), SECOND, FIRST).await;
+    let reused = alias.value["reused"].clone();
+    alias.value = source.value.clone();
+    alias.value.as_object_mut().unwrap().remove("published");
+    alias.value["reused"] = reused;
+    alias.value["id"] = SECOND.into();
+    alias.value["asked"]["request"]["env"]["id"] = "another-compile".into();
+    alias.value["asked"]["request"]["body"]["id"] = SECOND.into();
+    w.store_result(h.as_ref(), &mut alias).await.unwrap();
+    publish(h.as_ref(), &alias.value, &w.lane).await.unwrap();
+    m.body["build"] = SECOND.into();
+    w.end_pack(h.as_ref(), FIRST, Some(FIRST)).await.unwrap();
+    let mut d = get(h.as_ref(), FIRST).await.unwrap();
+    d.value["tree"] = "b".repeat(40).into();
+    let rev = h
+        .doc_update(&d.name, d.value.clone(), d.revision)
+        .await
+        .unwrap();
+    assert_eq!(
+        w.request(h.clone(), &m).await.unwrap().value.unwrap()["kind"],
+        "wrong_tree"
+    );
+    d.value["tree"] = source.value["tree"].clone();
+    h.doc_update(&d.name, d.value, rev).await.unwrap();
+    m.env.id = "gate-alias".into();
+    assert_eq!(
+        w.request(h.clone(), &m).await.unwrap().state,
+        hgl_ai_kit::State::Accepted
+    );
+    w.end_pack(h.as_ref(), SECOND, Some(FIRST)).await.unwrap();
+    w.mark_gone(h.as_ref(), FIRST, false).await.unwrap();
+    assert!(file(&w, FIRST).exists());
+}

@@ -61,12 +61,15 @@ pub(super) fn pin_packers(
     unit: &str,
     recipe: &mut Recipe,
     platform: Platform,
+    whole: Option<&whole::Whole>,
 ) -> Result<&'static [&'static str]> {
     let mut archived: &[&str] = &[];
-    let mut packers = recipe
-        .steps
-        .iter_mut()
-        .filter(|step| step.run_for(platform) == Some("sh pack.sh"));
+    let mut packers = recipe.steps.iter_mut().filter(|step| {
+        step.run_for(platform) == Some("sh pack.sh")
+            && !whole
+                .and_then(|w| w.steps.get(&step.name))
+                .is_some_and(|p| p.is_skipped())
+    });
     if let Some(step) = packers.next() {
         ensure!(packers.next().is_none(), "ambiguous pack scripts");
         ensure!(
@@ -103,7 +106,30 @@ pub(super) fn pin_packers(
     Ok(archived)
 }
 
+pub(crate) fn requested(b: &Value, name: &str) -> bool {
+    b["compile_only"]["quick_steps"]
+        .as_array()
+        .is_some_and(|steps| steps.iter().any(|n| n == name))
+}
+
+pub(super) fn add_quick_checks(recipe: &mut Recipe, b: &Value, main: &str) -> Result<()> {
+    add_checks(recipe, "gate", main)?;
+    recipe
+        .steps
+        .retain(|s| !reserved_check(s) || requested(b, &s.name));
+    Ok(())
+}
+
 pub(crate) fn select(recipe: &mut Recipe, b: &Value, platform: Platform) -> Result<()> {
+    select_for(recipe, b, platform, None)
+}
+
+pub(super) fn select_for(
+    recipe: &mut Recipe,
+    b: &Value,
+    platform: Platform,
+    whole: Option<&whole::Whole>,
+) -> Result<()> {
     ensure!(
         !recipe
             .resources
@@ -111,18 +137,39 @@ pub(crate) fn select(recipe: &mut Recipe, b: &Value, platform: Platform) -> Resu
             .any(|r| r.platforms.contains(&platform)),
         "compile-only resource command has not been reviewed"
     );
-    let quick: Vec<String> = serde_json::from_value(
+    let mut quick: Vec<String> = serde_json::from_value(
         b["compile_only"]
             .get("quick_steps")
             .cloned()
             .unwrap_or_else(|| json!([])),
     )?;
+    if b["repo"] == crate::unit::HOME {
+        quick.retain(|name| {
+            !generated_checks("gate").any(|check| name.strip_prefix("checks-") == Some(check))
+        });
+    }
+    let repository = b["unit"] == crate::unit::REPOSITORY
+        && b["full"] == true
+        && b["compile_only"]["keep"].is_object();
+    // The release cut is known only at checkout. Placement must allow either trigger.
+    let skipped = |s: &crate::Step| {
+        whole.and_then(|w| w.steps.get(&s.name)).map_or_else(
+            || {
+                s.trigger_skip_for(&request::trigger(b), "gate".into())
+                    .is_some()
+                    && !(repository
+                        && s.trigger_skip_for(&crate::build::Trigger::Nightly, "gate".into())
+                            .is_none())
+            },
+            |plan| plan.is_skipped(),
+        )
+    };
     recipe.plan(platform, Some(&quick)).map_err(InvalidSteps)?;
     let mut names = BTreeSet::new();
-    let trigger = request::trigger(b);
+
     let mut suites = false;
     for s in &recipe.steps {
-        if !s.applies(platform) || s.trigger_skip_for(&trigger, "gate".into()).is_some() {
+        if !s.applies(platform) || skipped(s) {
             continue;
         }
         let cmd = s.run_for(platform).unwrap_or_default();
@@ -139,6 +186,13 @@ pub(crate) fn select(recipe: &mut Recipe, b: &Value, platform: Platform) -> Resu
         }
     }
     ensure!(suites, "no test executable producer");
+    // The reviewed repository guards run the checks CLI, including the
+    // structure guard's base setup. Match the entire command, never a prefix.
+    let guards = if repository && b["repo"] == crate::unit::HOME {
+        Some(Recipe::parse(include_str!("../../../../recipe.toml"))?)
+    } else {
+        None
+    };
     names.extend(quick);
     loop {
         let count = names.len();
@@ -147,12 +201,19 @@ pub(crate) fn select(recipe: &mut Recipe, b: &Value, platform: Platform) -> Resu
                 continue;
             }
             ensure!(
-                step.applies(platform) && step.trigger_skip_for(&trigger, "gate".into()).is_none(),
+                step.applies(platform) && !skipped(step),
                 "step {} unavailable at gate",
                 step.name
             );
             ensure!(
-                classify(step.run_for(platform).unwrap_or_default()).is_some(),
+                classify(step.run_for(platform).unwrap_or_default()).is_some()
+                    || guards
+                        .as_ref()
+                        .is_some_and(|r| r.steps.iter().any(|guard| matches!(
+                            guard.name.as_str(),
+                            "test-plans" | "layers" | "literals" | "structure"
+                        ) && guard.name == step.name
+                            && guard.run_for(platform) == step.run_for(platform))),
                 "step {} is not a known build command",
                 step.name
             );
@@ -166,6 +227,15 @@ pub(crate) fn select(recipe: &mut Recipe, b: &Value, platform: Platform) -> Resu
             break;
         }
     }
+    if whole.is_some() {
+        names.extend(
+            recipe
+                .steps
+                .iter()
+                .filter(|s| skipped(s))
+                .map(|s| s.name.clone()),
+        );
+    }
     recipe.steps.retain(|s| names.contains(&s.name));
     ensure!(
         recipe.steps.len() == names.len(),
@@ -174,9 +244,65 @@ pub(crate) fn select(recipe: &mut Recipe, b: &Value, platform: Platform) -> Resu
     Ok(())
 }
 
+// Capture the ordinary gate while the checked-out tree and its comparison
+// are available, before compile-only selection can remove a required step.
+pub(super) fn evidence(
+    recipe: &Recipe,
+    whole: Option<&whole::Whole>,
+    checks: bool,
+    b: &Value,
+    tree: &str,
+    rev: u64,
+) -> Value {
+    let mut rows = Vec::new();
+    if checks {
+        rows.extend(
+            generated_checks("gate")
+                .map(|name| json!({"name":format!("checks-{name}"),"status":"pass"})),
+        );
+    }
+    for step in &recipe.steps {
+        let plan = whole.and_then(|w| w.steps.get(&step.name));
+        let skip = match plan {
+            Some(p) => p.trigger_skip,
+            None => step.trigger_skip_for(&request::trigger(b), "gate".into()),
+        };
+        if skip.is_some() && (whole.is_none() || step.name == "pack") {
+            continue;
+        }
+        let mut row =
+            json!({"name":step.name,"status":if skip.is_some() {"skipped"} else {"pass"}});
+        if let Some(reason) = skip {
+            row["trigger_skip"] = json!(reason);
+        }
+        if let Some(selection) = plan.and_then(|p| p.selection) {
+            row["selection"] = json!(selection);
+        }
+        rows.push(row);
+    }
+    if !rows.iter().any(|row| row["name"] == "pack") {
+        rows.push(json!({"name":"pack","status":"pass"}));
+    }
+    json!({"build":rows,"tests":whole.map(|w|&w.test_plan),"tree":tree,"base":b["base"],"recipe_rev":rev})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quick_checks_are_generated_only_for_the_ordinary_judge() {
+        let mut r = Recipe::parse(include_str!("../../../../recipe.toml")).unwrap();
+        let mut b = json!({"purpose":"gate","repo":crate::unit::HOME,"compile_only":{"quick_steps":["checks-change","checks-units"]}});
+        select(&mut r, &b, Platform::Linux).unwrap();
+        add_quick_checks(&mut r, &b, "main").unwrap();
+        assert_eq!(
+            r.steps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["checks-change", "checks-units", "compile"]
+        );
+        b["repo"] = "demo".into();
+        assert!(select(&mut r, &b, Platform::Linux).is_err());
+    }
+
     #[test]
     fn repository_gate_selects_the_checks_library_on_both_hosts() {
         for platform in [Platform::Linux, Platform::Macos] {

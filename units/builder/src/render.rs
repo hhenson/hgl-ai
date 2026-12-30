@@ -897,6 +897,18 @@ fn status_meta(out: &mut String, row: &Value, raw_status: Option<&str>) {
             let _ = writeln!(out, "ended:    {}", clean(reason, 32));
         }
     }
+    if let Some(run) = row["gate"]["run"].as_str() {
+        let request = &row["gate"]["request"];
+        let env = &request["env"];
+        let _ = writeln!(
+            out,
+            "gate:     run {} asked by {} ({})",
+            clean(run, 64),
+            clean(env["sender"].as_str().unwrap_or("-"), 80),
+            clean(env["id"].as_str().unwrap_or("-"), 160)
+        );
+        let _ = writeln!(out, "scope:    {} {}", env["about"], request["body"]);
+    }
     if let Some(reused) = row.get("reused").and_then(Value::as_object) {
         let how = reused
             .get("how")

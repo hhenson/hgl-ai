@@ -388,7 +388,7 @@ impl Worker {
         } = self.placement_data_at(h, b, resolved, installed).await?;
         let trigger = request::trigger(b);
         let steps: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
-        let checks = b["repo"] == "hgl-ai" && b["compile_only"].is_null();
+        let checks = b["repo"] == crate::unit::HOME;
         let mut generated_checks = Vec::new();
         if let Some(recipe) = &mut recipe {
             if b["compile_only"].is_object()
@@ -406,6 +406,9 @@ impl Worker {
             if checks {
                 for check in crate::lane::generated_checks(field(b, "purpose")?) {
                     let name = format!("checks-{check}");
+                    if b["compile_only"].is_object() && !crate::lane::compile::requested(b, &name) {
+                        continue;
+                    }
                     if trigger != crate::build::Trigger::Manual
                         || steps.as_ref().is_none_or(|only| only.contains(&name))
                     {
@@ -767,7 +770,10 @@ impl Worker {
 
     pub(super) async fn route(&self, h: &dyn Hub, m: &Message) -> Result<Option<String>> {
         self.check_identity(h)?;
-        if m.env.kind == "req.builder.release-pack" {
+        if matches!(
+            m.env.kind.as_str(),
+            "req.builder.release-pack" | "req.builder.gate"
+        ) {
             return Ok(m.env.host.clone());
         }
         let id = field(&m.body, "id")?;

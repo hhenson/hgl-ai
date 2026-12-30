@@ -24,6 +24,18 @@ a reservation early with `req.builder.release-pack.v1` addressed to the
 recorded host. Cleanup waits for the last reservation and active reads.
 `build show BUILD` displays the generation, deadline and byte count.
 
+For a full kept compile, name the ordinary gate's runnable extra checks
+in `quick_steps`, including the generated checks where applicable.
+The builder saves the ordinary build plan before filtering. A repository
+compile keeps comparison, path selection and trigger skips. It publishes
+no test plan. The lander sends `req.builder.gate.v1` to the owning host
+with the whole test plan and both revisions. The builder checks the
+published proof and the pack's contents, then commits one run in the
+build record. `build show BUILD` shows its scope and requester. Release
+and expiry end the reservation, but that run pins the producer's pack
+until its matching terminal record. Replaying the same scope returns
+the same run even after cleanup.
+
 A unit is `units/<unit>` of its repository. The unit `repository` is the
 root: a repository without `units/` is that one unit, with `recipe.toml`,
 `tests.toml`, `tests/` and `scripts/` there. Its version is the last commit
