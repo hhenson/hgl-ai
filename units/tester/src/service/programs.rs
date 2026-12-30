@@ -432,13 +432,14 @@ impl Worker {
                         .steps
                         .iter()
                         .filter(|s| s.status != StepStatus::Running)
-                        .filter_map(|s| {
-                            let name = job
-                                .opts
+                        .flat_map(|s| {
+                            job.opts
                                 .program_ids
                                 .as_ref()
-                                .and_then(|ids| ids.get(&s.name))?;
-                            Some((name.clone(), s.status))
+                                .and_then(|ids| ids.get(&s.name))
+                                .into_iter()
+                                .flatten()
+                                .map(move |name| (name.clone(), s.status))
                         })
                         .collect()
                 };

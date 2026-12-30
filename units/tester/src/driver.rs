@@ -112,7 +112,7 @@ impl std::fmt::Debug for FailureSource {
 pub struct Options {
     /// A finding runs each selected step once. Map internal step names
     /// to requested binaries or to identifiers in an opted-in runner.
-    pub(crate) program_ids: Option<BTreeMap<String, String>>,
+    pub(crate) program_ids: Option<BTreeMap<String, Vec<String>>>,
     #[cfg(unix)]
     pub(crate) reuse: Option<crate::lane::reuse::Store>,
     pub(crate) resources: BTreeMap<String, crate::exec::Resource>,

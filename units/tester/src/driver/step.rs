@@ -471,7 +471,7 @@ impl StepContext<'_> {
             .opts
             .program_ids
             .as_ref()
-            .and_then(|ids| ids.get(&step.name))
+            .and_then(|ids| ids.get(&step.name)?.first())
             .filter(|_| step.env.get(test_retry::MODE).is_some_and(|v| v == "1"))
         {
             spec.env
@@ -547,7 +547,7 @@ impl StepContext<'_> {
         if let Some(ids) = &self.opts.program_ids {
             if absent {
                 first.summary.status = StepStatus::NotRun;
-            } else if let Some(id) = ids.get(&step.name)
+            } else if let Some(id) = ids.get(&step.name).and_then(|names| names.first())
                 && step.env.get(test_retry::MODE).is_some_and(|v| v == "1")
             {
                 let log = read_log(&self.log(step));

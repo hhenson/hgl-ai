@@ -190,17 +190,22 @@ impl Lane {
 
 /// Include the transitive prerequisites of a selected step. A dependency
 /// unavailable on this host rules out that program alone.
-fn include(recipe: &Recipe, name: &str, selected: &mut BTreeSet<String>) -> bool {
+fn include(
+    recipe: &Recipe,
+    name: &str,
+    selected: &mut BTreeSet<String>,
+    platform: crate::build::Platform,
+) -> bool {
     if !selected.insert(name.to_owned()) {
         return true;
     }
     let Some(step) = recipe.steps.iter().find(|s| s.name == name) else {
         return false;
     };
-    step.applies(crate::build::Platform::current().unwrap())
+    step.applies(platform)
         && step.on_arch(Some(std::env::consts::ARCH))
         && step.needs().into_iter().all(|need| match need {
-            Need::Step(dep) => include(recipe, &dep, selected),
+            Need::Step(dep) => include(recipe, &dep, selected, platform),
             _ => true,
         })
 }
@@ -209,16 +214,31 @@ pub(super) fn select(
     recipe: &mut Recipe,
     pack: &Path,
     names: &[String],
-    ids: &mut BTreeMap<String, String>,
+    ids: &mut BTreeMap<String, Vec<String>>,
+) -> Result<Vec<String>> {
+    let platform = crate::build::Platform::current().context("unknown tester platform")?;
+    select_for(recipe, pack, names, ids, platform)
+}
+
+fn select_for(
+    recipe: &mut Recipe,
+    pack: &Path,
+    names: &[String],
+    ids: &mut BTreeMap<String, Vec<String>>,
+    platform: crate::build::Platform,
 ) -> Result<Vec<String>> {
     let mut selected = BTreeSet::new();
-    let platform = crate::build::Platform::current().context("unknown tester platform")?;
-    #[cfg(unix)]
-    let binaries = index_programs(recipe, platform)?;
-    #[cfg(windows)]
-    let binaries = windows_programs(recipe);
+    let windows = platform == crate::build::Platform::Windows;
+    let mut binaries = match platform {
+        crate::build::Platform::Windows => windows_programs(recipe),
+        #[cfg(unix)]
+        _ => index_programs(recipe, platform)?,
+        #[cfg(windows)]
+        _ => bail!("unsupported tester platform"),
+    };
     let mut runners = recipe.steps.iter().filter(|s| {
         s.applies(platform)
+            && (!windows || s.run_for(platform).and_then(windows_call).is_some())
             && s.on_arch(Some(std::env::consts::ARCH))
             && s.env
                 .get(driver::test_retry::MODE)
@@ -228,25 +248,27 @@ pub(super) fn select(
     for (i, name) in names.iter().enumerate() {
         // Only an executable or a runner's explicit report identifies a
         // program. A step name is just an edge in the dependency graph.
-        let step = if let Some(matches) = binaries.get(name) {
+        let key = if windows {
+            name.strip_suffix(".exe").unwrap_or(name)
+        } else {
+            name.as_str()
+        };
+        let step = if let Some(matches) = binaries.get(key) {
             let [one] = matches.as_slice() else { continue };
             one.clone()
         } else {
-            let path = format!("tests/{name}");
+            let path = format!("tests/{key}");
             let literal = name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_:.-".contains(&b));
-            let path = if cfg!(windows) && literal && pack.join(format!("{path}.exe")).is_file() {
+            let path = if windows && literal && pack.join(format!("{path}.exe")).is_file() {
                 format!("{path}.exe")
             } else {
                 path
             };
-            let mut entry = if literal && pack.join(&path).is_file() {
-                let run = if cfg!(windows) {
-                    format!("& ./{path}")
-                } else {
-                    path
-                };
+            let raw = literal && pack.join(&path).is_file();
+            let mut entry = if raw {
+                let run = if windows { format!("& ./{path}") } else { path };
                 serde_json::from_value(json!({"name":"entry","run":run}))?
             } else if let Some(suite) = runner.clone() {
                 suite
@@ -259,13 +281,16 @@ pub(super) fn select(
                 suffix += 1;
                 step = format!("program-{i}-{suffix}");
             }
+            if raw && windows {
+                binaries.insert(key.into(), vec![step.clone()]);
+            }
             entry.name.clone_from(&step);
             recipe.steps.push(entry);
             step
         };
         let mut needed = BTreeSet::new();
-        if include(recipe, &step, &mut needed) {
-            ids.insert(step, name.clone());
+        if include(recipe, &step, &mut needed, platform) {
+            ids.entry(step).or_default().push(name.clone());
             selected.extend(needed);
         }
     }
@@ -301,8 +326,8 @@ env = { HGL_AI_RETRY_PROGRAMS = "1" }
     )
     .unwrap();
     assert_eq!(only, ["program-0", "setup", "suite"]);
-    assert_eq!(ids["program-0"], "crate:lists");
-    assert_eq!(ids["suite"], "suite");
+    assert_eq!(ids["program-0"], ["crate:lists"]);
+    assert_eq!(ids["suite"], ["suite"]);
     assert!(!ids.contains_key("setup"));
 }
 
@@ -313,9 +338,26 @@ fn binary_name(path: &Path) -> Option<&str> {
     path.file_name()?.to_str()
 }
 
-// PowerShell's call operator is part of the documented Windows entry
-// point. Leave the command itself intact, including its argument quoting.
-#[cfg(any(windows, test))]
+// Only a single literal invocation has an exit status attributable to
+// the named binary. A quoted PowerShell path requires the call operator.
+fn windows_call(script: &str) -> Option<&str> {
+    static CALL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r#"\A(?:&[ \t]+(?:'([a-zA-Z0-9_./\\ -]+)'|"([a-zA-Z0-9_./\\ -]+)")"#,
+            r#"|(?:&[ \t]+)?([a-zA-Z0-9_./\\-]+))"#,
+            r#"(?:[ \t]+(?:[a-zA-Z0-9_./\\:=+-]+|'[^'\r\n]*'|"[^"$\x60\r\n]*"))*\z"#,
+        ))
+        .unwrap()
+    });
+    let captures = CALL.captures(script.trim())?;
+    let token = captures
+        .get(1)
+        .or_else(|| captures.get(2))
+        .or_else(|| captures.get(3))?
+        .as_str();
+    token.contains(['/', '\\']).then_some(token)
+}
+
 fn windows_programs(recipe: &Recipe) -> BTreeMap<String, Vec<String>> {
     let platform = crate::build::Platform::Windows;
     let mut index = BTreeMap::<String, Vec<String>>::new();
@@ -323,20 +365,25 @@ fn windows_programs(recipe: &Recipe) -> BTreeMap<String, Vec<String>> {
         if !step.applies(platform) || !step.on_arch(Some(std::env::consts::ARCH)) {
             continue;
         }
-        let script = step.run_for(platform).unwrap().trim_start();
-        let call = script.strip_prefix('&').unwrap_or(script).trim_start();
-        let token = match call.chars().next() {
-            Some(q @ ('\'' | '"')) => call[1..].split_once(q).map(|(path, _)| path),
-            _ => call.split_whitespace().next(),
-        };
-        let Some(token) = token else { continue };
-        let path = Path::new(&step.cwd.replace('\\', "/")).join(token.replace('\\', "/"));
-        if let Some(name) = binary_name(&path) {
-            let name = name.strip_suffix(".exe").unwrap_or(name);
-            index
-                .entry(name.into())
-                .or_default()
-                .push(step.name.clone());
+        let script = step.run_for(platform).unwrap();
+        let cwd = PathBuf::from(step.cwd.replace('\\', "/"));
+        if let Some(token) = windows_call(script) {
+            if let Some(name) = binary_name(&cwd.join(token.replace('\\', "/"))) {
+                index
+                    .entry(name.strip_suffix(".exe").unwrap_or(name).into())
+                    .or_default()
+                    .push(step.name.clone());
+            }
+        } else {
+            // Never bypass a compound declaration via the bare-file fallback.
+            for token in script.split(|c: char| !c.is_ascii_alphanumeric() && !"._-/\\".contains(c))
+            {
+                if let Some(name) = binary_name(&cwd.join(token.replace('\\', "/"))) {
+                    index
+                        .entry(name.strip_suffix(".exe").unwrap_or(name).into())
+                        .or_default();
+                }
+            }
         }
     }
     index
@@ -346,6 +393,15 @@ fn windows_programs(recipe: &Recipe) -> BTreeMap<String, Vec<String>> {
 struct Layout {
     archives: Vec<(PathBuf, PathBuf)>,
     commands: Vec<(Vec<String>, Option<String>)>,
+}
+
+#[cfg(unix)]
+fn transfer_path(path: &Path) -> PathBuf {
+    if path.starts_with("artifacts") {
+        path.to_owned()
+    } else {
+        Path::new("artifacts/pack").join(path)
+    }
 }
 
 // Resolve the same relative paths the executor sees. Initial extraction
@@ -371,12 +427,9 @@ fn layout(step: &crate::recipe::Step, platform: crate::build::Platform) -> Optio
                     .components()
                     .filter(|c| *c != std::path::Component::CurDir)
                     .collect();
-                let source = if dir.as_os_str().is_empty() {
-                    PathBuf::from(&args[2])
-                } else {
-                    Path::new("artifacts/pack").join(&dir).join(&args[2])
-                };
-                archives.push((source, dir));
+                // Additional outputs move under pack/artifacts only after
+                // expansion. Resolve input and output in the transfer tree.
+                archives.push((transfer_path(&dir.join(&args[2])), transfer_path(&dir)));
                 continue;
             }
             "tar" => None,
@@ -425,7 +478,7 @@ fn expand(mut pack: Pack, cancel: &Cancel) -> Result<Pack> {
                         !rel.starts_with("artifacts") && rel != Path::new("tests.toml"),
                         "archive overlaps pack"
                     );
-                    let target = root.join("artifacts/pack").join(&cwd).join(rel);
+                    let target = root.join(&cwd).join(rel);
                     fs::create_dir_all(target.parent().unwrap())?;
                     ensure!(!target.try_exists()?, "duplicate test input");
                     fs::rename(path, &target)?;
@@ -450,6 +503,13 @@ fn index_programs(
     let mut groups = BTreeMap::new();
     let mut used: BTreeSet<_> = recipe.steps.iter().map(|s| s.name.clone()).collect();
     let mut serial = 0;
+    let mut fresh = || loop {
+        let name = format!("packed-{serial}");
+        serial += 1;
+        if used.insert(name.clone()) {
+            break name;
+        }
+    };
     for step in std::mem::take(&mut recipe.steps) {
         let Some(layout) = layout(&step, platform) else {
             recipe.steps.push(step);
@@ -459,36 +519,54 @@ fn index_programs(
         if !layout.archives.is_empty() && !layout.commands.iter().any(|(a, _)| a[0] == "tar") {
             step.needs.retain(|n| n != "tool:tar");
         }
-        let mut prefix = Vec::new();
+        let mut dirs = Vec::new();
+        let mut setup = Vec::new();
+        let mut setup_dirs = 0;
         let mut members = Vec::new();
         let mut commands = layout.commands.into_iter().peekable();
         while let Some((args, binary)) = commands.next() {
             let command = shlex::try_join(args.iter().map(String::as_str))?;
-            // Setup commands must share a workspace and execute in order.
-            // Only tests/ entry points are independently selectable.
-            if binary.is_none() && commands.peek().is_some() {
-                prefix.push(command);
+            if args[0] == "cd" {
+                dirs.push(command);
                 continue;
+            }
+            if binary.is_none() {
+                // Keep setup commands in order and in the same workspace.
+                setup.extend(dirs.iter().skip(setup_dirs).cloned());
+                setup_dirs = dirs.len();
+                setup.push(command.clone());
+                if commands.peek().is_some() {
+                    continue;
+                }
+            } else if !setup.is_empty() {
+                // Only the program's exit can judge it. Failed setup blocks
+                // the dependent step and never contributes a finding.
+                let mut prerequisite = step.clone();
+                prerequisite.name = fresh();
+                prerequisite.run = crate::recipe::Run::One(setup.join(" && "));
+                prerequisite.env.remove(driver::test_retry::MODE);
+                prerequisite.parser = crate::recipe::ParserKind::Lines;
+                prerequisite.patterns = None;
+                prerequisite.artifacts.clear();
+                step.needs.push(format!("step:{}", prerequisite.name));
+                recipe.steps.push(prerequisite);
+                setup.clear();
+                setup_dirs = 0;
             }
             let mut program = step.clone();
             if !members.is_empty() {
-                loop {
-                    let name = format!("packed-{serial}");
-                    serial += 1;
-                    if used.insert(name.clone()) {
-                        program.name = name;
-                        break;
-                    }
-                }
+                program.name = fresh()
             }
-            program.run = crate::recipe::Run::One(
-                prefix
-                    .iter()
+            let script = if binary.is_some() {
+                dirs.iter()
                     .cloned()
                     .chain([command])
                     .collect::<Vec<_>>()
-                    .join(" && "),
-            );
+                    .join(" && ")
+            } else {
+                setup.join(" && ")
+            };
+            program.run = crate::recipe::Run::One(script);
             if let Some(name) = binary {
                 index.entry(name).or_default().push(program.name.clone());
             }
@@ -560,7 +638,7 @@ run = "cd unit && tests/contracts"
     assert_eq!(only.len(), 3);
     assert_eq!(
         ids,
-        BTreeMap::from([("contracts".into(), "contracts".into())])
+        BTreeMap::from([("contracts".into(), vec![String::from("contracts")])])
     );
 }
 
@@ -594,8 +672,8 @@ run = "cd unit && tests/check"
     )
     .unwrap();
     assert_eq!(only, ["check", "seed", "setup"]);
-    assert_eq!(ids["setup"], "init");
-    assert_eq!(ids["check"], "check");
+    assert_eq!(ids["setup"], ["init"]);
+    assert_eq!(ids["check"], ["check"]);
     assert_eq!(ids.len(), 2);
 }
 
@@ -630,8 +708,8 @@ needs = ["step:setup"]
     )
     .unwrap();
     assert_eq!(selected, ["one", "setup", "two"]);
-    assert_eq!(ids["one"], "check");
-    assert_eq!(ids["two"], "verify");
+    assert_eq!(ids["one"], ["check"]);
+    assert_eq!(ids["two"], ["verify"]);
     let platform = crate::build::Platform::current().unwrap();
     let args: Vec<_> = recipe
         .steps
@@ -647,7 +725,7 @@ needs = ["step:setup"]
 
 #[test]
 fn windows_program_mapping_keeps_the_powershell_invocation() {
-    let recipe = Recipe::parse(
+    let mut recipe = Recipe::parse(
         r#"
 repo = "demo"
 [[step]]
@@ -660,8 +738,20 @@ needs = ["step:prepare"]
 "#,
     )
     .unwrap();
-    let index = windows_programs(&recipe);
-    assert_eq!(index["example"], ["suite"]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut ids = BTreeMap::new();
+    fs::create_dir(dir.path().join("tests")).unwrap();
+    fs::write(dir.path().join("tests/example.exe"), []).unwrap();
+    let selected = select_for(
+        &mut recipe,
+        dir.path(),
+        &["example.exe".into(), "example".into()],
+        &mut ids,
+        crate::build::Platform::Windows,
+    )
+    .unwrap();
+    assert_eq!(selected, ["prepare", "suite"]);
+    assert_eq!(ids["suite"], ["example.exe", "example"]);
     assert_eq!(
         recipe.steps[1].run_for(crate::build::Platform::Windows),
         Some("& ./tests/example.exe --flag")
@@ -671,22 +761,43 @@ needs = ["step:prepare"]
 #[cfg(unix)]
 #[test]
 fn archive_after_cd_is_required_and_extracted_before_selection() {
-    for present in [false, true] {
+    for (cwd, archive, target, present) in [
+        (
+            ".",
+            "artifacts/build/tests.tar",
+            "artifacts/pack/version",
+            false,
+        ),
+        (
+            ".",
+            "artifacts/build/tests.tar",
+            "artifacts/pack/version",
+            true,
+        ),
+        (
+            "artifacts/build",
+            "artifacts/tests.tar",
+            "artifacts/build/version",
+            true,
+        ),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(TESTS);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(
             &file,
-            r#"
+            format!(
+                r#"
 repo = "demo"
 [[step]]
 name = "suite"
-run = "cd . && tar -xf artifacts/build/tests.tar && tests/a && tests/b"
-"#,
+run = "cd {cwd} && tar -xf {archive} && tests/a && tests/b"
+"#
+            ),
         )
         .unwrap();
         let mut files = BTreeMap::from([(file.clone(), [0; 32])]);
-        let source = dir.path().join("artifacts/build/tests.tar");
+        let source = dir.path().join(cwd).join(archive);
         if present {
             fs::create_dir_all(source.parent().unwrap()).unwrap();
             fs::write(&source, resource::archive::fixture()).unwrap();
@@ -699,10 +810,7 @@ run = "cd . && tar -xf artifacts/build/tests.tar && tests/a && tests/b"
         }
         let pack = expanded.unwrap();
         assert!(!source.exists());
-        assert_eq!(
-            fs::read(pack.dir.path().join("artifacts/pack/version")).unwrap(),
-            b"one"
-        );
+        assert_eq!(fs::read(pack.dir.path().join(target)).unwrap(), b"one");
         let mut recipe = Recipe::parse(&crate::recipe::read(&file).unwrap()).unwrap();
         let platform = crate::build::Platform::current().unwrap();
         let index = index_programs(&mut recipe, platform).unwrap();
@@ -710,8 +818,80 @@ run = "cd . && tar -xf artifacts/build/tests.tar && tests/a && tests/b"
         for step in recipe.steps {
             let args = crate::exec::local::packed_command(step.run_for(platform).unwrap()).unwrap();
             assert_eq!(args.len(), 2);
-            assert_eq!(args[0], ["cd", "."]);
+            assert_eq!(args[0], ["cd", cwd]);
             assert!(args[1][0].starts_with("tests/"));
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn inline_setup_is_one_prerequisite_with_no_program_result() {
+    let mut recipe = Recipe::parse(
+        r#"
+repo = "demo"
+[[step]]
+name = "suite"
+run = "bin/seed && bin/prepare && cd tests && ./check && ./other"
+"#,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut ids = BTreeMap::new();
+    let only = select(
+        &mut recipe,
+        dir.path(),
+        &["check".into(), "other".into()],
+        &mut ids,
+    )
+    .unwrap();
+    assert_eq!(only.len(), 3);
+    let setup = &recipe.steps[0];
+    assert!(!ids.contains_key(&setup.name));
+    let commands = |s: &crate::recipe::Step| {
+        crate::exec::local::packed_command(
+            s.run_for(crate::build::Platform::current().unwrap())
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(commands(setup), [vec!["bin/seed"], vec!["bin/prepare"]]);
+    for test in &recipe.steps[1..] {
+        assert!(test.needs().contains(&Need::Step(setup.name.clone())));
+        let args = commands(test);
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], ["cd", "tests"]);
+        assert_eq!(args[1][0], format!("./{}", ids[&test.name][0]));
+    }
+}
+
+#[test]
+fn windows_never_attributes_a_script_or_a_string_to_one_program() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("tests")).unwrap();
+    fs::write(dir.path().join("tests/a.exe"), []).unwrap();
+    for script in [
+        "& ./tests/a.exe --flag\n& ./tests/b.exe",
+        "& ./tests/a.exe; exit 0",
+        "'./tests/a.exe'",
+        "& ./tests/a.exe $(other)",
+    ] {
+        let mut recipe =
+            Recipe::parse("repo='demo'\n[[step]]\nname='suite'\nrun='tests/a'").unwrap();
+        recipe.steps[0].run = crate::recipe::Run::One(script.into());
+        recipe.steps[0]
+            .env
+            .insert(driver::test_retry::MODE.into(), "1".into());
+        let mut ids = BTreeMap::new();
+        let only = select_for(
+            &mut recipe,
+            dir.path(),
+            &["a".into(), "a.exe".into(), "reported".into()],
+            &mut ids,
+            crate::build::Platform::Windows,
+        )
+        .unwrap();
+        assert!(only.is_empty(), "{script}");
+        assert!(ids.is_empty());
     }
 }

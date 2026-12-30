@@ -2223,11 +2223,25 @@ fn diagnostic_selection_does_not_retry_or_accept_unreported_programs() {
         ("suite", &[]),
         ("pass", &[]),
         ("absent", &[]),
+        ("setup", &[]),
+        ("blocked", &["setup"]),
         ("other", &[]),
     ]);
     build.recipe.steps[0].env.insert(MODE.into(), "1".into());
-    build.opts.program_ids = Some([("suite".into(), "crate:lists".into())].into());
-    build.opts.only = Some(vec!["suite".into(), "pass".into(), "absent".into()]);
+    build.opts.program_ids = Some(
+        [
+            ("suite".into(), vec!["crate:lists".into()]),
+            ("blocked".into(), vec!["check".into()]),
+        ]
+        .into(),
+    );
+    build.opts.only = Some(vec![
+        "suite".into(),
+        "pass".into(),
+        "absent".into(),
+        "setup".into(),
+        "blocked".into(),
+    ]);
     build.opts.keep_going = true;
     let calls = std::sync::Mutex::new(Vec::new());
     let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
@@ -2263,13 +2277,23 @@ fn diagnostic_selection_does_not_retry_or_accept_unreported_programs() {
                 error: Some("missing".into()),
                 ..Default::default()
             },
-            _ => panic!("unselected step"),
+            "setup" => StepRun {
+                exit: Some(1),
+                ..Default::default()
+            },
+            _ => panic!("unselected or blocked step"),
         }
     });
     let done = build.run::<1>(&exec, &Cancel::default(), |_| {});
     assert_eq!(
         statuses(&done.summary),
-        [StepStatus::Fail, StepStatus::Pass, StepStatus::NotRun]
+        [
+            StepStatus::Fail,
+            StepStatus::Pass,
+            StepStatus::NotRun,
+            StepStatus::Fail,
+            StepStatus::Skipped
+        ]
     );
-    assert_eq!(calls.into_inner().unwrap().len(), 3);
+    assert_eq!(calls.into_inner().unwrap().len(), 4);
 }
