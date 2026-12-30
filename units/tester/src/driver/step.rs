@@ -398,6 +398,12 @@ impl StepContext<'_> {
         Ok(StepSpec {
             #[cfg(unix)]
             reuse: None,
+            #[cfg(unix)]
+            final_output_only: self
+                .opts
+                .program_ids
+                .as_ref()
+                .is_some_and(|ids| ids.contains_key(&step.name)),
             log_budget: crate::exec::launch::PIPED_LOG_BYTES,
             slice: Default::default(),
             limit_slice: self
@@ -467,6 +473,17 @@ impl StepContext<'_> {
         let mut spec = spec;
         spec.env
             .retain(|(k, _)| !k.eq_ignore_ascii_case(test_retry::IDS));
+        if let Some([id]) = self
+            .opts
+            .program_ids
+            .as_ref()
+            .and_then(|ids| ids.get(&step.name))
+            .map(Vec::as_slice)
+            .filter(|_| step.env.get(test_retry::MODE).is_some_and(|v| v == "1"))
+        {
+            spec.env
+                .push((test_retry::IDS.into(), serde_json::json!([id]).to_string()));
+        }
         #[cfg(unix)]
         if let Some(store) = &self.opts.reuse
             && let Some(scratch) = &spec.scratch
@@ -533,7 +550,38 @@ impl StepContext<'_> {
             Err(run) => (Attempt::shared(self.ws, spec), *run),
         };
         let absent = run.absent;
+        let final_missing = run.packed_final_missing;
         let mut first = self.finish(step, &at, st.clone(), cancel, &mut versions, run, 1);
+        if let Some(ids) = &self.opts.program_ids {
+            if absent || (final_missing && ids.contains_key(&step.name)) {
+                first.summary.status = StepStatus::NotRun;
+            } else if let Some(names) = ids.get(&step.name)
+                && step.env.get(test_retry::MODE).is_some_and(|v| v == "1")
+            {
+                // A report can only establish the exact ID sent to this runner.
+                let [id] = names.as_slice() else {
+                    first.summary.status = StepStatus::NotRun;
+                    return first;
+                };
+                let log = read_log(&self.log(step));
+                let report = first
+                    .child_ranges
+                    .first()
+                    .filter(|_| !first.output_incomplete)
+                    .and_then(|range| log.get(..range.end as usize))
+                    .and_then(test_retry::report)
+                    .filter(|results| results.len() == 1);
+                first.summary.status = match (
+                    first.summary.status,
+                    report.and_then(|r| r.get(id).copied()),
+                ) {
+                    (StepStatus::Pass, Some(true)) => StepStatus::Pass,
+                    (StepStatus::Fail, Some(false)) => StepStatus::Fail,
+                    _ => StepStatus::NotRun,
+                };
+            }
+            return first;
+        }
         if absent {
             return first;
         }
@@ -1233,18 +1281,29 @@ fn packed_selected(
     budget: u64,
     only: Option<Vec<String>>,
 ) -> Completion {
+    let opts = Options {
+        release: true,
+        times,
+        only,
+        ..Default::default()
+    };
+    packed_with_options(root, recipe, script, budget, opts)
+}
+
+#[cfg(all(unix, test, feature = "integration"))]
+fn packed_with_options(
+    root: PathBuf,
+    recipe: &Recipe,
+    script: &str,
+    budget: u64,
+    mut opts: Options,
+) -> Completion {
     let step = &recipe.steps[0];
     let marks = root.join("marks");
     std::fs::create_dir_all(&marks).unwrap();
     let mark = marks.join("mark").display().to_string();
     let (ws, exec) = packed_fixture(&root, script, &marks);
-    let opts = Options {
-        release: true,
-        times,
-        only,
-        log_dir: root,
-        ..Default::default()
-    };
+    opts.log_dir = root;
     let cancel = Cancel::default();
     let ctx = StepContext {
         started: Instant::now(),

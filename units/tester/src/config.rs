@@ -164,6 +164,10 @@ impl std::fmt::Display for AfterFailure {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Figures {
+    /// Concurrent diagnostic runs on this host (applied at startup).
+    pub program_slots: u32,
+    /// Maximum number of programs in one diagnostic request.
+    pub program_names: u32,
     /// How long the builder may take to answer one read of an artifact.
     pub artifact_wait_seconds: u32,
     /// How often one read of an artifact is asked for, each time for that long. A builder
@@ -205,6 +209,8 @@ pub struct Figures {
 impl Default for Figures {
     fn default() -> Self {
         Self {
+            program_slots: 2,
+            program_names: 32,
             artifact_wait_seconds: 300,
             artifact_tries: 3,
             progress_wait_seconds: 5,
@@ -225,6 +231,12 @@ impl Default for Figures {
 }
 impl Figures {
     pub fn check(&self) -> Result<(), String> {
+        if !(1..=16).contains(&self.program_slots) {
+            return Err("program_slots is not 1 to 16".into());
+        }
+        if !(1..=256).contains(&self.program_names) {
+            return Err("program_names is not 1 to 256".into());
+        }
         if !(1..=3600).contains(&self.artifact_wait_seconds) {
             return Err("artifact_wait_seconds is not 1 to 3600".into());
         }
@@ -354,6 +366,8 @@ impl Figures {
 impl std::fmt::Display for Figures {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
+            program_slots,
+            program_names,
             artifact_wait_seconds: artifact,
             artifact_tries: tries,
             progress_wait_seconds: progress,
@@ -380,7 +394,7 @@ impl std::fmt::Display for Figures {
         let rustup_home = rustup_home.as_ref().map_or("unset", |_| "set");
         write!(
             f,
-            "artifact_wait_seconds={artifact} artifact_tries={tries} \
+            "program_slots={program_slots} program_names={program_names} artifact_wait_seconds={artifact} artifact_tries={tries} \
              progress_wait_seconds={progress} \
              step_artifacts_mib={step} build_artifacts_gib={build} \
              standby_return_seconds={standby} rules_retry_seconds={rules} \
@@ -442,6 +456,10 @@ fn the_limits_and_waits_are_settings() {
     read(text).check().unwrap();
     assert!(shown(text).ends_with(" failed_tests=20 failed_lines=1 failed_line_bytes=4096"));
     for (text, name) in [
+        ("program_slots=0", "program_slots"),
+        ("program_slots=17", "program_slots"),
+        ("program_names=0", "program_names"),
+        ("program_names=257", "program_names"),
         ("step_artifacts_mib=1048577", "step_artifacts_mib"),
         ("build_artifacts_gib=0", "build_artifacts_gib"),
         ("build_artifacts_gib=1025", "build_artifacts_gib"),

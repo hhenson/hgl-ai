@@ -146,6 +146,17 @@ impl Worker {
             let host = r["host"].as_str()?;
             (self.owns(r) || self.peers(h).contains_key(host)).then(|| host.to_owned())
         };
+        if m.env.kind == "req.tester.programs" {
+            if let Some(saved) = h.doc_get(&programs::key(m)).await? {
+                return Ok(installed(&saved.value));
+            }
+            let id = field(&m.body, "build")?;
+            crate::build::check_build_id(id)?;
+            if let Some(build) = h.doc_get(&format!("{}{id}", lane::BUILDS)).await? {
+                return self.place(h, &build.value).await;
+            }
+            return Ok(None);
+        }
         let id = field(&m.body, "id")?;
         crate::build::check_build_id(id)?;
         match m.env.kind.as_str() {

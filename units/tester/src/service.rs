@@ -164,10 +164,20 @@ async fn get(h: &dyn Hub, id: &str) -> Result<Doc> {
 async fn amend(
     h: &dyn Hub,
     id: &str,
+    change: impl FnMut(&mut Value) -> Result<bool>,
+) -> Result<Doc> {
+    crate::build::check_build_id(id)?;
+    amend_document(h, &key(id), "unknown run", change).await
+}
+
+async fn amend_document(
+    h: &dyn Hub,
+    name: &str,
+    missing: &'static str,
     mut change: impl FnMut(&mut Value) -> Result<bool>,
 ) -> Result<Doc> {
     loop {
-        let mut d = get(h, id).await?;
+        let mut d = h.doc_get(name).await?.context(missing)?;
         if !change(&mut d.value)? {
             return Ok(d);
         }
@@ -273,6 +283,9 @@ impl Tester {
                 "evt.coordinator.decision",
                 "evt.scheduler.tick",
             ])
+            // Findings use their own durable replay record. Keep the serial
+            // service free for gate arrivals and end overrides.
+            .read_only(&["programs"])
             .override_versions(&[2])
             .ways(Self::WAYS)
     }
@@ -280,6 +293,14 @@ impl Tester {
         let id = match m.env.kind.as_str() {
             "evt.coordinator.decision" => "evt.coordinator.decision.v2".into(),
             "req.tester.override" => "override.tester.v2".into(),
+            "req.tester.programs" => {
+                ensure!(
+                    m.env.sender == "lander",
+                    "only the lander may ask for programs"
+                );
+                ensure!(matches!(m.env.v, 1 | 2), "unsupported version");
+                format!("req.tester.programs.v{}", m.env.v)
+            }
             "evt.builder.built" => {
                 // Failing v2 never falls back to v1, which ignores `notify_parts`.
                 ensure!(matches!(m.env.v, 1 | 2), "unsupported version");
@@ -363,11 +384,77 @@ impl Unit for Tester {
         if let Err(e) = self.check(m) {
             return Reply::refused(self.jobs.told(m, &e));
         }
-        self.jobs
-            .request(ctx.hub.as_ref(), m)
-            .await
-            .unwrap_or_else(|e| Reply::refused(self.jobs.told(m, &e)))
+        let result = if m.env.kind == "req.tester.programs" {
+            let jobs = self.jobs.clone();
+            let hub = ctx.hub.clone();
+            let message = m.clone();
+            self.jobs
+                .track_programs(programs::key(m), move |cancel| async move {
+                    let h = hub.as_ref();
+                    let m = &message;
+                    jobs.diagnose(h, m, cancel, |build, id, cancel, progress| {
+                        jobs.run_programs(h, m, build, id, cancel, progress)
+                    })
+                    .await
+                })
+                .await
+        } else {
+            self.jobs.request(ctx.hub.as_ref(), m).await
+        };
+        result.unwrap_or_else(|e| Reply::refused(self.jobs.told(m, &e)))
     }
+    async fn answer_or_later(
+        &self,
+        ctx: &Ctx,
+        m: &Message,
+        reply: Reply,
+    ) -> hgl_ai_kit::hub::Result<bool> {
+        if m.env.kind == "req.tester.programs" && reply.state == hgl_ai_kit::State::Refused {
+            // During drain a journal write may have been interrupted. Give
+            // the delivery back even if replay itself is waiting on the hub.
+            tokio::select! {
+                biased;
+                _ = self.jobs.quieted() => Ok(false),
+                result = self.answer(ctx,m,reply) => result.map(|()|true),
+            }
+        } else {
+            self.answer(ctx, m, reply).await.map(|()| true)
+        }
+    }
+
+    async fn answer(
+        &self,
+        ctx: &Ctx,
+        m: &Message,
+        mut reply: Reply,
+    ) -> hgl_ai_kit::hub::Result<()> {
+        // A refusal (including a late redelivery) must not settle a
+        // claimed request with an unfinished event pair.
+        if m.env.kind == "req.tester.programs"
+            && reply.state == hgl_ai_kit::State::Refused
+            && self.check(m).is_ok()
+        {
+            let key = programs::key(m);
+            let _lock = self
+                .jobs
+                .queues
+                .get(key.clone())
+                .acquire_owned()
+                .await
+                .expect("open request lock");
+            if let Some(d) = ctx.hub.doc_get(&key).await? {
+                reply = match self.jobs.replay_programs(ctx.hub.as_ref(), m, d).await {
+                    Ok(saved) => saved,
+                    Err(e) => match e.downcast::<HubError>() {
+                        Ok(hub) => return Err(hub),
+                        Err(e) => Reply::refused(self.jobs.told(m, &e)),
+                    },
+                };
+            }
+        }
+        ctx.hub.answer(m, reply.body(&m.env.id)).await
+    }
+
     async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
         if let Err(e) = self.check(m) {
             return WayOutcome::Refused(self.jobs.told(m, &e));
@@ -433,6 +520,7 @@ mod hosts_tests;
 mod in_force;
 mod line;
 mod nightly;
+mod programs;
 mod progress;
 mod publish;
 mod ready;
@@ -641,6 +729,8 @@ pub struct Worker {
     rescue: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) lane: Arc<Lane>,
     active: Active,
+    findings: Arc<Mutex<HashMap<String, Cancel>>>,
+    program_slots: Arc<tokio::sync::Semaphore>,
     line: Arc<tokio::sync::watch::Sender<line::Line>>,
     queues: KeyLocks,
     ending: KeyLocks,
@@ -694,6 +784,10 @@ impl Worker {
             generation: 0,
             return_generations: Default::default(),
             rescue: Default::default(),
+            program_slots: Arc::new(tokio::sync::Semaphore::new(
+                lane.cfg.figures.program_slots as usize,
+            )),
+            findings: Default::default(),
             lane: Arc::new(lane),
             active: Default::default(),
             queues: Default::default(),
@@ -976,6 +1070,9 @@ impl Worker {
     /// tester's launch records and scratch before releasing the root.
     pub async fn shutdown(&self) {
         self.stop.send_replace(true);
+        for cancel in self.findings.lock().unwrap().values() {
+            cancel.cancel();
+        }
         *self.serving.lock().unwrap() = None;
         for (cancel, _) in self.active.lock().unwrap().values() {
             cancel.cancel()
@@ -2082,6 +2179,15 @@ impl Worker {
     async fn way(&self, h: Bus, m: &Message, ov: &Override) -> Result<Changed> {
         let id = field(&m.body["item"], "id")?;
         let way = ov.way.as_str();
+        if way == "end"
+            && let Some(cancel) = self.findings.lock().unwrap().get(id)
+        {
+            cancel.cancel();
+            return Ok(Changed {
+                after: Some(json!({"id":id,"ended":true})),
+                ..Default::default()
+            });
+        }
         let (d, done, gone) = retry_unreachable(h.as_ref(), id, || async {
             let d = self.named(h.as_ref(), id, way).await?;
             // Its own tester can be back since, and the kit may have no record of it.

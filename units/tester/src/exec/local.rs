@@ -92,7 +92,7 @@ pub struct Local {
 // Run packed entry points with literal arguments. Some packs first unpack a
 // declared tar file and change directory before running several suites.
 #[cfg(unix)]
-pub(super) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> {
+pub(crate) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> {
     let invalid = || std::io::Error::other("expected a packed test program");
     let words = shlex::split(script).ok_or_else(invalid)?;
     let directory = |s: &str| {
@@ -404,7 +404,15 @@ impl Executor for Local {
                 let env = step_env(&step.env, std::env::var("PATH").ok(), apple.as_ref())?;
                 let program = self.launcher.program()?;
                 launch.readable.extend(apple.map(|tools| tools.root));
-                super::launch::packed::command_in(&program, &root, &cwd, &step.script, &env, &needs)
+                super::launch::packed::command_in(
+                    &program,
+                    &root,
+                    &cwd,
+                    &step.script,
+                    &env,
+                    &needs,
+                    step.final_output_only,
+                )
             },
             spec,
             log,
