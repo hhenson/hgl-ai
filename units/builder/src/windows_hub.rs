@@ -45,6 +45,7 @@ struct Intake {
     queue: mpsc::UnboundedSender<String>,
     replies: replies::Replies,
     packs: crate::pieces::Recent<Value>,
+    waits: crate::waits::Live,
     // Cleanup follows the lifetime of published reads, including drain.
     _serving: watch::Sender<()>,
 }
@@ -106,6 +107,7 @@ pub async fn start(
         _serving: serving,
         replies,
         packs: Default::default(),
+        waits: waits.clone(),
     };
     let running = Service::new("builder", env!("CARGO_PKG_VERSION"), hub.clone())
         .boot(boot, Some(host))
@@ -272,14 +274,19 @@ impl Intake {
             if artifact && let Some(gone) = self.replies.taken(h.as_ref(), m) {
                 return Ok(gone);
             }
-            let row = match self.packs.get(id).filter(|_| artifact) {
+            let row = match self
+                .packs
+                .get(id, self.waits.get().artifact_cache)
+                .filter(|_| artifact)
+            {
                 Some(row) => row,
                 None => {
                     let doc = h.doc_get(&key).await?.context("unknown build")?;
                     self.site.verify(&key, &doc.value)?;
                     let row = Arc::new(doc.value);
                     if artifact && row["status"] == "pass" {
-                        self.packs.put(id, row.clone());
+                        self.packs
+                            .put(id, row.clone(), self.waits.get().artifact_cache);
                     }
                     row
                 }
