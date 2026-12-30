@@ -1,0 +1,34 @@
+{
+  "args": ["--request", "debug-turn.json", "--json"],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261222T094000Z-host-b-impl-demo-43-1-2",
+    "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 43},
+    "role": "implementor",
+    "binding": {"host": "host-b", "number": 1, "session": "vendor/model-2-[impl-demo#43]", "runtime": "claude", "family": "claude", "model": "vendor/model-2", "account": "worker-b"},
+    "target": {"kind": "tree", "repo": "demo", "issue": 43},
+    "notes": [{
+      "seq": 120043,
+      "delivery": 1,
+      "note": {
+        "env": {
+          "id": "report-debug-43", "kind": "note.report", "v": 1, "time": "20261222T093900Z",
+          "sender": "bridge.host-b", "role": "debugger",
+          "seat_parts": {"kind": "worker", "role": "debug", "repo": "demo", "issue": 43},
+          "to_parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 43},
+          "about": {"repo": "demo", "issue": 43, "ask": "ask-debug-43"}
+        },
+        "body": {"of": "debug", "ask": "ask-debug-43", "build": "20261222-090000-ab0043", "text": "Found the missing guard."}
+      },
+      "matched": {
+        "id": "ask-debug-43", "kind": "debug", "ref_kind": "build", "ref": "20261222-090000-ab0043",
+        "result": {"build": {"id": "20261222-090000-ab0043", "status": "pass"}}
+      }
+    }],
+    "handoff": {"revision": 1, "record": {"role": {
+      "turn": "20261222T090000Z-host-b-impl-demo-43-1-1",
+      "head": "4343434343434343434343434343434343434343", "asked": ["ask-debug-43"]
+    }}}
+  },
+  "result": {"outcome": "clean", "messages": []}
+}
