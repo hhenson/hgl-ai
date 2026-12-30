@@ -118,6 +118,8 @@ pub struct Figures {
     pub override_merge_tries: u32,
     /// The size at which an evidence page or `queue-renew` plan page is full.
     pub page_bytes: usize,
+    /// Attempts to save the writer decision marker before deferring recovery.
+    pub decision_recovery_tries: usize,
     /// How many pages the evidence head names itself before they move into the index.
     pub evidence_head_pages: usize,
     /// How many earlier evidence pages stay in memory after a read.
@@ -188,6 +190,7 @@ impl Default for Figures {
             override_late_seconds: 600,
             override_merge_tries: 3,
             page_bytes: 128 << 10,
+            decision_recovery_tries: 3,
             evidence_head_pages: 16,
             evidence_page_cache: 32,
             evidence_index_rows: 256,
@@ -263,6 +266,7 @@ impl Figures {
             ensure!(value > 0, "{name} is zero");
         }
         for (name, value) in [
+            ("decision_recovery_tries", self.decision_recovery_tries),
             ("evidence_head_pages", self.evidence_head_pages),
             ("evidence_missing_ranges", self.evidence_missing_ranges),
             ("dispatch_compact_batch", self.dispatch_compact_batch),
@@ -356,7 +360,7 @@ impl Figures {
              recipe_min_others {}, recipe_max_trains {}, train_recheck_seconds {}, stack_ahead {}, \
              risk_seconds {}, \
              git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, \
-             override_late_seconds {}, override_merge_tries {}, page_bytes {}, \
+             override_late_seconds {}, override_merge_tries {}, page_bytes {}, decision_recovery_tries {}, \
              evidence_head_pages {}, evidence_page_cache {}, evidence_index_rows {}, \
              evidence_index_cache {}, evidence_missing_ranges {}, dispatch_compact_batch {}, \
              renew_listed_bytes {}, renew_listed_line_chars {}, receiver_error_chars {}, \
@@ -386,6 +390,7 @@ impl Figures {
             self.override_late_seconds,
             self.override_merge_tries,
             self.page_bytes,
+            self.decision_recovery_tries,
             self.evidence_head_pages,
             self.evidence_page_cache,
             self.evidence_index_rows,
@@ -807,6 +812,7 @@ mod tests {
         let live = Live::open(file.path())?;
         let d = live.current().figures;
         assert_eq!(d.override_merge_tries, 3);
+        assert_eq!(d.decision_recovery_tries, 3);
         assert_eq!(d.evidence_head_pages, 16);
         assert_eq!(d.evidence_page_cache, 32);
         assert_eq!(d.evidence_index_rows, 256);
@@ -819,6 +825,7 @@ mod tests {
 
         let set = "[lander.figures]\n\
             override_merge_tries=5\n\
+            decision_recovery_tries=2\n\
             evidence_head_pages=8\n\
             evidence_page_cache=0\n\
             evidence_index_rows=2\n\
@@ -831,6 +838,7 @@ mod tests {
         write(set)?;
         let f = live.current().figures;
         assert_eq!(f.override_merge_tries, 5);
+        assert_eq!(f.decision_recovery_tries, 2);
         assert_eq!(f.evidence_head_pages, 8);
         assert_eq!(f.evidence_page_cache, 0);
         assert_eq!(f.evidence_index_rows, 2);
@@ -844,6 +852,7 @@ mod tests {
         assert!(why.is_none(), "{why:?}");
         for expected in [
             "override_merge_tries 5",
+            "decision_recovery_tries 2",
             "evidence_head_pages 8",
             "evidence_page_cache 0",
             "evidence_index_rows 2",
@@ -863,6 +872,7 @@ mod tests {
 
         for bad in [
             "override_merge_tries=0",
+            "decision_recovery_tries=0",
             "evidence_head_pages=0",
             "evidence_page_cache=-1",
             "evidence_index_rows=0",
