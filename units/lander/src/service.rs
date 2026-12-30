@@ -634,6 +634,7 @@ pub struct Lander {
     settings: Live,
     holder: String,
     history: Mutex<History>,
+    evidence_health: watch::Receiver<history::EvidenceHealth>,
     /// EVT was made again. The next start begins a copy of the new one.
     remade: Notify,
     repos: std::sync::Mutex<BTreeMap<String, Arc<Repo>>>,
@@ -875,7 +876,7 @@ impl Lander {
     pub async fn open(hub: Arc<dyn Hub>, site: Box<dyn Site>, settings: Live) -> Result<Arc<Self>> {
         ensure!(hub.identity() == "lander", "requires lander identity");
         let figures = settings.current().figures;
-        let history = History::open(hub.clone(), &figures).await?;
+        let mut history = History::open(hub.clone(), &figures).await?;
         let mended = Arc::new(Mended::default());
         if let Some((name, how)) = history.mended() {
             mended.add(name, how);
@@ -891,6 +892,7 @@ impl Lander {
             jobs,
             merging: Mutex::new(merging),
             late: Default::default(),
+            evidence_health: history.observe(),
             history: Mutex::new(history),
             remade: Notify::new(),
             // Envelopes carry whole seconds.
@@ -4642,19 +4644,16 @@ impl Unit for Front {
             None => Check::ok("settings", line),
             Some(why) => Check::warn("settings", format!("last good in force: {line}"), why),
         }];
-        let history = {
-            let history = lander.history.lock().await;
-            if history.recovery_pending() {
-                checks.push(Check::warn(
-                    "writer_decisions",
-                    "writer decision recovery deferred, new landings wait for the evidence upgrade",
-                    "retries automatically when the other writer stops",
-                ));
-            }
-            (history.made(), history.through(), history.lost())
-        };
+        let history = lander.evidence_health.borrow().clone();
+        if history.pending {
+            checks.push(Check::warn(
+                "writer_decisions",
+                "writer decision recovery deferred, new landings wait for the evidence upgrade",
+                "retries automatically when the other writer stops",
+            ));
+        }
         let tail = lander.tail.load(Ordering::Relaxed);
-        checks.push(caught_up(lander.hub.as_ref(), history, tail).await);
+        checks.push(caught_up(lander.hub.as_ref(), history.progress, tail).await);
         let figures = lander.settings.current().figures;
         checks.push(Batch::health(lander.hub.as_ref(), figures.batch).await);
         checks.push(crate::flow::health(lander.hub.as_ref(), &figures.review()).await);

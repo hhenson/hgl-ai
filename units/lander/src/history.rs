@@ -29,7 +29,7 @@ use tokio::sync::Mutex;
 mod decisions;
 mod index;
 mod mend;
-use index::{Changes, Index, Lately, Old, Ref};
+use index::{Changes, Index, Lately, Nodes, Ref};
 
 /// Every document of the lander.
 const OWN: &str = "doc.lander.";
@@ -587,7 +587,16 @@ async fn begun(hub: &dyn Hub) -> Result<bool> {
     }
 }
 
+/// The last committed evidence state. Health reads it even while a deferred
+/// scan holds the history lock.
+#[derive(Clone)]
+pub(crate) struct EvidenceHealth {
+    pub(crate) progress: (Time, u64, Option<Lost>),
+    pub(crate) pending: bool,
+}
+
 pub struct History {
+    health: Option<tokio::sync::watch::Sender<EvidenceHealth>>,
     hub: Arc<dyn Hub>,
     head: Head,
     head_revision: Revision,
@@ -673,6 +682,25 @@ fn pull_rows(changes: &mut Changes, (repo, pr): &Name, pull: &Pull) {
 }
 
 impl History {
+    fn snapshot(&self) -> EvidenceHealth {
+        EvidenceHealth {
+            progress: (self.made(), self.through(), self.lost()),
+            pending: self.recovery_pending(),
+        }
+    }
+
+    pub(crate) fn observe(&mut self) -> tokio::sync::watch::Receiver<EvidenceHealth> {
+        let (send, receive) = tokio::sync::watch::channel(self.snapshot());
+        self.health = Some(send);
+        receive
+    }
+
+    fn report_health(&self) {
+        if let Some(health) = &self.health {
+            health.send_replace(self.snapshot());
+        }
+    }
+
     /// Apply live figure updates for inline head pages, index fanout and caches.
     pub fn configure(&mut self, figures: &Figures) {
         self.figures.clone_from(figures);
@@ -728,25 +756,39 @@ impl History {
         }
     }
 
-    /// [Self::load], where each part of the index is there and unchanged too. Without one,
-    /// no later page can be put away.
-    async fn whole(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
+    /// [Self::saved], where each part of the index is there and unchanged too. Without one,
+    /// no later page can be put away. The flag defers recovery when repeated
+    /// index rotations have exhausted this startup's traversal budget.
+    async fn whole(hub: Arc<dyn Hub>, figures: &Figures) -> Result<(Self, bool)> {
+        let mut remaining = figures.decision_recovery_tries.max(1);
         loop {
             let mut history = Self::saved(hub.clone(), figures).await?;
             let root = history.head.root.clone();
             let Err(e) = history.index.check(root.as_ref()).await else {
-                return Ok(history);
+                return Ok((history, false));
             };
             if !unread::is_unreadable(&e) {
                 // It shows no fault of the index. What rests on that part fails by itself.
                 let why = crate::redact::redact(&e.to_string());
                 tracing::warn!(%why, "the evidence index is not checked");
-                return Ok(history);
+                return Ok((history, false));
             }
             // Another instance can have made a new root since, and taken the old parts away.
             let now = hub.doc_get(HEAD).await?;
             if now.is_some_and(|doc| doc.revision == history.head_revision) {
                 return Err(e);
+            }
+            if history.recovery_pending() {
+                remaining -= 1;
+                if remaining == 0 {
+                    // The old root is gone. Take a fresh readable head and pages
+                    // without starting another traversal before readiness.
+                    let latest = Self::saved(hub, figures).await?;
+                    tracing::warn!(
+                        "evidence index changed during startup, writer decision recovery deferred"
+                    );
+                    return Ok((latest, true));
+                }
             }
         }
     }
@@ -754,12 +796,14 @@ impl History {
     /// [Self::load], where a head that cannot be read, or a page or a part of the index
     /// that it rests on, is made anew first.
     pub async fn reload(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
-        let mut history = Self::checked(hub, figures).await?;
-        history.try_recovery().await?;
+        let (mut history, deferred) = Self::checked(hub, figures).await?;
+        if !deferred {
+            history.try_recovery().await?;
+        }
         Ok(history)
     }
 
-    async fn checked(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
+    async fn checked(hub: Arc<dyn Hub>, figures: &Figures) -> Result<(Self, bool)> {
         let why = match Self::whole(hub.clone(), figures).await {
             Err(e) if e.is::<Remade>() => return Err(e),
             Err(why) if unread::is_unreadable(&why) => why,
@@ -773,7 +817,7 @@ impl History {
         };
         let mut history = Self::saved(hub, figures).await?;
         history.mended = mended;
-        Ok(history)
+        Ok((history, false))
     }
 
     /// The document that was made anew for this one, and what the health check says of it.
@@ -793,9 +837,12 @@ impl History {
     /// A racing delivery also reloads the copy. Keep the retained read across
     /// that replacement, just as for a conflict on the marker itself.
     pub(crate) async fn refresh(&mut self, figures: &Figures) -> Result<()> {
-        let saved = Self::checked(self.hub.clone(), figures).await?;
+        let (saved, deferred) = Self::checked(self.hub.clone(), figures).await?;
         self.adopt(saved)?;
-        self.try_recovery().await
+        if !deferred {
+            self.try_recovery().await?;
+        }
+        Ok(())
     }
 
     async fn saved(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
@@ -840,6 +887,7 @@ impl History {
                 figures.evidence_index_cache,
             ),
             figures: figures.clone(),
+            health: None,
             recovery: Default::default(),
             hub,
             head,
@@ -1048,7 +1096,7 @@ impl History {
             let fits = rows.len() == 1 || serde_json::to_vec(&value)?.len() <= figures.page_bytes;
             let mut revision = self.page_revision;
             let mut away = BTreeSet::new();
-            let mut old = Old::new();
+            let mut old = Nodes::new();
             if head.pages.is_empty() || !fits {
                 if head.pages.len() >= self.figures.evidence_head_pages.max(1) {
                     (away, old) = self.put_away(&mut head).await?;
@@ -1078,7 +1126,7 @@ impl History {
 
     /// Move the first pages that this next head names into its index. A head
     /// from before there was one can name many: some go each time.
-    async fn put_away(&mut self, head: &mut Head) -> Result<(BTreeSet<String>, Old)> {
+    async fn put_away(&mut self, head: &mut Head) -> Result<(BTreeSet<String>, Nodes)> {
         let count = self
             .figures
             .evidence_head_pages
@@ -1110,6 +1158,7 @@ impl History {
         let at = Some(self.head_revision);
         self.head_revision = write(self.hub.as_ref(), HEAD, value, at).await?;
         self.head = head;
+        self.report_health();
         Ok(())
     }
 
@@ -1263,5 +1312,7 @@ impl View {
     }
 }
 
+#[cfg(test)]
+pub(crate) use tests::READS_AFTER;
 #[cfg(test)]
 mod tests;

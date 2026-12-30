@@ -212,9 +212,15 @@ When an older evidence head lacks `writer_decisions`, startup reads retained
 writer decisions through its cursor. The log gives the range, event count and
 elapsed seconds. If another writer advances the head, the next attempt reads
 only the new places and checks the decisions against the current pages and
-index. After `figures.decision_recovery_tries` attempts the standby can serve.
-Health warns under `writer_decisions` until the marker and recovered facts
-are saved together. The EVT watch and each new landing view retry the upgrade.
+index. Retries reuse staged pages. A definite conflict discards only newly
+written index nodes. An uncertain write keeps the nodes the head may name.
+
+`figures.decision_recovery_tries` bounds attempts to save the marker and
+also limits startup index checks when the writer keeps replacing the root.
+After either limit the standby can serve. Health reads the last committed
+snapshot during recovery and warns under `writer_decisions` until the marker
+and recovered facts are saved together. The EVT watch and each new landing
+view retry the upgrade.
 New landings wait for the marker.
 
 To upgrade an existing head while the service runs, use

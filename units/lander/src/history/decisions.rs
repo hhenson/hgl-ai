@@ -7,6 +7,9 @@ pub(super) struct Recovery {
     through: u64,
     // Include gaps: another reader can fill one without advancing the head.
     candidates: BTreeMap<u64, Message>,
+    // A repair can adopt any whole page of this EVT. Reuse it by place
+    // instead of deleting it or writing another copy on each conflict.
+    pages: BTreeMap<u64, String>,
 }
 
 impl History {
@@ -35,7 +38,9 @@ impl History {
         if saved.recovery_pending() {
             saved.recovery = std::mem::take(&mut self.recovery);
         }
+        saved.health = self.health.take();
         *self = saved;
+        self.report_health();
         Ok(())
     }
 
@@ -162,23 +167,38 @@ impl History {
                 found.insert(seq, m);
             }
         }
-        let mut old = Old::new();
+        let mut old = Nodes::new();
+        let mut created = Nodes::new();
         if !found.is_empty() {
-            let pages = mend::write_pages(
-                self.hub.as_ref(),
-                head.made,
-                found.values().copied().collect(),
-                self.figures.page_bytes,
-            )
-            .await?;
-            let rows = pages.iter().flat_map(|(id, places)| {
-                let facts = &found;
-                places.iter().map(move |seq| (id.as_str(), facts[seq]))
-            });
-            (head.root, old) = self
+            let staged = &mut self.recovery.pages;
+            let new: Vec<_> = found
+                .values()
+                .copied()
+                .filter(|m| !staged.contains_key(&m.place.seq))
+                .collect();
+            if !new.is_empty() {
+                let pages =
+                    mend::write_pages(self.hub.as_ref(), head.made, new, self.figures.page_bytes)
+                        .await?;
+                for (id, places) in pages {
+                    for seq in places {
+                        staged.insert(seq, id.clone());
+                    }
+                }
+            }
+            let rows = found.iter().map(|(seq, m)| (staged[seq].as_str(), *m));
+            let changes = fact_rows(rows);
+            (head.root, old) = match self
                 .index
-                .update(head.root.as_ref(), fact_rows(rows))
-                .await?;
+                .stage(head.root.as_ref(), changes, &mut created)
+                .await
+            {
+                Ok(update) => update,
+                Err(e) => {
+                    self.index.forget(created).await;
+                    return Err(e);
+                }
+            };
             head.indexed += found.len() as u64;
             head.facts += found.len() as u64;
         }
@@ -186,7 +206,13 @@ impl History {
             self.recovery.candidates.remove(&seq);
         }
         head.writer_decisions = true;
-        self.save_head(head).await?;
+        if let Err(e) = self.save_head(head).await {
+            // A lost acknowledgement can mean the new root is already live.
+            if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) {
+                self.index.forget(created).await;
+            }
+            return Err(e);
+        }
         self.recovery = Recovery::default();
         self.index.forget(old).await;
         Ok(())
