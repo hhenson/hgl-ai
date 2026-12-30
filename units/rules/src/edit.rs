@@ -23,6 +23,33 @@ pub fn check_reason(reason: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn attribution(event: &Value, base: u64, stamp: &str) -> Value {
+    let mut set = json!({"rev":base,"at":stamp,"by":event["by"],"reason":event["reason"]});
+    if let Some(thread) = event.get("thread") {
+        set["thread"] = thread.clone();
+    }
+    set
+}
+
+/// Record a change in content, keeping the original attribution on a no-op.
+pub fn attribute(value: &mut Value, prior: Option<&Value>, set: &Value) {
+    let Some(fields) = value.as_object_mut() else {
+        return;
+    };
+    fields.remove("set");
+    if let Some(prior) = prior
+        && prior.get("set").is_some()
+    {
+        let mut content = prior.clone();
+        content.as_object_mut().unwrap().remove("set");
+        if *value == content {
+            *value = prior.clone();
+            return;
+        }
+    }
+    value["set"] = set.clone();
+}
+
 /// Who may ask for a change of a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Asker {

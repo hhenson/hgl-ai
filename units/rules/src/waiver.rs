@@ -1,12 +1,13 @@
 //! Task waiver decisions and expiry for the rules writer.
-use crate::{redact::single_line, schema, validate::map};
+use crate::{edit, redact::single_line, schema, validate::map};
 use anyhow::{Context, Result, ensure};
 use chrono::Duration;
 use hgl_ai_kit::{
-    Time,
+    Hub, Time,
     clock::{parse_stamp, utc_stamp},
 };
 use serde_json::{Value, json};
+use std::{collections::BTreeMap, fmt::Write};
 
 // Add a proof once every service enforcing it reads task waivers.
 pub(crate) const READABLE_PROOFS: &[&str] = &[];
@@ -43,10 +44,7 @@ pub fn attribute(
     let Some(waivers) = doc.get_mut("waivers").and_then(Value::as_object_mut) else {
         return Ok(());
     };
-    let mut set = json!({"rev":base,"at":stamp,"by":event["by"],"reason":event["reason"]});
-    if let Some(thread) = event.get("thread") {
-        set["thread"] = thread.clone();
-    }
+    let set = edit::attribution(event, base, stamp);
     let request_id = event["keys"][0]
         .as_str()
         .and_then(|key| key.strip_prefix("waivers."));
@@ -56,17 +54,11 @@ pub fn attribute(
             continue;
         }
         ensure!(waiver.is_object(), "waiver must be an object");
-        waiver["set"] = set.clone();
         if waiver.get("until").is_none() {
             waiver["until"] = json!(utc_stamp(now + Duration::days(1)));
         }
+        edit::attribute(waiver, Some(prior), &set);
         check(id, waiver, now, readable)?;
-        if let Some(previous_set) = prior.get("set") {
-            let written = std::mem::replace(&mut waiver["set"], previous_set.clone());
-            if *waiver != *prior {
-                waiver["set"] = written;
-            }
-        }
     }
     Ok(())
 }
@@ -81,16 +73,72 @@ pub fn unexpired(waivers: &Value, now: Time) -> Value {
 }
 
 pub fn prune(doc: &mut Value, now: Time) -> bool {
+    retain(doc, |waiver| end(waiver).is_none_or(|until| until > now))
+}
+
+fn retain(doc: &mut Value, mut keep: impl FnMut(&Value) -> bool) -> bool {
     let Some(waivers) = doc.get_mut("waivers").and_then(Value::as_object_mut) else {
         return false;
     };
     let before = waivers.len();
-    waivers.retain(|_, waiver| end(waiver).is_none_or(|until| until > now));
+    waivers.retain(|_, waiver| keep(waiver));
     let removed = waivers.len() != before;
     if removed && waivers.is_empty() {
         doc.as_object_mut().unwrap().remove("waivers");
     }
     removed
+}
+
+fn task(waiver: &Value) -> Option<(&str, u64)> {
+    Some((waiver["repo"].as_str()?, waiver["issue"].as_u64()?))
+}
+
+fn task_key(repo: &str, issue: u64) -> String {
+    let mut key = String::from("doc.state.task.");
+    for byte in repo.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' {
+            key.push(char::from(byte));
+        } else {
+            write!(key, "_{byte:02x}").unwrap();
+        }
+    }
+    write!(key, ".{issue}").unwrap();
+    key
+}
+
+/// The state projection can lag a set. Only a task document written after
+/// the waiver was set can provide evidence that its head was superseded.
+pub async fn prune_superseded(h: &dyn Hub, doc: &mut Value) -> Result<bool> {
+    let mut tasks = BTreeMap::new();
+    for (_, waiver) in map(&doc["waivers"]) {
+        if let Some((repo, issue)) = task(waiver)
+            && !tasks.contains_key(&(repo.to_owned(), issue))
+        {
+            let state = h.doc_get(&task_key(repo, issue)).await?;
+            tasks.insert((repo.to_owned(), issue), state);
+        }
+    }
+    Ok(retain(doc, |waiver| {
+        let Some((repo, issue)) = task(waiver) else {
+            return true;
+        };
+        let Some(Some(state)) = tasks.get(&(repo.to_owned(), issue)) else {
+            return true;
+        };
+        let Some(at) = waiver["set"]["at"].as_str().and_then(parse_stamp) else {
+            return true;
+        };
+        let head = state.value["pr"]["head"].as_str().filter(|head| {
+            head.len() == 40
+                && head
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        });
+        state.created < at + Duration::seconds(1)
+            || state.value["repo"] != repo
+            || state.value["issue"] != issue
+            || head.is_none_or(|head| waiver["head"] == head)
+    }))
 }
 
 fn describe(id: &str, waiver: &Value, status: &str) -> String {

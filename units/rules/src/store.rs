@@ -481,6 +481,12 @@ pub(crate) async fn apply_with_waiver_readers(
                         }
                         if m.body.get("revert").is_some() {
                             waiver::prune(&mut doc, now);
+                            waiver::prune_superseded(h, &mut doc).await?;
+                            let keys = event["keys"].as_array_mut().unwrap();
+                            keys.retain(|key| key != "waivers");
+                            if old.get("waivers") != doc.get("waivers") {
+                                keys.push(json!("waivers"));
+                            }
                         }
                         let key = m.body["key"].as_str().unwrap_or_default();
                         let checked = if key.starts_with("waivers.") || key.is_empty() {
@@ -528,7 +534,12 @@ pub(crate) async fn apply_with_waiver_readers(
         let prepared = async {
             let (mut document, mut event) = planned?;
             let expired = waiver::prune(&mut document, now);
-            if expired || event["verb"] == "revert" && old["waivers"] != document["waivers"] {
+            let superseded = if matches!(input, Input::Request(_)) && event["verb"] == "revert" {
+                false // Already normalized before authorization and comparison.
+            } else {
+                waiver::prune_superseded(h, &mut document).await?
+            };
+            if expired || superseded {
                 let keys = event["keys"].as_array_mut().unwrap();
                 if !keys.iter().any(|key| key == "waivers") {
                     keys.push(json!("waivers"));

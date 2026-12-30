@@ -124,3 +124,46 @@ async fn no_waivers_or_flow_keeps_an_ordinary_edit_and_show() {
         json!({"revision":reply["revision"],"document":{"tasks_in_hand":2}})
     );
 }
+
+#[tokio::test]
+async fn a_newer_observed_head_removes_a_stored_waiver_on_the_next_write() {
+    let (hub, clock) = MemoryHub::scripted();
+    let ctx = context(&hub);
+    clock.set("2026-12-29T11:59:59Z".parse().unwrap());
+    let state = hub.connect("state");
+    let key = "doc.state.task.demo.691";
+    let mut row = json!({"repo":"demo","issue":691,"pr":{"number":12,"head":"a".repeat(40)}});
+    let revision = state.doc_create(key, row.clone()).await.unwrap();
+    clock.advance(Duration::seconds(2));
+    ctx.hub.doc_create(RULES, stored()).await.unwrap();
+
+    // An observation older than the waiver cannot prove it was superseded.
+    ok(&ctx, &set("change", "tasks_in_hand", json!(2))).await;
+    assert_eq!(current(&ctx).await["waivers"], stored()["waivers"]);
+
+    row["pr"]["head"] = json!("c".repeat(40));
+    state.doc_update(key, row, revision).await.unwrap();
+    ok(&ctx, &set("next", "tasks_in_hand", json!(3))).await;
+    assert!(current(&ctx).await.get("waivers").is_none());
+    let log = store::log(ctx.hub.as_ref()).await.unwrap();
+    assert_eq!(
+        log.last().unwrap()["keys"],
+        json!(["tasks_in_hand", "waivers"])
+    );
+}
+
+#[tokio::test]
+async fn revert_does_not_log_an_expired_waiver_absent_on_both_sides() {
+    let (hub, clock) = MemoryHub::scripted();
+    let ctx = context(&hub);
+    clock.set("2026-12-30T11:59:59Z".parse().unwrap());
+    ctx.hub.doc_create(RULES, stored()).await.unwrap();
+    let archived = ok(&ctx, &set("archive", "tasks_in_hand", json!(2))).await;
+    clock.advance(Duration::seconds(1));
+    ok(&ctx, &set("cleanup", "tasks_in_hand", json!(3))).await;
+
+    ok(&ctx, &revert("restore", &archived["revision"])).await;
+    assert_eq!(current(&ctx).await, json!({"tasks_in_hand":2}));
+    let log = store::log(ctx.hub.as_ref()).await.unwrap();
+    assert_eq!(log.last().unwrap()["keys"], json!(["tasks_in_hand"]));
+}
