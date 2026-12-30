@@ -12,8 +12,14 @@
           "description": "Reservation for the successful test pack. Copy unchanged through placement and retry and into the build record and event.",
           "type": "object",
           "properties": {
-            "stack": {"$ref": "../common/envelope.v1.schema.json#/properties/id"},
-            "until": {"$ref": "../common/envelope.v1.schema.json#/properties/until"}
+            "stack": {
+              "description": "The stack generation under which this build is reserved.",
+              "$ref": "../common/envelope.v1.schema.json#/properties/id"
+            },
+            "until": {
+              "description": "UTC end of the reservation. The builder refuses a deadline at or before acceptance or more than 24 hours after acceptance.",
+              "$ref": "../common/envelope.v1.schema.json#/properties/until"
+            }
           },
           "required": ["stack", "until"]
         },

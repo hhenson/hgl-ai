@@ -6,6 +6,15 @@
   "properties": {
     "proof": {"$ref": "evt.builder.built.v3.schema.json#/properties/proof"},
     "compile_only": {"$ref": "req.builder.run.v3.schema.json#/properties/compile_only"},
+    "reservation_ended": {
+      "description": "The builder alone records the first end of compile_only.keep, even while the build is in progress. It preserves this field on every later write. A deadline end uses keep.until as its time. An expired deadline is effective even before this field is written.",
+      "type": "object",
+      "properties": {
+        "at": {"$ref": "../common/envelope.v1.schema.json#/properties/time"},
+        "reason": {"enum": ["release", "deadline"]}
+      },
+      "required": ["at", "reason"]
+    },
     "handoff": {
       "properties": {
         "job": {"$ref": "req.builder.run.v3.schema.json"}

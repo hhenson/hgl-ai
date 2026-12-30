@@ -182,25 +182,38 @@ compile-only gate carries `proof` set to `compiled` for its `tree` and
 `base_sha`. Omitting `compile_only` keeps the ordinary gate.
 
 For stack work, the lander supplies `compile_only.keep` with a unique stack
-generation id and a UTC deadline. It uses a fresh generation when the ordered
-merge chain changes. The deadline must be after acceptance and at most 24
-hours from it. Before reporting `compiled`, the builder durably reserves
+generation id and a UTC deadline. Each build keeps its original generation.
+Appending a member preserves all earlier prefixes. Removing or changing
+a member preserves the prefixes below that position. Build the affected
+suffix under a fresh generation, and release a reservation only when no
+live stack still uses that prefix. The deadline must be after acceptance
+and at most 24 hours from it. Before reporting `compiled`, the builder durably reserves
 the test pack under its build id through that deadline. If it cannot reserve
 the full pack, the build fails. The event and record copy the reservation
 scope. The builder preserves the reservation across restarts and ordinary
-artifact pruning. Builds without `keep` use ordinary artifact retention.
+artifact pruning. For `reused.from`, reserve the bytes of the build that
+did the work until the last reservation on those bytes ends. Builds without
+`keep` use ordinary artifact retention.
 
-When the stack lands or is discarded, the lander sends
-`req.builder.release-pack.v1` for each reservation, routed to its builder.
+When a reservation loses its last live stack, including when the stack
+lands or is discarded, the lander sends `req.builder.release-pack.v1`.
+If the request names no host, the receiving builder resolves the host from
+the build record and passes the request on when needed.
 The reservation ends on release or at the deadline, whichever comes first.
-Release is idempotent. Return `done` when the end is recorded or the pack
-is already gone. Refuse a known build and stack mismatch. An ended reservation
-cannot be revived by retry or by a late build completion. After the end,
-ordinary artifact pruning can reclaim the bytes.
+The builder records the first end in `doc.builder.build.v3.reservation_ended`
+even if the build is still in progress, and preserves it on every later write.
+Release is idempotent. Return `done` once the end is durable, including on
+repeats. If the build record is already gone, return `done` only when that
+reservation can no longer take effect. Refuse a known build and stack
+mismatch. An ended reservation cannot be revived by retry or by late build
+completion. An early release ends retention without changing the build's
+compile result. After the end, ordinary pruning can reclaim unreserved bytes.
 
 For stack diagnosis, send `req.tester.programs.v2` with the build id,
-exact checkout root tree, program names and stack generation. The tester
-checks the build record and compiled proof before obtaining the pack.
+exact checkout root tree, program names and the generation recorded for
+that build. The tester checks the build record and compiled proof before
+obtaining the pack. A reservation is live while `compile_only.keep.until`
+is in the future and `reservation_ended` is absent.
 A tree or stack mismatch is refused with a reason. If the reservation
 has ended or the pack is gone, reply `refused` with a reason and
 `value.kind` set to `build_not_kept`. Verify the requested pack before
@@ -211,10 +224,11 @@ existing callers. Both versions answer with `reply.v1` and
 name gets one result.
 
 After a stack test fails, the lander requests the failed programs in
-parallel at every kept prefix, including the unchanged base for comparison.
+parallel at every member's kept prefix.
 It matches answers by request id and build and compares each program at
 adjacent positions in merge order. A pass immediately below a failure
-identifies the member that introduced that failure. Missing packs,
+identifies the member that introduced that failure. At the first member,
+a failure on its own build identifies that member. Missing packs,
 missing results and `not_run` leave that comparison unresolved. The
 results are findings. Neither the compile proof nor the named results
 satisfy `tested` or authorize landing.
