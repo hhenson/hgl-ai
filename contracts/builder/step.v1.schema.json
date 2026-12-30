@@ -70,6 +70,10 @@
     "parser": {
       "enum": ["cargo", "gcc", "clang", "msvc", "ctest", "catch2", "junit", "hgl-test", "lines"]
     },
+    "compile": {
+      "description": "Optional compile-ahead role for a recipe step. `check` checks or compiles without leaving output that a test needs, as a formatter or lint step does. `build` produces output that other steps need. `suites` produces the test programs that are packed. Compile ahead reads this key only from the activated recipe and ignores it in the recipe from the change being built. A step without this key uses the existing command classification. A step with this key and `parser = \"cargo\"` still has its Cargo messages parsed.",
+      "enum": ["check", "build", "suites"]
+    },
     "needs": {
       "type": "array",
       "items": {"type": "string", "pattern": "^((sdk|tool|step|source|git):)?[A-Za-z0-9_.+-]+$"}

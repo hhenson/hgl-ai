@@ -1,0 +1,5 @@
+{
+  "name": "compile",
+  "run": "cargo build --locked",
+  "compile": ["build"]
+}
