@@ -321,6 +321,14 @@ fn replay(saved: &Value, fingerprint: &str) -> Result<Reply> {
 }
 
 pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
+    apply_with_waiver_readers(h, input, waiver::READABLE_PROOFS).await
+}
+
+pub(crate) async fn apply_with_waiver_readers(
+    h: &dyn Hub,
+    input: Input<'_>,
+    readable: &[&str],
+) -> Result<Reply> {
     let mut fingerprint = String::new();
     if let Input::Request(m) = input {
         edit::authorize(m)?;
@@ -476,7 +484,7 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                         }
                         let key = m.body["key"].as_str().unwrap_or_default();
                         let checked = if key.starts_with("waivers.") || key.is_empty() {
-                            waiver::attribute(&old, &mut doc, &event, base.0, &stamp, now)
+                            waiver::attribute(&old, &mut doc, &event, base.0, &stamp, now, readable)
                         } else {
                             Ok(())
                         };

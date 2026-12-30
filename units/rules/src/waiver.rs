@@ -2,24 +2,22 @@
 use crate::{redact::single_line, schema, validate::map};
 use anyhow::{Context, Result, ensure};
 use chrono::Duration;
-use hgl_ai_kit::{Time, clock::parse_stamp};
+use hgl_ai_kit::{
+    Time,
+    clock::{parse_stamp, utc_stamp},
+};
 use serde_json::{Value, json};
 
 // Add a proof once every service enforcing it reads task waivers.
-const READABLE_PROOFS: &[&str] = &[];
+pub(crate) const READABLE_PROOFS: &[&str] = &[];
 
 fn end(waiver: &Value) -> Option<Time> {
     parse_stamp(waiver["until"].as_str()?)
 }
 
 fn check(id: &str, waiver: &Value, now: Time, readable: &[&str]) -> Result<()> {
-    let until =
-        end(waiver).context("waiver until must be an explicit UTC expiry (YYYYMMDDTHHMMSSZ)")?;
+    let until = end(waiver).context("waiver until must be a UTC expiry (YYYYMMDDTHHMMSSZ)")?;
     ensure!(until > now, "waiver until must be in the future");
-    ensure!(
-        until - now <= Duration::days(1),
-        "waiver until may be at most one day away"
-    );
     let proof = waiver["proof"].as_str().context("waiver needs a proof")?;
     ensure!(
         schema::section("waivers", &json!({(id):waiver})),
@@ -40,6 +38,7 @@ pub fn attribute(
     base: u64,
     stamp: &str,
     now: Time,
+    readable: &[&str],
 ) -> Result<()> {
     let Some(waivers) = doc.get_mut("waivers").and_then(Value::as_object_mut) else {
         return Ok(());
@@ -58,7 +57,10 @@ pub fn attribute(
         }
         ensure!(waiver.is_object(), "waiver must be an object");
         waiver["set"] = set.clone();
-        check(id, waiver, now, READABLE_PROOFS)?;
+        if waiver.get("until").is_none() {
+            waiver["until"] = json!(utc_stamp(now + Duration::days(1)));
+        }
+        check(id, waiver, now, readable)?;
         if let Some(previous_set) = prior.get("set") {
             let written = std::mem::replace(&mut waiver["set"], previous_set.clone());
             if *waiver != *prior {

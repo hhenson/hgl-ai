@@ -14,11 +14,10 @@ async fn refuses_waiver_without_a_supported_reader_or_valid_end() {
     let mut waiver = stored()["waivers"]["restore"].clone();
     waiver.as_object_mut().unwrap().remove("set");
     for (i, (until, reason)) in [
-        (None, "explicit UTC expiry"),
-        (Some("20261232T000000Z"), "explicit UTC expiry"),
+        (None, "can honor waiver of reviewed"),
+        (Some("20261232T000000Z"), "must be a UTC expiry"),
         (Some("20261218T000000Z"), "must be in the future"),
-        (Some("20261219T000001Z"), "at most one day"),
-        (Some("20261219T000000Z"), "can honor waiver of reviewed"),
+        (Some("20261225T000000Z"), "can honor waiver of reviewed"),
     ]
     .into_iter()
     .enumerate()
@@ -39,6 +38,46 @@ async fn refuses_waiver_without_a_supported_reader_or_valid_end() {
         &controller(set("controller", "waivers.restore", waiver)),
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_supported_set_records_the_expiry_attribution_and_consequence() {
+    let (_, ctx) = fixture();
+    let mut waiver = stored()["waivers"]["restore"].clone();
+    // The published example carries another date and attribution.
+    waiver.as_object_mut().unwrap().remove("until");
+    for (id, until) in [
+        ("default-end", "20261219T000000Z"),
+        ("explicit-end", "20261225T000000Z"),
+    ] {
+        if id == "explicit-end" {
+            waiver["until"] = json!(until);
+        }
+        let req = set(id, "waivers.restore", waiver.clone());
+        let reply = store::apply_with_waiver_readers(
+            ctx.hub.as_ref(),
+            store::Input::Request(&req),
+            &["reviewed"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.state, State::Done);
+        let reply = reply.value.unwrap();
+        assert_eq!(reply["state"], "changed");
+        assert_eq!(
+            reply["warnings"],
+            json!([format!(
+                "waiver restore leaves out reviewed for demo#691 at {} until {until}",
+                waiver["head"].as_str().unwrap()
+            )])
+        );
+        let doc = current(&ctx).await;
+        let kept = &doc["waivers"]["restore"];
+        assert_eq!(kept["until"], until);
+        assert_eq!(kept["set"]["at"], "20261218T000000Z");
+        assert_eq!(kept["set"]["by"], "op");
+        assert_eq!(kept["set"]["reason"], "adjust");
+    }
 }
 
 #[tokio::test]
