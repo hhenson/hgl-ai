@@ -5,7 +5,7 @@ use crate::{
     review_judge::{Limits, matches_flow},
     review_policy::{PolicyDoc, When},
 };
-use hgl_ai_kit::{Hub, Time, clock::parse_stamp, way::Check};
+use hgl_ai_kit::{Hub, Time, clock::parse_stamp, landing::ExceptionStyle, way::Check};
 use serde_json::{Value, json};
 
 const JOIN: [&str; 6] = [
@@ -309,17 +309,8 @@ impl Flow {
             .iter()
             .filter(|e| e["proof"] == LINES[item - 1])
         {
-            // Status is limited to printable ASCII. Keep the order of
-            // the fields in the landed comment, including both exceptions
-            // when a member supports another member's test waiver.
-            let mut line = format!("{} {}", e["kind"].as_str()?, LINES[item - 1]);
-            for (field, prefix) in [("by", " by "), ("until", " until "), ("reason", " - ")] {
-                if let Some(value) = e[field].as_str() {
-                    line.push_str(prefix);
-                    line.push_str(value);
-                }
-            }
-            lines.push(line);
+            // An omission and its supporting waiver both belong in status.
+            lines.push(ExceptionStyle::Status.line(e)?);
         }
         (!lines.is_empty()).then(|| lines.join(". "))
     }

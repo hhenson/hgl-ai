@@ -414,6 +414,7 @@ async fn role_reuse_follows_the_asking_seat_and_ask_id() {
         assert!(g.pass().await.is_err());
     }
     for change in [
+        |g: &mut Gate| g.maker["notify"] = json!("impl-demo-7"),
         |g: &mut Gate| g.maker["notify_parts"]["issue"] = json!(8),
         |g: &mut Gate| g.maker["asked"]["request"]["env"]["seat_parts"]["issue"] = json!(8),
         |g: &mut Gate| g.maker["asked"]["request"]["body"]["notify"] = json!("impl-demo-7"),
