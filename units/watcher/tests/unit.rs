@@ -1316,10 +1316,18 @@ fn ready_stalled_uses_current_landing_wait_and_rules() {
     assert!(landing[0].summary.contains("the landing queue"));
 
     task["open_waits"][1]["on"] = json!("gate");
-    assert!(check(&pr, &task, &raw)[0].summary.contains("the landing gate"));
+    assert!(
+        check(&pr, &task, &raw)[0]
+            .summary
+            .contains("the landing gate")
+    );
     task["open_waits"] = json!([]);
     task["state"] = json!({ "name": "FIXING" });
-    assert!(check(&pr, &task, &raw)[0].summary.contains("the author's turn"));
+    assert!(
+        check(&pr, &task, &raw)[0]
+            .summary
+            .contains("the author's turn")
+    );
     task["state"] = json!({});
     assert_eq!(check(&pr, &task, &raw), legacy);
 }
