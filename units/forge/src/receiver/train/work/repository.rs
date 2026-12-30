@@ -17,10 +17,18 @@ fn rows<'a>(doc: &'a Value, key: &str) -> &'a [Value] {
     doc[key].as_array().map_or(&[], Vec::as_slice)
 }
 
+pub(super) fn test_plan(build: &Value) -> &Value {
+    if kept::compile(build) {
+        &build["gate"]["request"]["body"]["plan"]
+    } else {
+        &build["test_plan"]
+    }
+}
+
 fn by_path(build: &Value) -> bool {
     rows(build, "steps")
         .iter()
-        .chain(rows(build, "test_plan"))
+        .chain(test_plan(build).as_array().into_iter().flatten())
         .any(|row| row["selection"] == "unrelated")
 }
 
@@ -32,7 +40,7 @@ fn release_work(rule: &ReleaseGate<'_>, build: &Value, run: &Value, base: &str) 
             // nightly and left out a required pull-request step.
             let mismatch = rows(build, "steps")
                 .iter()
-                .chain(rows(build, "test_plan"))
+                .chain(test_plan(build).as_array().into_iter().flatten())
                 .any(|row| row["trigger_skip"] == "trigger-mismatch");
             ensure!(
                 !mismatch || build["compared"] == base,
@@ -40,7 +48,7 @@ fn release_work(rule: &ReleaseGate<'_>, build: &Value, run: &Value, base: &str) 
             );
         }
         ReleaseGate::Cut(names) => {
-            let plan = build["test_plan"]
+            let plan = test_plan(build)
                 .as_array()
                 .context("missing release plan")?;
             for &name in names {
@@ -74,15 +82,18 @@ fn tested(run: &Value, build: &Value) -> Result<()> {
             "wrong Ready test target"
         );
     }
+    if kept::compile(build) {
+        kept::admission(build, run)?;
+    }
     ensure!(
-        run["test_plan"].is_null() || run["test_plan"] == build["test_plan"],
+        run["test_plan"].is_null() || run["test_plan"] == *test_plan(build),
         "wrong repository test plan"
     );
     plan_agrees(run, build)
 }
 
 fn plan_agrees(run: &Value, build: &Value) -> Result<()> {
-    let plan = build["test_plan"].as_array();
+    let plan = test_plan(build).as_array();
     let ran = rows(run, "steps");
     let omitted = plan.is_some_and(|p| p.iter().any(|row| !row["selection"].is_null()));
     ensure!(
@@ -248,13 +259,15 @@ impl<S: Source> Proof<'_, S> {
     }
 
     pub(super) async fn repository(&self, gate: &RepositoryGate) -> Result<()> {
-        self.repository_cited(gate, None).await
+        self.repository_cited(gate, None, || anyhow::bail!("missing kept gate events"))
+            .await
     }
 
     pub(super) async fn repository_cited(
         &self,
         gate: &RepositoryGate,
         mut places: Option<BTreeMap<(String, String), u64>>,
+        full_plan: impl FnOnce() -> Result<Plans>,
     ) -> Result<()> {
         let required = &gate.platforms;
         let mut builds = Records::new();
@@ -268,6 +281,11 @@ impl<S: Source> Proof<'_, S> {
                 }
             }
         }
+        let plans = if builds.values().any(kept::compile) {
+            Some(full_plan()?)
+        } else {
+            None
+        };
         let producers: BTreeSet<_> = runs
             .values()
             .filter_map(|r| r["reused"]["from"].as_str())
@@ -295,6 +313,15 @@ impl<S: Source> Proof<'_, S> {
                 "unexpected gate platform"
             );
             let build = lookup(&builds, &run["build"])?;
+            if kept::compile(build) {
+                ensure!(places.is_some(), "missing kept gate events");
+                plans.as_ref().context("missing repository plan")?.check(
+                    &pass,
+                    Run,
+                    run,
+                    self.target.base,
+                )?;
+            }
             if let Some(at) = &mut places {
                 let mut take = |kind: Kind, row: &Value| {
                     at.remove(&(
@@ -354,6 +381,20 @@ impl<S: Source> Proof<'_, S> {
                         || b["base_sha"] == self.target.base,
                     "wrong train base"
                 );
+                if kept::compile(b) {
+                    plans.as_ref().context("missing repository plan")?.check(
+                        &pass,
+                        Build,
+                        b,
+                        self.target.base,
+                    )?;
+                    // A pack producer with no run has no test plan. The
+                    // cited admission already covers the release cut.
+                    if b.get("gate").is_none() {
+                        used_builds.insert(b["id"].as_str().context("missing build ID")?);
+                        continue;
+                    }
+                }
                 if b["id"] != build["id"] && b["id"] != prior["id"] {
                     plan_agrees(actual, b)?;
                 }

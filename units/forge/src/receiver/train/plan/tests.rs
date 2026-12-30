@@ -296,3 +296,65 @@ fn synthetic_packing_cannot_stand_in_for_a_required_command() {
         "unit packing was skipped"
     );
 }
+
+pub(in crate::receiver::train) const KEPT_BUILD: &str = "repo='demo-whole'
+unit='repository'
+[[step]]
+name='compile'
+paths=['src']
+run='true'
+[[step]]
+name='lint'
+run='true'
+[[step]]
+name='publish'
+on=['main']
+run='true'
+[[step]]
+name='pack'
+run='true'";
+
+pub(in crate::receiver::train) const KEPT_TESTS: &str = "repo='demo-whole'
+unit='repository'
+[[step]]
+name='unit'
+run='true'
+[[step]]
+name='night'
+on=['nightly']
+run='true'";
+
+const UNIT_TESTS: &str = "repo='demo'
+unit='builder'
+[[step]]
+name='contract'
+run='true'
+[[step]]
+name='crate-lists'
+run='true'";
+
+pub(in crate::receiver::train) fn kept_rev(repository: bool) -> u64 {
+    revision(if repository { KEPT_TESTS } else { UNIT_TESTS })
+}
+
+pub(in crate::receiver::train) fn kept(repository: bool) -> Plans {
+    if repository {
+        let mut root = Root::repository(KEPT_TESTS, false).unwrap();
+        root.observe(&BTreeSet::new()).unwrap();
+        return root
+            .full_repository("demo-whole", KEPT_BUILD, false)
+            .unwrap();
+    }
+    let plan = Unit {
+        build: Recipe::parse(
+            "repo='demo'\nunit='builder'\n[[step]]\nname='compile'\nrun='true'",
+            BUILD,
+        )
+        .unwrap(),
+        tests: Recipe::parse(UNIT_TESTS, TESTS).unwrap(),
+        test_rev: kept_rev(false),
+        nightly: false,
+        judged: false,
+    };
+    Plans(BTreeMap::from([("builder".into(), plan)]))
+}

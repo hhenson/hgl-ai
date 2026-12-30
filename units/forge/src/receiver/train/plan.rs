@@ -16,7 +16,7 @@ const BUILD: &str = "file.builder.recipe.v2";
 const TESTS: &str = "file.tester.tests.v2";
 const REPOSITORY: &str = "repository";
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Recipe {
     repo: String,
     unit: Option<String>,
@@ -24,13 +24,13 @@ struct Recipe {
     release: Option<Release>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Release {
     paths: Vec<String>,
     steps: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Step {
     name: String,
     run: Value,
@@ -174,6 +174,27 @@ impl Root {
             nightly: None,
             stacked,
         })
+    }
+
+    // Repository-only landings normally rely on the persisted plan. A
+    // kept gate needs the same independent reconstruction as a unit train.
+    pub(super) fn full_repository(&self, repo: &str, text: &str, judged: bool) -> Result<Plans> {
+        let (tests, test_rev) = self.tests.as_ref().context("missing repository tests")?;
+        let build = Recipe::parse(text, BUILD)?;
+        ensure!(
+            [&build, tests]
+                .iter()
+                .all(|r| r.repo == repo && r.unit.as_deref() == Some(REPOSITORY)),
+            "wrong gate recipe owner"
+        );
+        let unit = Unit {
+            build,
+            tests: tests.clone(),
+            test_rev: *test_rev,
+            nightly: self.nightly.context("missing release comparison")?,
+            judged,
+        };
+        Ok(Plans(BTreeMap::from([(REPOSITORY.into(), unit)])))
     }
 
     // No release rule, an ordinary change under a release rule, or a
@@ -378,7 +399,34 @@ impl Unit {
                 "no release step on this platform"
             );
         }
-        if whole {
+        let kept = kind == Kind::Build && doc.get("compile_only").is_some();
+        if kept {
+            ensure!(
+                whole || doc.get("compared").is_none(),
+                "unexpected repository plan"
+            );
+            // A producer behind reuse may supply the pack without having
+            // its own run. Check its build rows below in either case.
+            if let Some(gate) = doc.get("gate") {
+                let scope = &gate["request"]["body"];
+                compare(&tests, &scope["plan"], true)?;
+                let expected = self
+                    .tests
+                    .step
+                    .iter()
+                    .filter(|s| tests.contains_key(s.name.as_str()))
+                    .map(|s| s.name.as_str());
+                let actual = scope["plan"]
+                    .as_array()
+                    .context("missing gate plan")?
+                    .iter()
+                    .filter_map(|s| s["name"].as_str());
+                ensure!(
+                    scope["test_rev"] == self.test_rev && expected.eq(actual),
+                    "wrong admitted test recipe or order"
+                );
+            }
+        } else if whole {
             compare(&tests, &doc["test_plan"], true)?;
         } else {
             ensure!(
@@ -436,6 +484,9 @@ impl Unit {
         ensure!(builds.len() > offset, "empty gate build");
         builds.entry("pack").or_insert(Run);
         compare(&builds, &doc["steps"], false)?;
+        if kept {
+            quick_steps(&builds, &doc["compile_only"])?;
+        }
         if doc.get("reused").is_none() {
             let pack = doc["steps"]
                 .as_array()
@@ -451,6 +502,23 @@ impl Unit {
         }
         Ok(())
     }
+}
+
+fn quick_steps(builds: &Rows<'_>, options: &Value) -> Result<()> {
+    let mut extras: BTreeSet<_> = builds
+        .iter()
+        .filter_map(|(&name, expected)| {
+            (!matches!(name, "compile" | "pack") && !matches!(expected, Skip(_))).then_some(name)
+        })
+        .collect();
+    for name in options["quick_steps"].as_array().into_iter().flatten() {
+        ensure!(
+            extras.remove(name.as_str().context("invalid quick step")?),
+            "invalid quick step"
+        );
+    }
+    ensure!(extras.is_empty(), "missing quick step");
+    Ok(())
 }
 
 fn compare(expected: &Rows<'_>, rows: &Value, plan: bool) -> Result<()> {

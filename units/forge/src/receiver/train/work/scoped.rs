@@ -114,7 +114,17 @@ pub(in crate::receiver::train) fn verify(
                 "repeated tested event"
             );
         }
-        proof.repository_cited(gate, Some(ids)).await
+        proof
+            .repository_cited(gate, Some(ids), || {
+                use crate::receiver::train::scope::{Objects, Source as _};
+                let recipe = Objects(cfg).file(proof.target.base, "recipe.toml")?;
+                gate.root.full_repository(
+                    &tasks.repo,
+                    &recipe,
+                    cfg.judge_repository.as_deref() == Some(tasks.repo.as_str()),
+                )
+            })
+            .await
     })
 }
 
