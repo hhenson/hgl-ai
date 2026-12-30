@@ -446,7 +446,7 @@ const RESOURCE_COLUMNS: [(&str, bool); 9] = [
     ("STATUS", false),
 ];
 
-const WAITS_COLUMNS: [(&str, bool); 2] = [("WAIT", false), ("DURATION", false)];
+const WAITS_COLUMNS: [(&str, bool); 2] = [("WAIT", false), ("VALUE", false)];
 
 /// One group's summary row for the human-readable `build speed` table.
 #[derive(Debug, Clone, PartialEq)]
@@ -1927,29 +1927,32 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
         let want = "\
 waits on host-a (owner 1734540000000000000)
 ready_placement = false
-WAIT            DURATION
-absent_for      45m
-alive_every     30s
-alive_for       2m
-artifact_copy   1m
-artifact_retry  5s
-build_limit     0s
-cap_grace       25s
-claim_late      1h
-claim_look      2m
-fault_known     7d
-fetch_main      10m
-kept_retry      30s
-look_retry      30s
-owner_retry     30s
-ready_ask       30s
-remote_grace    10s
-reply_kept      30s
-reread          30s
-result_retry    15s
-rules_retry     30s
-standby_return  2s
-step_output     5s
+WAIT               VALUE
+absent_for         45m
+alive_every        30s
+alive_for          2m
+artifact_cache     16
+artifact_copy      1m
+artifact_retry     5s
+build_limit        0s
+cap_grace          25s
+claim_late         1h
+claim_look         2m
+fault_known        7d
+fetch_main         10m
+kept_retry         30s
+look_retry         30s
+owner_retry        30s
+ready_ask          30s
+remote_grace       10s
+reply_kept         30s
+reply_refusals     5
+reply_sweep_floor  1000
+reread             30s
+result_retry       15s
+rules_retry        30s
+standby_return     2s
+step_output        5s
 ";
         assert_eq!(super::waits("host-a", &doc), want);
 
@@ -1965,7 +1968,7 @@ step_output     5s
         let want = "\
 waits on host-b (owner 7)
 refused: waits.kept_retry is not from 1s to 3600s
-WAIT           DURATION
+WAIT           VALUE
 artifact_copy  0s
 fetch_main     1h
 kept_retry     90s

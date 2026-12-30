@@ -2,7 +2,7 @@
 //! (`notes[].matched`, hgl-ai#2664). The bridge proves it from the hub's records. The role
 //! has no hub, and checks what the request itself shows before a wait ends or Ready is made.
 use crate::job::matches;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use hgl_ai_kit::testing::layout::Layout;
 use serde_json::Value;
 
@@ -50,6 +50,47 @@ fn sent(layout: &Layout, unit: &str, note: &Value) -> Result<()> {
     Ok(())
 }
 
+enum MatchKind<'a> {
+    Build,
+    Test,
+    Helper(&'a str),
+    Question,
+}
+
+impl<'a> MatchKind<'a> {
+    fn read(wait: &'a Value) -> Result<Self> {
+        ensure!(
+            wait["id"].as_str().is_some_and(crate::job::id),
+            "invalid match id"
+        );
+        let kind = &wait["kind"];
+        let matched = match kind.as_str() {
+            Some("build") => Self::Build,
+            Some("test") => Self::Test,
+            Some(of @ ("debug" | "tests")) => Self::Helper(of),
+            Some("question") => Self::Question,
+            _ => bail!("unknown match kind {kind}"),
+        };
+        ensure!(
+            matches!(matched, Self::Build | Self::Test) || wait.get("result").is_none(),
+            "result is not allowed for match kind {kind}"
+        );
+        Ok(matched)
+    }
+}
+
+/// Check match fields common to all turn requests before choosing a turn parser.
+pub fn check_matches(request: &Value) -> Result<()> {
+    if let Some(notes) = request["notes"].as_array() {
+        for (index, item) in notes.iter().enumerate() {
+            if let Some(wait) = item.get("matched").filter(|wait| !wait.is_null()) {
+                MatchKind::read(wait).map_err(|why| anyhow!("notes[{index}].matched: {why}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Check one delivery to `seat`, which waits for `asked`. Without a match it ends no wait.
 pub fn check(
     seat: &Value,
@@ -83,9 +124,10 @@ fn check_in(
         );
     }
     let Some(wait) = wait else { return Ok(()) };
+    let matched = MatchKind::read(wait)?;
     let id = &wait["id"];
     ensure!(
-        id.as_str().is_some_and(crate::job::id) && *id == env["about"]["ask"],
+        *id == env["about"]["ask"],
         "the reply answers another ask than its match"
     );
     let to = match (env.get("to"), env.get("to_parts")) {
@@ -103,9 +145,9 @@ fn check_in(
         asked.is_none_or(|a| a.as_array().is_some_and(|ids| ids.contains(id))),
         "the handoff does not list the ask that the reply answers"
     );
-    match (wait["kind"].as_str(), kind) {
-        (Some("build"), "note.build" | "note.test") => built(wait, body, kind == "note.test"),
-        (Some("test"), "note.test") => {
+    match (matched, kind) {
+        (MatchKind::Build, "note.build" | "note.test") => built(wait, body, kind == "note.test"),
+        (MatchKind::Test, "note.test") => {
             ensure!(body["kind"] == "custom", "a direct test has a custom reply");
             ensure!(
                 wait["ref"] == body["id"],
@@ -113,8 +155,8 @@ fn check_in(
             );
             scope(wait, body)
         }
-        (Some(of @ ("debug" | "tests")), "note.report") if no_helper => no_report(of, wait, note),
-        (Some(of @ ("debug" | "tests")), "note.report") => helped(of, wait, note),
+        (MatchKind::Helper(of), "note.report") if no_helper => no_report(of, wait, note),
+        (MatchKind::Helper(of), "note.report") => helped(of, wait, note),
         _ => bail!("{kind} does not answer this ask"),
     }
 }
@@ -319,6 +361,27 @@ mod tests {
         let asked = r["handoff"]["record"]["role"]["asked"].take();
         let item = &mut r["notes"][0];
         (seat, asked, item["note"].take(), item["matched"].take())
+    }
+
+    #[test]
+    fn a_turn_refuses_misplaced_results_before_selecting_a_parser() {
+        let wait = &crate::job::example("matched-debug-report")["notes"][0]["matched"];
+        let result =
+            &crate::job::example("matched-release-result")["notes"][0]["matched"]["result"];
+        for name in ["matched-debug-report", "landed-distil"] {
+            let mut turn = crate::job::example(name);
+            assert!(crate::parse_turn(&turn).is_ok(), "{name}");
+            turn["notes"][0]["matched"] = wait.clone();
+            turn["notes"][0]["matched"]["result"] = result.clone();
+            for kind in ["debug", "tests", "question"] {
+                turn["notes"][0]["matched"]["kind"] = kind.into();
+                assert_eq!(
+                    crate::parse_turn(&turn).err().unwrap().to_string(),
+                    format!("notes[0].matched: result is not allowed for match kind \"{kind}\""),
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]
