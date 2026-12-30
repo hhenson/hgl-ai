@@ -1631,6 +1631,7 @@ async fn pin_turn(
                     single_line(&why.to_string(), 1024)
                 );
                 result["outcome"] = "blocked".into();
+                result["why"] = json!(single_line(&why.to_string(), 512));
                 result["messages"] = json!([{
                     "kind": "evt.roles.blocked", "about": about, "body": {"text": text}
                 }]);
