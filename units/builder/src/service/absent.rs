@@ -171,16 +171,9 @@ impl Worker {
             return Ok(false);
         }
         let _guard = self.pack_changes.lock().await;
-        if get(h, id).await?.revision != offer.revision
-            || self.active.lock().unwrap().contains_key(id)
-            || self.held_beside(id)
-            || self.kept.has(id)
-            || self.lane.holds(id)
-            || self.slots.writing(id)
-        {
+        if !self.clear_returning_attempt(h, id, offer).await? {
             return Ok(false);
         }
-        self.forget_attempt(id)?;
         let mut next = self.initial(h, id, row["asked"].clone());
         carry_attempt(h, row, &mut next, resolved(row), true);
         match h.doc_update(&offer.name, next, offer.revision).await {
@@ -384,22 +377,21 @@ impl Worker {
             }
             not_run(hub, &mut r, TASK_OVER, Some("ended"));
         }
-        // A return via the queue watch can race this absence scan. Never
-        // clear files from a newer attempt that already claimed the ID.
-        let returning = if had(&row, here)
-            && crate::lane::compile::kept_repository(asked_body(&row["asked"]))
-        {
+        // On a first visit there is no old attempt here. Any files may
+        // already belong to a direct transfer that won during placement.
+        crate::build::check_build_id(id)?;
+        let returning = if had(&row, here) {
+            let Some(previous) = &saved else {
+                return Ok(());
+            };
             let guard = self.pack_changes.lock().await;
-            if let Some(d) = &saved
-                && get(hub, id).await?.revision != d.revision
-            {
+            if !self.clear_returning_attempt(hub, id, previous).await? {
                 return Ok(());
             }
             Some(guard)
         } else {
             None
         };
-        self.forget_attempt(id)?;
         // The last look, right before the write. A builder whose sign is there by now keeps its
         // build. From here on only a write of the record itself comes before this one: a
         // sign is another document, so one that comes in between is too late, and the
@@ -449,8 +441,25 @@ impl Worker {
         Ok(())
     }
 
+    // Callers hold pack_changes from this recheck through the ownership
+    // write. Either the queue watch or an absence scan may claim a return.
+    async fn clear_returning_attempt(&self, h: &dyn Hub, id: &str, previous: &Doc) -> Result<bool> {
+        if get(h, id).await?.revision != previous.revision
+            || self.active.lock().unwrap().contains_key(id)
+            || self.held_beside(id)
+            || self.kept.has(id)
+            || self.lane.holds(id)
+            || self.slots.writing(id)
+        {
+            return Ok(false);
+        }
+        self.forget_attempt(id)?;
+        Ok(true)
+    }
+
     /// Drop what an attempt here made of the build `id`, if a peer has it now.
     pub(super) async fn forget_moved(&self, h: &dyn Hub, id: &str) {
+        let _guard = self.pack_changes.lock().await;
         let here = &self.lane.cfg.host;
         let moved = |d: Doc| d.value["host"] != *here && had(&d.value, here);
         if get(h, id).await.is_ok_and(moved)

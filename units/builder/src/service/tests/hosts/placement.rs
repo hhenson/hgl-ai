@@ -666,7 +666,7 @@ on=["nightly"]
 needs=["sdk:night"]
 "#;
 
-async fn split_worker(site: &Site, here: &str, there: &str, comparison: bool) -> Worker {
+pub(super) async fn split_worker(site: &Site, here: &str, there: &str, comparison: bool) -> Worker {
     let mut cfg = site.worker.lane.cfg.clone();
     let peer = cfg.peers.values_mut().next().unwrap();
     peer.platform = Platform::Linux;
@@ -701,7 +701,7 @@ steps=["suite"]
     Worker::new(lane)
 }
 
-fn split_ask(h: &dyn Hub) -> Message {
+pub(super) fn split_ask(h: &dyn Hub) -> Message {
     let base = "b".repeat(40);
     let mut ask = gate();
     ask.env.v = 3;
