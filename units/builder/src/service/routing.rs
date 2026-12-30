@@ -385,11 +385,13 @@ impl Worker {
             mut recipe,
             packages,
             pending_omissions,
+            release_cut,
         } = self.placement_data_at(h, b, resolved, installed).await?;
         let trigger = request::trigger(b);
         let steps: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
         let checks = b["repo"] == crate::unit::HOME;
         let mut generated_checks = Vec::new();
+        let mut alternate = None;
         if let Some(recipe) = &mut recipe {
             if b["compile_only"].is_object()
                 && let Some(platform) = b["platform"].as_str()
@@ -397,7 +399,8 @@ impl Worker {
                 if let Some(arch) = b["arch"].as_str() {
                     recipe.steps.retain(|s| s.on_arch(Some(arch)));
                 }
-                crate::lane::compile::select(recipe, b, platform.parse()?)?;
+                alternate =
+                    crate::lane::compile::select(recipe, b, platform.parse()?, release_cut)?;
             }
             // Like Lane::prepare, the unit runs without path filtering.
             for step in &mut recipe.steps {
@@ -447,6 +450,9 @@ impl Worker {
             recipe
                 .as_ref()
                 .is_none_or(|recipe| sdk::can_serve(recipe, &plan, row))
+                || alternate
+                    .as_ref()
+                    .is_some_and(|r| sdk::can_serve(r, &plan, row))
         };
         if let Some(own) = own
             && !defer_affinity
@@ -649,6 +655,15 @@ impl Worker {
                 }
             }
         }
+        // If checkout must decide the trigger, prefer a host known to run
+        // both plans. A host serving just one is still a valid candidate.
+        if let (Some(pr), Some(night)) = (&recipe, &alternate) {
+            let both =
+                |r: &BuilderRecord| sdk::eligible(pr, &plan, r) && sdk::eligible(night, &plan, r);
+            if rows.iter().any(both) {
+                rows.retain(both);
+            }
+        }
         let Some(first) = rows.first() else {
             return Ok(Placement::Unsupported);
         };
@@ -662,10 +677,17 @@ impl Worker {
             .all(|r| r.platform == first.platform && r.arch == first.arch)
         {
             plan.arch.clone_from(&first.arch);
-            let needs = recipe
+            let mut needs = recipe
                 .as_ref()
                 .map(|recipe| sdk::sdk_needs(recipe, first.platform, &plan))
                 .unwrap_or_default();
+            if let Some(night) = &alternate {
+                // Each row already covers one complete plan. Only shared
+                // requirements can disqualify it at the final election.
+                let other = sdk::sdk_needs(night, first.platform, &plan);
+                needs.hard.retain(|key| other.hard.contains(key));
+                needs.soft.retain(|key| other.soft.contains(key));
+            }
             choose_serving(&rows, first.platform, pin.as_deref(), Some(&change), &needs)
                 .ok()
                 .flatten()

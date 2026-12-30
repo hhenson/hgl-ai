@@ -625,7 +625,11 @@ needs=["sdk:extra","tool:cmake"]
     .unwrap();
     let mut request = serde_json::json!({"purpose":"gate","unit":"repository","full":true,"compile_only":{"keep":{},"quick_steps":["night"]}});
     let mut selected = recipe.clone();
-    crate::lane::compile::select(&mut selected, &request, Platform::Macos).unwrap();
+    assert!(
+        crate::lane::compile::select(&mut selected, &request, Platform::Macos, None)
+            .unwrap()
+            .is_none()
+    );
     let plan = Plan {
         trigger: crate::request::trigger(&request),
         purpose: "gate".into(),
@@ -639,12 +643,32 @@ needs=["sdk:extra","tool:cmake"]
     assert!(!can_serve(&selected, &plan, &no_sdk));
     assert!(eligible(&selected, &plan, &capable));
 
-    // On a PR the unreviewed nightly producer is only a skipped row.
+    // Both plans succeed. Only a release cut needs the nightly producer.
     let mut conditional = recipe;
     conditional.steps[1].parser = crate::ParserKind::Cargo;
-    conditional.steps[1].run = crate::recipe::Run::One("unreviewed".into());
     request["compile_only"]["quick_steps"] = serde_json::json!([]);
-    crate::lane::compile::select(&mut conditional, &request, Platform::Macos).unwrap();
+    conditional.steps[1].run = crate::recipe::Run::One("cargo build".into());
+    let mut pr_only = no_sdk.clone();
+    pr_only.missing_toolchains.insert("cmake".into());
+    let choose = |r: &mut Recipe, cut| {
+        crate::lane::compile::select(r, &request, Platform::Macos, cut).unwrap()
+    };
+    let mut pr = conditional.clone();
+    let night = choose(&mut pr, None).unwrap();
+    assert!(eligible(&pr, &plan, &pr_only));
+    assert!(!can_serve(&night, &plan, &pr_only));
+    assert!(eligible(&night, &plan, &capable));
+    for cut in [false, true] {
+        let mut exact = conditional.clone();
+        assert!(choose(&mut exact, Some(cut)).is_none());
+        assert_eq!(can_serve(&exact, &plan, &no_tool), !cut);
+        assert_eq!(can_serve(&exact, &plan, &no_sdk), !cut);
+        assert!(eligible(&exact, &plan, &capable));
+    }
+
+    // On a PR the unreviewed nightly producer is only a skipped row.
+    conditional.steps[1].run = crate::recipe::Run::One("unreviewed".into());
+    assert!(choose(&mut conditional, None).is_none());
     assert_eq!(conditional.steps.len(), 1);
     assert!(can_serve(&conditional, &plan, &no_sdk));
 }

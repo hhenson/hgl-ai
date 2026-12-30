@@ -120,42 +120,48 @@ pub(super) fn add_quick_checks(recipe: &mut Recipe, b: &Value, main: &str) -> Re
     Ok(())
 }
 
-fn kept_repository(b: &Value) -> bool {
+pub(crate) fn kept_repository(b: &Value) -> bool {
     b["unit"] == crate::unit::REPOSITORY
         && b["full"] == true
         && b["compile_only"]["keep"].is_object()
 }
 
-/// Placement has no checkout yet. Try each trigger independently, so an
-/// unavailable command in one cannot veto a valid plan for the other.
-/// Only checkout decides which plan to execute and validates it again.
-pub(crate) fn select(recipe: &mut Recipe, b: &Value, platform: Platform) -> Result<()> {
+/// Filter placement copies independently. Without a comparison, return
+/// the nightly alternative alongside the PR if both plans are possible.
+pub(crate) fn select(
+    recipe: &mut Recipe,
+    b: &Value,
+    platform: Platform,
+    release_cut: Option<bool>,
+) -> Result<Option<Recipe>> {
     if !kept_repository(b) {
-        return select_for(recipe, b, platform, None);
+        select_for(recipe, b, platform, None)?;
+        return Ok(None);
     }
-    let candidates = |trigger| -> Result<BTreeSet<String>> {
+    let candidate = |trigger| -> Result<Recipe> {
         let mut copy = recipe.clone();
         select_steps(&mut copy, b, platform, None, &trigger)?;
-        Ok(copy.steps.into_iter().map(|s| s.name).collect())
-    };
-    let selected = match (
-        candidates(request::trigger(b)),
-        candidates(crate::build::Trigger::Nightly),
-    ) {
-        (Ok(mut pr), Ok(night)) => {
-            pr.extend(night);
-            pr
+        // Selection already applied this trigger. Do not filter a nightly
+        // step again by the request's PR trigger during SDK placement.
+        for step in &mut copy.steps {
+            step.on = None;
+            step.paths = None;
         }
-        (Ok(only), Err(_)) | (Err(_), Ok(only)) => only,
-        (Err(error), Err(_)) => return Err(error),
+        Ok(copy)
     };
-    recipe.steps.retain(|s| selected.contains(&s.name));
-    // This copy is only for placement. Every retained step can run, so
-    // SDK and tool checks must not filter it again by the PR trigger.
-    for step in &mut recipe.steps {
-        step.on = None;
-    }
-    Ok(())
+    let pr = || candidate(request::trigger(b));
+    let night = || candidate(crate::build::Trigger::Nightly);
+    let (primary, alternate) = match release_cut {
+        Some(false) => (pr()?, None),
+        Some(true) => (night()?, None),
+        None => match (pr(), night()) {
+            (Ok(pr), Ok(night)) => (pr, Some(night)),
+            (Ok(only), Err(_)) | (Err(_), Ok(only)) => (only, None),
+            (Err(error), Err(_)) => return Err(error),
+        },
+    };
+    *recipe = primary;
+    Ok(alternate)
 }
 
 pub(super) fn select_for(
@@ -323,6 +329,11 @@ pub(super) fn evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn select(recipe: &mut Recipe, b: &Value, platform: Platform) -> Result<()> {
+        super::select(recipe, b, platform, None).map(drop)
+    }
+
     #[test]
     fn quick_checks_are_generated_only_for_the_ordinary_judge() {
         let mut r = Recipe::parse(include_str!("../../../../recipe.toml")).unwrap();
