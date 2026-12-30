@@ -1,0 +1,97 @@
+use super::*;
+use serde_json::json;
+
+fn example() -> (Value, Value) {
+    let mark: Value = serde_json::from_str(include_str!(
+        "../../../../../contracts/lander/landing-attempt.v5.examples/ok/flow-with-waiver.json"
+    ))
+    .unwrap();
+    let land = mark["land"].clone();
+    let j = &land["members"][0]["judged"];
+    let rules = json!({"flow":[{"id":"restore-service","when":{"repo":["de?o*"]},"steps":{"land":{"needs":["reviewed","merges","pull-request"]}},"set":j["omitted"][0]["set"]}],"waivers":{"restore":j["needs"][1]["waiver"]["value"]}});
+    (land, rules)
+}
+
+#[test]
+fn exceptions_must_still_match_at_the_final_decision() {
+    let (mut land, rules) = example();
+    let now = stamp("20261230T115959Z").unwrap();
+    compare(&land, &rules, now).unwrap();
+    assert!(compare(&land, &rules, stamp("20261230T120000Z").unwrap()).is_err());
+    for (path, value) in [
+        ("/flow/0/steps/land/needs/1", json!("tested")),
+        ("/flow/0/set/rev", json!(41)),
+        ("/flow/0/set/by", json!("another")),
+        ("/flow/0/when/repo", json!(["other"])),
+        ("/waivers", json!({})),
+        ("/waivers/restore/set/reason", json!("changed")),
+    ] {
+        let mut changed = rules.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert!(compare(&land, &changed, now).is_err(), "{path}");
+    }
+    land["members"][0]["head"] = json!("c".repeat(40));
+    assert!(compare(&land, &rules, now).is_err());
+    assert!(legacy(&rules, "demo").is_err());
+    legacy(&rules, "different").unwrap();
+    legacy(&json!({}), "demo").unwrap();
+}
+
+#[test]
+fn only_one_of_two_changes_uses_the_review_waiver() {
+    let (mut land, mut rules) = example();
+    let mut second = land["members"][0].clone();
+    second["pr"] = json!(14);
+    second["issue"] = json!(13);
+    second["judged"]["needs"][1] = json!({"name":"reviewed","proof":{"places":[],"bounds":[]}});
+    land["members"].as_array_mut().unwrap().push(second);
+    let now = stamp("20261230T115959Z").unwrap();
+    compare(&land, &rules, now).unwrap();
+    rules["waivers"]["restore"]["issue"] = json!(13);
+    assert!(compare(&land, &rules, now).is_err());
+}
+
+#[test]
+fn v5_examples_use_scoped_refusals_and_require_exact_rules() {
+    for text in [
+        include_str!(
+            "../../../../../contracts/lander/landing-attempt.v5.examples/ok/flow-with-waiver.json"
+        ),
+        include_str!(
+            "../../../../../contracts/lander/landing-attempt.v5.examples/ok/units-gate.json"
+        ),
+        include_str!(
+            "../../../../../contracts/lander/landing-attempt.v5.examples/ok/train-tested-waiver.json"
+        ),
+    ] {
+        let mut mark: Value = serde_json::from_str(text).unwrap();
+        let read = |m: &Value| {
+            super::super::Mark::read(&format!("lander mark\n\n{m}"), |_, v2| assert!(v2))
+        };
+        read(&mark).unwrap();
+        mark["land"]["rules_rev"] = json!(44);
+        assert!(read(&mark).is_err());
+    }
+}
+
+#[test]
+fn a_train_waiver_must_cover_even_the_member_that_omits_tested() {
+    let mark: Value = serde_json::from_str(include_str!(
+        "../../../../../contracts/lander/landing-attempt.v5.examples/ok/train-tested-waiver.json"
+    ))
+    .unwrap();
+    let mut land = mark["land"].clone();
+    let a = &land["members"][0]["judged"];
+    let b = &land["members"][1]["judged"];
+    let rules = json!({"flow":[
+ {"id":a["row"]["id"],"steps":{"land":{"needs":["pull-request","merges","tested"]}},"set":a["omitted"][0]["set"]},
+ {"id":b["row"]["id"],"steps":{"land":{"needs":["pull-request","merges"]}},"set":b["omitted"][0]["set"]}],
+ "waivers":{"restore-tests-1":a["needs"][2]["waiver"]["value"],"restore-tests-2":b["tested_waiver"]["value"]}});
+    let now = stamp("20261230T115959Z").unwrap();
+    compare(&land, &rules, now).unwrap();
+    land["members"][1]["judged"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tested_waiver");
+    assert!(compare(&land, &rules, now).is_err());
+}

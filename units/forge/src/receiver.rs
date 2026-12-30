@@ -20,6 +20,7 @@ use std::{
 
 mod attempt;
 mod facts;
+mod flow;
 mod hold;
 pub mod hub;
 mod record;
@@ -548,7 +549,7 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
     if let Some(tasks) = &stated.tasks {
         tasks.destination(&dir, cfg, main, &land)?;
     }
-    land.verify(main, &dir, cfg)?;
+    land.verify_for(main, &dir, cfg, stated.tasks.as_ref())?;
     let cfg = cfg.clone();
     Ok(Some(hold::Request {
         cfg,
@@ -728,7 +729,7 @@ fn pre_receive(place: &Place, all: &[Update]) -> Result<()> {
                 let runtime = hub::runtime()?;
                 hub::within(&runtime, wait(&cfg.hub_wait)?, async {
                     let reader = hub::Reader::open(&cfg).await?;
-                    reader.check(hub, ask.tasks.as_ref()).await
+                    reader.finish(hub, ask.tasks.as_ref(), &ask.dir).await
                 })?;
             }
         }

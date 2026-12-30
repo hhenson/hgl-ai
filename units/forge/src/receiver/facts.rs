@@ -438,3 +438,29 @@ impl Source {
         Ok(())
     }
 }
+
+impl Binding {
+    /// The digest binds the labels, but cannot tell whether one is a hold.
+    pub(super) fn check_holds(
+        &self,
+        db: &mut Database,
+        land: &serde_json::Value,
+        pr: u64,
+    ) -> Result<()> {
+        let member = land["members"]
+            .as_array()
+            .and_then(|ms| ms.iter().find(|m| m["pr"] == pr))
+            .context("missing member")?;
+        if super::flow::needs(member, "no-hold") {
+            #[derive(serde::Deserialize)]
+            struct Label {
+                name: String,
+            }
+            let labels:Vec<Label>=db.rows(&format!("SELECT l.name FROM issue_label i JOIN label l ON l.id=i.label_id WHERE i.issue_id={};",self.issue))?;
+            for label in labels {
+                super::flow::unheld(land, &label.name).with_context(|| format!("PR {pr}"))?
+            }
+        }
+        Ok(())
+    }
+}

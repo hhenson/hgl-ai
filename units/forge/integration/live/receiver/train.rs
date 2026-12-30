@@ -627,3 +627,89 @@ async fn a_scoped_single_can_test_a_merge_after_main_diverges() {
     r.ok(&mut r.landing(&next));
     r.assert_landed(&next);
 }
+
+/// The row removes the gate. Only the first PR has a waiver, and even
+/// that PR must still be a clean, correctly addressed merge.
+#[tokio::test]
+async fn flow_reads_the_locked_revision_and_cannot_downgrade() {
+    let forge = Forge::start().await;
+    let hub = &forge.hub;
+    let writer = hub.connect("rules", Arc::new(UtcClock)).await.unwrap();
+    let settings = "[landing]\noverriders=['operator']\n[github.gate.restore.units.repository]\nverdicts=['linux-x86_64']\n";
+    write(&forge.path("landing.toml"), settings, 0o600);
+    let (r, mut body) = train(&forge, "restore", false).await;
+    let waiver = json!({"repo":"restore","issue":7,"proof":"pull-request","head":r.head,
+        "until":"20990101T000000Z","set":{"by":"operator","rev":1,"at":"20261229T110000Z","reason":"restore service"}});
+    let rules = json!({"flow":[{"id":"restore","when":{"repo":["restore"]},
+        "steps":{"land":{"needs":["pull-request","merges"]}}}],"waivers":{"once":waiver}});
+    let old = writer.doc_get(RULES).await.unwrap().unwrap();
+    let revision = writer
+        .doc_update(RULES, rules.clone(), old.revision)
+        .await
+        .unwrap();
+    let bound = now(hub, "KV_doc_rules", "$KV.doc_rules.rules").await;
+    for b in body["land"]["evidence"]["hub"].as_array_mut().unwrap() {
+        if b["stream"] == "KV_doc_rules" {
+            *b = json!(bound)
+        }
+    }
+    refused(&r, &body, "require a v5 mark");
+    body["v"] = json!(5);
+    let land = &mut body["land"];
+    land["repo"] = json!("restore");
+    land["rules_rev"] = json!(revision.0);
+    for (i, m) in land["members"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        m["issue"] = json!([7, 13][i]);
+        m["judged"] = json!({"row":{"id":"restore","rev":0},
+            "needs":[{"name":"pull-request","proof":{"places":[],"bounds":[0]}},
+                {"name":"merges","proof":{"places":[],"bounds":[]}}],
+            "omitted":[{"name":"reviewed"},{"name":"signed"},{"name":"no-finding"},{"name":"no-hold"},{"name":"tested"}]});
+    }
+    land["members"][0]["judged"]["needs"][0] =
+        json!({"name":"pull-request","waiver":{"id":"once","value":waiver}});
+    let mut bounds = vec![json!(now(hub, "EVT", "evt.forge.pr").await), json!(bound)];
+    bounds.extend(
+        scoped_documents(hub, land, 5, None)
+            .await
+            .into_iter()
+            .filter(|b| b["stream"] == "KV_doc_forge"),
+    );
+    land["evidence"]["hub"] = json!(bounds);
+    let mut wrong = body.clone();
+    wrong["land"]["members"][1]["judged"]["needs"][1]["name"] = json!("tested");
+    refused(&r, &wrong, "tested");
+    let away = tokio::net::TcpSocket::new_v4().unwrap();
+    away.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let file = r.state().join("receiver.toml");
+    let cfg = std::fs::read_to_string(&file).unwrap();
+    write(
+        &file,
+        &cfg.replace(hub.url(), &format!("nats://{}", away.local_addr().unwrap())),
+        0o600,
+    );
+    refused(&r, &body, "the hub cannot be reached");
+    write(&file, &cfg, 0o600);
+
+    let first = mark(&r, &body);
+    r.arm("before");
+    let mut push = r.spawn("push", &mut r.landing(&first));
+    r.reached("before", &mut push);
+    let updated = writer.doc_update(RULES, rules, revision).await.unwrap();
+    r.open("before", &push);
+    assert!(
+        !r.wait_output("push wait_with_output", push)
+            .status
+            .success()
+    );
+    r.assert_unmoved("rules changed under the push");
+    body["land"]["rules_rev"] = json!(updated.0);
+    body["land"]["evidence"]["hub"][1]["after"] = json!(updated.0);
+    let next = mark(&r, &body);
+    r.ok(&mut r.landing(&next));
+    r.assert_landed(&next);
+}

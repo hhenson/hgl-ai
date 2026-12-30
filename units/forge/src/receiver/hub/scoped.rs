@@ -32,6 +32,7 @@ pub fn scoped_events() -> &'static [String] {
 
 #[derive(Serialize, Deserialize)]
 pub(in crate::receiver) struct Tasks {
+    pub flow: Option<Value>,
     pub repo: String,
     numbers: BTreeSet<u64>,
     pub members: BTreeMap<u64, u64>,
@@ -66,6 +67,7 @@ impl Tasks {
         }
         ensure!(!tasks.is_empty(), "missing tasks");
         Ok(Self {
+            flow: None,
             repo: repo.into(),
             numbers,
             members: tasks,

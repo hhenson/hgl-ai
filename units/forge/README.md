@@ -938,7 +938,7 @@ writes nothing there but its own reports.
 The lander's push stays an ordinary `git push --atomic` of `main` and
 `refs/lander/mark`, so branch protection and writer rights are unchanged.
 
-Single landings and mark-only fences use `landing-attempt.v1`. The mark states
+Legacy single landings and mark-only fences use `landing-attempt.v1`. The mark states
 the receiver's identity and, for a landing, the PR, base, head and visit. A landing
 by the rules adds Forge facts, hub places and the settings digest. An override has
 none. Rules without evidence, an override with it and a version that the receiver
@@ -954,11 +954,29 @@ The receiver requires the receipt subject, checks every bound including earlier
 reads of the same subject, and refuses receiver reports and unknown streams.
 Keep v2 writes off until the receiver and every recovery reader have rolled.
 
+### Flow landing attempts
+
+A rules push needs `landing-attempt.v5` whenever a flow row with a
+`land` step can apply to the destination repository. Fences and overrides
+keep their existing checks. A v5 train can have just one member.
+
+Under the landing locks the receiver reads the stated rules revision and
+checks each selected row, omission and waiver. The lander selects the row
+and judges review sufficiency. The receiver checks the evidence for each
+remaining need. Only `tested` requires a gate. Waiving that gate requires a
+live waiver for every member, including any whose row omits it. The exact
+tasks, heads, visits, Forge facts and clean merge chain always have to match.
+
+The final hub read checks the current rules revision. A failed read, a
+changed revision or an expired waiver refuses the push. The adaptor copies
+the landed event's row and exceptions into the PR comment, including any
+recorded setter, reason and deadline.
+
 ### Scoped attempts
 
 Version 6 adds a repository and task to a rules single. Version 7 adds
-them to repository and unit trains. Each PR has its own task. Only these
-versions can pass a later bridge turn. Earlier versions keep the strict
+them to repository and unit trains. Each PR has its own task. Versions
+5, 6 and 7 can pass a later unrelated bridge turn. Other versions keep the strict
 subject check even with extra fields. The protected landing settings
 must be available locally. The destination, gate mode, settings digest,
 review dependencies and each member's source and merge must still agree.
@@ -1033,7 +1051,8 @@ members need different triggers or a root recipe changes in a stack.
 Target and package omissions still need a separate proof.
 
 `[receiver].unit_train_repositories` lists the repositories that require
-v4 or v7 unit evidence on a rules landing. Match names without regard to
+v4 or v7 unit evidence on a legacy rules landing and the same unit gate
+for a v5 proof of `tested`. Match names without regard to
 ASCII case. Elsewhere refuse unit mode. Keep fences and individual overrides available. Leave the list
 empty until all readers and the writer are deployed. Drain before changing
 it together with the lander's `train_repositories`. Set `landing_settings`

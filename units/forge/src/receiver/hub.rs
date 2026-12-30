@@ -42,9 +42,13 @@ impl Bound {
 }
 
 /// The receiver compares sequence numbers. Deciding whether each PR has
-/// enough reviews belongs to the lander. No train may omit the receipt
-/// subject or bind receiver reports, even indirectly through a wildcard.
+/// enough reviews belongs to the lander. Legacy trains always require receipts.
+/// No train may bind receiver reports, even indirectly through a wildcard.
 pub(super) fn train_bounds(bounds: &[Bound]) -> Result<()> {
+    validate_bounds(bounds, true)
+}
+
+pub(super) fn validate_bounds(bounds: &[Bound], require_receipts: bool) -> Result<()> {
     const STREAMS: &[&str] = include!(concat!(env!("OUT_DIR"), "/streams.rs"));
     let mut receipts = false;
     for b in bounds {
@@ -82,7 +86,10 @@ pub(super) fn train_bounds(bounds: &[Bound]) -> Result<()> {
             );
         }
     }
-    ensure!(receipts, "the train binds no receipt events");
+    ensure!(
+        !require_receipts || receipts,
+        "the train binds no receipt events"
+    );
     Ok(())
 }
 
@@ -268,6 +275,91 @@ mod tests {
         assert!(payload(reply, subject, 17).is_err());
         for bad in [json!(true), json!({}), json!({"error":{"err_code":10037}})] {
             assert!(payload(bad, subject, 17).is_err());
+        }
+    }
+}
+
+// All reads use the receiver's existing leader MSG.GET right. In particular
+// listing a set needs neither a consumer nor a subscription to the bucket.
+impl Reader {
+    pub(super) async fn event_at(&self, seq: u64) -> Result<(String, Vec<u8>)> {
+        let reply = self
+            .ask(
+                format!("{API_PREFIX}.STREAM.MSG.GET.EVT"),
+                json!({"seq":seq}),
+            )
+            .await?;
+        let subject = reply["message"]["subject"]
+            .as_str()
+            .context("missing event subject")?
+            .to_owned();
+        let data = payload(reply, &subject, seq)?;
+        super::unique::check(&data)?;
+        Ok((subject, data))
+    }
+
+    pub(super) async fn next_value(
+        &self,
+        b: &Bound,
+        start: u64,
+    ) -> Result<Option<(u64, String, Vec<u8>)>> {
+        let reply = self
+            .ask(
+                format!("{API_PREFIX}.STREAM.MSG.GET.{}", b.stream),
+                json!({"seq":start,"next_by_subj":b.subject}),
+            )
+            .await?;
+        if reply.get("message").is_none() && reply.pointer("/error/err_code") == Some(&json!(10037))
+        {
+            return Ok(None);
+        }
+        let seq = reply["message"]["seq"]
+            .as_u64()
+            .context("missing proof sequence")?;
+        let subject = reply["message"]["subject"]
+            .as_str()
+            .context("missing proof subject")?
+            .to_owned();
+        ensure!(
+            seq >= start
+                && (subject == b.subject
+                    || b.subject
+                        .strip_suffix('>')
+                        .is_some_and(|s| subject.starts_with(s))),
+            "unexpected proof message"
+        );
+        let bytes = payload(reply, &subject, seq)?;
+        super::unique::check(&bytes)?;
+        Ok(Some((seq, subject, bytes)))
+    }
+
+    pub(super) async fn finish(
+        &self,
+        bounds: &[Bound],
+        tasks: Option<&Tasks>,
+        dir: &std::path::Path,
+    ) -> Result<()> {
+        use super::flow;
+        self.check(bounds, tasks).await?;
+        let repo = super::train::scope::destination(dir)?;
+        let reply = self
+            .ask(
+                format!("{API_PREFIX}.STREAM.MSG.GET.KV_doc_rules"),
+                json!({"last_by_subj":flow::RULES}),
+            )
+            .await
+            .context("cannot read current landing rules")?;
+        let rev = reply["message"]["seq"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .context("missing current landing rules")?;
+        let bytes = payload(reply, flow::RULES, rev)?;
+        super::unique::check(&bytes)?;
+        let rules = serde_json::from_slice(&bytes)?;
+        if let Some(land) = tasks.and_then(|t| t.flow.as_ref()) {
+            flow::final_rules(land, &rules, rev)
+        } else {
+            flow::legacy(&rules, repo)
         }
     }
 }
