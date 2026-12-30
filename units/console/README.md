@@ -43,6 +43,21 @@ a search of the threads, which changes nothing.
     states it, which is `doctor`'s. The machine also shows load and the builder and tester
     queues, with slots in use, total slots, work waiting and CPUs per step from
     `doc.builder.resources` and `doc.tester.resources`.
+- **Themes**, `#themes`: what is in work, in the queue, open and not started, and landed, by
+  repository and theme. An issue's theme is its label `theme:<id>`, from `labels` of
+  `doc.state.task`, and the page shows the id as words. Of two such labels the first by name counts.
+  - At the top a line for each repository: how much is in work, and how many themes have nobody on
+    them. The repositories are in the order of "Landed", then by name. One that
+    `repos` of `doc.rules.rules` names is there also with nothing to show.
+  - "Nobody on it" marks a theme with open issues of which none is in work or in the queue, and
+    nothing of which landed in 7 days. These stand first, then those with the most in work.
+  - A row opens: what is in work, what landed (by its `headline`, else its title), the queue, and what
+    is not started, the oldest first, with "blocked" where labelled. At most 20 of each.
+  - "No theme yet" is the last row, and never has the mark. A record without `labels` says nothing
+    about its issue, so it counts there only if it is in work, in the queue or landed in the 7 days.
+  - A closed issue that did not land counts nowhere. With `landed_hours` below 168 the page is
+    not told of older landings: it then counts, and names, that shorter time, marks no theme with
+    "Nobody on it", and says why. Below 24 it leaves out the count of the last 24 hours.
 - **The chat**, on the first screen and at the end of each thread (below).
 - **Questions**, from `doc.owner.thread`: a card for each, with the options, what follows
   from each, which is recommended and why. Those that hold up a task come first, then the
@@ -136,7 +151,7 @@ without, and `state.detail` stands beside it. `for: owner` with the detail `bloc
 "Reported as blocked": state writes that word for each `evt.roles.blocked`, without its text, so
 nobody can tell here whether other work or a person ends it. It is not counted for a person.
 With an open question about the task it waits for the answer. Open issues that are not labelled
-ready are counted, not listed. A state, a reason or an event that this version does not know is
+ready are counted on the first screen, and listed only on "Themes". A state, a reason or an event that this version does not know is
 shown as it is stated. A document that is not as its contract has it is named on the page and
 not shown. Known secrets and home paths are masked.
 

@@ -331,6 +331,70 @@ export function tasks(docs, status, now, locale = []) {
   return { ...rows, unready };
 }
 
+/** The label that puts an issue in a theme has this before the id of the theme. */
+const THEME = "theme:";
+/** The hours for which a landing counts for its theme: a week, and the last day of it. */
+const [WEEK, LAST_DAY] = [168, 24];
+
+/** The id of the task's theme, the first by name of several; `null` without one. */
+const themeOf = (t) =>
+  (t.labels ?? []).filter((l) => l.startsWith(THEME) && l.length > THEME.length).sort(text)[0]?.slice(THEME.length) ?? null;
+
+/** An id as words: `rust-runtime` is `Rust runtime`. */
+function worded(id) {
+  const words = id.replace(/[-_]+/g, " ").trim() || id;
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/**
+ * What is in work, landed, in the queue and not started, by repository and theme. The repositories
+ * are in the order of their newest landing, as on the page "Landed", then by name, with those that
+ * the rules name. In each, first the themes with nobody on them, then those with the most in work,
+ * and last (`id` is `null`) what has no theme. `hours`: how far back a landing counts, less than a
+ * week where the page is told less. Then nobody can say on which themes there is nobody: `nobody`
+ * of a repository is `null`. So is `lately` of a theme where the page is told less than a day.
+ */
+export function themes(docs, status, now, locale = []) {
+  const hours = Math.min(WEEK, status.landed_hours);
+  const { active, queue, landed } = tasks(docs, status, now, locale);
+  const asked = asking(docs);
+  // A record without labels says nothing about its issue, which may have been closed long ago.
+  const open = under(docs, TASK)
+    .filter(([key, t]) => t.labels && group(t, now, hours, asked.has(key)) === "unready")
+    // In one repository the lower number is the older issue.
+    .sort(([, a], [, b]) => a.issue - b.issue)
+    .map(([key, t]) => ({
+      ...row(key, t, status, titled(docs, key), asked.has(key), locale, docs, now),
+      stopped: t.labels.some((l) => l.toLowerCase() === "blocked"),
+    }));
+  const within = (r, most) => now - time(r.since) < most * 3_600_000;
+  const told = landed.filter((r) => within(r, WEEK)).map((r) => ({ ...r, title: docs[TASK + r.key].headline ?? r.title }));
+
+  const repos = new Map(landed.map((r) => [r.repo, new Map()]));
+  for (const repo of [...(docs[RULES]?.repos ?? []), ...[...active, ...queue, ...open].map((r) => r.repo)].sort(text)) {
+    if (!repos.has(repo)) repos.set(repo, new Map());
+  }
+  for (const [part, rows] of Object.entries({ active, landed: told, queue, open })) {
+    for (const r of rows) {
+      const [of, id] = [repos.get(r.repo), themeOf(docs[TASK + r.key])];
+      if (!of.has(id)) of.set(id, { id, name: id === null ? "No theme yet" : worded(id), active: [], landed: [], queue: [], open: [] });
+      of.get(id)[part].push(r);
+    }
+  }
+  return {
+    hours,
+    repos: [...repos].map(([repo, of]) => {
+      const rows = [...of.values()].map((x) => ({
+        ...x,
+        blocked: x.open.filter((r) => r.stopped).length,
+        lately: hours < LAST_DAY ? null : x.landed.filter((r) => within(r, LAST_DAY)).length,
+        nobody: hours === WEEK && x.id !== null && x.open.length > 0 && !x.active.length && !x.queue.length && !x.landed.length,
+      })).sort((a, b) => (a.id === null) - (b.id === null) || b.nobody - a.nobody || b.active.length - a.active.length || text(a.id, b.id));
+      return { repo, themes: rows, working: rows.reduce((n, x) => n + x.active.length, 0), nobody: hours < WEEK ? null : rows.filter((x) => x.nobody).length };
+    }),
+  };
+}
+
 /** How many of each, the most first: `[["builder", 3], ["lander", 1]]`. */
 function count(names) {
   const of = new Map();

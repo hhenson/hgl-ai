@@ -111,6 +111,15 @@ td .count { text-align: left; }
 .tasks .overdue > :last-child small { color: var(--warning-text); font-weight: 400; }
 .tasks div:nth-child(2) small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tasks .heads { padding: .1rem 0; color: var(--ink-2); font-size: .75rem; }
+.themes summary { display: grid; grid-template-columns: minmax(0, 1fr) repeat(4, 8.5rem); gap: .15rem 1rem; color: inherit; }
+.themes summary::-webkit-details-marker { display: none; }
+.themes summary small { display: block; }
+.themes .name { font-weight: 600; overflow-wrap: anywhere; }
+.themes .name::before { content: "▸ "; color: var(--accent); }
+.themes [open] > summary .name::before { content: "▾ "; }
+.themes [data-part] { margin: .5rem 0 1rem; overflow-wrap: anywhere; }
+.themes [data-part] .list { padding: 0; }
+.themes .card { box-shadow: none; }
 .way { display: grid; grid-template-columns: repeat(5, 1fr); gap: 3px; margin: .2rem 0; }
 .way i { height: .45rem; border-radius: 3px; background: var(--line); }
 .way .done { background: color-mix(in srgb, var(--accent) 45%, var(--surface-1)); }
@@ -319,6 +328,8 @@ progress.full { accent-color: var(--critical-text); }
   .tasks .heads + li { border-top: 0; }
   .tasks div:nth-child(2) { grid-area: 2 / 1 / 3 / 3; }
   .narrow { display: block; }
+  .themes summary { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .themes .name { grid-column: 1 / 3; }
   .story > li { grid-template-columns: 2.75rem minmax(0, 1fr); gap: 0 .9rem; }
   thead { display: none; }
   tr { display: block; padding: .5rem 0; border-top: 1px solid var(--line); }
