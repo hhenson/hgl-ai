@@ -385,8 +385,10 @@ Where the work is pushed and the round end then refuses the Ready, or cannot ask
 for its build, the turn is `failed` with the ending `crashed`, and
 `failure.ready_refused` has the pushed `head` and the `reason` (#6699). The same
 holds for a turn that brings an order again and cannot ask for the kept Ready's
-build. A run that failed itself, a round end that is owed or refused, a pin
-updater's turn and one that takes in a release pass do not state it.
+build, unless the journal still keeps that Ready, as where its write failed: that
+Ready is not refused, and the same order sends it when it comes again. A run
+that failed itself, a round end that is owed or refused, a pin updater's turn
+and one that takes in a release pass do not state it.
 
 The role reads `platforms` of `units/UNIT/unit.toml` as data and runs
 nothing of a recipe. `--platform` limits the list to one OS. Of what is

@@ -482,6 +482,15 @@ impl Checkout {
             }
         }
     }
+    /// Whether a later turn can still find a Ready to send. A journal that is no journal has
+    /// none, and one that cannot be read now may have it.
+    fn keeps_unsent(&self) -> bool {
+        match work::read_work(&self.dir) {
+            Ok(rec) => rec.unsent.is_some(),
+            Err(TreeError::Json { .. }) => false,
+            Err(_) => true,
+        }
+    }
     async fn check_ready(
         &self,
         j: &Job,
@@ -1528,6 +1537,12 @@ async fn unsent_turn(
     draft.round_end(&end, true);
     match ck.send_ready(j, &start, ready, unsent.said) {
         Ok(message) => result["messages"] = json!([message]),
+        // The journal can be as it was, where its write is what failed. Then the Ready is still
+        // kept and not refused: the request of a failed turn comes again, and sends it.
+        Err(e) if ck.keeps_unsent() => {
+            let why = format!("the Ready is kept and its build not asked for: {e}");
+            fail(j, &mut result, &why, None);
+        }
         Err(e) => refuse_ready(j, &mut result, &start, &e.to_string()),
     }
     result["handoff"] = ck.handoff(j, &end, json!(j.waits()));

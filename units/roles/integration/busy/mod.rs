@@ -178,6 +178,44 @@ fn a_kept_ready_whose_build_cannot_be_asked_for_is_stated_as_refused() {
     assert_eq!(f.run.runs().len(), 1);
 }
 
+/// The write of the journal fails and leaves the old one, which still has the Ready. So it is
+/// not refused: a reader of `ready_refused` would ask for another, and this one be sent too.
+#[test]
+fn a_kept_ready_that_the_journal_could_not_drop_is_not_refused_and_goes_out_later() {
+    let f = Fixture::new();
+    let (first, git) = f.held_up();
+    finish(git);
+    assert_eq!(f.unprepared(&alone(&first, 2))["outcome"], "clean");
+    let dir = f.src.parent().unwrap();
+    let scratch = Some(dir.join("tmp")).filter(|tmp| tmp.is_dir());
+    let scratch = scratch.unwrap_or(dir.to_path_buf());
+    let mut blocked = None;
+    let request = again(&assign(), 3);
+    let (output, p) = f.asked(&request, |p, role| {
+        // A directory where the replacement is written, which no user can write as a file.
+        let path = scratch.join(format!(".work.json.{}.tmp", role.id()));
+        fs::create_dir(&path).unwrap();
+        blocked = Some(path);
+        prepared::accept(p)
+    });
+    let r = f.checked(&request, &prepared::ARGS, output);
+    assert_eq!(p.expect("a request")["writes"], false, "{r}");
+    assert_eq!(r["outcome"], "failed", "{r}");
+    let why = r["failure"]["why"].as_str().unwrap();
+    assert!(why.contains("the Ready is kept"), "{why}");
+    assert!(r["failure"].get("ready_refused").is_none(), "{r}");
+    assert!(find(&r, "req.builder.run").is_none(), "{r}");
+    assert!(f.journal_has("unsent"));
+
+    fs::remove_dir(blocked.unwrap()).unwrap();
+    let r = f.prepared(&again(&assign(), 4), false);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let build = find(&r, "req.builder.run").expect("a Ready build");
+    assert_eq!(build["body"]["head"], f.head());
+    assert!(!f.journal_has("unsent"));
+    assert_eq!(f.run.runs().len(), 1);
+}
+
 /// The repeated note can come before the round end was paid: its turn pays, and sends.
 #[test]
 fn the_turn_that_pays_and_has_the_same_request_sends_the_ready_build() {
