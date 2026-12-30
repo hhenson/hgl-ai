@@ -1998,8 +1998,11 @@ impl Handling<'_> {
             && let (Some(ask), Some(now)) = (&ask, &visit)
             && let dropped = !j.row.refusals.drops(now, task.issue).is_empty()
             && let Some(why) = j.row.routing.attention(task, ask, Some(now), dropped)
+            && let intent = Intent::escalate(ask.change, &rules, why.into(), tuning.escalation_bytes)
+            // Review already owns a shared alert, such as a broken chain.
+            // Leave its saved order in place even during migration.
+            && review.as_ref() != Some(&intent)
         {
-            let intent = Intent::escalate(ask.change, &rules, why.into(), tuning.escalation_bytes);
             let told = j.row.routing.unrun_told(now);
             let matches_alert = |order: &Order| {
                 if !now.holds(order.visit()) {
@@ -2028,7 +2031,7 @@ impl Handling<'_> {
                 }
                 _ => false,
             };
-            if due && review.as_ref() != Some(&intent) {
+            if due {
                 unrun_alert = told.is_some();
                 alert = Some(intent);
             }

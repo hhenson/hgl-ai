@@ -811,7 +811,13 @@ async fn a_broken_chain_of_turns_goes_to_the_controller_not_to_a_reviewer() {
     let mut no = re(&p, stands(42, MAIN, "missing"));
     no.body["review"] = json!({"breaks_at":NEXT});
     give(&ctx, &no).await;
-    give(&ctx, &changed(43)).await;
+    let first = decisions(&p, "escalate").pop().unwrap();
+    for event in [&changed(43), &no] {
+        give(&ctx, event).await;
+        let row = standing(&ctx).await;
+        assert_eq!(row["routing"]["review"]["id"], first.env.id);
+        assert!(row["routing"]["alert"].is_null());
+    }
     let said = decisions(&p, "escalate");
     assert_eq!((asks(&p).len(), said.len()), (1, 1));
     assert!(said[0].body["reason"].as_str().unwrap().contains(NEXT));
