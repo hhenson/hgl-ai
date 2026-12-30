@@ -502,27 +502,39 @@ mod tests {
             msg.body = json!({"kind":format!("pull-request-{kind}"),"push":push});
             msg
         };
-        let mut late = pr("synchronized", 9);
-        late.env.about.as_mut().unwrap().head = Some("b".repeat(40));
+        let retired = |kind, push| {
+            let mut msg = pr(kind, push);
+            msg.env.about.as_mut().unwrap().head = Some("a".repeat(40));
+            msg
+        };
+        let mut comparison = pr("opened", 0);
+        comparison.body["files"] = json!(["README.md"]);
+        comparison.body["whole"] = json!(true);
         let mut history = BTreeMap::from([
-            (1, pr("synchronized", 10)),
-            (2, review.clone()),
-            (3, pr("synchronized", 10)),
-            (4, late),
-            (5, pr("opened", 0)),
+            (1, retired("opened", 0)),
+            (2, pr("synchronized", 11)),
+            (3, review.clone()),
+            (4, pr("synchronized", 11)),
+            (5, retired("synchronized", 10)),
+            (6, retired("synchronized", 11)),
+            (7, retired("read", 0)),
+            (8, comparison),
         ]);
-        current(&history, "hgl-ai", &m, &[2], None).unwrap();
-        history.insert(6, pr("synchronized", 11));
-        assert!(current(&history, "hgl-ai", &m, &[2], None).is_err());
-        history.insert(7, pr("closed", 0));
-        history.insert(8, pr("read", 0));
-        history.insert(9, review.clone());
-        history.insert(10, pr("opened", 0));
-        assert!(current(&history, "hgl-ai", &m, &[9], None).is_err());
-        history.insert(11, review.clone());
-        current(&history, "hgl-ai", &m, &[11], None).unwrap();
-        history.insert(12, pr("merged", 0));
-        assert!(current(&history, "hgl-ai", &m, &[11], None).is_err());
+        current(&history, "hgl-ai", &m, &[3], None).unwrap();
+        history.insert(9, pr("synchronized", 12));
+        assert!(current(&history, "hgl-ai", &m, &[3], None).is_err());
+        history.insert(10, pr("closed", 0));
+        history.insert(11, pr("read", 0));
+        history.insert(12, review.clone());
+        history.insert(13, pr("opened", 0));
+        assert!(current(&history, "hgl-ai", &m, &[12], None).is_err());
+        history.insert(14, review.clone());
+        current(&history, "hgl-ai", &m, &[14], None).unwrap();
+        history.insert(15, pr("merged", 0));
+        history.insert(16, pr("opened", 0));
+        history.insert(17, review.clone());
+        let err = current(&history, "hgl-ai", &m, &[17], None).unwrap_err();
+        assert_eq!(err.to_string(), "PR already merged");
     }
 
     #[test]
