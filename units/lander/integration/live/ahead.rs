@@ -735,6 +735,7 @@ mod train {
     //! Real judge and Git. Played builder, tester and receiver.
     use super::*;
 
+    mod flow;
     mod live;
     mod red;
     mod replay;
@@ -1982,8 +1983,6 @@ mod train {
     /// put the candidate objects there for the gate.
     async fn primary_train(run: &Run, members: &[Staged], pushed: bool) -> Result<Value> {
         let rig = &run.fleet.rig;
-        let ws = &rig.primary;
-        let previous = run.fleet.on(MARK).await?;
         let last = members.last().unwrap();
         let mut mark: Value = serde_json::from_str(include_str!(
             "../../../../contracts/lander/landing-attempt.v2.examples/ok/train.json"
@@ -2008,9 +2007,16 @@ mod train {
                 })
             })
             .collect();
-        if !pushed {
-            return Ok(mark);
+        if pushed {
+            accept_train(run, members, &mark).await?;
         }
+        Ok(mark)
+    }
+
+    async fn accept_train(run: &Run, members: &[Staged], mark: &Value) -> Result<()> {
+        let ws = &run.fleet.rig.primary;
+        let previous = run.fleet.on(MARK).await?;
+        let last = members.last().unwrap();
         let tree = ws.run_checked(&["mktree"], None, Some(b"")).await?;
         let who = CommitIdentity {
             name: "hgl-ai lander".into(),
@@ -2031,7 +2037,7 @@ mod train {
         );
         ws.run_checked(&["update-ref", "--stdin"], None, Some(updates.as_bytes()))
             .await?;
-        Ok(mark)
+        Ok(())
     }
 
     #[tokio::test]
