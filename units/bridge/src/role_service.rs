@@ -280,7 +280,9 @@ impl Job {
                 diagnostics.insert(key.into(), value.clone());
             }
         }
-        for key in ["progress", "note"] {
+        // `ready_refused` goes on as roles states it: whether it fits the end is for the
+        // reader to check (evt.bridge.turn.v3).
+        for key in ["progress", "note", "ready_refused"] {
             if let Some(value) = result["failure"].get(key) {
                 diagnostics.insert(key.into(), value.clone());
             }
