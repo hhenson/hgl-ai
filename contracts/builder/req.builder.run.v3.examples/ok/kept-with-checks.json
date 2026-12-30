@@ -1,0 +1,41 @@
+{
+  "env": {
+    "id": "gate-compile-kept-checks",
+    "kind": "req.builder.run",
+    "v": 3,
+    "time": "20261218T164107Z",
+    "sender": "lander",
+    "about": {
+      "repo": "demo-checks",
+      "pr": 2421,
+      "head": "081758b904176822cd468d609fe391b124fd07d3"
+    },
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.lander.compilechecks"
+  },
+  "body": {
+    "id": "20261218-164114-a7036c",
+    "repo": "demo-checks",
+    "head": "081758b904176822cd468d609fe391b124fd07d3",
+    "base": "dd89230b3cad6c215c3fa63ace259db25906413a",
+    "issue": 2421,
+    "full": true,
+    "requester": "lander",
+    "purpose": "gate",
+    "unit": "builder",
+    "platform": "linux",
+    "arch": "x86_64",
+    "compile_only": {
+      "quick_steps": [
+        "checks-change",
+        "checks-contracts",
+        "checks-units",
+        "checks-literals"
+      ],
+      "keep": {
+        "stack": "stack-checks-43",
+        "until": "20261219T164000Z"
+      }
+    }
+  }
+}

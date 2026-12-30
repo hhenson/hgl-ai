@@ -174,8 +174,10 @@ Use `req.builder.run.v3` only once the builder and readers understand the new
 record and event. A v2 reader could ignore `compile_only` and start release
 tests. A v2 successful gate event requires that handoff.
 
-The lander sends `compile_only: {}` for compilation and packing alone, or
-names extra build steps in `compile_only.quick_steps`. The initial reply
+The lander sends `compile_only: {}` for compilation and packing alone.
+In `compile_only.quick_steps` it can also name recipe steps and built-in
+checks that the builder runs for this repository's ordinary gate.
+A failed step or check fails the build. The initial reply
 acknowledges the build id. The builder records the result in
 `doc.builder.build.v3` for unreserved compile-only work or
 `doc.builder.build.v4` for work with `compile_only.keep`. It publishes
@@ -251,8 +253,9 @@ examples through rollout.
 Only the lander sends `req.builder.gate.v1`. The owning builder can
 serialize acceptance with release, expiry and pruning of the actual pack,
 including bytes behind reuse. Set `env.host` to that builder and copy the
-compile request's `about`. The lander saves the exact request before sending
-and retries under the same envelope id. As in the kit's request binding,
+compile request's `about`. The lander saves the exact request before sending.
+If no answer arrives, it retries under the same envelope id.
+As in the kit's request binding,
 exact agreement excludes `env.time`, `env.until` and `env.reply`.
 The lander checks the current stack position
 under its queue lease before asking. Serialize invalidation with admission
@@ -274,9 +277,14 @@ Derive the ordinary full gate from the recipes at that tree and base,
 including platform filters, train steps and release cuts. Check both
 recipe revisions and every build result required by that gate, including
 mandatory checks and packing. When compiling ahead, the lander names
-every required build step beyond compile and pack in
-`compile_only.quick_steps`. A quick compile missing any such result
-cannot qualify. Compare `plan` in recipe order with the expected test
+every required recipe step beyond compile and pack in
+`compile_only.quick_steps`. Where the ordinary gate also runs the
+builder's built-in checks, include `checks-change`, `checks-contracts`,
+`checks-units` and `checks-literals` there too. See
+`req.builder.run.v3.examples/ok/kept-with-checks.json`.
+The builder must support these names before the lander sends them.
+A missing required result gives `wrong_plan`.
+Compare `plan` in recipe order with the expected test
 rows, including exact trigger skips for repository work. For other units
 use the ordinary whole release list (omit night-only steps). No path
 reduction, deferred step, empty plan, subset or extra row qualifies.
@@ -286,7 +294,10 @@ Before admission checks, a late request, a reused id naming another
 request or an invalid body gets `reply.v1` with `state` set to `refused`
 and a reason alone. See `gate-answer.v1.examples/ok/late.json`.
 A late refusal decides nothing. The builder persists no decision for it.
-The lander asks again under the same id with a new `until`.
+The hub can return the stored late reply for the lifetime of the pack.
+After that refusal the lander saves and sends a request for the same
+scope with a new envelope id and a new `until`. The build id stays
+the same, so an existing handoff still leads to the same run.
 
 These are independent examples of builder admission refusals. Change one condition
 of the example above and use the request id in the corresponding
