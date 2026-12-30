@@ -134,6 +134,7 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
         (true, true, "replacement-open"),
         (true, false, "push"),
         (true, false, "open"),
+        (true, false, "unrelated"),
     ] {
         let (hub, clock) = MemoryHub::scripted();
         let ctx = context(&hub);
@@ -147,6 +148,11 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
             .id(id)
             .about(hgl_ai_kit::hub::About {
                 repo: Some("demo".into()),
+                issue: Some(if legacy == "unrelated" && pr == 13 {
+                    692
+                } else {
+                    691
+                }),
                 pr: Some(pr),
                 head: Some(head),
                 ..Default::default()
@@ -163,7 +169,7 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
             .await
             .unwrap();
         let older = forge.read_at(&older.place).await.unwrap().unwrap();
-        let replacement = if stale_link {
+        let replacement = if stale_link || legacy == "unrelated" {
             let event = forge
                 .publish(push("replacement", 1, 13, waived_head.clone()))
                 .await
@@ -207,7 +213,11 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
         let task = "doc.state.task.demo.691";
         let row = json!({"repo":"demo","issue":691,"pr":{"number":12,"head":older_head}});
         if state_first {
-            state.doc_create(task, row.clone()).await.unwrap();
+            let mut projected = row.clone();
+            if !stale_link {
+                projected["pr"]["head"] = json!("c".repeat(40));
+            }
+            state.doc_create(task, projected).await.unwrap();
         }
         let newer = forge
             .publish(push("newer", 2, 12, "c".repeat(40)))
@@ -224,7 +234,7 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
             state
                 .doc_update(
                     task,
-                    json!({"repo":"demo","issue":691,"pr":{"number":13,"head":waived_head}}),
+                    json!({"repo":"demo","issue":691,"pr":{"number":13,"head":"d".repeat(40)}}),
                     task_doc.revision,
                 )
                 .await
