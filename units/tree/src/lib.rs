@@ -136,6 +136,10 @@ pub enum Refresh {
 
 enum ImplementBranch<'a> {
     Named(&'a str),
+    Resume {
+        branch: &'a str,
+        head: &'a str,
+    },
     #[cfg(all(test, feature = "integration"))]
     Fixture(Naming<'a>),
     PullRequest {
@@ -264,6 +268,10 @@ impl Trees {
                 return Err(TreeError::Exists(dir));
             }
             let mut file = read_task(&dir)?;
+            if let ImplementBranch::Resume { head, .. } = source {
+                let clone = self.ensure_clone(&task.repo)?;
+                self.require_resume_head(&clone, &dir, &task.repo, head)?;
+            }
             // A git killed in an earlier turn may have left its lock behind.
             clear_stale_index_lock(&dir.join("src"));
             if let Some((clone, branch, tracking, pushed)) = &pr {
@@ -387,6 +395,10 @@ impl Trees {
                 name.to_string(),
                 self.remote_heads(clone)?.iter().any(|b| b == name),
             ),
+            ImplementBranch::Resume { branch, head } => {
+                self.require_resume_head(clone, dir, &task.repo, head)?;
+                (branch.to_string(), false)
+            }
             #[cfg(all(test, feature = "integration"))]
             ImplementBranch::Fixture(naming) => self.fixture_branch(clone, task, naming)?,
             ImplementBranch::PullRequest { branch, .. } => (branch.to_string(), true),
@@ -397,7 +409,9 @@ impl Trees {
         // base. Local state names its ref only: `<branch>`, or `<branch>@<seat>` while a live
         // tree of this host has that (hgl-ai#55), so neither moves the other's HEAD.
         let tracking = format!("refs/remotes/origin/{branch}");
-        let from = if let ImplementBranch::PullRequest { pushed, .. } = source {
+        let from = if let ImplementBranch::Resume { head, .. } = source {
+            head
+        } else if let ImplementBranch::PullRequest { pushed, .. } = source {
             // Another worktree can fetch while we hold the bridge's clone lock.
             // Start from the verified commit even if its tracking ref moves.
             pushed

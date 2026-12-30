@@ -821,7 +821,13 @@ pub async fn turn(
             json!({"messages":[],"outcome":"busy","why":single_line(&format!("{e:#}"),512)})
         }
         Err(e) => {
-            json!({"messages":[],"outcome":"prep-failed","why":single_line(&e.to_string(),512)})
+            let mut why = e.to_string();
+            if let Some(head) = j.target["resume_head"].as_str()
+                && !why.contains(head)
+            {
+                why = format!("could not resume {} at {head}: {why}", j.repo());
+            }
+            json!({"messages":[],"outcome":"prep-failed","why":single_line(&why,512)})
         }
     }
 }
@@ -963,8 +969,14 @@ async fn run_held(
     }
     let mut draft = record::Draft::new(j);
     let mut result = json!({"outcome":"clean","messages":[]});
-    let prior = ck.reconcile(j).map_err(|e| way::unread(e, &j.key()))?;
     let mut start = ck.trees.head()?;
+    if let Some(head) = j.target["resume_head"].as_str() {
+        ensure!(
+            start == head,
+            "expected reassigned task at {head}, found {start}"
+        );
+    }
+    let prior = ck.reconcile(j).map_err(|e| way::unread(e, &j.key()))?;
     // A local writer id is not its bridge end envelope id. Leave the
     // durable journal alone until the bridge supplies the latter.
     ensure!(

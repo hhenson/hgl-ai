@@ -2,6 +2,57 @@
 //! earlier turn of its seat owes takes the tree over that turn's claim.
 use super::*;
 
+#[test]
+fn a_fresh_host_starts_at_the_confirmed_commit_even_after_main_advances() {
+    let f = Fixture::new();
+    let a = f.topic();
+    let src = a.join("src");
+    let head = commit(&f.git, &src, "from-a", "work", "work");
+    f.git.run(&src, ["push", "origin", "topic"]).unwrap();
+    f.free(KEY, turn("impl"));
+    let main = commit(&f.git, &f.seed, "new-main", "later", "later");
+    f.git.run(&f.seed, ["push", "origin", "main"]).unwrap();
+
+    // Same authorized repository, independent clone and task directory.
+    let config = f.root.join("host.toml");
+    let second = fs::read_to_string(&config)
+        .unwrap()
+        .replace("host-a", "host-b")
+        .replace("/work'", "/second'");
+    fs::write(config, second).unwrap();
+    let mut ask = make();
+    ask["user"] = next();
+    let missing = "a".repeat(40);
+    ask["create"]["head"] = json!(missing);
+    let (code, refused) = f.call(&["make"], ask.clone());
+    assert_eq!(code, 1, "{refused}");
+    assert_eq!(refused["code"], "not-at-head");
+    assert!(refused["error"].as_str().unwrap().contains(&missing));
+
+    // The generated branch is absent. The previous host pushed to topic.
+    ask["create"]["head"] = json!(head);
+    let made = f.ok(&["make"], ask.clone());
+    assert_eq!(made["reused"], false);
+    assert_eq!(made["file"]["start"], head);
+    assert_eq!(f.head(&dir(&made)), head);
+    assert_ne!(head, main);
+
+    // An existing checkout with unpaid work cannot be reset by a pin.
+    let b = dir(&made);
+    let local = commit(&f.git, &b.join("src"), "local", "unpaid", "unpaid");
+    f.err(&["make"], ask.clone(), "not-at-head");
+    // Local availability alone cannot prove that the task's origin has it.
+    ask["create"]["head"] = json!(local);
+    f.err(&["make"], ask, "not-at-head");
+    assert_eq!(f.head(&b), local);
+
+    let mut first = make();
+    first["task"]["issue"] = json!(13);
+    first["user"]["seat"]["issue"] = json!(13);
+    let fresh = f.ok(&["make"], first);
+    assert_eq!(f.head(&dir(&fresh)), main);
+}
+
 /// The turn after the one that `make()` and `Fixture::topic` name.
 fn next() -> Value {
     let mut user = turn("impl");

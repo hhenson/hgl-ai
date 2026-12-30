@@ -141,6 +141,11 @@
               "type": "integer",
               "minimum": 1
             },
+            "resume_head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "Added (hgl-ai#6984) for a reassigned implementor or pin updater without an owed round end. The last forge-confirmed writer head of this task life on another host. Pass as create.head and require that checkout before preparation."
+            },
             "review": {
               "type": "boolean"
             },

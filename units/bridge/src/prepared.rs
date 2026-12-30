@@ -68,6 +68,15 @@ fn check(value: &Value, cfg: &SeatConfig, p: &Value) -> std::result::Result<(), 
         return Err("no session is saved");
     }
     let owing = owing(value, turn);
+    if !closes
+        && owing.is_none()
+        && matches!(cfg.role.as_str(), "implementor" | "pin-updater")
+        && let Some(host) = turn["start"]["host"].as_str()
+        && let Some(head) = work::resume_head(value, host)
+        && start != head
+    {
+        return Err("the checkout is not at the last pushed head of the reassigned task");
+    }
     let Some(cp) = p.get("checkpoint") else {
         // The debt is settled first: its successor starts at its head, and a
         // pass that writes nothing speaks of a head that holds it. Only a
@@ -549,6 +558,30 @@ mod tests {
 
     fn says(writes: bool, head: Option<&str>, session: &str) -> Value {
         json!({"turn_id":T2,"binding":1,"writes":writes,"start_head":head,"session":session})
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reassigned_writer_cannot_prepare_at_main() {
+        let (player, handler) = begun("impl", Some(json!({"host":PLAYED_HOST}))).await;
+        let hub = &handler.bus.hub;
+        let key = seat::document(&handler.cfg.name);
+        let live = hub.doc_get(&key).await.unwrap().unwrap();
+        let mut value = live.value;
+        value["turn"].as_object_mut().unwrap().remove("owed");
+        let row = &mut value["turns"][0];
+        row.as_object_mut().unwrap().remove("owed");
+        let body = &mut row["body"];
+        body.as_object_mut().unwrap().remove("owed_host");
+        body["host"] = json!("previous");
+        body["end_head"] = json!(H1);
+        body["forge_has"] = json!(true);
+        hub.doc_update(&key, value, live.revision).await.unwrap();
+        let wrong = line(&says(true, Some(H2), "new"));
+        assert!(handler.prepared(&wrong).await["error"].is_string());
+        assert!(turns(&player).is_empty());
+        assert!(doc(&handler).await["turn"].get("prepared").is_none());
+        let right = line(&says(true, Some(H1), "new"));
+        assert_eq!(handler.prepared(&right).await["accepted"]["start_head"], H1);
     }
 
     #[tokio::test(start_paused = true)]
