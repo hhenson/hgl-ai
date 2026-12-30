@@ -121,7 +121,7 @@ pub fn parse(words: &[&str]) -> Result<Order> {
             (item, options)
         }
         (BASE, _) => return Err(usage("base needs a repository, a commit and a tag")),
-        (RENEW, [repo, row, options @ ..]) => {
+        (RENEW, [repo, row, options @ ..]) if !row.starts_with("--") => {
             if !is_repo(repo) {
                 return Err(usage(format!("{repo:?} is not a repository name")));
             }

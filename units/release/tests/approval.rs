@@ -2310,10 +2310,10 @@ async fn blocker_lookup_failure_on_bug_label_preserves_issue_until_close() {
     assert_eq!(run["commit"], newer);
 }
 
-/// A transient landing-row read failure while `reviews` is `set_aside` tracks the retry on
-/// `recheck` without overwriting `reviews = set_aside` to `open`.
+/// A landing row that cannot be read while `reviews` is `set_aside` stops the run at `recheck`,
+/// without overwriting `reviews = set_aside`.
 #[tokio::test]
-async fn transient_review_read_failure_under_reviews_waiver_preserves_set_aside() {
+async fn an_unreadable_review_under_a_reviews_waiver_stops_at_recheck_and_keeps_the_waiver() {
     let case = Case::new(Some("none")).await;
     case.prepare().await;
     let _ = case.all_pass().await;

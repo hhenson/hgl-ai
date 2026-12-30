@@ -2841,25 +2841,28 @@ async fn it_states_that_it_runs_by_the_setting_in_force() {
     assert_eq!(
         first,
         json!({ "unit": "sample", "host": "host-a", "version": "v1", "id": id,
-                "started_at": "19700101T000000Z", "at": "20261218T000000Z", "every_s": 60 })
+                "started_at": "19700101T000000Z", "at": "20261218T000000Z", "every_s": 60,
+                "silent_after": 3 })
     );
     assert!(player.contracts.check("alive.v1", &first).is_empty());
 
-    std::fs::write(&*file, "[kit]\nalive_every = \"10s\"\n").unwrap();
+    std::fs::write(&*file, "[kit]\nalive_every = \"10s\"\nsilent_after = 5\n").unwrap();
     player.clock.advance(chrono::Duration::seconds(60));
     let next = next_sign(&mut signs).await;
     assert_eq!(
         (&next["at"], &next["every_s"], &next["id"]),
         (&json!("20261218T000100Z"), &json!(10), &id)
     );
+    assert_eq!(next["silent_after"], 5);
     // A bad value keeps the last good one, and health says so.
-    std::fs::write(&*file, "[kit]\nalive_every = \"often\"\n").unwrap();
+    std::fs::write(&*file, "[kit]\nalive_every = \"often\"\nsilent_after = 1\n").unwrap();
     player.clock.advance(chrono::Duration::seconds(10));
     let next = next_sign(&mut signs).await;
     assert_eq!(
         (&next["at"], &next["every_s"]),
         (&json!("20261218T000110Z"), &json!(10))
     );
+    assert_eq!(next["silent_after"], 5);
     // The beat after it has the last one's trouble behind it.
     let gate = player.hub.gate(&format!("put:{SIGN}"));
     player.clock.advance(chrono::Duration::seconds(10));
@@ -2867,7 +2870,8 @@ async fn it_states_that_it_runs_by_the_setting_in_force() {
     let health = ask_health(&mut player, &mut running).await;
     assert_eq!(health["checks"][1]["level"], "warn", "{health}");
     let detail = health["checks"][1]["detail"].as_str().unwrap();
-    assert!(detail.ends_with("in force: 10s"), "{detail}");
+    assert!(detail.contains("in force: 10s; "), "{detail}");
+    assert!(detail.ends_with("in force: 5"), "{detail}");
     gate.open();
     next_sign(&mut signs).await;
 

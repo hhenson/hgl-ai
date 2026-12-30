@@ -543,7 +543,7 @@ pub struct Up {
 }
 
 /// `alive.v1`, the value of `doc.<unit>.alive.<host>`: that the process of an `up` runs. A
-/// service is silent where `at` is older than three times `every_s`.
+/// service is silent where `at` is older than `silent_after` times `every_s`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Alive {
     pub unit: String,
@@ -555,15 +555,22 @@ pub struct Alive {
     /// When it was written, as a compact stamp.
     pub at: String,
     pub every_s: u64,
+    /// The beats after which a service with no newer sign is silent.
+    #[serde(default = "Alive::silent_after_default")]
+    pub silent_after: u64,
 }
 
 impl Alive {
-    /// The beats after which a service with no newer sign is silent.
-    const BEATS: u64 = 3;
+    /// `silent_after` of a record that does not state it, and where the host file does not.
+    pub const SILENT_AFTER: u64 = 3;
+
+    fn silent_after_default() -> u64 {
+        Self::SILENT_AFTER
+    }
 
     /// Until when a sign written at `written` holds. `None`: past the end of the calendar.
     pub(crate) fn holds_until(&self, written: Time) -> Option<Time> {
-        let secs = i64::try_from(self.every_s.checked_mul(Self::BEATS)?).ok()?;
+        let secs = i64::try_from(self.every_s.checked_mul(self.silent_after)?).ok()?;
         written.checked_add_signed(chrono::Duration::try_seconds(secs)?)
     }
 
