@@ -95,3 +95,59 @@ fn a_train_waiver_must_cover_even_the_member_that_omits_tested() {
         .remove("tested_waiver");
     assert!(compare(&land, &rules, now).is_err());
 }
+
+#[test]
+fn differences_name_the_exception_field_and_both_values() {
+    let (mut land, rules) = example();
+    let now = stamp("20261230T115959Z").unwrap();
+    for (path, field) in [
+        (
+            "/members/0/judged/needs/1/waiver/value/set/by",
+            "waiver restore.set.by",
+        ),
+        ("/members/0/judged/omitted/0/set/by", "omission set.by"),
+    ] {
+        *land.pointer_mut(path).unwrap() = json!("other");
+        let err = format!("{:#}", compare(&land, &rules, now).unwrap_err());
+        for part in [field, "expected", "operator", "received", "other"] {
+            assert!(err.contains(part), "{err}")
+        }
+        *land.pointer_mut(path).unwrap() = json!("operator");
+    }
+}
+
+#[test]
+fn review_and_signoff_do_not_borrow_each_others_bounds() {
+    let mark: Value = serde_json::from_str(include_str!(
+        "../../../../../contracts/lander/landing-attempt.v5.examples/ok/units-gate.json"
+    ))
+    .unwrap();
+    let mut bounds: Vec<Bound> =
+        serde_json::from_value(mark["land"]["evidence"]["hub"].clone()).unwrap();
+    let mut m = mark["land"]["members"][0].clone();
+    for subject in [
+        "evt.roles.blocked",
+        "evt.roles.done",
+        "evt.coordinator.decision",
+    ] {
+        let index = bounds
+            .iter()
+            .position(|b| b.subject == subject)
+            .unwrap_or_else(|| {
+                let mut extra = bounds[0].clone();
+                extra.subject = subject.into();
+                bounds.push(extra);
+                bounds.len() - 1
+            });
+        assert!(bound(None, "reviewed", &bounds, subject));
+        assert!(!bound(Some(&m), "reviewed", &bounds, subject));
+        m["judged"]["needs"][1]["proof"]["bounds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(index));
+        assert!(bound(Some(&m), "reviewed", &bounds, subject));
+    }
+    assert!(bound(Some(&m), "signed", &bounds, "evt.roles.blocked"));
+    m["judged"]["needs"][2]["proof"]["bounds"] = json!([]);
+    assert!(!bound(Some(&m), "signed", &bounds, "evt.roles.blocked"));
+}

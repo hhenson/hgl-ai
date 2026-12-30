@@ -178,6 +178,7 @@ impl Reader {
                 json!({"seq": seq}),
             )
             .await?;
+        check_stream(&reply, stream)?;
         payload(reply, subject, seq)
     }
 
@@ -259,6 +260,16 @@ pub(super) fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
+fn check_stream(reply: &Value, stream: &str) -> Result<()> {
+    for row in [reply, &reply["message"]] {
+        ensure!(
+            row.get("stream").is_none_or(|s| s == stream),
+            "wrong stream"
+        );
+    }
+    Ok(())
+}
+
 // All reads use the receiver's existing leader MSG.GET right. In particular
 // listing a set needs neither a consumer nor a subscription to the bucket.
 impl Reader {
@@ -269,6 +280,7 @@ impl Reader {
                 json!({"seq":seq}),
             )
             .await?;
+        check_stream(&reply, hgl_ai_kit::hub::EVENTS)?;
         let subject = reply["message"]["subject"]
             .as_str()
             .context("missing event subject")?
@@ -289,6 +301,7 @@ impl Reader {
                 json!({"seq":start,"next_by_subj":b.subject}),
             )
             .await?;
+        check_stream(&reply, &b.stream)?;
         if reply.get("message").is_none() && reply.pointer("/error/err_code") == Some(&json!(10037))
         {
             return Ok(None);
@@ -347,6 +360,13 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_stream_claims_must_match() {
+        check_stream(&json!({"message":{"seq":1}}), "EVT").unwrap();
+        assert!(check_stream(&json!({"stream":"wrong"}), "EVT").is_err());
+        assert!(check_stream(&json!({"message":{"stream":"wrong"}}), "EVT").is_err());
+    }
 
     #[test]
     fn a_bucket_sequence_must_hold_the_requested_key_and_a_value() {

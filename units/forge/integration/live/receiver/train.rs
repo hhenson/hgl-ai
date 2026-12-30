@@ -477,6 +477,16 @@ async fn scoped_documents(
     index: usize,
     checkout: Option<&str>,
 ) -> Vec<Value> {
+    gate_documents(hub, land, index, checkout, None).await.0
+}
+
+async fn gate_documents(
+    hub: &LaidOut,
+    land: &Value,
+    index: usize,
+    checkout: Option<&str>,
+    flow: Option<(&str, &str)>,
+) -> (Vec<Value>, Vec<u64>) {
     let mut bounds = Vec::new();
     let repo = land["repo"].as_str().unwrap();
     let full = format!("owner/{repo}");
@@ -549,6 +559,48 @@ async fn scoped_documents(
     run["build"] = json!(id);
     run["asked"]["event"]["build"] = json!(id);
     run["asked"]["event"]["unit"] = json!("repository");
+    let mut places = Vec::new();
+    if let Some((target, recipe)) = flow {
+        for doc in [&mut build, &mut run] {
+            doc["unit"] = json!(target);
+        }
+        build["asked"]["request"]["body"]["unit"] = json!(target);
+        run["asked"]["event"]["unit"] = json!(target);
+        if target != "repository" {
+            build.as_object_mut().unwrap().remove("compared");
+            build["steps"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"pack","status":"pass"}));
+            build["checkout_sha"] = land["tip"].clone();
+        }
+        let digest = <Sha256 as sha2::Digest>::digest(recipe.as_bytes());
+        run["recipe_rev"] = json!(u64::from_be_bytes(digest[..8].try_into().unwrap()) >> 1);
+        let about: hgl_ai_kit::About =
+            serde_json::from_value(build["asked"]["request"]["env"]["about"].clone()).unwrap();
+        for (who, kind, version, doc) in [
+            (builder(), "evt.builder.built", 2, &mut build),
+            (
+                "tester.host-a".to_owned(),
+                "evt.tester.verdict",
+                1,
+                &mut run,
+            ),
+        ] {
+            let writer = hub.connect(&who, Arc::new(UtcClock)).await.unwrap();
+            let mut body = doc.clone();
+            body.as_object_mut().unwrap().remove("asked");
+            let mut draft = if version == 2 {
+                Draft::new(kind, body).id(format!("built-gate-{index}"))
+            } else {
+                body["word"] = json!("pass");
+                doc["asked"]["event"]["id"] = json!(format!("built-gate-{index}"));
+                Draft::new(kind, body)
+            };
+            draft = draft.v(version).about(about.clone());
+            places.push(writer.publish(draft).await.unwrap().place.seq);
+        }
+    }
     for (who, unit, key, doc) in [
         (builder(), "builder", format!("build.{id}"), build),
         (
@@ -572,7 +624,7 @@ async fn scoped_documents(
         b.after = rev.0;
         bounds.push(json!(b));
     }
-    bounds
+    (bounds, places)
 }
 
 #[tokio::test]
@@ -712,4 +764,239 @@ async fn flow_reads_the_locked_revision_and_cannot_downgrade() {
     let next = mark(&r, &body);
     r.ok(&mut r.landing(&next));
     r.assert_landed(&next);
+}
+
+#[tokio::test]
+async fn flow_checks_default_and_single_omission_gates_under_lock() {
+    use hgl_ai_kit::About;
+    let forge = Forge::start().await;
+    let hub = &forge.hub;
+    let events = hub.connect("forge", Arc::new(UtcClock)).await.unwrap();
+    let owner = hub.connect("owner", Arc::new(UtcClock)).await.unwrap();
+    let writer = hub.connect("rules", Arc::new(UtcClock)).await.unwrap();
+    owner
+        .doc_create(
+            "doc.owner.thread.q-0123abcd",
+            json!({
+                "kind":"question","id":"q-0123abcd","issue":"operator-maintenance",
+                "title":"Schedule","state":"open","seat":"operator","seq":1,
+                "created_at":"20261229T100000Z","updated_at":"20261229T100000Z"
+            }),
+        )
+        .await
+        .unwrap();
+    for (i, (name, units, omit)) in [
+        ("whole", false, false),
+        ("component", true, false),
+        ("wholerow", false, true),
+        ("componentrow", true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let target = if units { "alpha" } else { "repository" };
+        let settings = format!(
+            "[landing]\noverriders=['operator']\n[github.gate.{name}.units.{target}]\nverdicts=['linux-x86_64']\n"
+        );
+        write(&forge.path("landing.toml"), &settings, 0o600);
+        let recipe = |step: &str| {
+            format!("repo='{name}'\nunit='{target}'\n[[step]]\nname='{step}'\nrun='true'\n")
+        };
+        let tests = recipe("unit");
+        let build = recipe("compile");
+        let mut r = if units {
+            Repo::with_files(
+                &forge,
+                name,
+                false,
+                &[
+                    (
+                        "units/alpha/unit.toml",
+                        "name='alpha'\njob='Builds.'\nplatforms=['linux-x86_64']",
+                    ),
+                    ("units/alpha/recipe.toml", &build),
+                    ("units/alpha/tests.toml", &tests),
+                ],
+            )
+            .await
+            .marked()
+        } else {
+            Repo::initial(&forge, name, false, Some(&tests))
+                .await
+                .marked()
+        };
+        if units {
+            r.set(&format!(
+                "unit_train_repositories=['{name}']\njudge_repository='judge'"
+            ))
+        }
+        let file = if units {
+            "units/alpha/change"
+        } else {
+            "change"
+        };
+        write(&r.work().join(file), "one\n", 0o600);
+        r.ok(r.git("writer").args(["add", file]));
+        let tree = r.ok(r.git("writer").arg("write-tree"));
+        r.head = r.commit_tree("writer", &tree, &[&r.head]);
+        r.ok(r.push("writer", "owner", &format!("{}:{TASK}", r.head)));
+        r.ok(&mut Forge::command(
+            r.forge.dir.path(),
+            &["manager", "flush-queues"],
+        ));
+        r.merge = merge(&r, &tree, &r.base, &r.head, 1);
+        let a = r.land().await;
+        let evidence = a.evidence.unwrap();
+        let rules = if omit {
+            json!({"flow":[{"id":"no-sign","when":{"repo":[name]},
+            "steps":{"land":{"needs":["pull-request","reviewed","no-finding","merges","no-hold","tested"]}}}]})
+        } else {
+            json!({})
+        };
+        let old = writer.doc_get(RULES).await.unwrap().unwrap();
+        let rev = writer.doc_update(RULES, rules, old.revision).await.unwrap();
+        let mut land = json!({"repo":name,"by":"rules","base":r.base,"tip":r.merge,"tree":tree,
+            "rules_rev":rev.0,"hold_labels":["hold"],"members":[{"pr":1,"issue":7,"head":r.head,
+            "visit":a.visit,"facts":evidence.facts,"issues":[],"merge":r.merge}]});
+        let about = About {
+            repo: Some(name.into()),
+            pr: Some(1),
+            head: Some(r.head.clone()),
+            ..Default::default()
+        };
+        events
+            .publish(
+                Draft::new("evt.forge.pr", json!({"kind":"pull-request-opened"}))
+                    .about(about.clone()),
+            )
+            .await
+            .unwrap();
+        let review = events
+            .publish(
+                Draft::new(
+                    "evt.forge.review",
+                    json!({"kind":"review","review":1,"verdict":"approved","owner":true,"blocking":0}),
+                )
+                .about(about.clone()),
+            )
+            .await
+            .unwrap()
+            .place
+            .seq;
+        // Same-head comparison supplements keep the current visit.
+        events
+            .publish(
+                Draft::new(
+                    "evt.forge.pr",
+                    json!({"kind":"pull-request-opened","files":[],"whole":true}),
+                )
+                .about(about.clone()),
+            )
+            .await
+            .unwrap();
+        let (docs, places) = gate_documents(hub, &land, i, None, Some((target, &tests))).await;
+        if units {
+            land["gate"] = json!([{"unit":target,"platform":"linux-x86_64","build":places[0],"verdict":places[1]}])
+        }
+        if i == 3 {
+            // Both admission and the holder use the standard two-second hub limit.
+            for pr in 2..=2050 {
+                let other = About {
+                    repo: Some("elsewhere".into()),
+                    pr: Some(pr),
+                    head: Some(r.head.clone()),
+                    ..Default::default()
+                };
+                events
+                    .publish(
+                        Draft::new(
+                            "evt.forge.review",
+                            json!({"kind":"review-threads","blocking":1}),
+                        )
+                        .about(other),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let mut bounds = Vec::new();
+        for subject in [
+            "evt.roles.ready",
+            "evt.roles.receipt",
+            "evt.roles.signoff",
+            "evt.bridge.turn",
+            "evt.forge.comment",
+            "evt.forge.issue",
+            "evt.forge.pr",
+            "evt.forge.review",
+            "evt.builder.built",
+            "evt.builder.not_run",
+            "evt.tester.verdict",
+            "evt.tester.not_run",
+        ] {
+            bounds.push(json!(now(hub, "EVT", subject).await));
+        }
+        bounds.push(json!(now(hub, "KV_doc_rules", "$KV.doc_rules.rules").await));
+        bounds.extend(docs);
+        bounds.push(json!(
+            now(hub, "KV_doc_owner", "$KV.doc_owner.thread.>").await
+        ));
+        let mut judged = json!({"needs":[
+            {"name":"pull-request","proof":{"places":[],"bounds":[6]}},
+            {"name":"reviewed","proof":{"places":[review],"bounds":[0,1,3,4,5,6,7,12,13]}},
+            {"name":"signed","proof":{"places":[review],"bounds":[0,2,3,6,7,12,13]}},
+            {"name":"no-finding","proof":{"places":[review],"bounds":[1,3,4,5,6,7]}},
+            {"name":"merges","proof":{"places":[],"bounds":[]}},
+            {"name":"no-hold","proof":{"places":[],"bounds":[5,6,12,13,16]}},
+            {"name":"tested","proof":{"places":places,"bounds":[8,9,10,11,14,15]}}
+        ],"omitted":[]});
+        if omit {
+            judged["row"] = json!({"id":"no-sign","rev":0});
+            judged["needs"].as_array_mut().unwrap().remove(2);
+            judged["omitted"] = json!([{"name":"signed"}]);
+            bounds.remove(2);
+            for n in judged["needs"].as_array_mut().unwrap() {
+                for index in n["proof"]["bounds"].as_array_mut().unwrap() {
+                    let old = index.as_u64().unwrap();
+                    if old > 2 {
+                        *index = json!(old - 1)
+                    }
+                }
+            }
+        }
+        land["members"][0]["judged"] = judged;
+        land["evidence"] = json!({"settings":evidence.settings,"hub":bounds});
+        let mut body =
+            json!({"v":5,"nonce":hgl_ai_kit::hub::new_id(),"receiver":r.receiver,"land":land});
+        if i == 3 {
+            let mut wrong = body.clone();
+            wrong["land"]["members"][0]["judged"]["needs"][2]["proof"]["places"] =
+                json!([places[0]]);
+            refused(&r, &wrong, "expected latest snapshot");
+
+            // Extend the saved prefix. Even a newer zero supersedes the old citation.
+            let latest = events
+                .publish(
+                    Draft::new(
+                        "evt.forge.review",
+                        json!({"kind":"review-threads","blocking":0}),
+                    )
+                    .about(about),
+                )
+                .await
+                .unwrap()
+                .place
+                .seq;
+            for b in body["land"]["evidence"]["hub"].as_array_mut().unwrap() {
+                if b["stream"] == "EVT" {
+                    b["after"] = json!(latest);
+                }
+            }
+            refused(&r, &body, "expected latest snapshot");
+            body["land"]["members"][0]["judged"]["needs"][2]["proof"]["places"] = json!([latest]);
+        }
+        let next = mark(&r, &body);
+        r.ok(&mut r.landing(&next));
+        r.assert_landed(&next);
+    }
 }

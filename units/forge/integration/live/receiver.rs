@@ -1312,6 +1312,11 @@ impl<'a> Repo<'a> {
     }
 
     async fn initial(forge: &'a Forge, name: &str, fork: bool, tests: Option<&str>) -> Self {
+        let files = tests.map(|t| ("tests.toml", t));
+        Self::with_files(forge, name, fork, files.as_slice()).await
+    }
+
+    async fn with_files(forge: &'a Forge, name: &str, fork: bool, files: &[(&str, &str)]) -> Self {
         let made = forge
             .api("owner", "POST", "user/repos", json!({"name": name}))
             .await;
@@ -1334,9 +1339,11 @@ impl<'a> Repo<'a> {
             receiver: String::new(),
         };
         r.ok(Command::new("git").args(["init", "-q"]).arg(r.work()));
-        if let Some(text) = tests {
-            write(&r.work().join("tests.toml"), text, 0o600);
-            r.ok(r.git("owner").args(["add", "tests.toml"]));
+        for &(path, text) in files {
+            let file = r.work().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            write(&file, text, 0o600);
+            r.ok(r.git("owner").args(["add", path]));
         }
         let tree = r.ok(r.git("owner").arg("write-tree"));
         r.base = r.commit_tree("owner", &tree, &[]);

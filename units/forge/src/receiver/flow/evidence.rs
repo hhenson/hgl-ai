@@ -159,115 +159,29 @@ fn addressed(msg: &Message, repo: &str, m: &Value) -> bool {
         .about
         .as_ref()
         .is_some_and(|a| a.repo.as_deref() == Some(repo) && a.pr == m["pr"].as_u64())
+        && msg.body.get("repo").is_none_or(|r| r == repo)
+        && msg.body.get("pr").is_none_or(|pr| pr == &m["pr"])
+        && (msg.env.kind != RECEIPT
+            || msg
+                .body
+                .get("members")
+                .is_none_or(|members| list(members).iter().any(|member| member["pr"] == m["pr"])))
 }
 
-// Read each subject once per train. A repeated delivery cannot supersede
-// either a move away from the head or a newer blocking snapshot.
-async fn snapshots(
-    source: &Reader,
-    bounds: &[Bound],
-    schemas: &mut Contracts,
-    repo: &str,
-    members: &[Value],
-) -> Result<BTreeMap<u64, Message>> {
-    let mut events = BTreeMap::new();
-    for b in bounds
-        .iter()
-        .filter(|b| matches!(b.subject.as_str(), PR | REVIEW))
-    {
-        let mut start = 1;
-        while start <= b.after {
-            let Some((seq, subject, data)) = source.next_value(b, start).await? else {
-                break;
-            };
-            if seq > b.after {
-                break;
-            }
-            let msg = decode(&data, seq, &subject, schemas)?;
-            ensure!(
-                msg.env
-                    .about
-                    .as_ref()
-                    .is_some_and(|a| a.repo.is_some() && a.pr.is_some()),
-                "missing Forge address"
-            );
-            if members
-                .iter()
-                .any(|m| needs(m, "no-finding") && addressed(&msg, repo, m))
-            {
-                ensure!(
-                    subject != REVIEW || msg.env.about.as_ref().is_some_and(|a| a.head.is_some()),
-                    "review at {seq} has no head"
-                );
-                events.insert(seq, msg);
-            }
-            start = seq.checked_add(1).context("invalid EVT place")?;
-        }
-    }
-    let mut ids = BTreeMap::new();
-    let mut originals = BTreeMap::new();
-    for (seq, msg) in events {
-        let value = (msg.env.fixed(), msg.body.clone());
-        if let Some(old) = ids.insert(msg.env.id.clone(), value.clone()) {
-            ensure!(old == value, "conflicting Forge event at {seq}");
-        } else {
-            originals.insert(seq, msg);
-        }
-    }
-    Ok(originals)
-}
-
-fn current(events: &BTreeMap<u64, Message>, repo: &str, m: &Value, places: &[u64]) -> Result<()> {
-    let mut latest = None;
-    let mut here = true;
-    for (&seq, msg) in events.iter().filter(|(_, msg)| addressed(msg, repo, m)) {
-        let head = msg.env.about.as_ref().and_then(|a| a.head.as_deref());
-        if msg.env.kind == PR {
-            if let Some(h) = head {
-                here = m["head"] == h
-            }
-            if matches!(
-                msg.body["kind"].as_str(),
-                Some("pull-request-closed" | "pull-request-merged")
-            ) {
-                here = false
-            }
-            if head.is_some_and(|h| m["head"] != h)
-                || matches!(
-                    msg.body["kind"].as_str(),
-                    Some(
-                        "pull-request-synchronized"
-                            | "pull-request-opened"
-                            | "pull-request-closed"
-                            | "pull-request-merged"
-                    )
-                )
-            {
-                latest = None;
-            }
-        } else if here && head == m["head"].as_str() {
-            latest = Some((seq, &msg.body));
-        }
-    }
-    let (seq, body) = latest.context("missing review snapshot for this visit")?;
-    ensure!(
-        places.contains(&seq) && body["blocking"] == 0,
-        "expected latest snapshot {seq} with blocking 0, received {} and {places:?}",
-        body["blocking"]
-    );
-    Ok(())
-}
+mod history;
+use history::{current, snapshots};
 
 async fn events(
     source: &Reader,
     bounds: &[Bound],
     schemas: &mut Contracts,
     land: &Value,
+    history_file: &Path,
 ) -> Result<()> {
     let members = list(&land["members"]);
     let repo = land["repo"].as_str().context("missing repo")?;
     let history = if members.iter().any(|m| needs(m, "no-finding")) {
-        snapshots(source, bounds, schemas, repo, members).await?
+        snapshots(source, bounds, schemas, repo, members, history_file).await?
     } else {
         BTreeMap::new()
     };
@@ -324,17 +238,21 @@ fn identity(repo: &str, n: u64) -> (String, u64) {
 }
 
 fn issue(row: &Value) -> Result<(String, u64)> {
-    Ok(identity(
-        row["full_repo"].as_str().context("missing full_repo")?,
+    Ok((
+        row["full_repo"]
+            .as_str()
+            .context("missing full_repo")?
+            .to_ascii_lowercase(),
         row["number"].as_u64().context("missing issue")?,
     ))
 }
 
 fn labels(read: &Value, land: &Value, questions: &[String]) -> Result<BTreeSet<(String, u64)>> {
-    let pr = identity(
+    let pr = (
         read["read"]["full_repo"]
             .as_str()
-            .context("missing repository")?,
+            .context("missing repository")?
+            .to_ascii_lowercase(),
         read["pr"].as_u64().context("missing PR")?,
     );
     let mut wanted = BTreeSet::from([pr.clone()]);
@@ -364,7 +282,7 @@ fn labels(read: &Value, land: &Value, questions: &[String]) -> Result<BTreeSet<(
             "ambiguous or unknown labels"
         );
         for v in s["labels"]["names"].as_array().context("missing labels")? {
-            let name = v.as_str().context("invalid label")?.trim();
+            let name = v.as_str().context("invalid label")?;
             if key == pr {
                 super::unheld(land, name)?
             }
@@ -375,7 +293,10 @@ fn labels(read: &Value, land: &Value, questions: &[String]) -> Result<BTreeSet<(
         }
     }
     ensure!(targets.is_empty(), "missing issue labels");
-    Ok(wanted)
+    Ok(wanted
+        .into_iter()
+        .map(|(repo, n)| identity(&repo, n))
+        .collect())
 }
 
 async fn threads(
@@ -400,32 +321,42 @@ async fn threads(
             schemas.check_value("doc.owner.thread.v1", &row).is_empty(),
             "invalid owner thread {key}"
         );
-        if row["kind"] == "question"
-            && row["state"] == "open"
-            && let Some(s) = row.get("issue")
-        {
-            let (repo, n) = s
-                .as_str()
-                .and_then(|s| s.rsplit_once('#'))
-                .context("invalid owner issue")?;
-            ensure!(
-                !wanted.contains(&identity(repo, n.parse()?)),
-                "open owner question on {repo}#{n}"
-            );
-        }
+        clear_question(&key, &row, wanted)?;
+    }
+    Ok(())
+}
+
+fn clear_question(key: &str, row: &Value, wanted: &BTreeSet<(String, u64)>) -> Result<()> {
+    let id = key
+        .strip_prefix("$KV.doc_owner.thread.")
+        .context("invalid owner key")?;
+    ensure!(
+        row["id"] == id && id.starts_with("q-") == (row["kind"] == "question"),
+        "invalid owner thread identity {key}"
+    );
+    if row["kind"] == "question"
+        && row["state"] == "open"
+        && let Some((repo, n)) = row["issue"].as_str().and_then(|s| s.rsplit_once('#'))
+        && let Ok(n) = n.parse::<u64>()
+    {
+        ensure!(
+            !wanted.contains(&identity(repo, n)),
+            "open owner question on {repo}#{n}"
+        );
     }
     Ok(())
 }
 
 pub(in crate::receiver) async fn verify(
     source: &Reader,
-    land: &Value,
+    tasks: &Tasks,
     bounds: &[Bound],
     risks: &[Value],
     dir: &Path,
     cfg: &Config,
     schemas: &mut Contracts,
 ) -> Result<()> {
+    let land = tasks.flow.as_ref().context("missing flow")?;
     let rev = land["rules_rev"].as_u64().context("missing rules_rev")?;
     let bytes = source
         .exact("KV_doc_rules", RULES, rev)
@@ -438,7 +369,7 @@ pub(in crate::receiver) async fn verify(
         "invalid rules_rev {rev}"
     );
     compare(land, &rules, Utc::now().naive_utc())?;
-    events(source, bounds, schemas, land).await?;
+    events(source, bounds, schemas, land, &tasks.history).await?;
     let mut wanted = BTreeSet::new();
     for (m, risk) in list(&land["members"]).iter().zip(risks) {
         if needs(m, "no-hold") {
@@ -494,6 +425,98 @@ mod tests {
     }
 
     #[test]
+    fn questions_have_consistent_keys_but_can_use_other_identifiers() {
+        let wanted = BTreeSet::from([identity("acme/demo", 12)]);
+        let key = "$KV.doc_owner.thread.q-0123abcd";
+        let mut row = json!({"id":"q-0123abcd","kind":"question","state":"open"});
+        for issue in ["maintenance", "demo#later", "demo#13"] {
+            row["issue"] = json!(issue);
+            clear_question(key, &row, &wanted).unwrap();
+        }
+        row["issue"] = json!("org/DEMO#012");
+        assert!(clear_question(key, &row, &wanted).is_err());
+        row["state"] = json!("answered");
+        clear_question(key, &row, &wanted).unwrap();
+        assert!(clear_question("$KV.doc_owner.thread.q-11111111", &row, &wanted).is_err());
+        row["kind"] = json!("conversation");
+        assert!(clear_question(key, &row, &wanted).is_err());
+    }
+
+    #[test]
+    fn labels_use_full_repository_names_and_preserve_spaces() {
+        let mut doc: Value = serde_json::from_str(include_str!(
+            "../../../../../contracts/forge/doc.forge.risk.v1.examples/ok/closes-nothing.json"
+        ))
+        .unwrap();
+        let other = json!({"full_repo":"another/demo","number":12});
+        doc["read"]["closing"]["references"] = json!([{"named":other,"is":"issue","to":other}]);
+        let land = json!({"hold_labels":["hold"]});
+        assert!(labels(&doc, &land, &[]).is_err());
+        doc["read"]["subjects"].as_array_mut().unwrap().push(json!({"full_repo":"another/demo","number":12,"labels":{"state":"known","names":[" OWNER "]}}));
+        labels(&doc, &land, &["owner".into()]).unwrap();
+        assert!(labels(&doc, &land, &[" owner ".into()]).is_err());
+    }
+
+    #[test]
+    fn role_citations_require_the_body_and_envelope_to_agree() {
+        for bytes in [
+            include_bytes!(
+                "../../../../../contracts/roles/evt.roles.receipt.v2.examples/ok/findings.json"
+            )
+            .as_slice(),
+            include_bytes!(
+                "../../../../../contracts/roles/evt.roles.signoff.v2.examples/ok/signoff.json"
+            )
+            .as_slice(),
+        ] {
+            let mut msg = Message::decode(bytes, Place::new(EVENTS, 1)).unwrap();
+            let m = json!({"pr":40});
+            assert!(addressed(&msg, "demo", &m));
+            msg.body["pr"] = json!(41);
+            assert!(!addressed(&msg, "demo", &m));
+            msg.body["pr"] = json!(40);
+            msg.body["repo"] = json!("elsewhere");
+            assert!(!addressed(&msg, "demo", &m));
+        }
+    }
+
+    #[test]
+    fn supplements_late_pushes_and_reopening_follow_the_visit() {
+        let bytes = include_bytes!(
+            "../../../../../contracts/forge/evt.forge.review.v1.examples/ok/threads-resolved.json"
+        );
+        let review = Message::decode(bytes, Place::new(EVENTS, 2)).unwrap();
+        let m = review.to_json()["env"]["about"].clone();
+        let pr = |kind: &str, push: u64| {
+            let mut msg = review.clone();
+            msg.env.kind = PR.into();
+            msg.body = json!({"kind":format!("pull-request-{kind}"),"push":push});
+            msg
+        };
+        let mut late = pr("synchronized", 9);
+        late.env.about.as_mut().unwrap().head = Some("b".repeat(40));
+        let mut history = BTreeMap::from([
+            (1, pr("synchronized", 10)),
+            (2, review.clone()),
+            (3, pr("synchronized", 10)),
+            (4, late),
+            (5, pr("opened", 0)),
+        ]);
+        current(&history, "hgl-ai", &m, &[2]).unwrap();
+        history.insert(6, pr("synchronized", 11));
+        assert!(current(&history, "hgl-ai", &m, &[2]).is_err());
+        history.insert(7, pr("closed", 0));
+        history.insert(8, pr("read", 0));
+        history.insert(9, review.clone());
+        history.insert(10, pr("opened", 0));
+        assert!(current(&history, "hgl-ai", &m, &[9]).is_err());
+        history.insert(11, review.clone());
+        current(&history, "hgl-ai", &m, &[11]).unwrap();
+        history.insert(12, pr("merged", 0));
+        assert!(current(&history, "hgl-ai", &m, &[11]).is_err());
+    }
+
+    #[test]
     fn a_snapshot_cannot_outlive_a_newer_count_or_a_move() {
         let mut schemas = Contracts::built().unwrap();
         let data = include_bytes!(
@@ -511,7 +534,7 @@ mod tests {
         assert!(current(&events, "hgl-ai", &m, &[1]).is_err());
         assert!(current(&events, "hgl-ai", &m, &[2]).is_err());
         wire["env"]["kind"] = json!(PR);
-        wire["body"] = json!({"kind":"pull-request-synchronized"});
+        wire["body"] = json!({"kind":"pull-request-synchronized","push":10});
         let moved =
             Message::decode(&serde_json::to_vec(&wire).unwrap(), Place::new(EVENTS, 2)).unwrap();
         events.insert(2, moved);

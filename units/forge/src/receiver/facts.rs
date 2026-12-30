@@ -29,20 +29,24 @@ impl Database {
     pub fn open(cfg: &Config, begin: &str) -> Result<Self> {
         // The program would make an empty file in place of a missing one.
         ensure!(cfg.database.is_file(), "the forge's database is missing");
+        Self::at(&cfg.database, begin, wait(&cfg.database_wait)?)
+    }
+
+    pub(super) fn at(path: &Path, begin: &str, timeout: Duration) -> Result<Self> {
         let program = Locker::start(
             Command::new("sqlite3")
                 .args(["-batch", "-bail", "-init", "/dev/null"])
-                .arg(&cfg.database),
+                .arg(path),
         );
         let mut db = Self(program.context("cannot run sqlite3")?);
-        let ms = wait(&cfg.database_wait)?.as_millis();
+        let ms = timeout.as_millis();
         db.text(&format!(".mode json\n.timeout {ms}\n{begin};"))
             .context("the forge's database is in use")?;
         Ok(db)
     }
 
     /// The rows as the program's own JSON; empty without a row.
-    fn text(&mut self, sql: &str) -> Result<String> {
+    pub(super) fn text(&mut self, sql: &str) -> Result<String> {
         let ask = self.0.ask.as_mut().context("no pipe")?;
         writeln!(ask, "{sql}\n.print \"{END}\"")?;
         ask.flush()?;
@@ -67,7 +71,7 @@ impl Database {
         Ok(rows.pop())
     }
 
-    fn rows<T: DeserializeOwned>(&mut self, sql: &str) -> Result<Vec<T>> {
+    pub(super) fn rows<T: DeserializeOwned>(&mut self, sql: &str) -> Result<Vec<T>> {
         let text = self.text(sql)?;
         if text.is_empty() {
             return Ok(Vec::new());

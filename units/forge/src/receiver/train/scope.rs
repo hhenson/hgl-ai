@@ -172,9 +172,11 @@ impl Gate {
             })
         };
         let architect = gate.owner_bar && gate.bar.as_deref() != Some("owner");
-        let bound = |kind: &str| bounds.iter().any(|b| b.subject == kind);
+
         let mut check =
             |parent: &str, head: &str, merge: &str, member: Option<&Value>| -> Result<()> {
+                let bound =
+                    |need, subject| crate::receiver::flow::bound(member, need, bounds, subject);
                 let due = |name| member.is_none_or(|m| crate::receiver::flow::needs(m, name));
                 if required.is_none() && !due("reviewed") && !due("signed") {
                     return Ok(());
@@ -203,16 +205,23 @@ impl Gate {
                         || (units && change.paths.iter().any(|p| p.starts_with("contracts/"))));
                 if designer {
                     ensure!(
-                        bound("evt.roles.done") && bound("evt.coordinator.decision"),
+                        bound("reviewed", "evt.roles.done")
+                            && bound("reviewed", "evt.coordinator.decision"),
                         "missing designer evidence"
                     );
+                    ensure!(
+                        bound("reviewed", "evt.roles.blocked"),
+                        "missing objection bound"
+                    );
                 }
-                if designer
-                    || (due("signed")
-                        && architect
-                        && (gate.signoff_paths.is_empty() || touches(&gate.signoff_paths)))
+                if due("signed")
+                    && architect
+                    && (gate.signoff_paths.is_empty() || touches(&gate.signoff_paths))
                 {
-                    ensure!(bound("evt.roles.blocked"), "missing objection bound");
+                    ensure!(
+                        bound("signed", "evt.roles.blocked"),
+                        "missing objection bound"
+                    );
                 }
                 Ok(())
             };

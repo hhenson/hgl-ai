@@ -520,7 +520,7 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
         all.len() == 1 + usize::from(to_main.is_some()) && !none(&mark.new),
         "the lander moves main and its mark, and nothing else"
     );
-    let stated = stated?;
+    let mut stated = stated?;
     let previous = parents(&mark.new)?;
     ensure!(
         if none(&mark.old) {
@@ -546,7 +546,8 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
             "the attempt binds no events"
         );
     }
-    if let Some(tasks) = &stated.tasks {
+    if let Some(tasks) = &mut stated.tasks {
+        tasks.history = place.state.join("forge-history-v1.sqlite");
         tasks.destination(&dir, cfg, main, &land)?;
     }
     land.verify_for(main, &dir, cfg, stated.tasks.as_ref())?;

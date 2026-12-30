@@ -51,10 +51,7 @@ fn applies(row: &Value, repo: &str) -> Result<bool> {
         return Ok(true);
     };
     for pattern in patterns.as_array().context("invalid when.repo")? {
-        let re = regex::escape(pattern.as_str().context("invalid repository glob")?)
-            .replace(r"\*", ".*")
-            .replace(r"\?", ".");
-        if regex::Regex::new(&format!("^{re}$"))?.is_match(repo) {
+        if hgl_ai_kit::glob(pattern.as_str().context("invalid repository glob")?, repo) {
             return Ok(true);
         }
     }
@@ -75,6 +72,25 @@ pub(super) fn legacy(rules: &Value, repo: &str) -> Result<()> {
     Ok(())
 }
 
+fn exact(field: &str, expected: Option<&Value>, received: Option<&Value>) -> Result<()> {
+    if expected == received {
+        return Ok(());
+    }
+    if let (Some(Value::Object(a)), Some(Value::Object(b))) = (expected, received) {
+        for k in a.keys().chain(b.keys()) {
+            if a.get(k) != b.get(k) {
+                return exact(&format!("{field}.{k}"), a.get(k), b.get(k));
+            }
+        }
+    }
+    let shown = |v: Option<&Value>| v.map_or_else(|| "absent".to_owned(), Value::to_string);
+    bail!(
+        "{field} expected {}, received {}",
+        shown(expected),
+        shown(received)
+    )
+}
+
 fn waiver(
     w: &Value,
     rules: &Value,
@@ -85,10 +101,13 @@ fn waiver(
 ) -> Result<()> {
     let id = w["id"].as_str().context("missing waiver id")?;
     let v = &w["value"];
-    ensure!(
-        rules["waivers"].get(id) == Some(v),
-        "waiver {id} missing or changed"
-    );
+    let expected = rules["waivers"].get(id).with_context(|| {
+        format!(
+            "waiver {id} missing at rules revision {}",
+            land["rules_rev"]
+        )
+    })?;
+    exact(&format!("waiver {id}"), Some(expected), Some(v))?;
     for (key, expected) in [
         ("repo", &land["repo"]),
         ("issue", &m["issue"]),
@@ -186,10 +205,11 @@ fn compare(land: &Value, rules: &Value, now: NaiveDateTime) -> Result<()> {
                     expected.contains(name)
                 );
                 if !required {
-                    ensure!(
-                        n.get("set") == row.get("set"),
-                        "PR {pr} {name} omission set differs from row"
-                    );
+                    exact(
+                        &format!("PR {pr} {name} omission set"),
+                        row.get("set"),
+                        n.get("set"),
+                    )?;
                 } else if let Some(w) = n.get("waiver") {
                     waiver(w, rules, land, m, name, now)
                         .with_context(|| format!("PR {pr} {name}"))?;
@@ -231,6 +251,22 @@ fn compare(land: &Value, rules: &Value, now: NaiveDateTime) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn bound(member: Option<&Value>, need: &str, bounds: &[Bound], subject: &str) -> bool {
+    let Some(m) = member else {
+        return bounds.iter().any(|b| b.subject == subject);
+    };
+    list(&m["judged"]["needs"])
+        .iter()
+        .filter(|n| n["name"] == need)
+        .any(|n| {
+            list(&n["proof"]["bounds"]).iter().any(|i| {
+                i.as_u64()
+                    .and_then(|i| bounds.get(i as usize))
+                    .is_some_and(|b| b.subject == subject)
+            })
+        })
+}
+
 pub(super) fn needs(member: &Value, name: &str) -> bool {
     list(&member["judged"]["needs"])
         .iter()
@@ -245,16 +281,7 @@ impl Tasks {
     }
     pub(in crate::receiver) fn check_flow(&self, bounds: &[Bound]) -> Result<()> {
         let land = self.flow.as_ref().context("missing flow mark")?;
-        super::hub::validate_bounds(bounds, false)?;
-        let mut subjects = BTreeSet::new();
-        let mut streams = std::collections::BTreeMap::new();
-        for b in bounds {
-            ensure!(subjects.insert(&b.subject), "duplicate bound {}", b.subject);
-            ensure!(
-                *streams.entry(&b.stream).or_insert(b.created) == b.created,
-                "inconsistent stream creation"
-            );
-        }
+        Self::subjects(bounds, true)?;
         ensure!(
             bounds
                 .iter()

@@ -51,8 +51,8 @@ pub(in crate::receiver::train) fn verify(
             )?;
             risks.push(doc);
         }
-        if let Some(flow) = &tasks.flow {
-            crate::receiver::flow::verify(&source, flow, bounds, &risks, dir, cfg, &mut schemas)
+        if tasks.flow.is_some() {
+            crate::receiver::flow::verify(&source, tasks, bounds, &risks, dir, cfg, &mut schemas)
                 .await?;
         }
         // Unit mode already verifies every event and record in verify_all.
