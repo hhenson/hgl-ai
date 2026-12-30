@@ -22,6 +22,12 @@ pub struct Rules {
     #[serde(default)]
     pub stall_limits: StallLimitsRaw,
     #[serde(default)]
+    pub lander: LanderRules,
+    #[serde(default)]
+    pub flow: Vec<Value>,
+    #[serde(default)]
+    pub waivers: BTreeMap<String, Value>,
+    #[serde(default)]
     pub fleet: FleetRules,
     #[serde(default)]
     pub dispatch_hold: Holds,
@@ -134,6 +140,20 @@ impl Rules {
             .iter()
             .find(|s| s.role == "controller")
             .map_or("controller", |s| s.name.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LanderRules {
+    #[serde(default)]
+    pub review_wait: BTreeMap<String, u64>,
+}
+
+impl LanderRules {
+    pub fn review_wait(&self, repo: &str) -> TimeDelta {
+        let minutes = self.review_wait.get(repo).copied().unwrap_or(20);
+        let minutes = i64::try_from(minutes).unwrap_or(i64::MAX);
+        TimeDelta::try_minutes(minutes).unwrap_or(TimeDelta::MAX)
     }
 }
 

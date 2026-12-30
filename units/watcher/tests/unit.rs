@@ -1066,7 +1066,7 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
             "folded": { "place": 3, "id": "e3" }
         }),
     ];
-    let ready = check_ready_stalled(&prs, &limits, now);
+    let ready = check_ready_stalled(&prs, &[], &rules, &limits, now);
     assert_eq!(ready.len(), 2);
     assert!(
         ready
@@ -1246,7 +1246,7 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
         rules_val["stall_limits"][k] = json!("10d");
     }
     let raised = Rules::from_value(&rules_val).unwrap().limits();
-    assert!(check_ready_stalled(&prs, &raised, now).is_empty());
+    assert!(check_ready_stalled(&prs, &[], &rules, &raised, now).is_empty());
     assert!(check_not_run_wait(&seats, &prs, &raised, now).is_empty());
     assert!(check_scheduler_stale(Some(&stale_hb), &raised, now, &mut fs).is_none());
     assert!(check_schedules_missed(&rules, &raised, &BTreeMap::new(), now).is_empty());
@@ -1254,6 +1254,137 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     assert!(check_forge_aside(Some(&forge), &raised, now, &mut fs).is_empty());
     assert!(check_unread_inbox(&seats, &[], &rules, &raised, now).is_empty());
     assert!(check_v3_workers(&tasks, &seats, &rules, &raised, now, &mut fs).is_empty());
+}
+
+#[test]
+fn ready_stalled_uses_current_landing_wait_and_rules() {
+    let clock = ScriptedClock::new(t("20261220T120000Z"));
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let mut pr = json!({
+        "repo": "demo", "number": 5, "head": head, "task": { "repo": "demo", "issue": 42 },
+        "waits": { "on": "landing", "since": utc_stamp(clock.now()) }
+    });
+    let mut task = json!({
+        "repo": "demo", "issue": 42, "pr": { "number": 5, "head": head },
+        "labels": ["urgent"],
+        "open_waits": [
+            { "on": "owner", "since": utc_stamp(clock.now()) },
+            { "on": "queue", "since": utc_stamp(clock.now()) }
+        ]
+    });
+    let mut raw = json!({
+        "stall_limits": { "ready_stalled": "15m", "operator_silent": "20m", "turn_timeout": "2h" },
+        "lander": { "review_wait": { "demo": 30 } }
+    });
+    let check = |pr: &Value, task: &Value, raw: &Value| {
+        let rules = Rules::from_value(raw).unwrap();
+        check_ready_stalled(
+            std::slice::from_ref(pr),
+            std::slice::from_ref(task),
+            &rules,
+            &rules.limits(),
+            clock.now(),
+        )
+    };
+
+    clock.advance(TimeDelta::minutes(20));
+    let legacy = check(&pr, &task, &raw);
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(legacy[0].body["limit"]["name"], "operator_silent");
+
+    raw["flow"] = json!([{ "id": "urgent", "when": { "labels": ["urge?t"] }, "steps": {} }]);
+    assert!(check(&pr, &task, &raw).is_empty());
+    pr["waits"]["on"] = json!("review");
+    assert!(check(&pr, &task, &raw).is_empty());
+    clock.advance(TimeDelta::minutes(10));
+    let review = check(&pr, &task, &raw);
+    assert_eq!(review.len(), 1);
+    assert_eq!(
+        review[0].body["limit"],
+        json!({ "name": "review_wait", "seconds": 1800 })
+    );
+    assert!(review[0].summary.contains("waiting on review"));
+    assert!(schema::accepts("evt.watcher.stall.v2", &review[0].body));
+
+    pr["waits"]["on"] = json!("landing");
+    clock.advance(TimeDelta::minutes(89));
+    assert!(check(&pr, &task, &raw).is_empty());
+    clock.advance(TimeDelta::minutes(1));
+    let landing = check(&pr, &task, &raw);
+    assert_eq!(landing.len(), 1);
+    assert_eq!(landing[0].body["limit"]["name"], "turn_timeout");
+    assert!(landing[0].summary.contains("the landing queue"));
+
+    task["open_waits"][1]["on"] = json!("gate");
+    assert!(check(&pr, &task, &raw)[0].summary.contains("the landing gate"));
+    task["open_waits"] = json!([]);
+    task["state"] = json!({ "name": "FIXING" });
+    assert!(check(&pr, &task, &raw)[0].summary.contains("the author's turn"));
+    task["state"] = json!({});
+    assert_eq!(check(&pr, &task, &raw), legacy);
+}
+
+#[tokio::test]
+async fn landing_wait_is_reported_at_the_live_limit() {
+    let clock = ScriptedClock::new(t("20261220T120000Z"));
+    let mem = MemoryHub::new(Arc::new(clock.clone()));
+    let rules = mem.connect("rules");
+    let state = mem.connect("state");
+    let watcher = mem.connect("watcher");
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let since = utc_stamp(clock.now());
+    rules
+        .doc_create(
+            "doc.rules.rules",
+            json!({
+                "stall_limits": { "operator_silent": "20m", "turn_timeout": "45m" },
+                "waivers": {
+                    "test": {
+                        "repo": "demo", "issue": 42, "head": head,
+                        "proof": "tested", "until": "20261220T130000Z",
+                        "set": { "rev": 1, "at": since, "by": "operator", "reason": "Test waiver" }
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    state
+        .doc_create(
+            "doc.state.pr.demo.5",
+            json!({
+                "repo": "demo", "number": 5, "head": head,
+                "task": { "repo": "demo", "issue": 42 },
+                "waits": { "on": "landing", "since": since },
+                "folded": { "place": 1, "id": "p5" }
+            }),
+        )
+        .await
+        .unwrap();
+    state
+        .doc_create(
+            "doc.state.task.demo.42",
+            json!({
+                "repo": "demo", "issue": 42, "pr": { "number": 5, "head": head },
+                "state": { "name": "FIXING", "since": since, "place": 2 },
+                "folded": { "place": 2, "id": "t42" }
+            }),
+        )
+        .await
+        .unwrap();
+
+    clock.advance(TimeDelta::minutes(44));
+    assert!(service::check_once(&watcher).await.unwrap().0.is_empty());
+    clock.advance(TimeDelta::minutes(1));
+    let (stalls, _) = service::check_once(&watcher).await.unwrap();
+    assert_eq!(stalls.len(), 1);
+    assert_eq!(stalls[0].body["limit"]["seconds"], 2700);
+    assert!(stalls[0].summary.contains("the author's turn"));
+
+    clock.advance(TimeDelta::minutes(15));
+    let (stalls, _) = service::check_once(&watcher).await.unwrap();
+    assert_eq!(stalls.len(), 1);
+    assert_eq!(stalls[0].body["limit"]["name"], "operator_silent");
 }
 
 /// The stalls of a pull request whose gate waits for the build work `ids`.

@@ -109,7 +109,13 @@ pub fn evaluate_picture(picture: &Picture, ledger: &mut Ledger, now: DateTime<Ut
         stalls.push(finding.to_stall(&health_limits, now));
     }
     stalls.extend(disk::check_hosts(&picture.hosts, &limits, now));
-    stalls.extend(check_ready_stalled(&picture.prs, &limits, now));
+    stalls.extend(check_ready_stalled(
+        &picture.prs,
+        &picture.tasks,
+        &picture.rules,
+        &limits,
+        now,
+    ));
     stalls.extend(check_not_run_wait(
         &picture.seats,
         &picture.prs,

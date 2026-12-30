@@ -59,8 +59,97 @@ fn task_from_parts(parts: &Value) -> Option<Value> {
     }
 }
 
-/// Check `doc.state.pr.*` for `ready_stalled` (waiting on review or landing).
-pub fn check_ready_stalled(prs: &[Value], limits: &Limits, now: DateTime<Utc>) -> Vec<Stall> {
+fn has_landing_rules(
+    rules: &Rules,
+    task: &Value,
+    repo: &str,
+    issue: u64,
+    head: &str,
+    now: DateTime<Utc>,
+) -> bool {
+    let matches = |patterns: &Value, candidate: &str| {
+        patterns.as_array().is_some_and(|patterns| {
+            patterns
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|pattern| hgl_ai_kit::glob(pattern, candidate))
+        })
+    };
+    let class = task["pending"]
+        .as_array()
+        .and_then(|rows| rows.iter().rev().find_map(|row| row["class"].as_str()))
+        .unwrap_or("unknown");
+    rules.flow.iter().any(|row| {
+        row.get("when").is_none_or(|when| {
+            when.as_object().is_some_and(|conditions| {
+                conditions.iter().all(|(key, patterns)| match key.as_str() {
+                    "repo" => matches(patterns, repo),
+                    "class" => matches(patterns, class),
+                    "risk" => matches(patterns, "unknown"),
+                    "labels" => task["labels"].as_array().is_some_and(|labels| {
+                        labels
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|label| matches(patterns, label))
+                    }),
+                    _ => false,
+                })
+            })
+        })
+    }) || rules.waivers.values().any(|waiver| {
+        waiver["repo"] == repo
+            && waiver["issue"].as_u64() == Some(issue)
+            && waiver["head"] == head
+            && waiver["until"]
+                .as_str()
+                .and_then(parse_stamp)
+                .is_some_and(|until| now < until)
+    })
+}
+
+fn landing_wait_reason(pr: &Value, task: &Value) -> Option<&'static str> {
+    let wait = |on: &str| {
+        task["open_waits"].as_array().map_or_else(
+            || task["waits"]["on"] == on || task["state"]["for"] == on,
+            |waits| waits.iter().any(|wait| wait["on"] == on),
+        )
+    };
+    if pr["waits"]["on"] == "gate" || wait("gate") {
+        Some("the landing gate")
+    } else if wait("queue") || pr["waits"]["queue"]["place"].is_number() {
+        Some("the landing queue")
+    } else if matches!(task["state"]["name"].as_str(), Some("CODING" | "FIXING"))
+        || wait("turn")
+        || task["pending"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["in_flight"] == true))
+    {
+        Some("the author's turn")
+    } else if task["state"]["name"] == "LANDING" {
+        Some("landing")
+    } else {
+        None
+    }
+}
+
+/// Check current review and landing waits against the live rules.
+pub fn check_ready_stalled(
+    prs: &[Value],
+    tasks: &[Value],
+    rules: &Rules,
+    limits: &Limits,
+    now: DateTime<Utc>,
+) -> Vec<Stall> {
+    let tasks: BTreeMap<_, _> = tasks
+        .iter()
+        .filter(|task| task["closed_at"].is_null() && task["landed"].is_null())
+        .filter_map(|task| {
+            let repo = task["repo"].as_str()?;
+            let number = task["pr"]["number"].as_u64()?;
+            let head = task["pr"]["head"].as_str()?;
+            Some(((repo, number, head), task))
+        })
+        .collect();
     let mut stalls = Vec::new();
     for pr in prs {
         if pr["draft"].as_bool() == Some(true) {
@@ -83,8 +172,23 @@ pub fn check_ready_stalled(prs: &[Value], limits: &Limits, now: DateTime<Utc>) -
             ..About::default()
         });
         let waits_on = pr["waits"]["on"].as_str();
+        let issue = pr["task"]["issue"].as_u64();
+        let task = tasks
+            .get(&(repo, number, head))
+            .copied()
+            .filter(|task| issue.is_none() || task["issue"].as_u64() == issue)
+            .unwrap_or(&Value::Null);
+        let issue = issue.or_else(|| task["issue"].as_u64()).unwrap_or(number);
+        let reason = has_landing_rules(rules, task, repo, issue, head, now)
+            .then(|| landing_wait_reason(pr, task))
+            .flatten();
+        let review_limit = if reason.is_some() {
+            Some(("review_wait", rules.lander.review_wait(repo)))
+        } else {
+            limits.ready_stalled.map(|limit| ("ready_stalled", limit))
+        };
         // Review wait: `waits.on == "review"`, or `unread_ready` at the current head.
-        if let Some(limit) = limits.ready_stalled {
+        if let Some((name, limit)) = review_limit {
             let review_since = if waits_on == Some("review") {
                 pr["waits"]["since"].as_str().and_then(parse_stamp)
             } else {
@@ -106,7 +210,7 @@ pub fn check_ready_stalled(prs: &[Value], limits: &Limits, now: DateTime<Utc>) -
                     "pr": number,
                     "head": head,
                     "since": stamp,
-                    "limit": limit_secs("ready_stalled", limit),
+                    "limit": limit_secs(name, limit),
                 });
                 let summary = format!(
                     "PR {repo}#{number} at {} waiting on review since {stamp}",
@@ -120,9 +224,16 @@ pub fn check_ready_stalled(prs: &[Value], limits: &Limits, now: DateTime<Utc>) -
                 ));
             }
         }
-        // Landing wait: `waits.on == "landing"` past `operator_silent`.
+        // There is no dedicated landing limit. While work is in flight, use
+        // the longer of the operator wait and the hard limit on a turn.
+        let landing_limit = match (reason, limits.operator_silent, limits.turn_timeout) {
+            (Some(_), operator, Some(turn)) if Some(turn) > operator => {
+                Some(("turn_timeout", turn))
+            }
+            (_, operator, _) => operator.map(|limit| ("operator_silent", limit)),
+        };
         if waits_on == Some("landing")
-            && let Some(limit) = limits.operator_silent
+            && let Some((name, limit)) = landing_limit
             && let Some(since) = pr["waits"]["since"].as_str().and_then(parse_stamp)
             && now - since >= limit
         {
@@ -134,10 +245,11 @@ pub fn check_ready_stalled(prs: &[Value], limits: &Limits, now: DateTime<Utc>) -
                 "head": head,
                 "on": "landing",
                 "since": stamp,
-                "limit": limit_secs("operator_silent", limit),
+                "limit": limit_secs(name, limit),
             });
+            let wait_for = reason.unwrap_or("landing");
             let summary = format!(
-                "PR {repo}#{number} at {} waiting on landing since {stamp}",
+                "PR {repo}#{number} at {} waiting on {wait_for} since {stamp}",
                 &head[..8]
             );
             stalls.push(Stall::simple(
