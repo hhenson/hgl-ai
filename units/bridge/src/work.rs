@@ -310,7 +310,7 @@ async fn history(bus: &Bus, value: &Value) -> Result<Vec<Value>> {
 
 /// A later reader or failed preparation on the new host did not transfer
 /// the checkout. Look for the newest confirmed writer in this life.
-pub(super) fn resume_head<'a>(value: &'a Value, host: &str) -> Option<&'a str> {
+fn resume_head<'a>(value: &'a Value, host: &str) -> Option<&'a str> {
     let life = bindings::life(value);
     let (writer, head) = list(value, "turns").iter().rev().find_map(|row| {
         let body = &row["body"];
@@ -326,6 +326,19 @@ pub(super) fn resume_head<'a>(value: &'a Value, host: &str) -> Option<&'a str> {
         })
     })?;
     (writer != host).then_some(head)
+}
+
+/// Use the same selection at request creation, admission and preparation.
+/// An unpaid end must first recover its own checkout and checkpoint.
+pub(super) fn required_head<'a>(value: &'a Value, turn: &Value) -> Option<&'a str> {
+    let start = &turn["start"];
+    if turn.get("ends_task").is_some()
+        || turn.get("owed").is_some()
+        || !matches!(start["role"].as_str(), Some("implementor" | "pin-updater"))
+    {
+        return None;
+    }
+    resume_head(value, start["host"].as_str()?)
 }
 
 impl Order<'_> {
@@ -475,24 +488,6 @@ impl Order<'_> {
                 request["history"] = json!(notes);
             }
         }
-        // Keep the writable task checkout. A review's "at" would require a
-        // clean detached checkout. Recovery needs the original tree as is.
-        if matches!(role, "impl" | "pin")
-            && !last
-            && self.owing.is_none()
-            && let Some(head) = resume_head(value, host)
-        {
-            let title = request["thread"]["text"]["issue"]["title"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| self.note?.0.body["text"].as_str()?.lines().next())
-                .unwrap_or_default();
-            let seq = self.note.map_or(0, |(msg, _)| msg.place.seq);
-            // Explicit create requires a v2 delivery stamp. V3 has no
-            // HGL_NOTES generation. Keep the sequence and use epoch zero.
-            request["create"] = json!({"kind":"implement","title":title,"base":head,
-                "delivery":{"stream_created":0,"seq":seq}});
-        }
         if let Some((control, topics)) = &self.control {
             request["seat"] = control.seat();
             request["topic"] = json!({"seat":seat});
@@ -513,6 +508,9 @@ impl Order<'_> {
             }
         }
         turn["start"] = start;
+        if let Some(head) = required_head(value, &turn) {
+            request["target"]["resume_head"] = json!(head);
+        }
         let mut job = Job {
             id,
             turn,
@@ -616,6 +614,7 @@ pub(super) async fn begin(
     let by = &job.turn["override"];
     let asked = by.is_null() || ways::readies(&doc.value).is_some_and(|r| r["request"] == *by);
     let ready = asked
+        && required_head(&doc.value, &job.turn) == job.request["target"]["resume_head"].as_str()
         && bindings::in_force(&doc.value)
             .is_some_and(|b| b["host"] == host && b["number"] == job.turn["binding"])
         && doc.value.get("turn").is_none()
@@ -2449,19 +2448,14 @@ mod tests {
             };
             let job = order.job(&bus).await.unwrap().unwrap();
             assert_eq!(job.request["target"]["repo"], "demo");
-            let Some(head) = expected else {
-                assert!(job.request.get("create").is_none());
-                continue;
-            };
-            assert_eq!(job.request["create"]["base"], head);
-            assert_eq!(job.request["create"]["kind"], "implement");
-            assert_eq!(job.request["create"]["delivery"]["seq"], msg.place.seq);
+            assert_eq!(job.request["target"]["resume_head"].as_str(), expected);
+            assert!(job.request.get("create").is_none());
             let recovery = Order {
                 owing: Some(&value["turns"][0]),
                 ..order
             };
             let job = recovery.job(&bus).await.unwrap().unwrap();
-            assert!(job.request.get("create").is_none());
+            assert!(job.request["target"].get("resume_head").is_none());
         }
         assert_eq!(resume_head(&value, "previous"), None);
         value["bindings"][1]["again"] = json!(true);

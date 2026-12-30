@@ -1376,6 +1376,71 @@ async fn a_takeover_between_the_two_writes_of_a_start_takes_the_turn_back() {
 
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
+async fn reassignment_checks_the_pushed_head_before_taking_the_note() {
+    for (paid_later, available) in [(false, true), (true, true), (true, false)] {
+        let mut w = W::new().await;
+        if paid_later {
+            w.roles.answer(1, refused(H1));
+            w.roles.answer(2, alone(H1));
+        }
+        let first = w.start().await;
+        w.bind("impl", 1).await;
+        let place = w.assign("on-first").await;
+        w.h.ack(&place).await;
+        if paid_later {
+            w.until(DOC, |d| {
+                d["turns"][0]["owed"]["done"]["published"] == true
+                    && d["turns"][1]["published"] == true
+            })
+            .await;
+        }
+        assert!(w.roles.runs()[0]["target"].get("resume_head").is_none());
+        let (asked, mut checks) = tokio::sync::mpsc::unbounded_channel();
+        w.h.opts.played_tree = Some(std::sync::Arc::new(move |words| {
+            if words[0] == "verify-head" {
+                asked.send(freeing(words)).unwrap();
+                if !available {
+                    return (1, json!({"code":"not-on-forge","error":"missing commit"}));
+                }
+            }
+            no_claims(words)
+        }));
+        let (second, theirs) = w.second().await;
+        assert_eq!(w.ask(there("impl", 2)).await["state"], "done");
+        let starts = w.turns("started").len();
+        w.assign("on-second").await;
+        assert_eq!(
+            checks.recv().await.unwrap(),
+            json!({"repo":"demo","head":H1})
+        );
+        if available {
+            w.until(DOC, |d| {
+                d["turns"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|row| row["body"]["host"] == "second" && row["published"] == true)
+            })
+            .await;
+            let request = &theirs.runs()[0];
+            assert_eq!(request["target"]["resume_head"], H1);
+            assert!(request.get("create").is_none());
+            assert_eq!(theirs.reply(1)["accepted"]["start_head"], H1);
+            assert_eq!(w.turns("started").len(), starts + 1);
+        }
+        second.stop().await.unwrap();
+        if !available {
+            assert!(theirs.runs().is_empty());
+            assert_eq!(w.turns("started").len(), starts);
+            assert!(w.h.doc(DOC).await.get("turn").is_none());
+        }
+        first.stop().await.unwrap();
+        w.check();
+    }
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
 async fn a_writers_turn_starts_at_the_head_that_the_tree_is_at() {
     let mut w = W::new().await;
     let running = w.start().await;
@@ -3910,7 +3975,10 @@ async fn an_idle_offer_pushes_once_and_projects_ready_without_a_turn() {
     let ready = w.h.events("evt.roles.ready");
     assert_eq!(ready.len(), 2);
     assert_eq!(ready[1].body, body);
-    assert_eq!(ready[1].env.about.as_ref().unwrap().head.as_deref(), Some(H3));
+    assert_eq!(
+        ready[1].env.about.as_ref().unwrap().head.as_deref(),
+        Some(H3)
+    );
     coord.doc_update(key, offer, at).await.unwrap();
     running.stop().await.unwrap();
 
@@ -3989,7 +4057,10 @@ async fn a_push_during_a_negative_check_is_rechecked_even_without_prior_state() 
         let ready = w.h.events("evt.roles.ready");
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].body, body);
-        assert_eq!(ready[0].env.about.as_ref().unwrap().head.as_deref(), Some(H3));
+        assert_eq!(
+            ready[0].env.about.as_ref().unwrap().head.as_deref(),
+            Some(H3)
+        );
         w.check();
     }
 }

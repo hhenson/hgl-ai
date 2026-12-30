@@ -68,11 +68,7 @@ fn check(value: &Value, cfg: &SeatConfig, p: &Value) -> std::result::Result<(), 
         return Err("no session is saved");
     }
     let owing = owing(value, turn);
-    if !closes
-        && owing.is_none()
-        && matches!(cfg.role.as_str(), "implementor" | "pin-updater")
-        && let Some(host) = turn["start"]["host"].as_str()
-        && let Some(head) = work::resume_head(value, host)
+    if let Some(head) = work::required_head(value, turn)
         && start != head
     {
         return Err("the checkout is not at the last pushed head of the reassigned task");

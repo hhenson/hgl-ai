@@ -70,6 +70,7 @@ pub(super) struct Bound {
     /// meanwhile that are not here.
     aside: bool,
     pending: VecDeque<Delivery>,
+    verification: resume::Verification,
     known: passed::Known,
     /// Why the seat was set aside, for health, until a step of it goes well.
     wrong: Option<String>,
@@ -104,6 +105,7 @@ pub(super) enum Step {
     Changed(Doc),
     Note(Box<Delivery>),
     Replayed,
+    Verified,
 }
 
 /// The same event for the same fact. A copy that is on the hub stands, though
@@ -454,6 +456,7 @@ impl Bound {
             owed: Default::default(),
             aside: false,
             pending: VecDeque::new(),
+            verification: Default::default(),
             known: Default::default(),
             wrong: None,
             unread: None,
@@ -831,6 +834,7 @@ impl Bound {
     /// The next host's bridge reads the same notes. Give it at once what this
     /// one took and did not start.
     async fn leave(&mut self) -> Result<()> {
+        self.verification = Default::default();
         for d in self.pending.drain(..) {
             d.nak(std::time::Duration::ZERO).await?;
         }
@@ -1236,7 +1240,9 @@ impl Bound {
                 document: &state.rules,
             };
             let mut job = order.job(bus).await?.context("no job")?;
-            repositories::resume(bus, opts, state.tuning, &mut job.request).await?;
+            if !self.verification.ready(bus, opts, state, self.at, &job)? {
+                return Ok(());
+            }
             let Some(held) = admission.hold(bus).await else {
                 return Ok(());
             };
@@ -1341,7 +1347,9 @@ impl Bound {
                 self.known.because(&id, why);
                 return Ok(());
             };
-            repositories::resume(bus, opts, state.tuning, &mut job.request).await?;
+            if !self.verification.ready(bus, opts, state, self.at, &job)? {
+                return Ok(());
+            }
             job.with_account(account.as_deref());
             job.delivered = held || (barred && !last && !ready);
             job.ready = ready;
@@ -1640,6 +1648,7 @@ pub(super) async fn next(bound: &mut BTreeMap<String, Bound>) -> (String, Result
                 }
             };
             let step = tokio::select! {
+                verified = b.verification.next() => verified.map(|()| Step::Verified),
                 doc = watch => doc
                     .context("seat watch ended")
                     .and_then(|d| Ok(Step::Changed(d?))),
@@ -1903,7 +1912,7 @@ impl Bridge {
         };
         let done = async {
             match step? {
-                Step::Replayed => Ok(()),
+                Step::Replayed | Step::Verified => Ok(()),
                 Step::Note(d) => bound.on_delivery(bus, *d).await,
                 Step::Changed(doc) => {
                     bound.changed(bus, &opts.host, doc).await?;

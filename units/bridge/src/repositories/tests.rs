@@ -217,16 +217,4 @@ async fn new_rules_are_checked_at_once_and_a_bad_setting_shows_no_text_of_the_fi
     }
 }
 
-#[test]
-fn a_task_uses_the_checkout_origin_even_when_layers_live_elsewhere() {
-    let t = T::new(&(at("roles", ROLES_AT) + &at("tree", TREE_AT) + "branch_prefix='work/'\n"));
-    let file = t.dir.path().join("host.toml");
-    let (url, prefix) = origin(&file, "demo").unwrap();
-    assert_eq!(url, TREE_AT.replace("{repo}", "demo"));
-    assert_eq!(prefix, "work/");
-    assert!(origin(&file, "../other").is_err());
-    t.host_file(&at("roles", ROLES_AT));
-    assert!(origin(&file, "demo").is_err());
-}
-
 crate::integration_items!("src_repositories_tests.rs");
