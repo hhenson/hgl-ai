@@ -2341,10 +2341,12 @@ async fn transient_review_read_failure_under_reviews_waiver_preserves_set_aside(
         .await
         .unwrap();
 
+    // Waiting does not mend it, so the run stops at once, and the waiver stays as it is.
     let run = case.look().await;
     assert_eq!(step(&run, "reviews")["state"], "set_aside");
-    assert_eq!(step(&run, "recheck")["state"], "open");
-    assert_eq!(step(&run, "recheck")["tries"], 1);
+    assert_eq!(step(&run, "recheck")["state"], "stopped");
+    let reason = run["stop"]["reason"].as_str().unwrap();
+    assert!(reason.contains("review-renew hgraph 3 --at"), "{reason}");
 }
 
 /// An unreadable persistent issue-history document (`doc.release.issues.hgraph`) is never

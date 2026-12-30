@@ -26,7 +26,7 @@ use crate::{
     list::{Cut, Entry, Next},
     proof::{self, Judged},
     redact::line,
-    reviews::{self, Closed, Filing, Follow, Review},
+    reviews::{self, Closed, Filing, Follow, Review, Unread},
     revoked::Revoked,
     run::{Proof, ProofState, Run, State, StepState},
     sources::{Landing, wrong},
@@ -825,7 +825,19 @@ impl Preparer {
         let (mut closed, mut maybe, mut unheard) = (None, None, false);
         for (at, landing) in after.iter().enumerate() {
             let pr = cut::headline(&landing.subject).1;
-            match reviews::closed(hub, repo, pr, &landing.commit, issue).await? {
+            let by = match reviews::closed(hub, repo, pr, &landing.commit, issue).await {
+                Err(e) if e.is::<Unread>() => {
+                    // All of them at once: each stop costs the operator a run.
+                    let all = after.iter();
+                    let all = all.map(|l| (cut::headline(&l.subject).1, l.commit.as_str()));
+                    let all: Vec<_> = all.collect();
+                    let mut unread: Unread = e.downcast()?;
+                    unread.join(reviews::unread(hub, repo, &all).await?);
+                    return Err(unread.into());
+                }
+                by => by?,
+            };
+            match by {
                 Closed::Yes => closed = Some(at),
                 Closed::No => {}
                 Closed::Unknown => maybe = Some(at),

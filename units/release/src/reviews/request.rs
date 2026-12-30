@@ -15,7 +15,7 @@ use hgl_ai_kit::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{Row, change, read, select};
+use super::{Found, Row, change, read, select};
 use crate::{
     ask::{self, Refused},
     issue::{self, Comment},
@@ -339,12 +339,16 @@ async fn prior(hub: &dyn Hub, of: &Follow<'_>, key: &str, request: &mut Request)
 
 /// Write on the issue what its reviews found, and ask for the review where one is wanted.
 pub async fn follow(hub: &dyn Hub, of: &Follow<'_>) -> Result<Followed> {
-    let (key, saved) = select(hub, of.repo, Some(of.pr), &of.landing.commit).await?;
+    let Found {
+        key,
+        row: mut held,
+        revision,
+    } = select(hub, of.repo, Some(of.pr), &of.landing.commit).await?;
+    revision.context("the landing has no row")?;
     let row = async || {
         let row = read(hub, &key).await?;
         anyhow::Ok(row.context("the landing has no row")?.0)
     };
-    let mut held = saved.context("the landing has no row")?.0;
     let mut done = Followed {
         stands: String::new(),
         next: None,

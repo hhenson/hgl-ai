@@ -390,7 +390,7 @@ fn a_target_whose_check_cannot_be_named_is_refused() {
         ),
         ("doc.release.run.v1", "/properties/stop/properties/step"),
         (
-            "override.release.v3",
+            "override.release.v4",
             "/oneOf/2/properties/item/properties/step",
         ),
         (
