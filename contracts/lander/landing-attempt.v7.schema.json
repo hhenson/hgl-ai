@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Level: the task's. landing-attempt.v7 (#6844). One train. An example is the JSON value after 'lander mark' and a blank line. Keep v2's parent, atomic push, ordered merge chain, locks and checks with the gate rules selected below. Only the turn comparison changes as specified in contracts/README.md, Scoped landing marks. Follow its recovery and reader-first rollout.",
+  "description": "Level: the task's. landing-attempt.v7 (#6844). One train. An example is the JSON value after 'lander mark' and a blank line. Keep v2's parent, atomic push, ordered merge chain, locks and checks with the gate rules selected below. Only the comparison of later events changes as specified in contracts/README.md, Scoped landing marks. Follow its recovery and reader-first rollout.",
   "type": "object",
   "properties": {
     "v": {"const": 7},
