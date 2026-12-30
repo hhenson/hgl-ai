@@ -397,9 +397,13 @@ pub fn install(
     reauth: bool,
 ) -> Result<()> {
     ensure!(account_ok(account), "invalid account");
-    crate::console::no_agent(user)?;
+    ensure!(host.role != Role::Build, "a build home takes no login");
     let settings = host.settings()?;
     let cmd = adaptor(host, &settings, user, runtime)?;
+    // A further user has an adaptor of their own, which no stage here replaces.
+    let staged = (user == settings.user).then_some(runtime);
+    let _pending = logins::signing_in(host, user, staged)?;
+    crate::console::no_agent(user)?;
     host.unlock()?;
     if user != settings.user {
         crate::places::check(host, &cmd)?;
@@ -428,7 +432,7 @@ pub fn install(
     held.replaceable()?;
     let mut found = logins::read(host, &settings.logins)?;
     // This sign-in replaces it.
-    found.faults.remove(&format!("{account}.toml"));
+    found.faults.remove(&logins::shown(account));
     let registered = if available {
         found.logins
     } else {
@@ -494,6 +498,8 @@ pub fn install(
     } else {
         interact(cmd.args(["login", account, by]), account, pasted, limit)?;
     }
+    // A console that was given this user before this began may have its service only now.
+    crate::console::no_agent(user)?;
     held.register(&Login {
         user: user.into(),
         runtime: runtime.into(),

@@ -1571,6 +1571,15 @@ impl Host {
                 "{app} is not seen stopped. Before its program is replaced: {how}"
             );
         }
+        // One that is pending has asked the old adaptor what it can do.
+        let mut adaptors = vec![];
+        for name in settings.program.keys() {
+            if let Some(runtime) = name.strip_prefix("seat-")
+                && ready.replaces_command(self, name)
+            {
+                adaptors.push(crate::logins::no_sign_in_by(self, runtime)?);
+            }
+        }
         // cap alone holds what these services run, and only apply looks whether it does.
         if self.role == Role::Single && ready.replaces_command(self, "cap") {
             for app in single_user::CAP_USERS {
@@ -1603,6 +1612,7 @@ impl Host {
         }
         ready.publish(self)?;
         self.save(&settings)?;
+        drop(adaptors);
         for app in programs {
             report!("{app}: program replaced, start it again");
         }

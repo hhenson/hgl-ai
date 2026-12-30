@@ -1270,6 +1270,15 @@ fn sign_ins_go_on_beside_each_other_and_a_login_can_be_removed() {
     let stage = f.stage("bridge", "#!/bin/sh\nexit 0\n");
     ok(&run(&f.home, &["install", "stage"], &stage));
     let saved = fs::read(&f.file).unwrap();
+    // One that replaces the adaptor of the pending sign-in waits for it.
+    let stage = f.stage("seat-claude", "#!/bin/sh\nexit 1\n") + "replace = true\n";
+    let refused = run(&f.home, &["install", "stage"], &stage);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && stderr.contains("with seat-claude is in progress"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&f.file).unwrap(), saved);
     assert!(!f.registered("claude-b").exists());
     let mut code = first.stdin.take().unwrap();
     code.write_all(b"correct\n").unwrap();
@@ -1287,6 +1296,7 @@ fn sign_ins_go_on_beside_each_other_and_a_login_can_be_removed() {
     ok(&again);
     assert!(String::from_utf8_lossy(&again.stdout).contains("not registered"));
     assert_eq!(fs::read(&f.file).unwrap(), saved);
+    ok(&run(&f.home, &["install", "stage"], &stage));
 }
 
 #[test]

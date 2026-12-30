@@ -1561,6 +1561,16 @@ async fn the_consoles_key_can_ask_from_its_own_login() -> Result<()> {
             assert!(said.contains("only root can change"), "{said}");
             fs::set_permissions(path, before)?;
         }
+        // A sign-in under the console's login that is still pending.
+        let pending = crate::logins::signing_in(&host, "page", None)?;
+        let said = console::hand_over(&host, "console", &handover(&key), control);
+        let said = said.unwrap_err().to_string();
+        assert!(
+            said.contains("a sign-in under page is in progress"),
+            "{said}"
+        );
+        assert!(runs.get() && creds.join("console.cred").exists());
+        drop(pending);
         console::hand_over(&host, "console", &handover(&key), control)?;
         console::hand_over(&host, "console", &handover(&key), control)?;
     }

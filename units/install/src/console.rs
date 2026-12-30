@@ -91,6 +91,8 @@ pub fn hand_over(
         hub::apart(&host.home, name)? == Some(key),
         "root has not kept this key as the one of {name}"
     );
+    // One that is pending began before this held the host, and is in no list yet.
+    let _pending = crate::logins::no_sign_in_of(host, &given.login)?;
     if host.tables.contains_key("install") {
         let logins = crate::logins::read(host, &host.settings()?.logins)?.whole()?;
         let agent = logins.iter().find(|(_, login)| login.user == given.login);

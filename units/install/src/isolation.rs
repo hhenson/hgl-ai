@@ -324,9 +324,16 @@ pub fn checks(host: &Host, s: &Settings) -> Vec<Check> {
             s.logins = found.logins;
             out.extend(found.faults.into_iter().map(|(name, why)| {
                 Check::fail(
-                    format!("bridge/logins/{name}"),
+                    name,
                     why,
                     "mend the file, or run install login ACCOUNT --remove and sign in again",
+                )
+            }));
+            out.extend(found.loose.into_iter().map(|(name, why)| {
+                Check::warn(
+                    name,
+                    format!("in use, but {why}"),
+                    "let the service login alone own it: a file 0600, the directory 0700",
                 )
             }));
         }

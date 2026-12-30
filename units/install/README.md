@@ -206,15 +206,17 @@ the command line.
    `install login ACCOUNT --runtime RUNTIME --user USER` before adding a
    rules row. Claude uses a paste, others a device code unless given
    `--pasted`. A successful sign-in records the runtime, user and
-   `login_dir` capability in a file of its own, `bridge/logins/<account>.toml`
-   beside `bin` and `logins`. It does not write the host file, and a bridge with
-   hgl-ai#5684 takes the login up without a restart. An older bridge does not
-   see it. Logins that the host file has from before, under
+   `login_dir` capability in a file of its own, `bridge/logins/<account>.toml`.
+   `bridge` is beside `bin` and the `logins` directory of the CLIs. The host
+   file is not written, and a bridge with hgl-ai#5684 takes the login up
+   without a restart. An older bridge does not see it. Logins that the host file has from before, under
    `[install.logins.<account>]` and `[bridge.logins.<account>]`, stay in force
    until a file of the same account replaces them.
    Sign-ins of several accounts can run at once, and a stage beside them. A
    second one of the same account is refused meanwhile, and so is one of
-   another account where the CLI keeps one login per user.
+   another account where the CLI keeps one login per user. A stage that
+   replaces the adaptor of a pending sign-in is refused, and so is a handover
+   of its user to the console or the release.
    `install login ACCOUNT --remove` takes the registration away: it removes the
    file, or for a login of the host file writes one with `removed = true`. The
    CLI keeps its own sign-in in `logins/<account>`. Take the account out of the

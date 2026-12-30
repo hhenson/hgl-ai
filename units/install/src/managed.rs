@@ -164,6 +164,31 @@ impl Managed {
     }
 
     pub fn write(&self, path: &Path, data: &str, previous: Option<&str>) -> Result<()> {
+        self.put(path, data, || {
+            let Some(expected) = previous else {
+                return Ok(RenameFlags::NOREPLACE);
+            };
+            ensure!(
+                self.read(path)?.as_deref() == Some(expected),
+                "managed file changed"
+            );
+            Ok(RenameFlags::empty())
+        })
+    }
+
+    /// Put a new file in the place of any that is there, also of one that `read` refuses. The
+    /// caller holds what keeps others from writing it.
+    pub fn replace(&self, path: &Path, data: &str) -> Result<()> {
+        self.put(path, data, || Ok(RenameFlags::empty()))
+    }
+
+    /// `how` is asked once the new file is whole.
+    fn put(
+        &self,
+        path: &Path,
+        data: &str,
+        how: impl FnOnce() -> Result<RenameFlags>,
+    ) -> Result<()> {
         let parent = path.parent().unwrap();
         let dir = self.destination(parent)?;
         // A torn first write must leave the unclaimed store empty.
@@ -182,15 +207,7 @@ impl Managed {
         let result = (|| -> Result<()> {
             file.write_all(data.as_bytes())?;
             file.sync_all()?;
-            let flags = if let Some(expected) = previous {
-                ensure!(
-                    self.read(path)?.as_deref() == Some(expected),
-                    "managed file changed"
-                );
-                RenameFlags::empty()
-            } else {
-                RenameFlags::NOREPLACE
-            };
+            let flags = how()?;
             #[cfg(test)]
             cut()?;
             renameat_with(&stage, tmp.as_str(), &dir, path.file_name().unwrap(), flags)?;
