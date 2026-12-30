@@ -90,6 +90,35 @@ async fn gate_free_restart_checks_the_prefix_and_tip_before_any_event() -> Resul
 }
 
 #[tokio::test]
+async fn a_directory_without_a_manifest_has_no_deployment_on_restart_or_renewal() -> Result<()> {
+    let paths = ["units/examples/README.md", "src/b", "units/docs/guide.md"];
+    for renew in [false, true] {
+        let (run, _) = repository(&paths, 3).await?;
+        let (run, members) = dispatch_three(run, false).await?;
+        ungated(&run, &members).await?;
+        let run = if renew {
+            // Leave only the accepted mark to reconstruct the events.
+            let (at, _) = edit(&run.fleet, |raw| raw["attempt"] = Value::Null).await?;
+            let run = run.restarted().await?;
+            done(renewal(&run.fleet, at).await?);
+            run
+        } else {
+            let mut journal =
+                Journal::acquire(run.fleet.hub("lander"), "demo", "restart", TTL).await?;
+            journal.finish(&run.fleet.rig.restart().await?).await?;
+            run
+        };
+        assert_eq!(landings(&run.hub), [34, 35, 36]);
+        suffixes(&run, !renew);
+        for event in stated(&run.hub, LANDED) {
+            assert_eq!(event.body["units"], json!([]));
+        }
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_lost_acceptance_does_not_block_gate_free_renewal() -> Result<()> {
     for cut in [0, 1] {
         let (run, members) = dispatched(false).await?;

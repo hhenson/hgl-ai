@@ -2016,7 +2016,11 @@ impl Sorter<'_> {
             let ws = &r.remotes.ws;
             let changed = carry::files(ws, base, merge, false).await?;
             let deployed = landed::changed(train, &changed)?;
-            let ungated = (!train.needs_gate()).then(|| crate::plan::units(&changed));
+            let ungated = if train.needs_gate() {
+                None
+            } else {
+                Some(landed::deployable(ws, merge, &changed).await?)
+            };
             let (_, mut files) = carry::comparison(ws, base, &member.head).await?;
             files.extend(changed);
             pairs.extend(

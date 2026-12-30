@@ -341,9 +341,10 @@ impl Record {
                     continue;
                 }
                 if !train.needs_gate() {
+                    let names = landed::deployable(&remote.ws, &m.merge, &files).await?;
                     landed::check_deployment(
                         m.pr,
-                        &plan::units(&files),
+                        &names,
                         unit.filter(|u| plan::is_unit(&u.unit)),
                     )?;
                     continue;

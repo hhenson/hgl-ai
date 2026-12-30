@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 use hgl_ai_kit::{Draft, hub::Seat};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 /// The id of the event of a merge, whoever made it.
 pub(crate) fn landed_id(repo: &str, pr: u64, merge: &str) -> String {
@@ -15,7 +16,7 @@ pub(crate) fn landed_id(repo: &str, pr: u64, merge: &str) -> String {
 /// also name untouched units. Read platforms from the push, never today's settings.
 pub(super) fn changed(
     train: &attempt::Train,
-    files: &std::collections::BTreeSet<String>,
+    files: &BTreeSet<String>,
 ) -> Result<Option<Vec<super::GateUnit>>> {
     let Some(gate) = &train.land.gate else {
         return Ok(None);
@@ -37,24 +38,40 @@ pub(super) fn changed(
         .map(Some)
 }
 
+/// A path under units/ can also be ordinary repository content. Only
+/// directories with a manifest at this member's merge can be deployed.
+pub(super) async fn deployable(
+    ws: &crate::git::GitWorkspace,
+    merge: &str,
+    files: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    let mut names = crate::plan::units(files);
+    if !names.is_empty() {
+        let inventory = ws
+            .unit_manifests(merge, "units/ in the merge", &["unit.toml"])
+            .await?;
+        names.retain(|name| {
+            inventory
+                .get(name)
+                .is_some_and(|files| files.contains("unit.toml"))
+        });
+    }
+    Ok(names)
+}
+
 /// Without a gate the mark has no platform rows. Keep the saved platforms,
-/// but require exactly the units in this member's first-parent change.
+/// but require exactly the deployable units in the first-parent change.
 pub(super) fn check_deployment<'a>(
     pr: u64,
-    changed: &std::collections::BTreeSet<String>,
+    changed: &BTreeSet<String>,
     units: impl IntoIterator<Item = &'a super::GateUnit>,
 ) -> Result<()> {
-    let mut names = std::collections::BTreeSet::new();
+    let mut names = BTreeSet::new();
     for target in units {
         ensure!(
             names.insert(target.unit.clone())
                 && !target.platforms.is_empty()
-                && target
-                    .platforms
-                    .iter()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len()
-                    == target.platforms.len(),
+                && target.platforms.iter().collect::<BTreeSet<_>>().len() == target.platforms.len(),
             "invalid saved deployment for #{pr}"
         );
     }
@@ -145,11 +162,7 @@ impl Record {
                 || self.train.as_ref().is_some_and(
                     |s| !s.attempt.needs_gate() && self.unit.unit == crate::plan::REPOSITORY
                 ))
-                && platforms
-                    .iter()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len()
-                    == platforms.len(),
+                && platforms.iter().collect::<BTreeSet<_>>().len() == platforms.len(),
             "invalid gate platforms"
         );
         // Nothing is deployed from `repository`, the kit or the contracts. The other
