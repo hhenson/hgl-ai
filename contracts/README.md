@@ -181,11 +181,47 @@ acknowledges the build id. The builder records the result in
 compile-only gate carries `proof` set to `compiled` for its `tree` and
 `base_sha`. Omitting `compile_only` keeps the ordinary gate.
 
-The lander can later send `req.tester.programs.v1` for a kept build.
-The tester answers with `reply.v1`. Its `value` follows `programs-answer.v1`.
-A `done` reply reports each requested program. If the build has gone, the
-tester replies `refused` with a reason and `value.kind` set to `build_not_kept`.
-Neither compilation nor program results count as a verdict on the tree.
+For stack work, the lander supplies `compile_only.keep` with a unique stack
+generation id and a UTC deadline. It uses a fresh generation when the ordered
+merge chain changes. The deadline must be after acceptance and at most 24
+hours from it. Before reporting `compiled`, the builder durably reserves
+the test pack under its build id through that deadline. If it cannot reserve
+the full pack, the build fails. The event and record copy the reservation
+scope. The builder preserves the reservation across restarts and ordinary
+artifact pruning. Builds without `keep` use ordinary artifact retention.
+
+When the stack lands or is discarded, the lander sends
+`req.builder.release-pack.v1` for each reservation, routed to its builder.
+The reservation ends on release or at the deadline, whichever comes first.
+Release is idempotent. Return `done` when the end is recorded or the pack
+is already gone. Refuse a known build and stack mismatch. An ended reservation
+cannot be revived by retry or by a late build completion. After the end,
+ordinary artifact pruning can reclaim the bytes.
+
+For stack diagnosis, send `req.tester.programs.v2` with the build id,
+exact checkout root tree, program names and stack generation. The tester
+checks the build record and compiled proof before obtaining the pack.
+A tree or stack mismatch is refused with a reason. If the reservation
+has ended or the pack is gone, reply `refused` with a reason and
+`value.kind` set to `build_not_kept`. Verify the requested pack before
+starting any program. Once the tester has copied it, the run can finish
+even if the reservation ends. The v1 request remains available to its
+existing callers. Both versions answer with `reply.v1` and
+`programs-answer.v1` as its value for a completed run. Each requested
+name gets one result.
+
+After a stack test fails, the lander requests the failed programs in
+parallel at every kept prefix, including the unchanged base for comparison.
+It matches answers by request id and build and compares each program at
+adjacent positions in merge order. A pass immediately below a failure
+identifies the member that introduced that failure. Missing packs,
+missing results and `not_run` leave that comparison unresolved. The
+results are findings. Neither the compile proof nor the named results
+satisfy `tested` or authorize landing.
+
+Enable scoped requests only after the builder honors reservations and
+release and the tester checks v2 scope. Keep legacy readers and their
+examples through rollout.
 
 ## Ready on current main
 
