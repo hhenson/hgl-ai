@@ -90,6 +90,127 @@ async fn a_reload_has_each_fact_once_at_its_place_over_several_pages() {
     assert_eq!(pages.len(), 4);
 }
 
+#[tokio::test]
+async fn upgrade_recovers_an_acknowledged_writer_decision_at_its_original_place() -> Result<()> {
+    upgrade_with_decision(None).await
+}
+
+#[tokio::test]
+async fn unavailable_evt_allows_startup_but_a_fresh_view_must_retry_the_upgrade() -> Result<()> {
+    // Fail either the first stream check or the one after reading the decision.
+    for after in [0, 1] {
+        upgrade_with_decision(Some(after)).await?;
+    }
+    Ok(())
+}
+
+async fn upgrade_with_decision(cut: Option<usize>) -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let own = hub.connect("lander");
+    let mut history = load(&hub).await;
+    let first = event(&hub, "evt.forge.pr", 1).await;
+    history.take(&first, &page(1)).await?;
+    let head = "d".repeat(40);
+    let about = About {
+        head: Some(head.clone()),
+        ..first.env.about.clone().unwrap()
+    };
+    let body = json!({"trigger":0,"rule":"override","action":"superseded",
+        "state":"applied","to":null,"candidates":[],"reason":"obsolete branch",
+        "override":{"request":"operator-1"},"detached_writer_head":"b".repeat(40)});
+    let draft = Draft::new(DECISION, body).v(2).about(about);
+    let place = hub.connect("coordinator").publish(draft).await?.place;
+    let decision = own.read_at(&place).await?.unwrap();
+    // The old reader advanced past the decision without writing a row.
+    let mut legacy = json!(history.head);
+    legacy["through"] = json!(place.seq);
+    legacy.as_object_mut().unwrap().remove("writer_decisions");
+    let revision = own.doc_update(HEAD, legacy, history.head_revision).await?;
+    let mut given = own.consume("lander", &["evt.>".to_owned()]).await?;
+    for _ in 0..2 {
+        given.next().await.unwrap()?.ack().await?;
+    }
+    assert!(own.settled("lander", "lander", &place).await?);
+    if let Some(after) = cut {
+        hub.cut("stream:EVT", 0); // History::open cannot confirm the saved EVT.
+        hub.cut("stream:EVT", after);
+    }
+    let mut upgraded = load(&hub).await;
+    assert!(upgraded.mended().is_none());
+    let t = Target {
+        head: &head,
+        ..target(1)
+    };
+    if cut.is_some() {
+        assert!(!upgraded.head.writer_decisions);
+        assert_eq!(upgraded.through(), place.seq);
+        let saved = upgraded.of_pull("demo", 1).await?;
+        assert_eq!(saved.as_slice(), std::slice::from_ref(&first));
+        hub.cut("stream:EVT", 0);
+        let failed = upgraded.view_past(t, Issues::new(), None).await;
+        assert!(failed.is_err_and(|e| e.is::<NotNow>()));
+        assert_eq!(own.doc_get(HEAD).await?.unwrap().revision, revision);
+        let view = upgraded.view_past(t, Issues::new(), None).await?;
+        assert_eq!(view.events, [first.clone(), decision.clone()]);
+    }
+    assert!(upgraded.head.writer_decisions);
+    assert!(!upgraded.take(&decision, &page(1)).await?);
+    hub.remove(&place);
+    let mut reopened = load(&hub).await;
+    for h in [&mut upgraded, &mut reopened] {
+        let view = h.view(t, Issues::new()).await?;
+        assert_eq!(view.through, place.seq);
+        assert!(view.passed.is_empty());
+        assert_eq!(view.events, [first.clone(), decision.clone()]);
+        assert!(crate::contract_read::decided(
+            &view.events[1],
+            t,
+            "superseded"
+        ));
+        assert_eq!(h.head.facts, 2);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrade_leaves_indexed_places_gaps_and_new_deliveries_alone() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let own = hub.connect("lander");
+    let mut history = load(&hub).await;
+    let mut figures = page(1);
+    figures.evidence_head_pages = 1;
+    let sender = hub.connect("coordinator");
+    let mut decisions = Vec::new();
+    for n in 1..=4 {
+        let body = json!({"action":"superseded","detached_writer_head":"b".repeat(40)});
+        let draft = Draft::new(DECISION, body)
+            .v(2)
+            .id(format!("decision-{n}"))
+            .about(About {
+                repo: Some("demo".into()),
+                issue: Some(101),
+                ..Default::default()
+            });
+        let place = sender.publish(draft).await?.place;
+        decisions.push(own.read_at(&place).await?.unwrap());
+    }
+    history.take(&decisions[0], &figures).await?;
+    history.take(&decisions[2], &figures).await?;
+    assert_eq!(history.head.indexed, 1);
+    let mut head = history.head.clone();
+    head.writer_decisions = false;
+    history.save_head(head).await?;
+    let mut upgraded = load(&hub).await;
+    assert_eq!(upgraded.through(), 3);
+    assert_eq!(upgraded.missing(), [(2, 2)]);
+    assert_eq!(upgraded.head.facts, 2);
+    assert_eq!(seen(&mut upgraded, 1).await.0, [1, 3]);
+    assert!(upgraded.take(&decisions[1], &figures).await?);
+    assert!(upgraded.take(&decisions[3], &figures).await?);
+    assert_eq!(seen(&mut load(&hub).await, 1).await.0, [1, 2, 3, 4]);
+    Ok(())
+}
+
 /// A contract needs the order of the read and of each request for a review.
 #[tokio::test]
 async fn only_requests_for_a_read_or_a_review_and_an_operators_step_are_facts() {

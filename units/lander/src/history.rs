@@ -66,7 +66,7 @@ const READS: [&str; 3] = ["evt.roles.done", OBJECTION, DECISION];
 const OBJECTION: &str = "evt.roles.blocked";
 const DECISION: &str = "evt.coordinator.decision";
 /// The rule of the request for the designer's read. That, each request for a
-/// review and an operator's step to land are the decisions that are facts. The
+/// review and operator steps to land or set aside a writer line are facts. The
 /// others follow what the lander says, and would wake it for nothing.
 pub(crate) const READ_RULE: &str = "contract-read";
 
@@ -79,12 +79,19 @@ pub(crate) fn kinds(read: bool, bar: bool) -> impl Iterator<Item = &'static str>
     FACTS.into_iter().chain([NOT_RUN]).chain(reads)
 }
 
+fn writer_decision(m: &Message) -> bool {
+    m.env.kind == DECISION
+        && m.body["action"] == "superseded"
+        && m.body["detached_writer_head"].is_string()
+}
+
 pub fn is_fact(m: &Message) -> bool {
     let kind = m.env.kind.as_str();
     if kind == DECISION {
         let b = &m.body;
         return b["rule"] == READ_RULE
             || b["action"] == "review"
+            || writer_decision(m)
             || (b["action"] == "land" && b["override"].is_object());
     }
     FACTS.contains(&kind) || kind == NOT_RUN || READS.contains(&kind)
@@ -236,6 +243,9 @@ struct Head {
     through: u64,
     /// Places passed without a delivery, as inclusive ranges.
     missing: Vec<(u64, u64)>,
+    /// Older readers counted detached writer decisions as passed places.
+    #[serde(default)]
+    writer_decisions: bool,
     /// The index of the facts in all earlier pages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root: Option<Ref>,
@@ -265,6 +275,7 @@ impl Head {
             made,
             through: 0,
             missing: Vec::new(),
+            writer_decisions: true,
             root: None,
             pages: Vec::new(),
             facts: 0,
@@ -582,6 +593,8 @@ pub struct History {
     index: Index,
     /// How many pages the head names itself before they move into the index.
     listed: usize,
+    /// Page size for a deferred upgrade on the first landing view.
+    page_bytes: usize,
     /// The facts of the pages that the head names, each with its page.
     recent: BTreeMap<u64, (String, Message)>,
     /// The last page: its revision and its rows.
@@ -636,12 +649,16 @@ fn pulls<'a>(facts: impl Iterator<Item = &'a Message>) -> BTreeMap<Name, Pull> {
     pulls
 }
 
+fn fact_key(subject: &str, seq: u64) -> String {
+    format!("{FACT}{subject}!{seq:020}")
+}
+
 /// The rows of the index for these facts, each with its page.
 fn fact_rows<'a>(facts: impl Iterator<Item = (&'a str, &'a Message)>) -> Changes {
     let mut changes = Changes::new();
     for (page, m) in facts {
         for subject in subjects(m) {
-            let key = format!("{FACT}{subject}!{:020}", m.place.seq);
+            let key = fact_key(&subject, m.place.seq);
             changes.insert(key, Some(json!(page)));
         }
     }
@@ -660,6 +677,7 @@ impl History {
     /// Apply live figure updates for inline head pages, index fanout and caches.
     pub fn configure(&mut self, figures: &Figures) {
         self.listed = figures.evidence_head_pages.max(1);
+        self.page_bytes = figures.page_bytes;
         self.index
             .configure(figures.evidence_index_rows, figures.evidence_index_cache);
         self.read.resize(figures.evidence_page_cache);
@@ -739,6 +757,7 @@ impl History {
     /// that it rests on, is made anew first.
     pub async fn reload(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
         let why = match Self::whole(hub.clone(), figures).await {
+            Err(e) if e.is::<Remade>() => return Err(e),
             Err(why) if unread::is_unreadable(&why) => why,
             loaded => return loaded,
         };
@@ -762,6 +781,91 @@ impl History {
     /// not count yet is delivered again. A counted one that is gone is an
     /// error: its place would read as passed.
     pub async fn load(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
+        loop {
+            let mut history = Self::saved(hub.clone(), figures).await?;
+            if !history.head.writer_decisions {
+                match Box::pin(history.recover_decisions()).await {
+                    Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => {
+                        continue;
+                    }
+                    // A readable copy still lets the journal settle a previous
+                    // push. No landing view may pass the pending upgrade.
+                    Err(e) if e.is::<NotNow>() && e.is::<HubError>() => {
+                        let why = crate::redact::redact(&e.to_string());
+                        tracing::warn!(%why, "writer decision recovery deferred");
+                    }
+                    result => result?,
+                }
+            }
+            return Ok(history);
+        }
+    }
+
+    /// Acknowledged decisions will not come again. Scan only through the
+    /// saved cursor and discard the entire read if EVT changes underneath it.
+    async fn retained_decisions(&mut self) -> Result<BTreeMap<u64, Message>> {
+        let head = &self.head;
+        same_evt(self.hub.as_ref(), head.made).await?;
+        let mut tail = self.hub.events_tail().await?;
+        tail.seq = tail.seq.min(head.through);
+        let mut at = Place::new(hub::EVENTS, 0);
+        let filters = [DECISION.to_owned()];
+        let mut found = BTreeMap::new();
+        while at.seq < tail.seq {
+            let step = self.hub.event_next(&filters, &at, &tail).await?;
+            let Some(place) = step.place() else { break };
+            at = place.clone();
+            if let EventStep::Event(m) = step
+                && writer_decision(&m)
+                && !head.lacks(at.seq)
+                && !self.recent.contains_key(&at.seq)
+            {
+                // A previous reader may already have indexed this place.
+                let key = fact_key(&subjects(&m)[0], at.seq);
+                if self.index.get(head.root.as_ref(), &key).await?.is_none() {
+                    found.insert(at.seq, *m);
+                }
+            }
+        }
+        same_evt(self.hub.as_ref(), head.made).await?;
+        Ok(found)
+    }
+
+    /// Add previously passed places to the index, leaving the cursor, losses
+    /// and writable page alone. Publish the root and marker in one update.
+    async fn recover_decisions(&mut self) -> Result<()> {
+        let found = self
+            .retained_decisions()
+            .await
+            .context(NotNow("cannot read retained writer decisions"))?;
+        let mut head = self.head.clone();
+        let mut old = Old::new();
+        if !found.is_empty() {
+            let pages = mend::write_pages(
+                self.hub.as_ref(),
+                head.made,
+                found.values().collect(),
+                self.page_bytes,
+            )
+            .await?;
+            let rows = pages.iter().flat_map(|(id, places)| {
+                let facts = &found;
+                places.iter().map(move |seq| (id.as_str(), &facts[seq]))
+            });
+            (head.root, old) = self
+                .index
+                .update(head.root.as_ref(), fact_rows(rows))
+                .await?;
+            head.indexed += found.len() as u64;
+            head.facts += found.len() as u64;
+        }
+        head.writer_decisions = true;
+        self.save_head(head).await?;
+        self.index.forget(old).await;
+        Ok(())
+    }
+
+    async fn saved(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
         let saved = hub.doc_get(HEAD).await?.context("lost evidence head")?;
         let head = Head::read(saved.value)?;
         // Without the root no fact in the index is found, and its place would read as passed.
@@ -803,6 +907,7 @@ impl History {
                 figures.evidence_index_cache,
             ),
             listed: figures.evidence_head_pages.max(1),
+            page_bytes: figures.page_bytes,
             hub,
             head,
             head_revision: saved.revision,
@@ -1074,6 +1179,9 @@ impl History {
     /// `issues`: what the forge's risk evidence names beside the task. Their
     /// own events count too, in any repository.
     pub async fn view(&mut self, t: Target<'_>, issues: Issues) -> Result<View> {
+        if !self.head.writer_decisions {
+            Box::pin(self.recover_decisions()).await?;
+        }
         let mut wanted: BTreeSet<_> = issues
             .iter()
             .map(|(repo, n)| subject(Some(repo), Some(*n)))

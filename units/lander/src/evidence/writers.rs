@@ -223,6 +223,21 @@ fn consistent(start: &serde_json::Value, end: &serde_json::Value) -> bool {
             .all(|k| start.get(k).is_none() || end.get(k).is_none() || start[k] == end[k])
 }
 
+/// Include the root so stationary turns there also have a proof.
+fn walk<'a>(
+    mut at: &'a str,
+    links: &BTreeMap<&'a str, &'a str>,
+) -> Result<(&'a str, BTreeSet<&'a str>), String> {
+    let mut seen = BTreeSet::new();
+    while seen.insert(at) {
+        let Some(&parent) = links.get(at) else {
+            return Ok((at, seen));
+        };
+        at = parent;
+    }
+    Err(at.into())
+}
+
 impl Writers {
     /// The error is the first unproved head, as reported in item 2.
     /// A late replay may fill an earlier gap. Follow heads, never arrival times.
@@ -353,27 +368,45 @@ impl Writers {
         if !tips.values().any(|&h| h == written) {
             return Err(t.head.into());
         }
-        let mut at = t.head;
-        let mut seen = BTreeSet::new();
-        while let Some(&start) = links.get(at) {
-            if !seen.insert(at) {
-                return Err(at.into());
+        let (at, seen) = walk(t.head, &links)?;
+        // Only a changed writer tip can name the line set aside.
+        let mut detached_root = None;
+        if let Some(gap) = tips.values().copied().find(|tip| !seen.contains(tip)) {
+            let parents: BTreeSet<_> = links.values().copied().collect();
+            let tip = tips
+                .values()
+                .copied()
+                .find(|h| {
+                    !seen.contains(h)
+                        && links.contains_key(h)
+                        && !merges.contains_key(h)
+                        && !parents.contains(h)
+                })
+                .ok_or(gap)?;
+            if !events.iter().any(|m| {
+                m.body["detached_writer_head"] == tip
+                    && m.body["rule"] == "override"
+                    && m.body["override"].is_object()
+                    && crate::contract_read::decided(m, *t, "superseded")
+            }) {
+                return Err(gap.into());
             }
-            at = start;
+            let (root, line) = walk(tip, &links)?;
+            detached_root = Some(root);
+            // Includes stationary turns. A second line cannot be waived.
+            if let Some(&other) = tips
+                .values()
+                .find(|h| !seen.contains(*h) && !line.contains(*h))
+            {
+                return Err(other.into());
+            }
         }
-        // A stationary turn must still sit on the chain, including its root.
-        if let Some(gap) = tips
-            .into_values()
-            .find(|tip| *tip != at && !seen.contains(tip))
-        {
-            return Err(gap.into());
-        }
-        if carried.is_some_and(|root| root != at) {
+        if carried.is_some_and(|root| root != at && Some(root) != detached_root) {
             return Err(at.into());
         }
         Ok(Chain {
             writers,
-            root: carried.is_none().then_some(at),
+            root: (carried != Some(at)).then_some(at),
         })
     }
 }
