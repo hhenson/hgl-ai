@@ -94,7 +94,10 @@ pub enum Outcome {
     },
     /// The landing settings ask for no review at this tier. The judge never gives it:
     /// the gate puts it in place of what was judged.
-    Waived { tier: u8 },
+    Waived {
+        tier: u8,
+    },
+    Skipped,
     /// No policy in force.
     Unreadable(String),
     /// No rule's `when` matches; each rule with the condition it missed on.
@@ -124,6 +127,8 @@ pub enum Outcome {
 /// The decision: the revision it was judged under and the outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Judgement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) judged: Option<serde_json::Value>,
     pub revision: Option<u64>,
     pub outcome: Outcome,
 }
@@ -275,6 +280,7 @@ impl fmt::Display for Shown<'_> {
                 }
                 f.write_str(")")
             }
+            Outcome::Skipped => f.write_str("review not required by flow"),
             Outcome::Waived { tier } => write!(
                 f,
                 "waived: the landing settings ask for no review at tier {tier} (policy r{rev})"
@@ -351,6 +357,7 @@ pub(crate) fn judge_early(
         Ok(d) => d,
         Err(why) => {
             return Judgement {
+                judged: None,
                 revision: None,
                 outcome: Outcome::Unreadable(why.to_string()),
             };
@@ -361,6 +368,7 @@ pub(crate) fn judge_early(
         Ok(p) => p,
         Err(why) => {
             return Judgement {
+                judged: None,
                 revision,
                 outcome: Outcome::Unreadable(why.to_owned()),
             };
@@ -368,6 +376,7 @@ pub(crate) fn judge_early(
     };
     if doc.revision() == 0 || parsed.validate(limits).is_err() {
         return Judgement {
+            judged: None,
             revision,
             outcome: Outcome::Unreadable("invalid rules revision or review rows".into()),
         };
@@ -390,9 +399,14 @@ pub(crate) fn judge_early(
             },
             When3::True => judge_rule(parsed, rule, &change, receipts),
         };
-        return Judgement { revision, outcome };
+        return Judgement {
+            judged: None,
+            revision,
+            outcome,
+        };
     }
     Judgement {
+        judged: None,
         revision,
         outcome: Outcome::NoRule(misses),
     }
@@ -401,6 +415,7 @@ pub(crate) fn judge_early(
 /// The change's facts as the conditions read them: an empty author or contributor list
 /// is unknown, and receipts with findings move the newest finding.
 struct Normal<'a> {
+    labels: &'a [String],
     repo: Fact<&'a str>,
     authors: Fact<&'a [String]>,
     contributors: Fact<&'a [String]>,
@@ -447,6 +462,7 @@ impl<'a> Normal<'a> {
                 Fact::Known(v) => Fact::Known(v.as_slice()),
                 Fact::Unknown(w) => Fact::Unknown(w.clone()),
             },
+            labels: &c.labels,
             class: &c.class,
             risk: &c.risk,
             last_finding: match &c.last_finding {
@@ -484,6 +500,14 @@ enum When3 {
 
 /// Whether `w` matches: false when one condition is false; else unknown when one names
 /// an unknown fact; else true.
+pub(crate) fn matches_flow(w: &When, change: &Change, limits: &Limits) -> Option<bool> {
+    match when(w, &Normal::of(change, &[], limits)) {
+        When3::True => Some(true),
+        When3::False(_) => Some(false),
+        When3::Unknown { .. } => None,
+    }
+}
+
 fn when(w: &When, c: &Normal<'_>) -> When3 {
     let limits = c.limits;
     let mut first_unknown = None;
@@ -500,6 +524,11 @@ fn when(w: &When, c: &Normal<'_>) -> When3 {
                         )
                     })
                 }),
+            ),
+            "labels" => (
+                "labels",
+                Ok((!c.labels.iter().any(|l| any_glob(globs, l)))
+                    .then(|| format!("no issue label matches {}", alternatives(globs, limits)))),
             ),
             "authors_within" | "authors_include" => (
                 "authors",

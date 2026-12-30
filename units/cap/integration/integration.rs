@@ -48,6 +48,13 @@ fn in_step(cmd: Command) -> Command {
     cmd
 }
 
+fn soft_warning(line: &str) -> Value {
+    let warning: Value = serde_json::from_str(line)
+        .unwrap_or_else(|error| panic!("expected a soft warning, got {line:?}: {error}"));
+    assert_eq!(warning["cap"], "soft", "{line}");
+    warning
+}
+
 /// Build a record from what the executable actually wrote. A result is
 /// always last, and may never be followed by another result or error.
 fn check(args: &[&str], out: &Output) -> Value {
@@ -61,9 +68,10 @@ fn check(args: &[&str], out: &Output) -> Value {
         if line.starts_with("hgl-ai cap: ") {
             continue;
         }
-        let soft: Value = serde_json::from_str(line).unwrap_or_else(|_| panic!("{stderr}"));
-        assert_eq!(soft["cap"], "soft");
-        record["lines"].as_array_mut().unwrap().push(soft);
+        record["lines"]
+            .as_array_mut()
+            .unwrap()
+            .push(soft_warning(line));
     }
     if last.starts_with("hgl-ai cap: ") {
         record["error"] = json!(last);
@@ -239,10 +247,20 @@ fn check_soft_warnings(args: &[&str], hard_limit_ms: Option<u64>) {
         .unwrap();
     let mut stderr = BufReader::new(child.stderr.take().unwrap());
     let mut lines = String::new();
-    for _ in 0..2 {
+    let mut warnings = 0;
+    while warnings < 2 {
+        let start = lines.len();
         assert_ne!(stderr.read_line(&mut lines).unwrap(), 0, "{lines}");
-        let line: Value = serde_json::from_str(lines.lines().last().unwrap()).unwrap();
-        assert_eq!(line["cap"], "soft");
+        let line = lines[start..].trim_end_matches(['\r', '\n']);
+        if cfg!(target_os = "linux")
+            && (line.starts_with("hgl-ai cap: waiting for memory for ")
+                || line.starts_with("hgl-ai cap: the host has room; waited ")
+                    && line.ends_with(", which --time does not count"))
+        {
+            continue;
+        }
+        soft_warning(line);
+        warnings += 1;
     }
     let after_warning = hard_limit_ms.map(|_| monotonic_ms());
     child.stdin.take().unwrap().write_all(b"continued").unwrap();

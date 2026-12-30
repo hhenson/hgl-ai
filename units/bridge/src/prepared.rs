@@ -219,6 +219,22 @@ fn saved(
         let revision = handoff.context("no handoff record")?.0;
         next["handoff"] = json!({"revision":revision,"turn":cp["handoff"]["role"]["turn"]});
     }
+    // The preparation is required even if its result snapshot used the remaining room.
+    let has_matches = next["turn"]["matched"].is_object();
+    if has_matches && !recovery::seat_write_fits(&next, Revision(u64::MAX))? {
+        if let Some(matches) = next["turn"]["matched"].as_object_mut() {
+            for matched in matches.values_mut().filter_map(Value::as_object_mut) {
+                matched.remove("result");
+            }
+        }
+        // A topic can still retain its claim while retiring the parent's wait.
+        if let Some(claimed) = next
+            .pointer_mut("/turn/claim/match")
+            .and_then(Value::as_object_mut)
+        {
+            claimed.remove("result");
+        }
+    }
     Ok(next)
 }
 
@@ -533,6 +549,32 @@ mod tests {
 
     fn says(writes: bool, head: Option<&str>, session: &str) -> Value {
         json!({"turn_id":T2,"binding":1,"writes":writes,"start_head":head,"session":session})
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preparation_keeps_the_match_when_its_result_no_longer_fits() {
+        let (_player, handler) = begun("impl", None).await;
+        let mut value = doc(&handler).await;
+        let limit = Revision(u64::MAX);
+        let p = says(false, None, "none");
+        let matched = json!({"id":"ask-a","kind":"build","ref":"build-a"});
+        value["turn"]["matched"]["one"] = matched.clone();
+        value["turn"]["matched"]["one"]["result"] =
+            json!({"build":{"steps":[{"name":"","status":"pass"}]}});
+        let small = saved(&value, &handler.cfg, &p, None, false).unwrap();
+        assert_eq!(small["turn"]["matched"], value["turn"]["matched"]);
+
+        let size = serde_json::to_vec(&value).unwrap().len();
+        let header = b"NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: \r\n\r\n".len()
+            + u64::MAX.to_string().len();
+        let room = kit::hub::nats::MAX_DOC_BYTES - header - size;
+        let step = &mut value["turn"]["matched"]["one"]["result"]["build"]["steps"][0];
+        step["name"] = json!("x".repeat(room));
+        assert!(recovery::seat_write_fits(&value, limit).unwrap());
+        let next = saved(&value, &handler.cfg, &p, None, false).unwrap();
+        assert!(recovery::seat_write_fits(&next, limit).unwrap());
+        assert_eq!(next["turn"]["prepared"], p);
+        assert_eq!(next["turn"]["matched"]["one"], matched);
     }
 
     fn line(prepared: &Value) -> Value {

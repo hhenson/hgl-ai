@@ -2187,26 +2187,20 @@
         },
         "waiting": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "description": "Count of unsettled events for this reader, including undelivered events and delivered events still being retried."
         },
         "since": {
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$"
         },
         "limit": {
-          "type": "object",
+          "$ref": "evt.watcher.stall.v2.schema.json#/oneOf/0/properties/limit",
           "properties": {
             "name": {
               "const": "reader_stopped"
-            },
-            "seconds": {
-              "type": "integer",
-              "minimum": 1
             }
-          },
-          "required": [
-            "name"
-          ]
+          }
         }
       },
       "required": [
@@ -2216,7 +2210,7 @@
         "since",
         "limit"
       ],
-      "description": "A service's durable reader has made no progress since the start of the wait. waiting counts events still pending for this reader."
+      "description": "A service's durable reader has made no progress since the start of the wait."
     }
   ]
 }

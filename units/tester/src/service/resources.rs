@@ -797,7 +797,11 @@ mod tests {
             r["status"] = "queued".into();
             r["purpose"] = purpose.into();
             let landing = lane::landing(&r);
-            let turn = self.w.enter_run(field(&r, "id").unwrap(), landing);
+            let turn = self.w.enter_run(
+                field(&r, "id").unwrap(),
+                field(&r, "repo").unwrap(),
+                landing,
+            );
             (r, turn)
         }
 
@@ -822,6 +826,61 @@ mod tests {
             self.following.show(self.site.h.as_ref()).await;
             self.site.row().await
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_places_share_gates_between_repositories_in_arrival_order() {
+        let site = Site::new();
+        site.file("slots=2\nshort_slots=0");
+        let w = site.start();
+        let cancel = Cancel::default();
+        let starts = |turn: &line::Turn| {
+            futures::FutureExt::now_or_never(turn.acquire(&cancel)).is_some_and(|r| r.is_ok())
+        };
+        let ordinary = w.enter_run("ordinary", "second", false);
+        let mut first = (0..24).map(|n| w.enter_run(&format!("first-{n}"), "first", true));
+        let first_running = first.next().unwrap();
+        let second_running = first.next().unwrap();
+        assert!(!starts(&ordinary));
+        assert!(!starts(&second_running));
+        assert!(starts(&first_running));
+        assert!(starts(&second_running));
+        let backlog = first.collect::<Vec<_>>();
+        let later = w.enter_run("later", "second", true);
+        let last = w.enter_run("last", "second", true);
+        let newer_ordinary = w.enter_run("newer-ordinary", "first", false);
+        assert!(!starts(&later));
+
+        drop(first_running);
+        assert_eq!(w.line.borrow().of("later", "test-a", 2).unwrap().0, 1);
+        assert!(!starts(&backlog[0]));
+        assert!(!starts(&last));
+        assert!(starts(&later));
+
+        drop(second_running);
+        // The second repository still holds a place, so the oldest gate starts.
+        assert!(!starts(&last));
+        assert!(starts(&backlog[0]));
+
+        drop(later);
+        assert!(!starts(&backlog[1]));
+        assert!(starts(&last));
+        drop(last);
+
+        let mut backlog = backlog.into_iter().peekable();
+        let running = backlog.next().unwrap();
+        while let Some(next) = backlog.next() {
+            assert!(!starts(&ordinary));
+            if let Some(newer) = backlog.peek() {
+                assert!(!starts(newer));
+            }
+            assert!(starts(&next));
+            drop(next);
+        }
+        drop(running);
+        assert!(!starts(&newer_ordinary));
+        assert!(starts(&ordinary));
+        assert!(starts(&newer_ordinary));
     }
 
     #[tokio::test(start_paused = true)]

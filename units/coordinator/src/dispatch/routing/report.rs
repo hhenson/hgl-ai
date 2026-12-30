@@ -820,7 +820,7 @@ impl Handling<'_> {
         if !started {
             row.judge_held(m, at, served, &tuning);
         }
-        row.ended_clean(m)?;
+        row.ended_clean(m, at)?;
         let Some((worker, mut halt)) = halt(m).filter(|(w, _)| w.task == row.task) else {
             return Ok(());
         };
@@ -834,14 +834,14 @@ impl Handling<'_> {
             && worker.role == "impl"
             && m.body["commit_refused"].is_object()
         {
-            match self.refused_commit(hub, row, m, &doc).await? {
+            match self.refused_commit(hub, row, m, &doc, at).await? {
                 Next::Handled => return Ok(()),
                 Next::Park => halt = Halt::Refused,
                 Next::Tell => (),
             }
         }
         if let Halt::Failed { tries } = &mut halt {
-            let again = Box::pin(self.turn_again(hub, row, m, &worker)).await?;
+            let again = Box::pin(self.turn_again(hub, row, m, &worker, at)).await?;
             let last = row.failures.get(&worker.role);
             let unready = match last.and_then(|f| f.unready_at(at)) {
                 Some(times) => {

@@ -365,7 +365,8 @@ async fn a_late_first_observation_credits_the_review_with_a_move_time() -> Resul
                 "../../../../contracts/lander/req.lander.land.v1.examples/ok/coordinator-task.json"
             ),
             Place::new("REQ", 1),
-        )?;
+        )
+        .map_err(|error| anyhow::anyhow!("decode coordinator landing request: {error}"))?;
         ask.env.about.as_mut().unwrap().head = Some(fleet.rig.staged.head.clone());
         let own = fleet.hub("lander");
         let mut journal = Journal::acquire(own.clone(), "demo", "setup", TTL).await?;
@@ -392,7 +393,8 @@ async fn a_late_first_observation_credits_the_review_with_a_move_time() -> Resul
         let mut unrelated = Message::decode(
             include_bytes!("../../../../contracts/bridge/evt.bridge.seat.v1.examples/ok/idle.json"),
             Place::new("EVT", 1),
-        )?;
+        )
+        .map_err(|error| anyhow::anyhow!("decode idle bridge event: {error}"))?;
         unrelated.body["seat"]["issue"] = json!(99);
         fleet.publish(&[unrelated]).await?;
         let tail = own.events_tail().await?.seq;

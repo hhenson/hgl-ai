@@ -473,7 +473,7 @@ mod git_cases {
         let before = objects();
         assert!(
             worker
-                .validate_local(h, &json!({"request":ask.to_json()}), None)
+                .validate_local(h, &json!({"request":ask.to_json()}), None, None)
                 .await
                 .is_err()
         );
