@@ -1,0 +1,222 @@
+//! Writable reassignment on a host with its own clone.
+use super::*;
+
+const SECOND_KEY: &str = "host-b=demo=12";
+
+fn second_host(f: &Fixture) {
+    fs::write(
+        f.root.join("host.toml"),
+        format!(
+            "[tree]\nhost='host-b'\nwork_root='{0}/second'\nclone_url='file://{0}/{{repo}}.git'\n",
+            f.root.display()
+        ),
+    )
+    .unwrap();
+}
+
+fn exact(branch: &str, head: &str) -> Value {
+    let mut ask = make();
+    ask["create"]["branch"] = branch.into();
+    ask["create"]["head"] = head.into();
+    ask
+}
+
+fn at(f: &Fixture, made: &Value, branch: &str, head: &str) -> PathBuf {
+    let tree = dir(made);
+    assert_eq!(made["key"], SECOND_KEY);
+    assert_eq!(made["file"]["branch"], branch);
+    assert_eq!(made["file"]["review"], false);
+    assert_eq!(f.head(&tree), head);
+    let on = f
+        .git
+        .run(&tree.join("src"), ["symbolic-ref", "HEAD"])
+        .unwrap();
+    assert_eq!(on.trim(), format!("refs/heads/{branch}"));
+    tree
+}
+
+#[test]
+fn exact_worker_starts_from_old_main_without_a_task_push() {
+    let f = Fixture::new();
+    f.ok(&["make"], make());
+    commit(&f.git, &f.seed, "next", "next", "next");
+    f.git.run(&f.seed, ["push", "origin", "main"]).unwrap();
+    second_host(&f);
+
+    let mut ask = exact("q12-fix", &f.base);
+    ask["create"]["base"] = "main".into();
+    let made = f.ok(&["make"], ask);
+    at(&f, &made, "q12-fix", &f.base);
+    assert_eq!(made["file"]["start"], f.base);
+}
+
+#[test]
+fn exact_worker_ignores_a_newer_branch_tip_on_creation_and_reuse() {
+    let f = Fixture::new();
+    f.topic();
+    f.git.run(&f.seed, ["checkout", "topic"]).unwrap();
+    let newer = commit(&f.git, &f.seed, "newer", "newer", "newer");
+    f.git.run(&f.seed, ["push", "origin", "topic"]).unwrap();
+    second_host(&f);
+
+    let ask = exact("topic", &f.head);
+    let tree = at(&f, &f.ok(&["make"], ask.clone()), "topic", &f.head);
+    let lock = f
+        .git
+        .run(
+            &tree.join("src"),
+            [
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "index.lock",
+            ],
+        )
+        .unwrap();
+    let lock = Path::new(lock.trim());
+    drop(old_lock(lock));
+    let moved = f.ok(&["make"], exact("topic", &newer));
+    assert!(!lock.exists());
+    assert_eq!(moved["reused"], true);
+    assert_eq!(moved["file"]["start"], f.head);
+    at(&f, &moved, "topic", &newer);
+    f.free(SECOND_KEY, turn("impl"));
+
+    let src = tree.join("src");
+    f.git.run(&src, ["checkout", "--detach", &f.base]).unwrap();
+    let reused = f.ok(&["make"], ask.clone());
+    assert_eq!(reused["reused"], true);
+    assert_eq!(reused["file"]["start"], f.head);
+    at(&f, &reused, "topic", &f.head);
+    f.free(SECOND_KEY, turn("impl"));
+
+    let local = commit(&f.git, &src, "mine", "mine", "mine");
+    f.err(&["make"], ask.clone(), "not-clean");
+    assert_eq!(f.head(&tree), local);
+    f.git.run(&src, ["checkout", "--detach", &newer]).unwrap();
+    f.err(&["make"], ask, "not-clean");
+    assert_eq!(f.head(&tree), newer);
+    assert_eq!(
+        f.git
+            .run(&src, ["rev-parse", "refs/heads/topic"])
+            .unwrap()
+            .trim(),
+        local
+    );
+}
+
+#[test]
+fn exact_worker_fetches_a_deleted_branch_commit_by_id() {
+    let f = Fixture::new();
+    f.topic();
+    f.delete_topic();
+    f.git
+        .run(
+            &f.root.join("demo.git"),
+            ["config", "uploadpack.allowAnySHA1InWant", "true"],
+        )
+        .unwrap();
+    second_host(&f);
+
+    let made = f.ok(&["make"], exact("topic", &f.head));
+    at(&f, &made, "topic", &f.head);
+    assert_eq!(made["file"]["start"], f.head);
+}
+
+#[test]
+fn exact_worker_refuses_a_local_only_commit_even_with_the_object_in_its_clone() {
+    let f = Fixture::new();
+    let first = f.topic();
+    let src = first.join("src");
+    let local = commit(&f.git, &src, "mine", "mine", "mine");
+    second_host(&f);
+
+    let main = f.ok(
+        &["make"],
+        json!({"kind":"main","repo":"demo","user":build()}),
+    );
+    let clone = f.root.join("second/clones/demo");
+    f.git
+        .run(&clone, ["fetch", src.to_str().unwrap(), &local])
+        .unwrap();
+    f.err(&["make"], exact("topic", &local), "not-clean");
+    assert!(!dir(&main).join("src/mine").exists());
+    assert_eq!(f.head(&first), local);
+
+    let made = f.ok(&["make"], exact("topic", &f.head));
+    at(&f, &made, "topic", &f.head);
+}
+
+#[test]
+fn exact_worker_cannot_take_an_owed_claim() {
+    let f = Fixture::new();
+    second_host(&f);
+    let tree = at(
+        &f,
+        &f.ok(&["make"], exact("topic", &f.head)),
+        "topic",
+        &f.head,
+    );
+    let mut next = exact("topic", &f.base);
+    next["user"]["turn"] = "20261219T110000Z-impl".into();
+    f.err(&["make"], next.clone(), "in-use");
+    next["recover"] = json!({"turn":turn("impl")["turn"]});
+    f.err(&["make"], next, "bad-request");
+    assert_eq!(f.head(&tree), f.head);
+}
+
+#[test]
+fn exact_worker_keeps_hook_edits_without_claiming_the_checkout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (convert, stage) in [(false, false), (false, true), (true, false)] {
+        let f = Fixture::new();
+        second_host(&f);
+        if convert {
+            f.ok(
+                &["make"],
+                json!({"task": task(), "user": turn("review"), "at": f.base}),
+            );
+            f.free(SECOND_KEY, turn("review"));
+        } else {
+            f.ok(
+                &["make"],
+                json!({"kind":"main","repo":"demo","user":build()}),
+            );
+        }
+
+        let hooks = f.root.join("second/clones/demo/hooks");
+        let hook = hooks.join("post-checkout");
+        let edit = "printf '%s\n' edited > topic";
+        let stage = if stage { "git add -- topic" } else { "" };
+        fs::write(&hook, format!("#!/bin/sh\n{edit}\n{stage}\n")).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ask = exact("topic", &f.head);
+        f.err(&["make"], ask.clone(), "not-clean");
+        let tree = f.root.join("second/.tasks/demo-12/demo-12");
+        let src = tree.join("src");
+        assert_eq!(f.head(&tree), f.head);
+        assert_eq!(fs::read_to_string(src.join("topic")).unwrap(), "edited\n");
+        assert!(!tree.join("user.json").exists());
+
+        fs::remove_file(hook).unwrap();
+        f.git
+            .run(
+                &src,
+                [
+                    "restore",
+                    "--source=HEAD",
+                    "--staged",
+                    "--worktree",
+                    "--",
+                    "topic",
+                ],
+            )
+            .unwrap();
+        let made = f.ok(&["make"], ask);
+        assert_eq!(made["reused"], true);
+        assert_eq!(made["file"]["start"], f.head);
+        at(&f, &made, "topic", &f.head);
+    }
+}

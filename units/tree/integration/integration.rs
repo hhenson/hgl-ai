@@ -12,6 +12,8 @@ use std::{
     sync::OnceLock,
 };
 
+#[path = "live/exact_worker.rs"]
+mod exact_worker;
 #[path = "live/kept.rs"]
 mod kept;
 #[path = "live/life.rs"]
