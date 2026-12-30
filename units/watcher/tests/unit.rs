@@ -1292,11 +1292,14 @@ fn ready_stalled_uses_current_landing_wait_and_rules() {
     assert_eq!(legacy.len(), 1);
     assert_eq!(legacy[0].body["limit"]["name"], "operator_silent");
 
-    raw["flow"] = json!([{ "id": "urgent", "when": { "labels": ["urge?t"] }, "steps": {} }]);
+    raw["flow"] = json!([{ "id": "demo", "when": { "repo": ["d?mo"] }, "steps": {} }]);
+    assert!(check(&pr, &task, &raw).is_empty());
+    pr["unread_ready"] = json!({ "head": head, "at": "20261220T110000Z" });
     assert!(check(&pr, &task, &raw).is_empty());
     pr["waits"]["on"] = json!("review");
+    pr["waits"]["since"] = json!(utc_stamp(clock.now()));
     assert!(check(&pr, &task, &raw).is_empty());
-    clock.advance(TimeDelta::minutes(10));
+    clock.advance(TimeDelta::minutes(30));
     let review = check(&pr, &task, &raw);
     assert_eq!(review.len(), 1);
     assert_eq!(
@@ -1307,7 +1310,9 @@ fn ready_stalled_uses_current_landing_wait_and_rules() {
     assert!(schema::accepts("evt.watcher.stall.v2", &review[0].body));
 
     pr["waits"]["on"] = json!("landing");
-    clock.advance(TimeDelta::minutes(89));
+    pr["waits"]["since"] = legacy[0].body["since"].clone();
+    pr.as_object_mut().unwrap().remove("unread_ready");
+    clock.advance(TimeDelta::minutes(69));
     assert!(check(&pr, &task, &raw).is_empty());
     clock.advance(TimeDelta::minutes(1));
     let landing = check(&pr, &task, &raw);
@@ -1315,13 +1320,14 @@ fn ready_stalled_uses_current_landing_wait_and_rules() {
     assert_eq!(landing[0].body["limit"]["name"], "turn_timeout");
     assert!(landing[0].summary.contains("the landing queue"));
 
-    task["open_waits"][1]["on"] = json!("gate");
+    pr["waits"]["on"] = json!("gate");
+    task["open_waits"] = json!([]);
     assert!(
         check(&pr, &task, &raw)[0]
             .summary
             .contains("the landing gate")
     );
-    task["open_waits"] = json!([]);
+    pr["waits"]["on"] = json!("landing");
     task["state"] = json!({ "name": "FIXING" });
     assert!(
         check(&pr, &task, &raw)[0]
@@ -1329,7 +1335,13 @@ fn ready_stalled_uses_current_landing_wait_and_rules() {
             .contains("the author's turn")
     );
     task["state"] = json!({});
+    task["open_waits"] = json!([{ "on": "turn", "detail": "debug" }]);
     assert_eq!(check(&pr, &task, &raw), legacy);
+    task["open_waits"][0]["detail"] = json!("sendback");
+    assert_eq!(
+        check(&pr, &task, &raw)[0].body["limit"]["name"],
+        "turn_timeout"
+    );
 }
 
 #[tokio::test]

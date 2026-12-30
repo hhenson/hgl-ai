@@ -59,6 +59,46 @@ fn task_from_parts(parts: &Value) -> Option<Value> {
     }
 }
 
+fn matches_flow_condition(patterns: &Value, value: &str) -> bool {
+    patterns.as_array().is_some_and(|patterns| {
+        patterns
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|pattern| hgl_ai_kit::glob(pattern, value))
+    })
+}
+
+fn has_flow_row(rows: &[Value], task: &Value, repo: &str) -> bool {
+    for row in rows {
+        let when = &row["when"];
+        if when
+            .get("repo")
+            .is_some_and(|patterns| !matches_flow_condition(patterns, repo))
+        {
+            continue;
+        }
+        if let Some(patterns) = when.get("labels") {
+            let Some(labels) = task["labels"].as_array() else {
+                return false;
+            };
+            if !labels
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|label| matches_flow_condition(patterns, label))
+            {
+                continue;
+            }
+        }
+        // An applicable row with facts we cannot establish can mask a later row.
+        return when.as_object().is_none_or(|conditions| {
+            conditions
+                .keys()
+                .all(|key| matches!(key.as_str(), "repo" | "labels"))
+        });
+    }
+    false
+}
+
 fn has_landing_rules(
     rules: &Rules,
     task: &Value,
@@ -67,59 +107,36 @@ fn has_landing_rules(
     head: &str,
     now: DateTime<Utc>,
 ) -> bool {
-    let matches = |patterns: &Value, candidate: &str| {
-        patterns.as_array().is_some_and(|patterns| {
-            patterns
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|pattern| hgl_ai_kit::glob(pattern, candidate))
+    has_flow_row(&rules.flow, task, repo)
+        || rules.waivers.values().any(|waiver| {
+            waiver["repo"] == repo
+                && waiver["issue"].as_u64() == Some(issue)
+                && waiver["head"] == head
+                && waiver["until"]
+                    .as_str()
+                    .and_then(parse_stamp)
+                    .is_some_and(|until| now < until)
         })
-    };
-    let class = task["pending"]
-        .as_array()
-        .and_then(|rows| rows.iter().rev().find_map(|row| row["class"].as_str()))
-        .unwrap_or("unknown");
-    rules.flow.iter().any(|row| {
-        row.get("when").is_none_or(|when| {
-            when.as_object().is_some_and(|conditions| {
-                conditions.iter().all(|(key, patterns)| match key.as_str() {
-                    "repo" => matches(patterns, repo),
-                    "class" => matches(patterns, class),
-                    "risk" => matches(patterns, "unknown"),
-                    "labels" => task["labels"].as_array().is_some_and(|labels| {
-                        labels
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .any(|label| matches(patterns, label))
-                    }),
-                    _ => false,
-                })
-            })
-        })
-    }) || rules.waivers.values().any(|waiver| {
-        waiver["repo"] == repo
-            && waiver["issue"].as_u64() == Some(issue)
-            && waiver["head"] == head
-            && waiver["until"]
-                .as_str()
-                .and_then(parse_stamp)
-                .is_some_and(|until| now < until)
-    })
 }
 
 fn landing_wait_reason(pr: &Value, task: &Value) -> Option<&'static str> {
+    let waits = task["open_waits"]
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(&task["waits"]), Vec::as_slice);
     let wait = |on: &str| {
-        task["open_waits"].as_array().map_or_else(
-            || task["waits"]["on"] == on || task["state"]["for"] == on,
-            |waits| waits.iter().any(|wait| wait["on"] == on),
-        )
+        waits.iter().any(|wait| wait["on"] == on)
+            || (task["open_waits"].is_null() && task["state"]["for"] == on)
+    };
+    let author_due = |wait: &Value, on: &Value| {
+        on == "turn" && matches!(wait["detail"].as_str(), Some("assign" | "sendback"))
     };
     if pr["waits"]["on"] == "gate" || wait("gate") {
         Some("the landing gate")
     } else if wait("queue") || pr["waits"]["queue"]["place"].is_number() {
         Some("the landing queue")
     } else if matches!(task["state"]["name"].as_str(), Some("CODING" | "FIXING"))
-        || wait("turn")
+        || waits.iter().any(|wait| author_due(wait, &wait["on"]))
+        || (task["open_waits"].is_null() && author_due(&task["state"], &task["state"]["for"]))
         || task["pending"]
             .as_array()
             .is_some_and(|rows| rows.iter().any(|row| row["in_flight"] == true))
@@ -195,7 +212,8 @@ pub fn check_ready_stalled(
                 None
             }
             .or_else(|| {
-                let ur = pr.get("unread_ready")?;
+                // A Ready can predate a review wait in the lander's queue.
+                let ur = pr.get("unread_ready").filter(|_| reason.is_none())?;
                 (ur["head"].as_str() == Some(head))
                     .then(|| ur["at"].as_str().and_then(parse_stamp))
                     .flatten()
@@ -232,7 +250,7 @@ pub fn check_ready_stalled(
             }
             (_, operator, _) => operator.map(|limit| ("operator_silent", limit)),
         };
-        if waits_on == Some("landing")
+        if (waits_on == Some("landing") || (waits_on == Some("gate") && reason.is_some()))
             && let Some((name, limit)) = landing_limit
             && let Some(since) = pr["waits"]["since"].as_str().and_then(parse_stamp)
             && now - since >= limit
