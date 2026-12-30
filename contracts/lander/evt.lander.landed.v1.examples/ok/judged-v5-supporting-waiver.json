@@ -1,0 +1,73 @@
+{
+  "env": {
+    "id": "merged-6325abd1d44eb99c6cc900eb",
+    "kind": "evt.lander.landed",
+    "v": 1,
+    "time": "20261230T040000Z",
+    "sender": "lander",
+    "about": {
+      "repo": "demo",
+      "issue": 13,
+      "pr": 14,
+      "head": "dddddddddddddddddddddddddddddddddddddddd"
+    }
+  },
+  "body": {
+    "merge": {
+      "previous_main": "cccccccccccccccccccccccccccccccccccccccc",
+      "merge_commit": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "resulting_main": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    },
+    "units": [],
+    "mark": "rules",
+    "judged": {
+      "rule": {
+        "id": "restore-service",
+        "rev": 40,
+        "needs": [
+          "pull-request",
+          "merges"
+        ]
+      },
+      "exceptions": [
+        {
+          "proof": "reviewed",
+          "kind": "omitted",
+          "by": "operator",
+          "reason": "Allow restoration work during the outage"
+        },
+        {
+          "proof": "signed",
+          "kind": "omitted",
+          "by": "operator",
+          "reason": "Allow restoration work during the outage"
+        },
+        {
+          "proof": "no-finding",
+          "kind": "omitted",
+          "by": "operator",
+          "reason": "Allow restoration work during the outage"
+        },
+        {
+          "proof": "no-hold",
+          "kind": "omitted",
+          "by": "operator",
+          "reason": "Allow restoration work during the outage"
+        },
+        {
+          "proof": "tested",
+          "kind": "omitted",
+          "by": "operator",
+          "reason": "Allow restoration work during the outage"
+        },
+        {
+          "proof": "tested",
+          "kind": "waived",
+          "by": "operator",
+          "reason": "Gate service is unavailable during restoration",
+          "until": "20261230T120000Z"
+        }
+      ]
+    }
+  }
+}
