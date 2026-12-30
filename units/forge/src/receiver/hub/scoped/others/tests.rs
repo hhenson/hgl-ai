@@ -137,6 +137,30 @@ fn an_issue_that_a_member_closes_refuses_under_both_its_names() {
 }
 
 #[test]
+fn an_issue_that_only_the_memory_of_labels_names_refuses() {
+    let (mut tasks, bounds) = evidence();
+    let mut docs = risks();
+    docs[0]["seen"] = json!({"whole":true,"labels":[{
+        "full_repo":"acme/kit","number":71,"label":"risk-high",
+        "names":[{"full_repo":"acme/tools","number":70}]
+    }]});
+    let mut wire = examples().remove(0);
+    // The place where the label was seen, and the name that led there.
+    for (repo, n) in [("kit", 71), ("tools", 70)] {
+        rename(&mut wire, repo, n);
+        tasks.related = related(&risks());
+        read(&tasks, &bounds, &wire).unwrap();
+        tasks.related = related(&docs);
+        assert_eq!(passed(read(&tasks, &bounds, &wire)), (4100, 4200), "{repo}");
+    }
+    rename(&mut wire, "kit", 70);
+    read(&tasks, &bounds, &wire).unwrap();
+    // A row that did not fit can be of any issue.
+    docs[0]["seen"]["whole"] = json!(false);
+    assert!(related(&docs).is_none());
+}
+
+#[test]
 fn an_unknown_closing_reference_leaves_nothing_to_pass() {
     let mut docs = risks();
     docs[1]["read"]["closing"]["references"][0] = json!({"is":"unknown","reason":"gone",
@@ -171,6 +195,146 @@ fn a_commit_or_the_gate_work_of_the_train_refuses_under_any_task() {
 }
 
 #[test]
+fn a_commit_or_gate_work_counts_where_it_is_stated_and_not_in_free_text() {
+    let (tasks, bounds) = evidence();
+    let ours = ["b".repeat(40), "20261222-120000-ab0001".to_owned()];
+    let mut comment = examples().remove(1);
+    let mut issue = examples().remove(0);
+    let mut review = examples().remove(3);
+    let mut ready = examples().remove(8);
+    let mut built = examples().remove(4);
+    for wire in [
+        &mut comment,
+        &mut issue,
+        &mut review,
+        &mut ready,
+        &mut built,
+    ] {
+        rename(wire, "demo", 99);
+    }
+    for value in &ours {
+        comment["body"]["body"] = json!(value);
+        issue["body"]["title"] = json!(value);
+        issue["body"]["names"] = json!([value]);
+        review["body"]["body"] = json!(value);
+        ready["body"]["text"] = json!(value);
+        for wire in [&comment, &issue, &review, &ready] {
+            let kind = &wire["env"]["kind"];
+            read(&tasks, &bounds, wire).unwrap_or_else(|e| panic!("{kind}: {e:#}"));
+        }
+    }
+    for (path, value) in ["/body/head", "/body/id"].into_iter().zip(&ours) {
+        let mut gate = built.clone();
+        *gate.pointer_mut(path).unwrap() = json!(value);
+        assert_eq!(passed(read(&tasks, &bounds, &gate)), (4100, 4200), "{path}");
+    }
+    review["env"]["about"]["head"] = json!(ours[0]);
+    passed(read(&tasks, &bounds, &review));
+}
+
+/// The places of the strings that are a whole commit or a whole work ID.
+fn stated_at(value: &Value, at: &str, found: &mut Vec<(String, bool)>) {
+    let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+    match value {
+        Value::Object(fields) => {
+            for (key, child) in fields {
+                stated_at(child, &format!("{at}/{key}"), found);
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                stated_at(item, &format!("{at}/{i}"), found);
+            }
+        }
+        Value::String(s) if s.len() == 40 && hex(s) => found.push((at.to_owned(), true)),
+        Value::String(s) if s.len() == 22 && hex(&s.replace('-', "")) => {
+            found.push((at.to_owned(), false));
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn every_commit_and_work_field_of_the_published_events_is_read() {
+    let (tasks, bounds) = evidence();
+    let mut all = examples();
+    all.extend([
+        example!("builder/evt.builder.built.v2.examples/ok/release-pass-packed"),
+        example!("builder/evt.builder.built.v2.examples/ok/artifact-reused-marked"),
+        example!("builder/evt.builder.built.v2.examples/ok/release-pass-unit"),
+        example!("tester/evt.tester.verdict.v1.examples/ok/rehearsal-fail"),
+        example!("forge/evt.forge.pr.v1.examples/ok/merged"),
+    ]);
+    for wire in &all {
+        let mut places = Vec::new();
+        stated_at(wire, "", &mut places);
+        for (path, commit) in places {
+            let ours = if commit {
+                "c".repeat(40)
+            } else {
+                "20261222-120000-cd0002".to_owned()
+            };
+            let mut changed = wire.clone();
+            *changed.pointer_mut(&path).unwrap() = json!(ours);
+            let mut names = Names::default();
+            names.take(wire["env"]["kind"].as_str().unwrap(), &changed);
+            let taken = if commit { &names.commits } else { &names.works };
+            assert!(
+                taken.contains(&ours.as_str()),
+                "{}{path}",
+                wire["env"]["kind"]
+            );
+            passed(read(&tasks, &bounds, &changed));
+        }
+    }
+}
+
+#[test]
+fn work_of_another_repository_passes_without_an_issue_or_pull_request() {
+    let (tasks, bounds) = evidence();
+    let release = example!("builder/evt.builder.built.v2.examples/ok/release-pass-unit");
+    let nightly = example!("tester/evt.tester.verdict.v1.examples/ok/nightly-fail");
+    for wire in [
+        &release,
+        &nightly,
+        &example!("builder/evt.builder.built.v2.examples/ok/artifact-marked-source"),
+    ] {
+        let kind = &wire["env"]["kind"];
+        read(&tasks, &bounds, wire).unwrap_or_else(|e| panic!("{kind}: {e:#}"));
+        // In the repository of the train it can be of any change.
+        let mut here = wire.clone();
+        rename(&mut here, "Demo", 99);
+        assert_eq!(passed(read(&tasks, &bounds, &here)), (4100, 4200), "{kind}");
+    }
+    for (path, bad) in [
+        ("/env/about/repo", json!("demo")),
+        ("/env/about/head", json!("b".repeat(40))),
+        ("/body/repo", json!("demo")),
+        ("/body/repo", Value::Null),
+        ("/body/head", json!("d".repeat(40))),
+        ("/body/version", json!("e".repeat(40))),
+        ("/body/id", json!("20261222-120000-ab0003")),
+        ("/body/purpose", json!("gate")),
+        ("/body/purpose", Value::Null),
+        ("/env/sender", json!("forge")),
+    ] {
+        let mut changed = release.clone();
+        *changed.pointer_mut(path).unwrap() = bad;
+        assert_eq!(
+            passed(read(&tasks, &bounds, &changed)),
+            (4100, 4200),
+            "{path}"
+        );
+    }
+    let mut ours = nightly;
+    ours["body"]["build"] = json!("20261222-120000-ab0002");
+    passed(read(&tasks, &bounds, &ours));
+    // A set of builds states no one repository's purpose.
+    let rehearsal = example!("tester/evt.tester.verdict.v1.examples/ok/rehearsal-fail");
+    passed(read(&tasks, &bounds, &rehearsal));
+}
+
+#[test]
 fn what_is_not_certain_refuses() {
     let (tasks, bounds) = evidence();
     let mut wire = examples().remove(9);
@@ -194,13 +358,11 @@ fn what_is_not_certain_refuses() {
             "{path}"
         );
     }
-    let mut nameless = examples().remove(4);
-    nameless["env"]["about"] = json!({"repo":"demo"});
-    passed(read(&tasks, &bounds, &nameless));
 }
 
-/// A label on another issue a second, and each read takes a second too. So as
-/// many events arrive during the check as there were before it.
+/// A label on another issue or a release of another repository a second, and
+/// each read takes a second too. So as many events arrive during the check as
+/// there were before it.
 struct Busy {
     start: Instant,
     created: Value,
@@ -256,9 +418,11 @@ impl Events for Busy {
         let wire = match &self.race {
             Some((at, wire)) if *at == seq => wire.clone(),
             _ => {
-                let mut wire = examples().remove(0);
-                rename(&mut wire, "demo", seq);
-                wire
+                if seq % 2 == 0 {
+                    example!("builder/evt.builder.built.v2.examples/ok/release-pass-unit")
+                } else {
+                    about(examples().remove(0), seq)
+                }
             }
         };
         let subject = wire["env"]["kind"].as_str().unwrap().to_owned();
@@ -267,7 +431,7 @@ impl Events for Busy {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_group_lands_while_an_unrelated_issue_changes_every_second() {
+async fn a_group_lands_while_unrelated_events_arrive_every_second() {
     let (tasks, bounds) = evidence();
     let busy = Busy::new(&bounds, None).await;
     scan(&busy, &bounds, &tasks).await.unwrap();

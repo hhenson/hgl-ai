@@ -1032,14 +1032,23 @@ hold a landing.
   one repository throughout and at least one issue or PR there. None of them is
   a member's PR or task, an issue that the Forge facts cover or one that a
   member's bound risk record names, in any repository and under both names of
-  a moved issue. It names no head or merge of the train, not its tree, and no
-  build or run that the attempt binds.
-- If a risk record does not know what a PR closes, only turns can pass.
+  a moved issue. That includes an issue that only the record's memory of seen
+  labels names. The receiver and the adaptor share this list.
+- No field of the event that states a commit or a piece of work has a head, a
+  merge or the tree of the train, or a build or run that the attempt binds. The
+  text of a comment, a title or a label is no such field.
+- A build or a test run without an issue or a PR passes only if its body states
+  another repository than the train's, its own ID, a head or a build, and the
+  purpose `release`, `artifact` or `nightly`. The rule on commits and work above
+  applies to it too.
+- If a risk record does not know what a PR closes, or a seen label did not fit
+  in it, only turns can pass.
 - Documents get no exception: rules and freezes, risk, owner questions, builds
   and test runs. Nor do the locked PR, its labels, reviews and visit.
 
-An event without an issue or a PR, such as that of a nightly build, still
-refuses. Attempts of versions 1, 2 and 4 refuse every later event.
+Any other event without an issue or a PR still refuses, such as that of a
+release build of the train's own repository. Attempts of versions 1, 2 and 4
+refuse every later event.
 
 Deploy lander and log readers for both refusal prefixes (#6917) before
 this receiver emits v2. Deploy this receiver (#6845), the install access
