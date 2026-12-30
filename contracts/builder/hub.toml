@@ -40,3 +40,7 @@ senders = ["lander"]
 [[request]]
 name = "req.builder.release-pack"
 senders = ["lander"]
+
+[[request]]
+name = "req.builder.gate"
+senders = ["lander"]

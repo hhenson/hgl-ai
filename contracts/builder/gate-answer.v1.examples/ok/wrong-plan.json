@@ -1,0 +1,9 @@
+{
+  "id": "gate-wrong_plan",
+  "state": "refused",
+  "reason": "The current gate includes a test step absent from the request.",
+  "value": {
+    "build": "20261218-164114-a70105",
+    "kind": "wrong_plan"
+  }
+}
