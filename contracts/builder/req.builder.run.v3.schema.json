@@ -1,15 +1,30 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Level: the task's. req.builder.run, a whole request. Keep v2's BuildJob fields, authorization and accepted reply with the build id. Only the lander can ask for compile_only. Acceptance proves nothing. Read doc.builder.build.v3 and evt.builder.built.v3 for the outcome.",
+  "description": "Level: the task's. req.builder.run, a whole request. Keep v2's BuildJob fields, authorization and accepted reply with the build id. Only the lander can ask for compile_only. Acceptance proves nothing. Read doc.builder.build.v4 for a reserved build, doc.builder.build.v3 for an unreserved build, and evt.builder.built.v3 for the outcome.",
   "$ref": "req.builder.run.v2.schema.json",
   "type": "object",
   "properties": {
     "compile_only": {
-      "description": "Compile and pack all programs including every test program at the gate's merged tree. Run only the named quick steps in addition to the work needed to compile and pack. Start no release tests. Omit this object for the usual gate including release tests.",
+      "description": "Compile and pack all programs including every test program at the gate's merged tree. Run only the named quick steps in addition to the work needed to compile and pack. Run no test programs and start no tester handoff. Omit this object for the usual gate including release tests.",
       "type": "object",
       "properties": {
+        "keep": {
+          "description": "Reservation for the successful test pack. Copy unchanged through placement and retry and into the build record and event.",
+          "type": "object",
+          "properties": {
+            "stack": {
+              "description": "The stack generation under which this build is reserved.",
+              "$ref": "../common/envelope.v1.schema.json#/properties/id"
+            },
+            "until": {
+              "description": "UTC end of the reservation. The builder refuses a deadline at or before acceptance or more than 24 hours after acceptance.",
+              "$ref": "../common/envelope.v1.schema.json#/properties/until"
+            }
+          },
+          "required": ["stack", "until"]
+        },
         "quick_steps": {
-          "description": "Names from the current build recipe. Absent or empty means none. The builder refuses duplicates, unknown steps and steps that start release tests. A failed quick step fails the build.",
+          "description": "Names from the current build recipe. Absent or empty means none. The builder refuses duplicates, unknown steps and steps that run test programs or start a tester handoff. A failed quick step fails the build.",
           "type": "array",
           "items": {"$ref": "req.builder.run.v2.schema.json#/properties/steps/items"}
         }

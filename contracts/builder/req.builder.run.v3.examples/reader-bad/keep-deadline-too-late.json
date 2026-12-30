@@ -1,0 +1,35 @@
+{
+  "env": {
+    "id": "gate-compile-keep-too-long",
+    "kind": "req.builder.run",
+    "v": 3,
+    "time": "20261218T164107Z",
+    "sender": "lander",
+    "about": {
+      "repo": "demo",
+      "pr": 2420,
+      "head": "081758b904176822cd468d609fe391b124fd07d3"
+    },
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.lander.compile2"
+  },
+  "body": {
+    "id": "20261218-164115-a70106",
+    "repo": "demo",
+    "head": "081758b904176822cd468d609fe391b124fd07d3",
+    "base": "dd89230b3cad6c215c3fa63ace259db25906413a",
+    "issue": 2420,
+    "full": true,
+    "requester": "lander",
+    "purpose": "gate",
+    "unit": "builder",
+    "platform": "linux",
+    "arch": "x86_64",
+    "compile_only": {
+      "keep": {
+        "stack": "stack-42",
+        "until": "20261220T164000Z"
+      }
+    }
+  }
+}
