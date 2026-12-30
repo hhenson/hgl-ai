@@ -1872,14 +1872,17 @@ impl Lander {
         // A pinned head can contain a queued ancestor whose own flow
         // proofs are still missing. Check the full queue before dispatch.
         // Formation still takes gate membership from the saved admissions.
-        let pinned_gate = pinned_gate
-            .as_ref()
-            .filter(|_| prioritize && !lane.flow_destination);
+        let pinned_gate = pinned_gate.as_ref().filter(|_| prioritize);
         let pinned_pulls = pinned_gate.map(|gate| {
-            gate.members
+            let mut pulls = gate
+                .members
                 .iter()
                 .map(|m| m.staged.pr)
-                .collect::<BTreeSet<_>>()
+                .collect::<BTreeSet<_>>();
+            if lane.flow_destination {
+                pulls.extend(asks.iter().map(|(ask, _)| ask.pr));
+            }
+            pulls
         });
         // Before any landing of this round, so that the events keep the order of `main`.
         let (more, unrecorded) = match self.by_hand(&lane.repo, remotes, &file).await {
@@ -1991,7 +1994,9 @@ impl Lander {
             if live {
                 lane.train = Some(train::Train::live(lane.batch));
             }
-            let formation = pinned_gate.map_or(train::Formation::All, train::Formation::Pinned);
+            let formation = pinned_gate
+                .filter(|_| !lane.flow_destination)
+                .map_or(train::Formation::All, train::Formation::Pinned);
             let form = self.form_train(lane, &r, &s, &asks, &refused_visits, formation);
             let mut result = Box::pin(form).await;
             // Once the pinned gate has had its decision, waiting work can

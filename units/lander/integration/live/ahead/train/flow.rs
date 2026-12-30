@@ -175,6 +175,10 @@ pub(super) async fn flow_needs(run: &Run, needs: &[&str]) -> Result<()> {
 
 pub(super) async fn waive_tests(run: &Run, pr: u64) -> Result<()> {
     flow_needs(run, &["tested"]).await?;
+    waive_test_need(run, pr).await
+}
+
+async fn waive_test_need(run: &Run, pr: u64) -> Result<()> {
     let rules = run.fleet.hub("rules");
     let key = "doc.rules.rules";
     let mut doc = rules.doc_get(key).await?.unwrap();
@@ -242,7 +246,7 @@ async fn removing_a_manifest_lands_without_announcing_the_removed_unit() -> Resu
     Ok(())
 }
 
-async fn waiting_for_first_review(files: &[&str], stacked: bool, reverse: bool) -> Result<Run> {
+async fn first_review_pending(files: &[&str], stacked: bool) -> Result<(Run, Vec<Draft>)> {
     let rig = super::super::super::repository::change("", None, &[files[0]]).await?;
     let set = set_up(rig, Work::Silent, 6).await?;
     Fleet::rows(
@@ -250,8 +254,11 @@ async fn waiting_for_first_review(files: &[&str], stacked: bool, reverse: bool) 
         "[github.gate.demo.units.repository]\nverdicts=['linux-x86_64']\n",
     )?;
     let parent = stacked.then(|| set.0.rig.staged.head.clone());
-    let (run, mut asks) =
-        split_asks_with_parent(set, files, "evt.roles.receipt", 0, None, parent.as_deref()).await?;
+    split_asks_with_parent(set, files, "evt.roles.receipt", 0, None, parent.as_deref()).await
+}
+
+async fn waiting_for_first_review(files: &[&str], stacked: bool, reverse: bool) -> Result<Run> {
+    let (run, mut asks) = first_review_pending(files, stacked).await?;
     if reverse {
         asks.reverse();
     }
@@ -281,19 +288,32 @@ async fn a_gate_free_review_wait_leaves_independent_members_ready() -> Result<()
 
 #[tokio::test]
 async fn an_earlier_descendant_waits_for_its_ancestors_review() -> Result<()> {
+    for missing in [false, true] {
+        descendant_first(missing).await?;
+    }
+    Ok(())
+}
+
+async fn descendant_first(missing: bool) -> Result<()> {
     let run = waiting_for_first_review(&["src/a", "src/b"], true, true).await?;
     live::enable(&run, 16, 4)?;
     flow_needs(&run, &["reviewed"]).await?;
+    let forge = run.fleet.hub("forge");
+    let key = "doc.forge.risk.demo.34";
+    if missing {
+        let risk = forge.doc_get(key).await?.unwrap();
+        forge.doc_delete(key, risk.revision).await?;
+    }
     // The first look reaches the ancestor through a prefix conflict.
     // The next look must respect the saved dependency in reverse order.
-    for _ in 0..2 {
-        assert!(!run.lander.exercise_train("demo").await?);
-        assert!(attempts(&run.fleet.rig.primary).is_empty());
-        let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
-        assert_eq!(
-            saved.value["review_wait"]["excluded"]["land-35"],
-            json!(["land-34"])
-        );
+    for round in 0..2 {
+        if missing && round == 1 {
+            run.fleet
+                .adaptor
+                .refresh(34, &run.fleet.rig.staged.head, None)
+                .await?;
+        }
+        assert_descendant_waits(&run).await?;
     }
     let mut facts = run.fleet.facts().await?;
     facts.retain(|m| m.env.kind == "evt.roles.receipt");
@@ -302,6 +322,37 @@ async fn an_earlier_descendant_waits_for_its_ancestors_review() -> Result<()> {
     assert!(run.lander.exercise_train("demo").await?);
     assert_eq!(landings(&run.hub), [34]);
     run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_passed_gate_waits_for_a_newly_queued_ancestor() -> Result<()> {
+    let (run, asks) = first_review_pending(&["src/a", "src/b"], true).await?;
+    let [ancestor, descendant]: [Draft; 2] = asks.try_into().unwrap();
+    live::enable(&run, 16, 4)?;
+    flow_needs(&run, &["reviewed", "tested"]).await?;
+    waive_test_need(&run, 34).await?;
+    trial::accepted(&run, descendant).await?;
+    caught_up(&run).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    let tip = live::saved_tip(&run).await?;
+    assert_eq!(tip.pr, 35);
+    answer_at(&run, &tip, PASS, 1).await?;
+    trial::accepted(&run, ancestor).await?;
+    caught_up(&run).await?;
+    assert_descendant_waits(&run).await?;
+    run.running.stop().await?;
+    Ok(())
+}
+
+async fn assert_descendant_waits(run: &Run) -> Result<()> {
+    assert!(!run.lander.exercise_train("demo").await?);
+    assert!(attempts(&run.fleet.rig.primary).is_empty());
+    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
+    assert_eq!(
+        saved.value["review_wait"]["excluded"]["land-35"],
+        json!(["land-34"])
+    );
     Ok(())
 }
 

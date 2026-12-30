@@ -778,7 +778,7 @@ impl Lander {
             // then stopped before the flow was known. Judge on published
             // main for exclusions, never to append that merge to the prefix.
             let check_conflict = lane.flow_destination && judged.prefix_conflict;
-            let mut waiting_on_main = false;
+            let mut on_main = None;
             if check_conflict || (judged.standing.end().is_some() && !ready.is_empty()) {
                 let prefix = lane.train.replace(Train::default());
                 let standalone = self.look(lane, s, ask, None).await;
@@ -786,7 +786,7 @@ impl Lander {
                 let (_, fresh, alone) = standalone?;
                 ensure!(alone.main == judged.main, "train base changed");
                 if check_conflict {
-                    waiting_on_main = !alone.standing.needs(5) && !alone.standing.holds();
+                    on_main = Some(alone.standing);
                 } else if alone.standing.end().is_some() {
                     view = fresh;
                     judged = alone;
@@ -812,8 +812,13 @@ impl Lander {
                 return Ok(());
             }
             ensure!(!lane.unread, "train waits for the remaining merge events");
-            let free = !judged.standing.needs(5);
-            let waiting = waiting_on_main || (free && !judged.standing.holds());
+            // Without the row (for example while Forge risk is missing),
+            // needs(5) is a default, not evidence that a gate will protect
+            // this head. Keep its dependants out in either queue order.
+            let root = on_main.as_ref().unwrap_or(&judged.standing);
+            let waiting = (lane.flow_destination
+                && root.flow.as_ref().is_none_or(|f| f.mark.is_none()))
+                || (!root.needs(5) && !root.holds());
             let flow = judged.standing.flow.as_ref().filter(|f| f.mark.is_some());
             // A test waiver may have ended while this request was held.
             // Its own gate can now run even if a join-only proof is absent.
