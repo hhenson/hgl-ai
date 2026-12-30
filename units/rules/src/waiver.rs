@@ -112,42 +112,83 @@ enum Binding {
     Unordered,
 }
 
+type ObservationOrder = (Time, u64);
+type Attribution = (Time, u64, u64);
+
+struct BindingObservation {
+    order: ObservationOrder,
+    pr: u64,
+    attributions: Option<Vec<Attribution>>,
+}
+
 async fn binding_at(h: &dyn Hub, token: &str, issue: u64, head: &str, at: Time) -> Result<Binding> {
     let prefix = binding_prefix(token, issue, head);
-    let mut latest = None;
+    let mut observations = Vec::new();
+    let mut boundaries = BTreeSet::from([(at - Duration::nanoseconds(1), u64::MAX)]);
     for key in h.doc_keys(&prefix).await? {
         let Some(doc) = h.doc_get(&key).await? else {
             continue;
         };
-        if let (Some(pr), Some(when), Some(place)) = (
+        let (Some(pr), Some(when), Some(place)) = (
             doc.value["pr"].as_u64(),
             doc.value["at"].as_str().and_then(parse_stamp),
             doc.value["place"].as_u64(),
-        ) && when <= at
-        {
-            // The waiver stores seconds but no EVT position. The two
-            // possible orders must agree before this binding is usable.
-            if when == at {
-                return Ok(Binding::Unordered);
-            }
-            if let Some(push) = doc.value["push"].as_u64()
-                && let Some(receipt) = h.doc_get(&receipt_key(token, pr, push)).await?
-            {
-                let before = attribution_at(&receipt.value, at - Duration::nanoseconds(1));
-                let after = attribution_at(&receipt.value, at);
-                if before != after {
-                    return Ok(Binding::Unordered);
-                }
-                if before != Some((issue, place)) {
-                    continue;
-                }
-            }
-            if latest.is_none_or(|(prev, _)| (when, place) > prev) {
-                latest = Some(((when, place), pr));
-            }
+        ) else {
+            continue;
+        };
+        if when > at {
+            continue;
         }
+        if when == at {
+            boundaries.insert((at, place));
+        }
+        let attributions = if let Some(push) = doc.value["push"].as_u64()
+            && let Some(receipt) = h.doc_get(&receipt_key(token, pr, push)).await?
+        {
+            let history: Vec<_> = attributions(&receipt.value).collect();
+            boundaries.extend(
+                history
+                    .iter()
+                    .filter(|(when, _, _)| *when == at)
+                    .map(|(when, place, _)| (*when, *place)),
+            );
+            Some(history)
+        } else {
+            None
+        };
+        observations.push(BindingObservation {
+            order: (when, place),
+            pr,
+            attributions,
+        });
     }
-    Ok(latest.map_or(Binding::Unobserved, |(_, pr)| Binding::Known(pr)))
+
+    observations.sort_by_key(|observation| std::cmp::Reverse(observation.order));
+    let resolve = |cutoff| {
+        observations
+            .iter()
+            .find(|observation| {
+                observation.order <= cutoff
+                    && observation.attributions.as_ref().is_none_or(|history| {
+                        history
+                            .iter()
+                            .filter(|(when, place, _)| (*when, *place) <= cutoff)
+                            .max_by_key(|(when, place, _)| (*when, *place))
+                            .is_some_and(|(_, place, owner)| {
+                                *owner == issue && *place == observation.order.1
+                            })
+                    })
+            })
+            .map(|observation| observation.pr)
+    };
+    let mut outcomes = boundaries.into_iter().map(resolve);
+    let first = outcomes.next().unwrap_or(None);
+    // A waiver's UTC second has no event position. Only use a PR
+    // when the observable outcome agrees at every possible boundary.
+    if outcomes.any(|pr| pr != first) {
+        return Ok(Binding::Unordered);
+    }
+    Ok(first.map_or(Binding::Unobserved, Binding::Known))
 }
 
 fn attribution(visit: &Value) -> Option<(Time, u64, u64)> {
@@ -158,7 +199,7 @@ fn attribution(visit: &Value) -> Option<(Time, u64, u64)> {
     Some((parse_stamp(at.as_str()?)?, place, visit["issue"].as_u64()?))
 }
 
-fn attribution_at(visit: &Value, cutoff: Time) -> Option<(u64, u64)> {
+fn attributions(visit: &Value) -> impl Iterator<Item = Attribution> + '_ {
     let current = attribution(visit);
     let history = visit["attributions"]
         .as_array()
@@ -171,11 +212,7 @@ fn attribution_at(visit: &Value, cutoff: Time) -> Option<(u64, u64)> {
                 entry["issue"].as_u64()?,
             ))
         });
-    history
-        .chain(current)
-        .filter(|(at, _, _)| *at <= cutoff)
-        .max_by_key(|(at, place, _)| (*at, *place))
-        .map(|(_, place, issue)| (issue, place))
+    history.chain(current)
 }
 
 fn push_visits(value: &Value) -> &[Value] {

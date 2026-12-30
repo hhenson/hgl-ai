@@ -134,6 +134,7 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
         (true, true, ""),
         (true, true, "corrected"),
         (true, true, "same-second"),
+        (true, false, "same-pr-second"),
         (true, true, "replacement-open"),
         (true, false, "push"),
         (true, false, "open"),
@@ -188,11 +189,13 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
         } else {
             None
         };
-        clock.advance(Duration::seconds(if legacy == "same-second" {
-            1
-        } else {
-            2
-        }));
+        clock.advance(Duration::seconds(
+            if matches!(legacy, "same-second" | "same-pr-second") {
+                1
+            } else {
+                2
+            },
+        ));
         ctx.hub.doc_create(RULES, stored()).await.unwrap();
         if legacy == "push" {
             ctx.hub
@@ -240,6 +243,15 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
                 clock.advance(Duration::seconds(1));
             }
         }
+        if legacy == "same-pr-second" {
+            let repeated = forge
+                .publish(push("same-pr", 2, 12, waived_head.clone()))
+                .await
+                .unwrap();
+            let repeated = forge.read_at(&repeated.place).await.unwrap().unwrap();
+            assert_eq!(Rules.handle(&ctx, &repeated).await, Handled::Done);
+            clock.advance(Duration::seconds(1));
+        }
         let archived = ok(&ctx, &set("archive", "tasks_in_hand", json!(2))).await;
         ok(&ctx, &set("change", "tasks_in_hand", json!(3))).await;
         assert_eq!(current(&ctx).await["waivers"], stored()["waivers"]);
@@ -260,7 +272,7 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
                 } else {
                     "newer"
                 },
-                2,
+                if legacy == "same-pr-second" { 3 } else { 2 },
                 12,
                 "c".repeat(40),
             ))
