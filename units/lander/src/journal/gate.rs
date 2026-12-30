@@ -89,6 +89,8 @@ pub(super) struct Before {
 
 pub struct Gate<'a> {
     pub write_v5: bool,
+    /// Whether a landing without flow rules may use a scoped mark.
+    pub write_scoped: bool,
     /// `Err`: why the forge cannot check a landing.
     pub asked: Result<&'a Asked, &'a str>,
     pub events: &'a [Message],

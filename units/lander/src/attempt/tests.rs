@@ -150,6 +150,7 @@ fn earlier_marks_ignore_flow_extensions_and_keep_the_original_gate() -> Result<(
         let mut extended = old.clone();
         extended["land"]["rules_rev"] = "unrelated".into();
         extended["land"]["repo"] = "other".into();
+        extended["land"]["mode"] = 7.into();
         extended["land"]["hold_labels"] = serde_json::json!([]);
         extended["land"]["members"][0]["issue"] = 123.into();
         extended["land"]["members"][0]["judged"] = serde_json::json!({"needs":[]});
@@ -157,7 +158,104 @@ fn earlier_marks_ignore_flow_extensions_and_keep_the_original_gate() -> Result<(
         assert!(train.needs_gate());
         assert_eq!(serde_json::to_value(train)?, old);
     }
+    let mut single = example!("lander/landing-attempt.v1.examples/ok/rules");
+    single["land"]["repo"] = 5.into();
+    single["land"]["issue"] = "unrelated".into();
+    let land = Attempt::of_message(&format!("lander mark\n\n{single}\n"))?
+        .land
+        .unwrap();
+    assert_eq!((land.repo, land.issue), (None, None));
     Ok(())
+}
+
+#[test]
+fn scoped_marks_are_read_whole_with_the_task_of_each_member() -> Result<()> {
+    let read = |v: &Value| Mark::read(&format!("lander mark\n\n{v}\n"));
+    let good = example!("lander/landing-attempt.v6.examples/ok/rules");
+    let Mark::Single(single) = read(&good)? else {
+        panic!("expected a single landing");
+    };
+    assert_eq!(serde_json::to_value(&single)?, good);
+    assert_eq!(Attempt::of_message(&single.message()?)?, single);
+    let land = single.land.clone().unwrap();
+    assert!(land.is_of("Demo") && !land.is_of("other"));
+    let again = Attempt::scoped(&single.receiver, &single.nonce, land, "demo", 7);
+    assert_eq!(again, single);
+
+    for (good, tasks) in [
+        (
+            example!("lander/landing-attempt.v7.examples/ok/units"),
+            &[7, 13][..],
+        ),
+        (
+            example!("lander/landing-attempt.v7.examples/ok/train"),
+            &[7, 13],
+        ),
+        (
+            example!("lander/landing-attempt.v7.examples/ok/one-member"),
+            &[7],
+        ),
+    ] {
+        let Mark::Train(train) = read(&good)? else {
+            panic!("expected a train");
+        };
+        assert_eq!(serde_json::to_value(&train)?, good);
+        assert_eq!(Train::read(serde_json::to_value(&train)?)?, train);
+        assert!(train.message().is_ok() && train.needs_gate());
+        let named: Vec<_> = train
+            .land
+            .members
+            .iter()
+            .map(|m| m.issue.unwrap())
+            .collect();
+        assert_eq!(named, tasks);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scoped_mark_without_its_scope_or_a_bound_is_refused() {
+    let refused = |v: &Value| Mark::read(&format!("lander mark\n\n{v}\n")).is_err();
+    let single = example!("lander/landing-attempt.v6.examples/ok/rules");
+    let units = example!("lander/landing-attempt.v7.examples/ok/units");
+    for bad in [
+        example!("lander/landing-attempt.v6.examples/reader-bad/no-turn-bound"),
+        example!("lander/landing-attempt.v7.examples/reader-bad/mixed-evt-creation"),
+        example!("lander/landing-attempt.v7.examples/reader-bad/repeated-pr"),
+        // The receiver refuses this mode, so no landing has it.
+        example!("lander/landing-attempt.v7.examples/ok/waive-gate"),
+    ] {
+        assert!(refused(&bad), "{bad}");
+    }
+    for good in [&single, &units] {
+        assert!(!refused(good));
+        let count = good["land"]["evidence"]["hub"].as_array().unwrap().len();
+        for i in 0..count {
+            let mut bad = good.clone();
+            let rows = bad["land"]["evidence"]["hub"].as_array_mut().unwrap();
+            let gone = rows.remove(i);
+            let subject = gone["subject"].as_str().unwrap();
+            // One work record of several can go: the saved proofs name them all.
+            let work = subject.contains("doc_builder") || subject.contains("doc_tester");
+            if !work {
+                assert!(refused(&bad), "{subject}");
+            }
+        }
+    }
+    let mut mixed = single;
+    mixed["land"]["members"] = serde_json::json!([]);
+    assert!(refused(&mixed));
+    let mut one = example!("lander/landing-attempt.v7.examples/ok/one-member");
+    one["land"]["mode"] = "repository".into();
+    one["land"].as_object_mut().unwrap().remove("gate");
+    assert!(refused(&one));
+    // The designer's read rests on three subjects.
+    let mut half = units;
+    let mut read = half["land"]["evidence"]["hub"][0].clone();
+    read["subject"] = "evt.roles.done".into();
+    let rows = half["land"]["evidence"]["hub"].as_array_mut().unwrap();
+    rows.push(read);
+    assert!(refused(&half));
 }
 
 #[test]

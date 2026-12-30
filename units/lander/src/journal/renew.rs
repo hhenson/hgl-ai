@@ -2192,6 +2192,7 @@ impl Sorter<'_> {
             return Ok(None);
         }
         let repo = self.repo;
+        ensure!(land.is_of(repo), "wrong landing repository");
         let id = landed_id(repo, land.pr, &merge);
         let event = self.hub.fetch(&id).await?;
         let event = event.filter(|m| m.place.stream == hub::EVENTS);
@@ -2257,7 +2258,10 @@ impl Sorter<'_> {
             }
         };
         let mut ask = ask.context("the mark names no change")?;
-        if !stated {
+        if !stated && let Some(task) = land.issue {
+            // A scoped mark names the task that the landing was judged for.
+            ask.issue = Some(task).filter(|task| *task != land.pr);
+        } else if !stated {
             // The event is for good. So it has the task that Forge names now, and what was
             // saved only where that is not known.
             r.history.lock().await.configure(r.figures);

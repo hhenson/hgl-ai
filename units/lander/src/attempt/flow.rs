@@ -78,7 +78,10 @@ impl Member {
 impl Train {
     pub(crate) fn check_repo(&self, repo: &str) -> Result<()> {
         ensure!(
-            self.land.repo.as_deref().is_none_or(|r| r == repo),
+            self.land
+                .repo
+                .as_deref()
+                .is_none_or(|r| r.eq_ignore_ascii_case(repo)),
             "wrong train repository"
         );
         Ok(())

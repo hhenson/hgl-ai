@@ -115,6 +115,7 @@ fn from_mark(mark: &str) -> Result<Kept> {
         read: None,
         state: State::Landed,
         over: None,
+        scoped: None,
         primary: train.receiver.clone(),
         nonce: train.nonce.clone(),
         mark: "8".repeat(40),
@@ -225,6 +226,76 @@ fn flow_restart_keeps_tasks_and_exceptions_with_or_without_a_gate() -> Result<()
         raw["attempt"]["review"]["judged"]["exceptions"] =
             json!([{"proof":"signed","kind":"omitted"}]);
         assert!(Journal::restore("demo", &raw).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scoped_restart_keeps_each_task_and_refuses_another_decision() -> Result<()> {
+    for mark in [
+        include_str!("../../../../../contracts/lander/landing-attempt.v7.examples/ok/units.json"),
+        include_str!(
+            "../../../../../contracts/lander/landing-attempt.v7.examples/ok/one-member.json"
+        ),
+    ] {
+        let raw = from_mark(mark)?.value()?;
+        let kept = Journal::restore("demo", &raw)?;
+        assert_eq!(kept.value()?, raw);
+        let record = kept.attempt.unwrap();
+        let members = &record.train.as_ref().unwrap().attempt.land.members;
+        for (event, member) in record.events()?.iter().zip(members) {
+            assert_eq!(event.about.as_ref().unwrap().issue, member.issue);
+            assert!(event.body.get("judged").is_none());
+        }
+        for (path, value) in [
+            ("/attempt/train/remaining", json!(false)),
+            ("/attempt/train/attempt/land/members/0/issue", json!(99)),
+            ("/attempt/train/attempt/land/mode", json!("repository")),
+            ("/attempt/train/attempt/land/repo", json!("other")),
+        ] {
+            let mut bad = raw.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(Journal::restore("demo", &bad).is_err(), "{path}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scoped_single_restarts_only_with_the_mark_of_its_own_landing() -> Result<()> {
+    let mut kept = dispatch(true)?;
+    kept.train_gate = None;
+    kept.train_place = false;
+    kept.train.clear();
+    let record = kept.attempt.as_mut().unwrap();
+    record.train = None;
+    let mut mark: Value = serde_json::from_str(include_str!(
+        "../../../../../contracts/lander/landing-attempt.v6.examples/ok/rules.json"
+    ))?;
+    mark["receiver"] = json!(record.primary);
+    mark["nonce"] = json!(record.nonce);
+    mark["land"]["pr"] = json!(record.staged.pr);
+    mark["land"]["base"] = json!(record.staged.main);
+    mark["land"]["head"] = json!(record.staged.head);
+    record.scoped = Some(Box::new(Attempt::of_message(&format!(
+        "lander mark\n\n{mark}\n"
+    ))?));
+    let raw = kept.value()?;
+    let restored = Journal::restore("demo", &raw)?;
+    assert_eq!(restored.value()?, raw);
+    let events = restored.attempt.unwrap().events()?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].about.as_ref().unwrap().issue, Some(7));
+    for (path, value) in [
+        ("/attempt/scoped/v", json!(1)),
+        ("/attempt/scoped/nonce", json!("another-attempt")),
+        ("/attempt/scoped/land/issue", json!(99)),
+        ("/attempt/scoped/land/repo", json!("other")),
+        ("/attempt/scoped/land/head", json!("7".repeat(40))),
+    ] {
+        let mut bad = raw.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(Journal::restore("demo", &bad).is_err(), "{path}");
     }
     Ok(())
 }

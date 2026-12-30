@@ -63,6 +63,10 @@ impl SavedTrain {
                 );
             }
         }
+        ensure!(
+            train.v != 7 || self.remaining && !self.stack,
+            "invalid saved scoped train"
+        );
         self.validate_units(record)?;
         ensure!(
             self.aside.as_ref().is_none_or(
@@ -671,6 +675,11 @@ impl Record {
                     "missing accepted train mark"
                 );
             }
+        } else if let Some(mark) = &self.scoped {
+            ensure!(
+                remote.accepted_single(&self.mark, &current, mark).await?,
+                "missing accepted mark"
+            );
         }
         ensure!(
             self.on_primary(remote).await?,
@@ -680,18 +689,21 @@ impl Record {
     }
 
     pub(super) async fn resolve(&self, remote: &Remotes) -> Result<bool> {
-        let Some(saved) = &self.train else {
-            return Ok(remote
-                .resume(&self.staged, &self.mark, &self.primary)
-                .await?
-                .1);
-        };
         // The same tip could have reached main independently. The mark
         // immediately after ours must agree with the entire saved attempt.
-        let accepted = remote.fence_train(&self.mark, &saved.attempt).await?;
+        let accepted = match (&self.train, &self.scoped) {
+            (Some(saved), _) => remote.fence_train(&self.mark, &saved.attempt).await?,
+            (None, Some(mark)) => remote.fence_single(&self.mark, mark).await?,
+            (None, None) => {
+                return Ok(remote
+                    .resume(&self.staged, &self.mark, &self.primary)
+                    .await?
+                    .1);
+            }
+        };
         ensure!(
             self.on_primary(remote).await? == accepted,
-            "train mark and primary main disagree"
+            "the accepted mark and primary main disagree"
         );
         Ok(accepted)
     }
@@ -952,10 +964,14 @@ impl Journal {
         // requires jobs requested for the batch commit itself.
         let gate = (work.gate.unit_train() && !work.stack && !proofs.is_empty())
             .then(|| units::mark_rows(&proofs));
+        // No scoped mode covers a stack, whose members have individual gates.
+        let scoped = !v5 && !work.stack && last.gate.write_scoped;
         let (train, single) = if !v5 && reviewed.len() == 1 && gate.is_none() {
             // One member of a repository-only train uses the single-landing contract.
             let entry = entries.pop().context("missing member")?;
             let land = Land {
+                repo: None,
+                issue: None,
                 pr: tip.pr,
                 base: base.clone(),
                 head: tip.head.clone(),
@@ -965,9 +981,21 @@ impl Journal {
             };
             (None, Some(land))
         } else {
+            let mut mode = None;
+            if scoped {
+                mode = Some(match gate {
+                    Some(_) => attempt::Mode::Units,
+                    None => attempt::Mode::Repository,
+                });
+                for (entry, member) in entries.iter_mut().zip(&reviewed) {
+                    entry.issue = Some(member.ask.task());
+                }
+            }
             let mut attempt = attempt::Train {
                 v: if v5 {
                     5
+                } else if scoped {
+                    7
                 } else if gate.is_some() {
                     4
                 } else {
@@ -976,7 +1004,8 @@ impl Journal {
                 receiver: primary.clone(),
                 nonce: nonce.clone(),
                 land: attempt::Batch {
-                    repo: None,
+                    mode,
+                    repo: scoped.then(|| self.repo.clone()),
                     rules_rev: None,
                     hold_labels: None,
                     by: By::Rules,
@@ -1011,6 +1040,7 @@ impl Journal {
             review: final_review.review,
             read: final_review.read,
             train,
+            scoped: None,
             unit: decisions.last().context("missing pass")?.changed()?.clone(),
             proofs,
             over: None,
@@ -1068,7 +1098,17 @@ impl Journal {
                 let evidence = land.evidence.as_mut().context("missing single evidence")?;
                 bind_turns(&mut evidence.hub, read, through)?;
             }
-            Attempt::new(&record.primary, &record.nonce, Some(land)).message()?
+            if takes_scope(&last.gate, &record.proofs) {
+                let task = record.ask.task();
+                let mark = Attempt::scoped(&record.primary, &record.nonce, land, &self.repo, task);
+                let message = mark.message()?;
+                record.scoped = Some(Box::new(mark));
+                allowed()?;
+                self.save_mark(&record).await?;
+                message
+            } else {
+                Attempt::new(&record.primary, &record.nonce, Some(land)).message()?
+            }
         } else {
             let saved = record.train.as_mut().context("missing train")?;
             if turns {
@@ -1076,14 +1116,8 @@ impl Journal {
             }
             let message = saved.attempt.message()?;
             if turns {
-                // Recovery compares the entire accepted mark. Fence the
-                // exact decision before the only possible push of it.
-                record.validate(&self.repo)?;
-                let mut kept = self.kept.clone();
-                kept.attempt = Some(record.clone());
                 allowed()?;
-                self.save(kept).await?;
-                self.refresh().await?;
+                self.save_mark(&record).await?;
             }
             message
         };

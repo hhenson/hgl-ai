@@ -106,7 +106,7 @@ text=$(git show --no-patch --format=%B "$mark" -- | sed -n 3p)
 nonce=$(field nonce)
 [ "$(git show --no-patch --format=%s "$mark" --)" = "lander mark" ] || refuse "no attempt"
 version=$(field v)
-case $version in 1 | 2 | 4 | 5) ;; *) refuse "an unknown version" ;; esac
+case $version in 1 | 2 | 4 | 5 | 6 | 7) ;; *) refuse "an unknown version" ;; esac
 [ "$(field receiver)" = "$id" ] || refuse "the attempt names another receiver"
 previous=$(git rev-list --no-walk --parents "$mark" -- | cut -d' ' -f2- -s)
 [ "${previous:-$zero}" = "$mark_old" ] || refuse "the mark does not follow the previous one"
@@ -151,14 +151,18 @@ fi
 by=$(field by)
 case $by in rules | override) ;; *) refuse "neither by the rules nor an override" ;; esac
 if [ -e "$here/unit-trains" ] && [ "$by" = rules ]; then
-  case $(cat "$here/unit-trains")$version in
-    on4 | off1 | off2) ;;
+  case $(cat "$here/unit-trains")$version$(field mode) in
+    on4 | on7units | off1 | off2 | off6 | off7repository) ;;
     on*) refuse "unit train evidence is required" ;;
     *) refuse "unit train admission is not enabled" ;;
   esac
 fi
 [ "$(field base)" = "$main_old" ] || refuse "main is not at the attempt's base"
-if [ "$version" != 1 ]; then
+case $version in
+  6 | 7) [ -n "$(field repo)" ] && [ -n "$(field issue)" ] || refuse "a scoped mark without its scope" ;;
+esac
+if [ "$version" != 1 ] && [ "$version" != 6 ]; then
+  mode=$(field mode)
   [ "$count" = 2 ] && [ "$by" = rules ] || refuse "expected one rules push"
   [ "$(field tip)" = "$main" ] && [ "$(field tree)" = "$(at "$main^{tree}")" ] ||
     refuse "the gate names another tip"
@@ -177,8 +181,9 @@ if [ "$version" != 1 ]; then
     parent=$merge
     n=$((n + 1))
   done
-  # v4 and v5 cover a train of one.
-  [ "$n" -gt 1 ] || [ "$version" = 4 ] || [ "$version" = 5 ] || refuse "incomplete train"
+  # v4, v5 and the units of v7 cover a train of one.
+  [ "$n" -gt 1 ] || [ "$version" = 4 ] || [ "$version" = 5 ] || [ "$mode" = units ] ||
+    refuse "incomplete train"
   [ "$parent" = "$main" ] || refuse "incomplete train"
   exit 0
 fi

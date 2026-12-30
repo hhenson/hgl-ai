@@ -98,7 +98,8 @@ The receiver still refuses any later matching message under its locks,
 including a turn between that final read and the atomic push. To cover
 that interval, first version the mark contract (#6844), then deploy Forge
 readers and recovery (#6845) before enabling a new writer (#6850). Keep
-old marks strict.
+old marks strict. See [scoped landing marks](#scoped-landing-marks) for
+the writer.
 
 For the new mark, under the same source and database locks, make the last
 hub check before the atomic main and mark update against a fixed EVT tail.
@@ -115,6 +116,44 @@ Script the receiver with 200 unrelated turns (both refs advance), a member
 reviewer's withdrawal among them, and an unreadable place (neither ref
 moves in either failure). Until rollout, shorten the retry after a refused
 push and report refusals on line 9 of each active train member.
+
+## Scoped landing marks
+
+With `[lander] write_scoped = true` a landing by the default rules names the
+task of each member, so that the receiver passes later turns of other tasks
+(#6850, "Scoped landing marks" in `contracts/README.md`):
+
+| Landing | Mark |
+| --- | --- |
+| a group, or one member, with a unit gate | v7 `units` instead of v4 |
+| a group with a repository gate | v7 `repository` instead of v2 |
+| one change of a repository whose only row is `repository`, passed on the `main` that it lands on | v6 instead of v1 |
+| any other single change, a [stack](#gates-ahead), an override, a fence | as before |
+| a destination with a land step | v5, as before |
+
+The task is the one that the change was judged for, or the PR where the ask
+names none. The exact mark is saved under the lease before its only push,
+also for v6 (`scoped` in the record). Restart, renewal, set-aside and the
+recognition of earlier landings compare or read the whole mark. A `waiver`
+mark has no writer and is not read, as the receiver refuses it.
+
+**It passes turns only.** The receiver refuses a push for any other later
+event on a bound subject, also with a scoped mark. That includes
+`evt.forge.issue` for a label on an issue outside the group, the refusals of
+#7131. The lander does check each such event up to its last read, and stops
+only for one about a member, but the contract keeps those bounds at the first
+read. To pass them needs a change of the contract first (#7137).
+
+Order of the rollout, as the lander cannot check the first two steps:
+
+1. The Forge receiver (#6845) and the install access window (#6909) read v6
+   and v7 everywhere, and the receiver has `landing_settings`.
+2. Both slots of the lander run this reader.
+   A run against the real receiver (#7138) has passed.
+3. Set `write_scoped = true` on every holder. It counts from the next look.
+
+To roll back set it to false first. Keep the readers while a saved attempt or
+a reachable mark can name v6 or v7: an older lander cannot settle one.
 
 ## Service
 
@@ -213,7 +252,8 @@ One loop for each repository of the landing settings, beside the kit's service:
    the staged ref on the second host and bring its `main` up. The landing does not wait
    for the second host: while that is down, the health check `landing` says that it lacks
    the last landing, and each look tries again.
-   The mark commit states the attempt (`landing-attempt.v1`), and the receiver
+   The mark commit states the attempt (`landing-attempt.v1`, or a later version
+   for a train, a flow or a [scoped](#scoped-landing-marks) landing), and the receiver
    refuses both refs if any of it has changed.
    An attempt needs an unused mark on the forge. Without one a ready ask waits
    `retry_seconds` between looks, line 1 is `missing`, and the health check
@@ -1527,6 +1567,7 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `forge`, `mirror` | | URL with `{repo}`, refused with a password or an HTTP user in it; `credential`: a 0600 file with the Authorization value |
 | `checks` | | absolute path of the installed `hgl-ai-checks`. Without it `kit` and `contracts` have no gate |
 | `write_v5` | false | enable [flow landing marks](#recovering-flow-landings) for destinations with a land step |
+| `write_scoped` | false | write [scoped landing marks](#scoped-landing-marks) for the other destinations |
 | `hold_labels` | `["hold", "freeze"]` | labels that block a pull request when `no-hold` is required. Only with `write_v5` may the list be empty. An empty list cannot prove `no-hold` anywhere. Blank entries are invalid |
 | `gate.stop_on_failure` | true | end sibling builds and tests when a gate build or test fails. Set to false for all results |
 | `wide.at_once` | 1 | how many `kit/` and `contracts/` landings may have a gate or land [at once](#wide-landings). With 0 new ones wait |

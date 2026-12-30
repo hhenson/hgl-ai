@@ -2555,6 +2555,25 @@ mod train {
     }
 
     #[tokio::test]
+    async fn renewal_reads_a_scoped_repository_train_from_its_mark() -> Result<()> {
+        let (run, members) = passed_pair().await?;
+        run.fleet.scoped()?;
+        let at = cut_receipt(&run, &members, 7, Value::Null).await?;
+        let land = &attempts(&run.fleet.rig.primary)[0]["land"];
+        assert_eq!(land["mode"], "repository");
+        assert_eq!(land["repo"], "demo");
+        let tasks: Vec<_> = land["members"].as_array().unwrap().iter().collect();
+        assert_eq!(
+            (&tasks[0]["issue"], &tasks[1]["issue"]),
+            (&json!(12), &json!(13))
+        );
+        let mut run = run.restarted().await?;
+        receipt_repaired(&mut run, &members, at).await?;
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn renewal_refuses_another_receipt_for_the_same_tip() -> Result<()> {
         use super::super::queue_renew::renewal;
         let (run, members) = passed_pair().await?;

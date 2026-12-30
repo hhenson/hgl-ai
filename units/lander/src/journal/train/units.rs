@@ -234,13 +234,13 @@ impl SavedTrain {
             &stack
         } else if let Some(gate) = &train.land.gate {
             ensure!(
-                matches!(train.v, 4 | 5) && self.remaining,
+                matches!(train.v, 4 | 5 | 7) && self.remaining,
                 "invalid unit train version or suffix"
             );
             gate
         } else {
             ensure!(
-                matches!(train.v, 2 | 5)
+                matches!(train.v, 2 | 5 | 7)
                     && self.prefix.iter().all(|m| m.unit.is_none())
                     && record.unit.unit == plan::REPOSITORY
                     && record.proofs.len() == record.unit.platforms.len(),

@@ -188,16 +188,21 @@ async fn a_train_of_one_or_of_three_units_lands_by_one_v4_mark() -> Result<()> {
 }
 
 #[tokio::test]
-async fn renewal_repairs_the_receipt_of_a_v4_train_of_one() -> Result<()> {
-    let run = unit_train(1, Work::Silent).await?;
-    let (members, _) = run.lander.preview_train_gate("demo").await?;
-    assert_eq!(members.len(), 1);
-    let jobs = stated(&run.hub, GATE);
-    answer_jobs(&run, &jobs, &members[0].tree, Work::Pass).await?;
-    let at = cut_receipt(&run, &members, 4, Value::Null).await?;
-    let mut run = run.restarted().await?;
-    receipt_repaired(&mut run, &members, at).await?;
-    run.running.stop().await?;
+async fn renewal_repairs_the_receipt_of_a_unit_train_of_one() -> Result<()> {
+    for version in [4, 7] {
+        let run = unit_train(1, Work::Silent).await?;
+        if version == 7 {
+            run.fleet.scoped()?;
+        }
+        let (members, _) = run.lander.preview_train_gate("demo").await?;
+        assert_eq!(members.len(), 1);
+        let jobs = stated(&run.hub, GATE);
+        answer_jobs(&run, &jobs, &members[0].tree, Work::Pass).await?;
+        let at = cut_receipt(&run, &members, version, Value::Null).await?;
+        let mut run = run.restarted().await?;
+        receipt_repaired(&mut run, &members, at).await?;
+        run.running.stop().await?;
+    }
     Ok(())
 }
 

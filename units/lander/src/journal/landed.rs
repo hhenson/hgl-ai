@@ -343,6 +343,7 @@ mod tests {
         let mut record = Record {
             nonce: id.clone(),
             train: None,
+            scoped: None,
             ask,
             staged: Staged {
                 pr: 1_234_567,
@@ -409,6 +410,7 @@ mod tests {
         let mut record = Record {
             nonce: "n-0001".into(),
             train: None,
+            scoped: None,
             ask: LandAsk {
                 repo: "demo".into(),
                 pr: 34,

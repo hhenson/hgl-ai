@@ -322,15 +322,22 @@ async fn a_saved_train_checks_every_intervening_turn() -> Result<()> {
         Conflicting,
     }
     use Change::*;
-    for change in [
-        Others,
-        Reviewer,
-        Withdrawal,
-        Missing,
-        Malformed,
-        Conflicting,
+    for (change, scoped) in [
+        (Others, false),
+        (Others, true),
+        (Reviewer, false),
+        (Reviewer, true),
+        (Withdrawal, false),
+        (Withdrawal, true),
+        (Missing, false),
+        (Malformed, false),
+        (Conflicting, false),
     ] {
         let (run, _) = on_trains(3).await?;
+        if scoped {
+            run.fleet.scoped()?;
+        }
+        let mut label = 0;
         let base = run.fleet.on(MAIN).await?;
         pass(&run, &requests(&run)).await?;
         let result = {
@@ -342,6 +349,9 @@ async fn a_saved_train_checks_every_intervening_turn() -> Result<()> {
                 "../../../../../../contracts/bridge/evt.bridge.turn.v2.examples/ok/started.json"
             );
             let event: Value = serde_json::from_str(example)?;
+            if matches!(change, Others) {
+                label = labelled(&run, 5000, &["tooling"]).await?;
+            }
             for n in 0..200 {
                 let middle = n == 100;
                 let member = middle && matches!(change, Reviewer | Withdrawal);
@@ -404,6 +414,27 @@ async fn a_saved_train_checks_every_intervening_turn() -> Result<()> {
                 .unwrap();
             assert_eq!(turn["stream"], "EVT");
             assert!(turn["after"].as_u64().unwrap() >= last);
+            // Only turns go on to the last read. The real receiver refuses
+            // this push for the label, also with a scoped mark.
+            let issues = bounds
+                .iter()
+                .find(|b| b["subject"] == "evt.forge.issue")
+                .unwrap();
+            assert!(issues["after"].as_u64().unwrap() < label);
+            let land = &marks[0]["land"];
+            if scoped {
+                assert_eq!(
+                    (&marks[0]["v"], &land["mode"]),
+                    (&json!(7), &json!("units"))
+                );
+                assert_eq!(land["repo"], "demo");
+                let members = land["members"].as_array().unwrap().iter();
+                let tasks: Vec<_> = members.map(|m| m["issue"].as_u64().unwrap()).collect();
+                assert_eq!(tasks, [12, 13, 14]);
+            } else {
+                assert_eq!(marks[0]["v"], 4);
+                assert!(land.get("repo").is_none() && land.get("mode").is_none());
+            }
             assert_eq!(
                 last_of(&run.hub, KEY)["attempt"]["train"]["attempt"],
                 marks[0]
@@ -422,6 +453,102 @@ async fn a_saved_train_checks_every_intervening_turn() -> Result<()> {
             assert!(pushes(&run).is_empty());
             assert!(last_of(&run.hub, KEY).get("train_refusals").is_none());
         }
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+/// Forge tells of new labels on this issue or pull request. It returns the place.
+async fn labelled(run: &Run, number: u64, names: &[&str]) -> Result<u64> {
+    let mut event: Value = serde_json::from_str(include_str!(
+        "../../../../../../contracts/forge/evt.forge.issue.v1.examples/ok/labelled.json"
+    ))?;
+    event["body"]["number"] = json!(number);
+    event["body"]["names"] = json!(names);
+    event["body"]["labels"] = json!((1..=names.len()).collect::<Vec<_>>());
+    let event = Draft::new("evt.forge.issue", event["body"].take())
+        .id(format!("labelled-{number}"))
+        .about(About {
+            repo: Some("demo".into()),
+            ..Default::default()
+        });
+    Ok(run.fleet.hub("forge").publish(event).await?.place.seq)
+}
+
+/// What a scoped mark lets pass is never about a member: its task, a hold, its
+/// head, its review, its gate, its risk or the rules.
+#[tokio::test]
+async fn whatever_concerns_a_member_stops_a_scoped_train() -> Result<()> {
+    #[derive(Clone, Copy, Debug)]
+    enum News {
+        Task,
+        Hold,
+        Head,
+        Review,
+        Gate,
+        Risk,
+        Rules,
+    }
+    use News::*;
+    for news in [Task, Hold, Head, Review, Gate, Risk, Rules] {
+        let (run, _) = on_trains(3).await?;
+        run.fleet.scoped()?;
+        let base = run.fleet.on(MAIN).await?;
+        pass(&run, &requests(&run)).await?;
+        let result = {
+            let look = run.lander.exercise_train("demo");
+            tokio::pin!(look);
+            let gate = held_at(&run.hub, look.as_mut(), &format!("wrote:{KEY}"), saved).await;
+            // Again under a new ID, as of this pull request.
+            let again = |kind: &str, pr: u64| {
+                let mut event = stated(&run.hub, kind)
+                    .into_iter()
+                    .rfind(|m| m.env.about.as_ref().and_then(|a| a.pr) == Some(pr))
+                    .expect("an event of the member");
+                event.env.id = format!("late-{pr}");
+                event
+            };
+            let touch = async |who: &str, key: &str| -> Result<()> {
+                let hub = run.fleet.hub(who);
+                let doc = hub.doc_get(key).await?.unwrap();
+                hub.doc_update(key, doc.value, doc.revision).await?;
+                Ok(())
+            };
+            let late = match news {
+                Task => {
+                    labelled(&run, 13, &["tooling"]).await?;
+                    None
+                }
+                Hold => {
+                    labelled(&run, 35, &["hold"]).await?;
+                    None
+                }
+                Head => {
+                    let mut event = again("evt.forge.pr", 35);
+                    event.env.about.as_mut().unwrap().head = Some("c".repeat(40));
+                    Some(event)
+                }
+                Review => Some(again("evt.forge.review", 35)),
+                Gate => Some(again("evt.tester.verdict", 36)),
+                Risk => {
+                    touch("forge", "doc.forge.risk.demo.35").await?;
+                    None
+                }
+                Rules => {
+                    touch("rules", "doc.rules.rules").await?;
+                    None
+                }
+            };
+            if let Some(event) = late {
+                let hub = run.fleet.hub(&event.env.sender);
+                hub.publish(jetstream::draft(&event)).await?;
+            }
+            gate.open();
+            look.await
+        };
+        assert!(result.is_err(), "{news:?}");
+        nothing_landed(&run, &base).await?;
+        assert!(pushes(&run).is_empty(), "{news:?}");
         run.running.stop().await?;
     }
     Ok(())

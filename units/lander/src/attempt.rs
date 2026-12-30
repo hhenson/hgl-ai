@@ -1,6 +1,6 @@
 //! What the lander and the forge's receiver say to each other (#2962):
 //! `landing-attempt.v1`, `landing-attempt.v2`, `landing-attempt.v4`, `landing-attempt.v5`,
-//! `receiver-question.v1`, `receiver-answer.v1`, `receiver-refusal.v1` and
+//! `landing-attempt.v6`, `landing-attempt.v7`, `receiver-question.v1`, `receiver-answer.v1`, `receiver-refusal.v1` and
 //! `receiver-refusal.v2`. A field that is not known here is ignored.
 use crate::schema;
 use anyhow::{Context, Result, ensure};
@@ -10,7 +10,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 mod flow;
+mod scoped;
 mod train;
+pub(crate) use scoped::Mode;
 pub(crate) use train::{Batch, Bounds, GatePass, Mark, Member, Train};
 
 /// The first line of every mark commit, before the attempt.
@@ -32,6 +34,11 @@ pub struct Attempt {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Land {
+    /// The destination and the task, of v6 alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u64>,
     pub pr: u64,
     pub base: String,
     pub head: String,
@@ -81,18 +88,26 @@ impl Attempt {
 
     /// The message of the mark commit.
     pub fn message(&self) -> Result<String> {
+        let contract = match self.v {
+            VERSION => "landing-attempt.v1",
+            scoped::SINGLE => "landing-attempt.v6",
+            v => anyhow::bail!("no single landing has version {v}"),
+        };
         let stated = serde_json::to_value(self)?;
         ensure!(
-            schema::accepts("landing-attempt.v1", &stated),
-            "the attempt breaks landing-attempt.v1"
+            schema::accepts(contract, &stated),
+            "the attempt breaks {contract}"
         );
+        if self.v == scoped::SINGLE {
+            self.check_scope()?;
+        }
         Ok(format!("{TITLE}\n\n{stated}\n"))
     }
 
     pub fn of_message(text: &str) -> Result<Self> {
         match Mark::read(text)? {
             Mark::Single(attempt) => Ok(attempt),
-            Mark::Train(_) => anyhow::bail!("expected a v1 mark"),
+            Mark::Train(_) => anyhow::bail!("expected the mark of a single landing"),
         }
     }
 }

@@ -452,6 +452,10 @@ pub struct Record {
     /// attempt owns every earlier entry until settlement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     train: Option<Box<SavedTrain>>,
+    /// The whole mark of a scoped single landing, saved right before its push.
+    /// Without it nothing scoped was pushed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scoped: Option<Box<Attempt>>,
     /// Of an override. Then `unit`, `proofs` and `review` state nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     over: Option<Over>,
@@ -598,9 +602,43 @@ impl Record {
         if let Some(train) = &self.train {
             train.validate(self)?;
         }
+        if let Some(mark) = &self.scoped {
+            self.validate_scoped(mark)?;
+        }
         self.events()?;
         Ok(())
     }
+
+    fn validate_scoped(&self, mark: &Attempt) -> Result<()> {
+        mark.message()?;
+        let (a, s) = (&self.ask, &self.staged);
+        ensure!(
+            self.train.is_none()
+                && self.over.is_none()
+                && mark.receiver == self.primary
+                && mark.nonce == self.nonce
+                && self.proofs.iter().all(|p| p.main.is_none())
+                && mark.land.as_ref().is_some_and(|land| {
+                    land.repo.as_ref() == Some(&a.repo)
+                        && land.issue == Some(a.task())
+                        && land.pr == a.pr
+                        && land.base == s.main
+                        && land.head == s.head
+                }),
+            "saved mark differs from its landing record"
+        );
+        Ok(())
+    }
+}
+
+/// Whether the receiver takes `landing-attempt.v6` for this landing: only for a
+/// repository with one gate, passed on the main that the change lands on. The
+/// others keep v1, which refuses more and never less.
+fn takes_scope(gate: &Gate<'_>, proofs: &[Proved]) -> bool {
+    gate.write_scoped
+        && gate.rows.is_some_and(crate::plan::whole)
+        && !proofs.is_empty()
+        && proofs.iter().all(|p| p.main.is_none())
 }
 
 mod gate;
@@ -3017,6 +3055,9 @@ impl Journal {
                 if let Some(train) = &mut record.train {
                     train.aside = Some(by.into());
                 }
+                // The operator's word stands in for the mark, which this primary
+                // need not have.
+                record.scoped = None;
                 (record.primary, record.mark) = (named.receiver.clone(), mark);
                 record.state = State::Landed;
                 if record.train.is_some() {
@@ -3302,7 +3343,7 @@ impl Journal {
         );
         let before = decision.before(self.hub.as_ref()).await?;
         self.unspent(&staged, &mark, &primary)?;
-        let record = Record {
+        let mut record = Record {
             ask: active,
             staged,
             primary,
@@ -3310,6 +3351,7 @@ impl Journal {
             nonce: hub::new_id(),
             review: decision.review.clone(),
             train: None,
+            scoped: None,
             unit: decision.changed()?.clone(),
             proofs: decision.proofs(),
             read: decision.read.clone(),
@@ -3346,6 +3388,8 @@ impl Journal {
         // each place again under its locks.
         current.unchanged(hub.as_ref()).await?;
         let land = Land {
+            repo: None,
+            issue: None,
             pr: record.staged.pr,
             base: record.staged.main.clone(),
             head: record.staged.head.clone(),
@@ -3353,7 +3397,18 @@ impl Journal {
             by: By::Rules,
             evidence: Some(current.evidence(asked, before, read())),
         };
-        let attempt = Attempt::new(&record.primary, &record.nonce, Some(land));
+        let attempt = if takes_scope(gate, &record.proofs) {
+            let task = record.ask.task();
+            let mark =
+                Attempt::scoped(&record.primary, &record.nonce, land, &record.ask.repo, task);
+            record.scoped = Some(Box::new(mark.clone()));
+            self.save_mark(&record).await?;
+            // The save took time after the last read of the documents.
+            current.unchanged(hub.as_ref()).await?;
+            mark
+        } else {
+            Attempt::new(&record.primary, &record.nonce, Some(land))
+        };
         let next = remote.mark(&record.mark, &attempt).await?;
         let holds = (gate.hold_labels)();
         let now = hub.clock().now();
@@ -3362,6 +3417,16 @@ impl Journal {
         // not show it yet.
         ensure!(!(gate.news)(), "news of the change during the last checks");
         self.push(remote, &record, &next).await
+    }
+
+    /// Recovery compares the entire accepted mark. Save the exact one under
+    /// the lease before the only possible push of it.
+    async fn save_mark(&mut self, record: &Record) -> Result<()> {
+        record.validate(&self.repo)?;
+        let mut kept = self.kept.clone();
+        kept.attempt = Some(record.clone());
+        self.save(kept).await?;
+        self.refresh().await
     }
 
     /// Whether another attempt can follow the last one on this primary. One that is
@@ -3439,6 +3504,7 @@ impl Journal {
             },
             over: Some(over),
             train: None,
+            scoped: None,
             state: State::Dispatched,
         };
         record.validate(&self.repo)?;
@@ -3449,6 +3515,8 @@ impl Journal {
         let next = async {
             remote.ready(&record.staged, &record.mark).await?;
             let land = Land {
+                repo: None,
+                issue: None,
                 pr: record.staged.pr,
                 base: record.staged.main.clone(),
                 head: record.staged.head.clone(),
