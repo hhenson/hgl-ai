@@ -2,6 +2,7 @@
 use anyhow::{Result, bail};
 use hgl_ai_kit::{Draft, Hub, UtcClock, command, hub, hub::nats::NatsHub, settings};
 use hgl_ai_lander::{
+    history::History,
     journal::Journal,
     overrides,
     queue::{PendingLandAsk, read_pending},
@@ -25,6 +26,7 @@ struct PendingFilter {
 
 enum Action {
     Serve,
+    UpgradeDecisions,
     Override(Box<Draft>),
     Pending(PendingFilter),
     Status(Option<String>),
@@ -162,6 +164,9 @@ impl command::Command for Land {
         let serve = args == ["serve"] || (args.is_empty() && !front && ctx.request.is_none());
         let action = match args {
             _ if serve => Action::Serve,
+            [cmd] if cmd == "upgrade-decisions" && ctx.request.is_none() => {
+                Action::UpgradeDecisions
+            }
             [cmd, args @ ..] if cmd == "override" => {
                 if args.is_empty() && ctx.request.is_none() {
                     return Ok(command::Done::new(
@@ -191,7 +196,7 @@ impl command::Command for Land {
                 let filter = PendingFilter::parse(args).map_err(wrap)?;
                 Action::Pending(filter)
             }
-            _ => bail!("expected land pending, status, override or serve"),
+            _ => bail!("expected land pending, status, override, upgrade-decisions or serve"),
         };
         let cfg: Settings = settings::load_from(&ctx.host_file()?, self.unit())?;
         let (figures, bad) = Figures::of_command(cfg.figures);
@@ -214,6 +219,13 @@ impl command::Command for Land {
                         let lander = Lander::open(Arc::new(hub), Box::new(Hosts), live).await?;
                         lander.run(self.version()).await?;
                         Ok(command::Done::new(serde_json::Value::Null, ""))
+                    }
+                    Action::UpgradeDecisions => {
+                        History::upgrade_decisions(Arc::new(hub), &figures).await?;
+                        Ok(command::Done::new(
+                            serde_json::json!({"writer_decisions": true}),
+                            "Writer decisions are up to date.",
+                        ))
                     }
                     Action::Override(draft) => {
                         let wait = seconds(figures.override_request_seconds);
@@ -314,6 +326,7 @@ mod tests {
             &["pending", "demo", "--host-file", none],
             &["pending", "--repo", "demo", "--host-file", none],
             &["pending", "--overdue", "--limit=1", "--host-file", none],
+            &["upgrade-decisions", "--host-file", none],
             &["serve", "--host-file", none],
             &["other"],
         ] {
@@ -326,7 +339,7 @@ mod tests {
             assert_eq!((code, out.as_str()), (1, ""), "{args:?}");
             assert_eq!(
                 err,
-                "lander: expected land pending, status, override or serve\n"
+                "lander: expected land pending, status, override, upgrade-decisions or serve\n"
             );
         }
     }

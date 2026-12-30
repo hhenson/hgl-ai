@@ -1,6 +1,66 @@
 use super::*;
 use hgl_ai_kit::hub::memory::MemoryHub;
 
+#[tokio::test(start_paused = true)]
+async fn health_answers_while_the_watch_reads_retained_decisions() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let own = Arc::new(hub.connect("lander"));
+    let figures = Figures::default();
+    let mut history = History::open(own.clone(), &figures).await?;
+    let place = hub
+        .connect("forge")
+        .publish(Draft::new("evt.forge.comment", json!({})))
+        .await?
+        .place;
+    history
+        .take(&own.read_at(&place).await?.unwrap(), &figures)
+        .await?;
+    let mut saved = own.doc_get("doc.lander.evidence").await?.unwrap();
+    saved
+        .value
+        .as_object_mut()
+        .unwrap()
+        .remove("writer_decisions");
+    own.doc_update(&saved.name, saved.value, saved.revision)
+        .await?;
+
+    let file = tempfile::NamedTempFile::new()?;
+    std::fs::write(
+        file.path(),
+        "[lander]\nlanding='landing.toml'\nfull_name='Acme/{repo}'\n\
+        hub={url='nats://hub',credential='seed'}\n\
+        forge={url='https://forge/{repo}.git'}\nmirror={url='https://second/{repo}.git'}\n",
+    )?;
+    // Let open confirm EVT, then fail the first recovery read.
+    hub.cut("stream:EVT", 1);
+    let lander = Lander::open(own.clone(), Box::new(Hosts), Live::open(file.path())?).await?;
+    assert!(lander.evidence_health.borrow().pending);
+    let ctx = Ctx {
+        unit: "lander".into(),
+        hub: own,
+    };
+    let front = Front(lander.clone());
+    let pause = Arc::new(tokio::sync::Barrier::new(2));
+    let watch = history::READS_AFTER.scope((Default::default(), pause.clone()), lander.watch_evt());
+    let check = async {
+        pause.wait().await;
+        assert!(lander.history.try_lock().is_err());
+        let pending = |checks: Vec<Check>| {
+            checks
+                .iter()
+                .any(|c| c.line().contains("writer decision recovery deferred"))
+        };
+        assert!(pending(front.checks(&ctx).await));
+        pause.wait().await;
+        assert!(!lander.history.lock().await.recovery_pending());
+        assert!(!pending(front.checks(&ctx).await));
+    };
+    tokio::select! {
+        result = watch => panic!("watch ended: {result:?}"),
+        () = check => Ok(()),
+    }
+}
+
 #[test]
 fn a_refused_push_has_its_own_retry_delay() {
     let mut lane = Lane::new("demo".into());
