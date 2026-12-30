@@ -32,8 +32,20 @@ Deploy State (#7003) and Notifier (#7004) with v4 support before setting
 `stall_limits.reader_stopped` in `doc.rules.v2`. That setting enables the check.
 Owner notifications also require a matching Notifier urgent rule.
 
-Watcher checks the standard EVT durables of units listed as installed in
-`doc.deploy.host.*`. A backlog starts aging on the first watch scan that sees it.
+In the Watcher host file, list the expected placements by host and unit. Each
+value is the service's hub identity.
+
+```toml
+[watcher.placements.host-a]
+state = "state"
+builder = "builder.host-a"
+```
+
+Watcher checks the standard EVT durable for each listed service whose deployment
+report records it as installed. Update the placements and restart Watcher when
+retiring a host or service. A backlog starts aging on the first scan that sees it.
+If a report or reader observation is unavailable, Watcher keeps that reader's
+previous wait and continues the other checks.
 Advancing the acknowledgement floor, draining the backlog, or recreating the durable
 ends that wait. A stall reports the service, the current count of unsettled events,
 and when the wait was first observed.

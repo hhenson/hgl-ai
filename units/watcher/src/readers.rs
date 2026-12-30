@@ -10,11 +10,27 @@ use hgl_ai_kit::{Hub, HubError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::service::read_prefixed;
+use crate::schema;
 use crate::stall::{Stall, limit_secs};
 
 pub(crate) const DEPLOY_PREFIX: &str = "doc.deploy.host.";
-pub type Observations = BTreeMap<String, ReaderState>;
+/// Expected placements, keyed by host, then unit, with the hub identity as the value.
+pub type Placements = BTreeMap<String, BTreeMap<String, String>>;
+
+#[derive(Debug, Default)]
+pub struct Observations {
+    states: BTreeMap<String, (String, ReaderState)>,
+    unknown: BTreeSet<String>,
+}
+
+impl Observations {
+    pub(crate) fn reconciles(&self, key: &str) -> bool {
+        !key.strip_prefix("reader_stopped:EVT:")
+            .and_then(|tail| tail.split_once(':'))
+            .is_some_and(|(reader, _)| self.unknown.contains(reader))
+    }
+}
+
 pub type Waits = BTreeMap<String, Wait>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,27 +40,44 @@ pub struct Wait {
     since: DateTime<Utc>,
 }
 
-pub(crate) async fn read(hub: &dyn Hub) -> Result<Observations, HubError> {
-    let hosts = read_prefixed(hub, DEPLOY_PREFIX, "doc.deploy.host.v1").await?;
-    let mut expected = BTreeSet::new();
-    for host in &hosts {
-        if let Some(units) = host["units"].as_object() {
-            expected.extend(
-                units
-                    .iter()
-                    .filter_map(|(service, record)| record["installed"].as_str().map(|_| service)),
-            );
+pub(crate) async fn read(hub: &dyn Hub, placements: &Placements) -> Observations {
+    let mut observed = Observations::default();
+    let mut installed = BTreeMap::new();
+    for (host, units) in placements {
+        let key = format!("{DEPLOY_PREFIX}{host}");
+        let units_on_host = match hub.doc_get(&key).await {
+            Ok(Some(doc)) if schema::accepts("doc.deploy.host.v1", &doc.value) => doc.value,
+            result => {
+                tracing::warn!(%key, error = ?result.err(), "deployment report unavailable or invalid");
+                observed.unknown.extend(
+                    units
+                        .iter()
+                        .map(|(unit, identity)| consumer_name(identity, unit)),
+                );
+                continue;
+            }
+        };
+        for (unit, identity) in units {
+            if units_on_host["units"][unit]["installed"].is_string() {
+                installed.insert(consumer_name(identity, unit), (unit, identity));
+            }
         }
     }
-
-    let mut observations = Observations::new();
-    for service in expected {
-        // Service::consume uses the unit name as its durable name.
-        if let Some(state) = hub.reader_state(service, service, EVENTS).await? {
-            observations.insert(service.clone(), state);
+    for (reader, (unit, identity)) in installed {
+        match hub.reader_state(identity, unit, EVENTS).await {
+            Ok(state) => {
+                observed.unknown.remove(&reader);
+                if let Some(state) = state {
+                    observed.states.insert(reader, (unit.clone(), state));
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%reader, %error, "event reader observation failed");
+                observed.unknown.insert(reader);
+            }
         }
     }
-    Ok(observations)
+    observed
 }
 
 pub(crate) fn evaluate(
@@ -57,16 +90,26 @@ pub(crate) fn evaluate(
         waits.clear();
         return Vec::new();
     };
-    waits.retain(|service, _| observations.get(service).is_some_and(|r| r.waiting > 0));
+    waits.retain(|reader, _| {
+        observations.unknown.contains(reader)
+            || observations
+                .states
+                .get(reader)
+                .is_some_and(|(_, r)| r.waiting > 0)
+    });
 
     let mut stalls = Vec::new();
-    for (service, state) in observations.iter().filter(|(_, r)| r.waiting > 0) {
+    for (reader, (service, state)) in observations
+        .states
+        .iter()
+        .filter(|(_, (_, r))| r.waiting > 0)
+    {
         let next = Wait {
             created: state.created,
             settled: state.settled,
             since: now,
         };
-        let wait = waits.entry(service.clone()).or_insert_with(|| next.clone());
+        let wait = waits.entry(reader.clone()).or_insert_with(|| next.clone());
         if wait.created != next.created || wait.settled != next.settled {
             *wait = next;
         }
@@ -75,7 +118,6 @@ pub(crate) fn evaluate(
         }
 
         let since = utc_stamp(wait.since);
-        let reader = consumer_name(service, service);
         let waiting = state.waiting;
         stalls.push(Stall::simple(
             format!(
@@ -103,86 +145,143 @@ pub(crate) fn evaluate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ledger::{self, Ledger};
-    use futures::StreamExt;
+    use crate::{ledger, ledger::Ledger, service};
     use hgl_ai_kit::clock::parse_stamp;
     use hgl_ai_kit::hub::memory::MemoryHub;
-    use hgl_ai_kit::{Clock, Draft};
+    use hgl_ai_kit::{Clock, Draft, Handled};
+    use std::sync::Arc;
 
     #[tokio::test]
-    async fn installed_services_are_observed_even_without_a_running_service() {
+    async fn ticks_report_expected_host_readers_once_despite_observation_errors() {
         let (bus, clock) = MemoryHub::scripted();
         clock.set(parse_stamp("20261229T022200Z").unwrap());
-        let watcher = bus.connect("watcher");
+        let watcher = Arc::new(bus.connect("watcher"));
+        let scheduler = bus.connect("scheduler");
+        let deploy = bus.connect("deploy");
         let filters = ["evt.watcher.stall".to_owned()];
-        for service in ["state", "notifier"] {
+        for host in ["host-a", "host-b", "retired"] {
             let reader = bus
-                .connect(service)
-                .consume(service, &filters)
+                .connect(&format!("builder.{host}"))
+                .consume("builder", &filters)
                 .await
                 .unwrap();
             drop(reader);
+            deploy
+                .doc_create(
+                    &format!("doc.deploy.host.{host}"),
+                    json!({
+                        "running_version": "1",
+                        "updated_at": "20261229T022200Z",
+                        "units": { "builder": {
+                            "installed": "a".repeat(40),
+                            "last_round": "20261229T022200Z",
+                            "state": "idle",
+                            "failed": {},
+                            "seconds": {},
+                            "since_us": 0
+                        } }
+                    }),
+                )
+                .await
+                .unwrap();
         }
-        watcher
-            .publish(
-                Draft::new("evt.watcher.stall", json!({}))
-                    .v(2)
-                    .id("backlog"),
+        bus.connect("rules")
+            .doc_create(
+                "doc.rules.rules",
+                json!({"stall_limits": {"reader_stopped": "3m"}}),
             )
             .await
             .unwrap();
-        let installed = json!({
-            "running_version": "1",
-            "updated_at": "20261229T022200Z",
-            "units": { "state": {
-                "installed": "a".repeat(40),
-                "last_round": "20261229T022200Z",
-                "state": "idle",
-                "failed": {},
-                "seconds": {},
-                "since_us": 0
-            } }
-        });
-        bus.connect("deploy")
-            .doc_create("doc.deploy.host.host-a", installed)
+        let placements = ["host-a", "host-b"]
+            .into_iter()
+            .map(|host| {
+                (
+                    host.to_owned(),
+                    BTreeMap::from([("builder".into(), format!("builder.{host}"))]),
+                )
+            })
+            .collect();
+        let mut running = service::start_with_placements(watcher.clone(), placements)
             .await
             .unwrap();
-
-        let observed = read(&watcher).await.unwrap();
-        assert_eq!(observed.len(), 1);
-        assert_eq!(observed["state"].waiting, 1);
-        let retired = watcher
-            .reader_state("notifier", "notifier", EVENTS)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(retired.waiting, 1);
-
-        let mut events = bus
-            .connect("state")
-            .consume("check", &filters)
-            .await
-            .unwrap();
-        let delivery = events.next().await.unwrap().unwrap();
-        assert_eq!(delivery.message.as_ref().unwrap().env.id, "backlog");
-        delivery.ack().await.unwrap();
-
-        let (mut ledger, revision) = ledger::load(&watcher).await.unwrap();
-        let limit = Some(TimeDelta::minutes(3));
-        assert!(evaluate(&observed, &mut ledger.readers, limit, clock.now()).is_empty());
-        clock.advance(TimeDelta::minutes(3));
-        let stalls = evaluate(&observed, &mut ledger.readers, limit, clock.now());
-        assert_eq!(
-            ledger::publish_stalls(&watcher, &mut ledger, revision, &stalls, clock.now(), true)
+        for n in 1..=4 {
+            match n {
+                2 => clock.advance(TimeDelta::seconds(179)),
+                3 | 4 => clock.advance(TimeDelta::seconds(1)),
+                _ => (),
+            }
+            if n <= 2 {
+                watcher
+                    .publish(Draft::new("evt.watcher.stall", json!({})).id(format!("backlog-{n}")))
+                    .await
+                    .unwrap();
+            }
+            if n == 2 || n == 4 {
+                bus.cut("reader:EVT/builder+host-a~builder", 0);
+            }
+            if n == 4 {
+                let key = "doc.deploy.host.host-b";
+                let previous = deploy.doc_get(key).await.unwrap().unwrap();
+                deploy
+                    .doc_update(key, json!({}), previous.revision)
+                    .await
+                    .unwrap();
+            }
+            let id = format!("reader-tick-{n}");
+            scheduler
+                .publish(
+                    Draft::new(
+                        service::TICK_KIND,
+                        json!({
+                            "schedule": "watch",
+                            "seq": n,
+                            "due": utc_stamp(clock.now()),
+                            "not_after": utc_stamp(clock.now() + TimeDelta::minutes(5)),
+                        }),
+                    )
+                    .id(&id),
+                )
                 .await
-                .unwrap(),
-            1
-        );
-        let delivery = events.next().await.unwrap().unwrap();
-        let message = delivery.message.as_ref().unwrap();
-        assert_eq!(message.env.v, 4);
-        assert_eq!(message.body["service"], "state");
-        delivery.ack().await.unwrap();
+                .unwrap();
+            let snapshot = running
+                .wait(|s| s.stuck.is_some() || s.handled.iter().any(|(_, done, _)| *done == id))
+                .await;
+            assert!(
+                snapshot
+                    .handled
+                    .iter()
+                    .any(|(_, done, result)| *done == id && *result == Handled::Done)
+            );
+            let events: Vec<_> = bus
+                .stored()
+                .iter()
+                .filter(|m| m.subject == "evt.watcher.stall")
+                .map(|m| m.decode().unwrap())
+                .filter(|m| m.env.v == 4)
+                .collect();
+            if n < 3 {
+                assert!(events.is_empty());
+            } else {
+                assert_eq!(events.len(), 2);
+                assert!(
+                    events
+                        .iter()
+                        .all(|m| m.body["waiting"] == 2 && m.body["since"] == "20261229T022200Z")
+                );
+                let names: BTreeSet<_> = events
+                    .iter()
+                    .map(|m| m.body["reader"].as_str().unwrap())
+                    .collect();
+                assert_eq!(
+                    names,
+                    BTreeSet::from(["builder+host-a~builder", "builder+host-b~builder"])
+                );
+            }
+            let (saved, _) = ledger::load(watcher.as_ref()).await.unwrap();
+            assert_eq!(saved.readers.len(), 2);
+            assert_eq!(saved.active.len(), if n < 3 { 0 } else { 2 });
+        }
+        running.stop().await.unwrap();
     }
 
     #[test]
@@ -191,16 +290,20 @@ mod tests {
         let at = |secs| start + TimeDelta::seconds(secs);
         let limit = Some(TimeDelta::minutes(3));
         let mut ledger = Ledger::default();
-        let mut observed = Observations::from([(
-            "state".into(),
-            ReaderState {
-                created: at(-60),
-                settled: 42,
-                waiting: 11,
-            },
-        )]);
+        let mut observed = Observations::default();
+        observed.states.insert(
+            "state~state".into(),
+            (
+                "state".into(),
+                ReaderState {
+                    created: at(-60),
+                    settled: 42,
+                    waiting: 11,
+                },
+            ),
+        );
         assert!(evaluate(&observed, &mut ledger.readers, limit, start).is_empty());
-        observed.get_mut("state").unwrap().waiting = 12;
+        observed.states.get_mut("state~state").unwrap().1.waiting = 12;
         assert!(evaluate(&observed, &mut ledger.readers, limit, at(179)).is_empty());
         let stalls = evaluate(&observed, &mut ledger.readers, limit, at(180));
         assert_eq!(stalls.len(), 1);
@@ -214,20 +317,20 @@ mod tests {
         let stalls = evaluate(&observed, &mut ledger.readers, limit, at(181));
         assert!(!ledger.reconcile(&stalls, at(181)));
 
-        observed.get_mut("state").unwrap().settled += 1;
+        observed.states.get_mut("state~state").unwrap().1.settled += 1;
         let stalls = evaluate(&observed, &mut ledger.readers, limit, at(182));
         assert!(stalls.is_empty());
         assert!(ledger.reconcile(&stalls, at(182)));
 
-        observed.get_mut("state").unwrap().created = at(362);
+        observed.states.get_mut("state~state").unwrap().1.created = at(362);
         assert!(evaluate(&observed, &mut ledger.readers, limit, at(362)).is_empty());
-        observed.get_mut("state").unwrap().waiting = 0;
+        observed.states.get_mut("state~state").unwrap().1.waiting = 0;
         assert!(evaluate(&observed, &mut ledger.readers, limit, at(542)).is_empty());
         assert!(ledger.readers.is_empty());
 
-        observed.get_mut("state").unwrap().waiting = 1;
+        observed.states.get_mut("state~state").unwrap().1.waiting = 1;
         assert!(evaluate(&observed, &mut ledger.readers, limit, at(543)).is_empty());
-        observed.clear();
+        observed.states.clear();
         assert!(evaluate(&observed, &mut ledger.readers, limit, at(723)).is_empty());
         assert!(ledger.readers.is_empty());
     }

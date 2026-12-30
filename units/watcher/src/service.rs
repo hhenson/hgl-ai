@@ -17,7 +17,7 @@ use crate::disk::{self, HostTree};
 use crate::fleet_health::{self, HealthLimits};
 use crate::heartbeat::{self, Deadline, HEARTBEAT_KEY};
 use crate::ledger::{self, Ledger};
-use crate::readers::{self, Observations};
+use crate::readers::{self, Observations, Placements};
 use crate::rules::{RULES_KEY, Rules};
 use crate::schema;
 use crate::stall::Stall;
@@ -52,7 +52,7 @@ impl Picture {
 }
 
 /// Read every consumed document from `hub`. Fails on hub errors or missing/invalid rules.
-pub async fn read_picture(hub: &dyn Hub) -> Result<Picture, HubError> {
+async fn read_picture(hub: &dyn Hub, placements: &Placements) -> Result<Picture, HubError> {
     let rules_doc = hub
         .doc_get(RULES_KEY)
         .await?
@@ -65,9 +65,9 @@ pub async fn read_picture(hub: &dyn Hub) -> Result<Picture, HubError> {
     let prs = read_prefixed(hub, PR_PREFIX, "doc.state.pr.v1").await?;
     let forge_unit = ledger::read_unit_doc(hub, "forge").await?;
     let readers = if rules.limits().reader_stopped.is_some() {
-        readers::read(hub).await?
+        readers::read(hub, placements).await
     } else {
-        Observations::new()
+        Observations::default()
     };
     Ok(Picture {
         readers,
@@ -81,7 +81,7 @@ pub async fn read_picture(hub: &dyn Hub) -> Result<Picture, HubError> {
     })
 }
 
-pub(crate) async fn read_prefixed(
+async fn read_prefixed(
     hub: &dyn Hub,
     prefix: &str,
     contract_id: &str,
@@ -191,8 +191,15 @@ pub fn evaluate_picture(picture: &Picture, ledger: &mut Ledger, now: DateTime<Ut
 
 /// Read-only evaluation for `hgl-ai watcher check`: publishes nothing and writes no ledger.
 pub async fn check_once(hub: &dyn Hub) -> Result<(Vec<Stall>, Picture), HubError> {
+    check_once_with_placements(hub, &Placements::new()).await
+}
+
+pub async fn check_once_with_placements(
+    hub: &dyn Hub,
+    placements: &Placements,
+) -> Result<(Vec<Stall>, Picture), HubError> {
     let now = hub.clock().now();
-    let picture = read_picture(hub).await?;
+    let picture = read_picture(hub, placements).await?;
     let (mut ledger, _) = ledger::load(hub).await?;
     let stalls = evaluate_picture(&picture, &mut ledger, now);
     Ok((stalls, picture))
@@ -235,6 +242,7 @@ pub async fn read_doc(hub: Arc<dyn Hub>, name: String) -> Result<(), String> {
 
 /// The watcher [`Unit`] implementation.
 struct Watcher {
+    placements: Placements,
     /// Held for each round on the ledger: a tick's, and the deadline's.
     round: Arc<tokio::sync::Mutex<()>>,
     _deadline: Deadline,
@@ -264,7 +272,7 @@ impl Watcher {
             }
             return Ok(());
         }
-        let picture = read_picture(hub).await?;
+        let picture = read_picture(hub, &self.placements).await?;
         let before_meta = (
             ledger.first_seen.clone(),
             ledger.idle.clone(),
@@ -275,8 +283,16 @@ impl Watcher {
             || ledger.idle != before_meta.1
             || ledger.readers != before_meta.2;
         let force_save = meta_changed || state_changed;
-        let _ =
-            ledger::publish_stalls(hub, &mut ledger, revision, &stalls, now, force_save).await?;
+        ledger::publish_scoped(
+            hub,
+            &mut ledger,
+            revision,
+            &stalls,
+            now,
+            force_save,
+            |key| picture.readers.reconciles(key),
+        )
+        .await?;
         Ok(())
     }
 }
@@ -341,8 +357,16 @@ impl Unit for Watcher {
 
 /// Start the watcher service on `hub`.
 pub async fn start(hub: Arc<dyn Hub>) -> hgl_ai_kit::hub::Result<Running> {
+    start_with_placements(hub, Placements::new()).await
+}
+
+pub async fn start_with_placements(
+    hub: Arc<dyn Hub>,
+    placements: Placements,
+) -> hgl_ai_kit::hub::Result<Running> {
     let round = Arc::new(tokio::sync::Mutex::new(()));
     let watcher = Watcher {
+        placements,
         _deadline: heartbeat::keep(hub.clone(), round.clone()),
         round,
     };
