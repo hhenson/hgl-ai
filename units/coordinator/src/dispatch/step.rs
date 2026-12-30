@@ -853,6 +853,7 @@ impl Handling<'_> {
                 head: head.into(),
                 commit: commit.into(),
                 asked,
+                published: false,
             });
             let trigger = hub.events_tail().await?.seq;
             review.refresh(&task, trigger, None, &rules, &self.landing);

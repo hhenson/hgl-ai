@@ -58,11 +58,13 @@ pub(crate) struct WriterAside {
     pub head: String,
     pub commit: String,
     pub asked: crate::events::AskedBy,
+    #[serde(default)]
+    pub published: bool,
 }
 
 impl WriterAside {
     pub fn decision(&self, task: &Task) -> Draft {
-        let mut body = json!({"trigger":0,"action":"park","state":"applied","to":null,
+        let mut body = json!({"trigger":0,"action":"superseded","state":"applied","to":null,
             "candidates":[],"detached_writer_head":self.commit,
             "reason":format!("set aside detached writer line at {}; the operator: {}",
                 self.commit, self.asked.reason)});
