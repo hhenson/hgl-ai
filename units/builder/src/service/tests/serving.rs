@@ -1892,22 +1892,26 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
         let _ = started.send(());
         let _ = futures::executor::block_on(read_finish);
     }));
-    // Store all requests and arm their actual inboxes before Builder starts consuming.
-    let pieces: Vec<_> = (0..16).map(hold_piece).collect();
+    let first_piece = hold_piece(0);
     let examples = hosts::examples::Examples::new();
     let service = serve_artifact_fixture(&site, site.h.clone(), &examples).await;
-    let all_replies_held = async {
-        for (_, gate, _) in &pieces {
-            gate.reached().await;
-        }
-    };
     tokio::select! {
         result = read_started => result.unwrap(),
-        () = all_replies_held => panic!("all replies reached the hub before the read barrier"),
+        () = first_piece.1.reached() => {
+            // A refusal reaches the inbox without ever entering the file read.
+            first_piece.1.open();
+            match first_piece.2.await {
+                Ok(Answer::Reply(reply)) => panic!("reply before the read barrier: {}", reply.body),
+                answer => panic!("artifact request ended before the read barrier: {answer:?}"),
+            }
+        }
     }
     eprintln!("artifact read entered the blocking worker");
     log().await;
     finish.send(()).unwrap();
+    // Each request is stored and its gate armed in one poll of this task.
+    let mut pieces = vec![first_piece];
+    pieces.extend((1..16).map(hold_piece));
     for (_, gate, _) in &pieces {
         gate.reached().await;
     }
