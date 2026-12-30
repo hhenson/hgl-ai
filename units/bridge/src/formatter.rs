@@ -1,5 +1,5 @@
 //! Check the formatter that roles would select, using the bridge login's PATH.
-use kit::Check;
+use crate::kit::Check;
 use std::{ffi::OsStr, path::Path, process::Stdio, time::Duration};
 use tokio::process::Command;
 
