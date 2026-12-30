@@ -875,6 +875,9 @@ async fn execute(
         _ if control.ended().is_some() => Err(anyhow::anyhow!("ended before the run")),
         Ok(made) => run_held(env, j, &made, (&runs, idle), out, control).await,
         Err(e) => {
+            if let Some(head) = j.resume_head() {
+                anyhow::bail!("tree make for resume commit {head}: {e}");
+            }
             let why = e.to_string();
             let way = match e.downcast_ref::<launch::Refusal>().map(|r| r.code.as_str()) {
                 Some("removed") => way::removed(j),
@@ -960,6 +963,15 @@ async fn run_held(
     ck.trees.git.under(control.stop.clone());
     if let Some(review) = &j.review {
         return review_turn(env, j, review, &ck, idle, out, control).await;
+    }
+    if let Some(head) = j.resume_head() {
+        let actual = ck.trees.head().map_err(|e| {
+            anyhow::anyhow!("cannot verify checkout for resume commit {head}: {e}")
+        })?;
+        ensure!(
+            actual == head,
+            "expected resume commit {head} at checkout HEAD, found {actual}"
+        );
     }
     let mut draft = record::Draft::new(j);
     let mut result = json!({"outcome":"clean","messages":[]});

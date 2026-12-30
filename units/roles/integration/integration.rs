@@ -214,6 +214,10 @@ tree)
         cat make-answer; exit 1
     elif [ -f task-main ]; then
         tree/program "$@" >made || { cat made; exit 1; }
+        if [ -f resume-checkout ]; then
+            git -C work/demo-12/src fetch -q origin "$(cat resume-checkout)"
+            git -C work/demo-12/src reset -q --hard FETCH_HEAD
+        fi
         if [ -f detached ]; then
             cat detached
         else
@@ -740,6 +744,75 @@ fn assert_writer(r: &Value, j: &Value, start: &str) {
     assert_eq!(r["record"]["can_write"], true);
     assert_eq!(r["record"]["family"], j["binding"]["family"]);
     assert_eq!(r["record"]["start_head"], start);
+}
+
+#[test]
+fn reassigned_writer_starts_at_the_confirmed_commit_with_normal_create_defaults() {
+    let f = Fixture::new();
+    let main = f.head();
+    f.git
+        .run(&f.src, ["commit", "-qm", "previous writer", "--allow-empty"])
+        .unwrap();
+    let head = f.head();
+    f.git
+        .run(&f.src, ["push", "-q", "origin", "HEAD:q12-fix"])
+        .unwrap();
+    f.git.run(&f.src, ["reset", "-q", "--hard", &main]).unwrap();
+    fs::write(f.root.join("resume-checkout"), &head).unwrap();
+
+    let mut req = assign();
+    req.as_object_mut().unwrap().remove("create");
+    req["binding"]["number"] = json!(2);
+    req["turn_id"] = json!("20261219T110000Z-host-a-impl-demo-12-2-1");
+    req["target"]["resume_head"] = json!(head);
+    let (result, prepared) = f.bound(&req, prepared::accept);
+    f.pushed(&result);
+    assert_eq!(prepared.unwrap()["start_head"], head);
+    assert_eq!(
+        f.git.run(&f.src, ["rev-parse", "HEAD^"]).unwrap().trim(),
+        head
+    );
+    let runs = f.tree.runs();
+    let make = &runs[0]["request"];
+    assert_eq!(
+        make["create"],
+        json!({
+            "kind":"implement", "title":"Fix drain", "head":head,
+            "delivery":{"seq":req["notes"][0]["seq"], "stream_created":req["notes_stream"]}
+        })
+    );
+    assert!(make.get("at").is_none() && make.get("recover").is_none());
+}
+
+#[test]
+fn reassigned_writer_stops_when_tree_cannot_supply_the_confirmed_commit() {
+    let missing = "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f";
+    for legacy in [false, true] {
+        let f = Fixture::new();
+        let start = f.head();
+        if !legacy {
+            f.tree.answer("resume-head-unavailable.json").unwrap();
+        }
+        let mut req = assign();
+        req["target"]["resume_head"] = json!(missing);
+        let (result, prepared) = f.bound(&req, |_| panic!("unexpected preparation"));
+        assert!(prepared.is_none());
+        assert_eq!(result["outcome"], "prep-failed", "{result}");
+        let why = result["why"].as_str().unwrap();
+        assert!(why.contains(missing), "{result}");
+        if legacy {
+            assert!(why.contains(&start), "{result}");
+            assert_eq!(f.free.runs().len(), 1);
+        } else {
+            assert!(why.contains("configured task origin"), "{result}");
+        }
+        let mut expected = req["create"].clone();
+        expected["head"] = json!(missing);
+        assert_eq!(f.tree.runs()[0]["request"]["create"], expected);
+        assert!(f.location.runs().is_empty() && f.cap.runs().is_empty() && f.run.runs().is_empty());
+        assert_eq!(result["messages"], json!([]));
+        assert_eq!(f.head(), start);
+    }
 }
 
 #[test]
