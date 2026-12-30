@@ -180,6 +180,7 @@ impl Default for Forges {
 #[serde(deny_unknown_fields)]
 struct Snapshot {
     /// Root's own directory, better on another disk. Made if missing.
+    #[serde(default = "snapshots")]
     dir: PathBuf,
     /// An earlier after-snapshot generation accepted on runs without a hub upgrade.
     accept: Option<String>,
@@ -2679,6 +2680,13 @@ mod tests {
         let ran = host.run().unwrap();
         assert_eq!(copies(&ran), 0);
         assert!(!ran.iter().any(|c| c == "hub free"));
+    }
+
+    #[test]
+    fn snapshot_accept_uses_the_default_directory_when_dir_is_omitted() {
+        let snapshot: Snapshot = toml::from_str("accept = 'dddddddddddd'").unwrap();
+        assert_eq!(snapshot.dir, snapshots());
+        assert_eq!(snapshot.accept.as_deref(), Some("dddddddddddd"));
     }
 
     #[test]
