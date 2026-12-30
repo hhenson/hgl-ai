@@ -15,10 +15,10 @@ use serde_json::Value;
 use std::{
     ffi::OsStr,
     fs::File,
-    io::ErrorKind,
+    io::{BufRead, ErrorKind},
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 #[derive(Deserialize)]
@@ -29,7 +29,7 @@ struct Settings {
     unit: String,
     source: String,
     #[serde(flatten)]
-    _width: StepWidth,
+    width: StepWidth,
 }
 
 #[derive(Deserialize)]
@@ -55,18 +55,16 @@ pub(in crate::windows) struct LiveStepWidth {
 
 impl LiveStepWidth {
     pub(in crate::windows) fn new() -> Self {
-        let explicit = std::env::var_os(settings::HOST_FILE_ENV).is_some_and(|v| !v.is_empty());
-        Self::at(settings::process_path().ok(), explicit)
+        Self::seeded(crate::powershell::DEFAULT_STEP_JOBS)
     }
 
-    fn at(path: Option<PathBuf>, explicit: bool) -> Self {
-        let mut width = Self {
-            path,
+    pub(super) fn seeded(jobs: usize) -> Self {
+        let explicit = std::env::var_os(settings::HOST_FILE_ENV).is_some_and(|v| !v.is_empty());
+        Self {
+            path: settings::process_path().ok(),
             explicit,
-            jobs: crate::powershell::DEFAULT_STEP_JOBS,
-        };
-        width.reread();
-        width
+            jobs,
+        }
     }
 
     pub(in crate::windows) fn reread(&mut self) -> usize {
@@ -82,18 +80,32 @@ impl LiveStepWidth {
         }
         self.jobs
     }
+
+    pub(super) fn jobs(&self) -> usize {
+        self.jobs
+    }
 }
 
 #[test]
 fn step_width_reads_the_current_host_setting() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("host.toml");
-    let mut width = LiveStepWidth::at(Some(path.clone()), false);
+    let mut width = LiveStepWidth {
+        path: Some(path.clone()),
+        explicit: false,
+        jobs: 8,
+    };
     assert_eq!(width.reread(), 8);
     std::fs::write(&path, "[builder]\nstep_jobs = 3\n")?;
     assert_eq!(width.reread(), 3);
     std::fs::write(&path, "[builder]\nstep_jobs =")?;
     assert_eq!(width.reread(), 3);
+    let mut next_owner = LiveStepWidth {
+        path: Some(path.clone()),
+        explicit: false,
+        jobs: width.jobs,
+    };
+    assert_eq!(next_owner.reread(), 3);
     std::fs::remove_file(&path)?;
     assert_eq!(width.reread(), 3);
     std::fs::write(&path, "[builder]\nstep_jobs = 5\n")?;
@@ -105,6 +117,7 @@ pub struct Native {
     program: PathBuf,
     root: Arc<BuilderRoot>,
     source: Source,
+    width: Mutex<LiveStepWidth>,
 }
 
 impl Native {
@@ -113,6 +126,7 @@ impl Native {
             program,
             root,
             source: Source::Fetch(fetch::source(source)?),
+            width: Mutex::new(LiveStepWidth::new()),
         })
     }
 }
@@ -121,19 +135,30 @@ impl Backend for Native {
     fn build(&self, id: &str, head: &str, repo: &str, unit: &str) -> Result<Value> {
         crate::build::check_build_id(id)?;
         crate::revision::check_head(head)?;
+        let mut width = self
+            .width
+            .lock()
+            .map_err(|_| anyhow::anyhow!("step ceiling lock poisoned"))?;
         // A previous owner can still be draining. Its admission marker
         // commits the ID, so never repeat the checkout or any of its steps.
         if !self.root.live.path().join(id).try_exists()? {
-            let (mut owner, _) = start(
+            let seed = width.reread();
+            let (mut owner, _, mut output) = start(
                 &self.program,
                 self.root.root.path(),
                 &self.source,
                 id,
                 None,
                 Some(head.into()),
-                Some((repo, unit)),
+                Some((repo, unit, seed)),
             )?;
             ensure!(owner.wait()?.success(), "owner failed");
+            // The owner sends one small completion record after publication.
+            let mut line = String::new();
+            output.read_line(&mut line)?;
+            width.jobs = serde_json::from_str::<NonZeroU32>(&line)
+                .context("invalid owner step ceiling")?
+                .get() as usize;
         }
         inspect(&self.root, id, Inspect::Hub)
     }
@@ -201,7 +226,8 @@ pub fn serve(stop: Option<scm::Stop>) -> Result<()> {
     let cfg: Settings = settings::load_from(&path, "builder")?;
     let server: HubSettings = settings::load_from(&path, "hub")?;
     let root = Arc::new(BuilderRoot::open(&cfg.root)?);
-    let backend = Native::new(std::env::current_exe()?, root.clone(), cfg.source.as_ref())?;
+    let mut backend = Native::new(std::env::current_exe()?, root.clone(), cfg.source.as_ref())?;
+    backend.width = Mutex::new(LiveStepWidth::seeded(cfg.width.jobs()));
     tokio::runtime::Runtime::new()?.block_on(async {
         let stop = match stop {
             Some(stop) => Either::Left(async move { stop.recv().await }),
