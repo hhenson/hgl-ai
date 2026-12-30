@@ -3,11 +3,15 @@
 use crate::{
     Complexity, Task,
     events::{Fact, fact},
-    evt::At,
+    evt::{At, Origin},
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::Hub;
+use hgl_ai_kit::{EventStep, Hub, Time};
 use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+const NOTE: &str = "evt.bridge.note";
 
 #[derive(Deserialize)]
 struct Part {
@@ -17,6 +21,9 @@ struct Part {
     parts: Option<usize>,
     rows: Vec<Event>,
     folded: Fold,
+    /// When state wrote it.
+    #[serde(skip)]
+    created: Option<Time>,
 }
 
 /// The first timeline part, which carries the folded place.
@@ -37,7 +44,8 @@ async fn read_part(hub: &dyn Hub, task: &Task, number: usize) -> Result<Option<P
     let Some(doc) = hub.doc_get(&key).await? else {
         return Ok(None);
     };
-    let part: Part = serde_json::from_value(doc.value)?;
+    let mut part: Part = serde_json::from_value(doc.value)?;
+    part.created = Some(doc.created);
     ensure!(
         part.task == *task && part.part.unwrap_or(1) == number,
         "wrong timeline part"
@@ -60,6 +68,18 @@ async fn read_parts(hub: &dyn Hub, task: &Task) -> Result<Option<Vec<Part>>> {
     Ok(Some(parts))
 }
 
+/// All parts as one fold left them.
+async fn still(hub: &dyn Hub, task: &Task) -> Result<Option<Vec<Part>>> {
+    let Some(parts) = read_parts(hub, task).await? else {
+        return Ok(None);
+    };
+    // The first part is written last.
+    let header = |p: &Part| (p.parts, p.folded.place, p.folded.id.clone());
+    let now = read_part(hub, task, 1).await?;
+    let same = now.as_ref().map(header) == parts.first().map(header);
+    Ok(same.then_some(parts))
+}
+
 #[derive(Deserialize)]
 struct Fold {
     place: u64,
@@ -71,6 +91,78 @@ struct Event {
     place: u64,
     id: String,
     kind: String,
+    /// What a bridge said of a note.
+    #[serde(default)]
+    note: Option<Value>,
+}
+
+/// The notes of a task that a bridge took and that no turn or drop ended, by their IDs.
+/// Each has the last that was said of it. One that was moved is among them, with the seat
+/// that it left.
+#[derive(Default)]
+pub(crate) struct OpenNotes(pub BTreeMap<String, Value>);
+
+impl OpenNotes {
+    fn hear(&mut self, id: &Value, said: Value) {
+        let Some(id) = id.as_str() else {
+            return;
+        };
+        if matches!(said["end"].as_str(), Some("turn" | "drop")) {
+            self.0.remove(id);
+        } else {
+            self.0.insert(id.to_owned(), said);
+        }
+    }
+}
+
+/// The notes that wait by the task's timeline, or none while state writes it anew. With
+/// `ahead` also by what the bridges said after its last event, which state can have yet
+/// to fold: so many places are asked for at once.
+pub(crate) async fn open_notes(
+    hub: &dyn Hub,
+    task: &Task,
+    ahead: Option<usize>,
+) -> Result<Option<OpenNotes>> {
+    let parts = still(hub, task).await?;
+    if parts.is_none() && hub.doc_get(&key(task)).await?.is_some() {
+        return Ok(None);
+    }
+    // Without a timeline the bridges alone tell of them.
+    let parts = parts.unwrap_or_default();
+    let last = parts.first().map(|p| (p.folded.place, p.created));
+    let mut open = OpenNotes::default();
+    // The rows are in the hub's order, also across an EVT that was made again.
+    for note in parts
+        .into_iter()
+        .flat_map(|p| p.rows)
+        .filter_map(|r| r.note)
+    {
+        open.hear(&note["id"].clone(), note);
+    }
+    let Some(ahead) = ahead else {
+        return Ok(Some(open));
+    };
+    let mut after = 0;
+    if let Some((place, saved)) = last {
+        // A place in an EVT that has gone says nothing of today's.
+        let gone = Origin::left(hub, place, saved).await?.is_some();
+        after = if gone { 0 } else { place };
+    }
+    let task = json!(task);
+    let of_task = |body: &Value| {
+        let seat = json!({"repo":body["seat"]["repo"],"issue":body["seat"]["issue"]});
+        body["task"] == task || seat == task
+    };
+    crate::evt::steps_since(hub, NOTE, after, ahead, |step| {
+        if let EventStep::Event(m) = step
+            && m.env.sender.starts_with("bridge.")
+            && of_task(&m.body)
+        {
+            open.hear(&m.body["note"].clone(), m.body);
+        }
+    })
+    .await?;
+    Ok(Some(open))
 }
 
 /// The task's retained events of one kind in EVT order, and the place
@@ -109,15 +201,9 @@ impl Line {
 /// The task's whole timeline, or none while state has not written all of it or
 /// is writing it anew. A landing in it has every earlier event beside it.
 pub(crate) async fn whole(hub: &dyn Hub, task: &Task) -> Result<Option<Line>> {
-    let Some(parts) = read_parts(hub, task).await? else {
+    let Some(parts) = still(hub, task).await? else {
         return Ok(None);
     };
-    // The first part is written last.
-    let header = |p: &Part| (p.parts, p.folded.place, p.folded.id.clone());
-    let now = read_part(hub, task, 1).await?;
-    if now.as_ref().map(header) != parts.first().map(header) {
-        return Ok(None);
-    }
     let rows: Vec<_> = parts.into_iter().flat_map(|p| p.rows).collect();
     let ordered = rows.windows(2).all(|pair| pair[0].place < pair[1].place);
     Ok(ordered.then_some(Line(rows)))

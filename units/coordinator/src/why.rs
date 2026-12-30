@@ -2,7 +2,12 @@
 //! `route list` and `route show`: a task's decisions as they were published.
 //! It reads and never writes. Rules, tasks and seats are not read, so nothing
 //! here can judge a decision again.
-use crate::{Task, Tuning, redact::line, timeline};
+use crate::{
+    Task, Tuning,
+    evt::{step_at, steps_since},
+    redact::line,
+    timeline,
+};
 use anyhow::{Context, Result, bail, ensure};
 use futures::StreamExt;
 use hgl_ai_kit::{
@@ -131,14 +136,6 @@ impl Record {
     }
 }
 
-/// One step of EVT: what is at the place `seq`.
-async fn at(hub: &dyn Hub, seq: u64) -> hgl_ai_kit::hub::Result<EventStep> {
-    let after = Place::new(EVENTS, seq.saturating_sub(1));
-    let through = Place::new(EVENTS, seq);
-    hub.event_next(&[DECISION.to_owned()], &after, &through)
-        .await
-}
-
 /// State's timeline says where the decisions of a task are. It can be behind,
 /// and says only which event of the task came last, not how far state has read.
 /// So read every EVT place after that one. A record that cannot be read hides
@@ -155,7 +152,7 @@ async fn record(hub: &dyn Hub, task: &Task, reads: usize) -> Result<Record> {
     let folded = folded.context("the timeline moved while it was read; ask again")?;
     let mut record = Record::default();
     let mut known = futures::stream::iter(rows)
-        .map(|(id, seq)| async move { (id, seq, at(hub, seq).await) })
+        .map(|(id, seq)| async move { (id, seq, step_at(hub, DECISION, seq).await) })
         .buffered(reads);
     while let Some((id, seq, step)) = known.next().await {
         let why = match step? {
@@ -170,32 +167,18 @@ async fn record(hub: &dyn Hub, task: &Task, reads: usize) -> Result<Record> {
         record.beside.push(what);
     }
 
-    let tail = hub.events_tail().await?;
-    // What has aged out since the fold is one gap, however long.
-    let after = Place::new(EVENTS, folded);
-    let first = hub
-        .event_next(&[DECISION.to_owned()], &after, &tail)
-        .await?;
-    let from = match first {
-        EventStep::Gap { last, .. } => last.seq,
-        _ => folded,
-    };
-    let mut steps = futures::stream::iter(from..tail.seq)
-        .map(|before| at(hub, before + 1))
-        .buffered(reads);
-    while let Some(step) = steps.next().await {
-        match step? {
-            EventStep::Event(m) => record.add(task, *m),
-            EventStep::Unread(m) => {
-                let what = format!(
-                    "a decision at {} cannot be read, of this task or another",
-                    m.place
-                );
-                record.beside.push(what);
-            }
-            _ => {}
+    steps_since(hub, DECISION, folded, reads, |step| match step {
+        EventStep::Event(m) => record.add(task, *m),
+        EventStep::Unread(m) => {
+            let what = format!(
+                "a decision at {} cannot be read, of this task or another",
+                m.place
+            );
+            record.beside.push(what);
         }
-    }
+        _ => {}
+    })
+    .await?;
     Ok(record)
 }
 
