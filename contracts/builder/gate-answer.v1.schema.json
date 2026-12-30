@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "Level: the task's. The reply.v1 body for req.builder.gate. A part, each example is the body alone. id echoes the request envelope id, value.build the kept build. Only acceptance names a tester run. No reply gives a verdict.",
+  "$ref": "../common/reply.v1.schema.json",
+  "properties": {
+    "value": {
+      "type": "object",
+      "properties": {
+        "build": {
+          "$ref": "summary.v1.schema.json#/properties/id"
+        },
+        "id": {
+          "$ref": "summary.v1.schema.json#/properties/id"
+        },
+        "kind": {
+          "enum": [
+            "wrong_host",
+            "not_compiled",
+            "wrong_scope",
+            "wrong_tree",
+            "wrong_base",
+            "stale_stack",
+            "wrong_platform",
+            "pack_expired",
+            "pack_missing",
+            "wrong_plan"
+          ]
+        }
+      },
+      "required": [
+        "build"
+      ]
+    }
+  },
+  "required": [
+    "value"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "state": {
+          "const": "accepted"
+        },
+        "value": {
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "kind": {
+              "enum": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "state": {
+          "const": "refused"
+        },
+        "value": {
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "id": {
+              "enum": []
+            }
+          }
+        }
+      }
+    }
+  ]
+}

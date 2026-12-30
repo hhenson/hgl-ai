@@ -1,0 +1,9 @@
+{
+  "id": "gate-stale_stack",
+  "state": "refused",
+  "reason": "The generation has been released.",
+  "value": {
+    "build": "20261218-164114-a70105",
+    "kind": "stale_stack"
+  }
+}

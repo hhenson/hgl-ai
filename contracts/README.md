@@ -246,6 +246,115 @@ Enable scoped requests only after the builder honors reservations and
 release and the tester checks v2 scope. Keep legacy readers and their
 examples through rollout.
 
+## Full gate from a kept compile
+
+Only the lander sends `req.builder.gate.v1`. The owning builder can
+serialize acceptance with release, expiry and pruning of the actual pack,
+including bytes behind reuse. Set `env.host` to that builder and copy the
+compile request's `about`. The lander saves the exact request before sending
+and retries under the same envelope id. It checks the current stack position
+under its queue lease before asking. Serialize invalidation with admission
+by ending the old reservation with `release-pack` before publishing a
+generation change. Recover pending releases before admitting more work.
+An already accepted run may finish but cannot prove a different position.
+
+### Admission and examples
+
+Start with `compiled-kept.json` in the v4 build and v3 built examples.
+Send `req.builder.gate.v1.examples/ok/kept.json` while the reservation is
+live. The builder checks the authenticated sender and target, original
+request, successful build record and matching published event. Require
+the same keep, compiled proof, head, base, checkout tree and platform
+throughout, including the actual pack producer's tree and platform.
+Verify the whole pack before acceptance.
+
+Derive the ordinary full gate from the recipes at that tree and base,
+including platform filters, train steps and release cuts. Check both
+recipe revisions and every build result required by that gate, including
+mandatory checks and packing. A quick compile missing any such result
+cannot qualify. Compare `plan` in recipe order with the expected test
+rows, including exact trigger skips for repository work. For other units
+use the ordinary whole release list (omit night-only steps). No path
+reduction, deferred step, empty plan, subset or extra row qualifies.
+The caller cannot select commands.
+
+These are independent examples before acceptance. Change one condition
+of the example above and use the request id in the corresponding
+`gate-answer.v1.examples/ok` file. Reply `refused` with the reason and
+`value.kind`. Start no work and emit no test result.
+
+| Condition | Kind |
+| --- | --- |
+| Missing target or another host | `wrong_host` |
+| Missing, failed, replaced or unreserved compile | `not_compiled` |
+| Change unit, repository, PR or head | `wrong_scope` |
+| Change one digit of the root tree | `wrong_tree` |
+| Change one digit of the base | `wrong_base` |
+| Use stack-43 or release stack-42 first | `stale_stack` |
+| Change Linux to macOS or x86_64 to aarch64 | `wrong_platform` |
+| Ask at or after 20261219T164000Z | `pack_expired` |
+| Remove the reserved crate-lists executable | `pack_missing` |
+| Omit crate-lists, change a revision or lack a required build result | `wrong_plan` |
+
+### One run
+
+Under the pack lock, protect the bytes during validation. Commit the
+immutable `gate` in `doc.builder.build.v4` by revision only while the
+reservation is still live. This write both pins the bytes for the run
+and hands the work to the tester. Store the entire request, original
+built event id and a fresh run id. Preserve the handoff on every write.
+Only then answer `accepted`. See `gate-accepted.json` and the answer
+examples `accepted.json` and `asked-twice.json`. Sending the same request
+twice, even concurrently or after reply expiry, returns run
+`20261218-164510-a70106` twice. A cached reply may be identical.
+Check existing admission before checking expiry on replay. A new
+envelope for the same scope also finds the same run. Never overwrite
+the first admission or use it to answer a different scope. Persist
+refusals by request id across restarts.
+
+The tester watches build records and reconciles existing handoffs on
+startup and after gaps. The compile event alone starts nothing. Check
+the handoff against that event and record. Claim the named run by
+create-if-absent in `doc.tester.run.v1` before executing. Only the
+claimant starts work. Preserve the built event link in `asked.event`.
+Verify the fetched pack and recipe against the admission. Execute the
+ordinary full release once, with purpose `gate`. Recover by run id,
+resume observation of running work and replay pending publication with
+the original event id. Never relaunch uncertain work. If execution
+cannot be recovered, fence it and report `evt.tester.not_run.v1`.
+On restart the builder restores pins before pruning. Release this pin
+only after the matching run durably ends, including cancellation or
+non-execution. Neither an early release nor the keep deadline drops
+this pin. The pin grants no new admissions or diagnostic runs.
+
+### Proof and rollout
+
+See `kept-gate.json` in the v1 run and verdict examples. The tester
+reports the actual results of both steps against the original build.
+Keep the ordinary verdict, completion, replacement and reuse checks.
+No second built event is published.
+
+* Lander and Forge receiver read built v3 alongside v1 and v2. The
+  receiver currently requires a v2 build request and `test.release`
+  in train work. For a kept compile only, require the v3 request,
+  matching v3 event and v4 record with the accepted handoff instead.
+  Bind that record revision and check the run id, built event id,
+  request scope and both recipe revisions. Use the handoff plan where
+  repository checks expect the build's test plan (v3 forbids top-level
+  `test_plan`). Recompute the same full gate and check every build and
+  test row, tree, base, platform and underlying producer as usual.
+  A missing handoff, finding or compile proof alone never suffices.
+* Tester keeps the ordinary handoff for ordinary events. Rules matching
+  built events read v3 summary fields and distinguish compilation from
+  a gate verdict. Console reads v3/v4 build records for status and links
+  the run by id. Any event view accepts v3 and labels compilation
+  separately. Neither needs to schedule work.
+* After designer agreement, implement builder admission and tester
+  recovery, including builder read access to run records. Install
+  readers including the receiver before enabling lander requests.
+  Retain legacy readers. Ordinary gates, nightly requests and named
+  program findings keep their existing behavior.
+
 ## Ready on current main
 
 The builder publishes a merged Ready as `evt.builder.built.v4`. It keeps the

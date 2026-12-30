@@ -45,6 +45,55 @@
         "at",
         "reason"
       ]
+    },
+    "gate": {
+      "description": "Immutable full gate handoff. Create only on a matching successful kept compile. Pin the pack until this run ends, independently of reservation_ended. See contracts/README.md.",
+      "type": "object",
+      "properties": {
+        "run": {
+          "$ref": "summary.v1.schema.json#/properties/id"
+        },
+        "event": {
+          "$ref": "../common/envelope.v1.schema.json#/properties/id"
+        },
+        "request": {
+          "type": "object",
+          "properties": {
+            "env": {
+              "$ref": "../common/envelope.v1.schema.json",
+              "properties": {
+                "kind": {
+                  "const": "req.builder.gate"
+                },
+                "v": {
+                  "const": 1
+                },
+                "sender": {
+                  "const": "lander"
+                }
+              },
+              "required": [
+                "host",
+                "about",
+                "reply",
+                "until"
+              ]
+            },
+            "body": {
+              "$ref": "req.builder.gate.v1.schema.json"
+            }
+          },
+          "required": [
+            "env",
+            "body"
+          ]
+        }
+      },
+      "required": [
+        "run",
+        "event",
+        "request"
+      ]
     }
   },
   "required": [
