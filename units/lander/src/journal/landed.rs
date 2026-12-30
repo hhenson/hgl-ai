@@ -37,6 +37,31 @@ pub(super) fn changed(
         .map(Some)
 }
 
+/// Without a gate the mark has no platform rows. Keep the saved platforms,
+/// but require exactly the units in this member's first-parent change.
+pub(super) fn check_deployment<'a>(
+    pr: u64,
+    changed: &std::collections::BTreeSet<String>,
+    units: impl IntoIterator<Item = &'a super::GateUnit>,
+) -> Result<()> {
+    let mut names = std::collections::BTreeSet::new();
+    for target in units {
+        ensure!(
+            names.insert(target.unit.clone())
+                && !target.platforms.is_empty()
+                && target
+                    .platforms
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == target.platforms.len(),
+            "invalid saved deployment for #{pr}"
+        );
+    }
+    ensure!(&names == changed, "wrong saved deployment for #{pr}");
+    Ok(())
+}
+
 /// The identity comes from the atomic mark. The entry and task must
 /// come from the decision or independent evidence of that same push.
 pub(super) fn remaining<'a>(
@@ -202,6 +227,23 @@ mod tests {
         review_judge::{Judgement, Taken},
     };
     use hgl_ai_kit::{Message, Place, Time};
+
+    #[test]
+    fn gate_free_replay_requires_all_and_only_changed_units() -> Result<()> {
+        let changed = |path: &str| crate::plan::units(&[path.to_owned()].into());
+        let alpha = GateUnit {
+            unit: "alpha".into(),
+            platforms: vec!["linux-x86_64".into()],
+        };
+        let files = changed("units/alpha/src/lib.rs");
+        check_deployment(12, &files, [&alpha])?;
+        assert!(check_deployment(12, &files, []).is_err());
+        assert!(check_deployment(12, &files, [&alpha, &alpha]).is_err());
+        let docs = changed("docs/guide.md");
+        check_deployment(12, &docs, [])?;
+        assert!(check_deployment(12, &docs, [&alpha]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn replay_uses_each_members_change_and_the_original_visit_bound() -> Result<()> {

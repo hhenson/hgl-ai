@@ -341,13 +341,11 @@ impl Record {
                     continue;
                 }
                 if !train.needs_gate() {
-                    if let Some(target) = unit.filter(|u| plan::is_unit(&u.unit)) {
-                        ensure!(
-                            plan::units(&files).contains(&target.unit),
-                            "wrong saved deployment for #{}",
-                            m.pr
-                        );
-                    }
+                    landed::check_deployment(
+                        m.pr,
+                        &plan::units(&files),
+                        unit.filter(|u| plan::is_unit(&u.unit)),
+                    )?;
                     continue;
                 }
                 let actual = landed::changed(train, &files)?.context("missing gate")?;

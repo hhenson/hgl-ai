@@ -851,11 +851,24 @@ fn restore_judgement(member: &attempt::Member, body: &mut Value, existing: bool)
 /// Its identity and bound are checked against the whole mark before use.
 fn saved_entry(
     original: &LandAsk,
+    member: &attempt::Member,
     pinned: Option<&str>,
     published: Option<&Value>,
     read: &Readable,
 ) -> Result<(LandAsk, Option<String>)> {
     let stated = published.and_then(|row| row["request"].as_str());
+    if member.issue.is_some() && pinned.is_none() {
+        ensure!(
+            stated.is_none_or(|id| id == original.request),
+            "conflicting saved train request for #{}",
+            member.pr
+        );
+        // A verified v5 decision binds the task independently of the
+        // optional request. Never put a synthetic ID into the suffix.
+        if stated.is_none() && !read.accepted.contains_key(&original.request) {
+            return Ok((mark_ask(&original.repo, member)?, None));
+        }
+    }
     let id = pinned.or(stated).unwrap_or(&original.request);
     let accepted = read.accepted.get(id);
     let proved = match accepted {
@@ -1949,7 +1962,7 @@ impl Sorter<'_> {
                     record.train.as_ref()?.aside.as_ref()?;
                     Some(ask.request.as_str())
                 });
-                entries.push(saved_entry(ask, pinned, row, read)?);
+                entries.push(saved_entry(ask, member, pinned, row, read)?);
                 continue;
             }
             let pr = member.pr;
@@ -2003,6 +2016,7 @@ impl Sorter<'_> {
             let ws = &r.remotes.ws;
             let changed = carry::files(ws, base, merge, false).await?;
             let deployed = landed::changed(train, &changed)?;
+            let ungated = (!train.needs_gate()).then(|| crate::plan::units(&changed));
             let (_, mut files) = carry::comparison(ws, base, &member.head).await?;
             files.extend(changed);
             pairs.extend(
@@ -2032,6 +2046,10 @@ impl Sorter<'_> {
                 json!({"merge":moved,"units":units,"mark":"rules"})
             };
             restore_judgement(member, &mut body, events.is_some() || prior[i].is_some())?;
+            if let Some(names) = &ungated {
+                let units: Vec<GateUnit> = serde_json::from_value(body["units"].clone())?;
+                landed::check_deployment(pr, names, &units)?;
+            }
             if let Some(units) = deployed {
                 ensure!(
                     body["units"] == json!(units),
@@ -2323,6 +2341,26 @@ impl Sorter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_acceptance_leaves_only_the_proved_request_in_the_suffix() -> Result<()> {
+        let train = attempt::Train::read(fixture!(
+            "lander/landing-attempt.v5.examples/ok/train-tested-waiver"
+        ))?;
+        let member = &train.land.members[1];
+        let mut original = mark_ask("demo", member)?;
+        original.request = "land-14".into();
+        let read = Readable::default();
+        let entry = |row| saved_entry(&original, member, None, row, &read);
+        let (ask, id) = entry(None)?;
+        assert_eq!(ask.about(), original.about());
+        assert_eq!(id, None);
+        let suffix = json!({"request":"land-14"});
+        let conflict = json!({"request":"another"});
+        assert_eq!(entry(Some(&suffix))?.1.as_deref(), Some("land-14"));
+        assert!(entry(Some(&conflict)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn a_flow_mark_can_name_the_pr_itself_despite_linked_issues() -> Result<()> {
