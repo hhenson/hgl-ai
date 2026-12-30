@@ -289,6 +289,74 @@ and both task versions. These unit contract tests also replay examples.
 | `doc.state.task.v1` | console, notifier, watcher |
 | `evt.lander.landed.v1` | builder, coordinator, deploy, forge, install, notifier, owner, release, state, usage |
 
+### Flow landing marks
+
+`landing-attempt.v5` covers a rules landing of one or more members. The
+lander saves the final mark and its evidence before pushing. The receiver
+checks the destination and receiver identity, the exact task, PR, head,
+visit and facts of every member, and the clean merge chain from current
+`main` to the marked tip and tree. Use the PR number as the task only
+when the PR itself is the task. The facts list of linked issues alone
+cannot establish the task. These checks always apply.
+
+While holding the landing locks, fetch the exact `rules_rev` from the hub.
+For each member, use the lander's task classification and review
+judgement as inputs, and compare the first matching row and its own
+revision against that document. Apply the whole row. With no row or no
+`land` step, the needs are `pull-request`, `reviewed`, `signed`,
+`no-finding`, `merges`, `no-hold` and `tested`. An explicit empty list
+requires no proofs. Compare the complete needs and omissions by name,
+including attribution. Reject duplicates and unknown needs.
+
+Check each required proof or waiver. Bind the evidence actually read
+using the v2 hub bounds, including supporting records and absences. A
+positive event must be covered by a cited bound for its subject and
+must prove the exact member or train in the mark. For `pull-request`
+and `merges`, use the locked PR and merge chain. For `reviewed` and
+`signed`, verify the cited receipts and their scope under the existing
+review and sign-off rules, including proof of inapplicability where
+those rules require neither. For `no-finding` and `no-hold`, verify the
+absence of blocking findings and holds using their bound inputs.
+For `tested`, verify the repository gate as in v2 or the complete
+unit/platform gate as in v4, covering the exact train and tree. Cite
+the places of the build and release verdicts and bind their supporting
+records, including originals behind reuse. A need that is omitted or
+waived takes no ordinary proof. Shared inputs still apply where another
+member or need uses them.
+
+For a waiver, compare its id and full value with the named entry at
+`rules_rev`. Check its repository, task, head and proof, and verify
+that its UTC deadline is still in the future at the final decision.
+A train can waive `tested` only with a live matching waiver for every
+member, even one whose row omits it. When such a train has an omitted
+`tested` need, put that member's supporting waiver in
+`judged.tested_waiver`; its omission stays in `judged.omitted`.
+Omissions derive their authority and lifetime from the row in force.
+
+Check the combined evidence and the current rules revision last under
+the locks. Refuse both refs if the hub is unavailable, a bound is stale,
+or the latest rules revision differs. Use the existing `hgl-refused `
+line with `receiver-refusal.v1`. Name the differing field, expected and
+received values where available, and the affected PR and need when
+applicable. For example, with rules revision 43 and row revision 40,
+`reader-bad/row-revision-mismatch.json` refuses PR 12 with row revision
+41. Keep the exact saved decision through restart and reconcile both
+refs and the full chain before reporting success.
+
+After success, copy the saved row and exceptions to each member's
+`evt.lander.landed.v1.judged` and its PR comment. Include the setter,
+reason and waiver deadline. Use the original event IDs on recovery.
+
+Deploy v5 readers in Forge and every landing recovery path first.
+Keep v4 and the other existing mark readers. Enable the v5 lander
+writer only after those readers are live everywhere. Activate rows
+with a `land` step only after both deployments. Once any such row
+can apply to a repository, refuse older rules marks there, including
+v4, even if the sender is still running old code. Existing override
+and fence paths retain their own checks. For rollback, remove those
+land steps through the rules first, then disable v5 writes. Retain v5
+readers while saved attempts or reachable marks can still name v5.
+
 ## Rights follow the names
 
 A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.
@@ -364,7 +432,7 @@ when it is empty. In order:
 ## Scoped landing marks
 
 These rules are part of `landing-attempt.v6` and `landing-attempt.v7`
-(#6844). Version 5 is left for the rules and waiver proposal (#6891).
+(#6844). Version 5 follows Flow landing marks above.
 Dispatch by `v` alone. Refuse unknown versions. For v1 through v4 every
 later matching message still refuses the push, even with extra scope fields.
 

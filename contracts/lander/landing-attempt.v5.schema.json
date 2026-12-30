@@ -1,0 +1,245 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. landing-attempt.v5 (piece 12). An example is the JSON value after 'lander mark' and a blank line. Keep v2's mark parent, atomic update, locks, member facts and ordered clean merge chain, including for a train of one. Apply the flow landing checks and reader-first rollout in contracts/README.md.",
+  "type": "object",
+  "properties": {
+    "v": {
+      "const": 5
+    },
+    "receiver": {
+      "$ref": "landing-attempt.v2.schema.json#/properties/receiver"
+    },
+    "nonce": {
+      "$ref": "landing-attempt.v2.schema.json#/properties/nonce"
+    },
+    "land": {
+      "type": "object",
+      "properties": {
+        "by": {
+          "const": "rules"
+        },
+        "repo": {
+          "$ref": "landing-attempt.v6.schema.json#/properties/land/properties/repo"
+        },
+        "base": {
+          "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/base"
+        },
+        "tip": {
+          "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/tip"
+        },
+        "tree": {
+          "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/tree",
+          "description": "Exact tree of tip, including when tested is waived or omitted."
+        },
+        "rules_rev": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Exact revision of doc_rules.rules, shared by every member and bound at this revision in evidence.hub."
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "issue": {
+                "$ref": "landing-attempt.v6.schema.json#/properties/land/properties/issue"
+              },
+              "pr": {
+                "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/pr"
+              },
+              "head": {
+                "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/head"
+              },
+              "visit": {
+                "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/visit"
+              },
+              "merge": {
+                "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/merge"
+              },
+              "issues": {
+                "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/issues"
+              },
+              "facts": {
+                "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/facts"
+              },
+              "judged": {
+                "type": "object",
+                "properties": {
+                  "row": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "$ref": "../rules/doc.rules.v2.schema.json#/properties/flow/items/properties/id"
+                      },
+                      "rev": {
+                        "$ref": "../rules/doc.rules.v2.schema.json#/properties/flow/items/properties/set/properties/rev"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "rev"
+                    ],
+                    "description": "The first matching row, even if it has no land step. Omit when no row matches. Use rev 0 for an unstamped row."
+                  },
+                  "needs": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "name": {
+                          "type": "string",
+                          "enum": [
+                            "pull-request",
+                            "reviewed",
+                            "signed",
+                            "no-finding",
+                            "merges",
+                            "no-hold",
+                            "tested"
+                          ]
+                        },
+                        "proof": {
+                          "type": "object",
+                          "properties": {
+                            "places": {
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1
+                              },
+                              "description": "Exact EVT places cited as positive proof in ascending order."
+                            },
+                            "bounds": {
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 0
+                              },
+                              "description": "Zero-based indexes into land.evidence.hub of all bounds used for this need, including absence checks, in ascending order."
+                            }
+                          },
+                          "required": [
+                            "places",
+                            "bounds"
+                          ]
+                        },
+                        "waiver": {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "value": {
+                              "$ref": "../rules/doc.rules.v2.schema.json#/properties/waivers/additionalProperties"
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "value"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "name"
+                      ],
+                      "oneOf": [
+                        {
+                          "required": [
+                            "proof"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "waiver"
+                          ]
+                        }
+                      ]
+                    },
+                    "description": "The complete effective land list before waivers. One entry per proof name."
+                  },
+              "tested_waiver": {
+                "$ref": "#/properties/land/properties/members/items/properties/judged/properties/needs/items/properties/waiver",
+                "description": "Supporting waiver when this member omits tested and the train waives tested for another member."
+              },
+              "omitted": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "name": {
+                          "type": "string",
+                          "enum": [
+                            "pull-request",
+                            "reviewed",
+                            "signed",
+                            "no-finding",
+                            "merges",
+                            "no-hold",
+                            "tested"
+                          ]
+                        },
+                        "set": {
+                          "$ref": "../rules/doc.rules.v2.schema.json#/properties/flow/items/properties/set"
+                        }
+                      },
+                      "required": [
+                        "name"
+                      ]
+                    },
+                    "description": "Exactly the default needs absent from needs. Copy the row's set for attribution. An unstamped row omits set. The omission lasts while the row and land list apply."
+                  }
+                },
+                "required": [
+                  "needs",
+                  "omitted"
+                ]
+              }
+            },
+            "required": [
+              "issue",
+              "pr",
+              "head",
+              "visit",
+              "merge",
+              "issues",
+              "facts",
+              "judged"
+            ]
+          },
+          "oneOf": [
+            {
+              "const": []
+            },
+            {
+              "type": "array"
+            }
+          ]
+        },
+        "gate": {
+          "$ref": "landing-attempt.v4.schema.json#/properties/land/properties/gate",
+          "description": "Required for a repository with units when a member requires tested and the train cannot waive it. Omit otherwise."
+        },
+        "evidence": {
+          "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/evidence"
+        }
+      },
+      "required": [
+        "by",
+        "repo",
+        "base",
+        "tip",
+        "tree",
+        "rules_rev",
+        "members",
+        "evidence"
+      ]
+    }
+  },
+  "required": [
+    "v",
+    "receiver",
+    "nonce",
+    "land"
+  ]
+}
