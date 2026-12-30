@@ -883,7 +883,9 @@ took up, where that recovery can pay it. A command sends nothing before its
 preparation is saved and confirmed, and one that acts before is a crash too: it
 proves no binding, and the start and checkpoint that were saved are what the
 recovery goes by. A result of a model that the turn prepared not to run is a crash that
-proves no binding. A turn whose
+proves no binding. The end of a failed turn hands on the `ready_refused` that roles
+states, unchanged and whole, also where `error` is cut or a message of the turn could not
+be sent (hgl-ai#6700). A turn whose
 private fields are lost is recovered from its published start. A writer's end claims that the forge has an unmoved head only where a
 round end, a done or the carried head shows it; else it owes that head, also
 when a bind displaced it. An owing end states the head committed for it, and
@@ -1086,9 +1088,10 @@ uncertain outcome leaves the draft for recovery.
   refused, such as a private repository. A forge adaptor from before #4550 does not
   know v2, so it no longer answers these roles.
 - A worker's `req.forge.write` is a new issue only (`create_issue`), in its task's
-  repository and with `unit:*` labels alone. The bridge puts a first line in its
-  text that names the role, task and seat (#4455). A control seat's writes go as they
-  are, and the forge unit checks them.
+  repository and with `unit:*` labels alone, each with a unit's name as
+  `file.unit.v1` has it (`^[a-z][a-z0-9-]{0,31}$`, #5223). The bridge puts a first
+  line in its text that names the role, task and seat (#4455). A control seat's
+  writes go as they are, and the forge unit checks them.
 - The role `triage` sends `req.forge.write` at v3; every other role that may send it
   sends v1 (#4554). Only v3 has `close_issue`, so only triage closes an issue.
 - A refusal gives the bridge's own reason in one line, masked and cut. An error of

@@ -260,6 +260,31 @@ fn a_landing_that_leaves_the_layers_alone_changes_no_byte_of_them() {
     }
 }
 
+#[test]
+fn an_author_s_next_turn_takes_the_rules_figures_of_its_host() {
+    let f = Fixture::implementor();
+    let mut req = assign();
+    let both = json!({"cargo_build_jobs":{"host-a":1,"host-b":8},"rust_test_threads":{"host-a":3}});
+    let one = json!({"cargo_build_jobs":{"host-a":6}});
+    for (turn, figures, jobs, threads) in [(2, both, 1, 3), (3, one, 6, 4)] {
+        req["turn_id"] = json!(format!(
+            "20261219T1{turn}0000Z-host-a-impl-demo-12-1-{turn}"
+        ));
+        f.run_told(&req, &ARGS, |bridge| {
+            let taken = Taken::next(bridge);
+            assert_eq!(taken.1["read"], json!({"doc":"doc.rules"}));
+            let value = json!({"context":{},"roles":figures});
+            taken.answer(&json!({"ok":{"revision":turn,"value":value}}).to_string());
+            assert!(serve(bridge, accept).is_some());
+        });
+        let env = f.text("run-env");
+        for (key, count) in [("CARGO_BUILD_JOBS", jobs), ("RUST_TEST_THREADS", threads)] {
+            let line = format!("{key}={count}");
+            assert!(env.lines().any(|l| l == line), "{line}: {env}");
+        }
+    }
+}
+
 /// The next turn of the session whose last result is `r`.
 fn goes_on(mut req: Value, r: &Value, turn: usize) -> Value {
     req["turn_id"] = json!(format!(

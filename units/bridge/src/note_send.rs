@@ -175,6 +175,12 @@ pub(super) fn is_thread(id: &str, words: &Value) -> bool {
     token.is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// A unit's name, as `file.unit.v1` has it: `^[a-z][a-z0-9-]{0,31}$`. State
+/// ignores a `unit:` label with any other.
+fn is_unit(s: &str) -> bool {
+    kit::hub::is_host(s) && s.starts_with(|c: char| c.is_ascii_lowercase())
+}
+
 /// Of the forge's writes a worker may ask for one: a new issue in its task's
 /// repository, which it labels with units alone. The first line of the text
 /// says who proposed it, where nothing that the worker wrote can hide it.
@@ -191,13 +197,12 @@ fn check_proposal(name: &str, role: &str, task: (&str, u64), body: &mut Value) -
     );
     for label in body["labels"].as_array().into_iter().flatten() {
         let label = label.as_str().context("a label is no text")?;
-        let unit = label.strip_prefix("unit:").unwrap_or_default();
+        let Some(unit) = label.strip_prefix("unit:") else {
+            anyhow::bail!("a worker may give a new issue unit:* labels only, not {label}");
+        };
         ensure!(
-            !unit.is_empty()
-                && unit
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
-            "a worker may give a new issue unit:* labels only, not {label}"
+            is_unit(unit),
+            "a unit: label takes a unit's name (^[a-z][a-z0-9-]{{0,31}}$), not {label}"
         );
     }
     // A body without a text is left for the contract to refuse.
@@ -1968,6 +1973,37 @@ mod relay_tests {
         body["repo"] = json!("demo");
         body["labels"] = json!(["unit:bridge"]);
         body
+    }
+
+    #[test]
+    fn a_proposed_unit_label_has_a_units_name() {
+        let check = |label: &str| {
+            let mut body = json!({"op":"create_issue","repo":"demo","labels":[label]});
+            check_proposal("worker.debug.demo.12", "debugger", ("demo", 12), &mut body)
+        };
+        let longest = format!("unit:{}", "a".repeat(32));
+        for label in ["unit:a", "unit:bridge", "unit:a-2", &longest] {
+            check(label).unwrap();
+        }
+        let long = format!("{longest}a");
+        for label in [
+            "unit:",
+            "unit:Big_Name",
+            "unit:Bridge",
+            "unit:big_name",
+            "unit:2a",
+            "unit:-a",
+            "unit:a,ready",
+            "unit:a\n",
+            &long,
+        ] {
+            let why = check(label).unwrap_err().to_string();
+            assert!(
+                why.starts_with("a unit: label takes a unit's name"),
+                "{why}"
+            );
+            assert!(why.ends_with(label), "{why}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

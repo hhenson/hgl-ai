@@ -1489,8 +1489,9 @@ pub(crate) async fn client(
     }
 }
 /// The Windows builder that the request `cmd` with this `body` is for. It takes only what
-/// names it (hgl-ai#6400), and no other builder knows it, to pass a request on (hgl-ai#6397).
-/// A worker's relay takes no host, so what a turn asks stays shared. A record that cannot be read leaves the way to the builders.
+/// names it (hgl-ai#6400) or, of the reads, what another builder passes on (hgl-ai#6397).
+/// A worker's relay takes no host, so what a turn asks stays shared. A record that cannot be
+/// read leaves the way to the builders.
 async fn windows_host(h: &dyn Hub, cmd: &str, body: &Value) -> Option<String> {
     let named = |v: &Value| {
         let host = v["host"].as_str().filter(|_| v["platform"] == "windows");

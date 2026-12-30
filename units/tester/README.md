@@ -503,7 +503,8 @@ does not name is unknown there: that host would end its artifacts as not run.
   copied and size for that file.
 
 A compatible tester watches queued and running tests and unfinished nightly plans
-of configured peers. After three missed beats it waits another `peer_grace_seconds`
+of configured peers. After as many missed beats as the peer states in `silent_after`
+of its sign of life (three if absent) it waits another `peer_grace_seconds`
 (1 to 86400, default 300, in `[tester]`). The hub dates both the sign of life and
 the latest claim write. Grace starts at the later of sign expiry and that write,
 or at the write alone if there is no sign. Checks repeat at most 30 seconds apart
@@ -546,12 +547,13 @@ refusal names it too. For a run that waits for another one that is the other's.
 - Another tester acts for one that will not come back (hgl-ai#4311). Take that one out of
   `[tester.peers]` on the other's host, and send `override end RUN --host HOST`, where HOST
   is that other one. With one identity for the unit there is nothing to take out. The kit's
-  sign of life, `doc.tester.alive.<host>`, must have stopped, for three of its beats by the
-  hub's clock. `again` then places the run at a tester that can run it. `fresh` does the
-  same for a verdict. `end` also ends a run that such a tester's `fresh` promised and never
-  queued. Each attempt to write looks for that tester again. A change that was made stays
-  made: the same request asked again (`--id`) goes where it went first and says so, also
-  once that tester is back.
+  sign of life, `doc.tester.alive.<host>`, must have stopped, for as many of its beats as it
+  states in `silent_after` (three if absent) by the hub's clock. `again` then places
+  the run at a tester that can run it. `fresh` does the same for a verdict. `end` also ends
+  a run that such a tester's `fresh` promised and never queued. Each attempt to
+  write looks for that tester again. A change that was made stays made: the same
+  request asked again (`--id`) goes where it went first and says so, also once that
+  tester is back.
 - After a cap that ended without its result no test starts, and the check `cap recovery`
   of `health` says so. `hgl-ai restart HOST` clears that.
 - A task that is over has its runs ended. Once the coordinator gives it out again, after
