@@ -239,12 +239,13 @@ joined by `&&`, and the last one is a program:
 - `tar -xf artifacts/PATH`, which unpacks the whole archive. Names of members after the
   path are not accepted: put what a step needs alone into an archive of its own.
 - a program with a slash in its name, such as `tests/check` or `./check`, with its
-  arguments. Quotes work as in a shell. Variables, patterns and pipes do not.
+  arguments. Quotes work as in a shell, but the word `&&` always joins two parts, also in
+  quotes: no argument can be `&&`. Variables, patterns and pipes do not work.
 
 Each path is relative and has no `..`. Before the first step starts, the tester checks the
 command of every step that is due (hgl-ai#7140). If one cannot start, the run fails at once
-and no step runs. The reason of the step names the part that is not accepted, and these
-forms. That is a result as any other, and the run is not asked for again. In a request for
+and no step runs. The reason of the step names the part that is not accepted, by its text
+(`[path]` for an absolute path) or its number, and these forms. That is a result as any other, and the run is not asked for again. In a request for
 [named programs](#named-programs-for-stack-diagnosis) such a program is `not_run` instead.
 On Windows `run` is [PowerShell](#windows-x64), and this check does not apply.
 

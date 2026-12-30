@@ -94,16 +94,37 @@ pub struct Local {
 const FORMS: &str = "accepted, joined by `&&`: `cd DIR`, `tar -xf artifacts/PATH`, \
     a program with a slash in its name; the last is a program; paths are relative, no `..`";
 
+/// A part of `run` for a reason, which can go into the message of a failed test: without
+/// credentials and absolute paths. Each reader escapes the reason again, so nothing here
+/// needs that and the text does not grow. The forms have to fit behind it where it is cut.
+#[cfg(unix)]
+fn excerpt(args: &[String]) -> String {
+    let plain = |c: char| match c {
+        '\'' | '"' => '`',
+        '\\' => '?',
+        c if c.is_whitespace() => ' ',
+        c if !crate::redact::is_plain(c.encode_utf8(&mut [0; 4])) => '?',
+        c => c,
+    };
+    let text = crate::redact::redact(&args.join(" "));
+    let text: String = text.chars().map(plain).collect();
+    crate::redact::shared(&text, &[], 50)
+}
+
 // Run packed entry points with literal arguments. Some packs first unpack a
 // declared tar file and change directory before running several suites.
 // The driver asks this of each step that is due before the first one starts.
 #[cfg(unix)]
 pub(crate) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> {
     let invalid = |why: &str| std::io::Error::other(format!("{why}; {FORMS}"));
-    // The forms have to fit behind it where a reason is cut.
-    let shown = |args: &[String]| crate::redact::cut(args.join(" "), 60);
-    let words = shlex::split(script)
-        .ok_or_else(|| invalid("a quote or an escape in `run` is not closed"))?;
+    let mut lexer = shlex::Shlex::new(script);
+    let words: Vec<String> = lexer.by_ref().collect();
+    if lexer.had_error {
+        // The words before the open one are whole.
+        let part = 1 + words.iter().filter(|word| *word == "&&").count();
+        let why = format!("a quote or an escape in part {part} of `run` is not closed");
+        return Err(invalid(&why));
+    }
     let directory = |s: &str| {
         !s.is_empty()
             // `cd -` and `cd -P` are no names. A path is joined to where the step is.
@@ -119,7 +140,7 @@ pub(crate) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> 
     let relative = |s: &str| s.contains('/') && directory(s);
     let mut commands = Vec::new();
     let mut program = false;
-    for args in words.split(|s| s == "&&") {
+    for (index, args) in words.split(|s| s == "&&").enumerate() {
         program = match args {
             [cd, path] if cd == "cd" && directory(path) => false,
             [tar, flags, path]
@@ -131,13 +152,16 @@ pub(crate) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> 
                 false
             }
             [path, ..] if relative(path) => true,
-            [] => return Err(invalid("a part of `run` is empty")),
-            _ => return Err(invalid(&format!("`{}` is not accepted", shown(args)))),
+            [] => return Err(invalid(&format!("part {} of `run` is empty", index + 1))),
+            _ => return Err(invalid(&format!("`{}` is not accepted", excerpt(args)))),
         };
         commands.push(args.to_vec());
     }
     if !program {
-        let last = commands.last().map(|args| shown(args)).unwrap_or_default();
+        let last = commands
+            .last()
+            .map(|args| excerpt(args))
+            .unwrap_or_default();
         return Err(invalid(&format!("the last part `{last}` is no program")));
     }
     Ok(commands)
@@ -892,6 +916,9 @@ fn only_packed_programs_are_test_commands() {
 #[test]
 fn a_refused_command_names_its_part_and_the_accepted_forms() {
     let long = format!("cargo {}", "x".repeat(400));
+    let controls = format!("cargo '{}'", "\u{1b}".repeat(50));
+    let quotes = format!("cargo '{}'", "\"".repeat(50));
+    let long_cd = format!("cd {}", "x".repeat(400));
     let members = "`tar -xf artifacts/x/x.tar.gz one two` is not accepted; ";
     for (script, part) in [
         (
@@ -911,20 +938,42 @@ fn a_refused_command_names_its_part_and_the_accepted_forms() {
             "tests/check && cd units",
             "the last part `cd units` is no program; ",
         ),
-        ("tests/check &&", "a part of `run` is empty; "),
-        ("", "a part of `run` is empty; "),
+        ("tests/check &&", "part 2 of `run` is empty; "),
+        ("", "part 1 of `run` is empty; "),
         (
-            "tests/check 'one",
-            "a quote or an escape in `run` is not closed; ",
+            "tests/first && tests/second 'arg && more",
+            "a quote or an escape in part 2 of `run` is not closed; ",
         ),
+        (
+            "tests/check one\\",
+            "a quote or an escape in part 1 of `run` is not closed; ",
+        ),
+        // Quotes do not keep `&&` in an argument.
+        ("tests/check '&&'", "part 2 of `run` is empty; "),
         (long.as_str(), "`cargo xxx"),
+        (controls.as_str(), "`cargo ????"),
+        (quotes.as_str(), "`cargo ````"),
+        (long_cd.as_str(), "the last part `cd xxx"),
+        // The message of a failed test keeps other paths, so the excerpt has none.
+        (
+            "/srv/example/../check --all",
+            "`[path] --all` is not accepted; ",
+        ),
+        (
+            "cargo '\"/srv/example\"'",
+            "`cargo `[path]`` is not accepted; ",
+        ),
     ] {
         let why = packed_command(script).unwrap_err().to_string();
         assert!(why.starts_with(part), "{script}: {why}");
         assert!(why.ends_with(FORMS), "{script}: {why}");
-        // The launcher's reason and the hub's copy are cut, and still have the forms whole.
-        let told = crate::redact::shared(&why, &[], 240);
-        assert!(told.ends_with(FORMS), "{script}: {told}");
+        // The launcher cuts it twice, and the hub's copy again behind the longer of the two
+        // starts. Nothing is lost or escaped on the way.
+        let launcher = crate::redact::single_line(&why, 240);
+        assert_eq!(crate::redact::single_line(&launcher, 240), why);
+        let reason = format!("test command could not start: {why}");
+        assert_eq!(crate::redact::shared(&reason, &[], 300), reason);
+        assert_eq!(crate::redact::shared_lines(&reason, &[]), reason);
     }
 }
 

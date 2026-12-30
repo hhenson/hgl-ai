@@ -13,7 +13,7 @@ use super::step::{Completion, StepContext};
 use super::{Driven, FailurePolicy, FailureSource};
 use crate::exec::{Cancel, HostError, StepSpec};
 
-use crate::parse::{Outcome, Parsed, TestCase};
+use crate::parse::Parsed;
 use crate::recipe::{Need, Step};
 use crate::selection::StepPlan;
 use crate::summary::{Collect, overall};
@@ -306,18 +306,8 @@ impl<'a> Schedule<'a> {
             st.selection = slot.plan.selection;
             st.trigger_skip = slot.plan.trigger_skip;
             st.reason = Some(why.clone());
-            let test = TestCase {
-                xml_id: None,
-                name: step.name.clone(),
-                outcome: Outcome::Fail,
-                message: why,
-                start: 0,
-                end: 0,
-                source: None,
-                group: None,
-            };
             let parsed = Parsed {
-                tests: vec![test],
+                tests: vec![super::failed::of_step(&step.name, why, 0..0)],
                 ..Default::default()
             };
             self.findings[index].add(&step.name, parsed);
