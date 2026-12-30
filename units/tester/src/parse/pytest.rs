@@ -35,8 +35,8 @@ struct Session {
     part: Part,
     /// By heading. Two files can have a test of one name.
     sections: Vec<(String, u64, u64, bool)>,
-    /// By node id, with why.
-    named: Vec<(String, String, u64, u64, bool)>,
+    /// Each summary entry before splitting the node ID from its reason.
+    named: Vec<(String, u64, u64, bool)>,
 }
 
 impl Session {
@@ -44,20 +44,39 @@ impl Session {
     /// that no summary names.
     fn failures(mut self) -> Vec<TestCase> {
         let mut tests = Vec::new();
-        for (id, why, mut start, mut end, error) in self.named {
-            let (node, parameter) = id.find('[').map_or((id.as_str(), ""), |i| id.split_at(i));
+        for (text, mut start, mut end, error) in self.named {
+            let first = text.split_once(" - ").map_or(text.as_str(), |(id, _)| id);
+            let node_end = first.find('[').unwrap_or(first.len());
+            let node = &text[..node_end];
             let heading = match node.split_once("::") {
-                Some((_, name)) => name.replace("::", ".") + parameter,
-                None => id.clone(),
+                Some((_, name)) => name.replace("::", "."),
+                None => node.to_owned(),
             };
-            if let Some(i) = self
+            let section = self
                 .sections
                 .iter()
-                .position(|s| s.0 == heading && s.3 == error)
-            {
+                .enumerate()
+                .filter_map(|(i, section)| {
+                    if section.3 != error {
+                        return None;
+                    }
+                    let parameter = section.0.strip_prefix(&heading)?;
+                    let rest = text[node_end..].strip_prefix(parameter)?;
+                    (rest.is_empty() || rest.starts_with(" - "))
+                        .then_some((i, text.len() - rest.len()))
+                })
+                .max_by_key(|&(i, split)| (split, std::cmp::Reverse(i)));
+
+            let split = if let Some((i, split)) = section {
                 (_, start, end, _) = self.sections.remove(i);
-            }
-            tests.push((id, why, start, end));
+                Some(split)
+            } else {
+                summary_reason(&text)
+            };
+            let (id, why) = split.map_or((text.as_str(), ""), |i| {
+                (&text[..i], text.get(i + 3..).unwrap_or(""))
+            });
+            tests.push((id.to_owned(), why.to_owned(), start, end));
         }
         let rest = self.sections.into_iter();
         tests.extend(rest.map(|(name, start, end, _)| (name, String::new(), start, end)));
@@ -73,6 +92,37 @@ impl Session {
         };
         tests.into_iter().map(failed).collect()
     }
+}
+
+/// Without a heading, a balanced bracket expression in the reason does not
+/// close the parameter. An extra closing bracket at a separator or at the
+/// end can belong to the parameter itself.
+fn summary_reason(text: &str) -> Option<usize> {
+    let first = text.find(" - ")?;
+    let Some(open) = text[..first].find('[') else {
+        return Some(first);
+    };
+    let mut depth = 0;
+    let mut reason = None;
+    for (offset, byte) in text.bytes().enumerate().skip(open) {
+        match byte {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                let end = offset + 1;
+                if depth <= 0 && text[end..].starts_with(" - ") {
+                    if reason.is_none() || depth < 0 {
+                        reason = Some(end);
+                    }
+                    depth = 0;
+                } else if depth < 0 && end == text.len() {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    reason
 }
 
 pub fn parse(log: &[u8]) -> Parsed {
@@ -113,20 +163,8 @@ pub fn parse(log: &[u8]) -> Parsed {
             && let Some((kind @ ("FAILED" | "ERROR"), text)) = t.split_once(' ')
             && !text.is_empty()
         {
-            let (id, why) = match text.split_once(" - ") {
-                Some((first, _)) if first.contains('[') => text
-                    .rfind("] - ")
-                    .map_or((text, ""), |i| (&text[..i + 1], &text[i + 4..])),
-                Some(pair) => pair,
-                None => (text, ""),
-            };
-            now.named.push((
-                id.to_owned(),
-                why.to_owned(),
-                l.start,
-                l.end,
-                kind == "ERROR",
-            ));
+            now.named
+                .push((text.to_owned(), l.start, l.end, kind == "ERROR"));
         }
     }
     // One that was cut off has no total.
@@ -202,6 +240,39 @@ mod tests {
             &log[t.start as usize..t.end as usize],
             b"FAILED a.py::test_x[a] - b] - boom"
         );
+    }
+
+    #[test]
+    fn parameter_boundaries_survive_brackets_in_reasons_and_omitted_reasons() {
+        let section = "___ test_x[1] ___\nE   assert a[0] - b == 0";
+        let summary = "=== short test summary info ===\n\
+            FAILED a.py::test_x[1] - assert a[0] - b == 0\n\
+            FAILED a.py::test_x[a] - b]\n\
+            === 2 failed, 1 passed in 0.01s ===\n";
+        for prefix in [String::new(), format!("=== FAILURES ===\n{section}\n")] {
+            let log = format!("{prefix}{summary}");
+            let p = parse(log.as_bytes());
+            assert_eq!(
+                named(&p),
+                [
+                    ("a.py::test_x[1]", "assert a[0] - b == 0"),
+                    ("a.py::test_x[a] - b]", "")
+                ]
+            );
+            assert_eq!(p.unnamed, (1, 0, 0));
+            let t = &p.tests[0];
+            let expected = if prefix.is_empty() {
+                "FAILED a.py::test_x[1] - assert a[0] - b == 0"
+            } else {
+                section
+            };
+            assert_eq!(&log[t.start as usize..t.end as usize], expected);
+            let t = &p.tests[1];
+            assert_eq!(
+                &log[t.start as usize..t.end as usize],
+                "FAILED a.py::test_x[a] - b]"
+            );
+        }
     }
 
     #[test]

@@ -1179,6 +1179,10 @@ fn malformed_attributes_cannot_clear_a_failed_case() {
         for input in [
             br#"<testsuite><testcase name="x" status=skipped/></testsuite>"#.as_slice(),
             br#"<failure 'int'/><testsuite><testcase name="x"/></testsuite>"#,
+            br#"<failure'int'/><testsuite><testcase name="x"/></testsuite>"#,
+            br#"<failure=1/><testsuite><testcase name="x"/></testsuite>"#,
+            br#"<testcase//><testsuite><testcase name="x"/></testsuite>"#,
+            br#"<testsuite>< /><testcase name="x"/></testsuite>"#,
         ] {
             let retry = parse(input, source);
             assert!(retry.incomplete_xml);
@@ -1230,6 +1234,9 @@ fn parse_tag(t: &str) -> (String, Vec<(String, String)>, bool) {
     let t = t.trim();
     let (name, mut rest) = t.split_once(|c: char| c.is_whitespace()).unwrap_or((t, ""));
     let mut attrs = Vec::new();
+    if name.is_empty() || name.contains(['=', '"', '\'', '/', '>']) {
+        return (name.to_owned(), attrs, true);
+    }
     loop {
         rest = rest.trim_start();
         let Some(eq) = rest.find('=') else { break };

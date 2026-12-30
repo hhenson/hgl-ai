@@ -345,6 +345,15 @@ pub(crate) mod tests {
             let b = shared(&s, &[windows_root]);
             assert_eq!(b.tests.failures[0].message, masked);
         }
+        for root in [r"D:\", r"\\?\D:\"] {
+            s.tests.failures[0].message =
+                r"d: 1; D:relative; D:\scratch\x; \\?\D:/scratch/x".into();
+            let b = shared(&s, &[std::path::Path::new(root)]);
+            assert_eq!(
+                b.tests.failures[0].message,
+                r"d: 1; D:relative; [path]\scratch\x; [path]/scratch/x"
+            );
+        }
     }
 
     #[test]

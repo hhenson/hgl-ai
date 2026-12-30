@@ -36,6 +36,7 @@ fn name_paths(s: &str, known: &[(&std::path::Path, &str)]) -> String {
         } else {
             path.trim_end_matches('/')
         };
+        let drive_root = drive && path.len() == 2;
         let pattern;
         let matches: Box<dyn Iterator<Item = _>> = if drive {
             let body = path
@@ -43,7 +44,8 @@ fn name_paths(s: &str, known: &[(&std::path::Path, &str)]) -> String {
                 .map(regex::escape)
                 .collect::<Vec<_>>()
                 .join(r"[/\\]");
-            let Ok(compiled) = Regex::new(&format!(r"(?i)(?:\\\\\?\\)?{body}")) else {
+            let separator = if drive_root { r"[/\\]" } else { "" };
+            let Ok(compiled) = Regex::new(&format!(r"(?i)(?:\\\\\?\\)?{body}{separator}")) else {
                 continue;
             };
             pattern = compiled;
@@ -57,9 +59,13 @@ fn name_paths(s: &str, known: &[(&std::path::Path, &str)]) -> String {
             continue;
         };
         if let Some(named) = replace_path_matches(&s, matches, |span| {
-            AFTER_PATH
-                .is_match(&s[span.end..])
-                .then_some((span.end, *name))
+            if drive_root {
+                Some((span.end - 1, *name))
+            } else {
+                AFTER_PATH
+                    .is_match(&s[span.end..])
+                    .then_some((span.end, *name))
+            }
         }) {
             s = named;
         }
