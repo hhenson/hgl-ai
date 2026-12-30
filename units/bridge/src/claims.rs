@@ -273,9 +273,10 @@ fn ended(dir: &Path, key: &str) -> Result<std::result::Result<Option<File>, &'st
         }
         #[cfg(target_os = "linux")]
         if linux::running(
-            run,
+            &run,
             &dir.join(format!("{task}.run.lock")),
             Path::new("/proc"),
+            Path::new(kit::slice_record::CGROUP_ROOT),
         )? {
             return Ok(Err(RUNS));
         }

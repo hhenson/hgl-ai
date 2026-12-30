@@ -11,7 +11,7 @@ use std::{
     path::Path,
 };
 
-pub(super) fn running(file: File, lock: &Path, proc: &Path) -> Result<bool> {
+pub(super) fn running(file: &File, lock: &Path, proc: &Path, cgroups: &Path) -> Result<bool> {
     let mut id = String::new();
     file.take(65).read_to_string(&mut id)?;
     if id.is_empty() {
@@ -29,8 +29,16 @@ pub(super) fn running(file: File, lock: &Path, proc: &Path) -> Result<bool> {
 
     // Current roles creates this marker before writing the ID. Only a missing
     // record calls for the older protocol. Another run's slice never counts.
-    match SliceRecord::read_optional(&lock.with_extension(format!("{id}.slice"))) {
-        Ok(Some(record)) => match record.state() {
+    // As in roles, resolve links in the state directory while leaving the
+    // record itself for the kit to open without following links.
+    let record = lock.with_extension(format!("{id}.slice"));
+    let dir = record
+        .parent()
+        .context("no state directory")?
+        .canonicalize()?;
+    let path = dir.join(record.file_name().context("no slice record name")?);
+    match SliceRecord::read_optional(&path) {
+        Ok(Some(record)) => match record.state_in(cgroups, way::boot_id().as_deref()) {
             SliceState::Empty => Ok(false),
             SliceState::Populated(_) => Ok(true),
             SliceState::Unknown(why) => anyhow::bail!("unknown state of the run's slice: {why}"),
@@ -144,7 +152,7 @@ mod tests {
         let lock = root.join("task.run.lock");
         fs::write(&lock, "abc").unwrap();
         fs::write(lock.with_extension("previous.slice"), "").unwrap();
-        let check = || running(File::open(&lock).unwrap(), &lock, root);
+        let check = || running(&File::open(&lock).unwrap(), &lock, root, root);
         let path = root.join("42");
         fs::create_dir(&path).unwrap();
         stat(&path, 'S', 21);
@@ -176,7 +184,7 @@ mod tests {
         let root = dir.path();
         let lock = root.join("task.run.lock");
         fs::write(&lock, "abc").unwrap();
-        let check = || running(File::open(&lock).unwrap(), &lock, root);
+        let check = || running(&File::open(&lock).unwrap(), &lock, root, root);
         let path = root.join("42");
         fs::create_dir(&path).unwrap();
         stat(&path, 'R', 20);
@@ -232,15 +240,42 @@ mod tests {
     }
 
     #[test]
+    fn only_the_state_directory_may_be_a_link() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("state")).unwrap();
+        symlink("state", root.join("alias")).unwrap();
+        let lock = root.join("alias/task.run.lock");
+        fs::write(&lock, "abc").unwrap();
+        let check = || running(&File::open(&lock).unwrap(), &lock, root, root);
+        fs::create_dir(root.join("42")).unwrap();
+        fs::write(root.join("42/environ"), b"HGL_AI_RUN=abc\0").unwrap();
+        assert!(check().unwrap(), "legacy marker through a linked directory");
+        let record = lock.with_extension("abc.slice");
+        fs::write(&record, "").unwrap();
+        assert!(
+            !check().unwrap(),
+            "pre-launch record through a linked directory"
+        );
+        fs::rename(&record, root.join("state/target")).unwrap();
+        symlink("target", &record).unwrap();
+        assert!(check().is_err(), "the record itself is a link");
+    }
+
+    #[test]
     fn a_current_run_uses_its_own_slice_record() {
         let dir = tempfile::tempdir().unwrap();
+        let cgroups = dir.path().canonicalize().unwrap();
         let lock = dir.path().join("task.run.lock");
         fs::write(&lock, "abc").unwrap();
         let check = || {
             running(
-                File::open(&lock).unwrap(),
+                &File::open(&lock).unwrap(),
                 &lock,
                 &dir.path().join("absent"),
+                &cgroups,
             )
         };
         let record = lock.with_extension("abc.slice");
@@ -248,5 +283,19 @@ mod tests {
         assert!(!check().unwrap(), "no command launched");
         fs::write(&record, "{").unwrap();
         assert!(check().is_err(), "incomplete record");
+
+        let name = "app-hgl_ai_cap_1_0_2.slice";
+        let slice =
+            SliceRecord::new(name.into(), format!("/{name}"), way::boot_id().unwrap()).unwrap();
+        fs::write(&record, serde_json::to_vec(&slice).unwrap()).unwrap();
+        let group = cgroups.join(name);
+        fs::create_dir(&group).unwrap();
+        let events = group.join("cgroup.events");
+        fs::write(&events, "frozen 0\n").unwrap();
+        assert!(check().is_err(), "unknown population");
+        fs::write(&events, "populated 1\n").unwrap();
+        assert!(check().unwrap(), "a process remains in the slice");
+        fs::write(&events, "populated 0\n").unwrap();
+        assert!(!check().unwrap(), "the slice is empty");
     }
 }
