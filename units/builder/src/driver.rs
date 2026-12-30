@@ -102,6 +102,8 @@ pub struct Options {
     /// A gate build: its result is a verdict, so the executor's gate preflight runs first,
     /// whatever chose its steps (a full verdict runs every step, hgl-ai#1073).
     pub gate: bool,
+    /// Compile the checks package without running its proof commands.
+    pub compile_only: bool,
     /// A build run retrying a failed gate needs each selected step's whole suite.
     pub gate_rerun: bool,
     /// A Ready build: its pass is proof a gate can reuse when it has a prepared
@@ -186,6 +188,7 @@ pub(crate) fn checks_proof_base<'a>(
     builder_job: bool,
 ) -> Result<Option<&'a str>, &'static str> {
     if builder_job
+        && !opts.compile_only
         && (opts.gate || opts.ready || opts.gate_rerun)
         && checks_unit(&recipe.repo, recipe.unit.as_deref())
     {

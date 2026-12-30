@@ -3,6 +3,27 @@
 Builds a pushed unit head or a gate merge. A passing build includes the
 programs and release test files. The tester runs them.
 
+The lander can ask for a compile-only gate with `req.builder.run.v3`.
+The builder selects compilation and packing steps, their prerequisites
+and the requested `quick_steps` from the landed recipe. It packs the
+test programs without handing them to the tester. A pass carries
+`proof: compiled` for the merged tree and base. It gives no test verdict.
+
+Compile-only planning recognizes Cargo builds, test compilation with
+`--no-run`, and reviewed `sh pack.sh` scripts. The Cargo parser collects
+the programs from JSON compiler messages. Quick steps and prerequisites
+must also be recognized build commands, including the repository's format
+and Clippy checks. Review a new wrapper or command in `src/lane/compile.rs`
+before using it in a gate. Packing checks the release plan against the
+compiled suites. Reuse checks the original file inventory again.
+
+With `compile_only.keep`, the stack generation and UTC deadline are
+recorded from acceptance. The pass and its charge for the producer's
+pack are saved together. Reuse shares that charge. The lander can end
+a reservation early with `req.builder.release-pack.v1` addressed to the
+recorded host. Cleanup waits for the last reservation and active reads.
+`build show BUILD` displays the generation, deadline and byte count.
+
 A unit is `units/<unit>` of its repository. The unit `repository` is the
 root: a repository without `units/` is that one unit, with `recipe.toml`,
 `tests.toml`, `tests/` and `scripts/` there. Its version is the last commit
@@ -178,6 +199,10 @@ it, and why its table was refused, or the full JSON document with
 
 | Key | Default | Range | What it is |
 | --- | --- | --- | --- |
+| `keep_limit` | `24h` | 1 s to 24 h | longest reservation from acceptance |
+| `kept_bytes` | 68719476736 | nonnegative bytes | total room for kept packs on this host |
+| `transfer_idle` | `5m` | 1 s to 24 h | durable protection for a named test transfer between requests, renewed in the second half of the interval |
+| `keep_sweep` | `60s` | 1 s to 24 h | between checks for expired reservations and deferred pruning |
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
 | `ready_ask` | `30s` | 1 s to 5 min | for the coordinator's choice of a Ready's host ([Placement](#placement)); the asker's own deadline ends it earlier |
 | `kept_retry` | `30s` | 1 s to 1 h | between checks for missed task ends and retries to free checkouts that remote commands may still write |

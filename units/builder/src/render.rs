@@ -870,6 +870,33 @@ fn status_meta(out: &mut String, row: &Value, raw_status: Option<&str>) {
     if !details.is_empty() {
         let _ = writeln!(out, "details:  {}", details.join(", "));
     }
+    if row["proof"] == "compiled" {
+        out.push_str("proof:    compiled (no tests run)\n");
+    }
+    if let Some(stack) = row["compile_only"]["keep"]["stack"].as_str() {
+        let until = opt_str(&row["compile_only"]["keep"], "until").unwrap_or("-");
+        let size = row["pack_bytes"].as_u64().map_or_else(
+            || {
+                if matches!(row["status"].as_str(), Some("queued" | "running"))
+                    && row["reservation_ended"].is_null()
+                {
+                    "pending".to_owned()
+                } else {
+                    "not reserved".to_owned()
+                }
+            },
+            |n| format!("{n} bytes"),
+        );
+        let _ = writeln!(
+            out,
+            "pack:     stack generation {} until {} ({size})",
+            clean(stack, 160),
+            clean(until, 32)
+        );
+        if let Some(reason) = row["reservation_ended"]["reason"].as_str() {
+            let _ = writeln!(out, "ended:    {}", clean(reason, 32));
+        }
+    }
     if let Some(reused) = row.get("reused").and_then(Value::as_object) {
         let how = reused
             .get("how")
@@ -1940,6 +1967,9 @@ claim_late         1h
 claim_look         2m
 fault_known        7d
 fetch_main         10m
+keep_limit         1d
+keep_sweep         1m
+kept_bytes         68719476736
 kept_retry         30s
 look_retry         30s
 owner_retry        30s
@@ -1953,6 +1983,7 @@ result_retry       15s
 rules_retry        30s
 standby_return     2s
 step_output        5s
+transfer_idle      5m
 ";
         assert_eq!(super::waits("host-a", &doc), want);
 
