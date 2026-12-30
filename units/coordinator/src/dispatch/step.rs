@@ -114,6 +114,7 @@ struct Ask {
     land: Option<(u64, String)>,
     /// The change whose reviewer is asked again: its PR and head.
     review: Option<(u64, String)>,
+    writer_aside: Option<String>,
     /// The task is to end.
     closes: bool,
     /// The bridge of the worker's host does not answer.
@@ -162,6 +163,19 @@ fn read(req: &Message) -> Result<Ask, String> {
         }
         _ => (None, None),
     };
+    let writer_aside = match value.get("set_aside") {
+        Some(v) if step == "review" => Some(
+            v.as_str()
+                .filter(|s| hgl_ai_kit::hub::is_head(s))
+                .ok_or("set-aside commit must be a full commit")?
+                .to_owned(),
+        ),
+        Some(_) => return Err("a writer line can only be set aside for review".into()),
+        None => None,
+    };
+    if writer_aside.is_some() && b["reason"].as_str().is_none_or(|s| s.trim().is_empty()) {
+        return Err("setting aside a writer line needs a reason".into());
+    }
     let over = value["over"] == true;
     if over && value.get("account").is_none() {
         return Err("--over needs --account: one on a host whose bridge answers".into());
@@ -174,6 +188,7 @@ fn read(req: &Message) -> Result<Ask, String> {
         reason: text(&b["reason"]).unwrap_or_default(),
         land,
         review,
+        writer_aside,
         closes: step == "closed",
         over,
     })
@@ -661,6 +676,9 @@ impl Handling<'_> {
         let mut asked = asked_by(request, ask, tuning.step_reason_bytes);
         if let Some((pr, head)) = &ask.review {
             let change = (*pr, head.as_str());
+            if let Some(commit) = &ask.writer_aside {
+                return Box::pin(self.set_aside_writers(hub, j, rev, change, commit, asked)).await;
+            }
             let waits = crate::question::aside(&j.row.asks_owner(hub, &self.reading).await?);
             if Self::first_review(&j.row, request, waits.is_some()) {
                 if let Some(waits) = &waits {
@@ -800,6 +818,53 @@ impl Handling<'_> {
             done: false,
         };
         Box::pin(self.take_up(hub, j, rev, step)).await
+    }
+
+    async fn set_aside_writers(
+        &self,
+        hub: &dyn Hub,
+        mut j: Journal,
+        rev: Revision,
+        (pr, head): (u64, &str),
+        commit: &str,
+        asked: AskedBy,
+    ) -> Result<Result<Vec<String>, String>> {
+        let task = j.row.task.clone();
+        let review = &mut j.row.review;
+        let already_saved = review
+            .writer_aside
+            .as_ref()
+            .is_some_and(|aside| aside.asked.request == asked.request);
+        if !already_saved {
+            let Some(now) = review.visit() else {
+                return Ok(Err(
+                    "the task has no open pull request with a known head".into()
+                ));
+            };
+            if (now.pr, now.head.as_str()) != (pr, head) || review.awaits_push() {
+                return Ok(Err("the pull request or head is no longer current".into()));
+            }
+            let rules = rules(hub).await?;
+            if review.writers.chain(&task, head, &rules).is_ok() {
+                return Ok(Err("no detached writer line to set aside".into()));
+            }
+            if let Err(why) = review.writers.chain_with(&task, head, &rules, Some(commit)) {
+                return Ok(Err(why));
+            }
+            review.writer_aside = Some(crate::review::WriterAside {
+                pr,
+                head: head.into(),
+                commit: commit.into(),
+                asked,
+                published: false,
+            });
+            let trigger = hub.events_tail().await?.seq;
+            review.refresh(&task, trigger, None, &rules, &self.landing);
+            j.save(hub, Some(rev)).await?;
+        }
+        let trigger = hub.events_tail().await?.seq;
+        Box::pin(self.route(hub, &task, trigger)).await?;
+        Ok(Ok(vec![format!("detached writer line at {commit}")]))
     }
 
     /// `--over`, where a bind of the worker is open on a host whose bridge does

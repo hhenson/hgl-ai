@@ -631,18 +631,28 @@ impl Writers {
         task: &Task,
         head: &str,
         rules: &Rules,
-    ) -> Result<BTreeSet<String>, &'static str> {
+    ) -> Result<BTreeSet<String>, String> {
+        self.chain_with(task, head, rules, None)
+    }
+
+    pub fn chain_with(
+        &self,
+        task: &Task,
+        head: &str,
+        rules: &Rules,
+        aside: Option<&str>,
+    ) -> Result<BTreeSet<String>, String> {
         if self.conflict {
-            return Err("conflicting turn evidence");
+            return Err("conflicting turn evidence".into());
         }
         if self.uncovered {
-            return Err("waiting for retained writer history");
+            return Err("waiting for retained writer history".into());
         }
         if self.unreadable {
-            return Err("retained writer history unavailable");
+            return Err("retained writer history unavailable".into());
         }
         if self.done.keys().any(|id| !self.ends.contains_key(id)) {
-            return Err("missing owing turn");
+            return Err("missing owing turn".into());
         }
         if self
             .starts
@@ -657,11 +667,10 @@ impl Writers {
                 .keys()
                 .any(|id| !self.originals.completions.contains_key(id))
         {
-            return Err("unverified retained writer evidence");
+            return Err("unverified retained writer evidence".into());
         }
         let mut writers = BTreeSet::new();
         let mut links = BTreeMap::new();
-        let mut starts = BTreeSet::new();
         let mut carried = None;
         let mut tips = BTreeMap::new();
         let mut completed = BTreeSet::new();
@@ -690,10 +699,10 @@ impl Writers {
                             && (s.carried != turn.carried || s.wrote != turn.wrote))
                 })
             {
-                return Err("conflicting writer turn");
+                return Err("conflicting writer turn".into());
             }
             if turn.task.as_ref() != Some(task) || turn.binding.unwrap_or_default() == 0 {
-                return Err("missing turn task or binding");
+                return Err("missing turn task or binding".into());
             }
             let start = turn
                 .start_head
@@ -718,17 +727,14 @@ impl Writers {
                 {
                     done.end_head.as_deref()
                 }
-                (Some(false), None) => return Err("round end owed"),
-                _ => return Err("missing or conflicting round end"),
+                (Some(false), None) => return Err("round end owed".into()),
+                _ => return Err("missing or conflicting round end".into()),
             }
             .filter(|h| crate::events::commit(h))
             .ok_or("missing turn end head")?;
             tips.insert(id, end);
-            if start != end {
-                starts.insert(start);
-                if links.insert(end, start).is_some() {
-                    return Err("conflicting writer chain");
-                }
+            if start != end && links.insert(end, start).is_some() {
+                return Err("conflicting writer chain".into());
             }
             let origin = began
                 .filter(|s| s.carried.is_some() || s.wrote.is_some())
@@ -746,19 +752,19 @@ impl Writers {
                         && wrote.iter().all(|f| valid_family(f)) =>
                 {
                     if carried.replace(start).is_some() {
-                        return Err("conflicting carried head");
+                        return Err("conflicting carried head".into());
                     }
                     writers.extend(wrote.iter().cloned());
                 }
                 (None, None) => (),
-                _ => return Err("incomplete carried authors"),
+                _ => return Err("incomplete carried authors".into()),
             }
             if turn.seat["role"] == "pin" {
                 if turn.role.as_deref() != Some("pin-updater")
                     || turn.family.is_some()
                     || turn.model.is_some()
                 {
-                    return Err("conflicting pin evidence");
+                    return Err("conflicting pin evidence".into());
                 }
                 continue;
             }
@@ -769,12 +775,12 @@ impl Writers {
                 .ok_or("unknown writer family")?;
             let model = turn.model.as_deref().ok_or("missing writer model")?;
             if rules.family(model).ok() != Some(family) {
-                return Err("unknown or conflicting model family");
+                return Err("unknown or conflicting model family".into());
             }
             writers.insert(family.clone());
         }
         if self.starts.keys().any(|id| !completed.contains(id)) {
-            return Err("missing writer end");
+            return Err("missing writer end".into());
         }
         let mut prior = BTreeMap::new();
         for (id, turn) in &self.ends {
@@ -784,7 +790,7 @@ impl Writers {
                 .or_else(|| self.starts.get(&turn.id).and_then(|s| s.from_turn.as_ref()))
             {
                 if tips.get(from).copied() != turn.start_head.as_deref() {
-                    return Err("missing prior writer turn");
+                    return Err("missing prior writer turn".into());
                 }
                 prior.insert(id, from);
             }
@@ -800,29 +806,117 @@ impl Writers {
                     break;
                 }
                 if !path.insert(cursor) {
-                    return Err("cyclic prior writer turns");
+                    return Err("cyclic prior writer turns".into());
                 }
                 cursor = from;
             }
             checked.extend(path);
         }
         if !tips.values().any(|end| *end == head) {
-            return Err("no writer end at current head");
+            return Err("no writer end at current head".into());
         }
         let mut cursor = head;
         let mut seen = BTreeSet::new();
         while let Some(previous) = links.remove(cursor) {
             seen.insert(cursor);
-            starts.remove(cursor);
             cursor = previous;
             if seen.contains(cursor) {
-                return Err("cyclic writer chain");
+                return Err("cyclic writer chain".into());
             }
         }
-        starts.remove(cursor);
-        if !links.is_empty() || !starts.is_empty() || carried.is_some_and(|h| h != cursor) {
-            return Err("gap in writer chain");
+        if links.is_empty() && carried.is_none_or(|h| h == cursor) {
+            return Ok(writers);
         }
-        Ok(writers)
+
+        let predecessors: BTreeSet<_> = links.values().copied().collect();
+        let detached: Vec<_> = links
+            .keys()
+            .copied()
+            .filter(|end| !predecessors.contains(end))
+            .collect();
+        let commits = if let [tip] = detached.as_slice() {
+            if aside == Some(*tip) {
+                let mut end = *tip;
+                while let Some(start) = links.remove(end) {
+                    end = start;
+                }
+                if links.is_empty() && carried.is_none_or(|h| h == cursor || h == end) {
+                    return Ok(writers);
+                }
+            }
+            tip.to_string()
+        } else if !detached.is_empty() {
+            detached.join(", ")
+        } else if !links.is_empty() {
+            links.keys().copied().collect::<Vec<_>>().join(", ")
+        } else {
+            carried.unwrap_or(cursor).into()
+        };
+        Err(format!("gap in writer chain to {head}: {commits}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reassignment_can_set_aside_a_detached_tip_and_keep_both_families() {
+        let task = Task {
+            repo: "demo".into(),
+            issue: 1,
+        };
+        let main = "1".repeat(40);
+        let detached = "2".repeat(40);
+        let head = "3".repeat(40);
+        let rules: Rules = serde_json::from_value(serde_json::json!({
+            "models": {"first": {"family": "gpt"}, "second": {"family": "claude"}}
+        }))
+        .unwrap();
+        let mut evidence = Writers::default();
+        for (id, host, binding, model, family, tip) in [
+            ("turn-a", "host-a", 1, "first", "gpt", &detached),
+            ("turn-b", "host-b", 2, "second", "claude", &head),
+        ] {
+            let turn = Link {
+                id: id.into(),
+                host: host.into(),
+                seat: serde_json::to_value(task.worker("impl").seat()).unwrap(),
+                binding: Some(binding),
+                family: Some(family.into()),
+                model: Some(model.into()),
+                account: None,
+                runtime: None,
+                started_at: Some("20261229T023700Z".into()),
+                role: Some("implementor".into()),
+                start_head: Some(main.clone()),
+                end_head: Some(tip.clone()),
+                forge_has: Some(true),
+                carried: None,
+                wrote: None,
+                from_turn: None,
+                task: Some(task.clone()),
+            };
+            evidence.starts.insert(id.into(), turn.clone());
+            evidence.originals.starts.insert(id.into(), id.into());
+            evidence.ends.insert(id.into(), turn);
+            evidence.originals.events.insert(id.into(), id.into());
+        }
+
+        let gap = format!("gap in writer chain to {head}: {detached}");
+        assert_eq!(evidence.chain(&task, &head, &rules), Err(gap.clone()));
+        assert_eq!(
+            evidence.chain_with(&task, &head, &rules, Some(&head)),
+            Err(gap)
+        );
+        assert_eq!(
+            evidence.chain_with(&task, &head, &rules, Some(&detached)),
+            Ok(BTreeSet::from(["claude".into(), "gpt".into()]))
+        );
+        evidence.ends.remove("turn-a");
+        assert_eq!(
+            evidence.chain_with(&task, &head, &rules, Some(&detached)),
+            Err("missing writer end".into())
+        );
     }
 }

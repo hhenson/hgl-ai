@@ -1403,6 +1403,17 @@ impl Handling<'_> {
         let (mut j, rev) =
             Journal::load(hub, &self.reading, task, None, tuning.history_reads).await?;
         let mut rev = rev.context("missing task pool")?;
+        if let Some(aside) = &mut j.row.review.writer_aside
+            && !aside.published
+        {
+            let decision = aside.decision(task);
+            if published(hub, &decision, None).await?.is_none() {
+                hub.publish(decision).await?;
+            }
+            aside.published = true;
+            Self::publish_review(hub, &j.row).await?;
+            rev = j.save(hub, Some(rev)).await?;
+        }
         j.row.forge_conflicts = tuning.forge_conflicts == 1;
         self.judge_kept(hub, &mut j, &mut rev).await?;
         // A repeated request takes its place before anything is judged by it.

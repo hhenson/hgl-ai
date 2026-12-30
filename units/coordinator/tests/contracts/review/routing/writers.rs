@@ -27,12 +27,12 @@ async fn a_restart_can_leave_unchanged_turns_behind() {
         (
             "disconnected change",
             &[(OLDER_MAIN, Some(NEXT)), (MAIN, Some(HEAD))],
-            Err("gap in writer chain"),
+            Err(format!("gap in writer chain to {HEAD}: {NEXT}")),
         ),
         (
             "missing end",
             &[(OLDER_MAIN, None), (MAIN, Some(HEAD))],
-            Err("missing writer end"),
+            Err("missing writer end".into()),
         ),
     ] {
         let (p, unit, ctx) = setup_unopened(14, false, Some(MAIN), None).await;
@@ -64,7 +64,7 @@ async fn a_restart_can_leave_unchanged_turns_behind() {
         if let Ok(candidate) = &choice {
             assert_eq!(candidate.writers, ["gpt".into()].into(), "{case}");
         }
-        assert_eq!(choice.map(|_| ()), expected.map_err(String::from), "{case}");
+        assert_eq!(choice.map(|_| ()), expected, "{case}");
         assert_eq!(asks(&p).len(), usize::from(expected.is_ok()), "{case}");
         assert!(answering.findings().is_empty());
     }
