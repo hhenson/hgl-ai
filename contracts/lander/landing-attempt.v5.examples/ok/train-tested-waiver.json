@@ -218,6 +218,18 @@
           "subject": "$KV.doc_rules.rules",
           "after": 43,
           "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "KV_doc_forge",
+          "subject": "$KV.doc_forge.risk.demo.12",
+          "after": 95,
+          "created": "2026-12-20T04:15:30.123456789Z"
+        },
+        {
+          "stream": "KV_doc_forge",
+          "subject": "$KV.doc_forge.risk.demo.14",
+          "after": 96,
+          "created": "2026-12-20T04:15:30.123456789Z"
         }
       ]
     },

@@ -204,7 +204,7 @@
         },
         "evidence": {
           "$ref": "landing-attempt.v7.schema.json#/properties/land/properties/evidence",
-          "description": "Apply the scoped last check with bounds for the needs used. Always bind evt.forge.pr and the exact rules_rev of $KV.doc_rules.rules."
+          "description": "Apply the scoped last check with bounds for the needs used. Always bind evt.forge.pr, $KV.doc_rules.rules at rules_rev and each member's $KV.doc_forge.risk.<repo>.<pr>."
         }
       },
       "required": [

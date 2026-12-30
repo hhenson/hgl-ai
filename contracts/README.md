@@ -312,7 +312,8 @@ duplicates and unknown needs.
 
 Check each required proof or waiver. Bind the evidence actually read
 using the v7 hub bounds, including supporting records and absences.
-Always bind `evt.forge.pr` and `$KV.doc_rules.rules`, whatever the needs.
+Always bind `evt.forge.pr`, `$KV.doc_rules.rules` at `rules_rev` and each
+member's `$KV.doc_forge.risk.<repo>.<pr>`, whatever the needs.
 The other subjects under Evidence in Scoped landing marks, including
 `evt.bridge.turn`, are due for the needs that use them. For `pull-request`
 and `merges`, use the locked PR and merge chain. For `reviewed`, `signed`

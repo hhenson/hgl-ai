@@ -1,0 +1,16 @@
+{
+  "args": [
+    "--request",
+    "verify-head.json",
+    "--json"
+  ],
+  "request": {
+    "repo": "demo",
+    "head": "9a6a93c"
+  },
+  "exit": 1,
+  "result": {
+    "code": "bad-request",
+    "error": "Head must be a full commit ID."
+  }
+}
