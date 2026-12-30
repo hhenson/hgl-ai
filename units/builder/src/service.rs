@@ -2713,7 +2713,7 @@ impl Worker {
         if let Some(pack) = self.packs.get(id, self.lane.cfg.waits.get().artifact_cache) {
             return Ok(pack);
         }
-        if let Some(reason) = self.owner_away(h, id).await? {
+        if let Some(reason) = self.owner_away(h, id, true).await? {
             bail!(reason);
         }
         let d = get(h, id).await?;
