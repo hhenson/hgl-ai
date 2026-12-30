@@ -68,21 +68,6 @@ async fn requests_are_answered_during_a_slow_list_and_before_the_build_has_its_c
     ownership.abort();
 }
 
-// Exercise the service through the same wrapper that takes over from a former builder.
-async fn during_tree(site: &Site) -> Running {
-    let late = standby::Late::new(true);
-    late.begin(Builder::new(
-        Contracts::built().unwrap(),
-        site.worker.clone(),
-    ));
-    Builder::service(site.h.clone())
-        .boot(site.h.clock().now(), Some("Display-Name"))
-        .started(site.h.clock().now())
-        .start(late)
-        .await
-        .unwrap()
-}
-
 async fn accepted_beside_tree(memory: &MemoryHub, site: &Site) {
     let bridge = memory.connect("bridge.host-a");
     let until = bridge.clock().now() + chrono::Duration::seconds(60);
@@ -109,7 +94,7 @@ async fn a_run_is_accepted_during_an_end_and_the_new_opening_survives() {
     });
     let ownership = site.worker.start(site.h.clone()).await.unwrap();
     site.worker.slots.first_look().await;
-    let mut service = during_tree(&site).await;
+    let mut service = site.serve().await;
     clock.advance(chrono::Duration::seconds(2));
     let evt = h.stream_state(landing::EVT).await.unwrap();
     let mut end = decided((&memory, h), "closed", ("demo", 13), evt.last + 1).await;
@@ -173,12 +158,51 @@ async fn a_run_is_accepted_during_an_end_and_the_new_opening_survives() {
     assert!(place.unpushed && tree.removed.is_empty());
 }
 
+/// Cancelling the override's waiter must not let the owner issue another
+/// removal while the first blocking command still runs.
+#[tokio::test(start_paused = true)]
+async fn a_second_stop_keeps_automatic_cleanup_behind_a_held_override() {
+    let (memory, _) = fleet();
+    let site = Site::scripted(&memory, LINUX).await;
+    let h = site.h.as_ref();
+    let worker = &site.worker;
+    let script = worker.lane.cfg.script.as_ref().unwrap();
+    had_place(h, LINUX, "demo", 12).await;
+    let end = ended_with(h, 9, json!([])).await;
+    worker.queue_landing(h, "demo", 12, end).await.unwrap();
+    let (begins, release) = hold(&script.remove);
+    let body = json!({"way":"tree-remove","item":{"id":"host-a=demo=13","host":LINUX},
+        "reason":"save"});
+    let ask = message(&body);
+    let ov = serde_json::from_value(body).unwrap();
+    assert!(
+        worker
+            .tree_override(site.h.clone(), &ask, &ov)
+            .await
+            .is_none()
+    );
+    begins.await.unwrap();
+    worker.end_running();
+    worker.finish_tree_overrides().await;
+    assert!(worker.cleanup.try_lock().is_err());
+    let mut automatic = Box::pin(worker.remove_saved(h));
+    assert!(automatic.as_mut().now_or_never().is_none());
+    assert!(script.tree.lock().unwrap().removed.is_empty());
+    release.send(()).unwrap();
+    automatic.await;
+    let tree = script.tree.lock().unwrap();
+    assert_eq!(
+        tree.removed,
+        ["host-a=demo=13 --salvage --id ask", "host-a=demo=12"]
+    );
+}
+
 // Play the checkout of main without fetching the recipe from a repository.
 struct TreeAdmin(Arc<Lane>);
 
 impl Admin for TreeAdmin {
-    fn remove_place(&self, key: &str) -> Result<Value> {
-        self.0.remove_place(key)
+    fn remove_place(&self, key: &str, id: &str, life: Option<u64>) -> Result<Value> {
+        self.0.remove_place(key, id, life)
     }
 
     fn refresh(&self, repo: &str, _: &str) -> Result<()> {
@@ -198,7 +222,7 @@ async fn a_run_is_accepted_while_each_tree_override_waits_for_its_reply() {
         let lane = site.worker.lane.clone();
         let script = lane.cfg.script.clone().unwrap();
         site.worker = site.worker.with_admin(Arc::new(TreeAdmin(lane)));
-        let mut service = during_tree(&site).await;
+        let mut service = site.serve().await;
         let (item, hook) = if way == "tree-remove" {
             (json!({"id":"host-a=demo=13","host":LINUX}), &script.remove)
         } else {

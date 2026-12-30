@@ -452,7 +452,7 @@ struct Refresh {
 }
 
 impl Admin for Refresh {
-    fn remove_place(&self, _: &str) -> Result<Value> {
+    fn remove_place(&self, _: &str, _: &str, _: Option<u64>) -> Result<Value> {
         unreachable!()
     }
     fn refresh(&self, _: &str, _: &str) -> Result<()> {
@@ -464,43 +464,16 @@ impl Admin for Refresh {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_deferred_override_stays_with_its_builder_until_shutdown() {
-    for second_stop in [false, true] {
-        let site = Site::new(LINT).await;
-        let (begun, begins) = oneshot::channel();
-        let (go, going) = mpsc::channel();
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let worker = site.worker.clone().with_admin(Arc::new(Refresh {
-            held: Mutex::new(Some((begun, going))),
-            done: done.clone(),
-        }));
-        let body = json!({"way":"recipe","item":{"id":"demo"},"reason":"landed"});
-        let ask = message(&body);
-        let ov = serde_json::from_value(body).unwrap();
-        assert!(worker.tree_override(site.h.clone(), &ask, &ov).is_none());
-        begins.await.unwrap();
-        worker.quiesce();
-        let mut stop = Box::pin(worker.finish_tree_overrides());
-        assert!(stop.as_mut().now_or_never().is_none());
-        if second_stop {
-            worker.end_running();
-            stop.await;
-            assert!(worker.recovery_ended().now_or_never().is_none());
-            go.send(()).unwrap();
-        } else {
-            go.send(()).unwrap();
-            stop.await;
-        }
-        worker.recovery_ended().await;
-        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
-    }
+struct HeldRefresh {
+    worker: Worker,
+    begins: oneshot::Receiver<()>,
+    go: mpsc::Sender<()>,
+    done: Arc<std::sync::atomic::AtomicBool>,
+    ask: Message,
+    ov: Override,
 }
 
-/// A second stop drops the request, and its thread still uses the checkout of main.
-#[tokio::test(start_paused = true)]
-async fn the_lock_stays_while_an_activation_uses_the_main_checkout() {
-    let site = Site::new(LINT).await;
+fn held_refresh(site: &Site) -> HeldRefresh {
     let (begun, begins) = oneshot::channel();
     let (go, going) = mpsc::channel();
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -509,20 +482,66 @@ async fn the_lock_stays_while_an_activation_uses_the_main_checkout() {
         done: done.clone(),
     }));
     let body = json!({"way":"recipe","item":{"id":"demo"},"reason":"landed"});
-    let ov: Override = serde_json::from_value(body.clone()).unwrap();
     let ask = message(&body);
+    let ov = serde_json::from_value(body).unwrap();
+    HeldRefresh {
+        worker,
+        begins,
+        go,
+        done,
+        ask,
+        ov,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deferred_override_stays_with_its_builder_until_shutdown() {
+    for second_stop in [false, true] {
+        let site = Site::new(LINT).await;
+        let held = held_refresh(&site);
+        let worker = &held.worker;
+        assert!(
+            worker
+                .tree_override(site.h.clone(), &held.ask, &held.ov)
+                .await
+                .is_none()
+        );
+        held.begins.await.unwrap();
+        worker.quiesce();
+        let mut stop = Box::pin(worker.finish_tree_overrides());
+        assert!(stop.as_mut().now_or_never().is_none());
+        if second_stop {
+            worker.end_running();
+            stop.await;
+            assert!(worker.recovery_ended().now_or_never().is_none());
+            held.go.send(()).unwrap();
+        } else {
+            held.go.send(()).unwrap();
+            stop.await;
+        }
+        worker.recovery_ended().await;
+        assert!(held.done.load(std::sync::atomic::Ordering::SeqCst));
+    }
+}
+
+/// A second stop drops the request, and its thread still uses the checkout of main.
+#[tokio::test(start_paused = true)]
+async fn the_lock_stays_while_an_activation_uses_the_main_checkout() {
+    let site = Site::new(LINT).await;
+    let held = held_refresh(&site);
+    let worker = &held.worker;
     tokio::select! {
-        changed = worker.way(site.h.clone(), &ask, &ov) => panic!("{:?}", changed.err()),
-        begun = begins => begun.unwrap(),
+        changed = worker.way(site.h.clone(), &held.ask, &held.ov) => panic!("{:?}", changed.err()),
+        begun = held.begins => begun.unwrap(),
     }
     worker.end_running();
     assert!(worker.recovery_ended().now_or_never().is_none());
     let mut task = no_owner_task();
     let mut handing = Box::pin(worker.hand_over(site.h.as_ref(), &mut task));
     assert!(handing.as_mut().now_or_never().is_none());
-    go.send(()).unwrap();
+    held.go.send(()).unwrap();
     assert!(handing.await);
-    assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(held.done.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 /// A stop overtakes the claim: the record says `running` once more, and then `queued`.

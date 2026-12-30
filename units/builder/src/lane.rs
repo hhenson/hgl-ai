@@ -632,7 +632,7 @@ impl Lane {
     }
     /// Tree's list, without the sizes: their walk of every checkout takes minutes on a host
     /// with many, and nothing here reads them (hgl-ai#6569).
-    fn listed(&self) -> Result<Value> {
+    pub(crate) fn listed(&self) -> Result<Value> {
         self.tree("list", &[NO_SIZE], None)
     }
     /// Keep every other make, copy and removal of this process off the task of `place` until

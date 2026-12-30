@@ -10,6 +10,12 @@ async fn removal_records_the_whole_tree_result_or_refuses_with_its_error() {
     )
     .unwrap();
     let worker = worker(&root).await;
+    let (_, h) = crate::service::tests::hub();
+    fs::write(
+        root.join("list.json"),
+        r#"[{"key":"host-a=demo=12","life":0}]"#,
+    )
+    .unwrap();
     let item = json!({"host":"host-a","id":"host-a=demo=12"});
     for example in [
         include_str!(
@@ -24,7 +30,7 @@ async fn removal_records_the_whole_tree_result_or_refuses_with_its_error() {
         let ex: Value = serde_json::from_str(example).unwrap();
         fs::write(root.join("remove.json"), ex["result"].to_string()).unwrap();
         fs::write(root.join("remove.exit"), ex["exit"].to_string()).unwrap();
-        let outcome = worker.remove_override(&item).await;
+        let outcome = worker.remove_override(h.as_ref(), &item, "override").await;
         assert_eq!(
             fs::read_to_string(root.join("removed")).unwrap(),
             "host-a=demo=12 --salvage\n"

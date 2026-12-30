@@ -305,6 +305,16 @@ enum Cleanup {
     Settled,
 }
 
+// Later landing halves can change the row without changing the end that
+// asked the operator for salvage.
+fn salvage_of(row: &Value) -> Value {
+    if row["waiting_for_salvage"] != true && !row["left"].is_string() {
+        return Value::Null;
+    }
+    json!({"evt":row["ended_evt"],"seq":row["ended_seq"],"by":row["ended_by"],
+        "left":row["left"],"left_by":row["left_by"],"waiting":row["waiting_for_salvage"]})
+}
+
 /// Whether the cleanup by `row` is over, or waits for the operator.
 fn settled(row: &Value) -> bool {
     row["done"] == true || row["waiting_for_salvage"] == true || row["left"].is_string()
@@ -1664,30 +1674,55 @@ impl Worker {
         }
     }
 
+    pub(super) async fn salvage_target(
+        &self,
+        h: &dyn Hub,
+        repo: &str,
+        issue: u64,
+    ) -> Result<Value> {
+        let row = h.doc_get(&landing(h, repo, issue)).await?;
+        Ok(row.map_or(Value::Null, |d| salvage_of(&d.value)))
+    }
+
     // The override holds cleanup and tree has already removed this place.
     // Journal that fact before deleting files so recovery needs no second removal.
     // The row's own end still says which builds this covers, however late a retry is.
-    pub(super) async fn finish_salvage(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<bool> {
+    pub(super) async fn finish_salvage(
+        &self,
+        h: &dyn Hub,
+        repo: &str,
+        issue: u64,
+        target: &Value,
+    ) -> Result<bool> {
+        if target.is_null() {
+            return Ok(false);
+        }
         let name = landing(h, repo, issue);
-        let Some(mut row) = h.doc_get(&name).await? else {
-            return Ok(false);
+        let known = loop {
+            let Some(mut row) = h.doc_get(&name).await? else {
+                return Ok(true);
+            };
+            if salvage_of(&row.value) != *target {
+                // Never attribute an old removal to a different end or its builds.
+                return Ok(true);
+            }
+            keep_date(&mut row);
+            // A decision that proved no end left no end to clean up by.
+            let known = row.value["left_by"].is_null() && Ending::of(&row.value).is_some();
+            let fields = row.value.as_object_mut().context("bad landing record")?;
+            for key in ["left", "left_by", "waiting_for_salvage"] {
+                fields.remove(key);
+            }
+            fields.insert("salvaged".into(), true.into());
+            if !known {
+                fields.insert("done".into(), true.into());
+            }
+            match h.doc_update(&name, row.value, row.revision).await {
+                Ok(_) => break known,
+                Err(HubError::Conflict { .. }) => continue,
+                Err(error) => return Err(error.into()),
+            }
         };
-        let left = row.value["left"].is_string();
-        if row.value["waiting_for_salvage"] != true && !left {
-            return Ok(false);
-        }
-        keep_date(&mut row);
-        // A decision that proved no end left no end to clean up by.
-        let known = row.value["left_by"].is_null() && Ending::of(&row.value).is_some();
-        let fields = row.value.as_object_mut().context("bad landing record")?;
-        for key in ["left", "left_by", "waiting_for_salvage"] {
-            fields.remove(key);
-        }
-        fields.insert("salvaged".into(), true.into());
-        if !known {
-            fields.insert("done".into(), true.into());
-        }
-        h.doc_update(&name, row.value, row.revision).await?;
         // Tree has already removed the checkout, even if clearing outputs needs a retry.
         self.slots.retiring(repo, issue, false);
         if known {

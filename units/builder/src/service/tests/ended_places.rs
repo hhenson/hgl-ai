@@ -683,6 +683,103 @@ async fn a_second_end_waits_for_the_artifacts_of_its_own_landing() {
     }
 }
 
+fn salvage_request(site: &Ended) -> (Message, Override) {
+    site.script.tree.lock().unwrap().list = Some(json!([{"key":TASK,"life":7}]));
+    let body = json!({"way":"tree-remove","item":{"host":"host-a","id":TASK},"reason":"save"});
+    (message(&body), serde_json::from_value(body).unwrap())
+}
+
+/// Stop before the kit redelivers. Even losing the builder's write entirely
+/// leaves tree's receipt, which must protect the replacement checkout.
+#[tokio::test(start_paused = true)]
+async fn an_override_replayed_by_a_successor_keeps_the_reopened_place() {
+    for lost in [false, true] {
+        let site = Ended::new().await;
+        let (ask, ov) = salvage_request(&site);
+        let write = site.memory.gate("create:doc.builder.tree-result.ask");
+        let start = site.worker.tree_override(site.h.clone(), &ask, &ov);
+        assert!(start.await.is_none());
+        write.reached().await;
+        site.worker.quiesce();
+        if lost {
+            site.worker.end_running();
+        } else {
+            write.open();
+        }
+        site.worker.finish_tree_overrides().await;
+        site.open("second");
+        {
+            let mut tree = site.script.tree.lock().unwrap();
+            tree.place.as_mut().unwrap().unpushed = true;
+            tree.list = Some(json!([{"key":TASK,"life":8}]));
+        }
+        site.build(SECOND, "pass", None, Some("second")).await;
+        let next = Worker::new(Lane::new(site.worker.lane.cfg.clone()).await.unwrap());
+        let replay = || next.tree_override(site.h.clone(), &ask, &ov);
+        if lost {
+            assert!(replay().await.is_none());
+            next.finish_tree_overrides().await;
+        }
+        // A failed kit record can ask for the outcome yet again.
+        for _ in 0..2 {
+            let Some(WayOutcome::Done(change)) = replay().await else {
+                panic!("missing durable removal outcome");
+            };
+            assert_eq!(change.after.unwrap()["repeated"] == true, lost);
+        }
+        assert!(site.saved(SECOND).await["gone"].is_null());
+        let tree = site.script.tree.lock().unwrap();
+        assert_eq!(
+            tree.removed,
+            [format!("{TASK} --salvage --id ask --life 7")]
+        );
+        let place = tree.place.as_ref().unwrap();
+        assert_eq!(place.opening.as_deref(), Some("second"));
+        assert!(place.unpushed);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_salvage_retries_the_same_end_but_never_marks_a_later_end() {
+    for later_end in [false, true] {
+        let site = Ended::new().await;
+        let h = site.h.as_ref();
+        let (ask, ov) = salvage_request(&site);
+        let mut row = ended_with(h, 50, json!([])).await;
+        row["repo"] = "demo".into();
+        row["issue"] = 12.into();
+        row["waiting_for_salvage"] = true.into();
+        h.doc_create(ROW, row).await.unwrap();
+        let write = site.memory.gate(&format!("put:{ROW}"));
+        let update = async {
+            write.reached().await;
+            let part = if later_end {
+                ended_with(h, 60, json!([])).await
+            } else {
+                json!({"landed_seq":60,"landed_evt":site.made().await.created,"builds":[]})
+            };
+            site.worker
+                .queue_landing(h, "demo", 12, part)
+                .await
+                .unwrap();
+            write.open();
+        };
+        let removal = site.worker.way(site.h.clone(), &ask, &ov);
+        let (result, ()) = tokio::join!(removal, update);
+        result.unwrap();
+        let row = site.row().await;
+        if later_end {
+            assert_eq!(row["ended_seq"], 60);
+            assert!(row["salvaged"].is_null() && row["done"].is_null());
+        } else {
+            assert_eq!(row["landings"][0]["seq"], 60);
+            assert_eq!(row["salvaged"], true);
+            assert_eq!(row["done"], true);
+        }
+        assert_eq!(site.script.tree.lock().unwrap().removed.len(), 1);
+    }
+}
+
 /// The operator's override took the place, and the outputs were not all cleared. The retry
 /// comes in the next life.
 #[tokio::test(start_paused = true)]
@@ -701,7 +798,14 @@ async fn a_salvage_that_is_finished_late_clears_no_later_build() {
     assert!(site.saved(FIRST).await["gone"].is_null());
 
     let away = Faulty::at(&site.h, "put", &key(FIRST), Fault::Away, 1);
-    let salvaged = site.worker.finish_salvage(away.as_ref(), "demo", 12);
+    let target = site
+        .worker
+        .salvage_target(site.h.as_ref(), "demo", 12)
+        .await
+        .unwrap();
+    let salvaged = site
+        .worker
+        .finish_salvage(away.as_ref(), "demo", 12, &target);
     salvaged.await.unwrap_err();
     assert!(site.row().await["done"].is_null());
     tree(false);
@@ -768,7 +872,13 @@ async fn a_place_without_a_proven_opening_is_left_until_the_operator_has_it_remo
         assert!(site.saved(FIRST).await["gone"].is_null());
 
         let h = site.h.as_ref();
-        assert!(site.worker.finish_salvage(h, "demo", 12).await.unwrap());
+        let target = site.worker.salvage_target(h, "demo", 12).await.unwrap();
+        assert!(
+            site.worker
+                .finish_salvage(h, "demo", 12, &target)
+                .await
+                .unwrap()
+        );
         let row = site.row().await;
         assert!(row["left"].is_null() && row["done"] == true, "{row}");
         assert_eq!(site.saved(FIRST).await["gone"], true);

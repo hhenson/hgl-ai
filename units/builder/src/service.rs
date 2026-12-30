@@ -599,7 +599,7 @@ impl Unit for Builder {
         if let Err(error) = self.check(m) {
             return Some(WayOutcome::Refused(error.to_string()));
         }
-        self.jobs.tree_override(ctx.hub.clone(), m, ov)
+        self.jobs.tree_override(ctx.hub.clone(), m, ov).await
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         if let Err(e) = self.check(m) {
@@ -3411,32 +3411,7 @@ impl Worker {
         let item = &m.body["item"];
         let mut change = Changed::default();
         match ov.way.as_str() {
-            "tree-remove" => {
-                let _lock = self.cleanup.lock().await;
-                let history = self.history(h.as_ref()).await?;
-                let changed = self.remove_override(item).await?;
-                if let [_, repo, number] =
-                    field(item, "id")?.split('=').collect::<Vec<_>>().as_slice()
-                {
-                    let issue = number.parse::<u64>()?;
-                    if self.finish_salvage(h.as_ref(), repo, issue).await? {
-                        return Ok(changed);
-                    }
-                    for doc in history.values() {
-                        let row = &doc.value;
-                        // A build that waits for another's result has freed its
-                        // tree. It still writes its answer at the revision it read.
-                        if !self.of_task_here(row, repo, issue)
-                            || row["gone"] == true
-                            || pending(row)
-                        {
-                            continue;
-                        }
-                        self.mark_gone(h.as_ref(), field(row, "id")?, true).await?;
-                    }
-                }
-                return Ok(changed);
-            }
+            "tree-remove" => return self.remove_override(h.as_ref(), item, &m.env.id).await,
             "settle" => return self.set_aside(h.as_ref(), m, item).await,
             "retire" | "resume" => {
                 let host = field(item, "id")?;

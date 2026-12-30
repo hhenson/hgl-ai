@@ -118,9 +118,10 @@ impl Place {
         let code = match (self.opening.as_deref(), of("--opening")) {
             (None, _) => "gone",
             (Some(now), Some(ends)) if now != ends => "other-opening",
-            _ if self.unpushed => "not-on-forge",
+            _ if self.unpushed && !args.contains(&"--salvage") => "not-on-forge",
             _ => {
                 self.opening = None;
+                self.unpushed = false;
                 self.ids.extend(id);
                 return None;
             }
