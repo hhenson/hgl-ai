@@ -25,22 +25,19 @@ fn gate_at(site: &Site, id: &str, unit: &str, base: &str) -> Value {
 #[tokio::test(start_paused = true)]
 async fn two_generations_share_compilation_and_neither_starts_tests() {
     use crate::unit::REPOSITORY;
-    let site = Site::with_unit(
-        REPOSITORY,
-        "[[step]]\nname='compile'\nparser='cargo'\nrun='cargo test --no-run --message-format=json'\n[[step]]\nname='lint'\nrun='true'\n",
-        None,
-        |_| {},
-    )
-    .await;
+    let recipe = include_str!("../../../../../../recipe.toml");
+    // Site supplies repo and unit.
+    let steps = &recipe[recipe.find("[[step]]").unwrap()..];
+    let site = Site::with_unit(REPOSITORY, steps, None, |_| {}).await;
     fs::write(
         site.root.path().join("task/src/tests.toml"),
-        "repo='hgl-ai'\n[[step]]\nname='suite'\nrun='tests/suite'\n",
+        include_str!("../../../../../../tests.toml"),
     )
     .unwrap();
     site.run(|ws, _, log, _| {
-        let file = Path::new(&ws.build).join("suite");
+        let file = Path::new(&ws.build).join("hgl_ai_checks");
         fs::write(&file, "suite").unwrap();
-        let artifact = json!({"reason":"compiler-artifact","target":{"name":"suite","kind":["test"]},
+        let artifact = json!({"reason":"compiler-artifact","target":{"name":"hgl_ai_checks","kind":["lib"]},
             "profile":{"test":true},"executable":file});
         fs::write(log, format!("{artifact}\n")).unwrap();
         Script::pass()

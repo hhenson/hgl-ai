@@ -88,9 +88,34 @@ impl Worker {
         Ok(())
     }
 
+    // Either the child is visible to the releasing host, or its creator
+    // can already see the parent's end after creating the child. Updating
+    // the child revision fences a concurrent final write on any host.
+    pub(super) async fn reconcile_retry(&self, h: &dyn Hub, id: &str) -> Result<()> {
+        loop {
+            let Some(mut child) = h.doc_get(&key(id)).await? else {
+                return Ok(());
+            };
+            if !child.value["reservation_parent"].is_string()
+                || !child.value["reservation_ended"].is_null()
+            {
+                return Ok(());
+            }
+            self.inherit_end(h, &mut child.value).await?;
+            if child.value["reservation_ended"].is_null() {
+                return Ok(());
+            }
+            match h.doc_update(&child.name, child.value, child.revision).await {
+                Ok(_) => return Ok(()),
+                Err(HubError::Conflict { .. }) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
     pub(super) async fn end_pack(&self, h: &dyn Hub, id: &str, stack: Option<&str>) -> Result<()> {
         let _guard = self.pack_changes.lock().await;
-        loop {
+        let keep = loop {
             let Some(mut d) = h.doc_get(&key(id)).await? else {
                 // Fence the ID before acknowledging a missing record. A delayed
                 // original delivery must never recreate the reservation.
@@ -110,8 +135,9 @@ impl Worker {
                     "different stack generation"
                 );
             }
+            let keep = r["compile_only"]["keep"].clone();
             if !r["reservation_ended"].is_null() {
-                return Ok(());
+                break keep;
             }
             let now = utc_stamp(h.clock().now());
             expire(r, &now);
@@ -122,11 +148,25 @@ impl Worker {
                 r["reservation_ended"] = json!({"at":now,"reason":"release"});
             }
             match h.doc_update(&d.name, d.value, d.revision).await {
-                Ok(_) => return Ok(()),
+                Ok(_) => break keep,
                 Err(HubError::Conflict { .. }) => continue,
                 Err(e) => return Err(e.into()),
             }
+        };
+        if stack.is_some() {
+            // Also finish an interrupted release when the caller repeats it.
+            let rows = self.history(h).await?;
+            for doc in rows.values() {
+                let child = &doc.value;
+                if child["reservation_parent"].is_string()
+                    && child["compile_only"]["keep"] == keep
+                    && child["reservation_ended"].is_null()
+                {
+                    self.reconcile_retry(h, field(child, "id")?).await?;
+                }
+            }
         }
+        Ok(())
     }
 
     // An end may race a progress snapshot or final write. Only merge it
@@ -144,6 +184,7 @@ impl Worker {
         }
         self.check_owner(r)?;
         d.value["reservation_ended"] = r["reservation_ended"].clone();
+        d.value.as_object_mut().unwrap().remove("pack_bytes");
         // Release won the CAS while we were measuring. Retention was the
         // only reason to refuse this otherwise successful compilation.
         if d.value["reservation_failed"] == true {
@@ -299,6 +340,37 @@ impl Worker {
         self.save(h, d).await
     }
 
+    // Named program requests have no run document. Record a renewable
+    // transfer lease on the producer, shared by all aliases. Only the
+    // renewal schedule is cached, so a restart cannot lose the lease.
+    pub(super) async fn hold_transfer(&self, h: &dyn Hub, pack: &ArtifactPack) -> Result<()> {
+        let mut renew = pack.renew_after.lock().await;
+        let now = h.clock().now();
+        if renew.is_some_and(|at| at > now) {
+            return Ok(());
+        }
+        let idle = chrono::Duration::from_std(self.lane.cfg.waits.get().transfer_idle)?;
+        let until = (now + idle).timestamp_millis();
+        loop {
+            let mut d = get(h, &pack.summary.id).await?;
+            ensure!(d.value["removed"] != true, "no artifacts");
+            if d.value["transfer_until"]
+                .as_i64()
+                .is_some_and(|end| end >= until)
+            {
+                break;
+            }
+            d.value["transfer_until"] = until.into();
+            match h.doc_update(&d.name, d.value, d.revision).await {
+                Ok(_) => break,
+                Err(HubError::Conflict { .. }) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        *renew = Some(now + idle / 2);
+        Ok(())
+    }
+
     pub(super) async fn protected(&self, h: &dyn Hub, id: &str) -> Result<bool> {
         let rows = self.history(h).await?;
         let now = utc_stamp(h.clock().now());
@@ -306,7 +378,11 @@ impl Worker {
         for doc in rows.values() {
             let r = &doc.value;
             if r["host"] == self.lane.cfg.host && r["proof"] == "compiled" && work(r) == id {
-                if live(r, &now) {
+                if live(r, &now)
+                    || r["transfer_until"]
+                        .as_i64()
+                        .is_some_and(|end| end > h.clock().now().timestamp_millis())
+                {
                     return Ok(true);
                 }
                 aliases.insert(field(r, "id")?);
@@ -314,15 +390,6 @@ impl Worker {
         }
         if aliases.is_empty() {
             return Ok(false);
-        }
-        if self
-            .transfers
-            .lock()
-            .unwrap()
-            .get(id)
-            .is_some_and(|end| *end > h.clock().now())
-        {
-            return Ok(true);
         }
         // The run, including a run on an alias, spans multiple artifact
         // requests and local opens. Its durable row also covers a restart.
@@ -345,6 +412,9 @@ impl Worker {
             let r = &doc.value;
             if r["host"] != self.lane.cfg.host {
                 continue;
+            }
+            if r["reservation_parent"].is_string() && live(r, &now) {
+                self.reconcile_retry(h, field(r, "id")?).await?;
             }
             if r["compile_only"]["keep"].is_object()
                 && r["reservation_ended"].is_null()

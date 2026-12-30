@@ -3588,6 +3588,7 @@ fn checks_compile_receives_only_the_prepared_proof_base() {
     assert_ne!(fetched, staged);
     for (purpose, base, expected) in [
         ("gate", Some(staged.as_str()), Some(staged.as_str())),
+        ("compile", Some(staged.as_str()), Some("")),
         ("ready", Some(fetched.as_str()), Some(fetched.as_str())),
         ("artifact", None, Some("")),
         ("release", None, Some("")),
@@ -3596,6 +3597,12 @@ fn checks_compile_receives_only_the_prepared_proof_base() {
         ("ready", None, None),
         ("gate", Some("origin/main"), None),
     ] {
+        build.opts.compile_only = purpose == "compile";
+        let purpose = if build.opts.compile_only {
+            "gate"
+        } else {
+            purpose
+        };
         ws.base_sha = base.map(String::from);
         meta.base_sha = match purpose {
             "gate" => ws.base_sha.clone(),

@@ -423,7 +423,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
         "no release test recipe"
     );
     let started = std::time::Instant::now();
-    if !is_area && let Some((programs, archived)) = compiled {
+    if let Some((programs, archived)) = compiled {
         // These reviewed scripts check each executable before archiving it.
         let tests = fs::read_to_string(tmp.path().join("pack/tests.toml"))?;
         if !archived.is_empty() {

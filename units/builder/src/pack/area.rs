@@ -73,6 +73,16 @@ pub(super) fn check_suites(
     Ok(())
 }
 
+// Same path grammar as the tester's packed_command, including cd operands.
+fn relative(path: &str) -> bool {
+    use std::path::{Component, Path};
+    !path.is_empty()
+        && (path.contains('/') || !path.starts_with('-'))
+        && Path::new(path)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+}
+
 /// Check entry points against compiler outputs before including tracked
 /// fixtures. Ordinary units can compile extra targets and test variants.
 pub(super) fn verify_programs(
@@ -91,35 +101,46 @@ pub(super) fn verify_programs(
         .filter(|s| s.applies(platform) && s.on_arch(Some(arch)))
     {
         let mut suite = false;
-        let mut inside = false;
-        for command in step.run_for(platform).unwrap_or_default().split("&&") {
-            let words: Vec<_> = command.split_ascii_whitespace().collect();
-            suite = match words.as_slice() {
-                ["tar", "-xf", path]
-                    if !archived.is_empty()
-                        && *path == format!("artifacts/compile/{unit}-tests.tar") =>
+        let script = step.run_for(platform).unwrap_or_default();
+        let words = shlex::split(script).ok_or_else(|| anyhow::anyhow!("invalid test command"))?;
+        let mut cwd = step.cwd.clone();
+        for args in words.split(|word| word == "&&") {
+            suite = false;
+            let Some(first) = args.first() else {
+                anyhow::bail!("empty test command")
+            };
+            let resolve = |path: &str| hgl_ai_kit::command_path::resolve(&cwd, path);
+            match args {
+                [_, flags, path]
+                    if first == "tar"
+                        && flags == "-xf"
+                        && !archived.is_empty()
+                        && path.starts_with("artifacts/")
+                        && relative(path)
+                        && resolve(path) == format!("artifacts/compile/{unit}-tests.tar") =>
                 {
                     unpacked = true;
-                    false
                 }
-                ["cd", dir] if unpacked && *dir == format!("units/{unit}") => {
-                    inside = true;
-                    false
-                }
-                [program, ..] => {
-                    let path = hgl_ai_kit::command_path::resolve(&step.cwd, program);
-                    let made = if inside {
-                        path.strip_prefix("tests/")
-                            .is_some_and(|name| archived.contains(&name))
-                    } else {
-                        path.starts_with("tests/")
-                            && packed.contains(&format!("artifacts/pack/{path}"))
-                    };
+                [_, dir] if first == "cd" && relative(dir) => cwd = resolve(dir),
+                _ => {
+                    // Check before resolving. The tester never opens an absolute
+                    // path or one containing a parent component.
+                    ensure!(
+                        first.contains('/') && relative(first),
+                        "invalid test program {first}"
+                    );
+                    let path = resolve(first);
+                    let made =
+                        if let Some(name) = path.strip_prefix(&format!("units/{unit}/tests/")) {
+                            unpacked && archived.contains(&name)
+                        } else {
+                            path.starts_with("tests/")
+                                && packed.contains(&format!("artifacts/pack/{path}"))
+                        };
                     ensure!(made, "missing compiled test program {path}");
-                    true
+                    suite = true;
                 }
-                [] => anyhow::bail!("empty test command"),
-            };
+            }
         }
         ensure!(suite, "no program for {}", step.name);
         any = true;
@@ -159,6 +180,28 @@ mod tests {
             linked.push((mode, "contracts/demo/link.json"));
             let why = check_data(&tree(&linked)).unwrap_err().to_string();
             assert!(why.starts_with("contracts/demo/link.json is a link"));
+        }
+    }
+
+    #[test]
+    fn packed_commands_use_the_testers_quoting_and_relative_paths() {
+        let files = BTreeSet::from(["artifacts/pack/tests/a".to_owned()]);
+        let verify = |run: &str| {
+            let tests = format!("repo='demo'\n[[step]]\nname='one'\nrun={run:?}\n");
+            verify_programs(&tests, (Platform::Linux, "x86_64"), &files, "demo", &[])
+        };
+        for valid in ["'tests/a'", "tests/a 'one && two'", "cd tests && ./a"] {
+            verify(valid).unwrap();
+        }
+        for invalid in [
+            "/tests/a",
+            "../tests/a",
+            "tests/../tests/a",
+            "tests/a &&",
+            "'tests/a",
+            "cd .. && tests/a",
+        ] {
+            assert!(verify(invalid).is_err(), "{invalid}");
         }
     }
 

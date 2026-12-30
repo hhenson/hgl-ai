@@ -55,7 +55,7 @@ async fn restart_before_first_use() {
     ] {
         assert!(shown.text.contains(part), "{}", shown.text);
     }
-    assert_eq!(w.pack(h.as_ref(), FIRST).await.unwrap().id, FIRST);
+    assert_eq!(w.pack(h.as_ref(), FIRST).await.unwrap().summary.id, FIRST);
     assert_eq!(std::fs::read(file(&w, FIRST)).unwrap(), b"demo");
 }
 
@@ -249,11 +249,9 @@ async fn missing_executable_after_restart_refuses_reuse() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn expiry_between_pieces_and_before_local_open() {
+async fn named_run_survives_restart_between_pieces_and_before_local_open() {
     let (memory, clock) = MemoryHub::scripted();
-    let (memory, h) = on(memory);
-    memory.unit("tester", "tester", true);
-    let tester = memory.connect("tester.host-a");
+    let (_, h) = on(memory);
     let root = tempfile::tempdir().unwrap();
     let path = root.path().canonicalize().unwrap();
     let w = worker(&path).await;
@@ -261,11 +259,7 @@ async fn expiry_between_pieces_and_before_local_open() {
         let mut d = prepared(&w, h.as_ref(), id, FIRST).await;
         w.store_result(h.as_ref(), &mut d).await.unwrap();
     }
-    let name = "doc.tester.run.transfer";
-    tester
-        .doc_create(name, json!({"status":"running","build":SECOND}))
-        .await
-        .unwrap();
+    // req.tester.programs writes no run document.
     w.mark_gone(h.as_ref(), FIRST, false).await.unwrap();
     let kind = "req.builder.artifact";
     let mut b = json!({"id":SECOND,"step":"artifacts/pack/tests.toml","bytes":"0-2"});
@@ -283,7 +277,7 @@ async fn expiry_between_pieces_and_before_local_open() {
         .value
         .unwrap();
     drop(w);
-    clock.advance(chrono::Duration::minutes(2));
+    clock.advance(chrono::Duration::minutes(4));
     let w = worker(&path).await;
     w.sweep_packs(h.as_ref()).await.unwrap();
     assert_eq!(
@@ -298,12 +292,11 @@ async fn expiry_between_pieces_and_before_local_open() {
         .value
         .unwrap();
     assert_eq!(piece["data"], STANDARD.encode(b"mo"));
-    let run = tester.doc_get(name).await.unwrap().unwrap();
-    tester
-        .doc_update(name, json!({"status":"pass","build":SECOND}), run.revision)
-        .await
-        .unwrap();
-    clock.advance(chrono::Duration::minutes(1));
+    // The second range renews protection beyond the initial lease.
+    clock.advance(chrono::Duration::minutes(2));
+    w.sweep_packs(h.as_ref()).await.unwrap();
+    assert!(file(&w, FIRST).exists());
+    clock.advance(chrono::Duration::minutes(4));
     w.sweep_packs(h.as_ref()).await.unwrap();
     assert!(!file(&w, FIRST).exists());
 }
@@ -358,6 +351,76 @@ async fn release_during_retry_validation_is_inherited() {
     answer.unwrap();
     let r = get(h.as_ref(), SECOND).await.unwrap().value;
     assert_eq!(r["reservation_ended"]["reason"], "release");
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_release_fences_the_last_write_of_a_retry() {
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let original = worker(root.path()).await;
+    let mut cfg = original.lane.cfg.clone();
+    cfg.host = "host-b".into();
+    cfg.root = root.path().join("peer");
+    let peer = Worker::new(Lane::new(cfg).await.unwrap());
+    let parent = kept_request(&original, h.as_ref());
+    h.doc_create(&key(FIRST), parent.clone()).await.unwrap();
+    let mut child = prepared(&peer, h.as_ref(), SECOND, SECOND).await;
+    let mut running = get(h.as_ref(), SECOND).await.unwrap();
+    for row in [&mut child.value, &mut running.value] {
+        row["host"] = "host-b".into();
+        row["reservation_parent"] = FIRST.into();
+        row["compile_only"] = parent["compile_only"].clone();
+    }
+    child.revision = h
+        .doc_update(&running.name, running.value, running.revision)
+        .await
+        .unwrap();
+    let gate = memory.gate(&format!("put:{}", key(SECOND)));
+    let finish = peer.store_result(h.as_ref(), &mut child);
+    let release = async {
+        gate.reached().await;
+        original
+            .end_pack(h.as_ref(), FIRST, Some(FIRST))
+            .await
+            .unwrap();
+        let pending = get(h.as_ref(), SECOND).await.unwrap();
+        assert_eq!(pending.value["reservation_ended"]["reason"], "release");
+        gate.open();
+    };
+    let (saved, ()) = tokio::join!(finish, release);
+    saved.unwrap();
+    let row = get(h.as_ref(), SECOND).await.unwrap().value;
+    assert_eq!(row["proof"], "compiled");
+    assert_eq!(row["reservation_ended"]["reason"], "release");
+    assert!(row["pack_bytes"].is_null());
+    assert!(!peer.protected(h.as_ref(), SECOND).await.unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn sweep_finishes_a_release_interrupted_after_the_parent_write() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path()).await;
+    let mut child = prepared(&w, h.as_ref(), SECOND, SECOND).await;
+    let mut parent = record(FIRST, "not-run");
+    parent["compile_only"] = child.value["compile_only"].clone();
+    h.doc_create(&key(FIRST), parent.clone()).await.unwrap();
+    child.value["reservation_parent"] = FIRST.into();
+    w.store_result(h.as_ref(), &mut child).await.unwrap();
+    assert!(w.protected(h.as_ref(), SECOND).await.unwrap());
+    let end = json!({"at":utc_stamp(h.clock().now()), "reason":"release"});
+    parent["reservation_ended"] = end.clone();
+    owner::replace(h.as_ref(), &key(FIRST), parent)
+        .await
+        .unwrap();
+    drop(w);
+    let w = worker(root.path()).await;
+    w.sweep_packs(h.as_ref()).await.unwrap();
+    assert_eq!(
+        get(h.as_ref(), SECOND).await.unwrap().value["reservation_ended"],
+        end
+    );
+    assert!(!w.protected(h.as_ref(), SECOND).await.unwrap());
 }
 
 #[test]

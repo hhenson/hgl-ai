@@ -201,6 +201,7 @@ it, and why its table was refused, or the full JSON document with
 | --- | --- | --- | --- |
 | `keep_limit` | `24h` | 1 s to 24 h | longest reservation from acceptance |
 | `kept_bytes` | 68719476736 | nonnegative bytes | total room for kept packs on this host |
+| `transfer_idle` | `5m` | 1 s to 24 h | durable protection for a named test transfer between requests, renewed in the second half of the interval |
 | `keep_sweep` | `60s` | 1 s to 24 h | between checks for expired reservations and deferred pruning |
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
 | `ready_ask` | `30s` | 1 s to 5 min | for the coordinator's choice of a Ready's host ([Placement](#placement)); the asker's own deadline ends it earlier |

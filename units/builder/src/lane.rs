@@ -1561,7 +1561,7 @@ impl Lane {
             "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
         // checks change judges the merge chain, even a member undone at the tip.
         if compiling {
-            inputs["compile_only"] = json!({"planner":2,"base_sha":meta.base_sha,"quick_steps":b["compile_only"]["quick_steps"]});
+            inputs["compile_only"] = json!({"planner":3,"base_sha":meta.base_sha,"quick_steps":b["compile_only"]["quick_steps"]});
         }
         if train {
             inputs["train"] = json!({"base":main, "tip":head});

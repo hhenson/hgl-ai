@@ -588,6 +588,12 @@ impl Unit for Builder {
     }
 }
 
+struct ArtifactPack {
+    summary: Summary,
+    compiled: bool,
+    renew_after: tokio::sync::Mutex<Option<hgl_ai_kit::Time>>,
+}
+
 #[derive(Clone)]
 pub struct Worker {
     lane: Arc<Lane>,
@@ -603,10 +609,9 @@ pub struct Worker {
     reserved: Arc<Mutex<BTreeMap<String, queue::Hold>>>,
     replies: replies::Replies,
     /// The builds whose pieces were asked for last, by the ID that was asked for.
-    packs: Arc<crate::pieces::Recent<Summary>>,
+    packs: Arc<crate::pieces::Recent<ArtifactPack>>,
     pack_access: Arc<tokio::sync::RwLock<()>>,
     pack_changes: Arc<tokio::sync::Mutex<()>>,
-    transfers: Arc<Mutex<HashMap<String, hgl_ai_kit::clock::Time>>>,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     /// What the last look at the ages of the claims found.
     claims_seen: Arc<tokio::sync::watch::Sender<Option<hgl_ai_kit::Check>>>,
@@ -678,7 +683,6 @@ impl Worker {
             artifact_claims: Default::default(),
             pack_access: Default::default(),
             pack_changes: Default::default(),
-            transfers: Default::default(),
             lane,
             #[cfg(all(test, feature = "integration"))]
             missing_input: None,
@@ -784,6 +788,9 @@ impl Worker {
             }
         };
         drop(creating);
+        if existing.is_none() && r["reservation_parent"].is_string() {
+            self.reconcile_retry(h.as_ref(), id).await?;
+        }
         // Only now: the ID may have been kept meanwhile, for a build that found no record.
         if !ids::keeps(h.as_ref(), &r).await? {
             ids::withdraw(h.as_ref(), &r).await?;
@@ -2347,6 +2354,7 @@ async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
     for k in [
         "reservation_ended",
         "reservation_parent",
+        "transfer_until",
         "pack_bytes",
         "reservation_failed",
         "prune_pending",
@@ -2635,7 +2643,7 @@ impl Worker {
     /// What the build `id` packed here. The artifacts of a passed build never change, so
     /// only the first piece of a build asks the hub (hgl-ai#6604). Once they are removed,
     /// the files say so.
-    async fn pack(&self, h: &dyn Hub, id: &str) -> Result<Arc<Summary>> {
+    async fn pack(&self, h: &dyn Hub, id: &str) -> Result<Arc<ArtifactPack>> {
         if let Some(pack) = self.packs.get(id, self.lane.cfg.waits.get().artifact_cache) {
             return Ok(pack);
         }
@@ -2652,7 +2660,11 @@ impl Worker {
             d.value["status"] == "pass" && leader.value["removed"] != true,
             "no artifacts"
         );
-        let pack = Arc::new(serde_json::from_value::<Summary>(leader.value)?);
+        let pack = Arc::new(ArtifactPack {
+            compiled: leader.value["proof"] == "compiled",
+            summary: serde_json::from_value(leader.value)?,
+            renew_after: Default::default(),
+        });
         self.packs
             .put(id, pack.clone(), self.lane.cfg.waits.get().artifact_cache);
         Ok(pack)
@@ -2672,11 +2684,11 @@ impl Worker {
                 .script
                 .as_ref()
                 .and_then(|script| script.artifact_read.lock().unwrap().take());
-            let producer = pack.id.clone();
+            let transfer = (pack.compiled && bytes.is_some()).then(|| pack.clone());
             let (value, _reader) = tokio::task::spawn_blocking(move || {
                 let value = crate::log::artifact(
                     &root,
-                    &pack,
+                    &pack.summary,
                     &step,
                     bytes.as_deref(),
                     local,
@@ -2687,14 +2699,10 @@ impl Worker {
                 Ok::<_, anyhow::Error>((value, reader))
             })
             .await??;
-            // Offers are opened after this reply. Cover the gap to the next
-            // piece even for a reader that has no tester run document.
-            if b["bytes"].is_string() {
-                let now = h.clock().now();
-                let until = now + chrono::Duration::from_std(self.lane.cfg.waits.get().reply_kept)?;
-                let mut transfers = self.transfers.lock().unwrap();
-                transfers.retain(|_, end| *end > now);
-                transfers.insert(producer, until);
+            // Keep the read guard until the next piece or local open is
+            // protected durably, before returning an offer to the tester.
+            if let Some(pack) = transfer {
+                self.hold_transfer(h, &pack).await?;
             }
             return Ok(Reply::value(value));
         }

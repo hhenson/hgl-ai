@@ -14,6 +14,7 @@ enum Command {
 fn classify(cmd: &str) -> Option<Command> {
     match cmd {
         "sh pack.sh"
+        | "cargo test --locked --manifest-path units/checks/Cargo.toml --lib --no-run --message-format=json"
         | "cargo build --release --locked --test contracts --message-format=json"
         | "cargo build --release --locked --tests --features integration --message-format=json" => {
             return Some(Command::Suites);
@@ -176,6 +177,21 @@ pub(crate) fn select(recipe: &mut Recipe, b: &Value, platform: Platform) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repository_gate_selects_the_checks_library_on_both_hosts() {
+        for platform in [Platform::Linux, Platform::Macos] {
+            let mut recipe = Recipe::parse(include_str!("../../../../recipe.toml")).unwrap();
+            select(
+                &mut recipe,
+                &json!({"purpose":"gate","compile_only":{}}),
+                platform,
+            )
+            .unwrap();
+            assert_eq!(recipe.steps.len(), 1);
+            assert_eq!(recipe.steps[0].name, "compile");
+        }
+    }
+
     #[test]
     fn producers_dependencies_and_requested_checks_only() {
         let recipe = Recipe::parse(
