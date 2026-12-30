@@ -615,7 +615,8 @@ whose conditions all match. A missing `when` matches every change. Repository
 and issue label globs match whole names. The bridge reads issue labels from
 `doc.state.task` and derives class and risk from `complexity:` and `risk:`
 as the lander does. Missing, invalid or conflicting grades match only an
-explicit `unknown`. If such a grade leaves a row undecided, the turn uses
+explicit `unknown`. A missing label list leaves label conditions undecided.
+An empty list matches no label. If a row remains undecided, the turn uses
 today's needs. The bridge still skips rows that require authors.
 
 The request and the seat's `turn.flow` carry the row's id, its own revision
@@ -627,7 +628,9 @@ always omit them.
 While the implementor waits for a Ready build, a live `tested-alone`
 waiver for that repository, issue and head can start the same read-only
 turn as the Ready override. Other builds and tests still hold the tree.
-The bridge checks the grant again before publication. The seat keeps the
+The bridge checks the grant again after each publication reservation.
+After a restart it checks for the matching Ready on the hub before
+deciding whether to retire the wait. The seat keeps the
 waiver id, the grant including its setter and reason, and the ask id in
 `turn.waived`, then in `overrides` with the outcome. A successful Ready
 retires that ask. A refusal leaves the wait intact and the same grant

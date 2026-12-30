@@ -406,10 +406,8 @@ impl Handler {
                 continue;
             }
             let ready = draft.clone().expected_events_tail(tail);
-            ensure!(
-                !ways::expired(&doc.value["turn"], self.bus.hub.clock().now()),
-                "the Ready waiver expired"
-            );
+            // Each reservation can follow a conflict or a long PR scan.
+            ways::check_grant(&self.bus, &doc.value["turn"]["waived"]).await?;
             match self.bus.hub.publish(ready).await {
                 // Another event took the place. Check ownership again before
                 // reserving another, keeping the original message id.
@@ -1869,6 +1867,56 @@ mod relay_tests {
         let event = handler.bus.hub.fetch("ready").await.unwrap().unwrap();
         assert_eq!(event.place.seq, 2);
         assert_eq!(p.hub.stored().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiver_revoked_between_reservations_stops_the_retry() {
+        let (p, handler, mut ready) = ready_relay().await;
+        let writer = p.hub.connect("rules");
+        let now = handler.bus.hub.clock().now();
+        let grant = json!({"repo":"demo","issue":12,"head":"a".repeat(40),
+            "proof":"tested-alone","until":utc_stamp(now + chrono::Duration::minutes(1)),
+            "set":{"by":"operator","reason":"runner offline","rev":1,"at":utc_stamp(now)}});
+        let at = writer
+            .doc_create(RULES, json!({"waivers":{"restore":grant}}))
+            .await
+            .unwrap();
+        {
+            let mut doc = handler.bus.record(&handler.doc).await.unwrap();
+            let mut next = doc.value.clone();
+            let turn = &mut next["turn"];
+            turn["notes"] = json!([]);
+            turn["start"]["notes"] = json!([]);
+            turn["override"] = json!("waiver-1");
+            turn["start"]["override"] = json!("waiver-1");
+            turn["waived"] = json!({"request":"waiver-1","waiver":"restore","grant":grant});
+            doc.save(&handler.bus, next).await.unwrap();
+        }
+        ready.body["override"] = json!("waiver-1");
+        let publish = p.hub.gate("publish:evt.roles.ready");
+        let send = handler.publish(ready, None);
+        tokio::pin!(send);
+        tokio::select! {
+            result = &mut send => panic!("missed first attempt: {result:?}"),
+            () = publish.reached() => {}
+        }
+        let host = handler.bus.host().unwrap();
+        let body = json!({"host":host,"trees":[],"work_root_free_gb":1});
+        handler
+            .bus
+            .hub
+            .publish(Draft::new("evt.bridge.host", body))
+            .await
+            .unwrap();
+        writer.doc_update(RULES, json!({}), at).await.unwrap();
+        publish.open();
+        assert!(
+            send.await
+                .unwrap_err()
+                .to_string()
+                .contains("no longer in force")
+        );
+        assert_eq!(p.hub.stored().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

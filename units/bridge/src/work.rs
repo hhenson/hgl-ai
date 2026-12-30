@@ -1136,6 +1136,7 @@ pub(super) async fn finish(
     let now = bus.hub.clock().now();
     let turn = finishing_turn(&doc.value);
     let end_id = turn["end_id"].clone();
+    let recovered = ways::recover_waiver(bus, &doc.value, out).await?;
     let parts = store_last_message(bus, &doc.value["seat"], turn, out).await;
     loop {
         let handoff = match out.result.get("handoff") {
@@ -1158,7 +1159,7 @@ pub(super) async fn finish(
                     stale.store(true, std::sync::atomic::Ordering::Relaxed);
                     return Ok(None);
                 }
-                let mut next = ended(value, out, handoff, waits, now)?;
+                let mut next = ended_with_ready(value, out, handoff, waits, now, recovered)?;
                 if let Some(parts) = parts
                     && finishing_turn(value)["end_id"] == end_id
                 {
@@ -1645,6 +1646,17 @@ pub(super) fn ended(
     waits: bool,
     now: Time,
 ) -> Result<Value> {
+    ended_with_ready(value, out, handoff, waits, now, false)
+}
+
+fn ended_with_ready(
+    value: &Value,
+    out: &TurnOut,
+    handoff: Option<Revision>,
+    waits: bool,
+    now: Time,
+    recovered: bool,
+) -> Result<Value> {
     let mut next = value.clone();
     let fields = next.as_object_mut().context("invalid seat")?;
     let mut turn = fields.remove("turn").context("no turn")?;
@@ -1696,7 +1708,7 @@ pub(super) fn ended(
             bound["proven_by"] = end_id.clone();
         }
     }
-    ways::decide_ready(&mut next, &turn, out)?;
+    ways::decide_ready(&mut next, &turn, out, recovered)?;
     if let Some(seq) = turn.get("ends_task") {
         // A close that was busy, or cut short, comes again: the task is not
         // over until a close has run (roles, close). One whose preparation was

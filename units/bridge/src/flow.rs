@@ -35,20 +35,18 @@ fn unknown(row: &Value) -> bool {
 
 /// As in lander's review facts, conflicting or invalid grades are unknown.
 fn grade<'a>(labels: &[Value], scope: &str, allowed: &[&'a str]) -> Option<&'a str> {
-    let mut found = None;
-    for label in labels.iter().filter_map(Value::as_str) {
-        let Some((key, value)) = label.split_once(':') else {
-            continue;
-        };
-        if key.eq_ignore_ascii_case(scope) {
-            let &name = allowed.iter().find(|v| v.eq_ignore_ascii_case(value))?;
-            if found.is_some_and(|old| old != name) {
-                return None;
-            }
-            found = Some(name);
-        }
-    }
-    found
+    let mut values = labels
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|label| label.split_once(':'))
+        .filter_map(|(key, value)| key.eq_ignore_ascii_case(scope).then_some(value));
+    let first = values.next()?;
+    let &name = allowed
+        .iter()
+        .find(|name| first.eq_ignore_ascii_case(name))?;
+    values
+        .all(|value| value.eq_ignore_ascii_case(name))
+        .then_some(name)
 }
 
 fn any(patterns: &Value, name: &str) -> bool {
@@ -85,7 +83,7 @@ pub(super) async fn for_task(bus: &Bus, rows: &Value, task: &Value) -> Result<Op
                 .any(|k| when.get(*k).is_some())
         });
     if !needs_task {
-        return Ok(select(rows, repo, &[]));
+        return Ok(select(rows, repo, None));
     }
     let token = kit::hub::key_token(repo).map_err(anyhow::Error::msg)?;
     let issue = task["issue"].as_u64().context("no issue")?;
@@ -97,12 +95,16 @@ pub(super) async fn for_task(bus: &Bus, rows: &Value, task: &Value) -> Result<Op
         doc.value["repo"] == repo && doc.value["issue"] == issue,
         "wrong task in {key}"
     );
-    Ok(select(rows, repo, bindings::list(&doc.value, "labels")))
+    Ok(select(
+        rows,
+        repo,
+        doc.value["labels"].as_array().map(Vec::as_slice),
+    ))
 }
 
-fn select(rows: &Value, repo: &str, labels: &[Value]) -> Option<Value> {
-    let class = grade(labels, "complexity", &["simple", "standard", "complex"]);
-    let risk = grade(labels, "risk", &["low", "ordinary", "sensitive"]);
+fn select(rows: &Value, repo: &str, labels: Option<&[Value]>) -> Option<Value> {
+    let class = labels.and_then(|l| grade(l, "complexity", &["simple", "standard", "complex"]));
+    let risk = labels.and_then(|l| grade(l, "risk", &["low", "ordinary", "sensitive"]));
     'rows: for row in rows.as_array()? {
         let when = &row["when"];
         if !applies(when, repo) {
@@ -114,15 +116,21 @@ fn select(rows: &Value, repo: &str, labels: &[Value]) -> Option<Value> {
         if when.get("authors_include").is_some() || when.get("authors_within").is_some() {
             continue;
         }
-        if let Some(patterns) = when.get("labels")
-            && !labels
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|l| any(patterns, l))
-        {
-            continue;
-        }
         let mut uncertain = false;
+        if let Some(patterns) = when.get("labels") {
+            match labels {
+                None => uncertain = true,
+                Some(names)
+                    if !names
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|l| any(patterns, l)) =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+        }
         for (key, grade) in [("class", class), ("risk", risk)] {
             if let Some(patterns) = when.get(key) {
                 match grade {
@@ -192,19 +200,19 @@ mod tests {
             {"id":"fallback","steps":{"ready":{"needs":[]}}}
         ]);
         assert_eq!(
-            select(&rows, "demo-a", &labels),
+            select(&rows, "demo-a", Some(&labels)),
             Some(json!({
                 "id":"first","rev":17,"needs":["tested-alone"]
             }))
         );
         assert_eq!(
-            select(&rows, "demo-ab", &labels),
+            select(&rows, "demo-ab", Some(&labels)),
             Some(json!({
                 "id":"fallback","rev":0,"needs":[]
             }))
         );
         assert_eq!(
-            select(&rows, "demo", &labels),
+            select(&rows, "demo", Some(&labels)),
             Some(json!({"id":"prefix","rev":0,"needs":[]}))
         );
     }
@@ -218,7 +226,7 @@ mod tests {
             {"id":"fallback","steps":{}}
         ]);
         let mut labels = json!(["Complexity:Complex", "risk:LOW", "other", "unit:bridge"]);
-        let pick = |labels: &Value| select(&rows, "demo", labels.as_array().unwrap());
+        let pick = |labels: &Value| select(&rows, "demo", labels.as_array().map(Vec::as_slice));
         assert_eq!(pick(&labels).unwrap()["id"], "urgent");
         labels[3] = json!("xunit:bridge");
         assert_eq!(pick(&labels).unwrap()["id"], "fallback");
@@ -228,7 +236,24 @@ mod tests {
         assert_eq!(pick(&labels), None);
         let conflict = json!(["risk:low", "risk:sensitive"]);
         assert_eq!(pick(&conflict).unwrap()["id"], "unknown");
-        assert_eq!(select(&Value::Null, "demo", &[]), None);
+        assert_eq!(select(&Value::Null, "demo", None), None);
+    }
+
+    #[test]
+    fn only_known_empty_labels_rule_out_a_protected_label() {
+        let rows = json!([
+            {"id":"protected","when":{"labels":["protected"]},"steps":{}},
+            {"id":"fallback","steps":{"ready":{"needs":[]}}}
+        ]);
+        assert_eq!(select(&rows, "demo", None), None);
+        assert_eq!(
+            select(&rows, "demo", Some(&[])).unwrap()["needs"],
+            json!([])
+        );
+        assert_eq!(
+            select(&rows, "demo", Some(&[json!("protected")])).unwrap()["id"],
+            "protected"
+        );
     }
 
     #[test]
@@ -237,12 +262,11 @@ mod tests {
             {"id":"future","when":{"repo":["demo"],"future":["*"]},"steps":{}},
             {"id":"all","steps":{"ready":{"needs":[]}}}
         ]);
-        let labels = [];
         let shown = Shown::default();
         shown.set(&rows);
         assert!(shown.warning().unwrap().detail.contains("future"));
-        assert_eq!(select(&rows, "demo", &labels), None);
-        assert_eq!(select(&rows, "other", &labels).unwrap()["id"], "all");
+        assert_eq!(select(&rows, "demo", None), None);
+        assert_eq!(select(&rows, "other", None).unwrap()["id"], "all");
         shown.set(&json!([]));
         assert!(shown.warning().is_none());
     }

@@ -1755,18 +1755,22 @@ pub(super) async fn fence_ready(bus: &Bus, turn: &str, tail: u64) -> Result<()> 
     Ok(())
 }
 
-/// A Ready in flight can only take the place immediately after its saved
-/// tail. A new reservation invalidates the seat write. Neither host's disk
-/// report is needed.
-pub(super) async fn save_binding(bus: &Bus, doc: &mut Record, next: Value) -> Result<bool> {
-    let turn = &doc.value["turn"];
-    if next.get("turn").is_none()
-        && let Some(tail) = turn["ready_tail"].as_u64()
+/// A Ready in flight can only take the place immediately after its saved tail.
+pub(super) async fn close_ready_slot(bus: &Bus, turn: &Value) -> Result<()> {
+    if let Some(tail) = turn["ready_tail"].as_u64()
         && bus.hub.events_tail().await?.seq <= tail
     {
         ensure!(completion::startable(bus, turn), "invalid Ready turn start");
         let id = turn["id"].as_str().context("missing Ready turn id")?;
         fence_ready(bus, id, tail).await?;
+    }
+    Ok(())
+}
+
+/// A new reservation invalidates the seat write. Neither host's disk report is needed.
+pub(super) async fn save_binding(bus: &Bus, doc: &mut Record, next: Value) -> Result<bool> {
+    if next.get("turn").is_none() {
+        close_ready_slot(bus, &doc.value["turn"]).await?;
     }
     doc.save_if_current(bus, next).await
 }
