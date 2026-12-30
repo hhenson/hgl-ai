@@ -22,9 +22,6 @@ const LATE: &str = "late: received after its until";
 type Bus = Arc<dyn Hub>;
 /// The sender and the ID of a request.
 type Ask = (String, String);
-/// How often the hub may refuse a short answer before its piece is left to the stream's
-/// age. A hub that is away does not count.
-const REFUSALS: u32 = 5;
 
 #[derive(Default)]
 struct Pieces {
@@ -33,18 +30,18 @@ struct Pieces {
     kept: HashMap<Ask, (Time, watch::Sender<()>)>,
     /// Those that were taken, until the same end: their requests may be delivered again.
     taken: HashMap<Ask, Time>,
-    /// How many of these there are when the ended ones are next dropped.
-    sweep_at: usize,
+    /// Twice the number that remained after the last sweep.
+    doubled_survivors: usize,
 }
 
 impl Pieces {
-    fn take(&mut self, ask: Ask, now: Time) {
+    fn take(&mut self, ask: Ask, now: Time, floor: usize) {
         let Some((until, _)) = self.kept.remove(&ask) else {
             return;
         };
-        if self.taken.len() >= self.sweep_at {
+        if self.taken.len() >= self.doubled_survivors.max(floor) {
             self.taken.retain(|_, until| *until > now);
-            self.sweep_at = (2 * self.taken.len()).max(1000);
+            self.doubled_survivors = self.taken.len().saturating_mul(2);
         }
         self.taken.insert(ask, until);
     }
@@ -57,6 +54,8 @@ pub(crate) struct Replies {
     pieces: Arc<Mutex<Pieces>>,
     /// Counts the pieces that made room.
     pub(crate) freed: Arc<watch::Sender<u64>>,
+    #[cfg(all(unix, test))]
+    pub(crate) settled: Arc<watch::Sender<u64>>,
 }
 
 impl Replies {
@@ -70,6 +69,8 @@ impl Replies {
             shutdown: shutdown.boxed().shared(),
             pieces: Default::default(),
             freed: Default::default(),
+            #[cfg(all(unix, test))]
+            settled: Default::default(),
         }
     }
 
@@ -79,6 +80,19 @@ impl Replies {
         let pieces = self.pieces.lock().unwrap();
         let until = pieces.taken.get(&ask)?;
         (*until > hub.clock().now()).then(|| Reply::refused(GONE))
+    }
+
+    #[cfg(all(unix, test))]
+    pub(crate) fn tracked_taken(&self, sender: &str) -> Vec<String> {
+        let pieces = self.pieces.lock().unwrap();
+        let mut ids: Vec<_> = pieces
+            .taken
+            .keys()
+            .filter(|(who, _)| who == sender)
+            .map(|(_, id)| id.clone())
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// Answer `request`. For a piece, nothing but the reply itself is awaited.
@@ -96,7 +110,10 @@ impl Replies {
         if let Some(taken) = request.body["taken"].as_str() {
             let taken = (sender.clone(), taken.to_owned());
             let now = hub.clock().now();
-            self.pieces.lock().unwrap().take(taken, now);
+            self.pieces
+                .lock()
+                .unwrap()
+                .take(taken, now, self.waits.get().reply_sweep_floor);
         }
         if reply.state == State::Done
             && let Some(until) = request.env.until
@@ -144,10 +161,12 @@ impl Replies {
                     .replace_reply(&target, Reply::refused(GONE).body(target.id()))
                     .await
                 {
-                    refusals += u32::from(!matches!(error, HubError::Unreachable { .. }));
-                    if refusals == REFUSALS {
-                        tracing::warn!(%error, id = target.id(), "cannot free a piece on the hub");
-                        return;
+                    if !matches!(error, HubError::Unreachable { .. }) {
+                        refusals += 1;
+                        if refusals >= replies.waits.get().reply_refusals {
+                            tracing::warn!(%error, id = target.id(), "cannot free a piece on the hub");
+                            return;
+                        }
                     }
                     tracing::warn!(%error, id = target.id(), "cannot yet free a piece on the hub");
                     replies
@@ -161,6 +180,8 @@ impl Replies {
                 () = replies.shutdown.clone() => {}
                 () = free => {}
             }
+            #[cfg(all(unix, test))]
+            replies.settled.send_modify(|n| *n += 1);
         });
     }
 }

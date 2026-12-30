@@ -651,7 +651,7 @@ pub(super) async fn begin(
         }
         if let Some(found) = &found {
             let at = note.as_ref().and_then(|(_, _, at)| *at);
-            replies::claim(&mut next["turn"], &msg.env.id, at, found);
+            replies::claim(&doc.name, &mut next, &msg.env.id, at, found)?;
         }
     }
     // A wait can have ended since the job was made.
