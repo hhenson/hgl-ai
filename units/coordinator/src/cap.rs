@@ -87,6 +87,7 @@ struct Seat {
 
 #[derive(Clone, Default, Debug)]
 pub struct Snapshot {
+    pub(crate) labels: BTreeMap<Task, Vec<String>>,
     pub tasks: BTreeMap<Task, Work>,
     pub workers: BTreeMap<Worker, History>,
     pub pending: BTreeMap<Worker, Binding>,

@@ -872,3 +872,37 @@ async fn an_open_takeover_of_a_failed_pin_is_settled_before_the_next_ask() {
         keeps_contracts(&mut p, &unit);
     }
 }
+
+#[tokio::test]
+async fn operator_landing_uses_live_join_proofs_and_records_the_unwaived_list() {
+    let (mut p, unit, ctx, m) = setup_route(14, true, false).await;
+    let _answering = p.answer_requests(&unit).await;
+    upgrade(&p, 20);
+    crate::question::ask(&p, "q-0123abcd", Some("demo#12")).await;
+    give(&ctx, &m).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["flow"] = json!([{"id":"one","steps":{"join":{"needs":["reviewed"]}}}]);
+    })
+    .await;
+    let set = ctx.hub.clock().now();
+    let waive = |duration| {
+        let at = hgl_ai_kit::clock::utc_stamp(set);
+        let until = hgl_ai_kit::clock::utc_stamp(set + seconds(duration));
+        json!({"one":{"repo":"demo","issue":12,"head":HEAD,
+            "proof":"reviewed","until":until,
+            "set":{"rev":42,"at":at,"by":"operator","reason":"urgent"}}})
+    };
+    revise(&p, "rules", "doc.rules.rules", |r| r["waivers"] = waive(10)).await;
+    p.clock.advance(seconds(10));
+    assert!(aside(&ctx, &wants("ov-1", 40, HEAD)).await.is_err());
+    assert!(asked(&p).is_empty());
+    revise(&p, "rules", "doc.rules.rules", |r| r["waivers"] = waive(60)).await;
+    let named = aside(&ctx, &wants("ov-2", 40, HEAD)).await.unwrap();
+    assert!(named[0].contains("q-0123abcd"));
+    assert_eq!(asked(&p).len(), 1);
+    assert_eq!(
+        asked(&p)[0].body["rule"],
+        json!({"id":"one","rev":0,"needs":["reviewed"]})
+    );
+    keeps_contracts(&mut p, &unit);
+}

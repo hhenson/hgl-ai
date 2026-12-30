@@ -69,7 +69,7 @@ pub(super) struct Routing {
     last_review: Option<Box<Order>>,
     signoff: Option<Order>,
     // What this visit's author has to correct, or why nobody was told yet.
-    // While it stands no review or landing goes out for the same head.
+    // A finding still goes back when join did not require a review.
     #[serde(default)]
     sendback: Option<Order>,
     // Each Ready folded after its head was sent back, with that order, until
@@ -508,6 +508,23 @@ impl Intent {
             base: None,
         }
     }
+    /// A send-back still goes out when the corresponding proof is waived.
+    fn allows_join(&self, join: &join::Join) -> bool {
+        if self.edits.is_some() || (join.merges && self.conflict.is_some()) {
+            return false;
+        }
+        match self.rule.as_deref() {
+            Some(sendback::FINDINGS) => {
+                !join.findings
+                    || (!join.sign
+                        && self.objection.is_some()
+                        && self.told_findings.as_ref().is_some_and(Vec::is_empty))
+            }
+            Some("merge-conflict") => !join.merges,
+            _ => false,
+        }
+    }
+
     /// Whether its note starts a turn. A refusal and a park start none.
     fn starts(&self) -> bool {
         !matches!(self.action.as_str(), "escalate" | "park")
@@ -1768,21 +1785,50 @@ impl Handling<'_> {
                 None
             };
             // Ask the lander before another review of what may still carry.
-            let reviewed = checks
-                .carries()
-                .into_iter()
-                .filter(|_| sendback.is_none() && dispute.is_none())
-                .filter_map(|carry| checks.check(base, carry).ok())
-                .find(|facts| {
-                    let held = contract_read::held(read, facts);
-                    landing::reviewed(doc.as_ref(), facts, &tuning, &held)
-                });
+            let proof = |require_clear| {
+                checks
+                    .carries()
+                    .into_iter()
+                    .filter_map(|carry| checks.check(base, carry).ok())
+                    .find(|facts| {
+                        landing::reviewed(
+                            doc.as_ref(),
+                            facts,
+                            &tuning,
+                            &contract_read::held(read, facts),
+                            require_clear,
+                        )
+                    })
+                    .map(|facts| facts.newest)
+            };
+            let reviewed = if sendback.is_none() && dispute.is_none() {
+                proof(true)
+            } else {
+                None
+            };
             let holds = reviewed.is_some();
             let mut last = false;
             let mut kept = None;
-            evidence = reviewed
-                .filter(|_| signed && read.is_none_or(|r| r.open()))
-                .map(|facts| facts.newest);
+            // Admission is independent of the work still owed to the reviewer
+            // and architect. The operator's land step comes here too.
+            if let Ok(facts) = &checked
+                && let Some(join) =
+                    join::Join::read(&rules, task, &c.head, &facts.change, &tuning, now)
+                && (!join.sign || signed)
+                && read.is_none_or(|r| r.open())
+                && !facts.conflict
+                && sendback.as_ref().is_none_or(|back| back.allows_join(&join))
+                && (!join.findings || (facts.open_finding.is_none() && dispute.is_none()) || holds)
+            {
+                let newest = if !join.review {
+                    Some(facts.newest)
+                } else if holds || (join.findings && join.sign) {
+                    reviewed
+                } else {
+                    proof(join.findings)
+                };
+                evidence = newest.map(|at| (at, join));
+            }
             if !holds
                 && dispute.is_none()
                 && checked
@@ -1893,10 +1939,11 @@ impl Handling<'_> {
             }
             allowance::set(hub, task, j.row.waits_for_usage()).await?;
         }
-        let ask = candidate.as_ref().zip(evidence).map(|(c, newest)| {
+        let ask = candidate.as_ref().zip(evidence).map(|(c, (newest, join))| {
             let ready = ready_at.unwrap_or_default();
             Ask {
                 change: c,
+                join,
                 ready,
                 newest: newest.or_newer(ready),
                 rules: rules_doc.revision,

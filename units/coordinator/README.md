@@ -116,7 +116,7 @@ room with the others, in the usual order.
 `step REPO#N assign`, `review` or `land` takes that one step all the same, and the
 hold stays for the rest. That is so for a first review or landing too, which the
 hold kept back: `review` binds the reviewer that the rules pick, and is refused
-if no review is due. `land` still needs the review and the sign-off. What the step
+if no review is due. `land` checks the same live join requirements as an automatic ask. What the step
 set aside names the question. The lander still refuses a change with an open question
 that names it. A question that nothing will answer is closed with
 `hgl-ai thread close`.
@@ -1530,8 +1530,19 @@ Slice 5 moves candidate order from `crates/gh/src/candidates.rs` and the
 merge review and decision from `crates/gh/src/routing.rs` and
 `routing/{cap,events}.rs` at `564092aba6cbcb1e934fbae7079941e4eb86914e`.
 
-A change has one land step per head. It starts once the review and the
-signoff hold and no finding is open. Changes that one event makes eligible
+A change has one land step per head. The first matching `flow` row in the
+live rules sets `steps.join.needs`. Both flow and review selectors match
+`labels` against whole issue label names in `doc.state.task`. If no row
+matches or the row omits `join`, the usual review and signoff must hold
+and no finding may be open. A waiver counts only for its repository,
+issue, head and proof, up to its expiry. The request records the matched
+row's id, revision and needs before waivers. Retries keep that body.
+
+When the change joins before review, review continues. A missing receipt
+while it waits leaves the review request in place. Findings still go to
+the author, and the lander sees the receipt in the event stream.
+
+Changes that one event makes eligible
 ask in owner priority, then Ready order. The lander's queue holds the asks:
 the coordinator keeps none of its own. It asks for every repository of the
 landing settings. `lander_serves`, `train` and `coordinator_lands` choose

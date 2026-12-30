@@ -495,7 +495,7 @@ impl Handling<'_> {
         if j.row.routing.unwanted(request, now.as_ref()) {
             j.save(hub, rev).await?;
             return refused(
-                "its review or its sign-off no longer holds at this head, or an answer to its \
+                "a required join proof no longer holds at this head, or an answer to its \
                  review stands in the way: see hgl-ai coordinator why"
                     .into(),
             );
@@ -648,6 +648,9 @@ impl Handling<'_> {
             return refused(landed.what());
         }
         let tasks = self.reading.slots(hub, &mut s).await?;
+        if let Some(labels) = tasks.labels(task) {
+            s.labels.insert(task.clone(), labels);
+        }
         let docs = tasks.of(task);
         let Some(state) = docs.first().map(|doc| &doc.value) else {
             return refused("state has no such task".into());

@@ -261,6 +261,14 @@ impl Tasks {
         }
     }
 
+    pub(super) fn labels(&self, task: &Task) -> Option<Vec<String>> {
+        let docs = self.docs.get(task)?;
+        if docs.len() != 1 {
+            return None;
+        }
+        serde_json::from_value(docs.values().next()?.value.get("labels")?.clone()).ok()
+    }
+
     /// The documents of this task: one, unless state is wrong.
     pub fn of(&self, task: &Task) -> Vec<Arc<Doc>> {
         let docs = self.docs.get(task).into_iter().flatten();

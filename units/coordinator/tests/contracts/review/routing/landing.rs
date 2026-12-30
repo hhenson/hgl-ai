@@ -1618,3 +1618,58 @@ pub(super) mod silence;
 mod train;
 #[path = "landing_unrun.rs"]
 mod unrun;
+
+#[tokio::test]
+async fn join_at_ready_keeps_the_review_and_sends_late_findings_back_once() {
+    let (mut p, unit, ctx, m) = setup_route(14, true, false).await;
+    revise(&p, "state", "doc.state.task.ready", |s| {
+        s["labels"] = json!(["urgent"])
+    })
+    .await;
+    let needs = json!(["pull-request", "merges", "no-hold"]);
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["review"]["rule"][0]["when"]["labels"] = json!(["urg?nt"]);
+        r["flow"] = json!([{"id":"quick","when":{"labels":["urg*"]},
+            "set":{"rev":12,"at":"20261220T090000Z","by":"operator","reason":"urgent"},
+            "steps":{"join":{"needs":needs}}}]);
+    })
+    .await;
+    let answering = p.answer_requests(&unit).await;
+    upgrade(&p, 20);
+    give(&ctx, &m).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
+    assert_eq!(
+        asked(&p)[0].body["rule"],
+        json!({"id":"quick","rev":12,"needs":needs})
+    );
+    queue(&p, asked(&p).first()).await;
+    give(&ctx, &re(&p, stands(41, MAIN, "missing"))).await;
+    let row = standing(&ctx).await;
+    assert_eq!(row["routing"]["land"]["denied_at"], 0);
+    assert!(row["routing"]["land"]["review_rejection"].is_null());
+    assert!(decisions(&p, "escalate").is_empty());
+    upgrade(&p, 45);
+    let mut finding = receipt(&asks(&p)[0], 46, NEON, "findings");
+    finding.body["evidence"] = json!("P1 wrong result");
+    inject(&p, &mut finding);
+    give(&ctx, &finding).await;
+    give(&ctx, &finding).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    assert_eq!(
+        decisions(&p, "sendback")[0].body["rule"],
+        "receipt-findings"
+    );
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn without_flow_or_waivers_join_waits_for_clean_review_and_omits_rule() {
+    let (p, _, _, _answering) = queued(|r| {
+        r.as_object_mut().unwrap().remove("flow");
+        r.as_object_mut().unwrap().remove("waivers");
+    })
+    .await;
+    assert_eq!(asked(&p)[0].body, json!({}));
+}

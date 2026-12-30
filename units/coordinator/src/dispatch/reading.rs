@@ -423,15 +423,19 @@ impl Reading {
         self.kept.row(hub, task).await
     }
 
-    /// Read the slots that `state` holds into the snapshot, and the PR links of the
-    /// tasks that can count in it.
-    pub(super) async fn slots(&self, hub: &dyn Hub, s: &mut Snapshot) -> Result<Arc<Tasks>> {
+    async fn task_docs(&self, hub: &dyn Hub) -> Result<Arc<Tasks>> {
         let once = self.once();
         let read = once.tasks.get_or_try_init(|| async {
             let (tasks, _) = self.kept.sets.tasks.newest(hub).await?;
             anyhow::Ok(tasks)
         });
-        let tasks = read.await?.clone();
+        Ok(read.await?.clone())
+    }
+
+    /// Read the slots that `state` holds into the snapshot, and the PR links of the
+    /// tasks that can count in it.
+    pub(super) async fn slots(&self, hub: &dyn Hub, s: &mut Snapshot) -> Result<Arc<Tasks>> {
+        let tasks = self.task_docs(hub).await?;
         s.slots.extend(tasks.slots().iter().cloned());
         let workers = s.workers.keys().chain(s.pending.keys());
         let counted: BTreeSet<_> = workers.map(|w| &w.task).chain(&s.slots).collect();
@@ -470,6 +474,23 @@ impl Reading {
             .chain(&s.slots)
             .cloned()
             .collect();
+        if review.is_some_and(|(rules, _, _)| {
+            rules
+                .review
+                .as_ref()
+                .is_some_and(|policy| policy.rule.iter().any(|r| r.when.labels.is_some()))
+                || rules
+                    .flow
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|r| r["when"].get("labels").is_some()))
+        }) {
+            let docs = self.task_docs(hub).await?;
+            for task in tasks.iter().chain([current]) {
+                if let Some(labels) = docs.labels(task) {
+                    s.labels.insert(task.clone(), labels);
+                }
+            }
+        }
         let others = tasks.into_iter().filter(|task| task != current);
         let mut rows = futures::stream::iter(others)
             .map(|task| async move { self.row(hub, &task).await })
