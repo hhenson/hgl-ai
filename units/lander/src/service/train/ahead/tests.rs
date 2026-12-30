@@ -410,7 +410,11 @@ impl Peer {
         if later {
             look.successor = j.train().len() - gate.members.len();
         }
-        Box::pin(self.lander.ahead(j, look, train)).await
+        Box::pin(
+            self.lander
+                .ahead(j, look, train, &mut review::Check::default()),
+        )
+        .await
     }
 
     fn look<'a>(
@@ -427,7 +431,6 @@ impl Peer {
             later: false,
             successor: 0,
             pinned: true,
-            landable: true,
             batch: Batch::Rules(3),
             events,
             compiled_events: proof,
@@ -758,15 +761,78 @@ async fn move_successor(peer: &Peer, j: &mut Journal, mut all: TrainGate) -> Res
     j.save_train(all.members, gate, Default::default()).await
 }
 
-#[tokio::test(start_paused = true)]
-async fn passed_front_waiting_for_review_restacks_a_moved_successor() -> Result<()> {
-    let peer = Peer::open().await?;
-    let (mut j, all) = staged_pair(&peer).await?;
+async fn passed_pair(peer: &Peer) -> Result<(Journal, TrainGate, Message, Message)> {
+    let (mut j, all) = staged_pair(peer).await?;
     let builder = peer.memory.connect("builder.lab1");
     let built = record_compile(&builder, &j.ahead().rows[0], false).await?;
     let proofs = BTreeMap::from([(j.ahead().rows[0].jobs[0].build().to_owned(), built.clone())]);
     peer.step(&mut j, false, &proofs, &[]).await?;
-    let verdict = finish_run(&peer, &j.ahead().rows[0].jobs[0]).await?;
+    let verdict = finish_run(peer, &j.ahead().rows[0].jobs[0]).await?;
+    Ok((j, all, built, verdict))
+}
+
+fn missing_review(gate: &TrainGate) -> review::Check {
+    review::Check {
+        held: true,
+        minutes: 1,
+        missing: BTreeSet::from([gate.members[0].request.clone()]),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn persistent_successor_error_cannot_delay_review_expiry() -> Result<()> {
+    let peer = Peer::open().await?;
+    let (j, _, built, verdict) = passed_pair(&peer).await?;
+    let gate = j.train_gate().unwrap().clone();
+    let builder = peer.memory.connect("builder.lab1");
+    let mut bad = record_compile(&builder, &j.ahead().rows[1], false).await?;
+    bad.body["tree"] = json!("0".repeat(40));
+    let proofs = BTreeMap::from([
+        (j.ahead().rows[0].jobs[0].build().to_owned(), built.clone()),
+        (j.ahead().rows[1].jobs[0].build().to_owned(), bad),
+    ]);
+    let events = [&built, &verdict];
+    j.release().await?;
+    let start = peer.clock.now();
+    for elapsed in [0, 59, 60] {
+        peer.clock.set(start + seconds(elapsed));
+        let mut j = peer.take(&format!("review-{elapsed}")).await?;
+        let mut look = peer.look(&gate, &proofs, &events);
+        look.successor = 1;
+        let mut train = Train::default();
+        let mut review = missing_review(&gate);
+        let result = Box::pin(peer.lander.ahead(&mut j, look, &mut train, &mut review)).await;
+        assert_eq!(j.review_wait().since, Some(start));
+        if elapsed < 60 {
+            let Err(error) = result else {
+                panic!("successor proof error was hidden");
+            };
+            assert_eq!(error.to_string(), "wrong kept proof");
+            assert_eq!(review.due, Some(start + seconds(60)));
+            assert!(j.review_wait().excluded.is_empty());
+        } else {
+            assert!(matches!(result?, Progress::Passed(_)));
+            assert!(train.again && review.expired);
+        }
+        j.release().await?;
+    }
+    let j = peer.take("after-expiry").await?;
+    let request = &gate.members[0].request;
+    assert_eq!(
+        j.review_wait().excluded[request],
+        BTreeSet::from([request.clone()])
+    );
+    assert_eq!(peer.sent("ask.gate"), 1);
+    assert_eq!(peer.sent("req.builder.run"), 2);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn passed_front_waiting_for_review_restacks_a_moved_successor() -> Result<()> {
+    let peer = Peer::open().await?;
+    let (mut j, all, built, verdict) = passed_pair(&peer).await?;
+    let proofs = BTreeMap::from([(j.ahead().rows[0].jobs[0].build().to_owned(), built.clone())]);
     let gate = j.train_gate().unwrap().clone();
     let old = j.ahead().rows[1].jobs[0].clone();
     let events = [&built, &verdict];
@@ -781,9 +847,14 @@ async fn passed_front_waiting_for_review_restacks_a_moved_successor() -> Result<
             _ => (),
         }
         let mut look = peer.look(&gate, &proofs, &events);
-        look.landable = false;
         look.successor = 1;
-        let progress = Box::pin(peer.lander.ahead(&mut j, look, &mut Train::default())).await?;
+        let progress = Box::pin(peer.lander.ahead(
+            &mut j,
+            look,
+            &mut Train::default(),
+            &mut missing_review(&gate),
+        ))
+        .await?;
         assert!(matches!(progress, Progress::Passed(_)));
         assert_eq!(peer.sent("ask.gate"), 1);
         if phase == 1 {

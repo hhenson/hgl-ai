@@ -3,6 +3,33 @@
 use super::*;
 use crate::journal::ReviewWait;
 
+/// Landing proofs for the current front and the next wake-up they require.
+#[derive(Default)]
+pub(super) struct Check {
+    pub held: bool,
+    pub missing: BTreeSet<String>,
+    pub minutes: u64,
+    pub due: Option<Time>,
+    pub expired: bool,
+}
+
+impl Check {
+    /// Report whether the gate's saved review state needs a write.
+    pub(super) fn update(&mut self, wait: &mut ReviewWait, now: Time, progress: &Progress) -> bool {
+        let previous = wait.since;
+        wait.observe(
+            now,
+            matches!(progress, Progress::Passed(_)) && !self.missing.is_empty(),
+        );
+        self.due = wait.since.and_then(|_| wait.deadline(now, self.minutes));
+        self.expired = wait.since.is_some() && self.due.is_none();
+        if self.expired {
+            wait.exclude(std::mem::take(&mut self.missing));
+        }
+        self.expired || previous != wait.since
+    }
+}
+
 /// Paths belong to a particular merge on published main. Ancestry depends
 /// only on the two commits and can survive a change of main.
 pub(super) struct Scan<'a> {

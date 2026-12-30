@@ -1422,13 +1422,24 @@ impl Lander {
         let jobs = journal.train_jobs().clone();
         let spent = journal.train_spent();
         let mut kept_progress = None;
-        let landable = gate.as_ref().is_some_and(|g| {
-            statuses.iter().all(|(ask, _, judged)| {
-                !g.members.iter().any(|m| m.request == ask.request)
-                    || judged.standing.only_gate_open()
-                    || judged.standing.holds()
-            })
-        });
+        let mut review = review::Check {
+            minutes: 20,
+            ..Default::default()
+        };
+        if let Some(gate) = &gate {
+            for (ask, _, judged) in &statuses {
+                if !gate.members.iter().any(|m| m.request == ask.request) {
+                    continue;
+                }
+                review.held |= !judged.standing.only_gate_open() && !judged.standing.holds();
+                if judged.standing.review_wait().is_some() {
+                    review.missing.insert(ask.request.clone());
+                    if let Some(flow) = &judged.standing.flow {
+                        review.minutes = flow.minutes;
+                    }
+                }
+            }
+        }
         if let (Some(config), Some(batch), Some(current)) = (cfg, train.live, gate.as_ref())
             && train.draining.is_none()
             && !plans.is_empty()
@@ -1445,13 +1456,16 @@ impl Lander {
                 gate: current,
                 later,
                 pinned: pinned_first || (full_flow && successor_len > 0),
-                landable,
                 batch,
                 events: &events,
                 compiled_events: &compiled_events,
                 successor: successor_len,
             };
-            kept_progress = Some(Box::pin(self.ahead(journal, look, train)).await?);
+            let result = Box::pin(self.ahead(journal, look, train, &mut review)).await;
+            if !later {
+                lane.train_recheck_at = review.due;
+            }
+            kept_progress = Some(result?);
         } else if cfg.is_some()
             && journal.train_gate().is_none()
             && !journal.ahead().rows.is_empty()
@@ -1564,45 +1578,19 @@ impl Lander {
             let progress = match kept_progress {
                 Some(progress) => progress,
                 None => {
-                    self.train_gate(s, r, remote, &gate, plan, view, saved, train)
-                        .await?
-                }
-            };
-            let previous_start = reviews.since;
-            let mut missing = BTreeSet::new();
-            let mut minutes = 20;
-            for (ask, _, judged) in &statuses {
-                if !gate.members.iter().any(|m| m.request == ask.request) {
-                    continue;
-                }
-                if judged.standing.review_wait().is_some() {
-                    missing.insert(ask.request.clone());
-                    if let Some(flow) = &judged.standing.flow {
-                        minutes = flow.minutes;
+                    let progress = self
+                        .train_gate(s, r, remote, &gate, plan, view, saved, train)
+                        .await?;
+                    if review.update(&mut reviews, self.now(), &progress) {
+                        let mut slot = r.slot.lock().await;
+                        let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+                        journal.save_review_wait(&gate, reviews).await?;
                     }
+                    lane.train_recheck_at = review.due;
+                    train.again |= review.expired;
+                    progress
                 }
-            }
-            reviews.observe(
-                self.now(),
-                matches!(&progress, Progress::Passed(_)) && !missing.is_empty(),
-            );
-            // Expiry removes the members even if old jobs are still draining.
-            // The replacement gate remains fenced by train_ended.
-            let expired = if reviews.since.is_some() {
-                lane.train_recheck_at = reviews.deadline(self.now(), minutes);
-                lane.train_recheck_at.is_none()
-            } else {
-                false
             };
-            if expired {
-                reviews.exclude(missing);
-                train.again = true;
-            }
-            if expired || previous_start != reviews.since {
-                let mut slot = r.slot.lock().await;
-                let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
-                journal.save_review_wait(&gate, reviews).await?;
-            }
             match progress {
                 Progress::Waiting => {}
                 // Replacement can make the proof complete while a
@@ -1616,13 +1604,13 @@ impl Lander {
                 {
                     train.draining = Some(gate.tip().merge.clone());
                 }
-                Progress::Passed(_) if !landable => {
+                Progress::Passed(_) if review.held => {
                     train.isolating = Some(match lane.train_recheck_at {
                         Some(due) => format!(
                             "train gate passed, waiting for review until {}",
                             hgl_ai_kit::clock::utc_stamp(due)
                         ),
-                        None if expired => "review wait expired, forming a new train".into(),
+                        None if review.expired => "review wait expired, forming a new train".into(),
                         None => "train gate passed, waiting for landing proofs".into(),
                     });
                 }

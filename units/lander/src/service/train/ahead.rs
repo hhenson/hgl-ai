@@ -406,7 +406,6 @@ pub(super) struct Look<'a, R> {
     pub later: bool,
     pub successor: usize,
     pub pinned: bool,
-    pub landable: bool,
     pub batch: Batch,
     pub events: &'a [&'a Message],
     pub compiled_events: &'a BTreeMap<String, Message>,
@@ -420,15 +419,27 @@ impl Lander {
         j: &mut Journal,
         mut look: Look<'_, impl CompileSource>,
         train: &mut Train,
+        review: &mut review::Check,
     ) -> Result<Progress> {
         let progress = self.ahead_pass(j, &look, train).await?;
+        if look.later || train.failed_compile.is_some() {
+            return Ok(progress);
+        }
+        // Commit the front's clock under this lease before any successor
+        // read can fail. An expired front needs a new formation first.
+        let mut wait = j.review_wait().clone();
+        if review.update(&mut wait, self.now(), &progress) {
+            j.save_review_wait(look.gate, wait).await?;
+        }
+        if review.expired {
+            train.again = true;
+            return Ok(progress);
+        }
         // A full flow look already checked the successor. Keep its jobs
         // current while the front waits for either tests or landing proofs.
-        if !look.later
-            && look.successor > 0
-            && train.failed_compile.is_none()
+        if look.successor > 0
             && (matches!(progress, Progress::Waiting)
-                || (!look.landable && matches!(progress, Progress::Passed(_))))
+                || (review.held && matches!(progress, Progress::Passed(_))))
         {
             look.later = true;
             self.ahead_pass(j, &look, train).await?;
