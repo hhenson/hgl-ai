@@ -113,6 +113,8 @@ pub struct Write {
 pub struct NoteReader {
     /// The identity and its durable name.
     consumer: String,
+    /// The creation time of this durable's NOTE reader.
+    created: Time,
     /// Those of notes of its open streams.
     pub filters: Vec<String>,
 }
@@ -123,6 +125,13 @@ struct Reader {
     initial_floor: u64,
     /// Last sequence delivered, preserved through filter changes and redelivery.
     through: u64,
+}
+
+struct RecordedEvent {
+    consumer: String,
+    reader_created: Option<Time>,
+    order: u64,
+    event: Ev,
 }
 
 #[derive(Default)]
@@ -172,7 +181,7 @@ struct State {
     consumers: HashMap<String, Consumer>,
     /// By which consumer, too: each settles a message for itself alone. By the message's
     /// order: another stream of the name gives its place again.
-    events: Vec<(String, u64, Ev)>,
+    events: Vec<RecordedEvent>,
     replies: HashMap<String, Message>,
     /// Every reply sent, with its subject, taken or not.
     answered: Vec<(String, Message)>,
@@ -328,14 +337,12 @@ impl State {
     }
 
     /// What each consumer did with the message at `place` of the stream as it is now.
-    fn events_at(&self, place: &Place) -> impl Iterator<Item = (&str, &Ev)> {
+    fn events_at(&self, place: &Place) -> impl Iterator<Item = &RecordedEvent> {
         let order = self
             .orders
             .get(&(place.stream.as_str(), place.seq))
             .copied();
-        let of = move |(_, o, _): &&(String, u64, Ev)| Some(*o) == order;
-        let events = self.events.iter().filter(of);
-        events.map(|(by, _, e)| (by.as_str(), e))
+        self.events.iter().filter(move |e| Some(e.order) == order)
     }
 
     /// The unit of an identity: as a `hub.toml` declares it, `<identity>`, and per host
@@ -825,7 +832,7 @@ impl MemoryHub {
     /// What readers did with the message at `place`, in order; in-progress left out.
     pub fn events(&self, place: &Place) -> Vec<Ev> {
         let state = self.lock();
-        let done = state.events_at(place).map(|(_, e)| e);
+        let done = state.events_at(place).map(|e| &e.event);
         done.filter(|e| **e != Ev::Progress).cloned().collect()
     }
 
@@ -833,7 +840,11 @@ impl MemoryHub {
     pub fn ended_by(&self, reader: &NoteReader, place: &Place) -> bool {
         let state = self.lock();
         let mut done = state.events_at(place);
-        done.any(|(by, e)| by == reader.consumer && *e == Ev::Term)
+        done.any(|e| {
+            e.consumer == reader.consumer
+                && e.reader_created == Some(reader.created)
+                && e.event == Ev::Term
+        })
     }
 
     /// Each durable of which `unit` holds a stream of notes now, in the
@@ -847,7 +858,8 @@ impl MemoryHub {
                 let (who, _) = name.split_once('\0').unwrap_or((name, ""));
                 !c.open_notes.is_empty() && state.unit(who).as_deref() == Some(unit)
             })
-            .map(|(name, c)| {
+            .filter_map(|(name, c)| {
+                let created = c.readers.get(NOTES)?.created;
                 let mut filters = Vec::new();
                 for f in c.open_notes.iter().flatten() {
                     if !filters.contains(f) {
@@ -855,7 +867,11 @@ impl MemoryHub {
                     }
                 }
                 let consumer = name.clone();
-                NoteReader { consumer, filters }
+                Some(NoteReader {
+                    consumer,
+                    created,
+                    filters,
+                })
             })
             .collect();
         found.sort();
@@ -874,7 +890,7 @@ impl MemoryHub {
     pub fn progress_count(&self, place: &Place) -> usize {
         let state = self.lock();
         let done = state.events_at(place);
-        done.filter(|(_, e)| **e == Ev::Progress).count()
+        done.filter(|e| e.event == Ev::Progress).count()
     }
 
     /// Every reply sent, with its subject, in order, taken by its asker or not.
@@ -1102,7 +1118,12 @@ impl MemoryAck {
     fn record(&self, e: Ev) {
         let mut state = self.hub.lock();
         if state.current_reader(&self.consumer, self.reader) {
-            state.events.push((self.consumer.clone(), self.order, e));
+            state.events.push(RecordedEvent {
+                consumer: self.consumer.clone(),
+                reader_created: self.reader.map(|(_, created)| created),
+                order: self.order,
+                event: e,
+            });
             drop(state);
             self.hub.bump();
         }
@@ -2416,6 +2437,38 @@ mod tests {
         assert_eq!(m.place.cmp(&place), std::cmp::Ordering::Equal);
         assert!(std::collections::HashSet::from([place]).contains(&m.place));
         d.ack().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_replayed_note_keeps_each_readers_term_history() {
+        let (hub, _) = MemoryHub::scripted();
+        hub.grant("reader", "note.>");
+        let reader = hub.connect("reader");
+        let filters = ["note.desk".into()];
+        let mut first = reader.consume("desk", &filters).await.unwrap();
+        let original = hub.note_readers("reader").remove(0);
+        let place = reader
+            .send_note("desk", Draft::new("note.note", json!({})))
+            .await
+            .unwrap()
+            .place;
+        first.next().await.unwrap().unwrap().term().await.unwrap();
+        assert!(hub.ended_by(&original, &place));
+
+        drop(first);
+        hub.remove_reader("reader", "desk", NOTES);
+        let mut replacement = reader.consume("desk", &filters).await.unwrap();
+        let replay = replacement.next().await.unwrap().unwrap();
+        assert_eq!(replay.message.as_ref().unwrap().place, place);
+        let current = hub.note_readers("reader").remove(0);
+        assert!(!hub.ended_by(&current, &place));
+        assert!(hub.ended_by(&original, &place));
+        assert_eq!(hub.events(&place), [Ev::Term]);
+
+        replay.term().await.unwrap();
+        assert!(hub.ended_by(&current, &place));
+        assert!(hub.ended_by(&original, &place));
+        assert_eq!(hub.events(&place), [Ev::Term, Ev::Term]);
     }
 
     #[tokio::test]
