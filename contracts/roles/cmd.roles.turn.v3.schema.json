@@ -144,6 +144,11 @@
             "review": {
               "type": "boolean"
             },
+            "resume_head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "Added (hgl-ai#7013): the full commit H for a reassigned implementor's or pin updater's writable task tree, when no round end is owed. Reader check: this is a task tree target for one of those writers and the request has no `owed`. Roles passes H unchanged as cmd.tree.make.v1 `create.head` with `create.kind` set to `implement`. Use the delivery stamp from the turn where supplied and never invent a stream generation. If Tree refuses H, Roles fails the turn before sending `prepared` or starting the writer's work. Absent: use ordinary tree selection and debt recovery."
+            },
             "tree": {
               "type": "string",
               "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test|debug)$",
