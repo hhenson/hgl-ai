@@ -1571,6 +1571,23 @@ async fn multipart_forge_unit_document_is_assembled_and_withdrawn_ignored() {
     assert_eq!(merged["aside"][0]["message"]["env"]["id"], "m-part2");
 }
 
+async fn write_heartbeat(scheduler: &dyn Hub, at: &str) -> hgl_ai_kit::Revision {
+    scheduler
+        .doc_create(
+            "doc.scheduler.heartbeat",
+            json!({
+                "instance": "host-1:42",
+                "lease": 1,
+                "at": at,
+                "schedules": 1,
+                "armed": 1,
+                "overdue": 0
+            }),
+        )
+        .await
+        .unwrap()
+}
+
 /// Service proof on MemoryHub: tick publishes one stall per condition, second tick stays
 /// silent, raised limits clear, `scheduler_stale` comes and goes with no tick and no write
 /// of another unit, and `watcher check` is read-only.
@@ -1593,20 +1610,7 @@ async fn service_tick_heartbeat_deadline_raised_limits_and_check_command() {
         .doc_create("doc.rules.rules", rules)
         .await
         .unwrap();
-    let hb_rev = sched_hub
-        .doc_create(
-            "doc.scheduler.heartbeat",
-            json!({
-                "instance": "host-1:42",
-                "lease": 1,
-                "at": "20261220T115900Z",
-                "schedules": 1,
-                "armed": 1,
-                "overdue": 0
-            }),
-        )
-        .await
-        .unwrap();
+    let hb_rev = write_heartbeat(&sched_hub, "20261220T115900Z").await;
     state_hub
         .doc_create(
             "doc.state.pr.demo.5",
@@ -2242,26 +2246,17 @@ async fn incomplete_reader_check_preserves_other_stalls() {
             .iter()
             .any(|c| c.name == "reader-placements" && c.level == hgl_ai_kit::Level::Fail)
     );
+    let checks = service::health_checks_with_placements(&hub, None).await;
+    assert!(checks.iter().any(|c| c.name == "reader-placements"
+        && c.level == hgl_ai_kit::Level::Warn
+        && c.detail.contains("inventory is unavailable")));
     let err = cmd::run_check(&hub).await.unwrap_err();
     let result = err.downcast_ref::<command::WithValue>().unwrap();
     assert_eq!(result.value["stalls"], json!([]));
     assert!(result.error.to_string().contains("watcher.placements"));
     assert!(!result.text.contains("fleet healthy"));
 
-    mem.connect("scheduler")
-        .doc_create(
-            "doc.scheduler.heartbeat",
-            json!({
-                "instance": "host-1:42",
-                "lease": 1,
-                "at": "20261220T115500Z",
-                "schedules": 1,
-                "armed": 1,
-                "overdue": 0
-            }),
-        )
-        .await
-        .unwrap();
+    write_heartbeat(&mem.connect("scheduler"), "20261220T115500Z").await;
     let placements = Placements::from([(
         "host-a".into(),
         BTreeMap::from([("state".into(), "state".into())]),

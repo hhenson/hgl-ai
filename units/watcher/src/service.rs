@@ -299,23 +299,34 @@ impl Watcher {
 
 /// The watcher's own health checks, of the service and of `hgl-ai watcher health`.
 pub async fn health_checks(hub: &dyn Hub) -> Vec<Check> {
-    health_checks_with_placements(hub, &Placements::new()).await
+    health_checks_with_placements(hub, Some(&Placements::new())).await
 }
 
-pub async fn health_checks_with_placements(hub: &dyn Hub, placements: &Placements) -> Vec<Check> {
+pub async fn health_checks_with_placements(
+    hub: &dyn Hub,
+    placements: Option<&Placements>,
+) -> Vec<Check> {
     let mut out = Vec::new();
     match hub.doc_get(RULES_KEY).await {
         Ok(Some(doc)) => match Rules::from_value(&doc.value) {
             Ok(rules) => {
                 out.push(Check::ok("rules", "doc.rules.rules loaded"));
-                if rules.limits().reader_stopped.is_some()
-                    && readers::placements_missing(placements)
-                {
-                    out.push(Check::fail(
-                        "reader-placements",
-                        readers::MISSING_PLACEMENTS,
-                        "configure expected readers in [watcher.placements] in the host file",
-                    ));
+                if rules.limits().reader_stopped.is_some() {
+                    match placements {
+                        Some(placements) if readers::placements_missing(placements) => {
+                            out.push(Check::fail(
+                                "reader-placements",
+                                readers::MISSING_PLACEMENTS,
+                                "configure expected readers in [watcher.placements] in the host file",
+                            ));
+                        }
+                        None => out.push(Check::warn(
+                            "reader-placements",
+                            "placement inventory is unavailable through the relay",
+                            "supply the Watcher host file with --host-file",
+                        )),
+                        Some(_) => {}
+                    }
                 }
             }
             Err(why) => out.push(Check::warn("rules", why, "see hgl-ai rules show")),
@@ -352,7 +363,7 @@ pub async fn health_checks_with_placements(hub: &dyn Hub, placements: &Placement
 #[async_trait]
 impl Unit for Watcher {
     async fn checks(&self, ctx: &Ctx) -> Vec<Check> {
-        health_checks_with_placements(ctx.hub.as_ref(), &self.placements).await
+        health_checks_with_placements(ctx.hub.as_ref(), Some(&self.placements)).await
     }
 
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {

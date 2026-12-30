@@ -29,11 +29,13 @@ fn reader(ctx: &command::Ctx) -> Result<settings::HubSettings> {
     })
 }
 
-fn placements(ctx: &command::Ctx) -> Result<Placements> {
+fn placements(ctx: &command::Ctx) -> Result<Option<Placements>> {
     if ctx.host_file.is_none() && ctx.env.contains_key(std::ffi::OsStr::new(RELAY_ENV)) {
-        return Ok(Placements::new());
+        return Ok(None);
     }
-    Ok(settings::load_from::<Reader>(&ctx.host_file()?, "watcher")?.placements)
+    Ok(Some(
+        settings::load_from::<Reader>(&ctx.host_file()?, "watcher")?.placements,
+    ))
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
@@ -57,7 +59,10 @@ impl command::Command for WatcherCmd {
         let checks = runtime().and_then(|rt| {
             rt.block_on(async {
                 let hub = command::hub(ctx, || reader(ctx)).await?;
-                Ok(service::health_checks_with_placements(hub.as_ref(), &placements(ctx)?).await)
+                Ok(
+                    service::health_checks_with_placements(hub.as_ref(), placements(ctx)?.as_ref())
+                        .await,
+                )
             })
         });
         checks.unwrap_or_else(|e| {
@@ -101,7 +106,11 @@ impl command::Command for WatcherCmd {
             match action.expect("action parsed") {
                 cmd::Action::Check => {
                     let hub = command::hub(ctx, || reader(ctx)).await?;
-                    cmd::run_check_with_placements(hub.as_ref(), &placements(ctx)?).await
+                    cmd::run_check_with_placements(
+                        hub.as_ref(),
+                        &placements(ctx)?.unwrap_or_default(),
+                    )
+                    .await
                 }
                 cmd::Action::Serve => {
                     let path = ctx.host_file()?;
