@@ -648,7 +648,7 @@ impl Handling<'_> {
             return refused(landed.what());
         }
         let tasks = self.reading.slots(hub, &mut s).await?;
-        if let Some(labels) = tasks.labels(task) {
+        if let Some(labels) = tasks.labels(task, j.row.labelled()) {
             s.labels.insert(task.clone(), labels);
         }
         let docs = tasks.of(task);

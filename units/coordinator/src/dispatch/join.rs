@@ -19,7 +19,7 @@ const TODAY: [&str; 6] = [
     "no-hold",
 ];
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Rule {
     id: String,
     rev: u64,
@@ -77,7 +77,21 @@ fn select(flow: &Value, change: &Change, tuning: &Tuning) -> Option<Rule> {
     None
 }
 
+impl Rules {
+    pub(super) fn uses_labels(&self) -> bool {
+        self.review
+            .as_ref()
+            .is_some_and(|policy| policy.rule.iter().any(|r| r.when.labels.is_some()))
+            || self
+                .flow
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|r| r["when"].get("labels").is_some()))
+    }
+}
+
 pub(super) struct Join {
+    pub pull: bool,
+    pub hold: bool,
     pub rule: Option<Rule>,
     pub review: bool,
     pub sign: bool,
@@ -97,6 +111,8 @@ impl Join {
     ) -> Option<Self> {
         let rule = select(&rules.flow, change, tuning);
         let mut join = Self {
+            pull: false,
+            hold: false,
             rule,
             review: false,
             sign: false,
@@ -135,9 +151,8 @@ impl Join {
                 "signed" => join.sign = true,
                 "no-finding" => join.findings = true,
                 "merges" => join.merges = true,
-                // A candidate already names a PR. Placement checks current
-                // mergeability and holds at the lander.
-                "pull-request" | "no-hold" => (),
+                "pull-request" => join.pull = true,
+                "no-hold" => join.hold = true,
                 // Neither a Ready nor an earlier train proves a test pass.
                 _ => return None,
             }

@@ -261,7 +261,24 @@ impl Tasks {
         }
     }
 
-    pub(super) fn labels(&self, task: &Task) -> Option<Vec<String>> {
+    /// A place in an older EVT cannot cover a label in the current one.
+    pub(super) fn caught_up(&self, task: &Task, at: At) -> bool {
+        at.seq == 0
+            || self.docs.get(task).is_some_and(|docs| {
+                docs.len() == 1
+                    && docs.values().all(|doc| {
+                        !at.origin.is_some_and(|evt| evt.after(doc.created))
+                            && doc.value["folded"]["place"]
+                                .as_u64()
+                                .is_some_and(|n| n >= at.seq)
+                    })
+            })
+    }
+
+    pub(super) fn labels(&self, task: &Task, at: At) -> Option<Vec<String>> {
+        if !self.caught_up(task, at) {
+            return None;
+        }
         let docs = self.docs.get(task)?;
         if docs.len() != 1 {
             return None;
@@ -493,6 +510,27 @@ mod tests {
         let (seats, _) = set.newest(&hub).await.unwrap();
         let s = seats.snapshot(&[]);
         assert!(s.unread.is_empty() && s.faults.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_older_streams_high_fold_cannot_supply_labels() {
+        let hub = client("state");
+        let key = "doc.state.task.demo.1";
+        write(
+            &hub,
+            key,
+            json!({"repo":"demo","issue":1,"labels":["urgent"],
+            "folded":{"place":90}}),
+        )
+        .await;
+        let (tasks, _) = Set::<Tasks>::default().newest(&hub).await.unwrap();
+        let created = tasks.of(&task(1))[0].created;
+        let label = |time| At::of(8, Some(Origin::of(time)));
+        assert_eq!(
+            tasks.labels(&task(1), label(created)),
+            Some(vec![String::from("urgent")])
+        );
+        assert!(!tasks.caught_up(&task(1), label(created + chrono::Duration::seconds(1))));
     }
 
     #[tokio::test]

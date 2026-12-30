@@ -48,6 +48,12 @@ pub(super) struct Land {
     parallel_review: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     parallel_sign: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    without_merges: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    without_findings: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    without_hold: bool,
     // The request that made the lander's entry, once that is seen. An ask
     // for a listed head changes the entry and keeps its first request.
     entry: Option<String>,
@@ -284,11 +290,8 @@ impl Land {
 
     fn rejected_review(&self) -> Option<At> {
         match &self.state {
-            Standing::Queued if self.status.1.is_none() => self.review_rejection.or_else(|| {
-                // Rows written before the review judgment had its own place.
-                let denied = self.denied_through();
-                (denied.seq > 0 && denied.is(&self.status_at())).then_some(denied)
-            }),
+            // A carry cutoff alone does not prove the lander rejected a review.
+            Standing::Queued if self.status.1.is_none() => self.review_rejection,
             Standing::Refused(r) if r.failure == "review" => Some(r.at()),
             _ => None,
         }
@@ -501,7 +504,10 @@ impl Land {
                     }
                     Review::Missing | Review::Failed | Review::Wrote(_) => {
                         self.deny(a.at());
-                        self.review_rejection = Some(a.at());
+                        // Missing ends tentative carry. Only a failed receipt or
+                        // an identified writer authorizes repeating a cleared order.
+                        self.review_rejection =
+                            (!matches!(review, Review::Missing)).then(|| a.at());
                         self.missing = Some(a.seq);
                         self.origins.missing = a.origin;
                     }
@@ -630,6 +636,23 @@ impl Land {
     /// Whether something that this answer lacked has since arrived.
     fn renewed(&self, ask: &Ask<'_>) -> bool {
         let (newest, main) = (ask.newest, ask.main);
+        // One renewal when the proof that stopped this ask drops out.
+        // The replacement saves the effective requirements, including waivers.
+        if let Standing::Refused(r) = &self.state {
+            let relaxed = match (r.kind.as_str(), r.failure.as_str()) {
+                ("CONFLICT", _) => !self.without_merges && !ask.join.merges,
+                ("HOLD", _) => !self.without_hold && !ask.join.hold,
+                (_, "review") => !self.parallel_review && !ask.join.review,
+                (_, "findings") => !self.without_findings && !ask.join.findings,
+                _ => false,
+            };
+            if relaxed {
+                return true;
+            }
+            if r.fault() == Some(refusal::Fault::Conflict) && ask.join.merges {
+                return r.outdated(ask.known);
+            }
+        }
         if self.wanted.is_some() && self.ended_by_lander() {
             return true;
         }
@@ -998,7 +1021,7 @@ impl routing::Routing {
                 Err("its landing is asked for and waits in the queue of the lander")
             }
             Standing::Landed(_) | Standing::Closed(_) => Err("the change is over"),
-            Standing::Refused(r) if r.fault().is_some() => Err(
+            Standing::Refused(r) if r.fault() == Some(refusal::Fault::Gate) => Err(
                 "its gate failed or it conflicts with main: it waits for a new head, or \
                      after a failed gate for one more Ready",
             ),
@@ -1190,6 +1213,9 @@ impl Handling<'_> {
             rule: ask.join.rule.clone(),
             parallel_review: !ask.join.review,
             parallel_sign: !ask.join.sign,
+            without_merges: !ask.join.merges,
+            without_findings: !ask.join.findings,
+            without_hold: !ask.join.hold,
             entry: None,
             entry_seen: None,
             prior: same
@@ -1309,12 +1335,23 @@ impl Handling<'_> {
                 self.reading.end();
                 return Ok(Asked::Changed);
             }
-            // An unpublished step can stand under the new rules.
-            if land.revision != ask.rules {
+            // Labels and time can change the selected row or its waivers
+            // without a rules edit. Freeze the body only at publication.
+            if land.revision != ask.rules
+                || land.rule != ask.join.rule
+                || land.parallel_review == ask.join.review
+                || land.parallel_sign == ask.join.sign
+                || land.without_merges == ask.join.merges
+                || land.without_findings == ask.join.findings
+                || land.without_hold == ask.join.hold
+            {
                 land.revision = ask.rules;
                 land.rule.clone_from(&ask.join.rule);
                 land.parallel_review = !ask.join.review;
                 land.parallel_sign = !ask.join.sign;
+                land.without_merges = !ask.join.merges;
+                land.without_findings = !ask.join.findings;
+                land.without_hold = !ask.join.hold;
                 rev = put(hub, j, &land, rev).await?;
             }
             unchanged(hub, ask.rules, rev).await?;

@@ -423,7 +423,7 @@ impl Reading {
         self.kept.row(hub, task).await
     }
 
-    async fn task_docs(&self, hub: &dyn Hub) -> Result<Arc<Tasks>> {
+    pub(super) async fn task_docs(&self, hub: &dyn Hub) -> Result<Arc<Tasks>> {
         let once = self.once();
         let read = once.tasks.get_or_try_init(|| async {
             let (tasks, _) = self.kept.sets.tasks.newest(hub).await?;
@@ -474,23 +474,16 @@ impl Reading {
             .chain(&s.slots)
             .cloned()
             .collect();
-        if review.is_some_and(|(rules, _, _)| {
-            rules
-                .review
-                .as_ref()
-                .is_some_and(|policy| policy.rule.iter().any(|r| r.when.labels.is_some()))
-                || rules
-                    .flow
-                    .as_array()
-                    .is_some_and(|rows| rows.iter().any(|r| r["when"].get("labels").is_some()))
-        }) {
+        let docs = if review.is_some_and(|(rules, _, _)| rules.uses_labels()) {
             let docs = self.task_docs(hub).await?;
-            for task in tasks.iter().chain([current]) {
-                if let Some(labels) = docs.labels(task) {
-                    s.labels.insert(task.clone(), labels);
-                }
+            let row = self.row(hub, current).await?;
+            if let Some(labels) = docs.labels(current, row.label_place(hub).await?) {
+                s.labels.insert(current.clone(), labels);
             }
-        }
+            Some(docs)
+        } else {
+            None
+        };
         let others = tasks.into_iter().filter(|task| task != current);
         let mut rows = futures::stream::iter(others)
             .map(|task| async move { self.row(hub, &task).await })
@@ -498,6 +491,11 @@ impl Reading {
         while let Some(row) = rows.next().await {
             let row = row?;
             let task = row.task.clone();
+            if let Some(docs) = &docs
+                && let Some(labels) = docs.labels(&task, row.label_place(hub).await?)
+            {
+                s.labels.insert(task.clone(), labels);
+            }
             let mut work = row.work.clone();
             if let Some(history) = s.tasks.remove(&task) {
                 work.writers.extend(history.writers);

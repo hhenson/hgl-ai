@@ -64,6 +64,9 @@ const LATE: &str = "late: received after its until";
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Routing {
     review: Option<Order>,
+    // A landing problem can need attention while a reviewer is still due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alert: Option<Box<Order>>,
     // The last sent review displaced from the routing slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_review: Option<Box<Order>>,
@@ -161,6 +164,7 @@ enum Basis {
 /// Routed in this order. A send-back goes before the reviews it retires.
 #[derive(Clone, Copy, PartialEq)]
 enum Slot {
+    Alert,
     Signoff,
     Sendback,
     Review,
@@ -282,6 +286,7 @@ impl Routing {
             review,
             self.last_review.as_deref_mut(),
             self.signoff.as_mut(),
+            self.alert.as_deref_mut(),
             self.sendback.as_mut(),
             read,
         ];
@@ -313,11 +318,21 @@ impl Routing {
         orders.map(|o| o.intent.waits).any(|w| w == Some(For::Room))
     }
 
-    fn slot(&mut self, slot: Slot) -> &mut Option<Order> {
+    fn slot(&mut self, slot: Slot) -> Option<&mut Order> {
         match slot {
-            Slot::Signoff => &mut self.signoff,
-            Slot::Sendback => &mut self.sendback,
-            Slot::Review => &mut self.review,
+            Slot::Alert => self.alert.as_deref_mut(),
+            Slot::Signoff => self.signoff.as_mut(),
+            Slot::Sendback => self.sendback.as_mut(),
+            Slot::Review => self.review.as_mut(),
+        }
+    }
+
+    fn set_slot(&mut self, slot: Slot, order: Option<Order>) {
+        match slot {
+            Slot::Alert => self.alert = order.map(Box::new),
+            Slot::Signoff => self.signoff = order,
+            Slot::Sendback => self.sendback = order,
+            Slot::Review => self.review = order,
         }
     }
 
@@ -510,7 +525,7 @@ impl Intent {
     }
     /// A send-back still goes out when the corresponding proof is waived.
     fn allows_join(&self, join: &join::Join) -> bool {
-        if self.edits.is_some() || (join.merges && self.conflict.is_some()) {
+        if (join.pull && self.edits.is_some()) || (join.merges && self.conflict.is_some()) {
             return false;
         }
         match self.rule.as_deref() {
@@ -520,6 +535,7 @@ impl Intent {
                         && self.objection.is_some()
                         && self.told_findings.as_ref().is_some_and(Vec::is_empty))
             }
+            Some(contract_read::RULE) => !join.pull,
             Some("merge-conflict") => !join.merges,
             _ => false,
         }
@@ -1498,11 +1514,23 @@ impl Handling<'_> {
         if !passes && j.row.routing.pass.take().is_some() {
             rev = j.save(hub, Some(rev)).await?;
         }
-        if held && !passes {
-            return Ok(ControlFlow::Break(None));
-        }
         let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
         let rules: Rules = serde_json::from_value(rules_doc.value.clone())?;
+        if held && !passes && rules.flow.is_null() && rules.waivers.is_null() {
+            return Ok(ControlFlow::Break(None));
+        }
+        if rules.uses_labels() {
+            let at = j.row.label_place(hub).await?;
+            if !self.reading.task_docs(hub).await?.caught_up(task, at) {
+                let due = at.seq.max(j.row.awaits.unwrap_or_default());
+                // This wait schedules routing, not an offer of room to an
+                // already staffed task. Such an offer would clear the wait.
+                j.row.awaits = Some(due);
+                j.save(hub, Some(rev)).await?;
+                crate::wake::set(hub, task, On::Task, Some(due)).await?;
+                return Ok(ControlFlow::Break(None));
+            }
+        }
         let mut candidate = j
             .row
             .review
@@ -1815,14 +1843,14 @@ impl Handling<'_> {
                 && let Some(join) =
                     join::Join::read(&rules, task, &c.head, &facts.change, &tuning, now)
                 && (!join.sign || signed)
-                && read.is_none_or(|r| r.open())
+                && (!join.pull || read.is_none_or(|r| r.open()))
                 && !facts.conflict
                 && sendback.as_ref().is_none_or(|back| back.allows_join(&join))
                 && (!join.findings || (facts.open_finding.is_none() && dispute.is_none()) || holds)
             {
                 let newest = if !join.review {
                     Some(facts.newest)
-                } else if holds || (join.findings && join.sign) {
+                } else if holds || (sendback.is_none() && dispute.is_none() && join.findings) {
                     reviewed
                 } else {
                     proof(join.findings)
@@ -1953,6 +1981,7 @@ impl Handling<'_> {
                 now: hub.clock().now(),
             }
         });
+        let mut alert = None;
         let mut unrun_alert = false;
         if !held
             && let (Some(ask), Some(now)) = (&ask, &visit)
@@ -1961,7 +1990,7 @@ impl Handling<'_> {
         {
             let intent = Intent::escalate(ask.change, &rules, why.into(), tuning.escalation_bytes);
             let told = j.row.routing.unrun_told(now);
-            let saved = j.row.routing.review.as_ref().filter(|order| {
+            let saved = j.row.routing.alert.as_ref().filter(|order| {
                 if !now.holds(order.visit()) {
                     return false;
                 }
@@ -1979,14 +2008,15 @@ impl Handling<'_> {
                 }
                 _ => false,
             };
-            if due {
+            if due && review.as_ref() != Some(&intent) {
                 unrun_alert = told.is_some();
-                review = Some(intent);
+                alert = Some(intent);
             }
         }
         for (slot, want) in [
             (Slot::Signoff, signoff),
             (Slot::Sendback, sendback),
+            (Slot::Alert, alert),
             (Slot::Review, review),
         ] {
             let reviewing = slot == Slot::Review;
@@ -2009,7 +2039,7 @@ impl Handling<'_> {
                 let open = j.row.routing.review.as_ref().filter(|o| !o.sent);
                 by = by.or_else(|| open.and_then(|o| o.by.clone()));
             }
-            let old = j.row.routing.slot(slot).clone();
+            let old = j.row.routing.slot(slot).as_deref().cloned();
             if reviewing && keep_review && want.is_none() {
                 continue;
             }
@@ -2023,7 +2053,7 @@ impl Handling<'_> {
             }
             // Its turn is over with no answer, so the same request is due again.
             let unread = reviewing && j.row.routing.unread(old.as_ref());
-            let unrun_alert = reviewing && unrun_alert;
+            let unrun_alert = slot == Slot::Alert && unrun_alert;
             let same = match (&old, &want) {
                 (Some(o), Some(i)) => {
                     visit.as_ref().is_some_and(|v| v.holds(o.visit()))
@@ -2082,7 +2112,7 @@ impl Handling<'_> {
                 {
                     order.revision = rules_doc.revision;
                     order.by = by.or(order.by);
-                    *j.row.routing.slot(slot) = Some(order.clone());
+                    j.row.routing.set_slot(slot, Some(order.clone()));
                 }
                 order
             } else {
@@ -2112,7 +2142,7 @@ impl Handling<'_> {
                             .get(step.worker)
                             .is_none_or(|h| h.last_number < step.binding.number)
                     {
-                        *j.row.routing.slot(slot) = None;
+                        j.row.routing.set_slot(slot, None);
                         if let (Some(by), Some(i)) = (by, &want) {
                             j.row.routing.pass = Some(Pass::review(*by, i));
                         }
@@ -2180,7 +2210,7 @@ impl Handling<'_> {
                 {
                     j.row.routing.last_review = Some(Box::new(previous));
                 }
-                *j.row.routing.slot(slot) = next.clone();
+                j.row.routing.set_slot(slot, next.clone());
                 let Some(order) = next else {
                     rev = j.save(hub, Some(rev)).await?;
                     continue;
@@ -2206,7 +2236,7 @@ impl Handling<'_> {
                 Box::pin(self.deliver(hub, &mut j, &order, &mut rev, revision, same)).await?;
             match done {
                 Delivery::Sent => {
-                    j.row.routing.slot(slot).as_mut().unwrap().sent = true;
+                    j.row.routing.slot(slot).unwrap().sent = true;
                     j.row.sent_back(&order);
                     if reviewing && order.intent.action == "review" {
                         j.row.routing.retire_review_retry();
@@ -2225,7 +2255,7 @@ impl Handling<'_> {
                 // The order stays, so that the next pick supersedes it.
                 Delivery::Superseded => return Ok(ControlFlow::Continue(())),
                 Delivery::Refused(why) => {
-                    *j.row.routing.slot(slot) = None;
+                    j.row.routing.set_slot(slot, None);
                     // The bridge judged no bind, so the operator's step stands.
                     if (why == LATE || why.is_empty())
                         && let Some(by) = &order.by
@@ -2251,7 +2281,7 @@ impl Handling<'_> {
             }
             rev = j.save(hub, Some(rev)).await?;
         }
-        if let Some(ask) = ask.as_ref().filter(|_| !held || lands) {
+        if let Some(ask) = ask.as_ref().filter(|ask| !held || lands || !ask.join.hold) {
             // A request that the lander refuses at once has no later event.
             return match Box::pin(self.land(hub, &mut j, rev, trigger, ask)).await? {
                 Asked::Changed => Ok(ControlFlow::Continue(())),

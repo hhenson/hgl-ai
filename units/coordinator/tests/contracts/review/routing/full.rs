@@ -726,3 +726,23 @@ async fn a_signed_out_alternative_stays_eligible_when_it_signs_in_before_retry()
     assert!(answering.findings().is_empty());
     keeps_contracts(&mut p, &unit);
 }
+
+#[tokio::test]
+async fn a_landing_alert_does_not_replace_a_review_waiting_for_room() {
+    let (mut p, unit, ctx, m) = asking(true, |r| {
+        r["flow"] = json!([{"id":"quick","steps":{"join":{"needs":[]}}}]);
+    })
+    .await;
+    p.fixtures = p.fixtures.reply(
+        "req.lander.land.v1",
+        hgl_ai_kit::Reply::refused("push pending"),
+    );
+    let _a = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    assert_eq!(parks(&p).len(), 1);
+    assert_eq!(decisions(&p, "escalate").len(), 1);
+    give(&ctx, &ended(&p, None)).await;
+    assert_eq!(asks(&p).len(), 1);
+    assert_eq!(decisions(&p, "escalate").len(), 1);
+    keeps_contracts(&mut p, &unit);
+}

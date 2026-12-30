@@ -1108,7 +1108,7 @@ async fn an_operator_can_repeat_a_cleared_review_after_the_lander_disagrees() {
     let unrelated = ask_again::step("unrelated-missing-order", |_| ());
     assert!(refusal(take(&unrelated).await).contains("no review request stands"));
 
-    give(&ctx, &re(&p, stands(43, MAIN, "missing"))).await;
+    give(&ctx, &re(&p, stands(43, MAIN, "fails"))).await;
     assert!(decisions(&p, "escalate").iter().any(|m| {
         m.body["reason"]
             .as_str()
@@ -1159,7 +1159,7 @@ async fn a_legacy_row_with_a_cleared_review_backfills_the_order() {
         assert!(routing.remove("last_review").is_some());
     })
     .await;
-    give(&ctx, &re(&p, stands(43, MAIN, "missing"))).await;
+    give(&ctx, &re(&p, stands(43, MAIN, "fails"))).await;
 
     let ask = ask_again::step("fresh-review", |_| ());
     assert!(set_aside(ask_again::take(&lands(), &ctx, &ask).await).is_empty());
@@ -1208,7 +1208,7 @@ async fn a_late_receipt_stops_recovery_of_a_legacy_controller_repeat() {
         row["one_more"]["stalls"] = json!([]);
     })
     .await;
-    give(&ctx, &re(&p, stands(43, MAIN, "missing"))).await;
+    give(&ctx, &re(&p, stands(43, MAIN, "fails"))).await;
 
     let once = HostFile::new("legacy-controller-repeat");
     once.set("step_tries = 1");
@@ -1241,7 +1241,7 @@ async fn a_cut_recovery_refuses_a_reviewer_rebound_before_publication() {
     let first = asks(&p).pop().unwrap();
     seated(&p, &first).await;
     over(&p, &first).await;
-    give(&ctx, &re(&p, stands(43, MAIN, "missing"))).await;
+    give(&ctx, &re(&p, stands(43, MAIN, "fails"))).await;
 
     let once = HostFile::new("recovered-review");
     once.set("step_tries = 1");
@@ -1672,4 +1672,115 @@ async fn without_flow_or_waivers_join_waits_for_clean_review_and_omits_rule() {
     })
     .await;
     assert_eq!(asked(&p)[0].body, json!({}));
+}
+
+#[tokio::test]
+async fn a_staffed_task_waits_for_state_to_fold_the_removal_of_urgent() {
+    let (mut p, unit, ctx, ready) = setup_route(14, true, false).await;
+    let state = p.connect("state");
+    let key = "doc.state.task.demo.12";
+    let mut old = state
+        .doc_get("doc.state.task.ready")
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    old["labels"] = json!(["urgent"]);
+    revise(&p, "state", "doc.state.task.ready", |d| {
+        d["issue"] = json!(1)
+    })
+    .await;
+    state.doc_create(key, old).await.unwrap();
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["flow"] =
+            json!([{"id":"urgent","when":{"labels":["urgent"]},"steps":{"join":{"needs":[]}}}]);
+    })
+    .await;
+    let _a = p.answer_requests(&unit).await;
+    upgrade(&p, 30);
+    let mut removed = event("forge/evt.forge.issue.v1.examples/ok/labelled", 8);
+    removed.env.id = "urgent-removed".into();
+    removed.env.about.as_mut().unwrap().repo = Some("demo".into());
+    removed.body["number"] = json!(12);
+    removed.body["names"][2] = json!("risk:sensitive");
+    give(&ctx, &removed).await;
+    give(&ctx, &ready).await;
+    assert!(asks(&p).is_empty() && asked(&p).is_empty());
+    revise(&p, "state", key, |s| {
+        s["folded"] = json!({"place":8,"id":removed.env.id});
+        s["labels"] = json!([]);
+    })
+    .await;
+    let wake = crate::late_state::woken(&p, &ctx).await;
+    give(&ctx, &wake).await;
+    assert_eq!((asks(&p).len(), asked(&p).len()), (1, 0));
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_plain_missing_receipt_cannot_authorize_an_operator_repeat() {
+    let (p, _, ctx, _a) = queued(|_| ()).await;
+    give(&ctx, &re(&p, stands(43, MAIN, "missing"))).await;
+    let land = standing(&ctx).await["routing"]["land"].clone();
+    assert_eq!(land["denied_at"], 43);
+    assert!(land["review_rejection"].is_null());
+    let step = super::ask_again::step("missing-only", |_| ());
+    let why = crate::step::refusal(super::ask_again::take(&lands(), &ctx, &step).await);
+    assert!(why.contains("no review request stands"), "{why}");
+}
+
+#[tokio::test]
+async fn removing_the_blocking_proof_renews_a_refused_ask_only_once() {
+    for (failure, kind, need) in [
+        ("review", "BLOCKED", "reviewed"),
+        ("blocked", "CONFLICT", "merges"),
+    ] {
+        let (mut p, unit, ctx, _a) = queued(|_| ()).await;
+        queue(&p, None).await;
+        give(&ctx, &re(&p, refusal(42, failure, kind, false))).await;
+        assert_eq!(asked(&p).len(), 1);
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["waivers"] = json!({"once":{"repo":"demo","issue":12,"head":HEAD,
+                "proof":need,"until":"20991230T120000Z",
+                "set":{"rev":42,"at":"20261220T090000Z","by":"operator","reason":"urgent"}}});
+        })
+        .await;
+        give(&ctx, &changed(43)).await;
+        assert_eq!(asked(&p).len(), 2, "{need}");
+        give(&ctx, &re(&p, refusal(44, failure, kind, false))).await;
+        give(&ctx, &changed(45)).await;
+        assert_eq!(asked(&p).len(), 2, "{need}");
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn an_unpublished_ask_reselects_its_row_at_the_same_rules_revision() {
+    let (mut p, unit, ctx, m) = issue_12().await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["flow"] = json!([
+            {"id":"first","when":{"labels":["urgent"]},"steps":{"join":{"needs":[]}}},
+            {"id":"second","steps":{}}
+        ]);
+    })
+    .await;
+    revise(&p, "state", "doc.state.task.ready", |d| {
+        d["labels"] = json!(["urgent"])
+    })
+    .await;
+    let _a = p.answer_requests(&unit).await;
+    // Let the candidate decision through, then stop before the land decision.
+    p.hub.cut("evt.coordinator.decision", 1);
+    assert!(matches!(lands().handle(&ctx, &m).await, Handled::Stuck(_)));
+    assert_eq!(
+        standing(&ctx).await["routing"]["land"]["rule"]["id"],
+        "first"
+    );
+    revise(&p, "state", "doc.state.task.ready", |d| {
+        d["labels"] = json!([])
+    })
+    .await;
+    give(&ctx, &m).await;
+    assert_eq!(asked(&p)[0].body["rule"]["id"], "second");
+    keeps_contracts(&mut p, &unit);
 }
