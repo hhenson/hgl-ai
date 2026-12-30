@@ -294,31 +294,69 @@ async fn an_earlier_descendant_waits_for_its_ancestors_review() -> Result<()> {
     Ok(())
 }
 
+async fn remove_first_risk(run: &Run) -> Result<()> {
+    let forge = run.fleet.hub("forge");
+    let key = "doc.forge.risk.demo.34";
+    let risk = forge.doc_get(key).await?.unwrap();
+    forge.doc_delete(key, risk.revision).await?;
+    Ok(())
+}
+
+async fn restore_first_risk(run: &Run) -> Result<()> {
+    run.fleet
+        .adaptor
+        .refresh(34, &run.fleet.rig.staged.head, None)
+        .await?;
+    Ok(())
+}
+
+async fn supply_first_review(run: &Run) -> Result<()> {
+    let mut facts = run.fleet.facts().await?;
+    facts.retain(|m| m.env.kind == "evt.roles.receipt");
+    run.fleet.publish(&facts).await?;
+    caught_up(run).await
+}
+
+#[tokio::test]
+async fn restored_risk_allows_testing_while_review_is_pending() -> Result<()> {
+    let run = waiting_for_first_review(&["src/a"], false, false).await?;
+    live::enable(&run, 16, 4)?;
+    flow_needs(&run, &["reviewed", "tested"]).await?;
+    remove_first_risk(&run).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    assert!(trial::requests(&run).is_empty());
+
+    restore_first_risk(&run).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    assert_eq!(trial::requests(&run).len(), 1);
+    let tip = live::saved_tip(&run).await?;
+    answer_at(&run, &tip, PASS, 1).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    assert!(attempts(&run.fleet.rig.primary).is_empty());
+
+    supply_first_review(&run).await?;
+    assert!(run.lander.exercise_train("demo").await?);
+    assert_eq!(landings(&run.hub), [34]);
+    run.running.stop().await?;
+    Ok(())
+}
+
 async fn descendant_first(missing: bool) -> Result<()> {
     let run = waiting_for_first_review(&["src/a", "src/b"], true, true).await?;
     live::enable(&run, 16, 4)?;
     flow_needs(&run, &["reviewed"]).await?;
-    let forge = run.fleet.hub("forge");
-    let key = "doc.forge.risk.demo.34";
     if missing {
-        let risk = forge.doc_get(key).await?.unwrap();
-        forge.doc_delete(key, risk.revision).await?;
+        remove_first_risk(&run).await?;
     }
     // The first look reaches the ancestor through a prefix conflict.
     // The next look must respect the saved dependency in reverse order.
     for round in 0..2 {
         if missing && round == 1 {
-            run.fleet
-                .adaptor
-                .refresh(34, &run.fleet.rig.staged.head, None)
-                .await?;
+            restore_first_risk(&run).await?;
         }
         assert_descendant_waits(&run).await?;
     }
-    let mut facts = run.fleet.facts().await?;
-    facts.retain(|m| m.env.kind == "evt.roles.receipt");
-    run.fleet.publish(&facts).await?;
-    caught_up(&run).await?;
+    supply_first_review(&run).await?;
     assert!(run.lander.exercise_train("demo").await?);
     assert_eq!(landings(&run.hub), [34]);
     run.running.stop().await?;

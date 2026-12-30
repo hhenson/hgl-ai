@@ -917,6 +917,8 @@ in the same look. A pinned gate still gets
 its decision before the waiting group. Where landing rules apply, queued
 heads are checked for dependencies before that decision. A missing risk
 record keeps descendants waiting until the ancestor's rules can be judged.
+When the record returns, testing can start while review is pending if the
+join rules allow it. An expired review wait still requires the review.
 Visits to unqueued pull requests can wait. A skipped visit stays unknown until
 a later look can ask about the open pull request.
 

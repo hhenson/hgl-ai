@@ -98,6 +98,7 @@ impl ReviewWait {
     }
 
     pub(super) fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.before_gate.retain(|root| keep(root));
         self.excluded.retain(|request, roots| {
             roots.retain(|root| keep(root));
             keep(request) && !roots.is_empty()
@@ -105,14 +106,27 @@ impl ReviewWait {
     }
 
     pub(super) fn release(&mut self, request: &str) {
+        self.before_gate.remove(request);
         self.excluded.retain(|_, roots| {
             roots.remove(request);
             !roots.is_empty()
         });
     }
 
+    /// Missing evidence must not turn an expired review wait back into
+    /// a temporary hold. Only mark newly excluded roots.
+    pub(super) fn hold_before_gate(&mut self, request: &str) -> bool {
+        let roots = self.excluded.entry(request.to_owned()).or_default();
+        if !roots.insert(request.to_owned()) {
+            return false;
+        }
+        self.before_gate.insert(request.to_owned());
+        true
+    }
+
     pub(super) fn exclude(&mut self, missing: BTreeSet<String>) {
         for root in missing {
+            self.before_gate.remove(&root);
             self.excluded.entry(root.clone()).or_default().insert(root);
         }
     }
@@ -211,6 +225,27 @@ mod tests {
             wait.deadline(clock.now(), 20),
             Some(clock.now() + seconds(1200))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn temporary_holds_survive_replay_without_reclassifying_expired_reviews() -> Result<()> {
+        let mut wait = ReviewWait::default();
+        wait.exclude(BTreeSet::from(["expired".into()]));
+        assert!(!wait.hold_before_gate("expired"));
+        assert!(wait.hold_before_gate("unknown"));
+        wait.excluded.insert(
+            "child".into(),
+            BTreeSet::from(["unknown".into(), "expired".into()]),
+        );
+        let mut wait: ReviewWait = serde_json::from_value(json!(wait))?;
+        assert_eq!(wait.before_gate, BTreeSet::from(["unknown".to_owned()]));
+        wait.release("unknown");
+        assert_eq!(
+            wait.excluded["child"],
+            BTreeSet::from(["expired".to_owned()])
+        );
+        assert!(wait.before_gate.is_empty());
         Ok(())
     }
 

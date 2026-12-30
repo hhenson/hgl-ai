@@ -826,21 +826,17 @@ impl Lander {
                 && !judged.standing.can_join()
                 && ready.is_empty()
                 && (judged.standing.holds() || judged.standing.only_gate_open());
-            if !waiting
-                && (alone
-                    || (judged.standing.review_wait().is_none() && judged.standing.can_join()))
-            {
+            // A temporary hold ends as soon as ordinary admission is
+            // possible. Only a timed-out green gate must await its review.
+            let may_join = judged.standing.can_join()
+                && (reviews.before_gate.contains(&ask.request)
+                    || judged.standing.review_wait().is_none());
+            if !waiting && (alone || may_join) {
                 reviews.release(&ask.request);
             }
             // No gate starts a review timer here. Exclude a waiting root
             // immediately, together with every ask that could carry it.
-            if waiting
-                && reviews
-                    .excluded
-                    .get(&ask.request)
-                    .is_none_or(|roots| !roots.contains(&ask.request))
-            {
-                reviews.exclude(BTreeSet::from([ask.request.clone()]));
+            if waiting && reviews.hold_before_gate(&ask.request) {
                 path_failures = expand(lane, &mut reviews).await?;
                 // Admission order can differ from ancestry. Re-form before
                 // sending any work if the closure reaches an earlier member.

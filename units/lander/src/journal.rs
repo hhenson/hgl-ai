@@ -58,6 +58,10 @@ pub(crate) struct Admission {
 pub(crate) struct ReviewWait {
     pub since: Option<Time>,
     pub excluded: BTreeMap<String, BTreeSet<String>>,
+    /// Roots held before testing. Older records contain only the exclusion
+    /// map, so keep their original review requirement on replay.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub before_gate: BTreeSet<String>,
 }
 
 /// The admitted asks that remained open when the last train landed.
