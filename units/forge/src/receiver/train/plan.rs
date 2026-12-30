@@ -3,6 +3,7 @@
 //! can select only one trigger for the whole repository on a given tip.
 use super::{Pass, Train, scope::Source, work::Kind};
 use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::kept_gate::{trigger_selected, trigger_skip};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -59,25 +60,11 @@ impl Step {
     }
 
     fn selected(&self, trigger: &str) -> bool {
-        self.on
-            .as_ref()
-            .is_none_or(|on| on.iter().any(|s| s == trigger))
+        trigger_selected(self.on.as_deref(), trigger)
     }
 
     fn skip(&self, trigger: &str) -> Option<&'static str> {
-        if self.selected(trigger) || (trigger == "pull-request" && self.selected("train")) {
-            return None;
-        }
-        let on = self.on.as_ref()?;
-        Some(if on.iter().all(|s| s == "main") {
-            "main-only"
-        } else if on.iter().all(|s| s == "release") {
-            "release-only"
-        } else if on.iter().all(|s| s == "main" || s == "release") {
-            "main-release-only"
-        } else {
-            "trigger-mismatch"
-        })
+        trigger_skip(self.on.as_deref(), trigger)
     }
 }
 
