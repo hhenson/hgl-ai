@@ -78,7 +78,7 @@ impl Lander {
                 Ok(())
             }
         };
-        let (lease, jobs, replies) = {
+        let (lease, jobs, replies, kept) = {
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, repo, &s.figures).await?;
             journal.refresh().await?;
@@ -90,10 +90,28 @@ impl Lander {
                 journal.lease_token().to_owned(),
                 journal.train_jobs().clone(),
                 journal.train_answers().clone(),
+                journal
+                    .ahead()
+                    .rows
+                    .get(gate.width() - 1)
+                    .filter(|p| p.member.staged == *gate.tip())
+                    .map(|p| p.jobs.clone())
+                    .unwrap_or_default(),
             )
         };
         let h = self.hub.as_ref();
-        for failure in &failures {
+        let from_pack = jobs.is_empty()
+            && !failures.is_empty()
+            && failures.iter().all(|f| {
+                kept.iter().any(|job| {
+                    job.id == f.request
+                        && job.build() == f.build
+                        && job.gate.is_some()
+                        && job.body["unit"] == f.unit()
+                        && crate::builds::platform(&job.body) == f.platform
+                })
+            });
+        for failure in failures.iter().filter(|_| !from_pack) {
             let job = jobs
                 .get(&failure.request)
                 .filter(|job| job.target() == (failure.unit(), &failure.platform))
@@ -124,7 +142,7 @@ impl Lander {
         // The decision retires these requests, and nothing says later what they cost.
         let replies = self.mended(s, r, repo, gate).await?;
         let observed: BTreeSet<_> = failures.iter().map(|f| f.failed_id().to_owned()).collect();
-        if settled.as_ref() != Some(&observed) {
+        if !from_pack && settled.as_ref() != Some(&observed) {
             train.isolating =
                 Some("waiting for the other train jobs before isolating the failure".into());
             return Ok(false);

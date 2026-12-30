@@ -15,6 +15,7 @@ macro_rules! fixture {
     };
 }
 
+mod ahead;
 pub mod attempt;
 pub mod builds;
 mod closing;

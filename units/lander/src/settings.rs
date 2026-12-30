@@ -531,9 +531,33 @@ pub struct RecipeWait {
     pub max_trains: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct CompileAhead {
+    pub checks: bool,
+    pub at_once: usize,
+    pub length: usize,
+    pub keep_seconds: u32,
+    pub timeout_seconds: u32,
+}
+
+impl Default for CompileAhead {
+    fn default() -> Self {
+        Self {
+            checks: false,
+            at_once: 1,
+            length: 16,
+            keep_seconds: 21600,
+            timeout_seconds: 3600,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    #[serde(default)]
+    pub(crate) compile_ahead: BTreeMap<String, CompileAhead>,
     #[serde(default)]
     pub write_v5: bool,
     #[serde(default)]
@@ -574,6 +598,15 @@ impl Settings {
     fn read(path: &Path) -> Result<Self> {
         let settings: Self = load_from(path, "lander")?;
         settings.wide.check()?;
+        for (repo, c) in &settings.compile_ahead {
+            ensure!(
+                settings.train_repositories.contains(repo)
+                    && c.length > 0
+                    && (1..=86400).contains(&c.keep_seconds)
+                    && c.timeout_seconds > 0,
+                "invalid compile_ahead settings for {repo}"
+            );
+        }
         settings.figures.check()?;
         ensure!(
             settings
@@ -662,12 +695,13 @@ impl Live {
         let settings = self.current();
         let labels = settings.hold_labels.join(", ");
         let line = format!(
-            "{}, {}, gate.stop_on_failure {}, train_repositories {:?}, recipe_wait {:?}, hold_labels [{labels}]",
+            "{}, {}, gate.stop_on_failure {}, train_repositories {:?}, recipe_wait {:?}, compile_ahead {:?}, hold_labels [{labels}]",
             settings.figures.line(),
             settings.wide.line(),
             settings.gate.stop_on_failure,
             settings.train_repositories,
-            settings.recipe_wait
+            settings.recipe_wait,
+            settings.compile_ahead
         );
         let line = if settings.write_v5 {
             format!("{line}, write_v5 true")
@@ -685,6 +719,30 @@ mod tests {
     const FILE: &str = "[lander]\nlanding='landing.toml'\nfull_name='Acme/{repo}'\n\
         hub={url='nats://hub',credential='seed'}\n\
         forge={url='https://forge/{repo}.git'}\nmirror={url='https://second/{repo}.git'}\n";
+
+    #[test]
+    fn compile_limits_are_live_and_opt_in() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), FILE)?;
+        let live = Live::open(file.path())?;
+        assert!(live.current().compile_ahead.is_empty());
+        let write = |n, keep| {
+            std::fs::write(
+                file.path(),
+                format!(
+                    "{FILE}train_repositories=['demo']\n[lander.compile_ahead.demo]\nat_once={n}\nlength=4\nkeep_seconds={keep}\n"
+                ),
+            )
+        };
+        write(3, 86400)?;
+        assert_eq!(live.current().compile_ahead["demo"].at_once, 3);
+        write(0, 3600)?;
+        assert_eq!(live.current().compile_ahead["demo"].at_once, 0);
+        write(1, 86401)?;
+        assert_eq!(live.current().compile_ahead["demo"].at_once, 0);
+        assert!(live.shown().1.is_some());
+        Ok(())
+    }
 
     #[test]
     fn recipe_limits_are_live_with_independent_repository_overrides() -> Result<()> {

@@ -1723,6 +1723,13 @@ impl Lander {
                 },
                 Err(e) => Err(e),
             };
+            if !unsettled
+                && (!journal.ahead().rows.is_empty() || !journal.ahead().retired.is_empty())
+            {
+                let discard =
+                    journal.queue().asks().is_empty() || !s.compile_ahead.contains_key(&lane.repo);
+                self.clean_ahead(journal, &s.figures, discard).await?;
+            }
             let queue = journal.queue();
             let word = |a: &LandAsk| Some((a.request.clone(), queue.word(&a.request)?));
             lane.words = queue.asks().iter().filter_map(word).collect();
@@ -2203,6 +2210,14 @@ impl Lander {
                 .and_then(Journal::train_gate)
                 .is_some_and(|g| g.tip().merge == **base)
             {
+                return false;
+            }
+            if slot.journal.as_ref().is_some_and(|j| {
+                j.ahead()
+                    .rows
+                    .iter()
+                    .any(|p| p.member.staged.merge == **base)
+            }) {
                 return false;
             }
             let mut staged = gates.iter().filter(|row| row.is_staged());
@@ -3310,9 +3325,13 @@ impl Lander {
         };
         let staged = match staged {
             Ok(staged) => staged,
-            Err(e) if e.is::<train::PrefixConflict>() => {
+            Err(ref e) if let Some(conflict) = e.downcast_ref::<train::PrefixConflict>() => {
                 j.prefix_conflict = true;
-                j.standing.take::<()>(6, Err(on(6, e.to_string())));
+                // An included ancestor still needs its own flow judgement.
+                let ahead = matches!(conflict, train::PrefixConflict::Merge(_))
+                    && lane.train.as_ref().is_some_and(|t| t.compiling);
+                let why = train::ahead::conflict(ahead, &e.to_string());
+                j.standing.take::<()>(6, Err(why));
                 return Ok(j);
             }
             Err(e) if e.is::<Unmet>() => {
