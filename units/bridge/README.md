@@ -685,8 +685,11 @@ reports a send failure after eight unsuccessful attempts.
   listing of the trees names the claims that no document does.
   A run can outlive its role, so a claim is freed only once nobody holds the locks that
   roles keeps for the task, no process group that roles recorded of a run is there (macOS),
-  and on Linux no process has the run's name in its environment. The claim lock of roles
-  is held while tree is asked.
+  and on Linux the run’s slice is empty or its launch never started a command. For runs
+  without a slice record the bridge looks for the run ID in process environments. An
+  unreadable environment keeps the claim unless the process ended, predates the run
+  (by its matching boot and start snapshot), or access was denied for another account.
+  The claim lock of roles is held while tree is asked.
   Nothing starts in the tree until then. Each beat tries again, also after a failure of
   tree, and health (`claims`) names the tree and why. Where tree names another user the
   turn owes no free, and nothing is held for it.

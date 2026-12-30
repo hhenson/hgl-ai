@@ -15,12 +15,12 @@ use super::*;
 use accounts::Adaptor;
 use std::{
     fs::{File, TryLockError},
-    io::{ErrorKind, Read as _},
+    io::ErrorKind,
     path::Path,
 };
 
-/// Names a run in its environment (roles, `run_lock.rs`).
-const RUN_ENV: &str = "HGL_AI_RUN";
+#[cfg(target_os = "linux")]
+mod linux;
 
 /// A tree, and the turns that may have it.
 #[derive(Clone, Debug, PartialEq)]
@@ -267,14 +267,16 @@ fn ended(dir: &Path, key: &str) -> Result<std::result::Result<Option<File>, &'st
         return Ok(Err("a roles process of the task still runs"));
     }
     const RUNS: &str = "a run that outlived its role still goes on";
-    if let Some(mut run) = open(format!("{task}.run.lock")).context("the lock of a run")? {
+    if let Some(run) = open(format!("{task}.run.lock")).context("the lock of a run")? {
         if !taken(&run)? {
             return Ok(Err(RUNS));
         }
-        // A child can have closed the lock. Its environment still names the run.
-        let mut name = String::new();
-        (&mut run).take(64).read_to_string(&mut name)?;
-        if !name.is_empty() && carried(&format!("{RUN_ENV}={name}"))? {
+        #[cfg(target_os = "linux")]
+        if linux::running(
+            run,
+            &dir.join(format!("{task}.run.lock")),
+            Path::new("/proc"),
+        )? {
             return Ok(Err(RUNS));
         }
     }
@@ -312,28 +314,6 @@ fn recorded(file: &Path) -> Result<bool> {
             return Ok(true);
         }
     }
-    Ok(false)
-}
-
-/// Whether a live process has `variable` in its environment.
-#[cfg(target_os = "linux")]
-fn carried(variable: &str) -> Result<bool> {
-    for entry in std::fs::read_dir("/proc")? {
-        let path = entry?.path().join("environ");
-        // Another user's process, and one that just ended, cannot be read.
-        if std::fs::read(path).is_ok_and(|env| {
-            env.split(|byte| *byte == 0)
-                .any(|v| v == variable.as_bytes())
-        }) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// No other process's environment can be read here: the lock and [`recorded`] tell.
-#[cfg(not(target_os = "linux"))]
-fn carried(_: &str) -> Result<bool> {
     Ok(false)
 }
 
@@ -590,15 +570,6 @@ mod tests {
         }
         std::fs::write(&file, "{").unwrap();
         assert!(ended(dir.path(), KEY).is_err(), "cut short");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_process_is_known_by_its_environment() {
-        let own = std::fs::read("/proc/self/environ").unwrap();
-        let first = own.split(|byte| *byte == 0).next().unwrap();
-        assert!(carried(std::str::from_utf8(first).unwrap()).unwrap());
-        assert!(!carried("HGL_AI_RUN=no run has this name").unwrap());
     }
 
     /// A tree that gives these answers in turn, and the claims that ask it.
@@ -955,6 +926,23 @@ mod tests {
         t.step().await;
         assert_eq!(t.claims.held().count(), 0);
         assert!(theirs.share(&data, KEY).unwrap().is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_unknown_run_state_defers_tree_free_until_the_next_look() {
+        let mut t = T::new(vec![freed(true)]);
+        let lock = t.dir.path().join(format!("{KEY}.run.lock"));
+        let record = lock.with_extension("abc.slice");
+        std::fs::write(lock, "abc").unwrap();
+        std::fs::write(&record, "{").unwrap();
+        t.claims.end(&t.bus, claim(&[CUT]));
+        t.step().await;
+        assert_eq!(t.state(), (0, 1));
+        std::fs::write(record, "").unwrap();
+        t.claims.again(&t.bus);
+        t.step().await;
+        assert_eq!(t.state(), (1, 0));
     }
 
     #[tokio::test]
