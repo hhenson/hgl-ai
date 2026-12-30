@@ -1699,11 +1699,15 @@ impl Projector {
     }
 
     /// Show the last `durations` of each step in `doc.state.usual`, in place of
-    /// the usual number. For one that has not started.
-    pub fn showing(mut self, durations: Shown) -> Self {
-        let inner = Arc::get_mut(&mut self.0).expect("a projector that has not started");
-        inner.reading.shown = durations;
-        self
+    /// the usual number.
+    pub fn showing(durations: Shown) -> Self {
+        Self(Arc::new(Inner {
+            reading: Reading {
+                shown: durations,
+                ..Default::default()
+            },
+            ..Default::default()
+        }))
     }
 
     async fn load(&self, hub: &dyn Hub) -> Result<()> {

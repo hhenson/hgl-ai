@@ -168,12 +168,13 @@ it one of the newest. The rows over all tasks always stay. Read it with
 `hgl-ai status usual [REPO]` or `hgl-ai state get usual.REPO`. `override.state`
 does not take this key for `rebuild`: a full read folds it again.
 A row shows the last 50 durations, or as many as `usual_durations` says, from 1 to
-200, in `[state]` of the host file. A new number holds from the next start, which
-writes these documents again with no full read: the fold keeps the last 200 whatever
-the number is. With a bad value the service does not start and the check `settings`
-of `state health` fails. Every other command works. The console still refuses a
-document that has more than 50 durations in a row (hgl-ai#7157), so set no more until
-it takes them.
+50, in `[state]` of the host file. A new number holds from the next start, which
+writes these documents again. The number alone causes no full read, since the fold
+keeps the last 50 whatever it is. The first start of a build that folds otherwise,
+such as the one that brought this setting, still does one ("Start", below). With a
+bad value the service does not start and the check `settings` of `state health`
+fails. Every other command works. More than 50 waits for the console, which refuses
+such a document (hgl-ai#7157).
 
 `doc.state.day.<YYYY-MM-DD>` has one line for each release, landing, deploy and
 changed rule of a day in UTC, by the time at which the hub took the event

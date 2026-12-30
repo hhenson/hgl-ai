@@ -361,7 +361,7 @@ fn wait_in_turn(bus: &MemoryHub, first: hgl_ai_kit::Time, n: i64) -> Message {
 }
 
 fn shown(n: i64) -> Projector {
-    Projector::default().showing(Shown::new(n).unwrap())
+    Projector::showing(Shown::new(n).unwrap())
 }
 
 #[tokio::test]

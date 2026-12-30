@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 // The fold keeps this many whatever the setting is. So the setting is no part of
-// a saved picture, and a change of it needs no full read.
-const KEPT: usize = 200;
+// a saved picture, and a change of it needs no full read. It is also the most that
+// can be shown: the console refuses a document with more in a row (hgl-ai#7157).
+const KEPT: usize = 50;
 // The bound of a document's rows, well below the hub's limit. HEAD is room for
 // the fields beside the rows.
 const BYTES: usize = 512 * 1024;
@@ -19,7 +20,7 @@ const HEAD: usize = 1024;
 pub struct Shown(usize);
 impl Default for Shown {
     fn default() -> Self {
-        Self(50)
+        Self(KEPT)
     }
 }
 impl Shown {
@@ -243,7 +244,7 @@ mod tests {
         }
         for bad in [i64::MIN, -1, 0, KEPT as i64 + 1, i64::MAX] {
             let why = Shown::new(bad).unwrap_err().to_string();
-            assert!(why.contains("from 1 to 200"), "{why}");
+            assert!(why.contains("from 1 to 50"), "{why}");
         }
     }
 }
