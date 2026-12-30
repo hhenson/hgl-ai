@@ -36,6 +36,20 @@ pub(super) fn resolved(r: &Value) -> Value {
     }
 }
 
+fn carry_attempt(h: &dyn Hub, row: &Value, r: &mut Value, resolved: Value) {
+    for k in KEPT {
+        if !row[k].is_null() {
+            r[k] = row[k].clone();
+        }
+    }
+    if !resolved.is_null() {
+        r["resolved"] = resolved;
+    }
+    let mut moved = row["moved"].as_array().cloned().unwrap_or_default();
+    moved.push(json!({"from":row["host"],"at":utc_stamp(h.clock().now())}));
+    r["moved"] = moved.into();
+}
+
 /// Why a build ends whose task ended while it moved.
 pub(super) const TASK_OVER: &str = "its task has ended";
 
@@ -55,6 +69,34 @@ pub(super) struct Absent {
 }
 
 impl Worker {
+    /// Placement had no comparison. Give the actual compile to a capable
+    /// peer before claiming work or executing any steps on this checkout.
+    pub(super) async fn queue_compile_on(
+        &self,
+        h: &dyn Hub,
+        d: &mut Doc,
+        host: &str,
+    ) -> Result<()> {
+        let id = field(&d.value, "id")?.to_owned();
+        let guard = self.pack_changes.lock().await;
+        loop {
+            self.check_owner(&d.value)?;
+            ensure!(!self.fenced.is_cancelled(), "successor took over");
+            let mut next = self.initial(h, &id, d.value["asked"].clone());
+            next["host"] = host.into();
+            carry_attempt(h, &d.value, &mut next, resolved(&d.value));
+            match h.doc_update(&d.name, next, d.revision).await {
+                Ok(_) => break,
+                Err(HubError::Conflict { .. }) if self.merge_end(h, d).await? => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        drop(guard);
+        // The pack sweep also finds this queue entry after a lost wake.
+        owner::replace(h, &owner::late_doc(host), json!({})).await?;
+        Ok(())
+    }
+
     /// Look again and again for work to take over. Never returns.
     pub(super) async fn follow_absent(&self, h: &Bus) {
         if h.host().is_none() {
@@ -239,17 +281,7 @@ impl Worker {
                 return Ok(());
             }
         }
-        for k in KEPT {
-            if !row[k].is_null() {
-                r[k] = row[k].clone();
-            }
-        }
-        if !resolved.is_null() {
-            r["resolved"] = resolved;
-        }
-        let mut moved = row["moved"].as_array().cloned().unwrap_or_default();
-        moved.push(json!({"from":host,"at":utc_stamp(h.clock().now())}));
-        r["moved"] = moved.into();
+        carry_attempt(hub, &row, &mut r, resolved);
         if over {
             if row["ready_placement"].is_string() {
                 r["ready_placement"] = row["ready_placement"].clone();

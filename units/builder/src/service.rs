@@ -1425,6 +1425,21 @@ impl Worker {
         };
         let r = &mut d.value;
         let mut tree_key = job.tree_key.clone();
+        if let Some(whole) = &job.whole
+            && crate::lane::compile::kept_repository(asked_body(&r["asked"]))
+            && let Some(host) = self
+                .checked_compile_host(h.as_ref(), r, &job.recipe, &whole.steps)
+                .await?
+        {
+            r["checked_base"] = job.checked_base.clone().into();
+            r["recipe_rev"] = job.meta.recipe_rev.into();
+            self.phase(h.as_ref(), &mut d, "cleanup").await?;
+            ensure!(
+                self.free_owned(h.as_ref(), id).await?,
+                "checkout still in use"
+            );
+            return self.queue_compile_on(h.as_ref(), &mut d, &host).await;
+        }
         if r["unit"] == "release" {
             r["packed"] = job.packed.clone();
         }

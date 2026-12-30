@@ -646,6 +646,118 @@ async fn explicit_names_include_generated_checks_and_require_every_cpu_match() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn split_gate_sdks_follow_the_plan_even_when_the_other_host_is_idle() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    up(&memory, MAC).await;
+    let mut cfg = site.worker.lane.cfg.clone();
+    let peer = cfg.peers.get_mut(MAC).unwrap();
+    peer.platform = Platform::Linux;
+    peer.arch = "x86_64".into();
+    peer.sdks.insert("night".into());
+    let mut lane = Lane::for_shell(cfg).await.unwrap();
+    let local = Local::new(
+        lane.cfg.root.clone(),
+        [("pr".into(), "sdk".into())].into(),
+        Default::default(),
+    );
+    lane.exec = Arc::new(local.on_platform(Platform::Linux));
+    lane.arch = "x86_64".into();
+    let worker = Worker::new(lane);
+    let h = site.h.as_ref();
+    let base = "b".repeat(40);
+    let dir = worker.lane.cfg.root.join("placement").join(&base);
+    fs::create_dir_all(&dir).unwrap();
+    let text = r#"
+repo="demo"
+unit="repository"
+[[step]]
+name="compile"
+run="cargo test --no-run --message-format=json"
+parser="cargo"
+[[step]]
+name="pr"
+run="cargo build"
+parser="cargo"
+on=["pull-request"]
+needs=["sdk:pr"]
+[[step]]
+name="cut"
+run="cargo build"
+parser="cargo"
+on=["nightly"]
+needs=["sdk:night"]
+"#;
+    fs::write(dir.join("repository"), text).unwrap();
+    let mut ask = gate();
+    ask.env.v = 3;
+    ask.body = json!({"id":FIRST,"purpose":"gate","repo":"demo","unit":"repository",
+        "base":base,"head":ask.env.about.as_ref().unwrap().head,"issue":34,"requester":"lander",
+        "platform":"linux","arch":"x86_64","full":true,
+        "compile_only":{"keep":{"stack":FIRST,"until":utc_stamp(h.clock().now() + chrono::Duration::minutes(5))},"quick_steps":[]}});
+    let busy = worker.slots.acquire().await.unwrap();
+    assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
+    drop(busy);
+
+    // Checkout alone sees the candidate tests.toml. The filtered recipe
+    // still includes skipped rows for the gate receipt.
+    let mut r = worker.initial(h, FIRST, json!({"request":ask.to_json()}));
+    let recipe = crate::Recipe::parse(text).unwrap();
+    for (trigger, expected) in [
+        (request::trigger(&ask.body), None),
+        (crate::build::Trigger::Nightly, Some(MAC)),
+    ] {
+        let steps = crate::selection::plan_for(
+            recipe.steps.iter().collect(),
+            &trigger,
+            crate::selection::Purpose::Gate,
+            |_| crate::build::StepSelection::Matched,
+        )
+        .into_iter()
+        .map(|(step, plan)| (step.name.clone(), plan))
+        .collect();
+        let host = worker
+            .checked_compile_host(h, &r, &recipe, &steps)
+            .await
+            .unwrap();
+        assert_eq!(host.as_deref(), expected);
+        if let Some(host) = host {
+            let mut pinned = r.clone();
+            pinned["asked"]["request"]["body"]["host"] = LINUX.into();
+            assert!(
+                worker
+                    .checked_compile_host(h, &pinned, &recipe, &steps)
+                    .await
+                    .is_err()
+            );
+            let mut addressed = r.clone();
+            addressed["asked"]["request"]["env"]["host"] = LINUX.into();
+            assert!(
+                worker
+                    .checked_compile_host(h, &addressed, &recipe, &steps)
+                    .await
+                    .is_err()
+            );
+            r["status"] = "running".into();
+            r["checked_base"] = base.clone().into();
+            r["recipe_rev"] = 42.into();
+            h.doc_create(&key(FIRST), r.clone()).await.unwrap();
+            let mut d = get(h, FIRST).await.unwrap();
+            worker.end_pack(h, FIRST, Some(FIRST)).await.unwrap();
+            worker.queue_compile_on(h, &mut d, &host).await.unwrap();
+            let moved = get(h, FIRST).await.unwrap().value;
+            assert_eq!(moved["host"], MAC);
+            assert_eq!(moved["status"], "queued");
+            assert_eq!(moved["asked"], r["asked"]);
+            assert_eq!(moved["resolved"], json!({"main":base,"recipe_rev":42}));
+            assert_eq!(moved["reservation_ended"]["reason"], "release");
+            assert!(had(&moved, LINUX));
+            assert!(h.doc_get(&owner::late_doc(MAC)).await.unwrap().is_some());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_confirmed_omissions_drop_the_sdk_and_path_filters_do_not() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;

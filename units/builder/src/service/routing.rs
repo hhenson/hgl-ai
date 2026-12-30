@@ -655,13 +655,19 @@ impl Worker {
                 }
             }
         }
-        // If checkout must decide the trigger, prefer a host known to run
-        // both plans. A host serving just one is still a valid candidate.
-        if let (Some(pr), Some(night)) = (&recipe, &alternate) {
+        // Prefer coverage of both plans. Otherwise place the ordinary PR
+        // provisionally, falling back to nightly if only that plan fits.
+        // Checkout rechecks the actual plan before any step can execute.
+        if let (Some(pr), Some(night)) = (&recipe, alternate) {
             let both =
-                |r: &BuilderRecord| sdk::eligible(pr, &plan, r) && sdk::eligible(night, &plan, r);
+                |r: &BuilderRecord| sdk::eligible(pr, &plan, r) && sdk::eligible(&night, &plan, r);
+            let ordinary = |r: &BuilderRecord| sdk::can_serve(pr, &plan, r);
             if rows.iter().any(both) {
                 rows.retain(both);
+            } else if rows.iter().any(ordinary) {
+                rows.retain(ordinary);
+            } else {
+                recipe = Some(night);
             }
         }
         let Some(first) = rows.first() else {
@@ -677,17 +683,10 @@ impl Worker {
             .all(|r| r.platform == first.platform && r.arch == first.arch)
         {
             plan.arch.clone_from(&first.arch);
-            let mut needs = recipe
+            let needs = recipe
                 .as_ref()
                 .map(|recipe| sdk::sdk_needs(recipe, first.platform, &plan))
                 .unwrap_or_default();
-            if let Some(night) = &alternate {
-                // Each row already covers one complete plan. Only shared
-                // requirements can disqualify it at the final election.
-                let other = sdk::sdk_needs(night, first.platform, &plan);
-                needs.hard.retain(|key| other.hard.contains(key));
-                needs.soft.retain(|key| other.soft.contains(key));
-            }
             choose_serving(&rows, first.platform, pin.as_deref(), Some(&change), &needs)
                 .ok()
                 .flatten()
@@ -700,6 +699,58 @@ impl Worker {
             Some(host) => Placement::Run(host),
             None => Placement::Unsupported,
         })
+    }
+
+    /// The checkout has already resolved release paths and step triggers.
+    /// Ignore receipt-only rows and keep the current host whenever it fits.
+    pub(super) async fn checked_compile_host(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        recipe: &crate::Recipe,
+        steps: &BTreeMap<String, crate::selection::StepPlan>,
+    ) -> Result<Option<String>> {
+        let b = asked_body(&r["asked"]);
+        let mut actual = recipe.clone();
+        actual
+            .steps
+            .retain(|s| steps.get(&s.name).is_none_or(|p| !p.is_skipped()));
+        for step in &mut actual.steps {
+            step.on = None;
+            step.paths = None;
+        }
+        // Compile selection already rejected any omitted producer.
+        actual.left_out.clear();
+        let plan = sdk::Plan {
+            purpose: "gate".into(),
+            trigger: request::trigger(b),
+            arch: Some(self.lane.arch.clone()),
+            without: r["without"].as_str().map(String::from),
+            ..Default::default()
+        };
+        let platform = self.lane.exec.platform();
+        let needs = sdk::sdk_needs(&actual, platform, &plan);
+        let local: BTreeSet<_> = self.lane.exec.sdk_names().into_iter().collect();
+        if needs.hard.is_subset(&local) {
+            return Ok(None);
+        }
+        ensure!(
+            b["for"].is_null() && !ready::pinned(h, &r["asked"]["request"]).await?,
+            "pinned builder lacks SDKs for the checked-out gate plan"
+        );
+        let (mut rows, _, refusing) = self.inventory(h, &Target::Request(None)).await?;
+        rows.retain(|row| {
+            row.reachable
+                && row.platform == platform
+                && row.label != self.lane.cfg.host
+                && !had(r, &row.label)
+                && sdk::eligible(&actual, &plan, row)
+        });
+        prefer_able(&mut rows, &refusing, None);
+        let host = choose_serving(&rows, platform, None, None, &needs)
+            .map_err(anyhow::Error::msg)?
+            .context("no builder has the SDKs for the checked-out gate plan")?;
+        Ok(Some(host.label))
     }
 
     /// Keep the rows with the most of the packages. `coming`: the pending builds of other

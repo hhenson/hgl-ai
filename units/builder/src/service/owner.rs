@@ -311,9 +311,16 @@ impl Worker {
         }
         // Only the job itself takes its record. Another write to it here would make the
         // job's next one fail.
-        let d = self.claim_record(h, d).await?;
+        let mut d = self.claim_record(h, d).await?;
         if !queued(&d) {
             return Ok(None);
+        }
+        // A peer can assign a kept compile after resolving the trigger.
+        // Only this host knows its executor.
+        if d.value["moved"].is_array()
+            && crate::lane::compile::kept_repository(asked_body(&d.value["asked"]))
+        {
+            d.value["executor"] = self.lane.exec.kind().into();
         }
         let end_asked = self.end_asked(h, id).await?;
         Ok(Some((d, end_asked)))

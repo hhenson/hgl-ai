@@ -503,6 +503,18 @@ impl Worker {
             if r["host"] != self.lane.cfg.host {
                 continue;
             }
+            // A sender can stop between moving a compile and waking us.
+            // Dispatch is idempotent and the job claims the current revision.
+            if r["status"] == "queued"
+                && r["moved"].is_array()
+                && crate::lane::compile::kept_repository(asked_body(&r["asked"]))
+                && !self.shutdown.is_cancelled()
+            {
+                let bus = self.own.lock().unwrap().clone();
+                if let Some(bus) = bus {
+                    self.dispatch(bus, field(r, "id")?.into());
+                }
+            }
             if r["reservation_parent"].is_string() && live(r, &now) {
                 self.reconcile_retry(h, field(r, "id")?).await?;
             }
