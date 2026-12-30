@@ -18,7 +18,7 @@ use std::{
     io::{BufRead, ErrorKind, Read, Write},
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Once},
 };
 
 #[derive(Deserialize)]
@@ -101,23 +101,29 @@ const STEP_WIDTH_FILE: &str = "step-width";
 
 // The hub worker holds builder.lock through owner completion, so the
 // standby reads this file only after the active service has drained.
-fn seed_for_build(root: &Directory, width: &mut LiveStepWidth) -> Result<usize> {
-    let saved = match root.read(STEP_WIDTH_FILE) {
-        Ok(file) => {
-            let mut text = String::new();
-            file.take(32).read_to_string(&mut text)?;
-            let jobs = text.trim().parse::<NonZeroU32>()?.get() as usize;
-            width.jobs = jobs;
-            Some(jobs)
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => None,
+fn restore_step_width(root: &Directory, width: &mut LiveStepWidth) {
+    match read_saved_step_width(root) {
+        Ok(Some(jobs)) => width.jobs = jobs,
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "cannot read saved Windows step ceiling"),
+    }
+}
+
+fn read_saved_step_width(root: &Directory) -> Result<Option<usize>> {
+    let file = match root.read(STEP_WIDTH_FILE) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let jobs = width.reread();
-    if saved != Some(jobs) {
-        save_step_width(root, jobs)?;
+    let mut text = String::new();
+    file.take(32).read_to_string(&mut text)?;
+    Ok(Some(text.trim().parse::<NonZeroU32>()?.get() as usize))
+}
+
+fn remember_step_width(root: &Directory, jobs: usize) {
+    if let Err(error) = save_step_width(root, jobs) {
+        tracing::warn!(%error, step_jobs = jobs, "cannot save Windows step ceiling");
     }
-    Ok(jobs)
 }
 
 fn save_step_width(root: &Directory, jobs: usize) -> Result<()> {
@@ -170,9 +176,34 @@ fn standby_uses_the_ceiling_saved_by_the_active_service() -> Result<()> {
     };
     save_step_width(&root, 3)?;
     std::fs::write(&path, "")?;
-    assert_eq!(seed_for_build(&root, &mut standby)?, 3);
+    restore_step_width(&root, &mut standby);
+    assert_eq!(standby.reread(), 3);
     std::fs::write(&path, "[builder]\n")?;
-    assert_eq!(seed_for_build(&root, &mut standby)?, 8);
+    assert_eq!(standby.reread(), 8);
+    Ok(())
+}
+
+#[test]
+fn unusable_saved_ceiling_preserves_live_settings() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = Directory::open(dir.path(), false)?;
+    let path = dir.path().join("host.toml");
+    let record = dir.path().join(STEP_WIDTH_FILE);
+    std::fs::write(&record, "invalid")?;
+    std::fs::write(&path, "[builder]\nstep_jobs = 3\n")?;
+    let mut width = LiveStepWidth {
+        path: Some(path),
+        explicit: true,
+        jobs: 8,
+    };
+    restore_step_width(&root, &mut width);
+    assert_eq!(width.reread(), 3);
+    // A directory at the record path prevents both reading and replacement.
+    std::fs::remove_file(&record)?;
+    std::fs::create_dir(&record)?;
+    restore_step_width(&root, &mut width);
+    remember_step_width(&root, width.jobs());
+    assert_eq!(width.jobs(), 3);
     Ok(())
 }
 
@@ -181,6 +212,7 @@ pub struct Native {
     root: Arc<BuilderRoot>,
     source: Source,
     width: Mutex<LiveStepWidth>,
+    restore_width: Once,
 }
 
 impl Native {
@@ -190,6 +222,7 @@ impl Native {
             root,
             source: Source::Fetch(fetch::source(source)?),
             width: Mutex::new(LiveStepWidth::new()),
+            restore_width: Once::new(),
         })
     }
 }
@@ -205,7 +238,10 @@ impl Backend for Native {
         // A previous owner can still be draining. Its admission marker
         // commits the ID, so never repeat the checkout or any of its steps.
         if !self.root.live.path().join(id).try_exists()? {
-            let seed = seed_for_build(&self.root.root, &mut width)?;
+            self.restore_width
+                .call_once(|| restore_step_width(&self.root.root, &mut width));
+            let seed = width.reread();
+            remember_step_width(&self.root.root, seed);
             let (mut owner, _, mut output) = start(
                 &self.program,
                 self.root.root.path(),
@@ -223,7 +259,7 @@ impl Backend for Native {
                 .context("invalid owner step ceiling")?
                 .get() as usize;
             if width.jobs != seed {
-                save_step_width(&self.root.root, width.jobs)?;
+                remember_step_width(&self.root.root, width.jobs);
             }
         }
         inspect(&self.root, id, Inspect::Hub)
