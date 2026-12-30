@@ -65,7 +65,13 @@ pub(super) fn train_retry<'a>(
     .then_some(id)
 }
 
-async fn interrupt(h: &dyn Hub, unit: &str, r: &Value, reason: &str, until: Time) -> Result<()> {
+pub(super) async fn interrupt(
+    h: &dyn Hub,
+    unit: &str,
+    r: &Value,
+    reason: &str,
+    until: Time,
+) -> Result<()> {
     let id = r["id"].as_str().context("missing work id")?;
     let host = r["host"].as_str().context("missing work host")?;
     let kind = format!("req.{unit}.cancel");
@@ -94,7 +100,7 @@ pub(super) async fn is_stopped(h: &dyn Hub, id: &str) -> Result<bool> {
     Ok(stop.is_some())
 }
 
-async fn mark(h: &dyn Hub, id: &str, reason: &str) -> Result<String> {
+pub(super) async fn mark(h: &dyn Hub, id: &str, reason: &str) -> Result<String> {
     let key = format!("doc.lander.cancel.{id}");
     let body = json!({"id":id,"reason":reason});
     ensure!(
@@ -141,7 +147,8 @@ impl Work {
         for doc in builds.values() {
             let b = &doc.value;
             let req = &b["asked"]["request"];
-            if req["env"]["sender"] != "lander"
+            if req["body"]["compile_only"]["keep"].is_object()
+                || req["env"]["sender"] != "lander"
                 || req["env"]["kind"] != "req.builder.run"
                 || req["body"]["repo"] != repo
                 || req["body"]["purpose"] != "gate"

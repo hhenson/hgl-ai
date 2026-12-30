@@ -3,6 +3,7 @@
 use super::*;
 use crate::journal::{Admission, Cost, MemberCheck, TrainGate, TrainJobs, TrainWork};
 
+pub(super) mod ahead;
 mod aside;
 pub(super) mod capacity;
 mod formation;
@@ -28,11 +29,17 @@ pub(super) enum Formation<'a> {
 use crate::landing::lander_identity;
 
 #[derive(Debug)]
-pub(super) struct PrefixConflict(String);
+pub(super) enum PrefixConflict {
+    Included,
+    Merge(u64),
+}
 
 impl std::fmt::Display for PrefixConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Self::Included => f.write_str("head already included in the train"),
+            Self::Merge(pr) => write!(f, "conflicts with #{pr} in the train"),
+        }
     }
 }
 
@@ -62,6 +69,9 @@ impl Merges {
 #[derive(Default)]
 pub(super) struct Train {
     live: Option<Batch>,
+    pub(super) compiling: bool,
+    notes: BTreeMap<u64, String>,
+    failed_compile: Option<(usize, plan::TrainFailure)>,
     members: Vec<Staged>,
     paths: Vec<BTreeSet<String>>,
     member_paths: Vec<crate::tier::MemberPaths>,
@@ -167,7 +177,7 @@ impl Train {
             if parent == main || ws.is_ancestor(head, main).await? {
                 return Err(gone("BLOCKED", "already on main"));
             }
-            return Err(PrefixConflict("head already included in the train".into()).into());
+            return Err(PrefixConflict::Included.into());
         }
         let tree = match &cache {
             Some(m) if parent == main => Some(m.tree.clone()),
@@ -181,8 +191,7 @@ impl Train {
             {
                 for member in &self.members {
                     if ws.batch_tree(&member.merge, head).await?.is_none() {
-                        let why = format!("conflicts with #{} in the train", member.pr);
-                        return Err(PrefixConflict(why).into());
+                        return Err(PrefixConflict::Merge(member.pr).into());
                     }
                 }
             }
@@ -335,6 +344,13 @@ impl Train {
         );
         if index < self.active {
             line += &format!(", refused attempts: {}", self.refusals);
+        }
+        if let Some(note) = self.notes.get(&pr) {
+            line = format!(
+                "{name} member {} of {}, {note}, tip {tip}",
+                index + 1 - start,
+                end - start
+            );
         }
         standing.take(9, Ok(()));
         standing.says(9, &line);
@@ -510,6 +526,8 @@ impl Lander {
     /// Settle saved pushes before this point. Do not start a retry, a probe
     /// or another push while the operator takes the repository out of service.
     pub(super) async fn drain_train(&self, j: &mut Journal, repo: &str) -> Result<bool> {
+        self.clean_ahead(j, &self.settings.current().figures, true)
+            .await?;
         let Some(gate) = j.train_gate().cloned() else {
             capacity::release(self.hub.as_ref(), j, repo).await?;
             return Ok(false);
@@ -646,7 +664,17 @@ impl Lander {
         refused_visits: &BTreeSet<u64>,
         formation: Formation<'_>,
     ) -> Result<()> {
-        let (lease, order, active, jobs, mut answers, recheck, mut reviews) = {
+        let (
+            lease,
+            order,
+            active,
+            jobs,
+            mut answers,
+            recheck,
+            mut reviews,
+            build_ids,
+            saved_positions,
+        ) = {
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
             (
@@ -657,6 +685,19 @@ impl Lander {
                 journal.train_answers().clone(),
                 journal.train_wait().cloned(),
                 journal.review_wait().clone(),
+                journal
+                    .ahead()
+                    .rows
+                    .iter()
+                    .flat_map(|p| p.jobs.iter().map(|j| j.build().to_owned()))
+                    .collect::<BTreeSet<_>>(),
+                journal
+                    .ahead()
+                    .rows
+                    .iter()
+                    .take_while(|p| !p.jobs.is_empty())
+                    .map(|p| p.member.clone())
+                    .collect::<Vec<_>>(),
             )
         };
         let pinned_first = if let Formation::Pinned(first) = formation {
@@ -665,6 +706,19 @@ impl Lander {
         } else {
             false
         };
+        let cfg = s.compile_ahead.get(&lane.repo).copied().filter(|_| {
+            jobs.is_empty()
+                && active.as_ref().is_none_or(|g| g.search.is_none())
+                && lane.train.as_ref().is_some_and(|t| t.live.is_some())
+        });
+        lane.train.as_mut().expect("train").compiling = cfg.is_some();
+        let mut compiled_events = BTreeMap::new();
+        let mut following: Vec<Candidate<'_>> = Vec::new();
+        // Flow destinations must check the entire queue for ancestors before
+        // dispatch. That full pass already has the successor's visits.
+        let full_flow = lane.flow_destination && matches!(formation, Formation::All);
+        let mut unchanged = true;
+        let mut successor = Train::default();
         let mut plans = Vec::new();
         let mut can_test_prefix = true;
         let mut candidates: Vec<Candidate<'_>> = Vec::new();
@@ -779,7 +833,11 @@ impl Lander {
             // main for exclusions, never to append that merge to the prefix.
             let check_conflict = lane.flow_destination && judged.prefix_conflict;
             let mut on_main = None;
-            if check_conflict || (judged.standing.end().is_some() && !ready.is_empty()) {
+            if check_conflict
+                || (judged.standing.end().is_some()
+                    && !ready.is_empty()
+                    && !(cfg.is_some() && judged.prefix_conflict))
+            {
                 let prefix = lane.train.replace(Train::default());
                 let standalone = self.look(lane, s, ask, None).await;
                 lane.train = prefix;
@@ -868,6 +926,24 @@ impl Lander {
                 continue;
             }
             let eligible = judged.stands && (judged.standing.join_gate() || alone);
+            if !build_ids.is_empty() && cfg.is_some() && eligible {
+                for event in
+                    complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?
+                {
+                    if event.env.kind == "evt.builder.built"
+                        && event.env.v == 3
+                        && event
+                            .env
+                            .about
+                            .as_ref()
+                            .is_some_and(|a| a.pr == Some(ask.pr))
+                        && let Some(id) = event.body["id"].as_str()
+                        && build_ids.contains(id)
+                    {
+                        compiled_events.insert(id.to_owned(), event.clone());
+                    }
+                }
+            }
             if let Some(parked) = &mut solo
                 && !parked
                     .can_pass(
@@ -927,7 +1003,8 @@ impl Lander {
                     ensure!(first.rows == judged.rows, "train gate settings changed");
                 }
                 let saved = active.as_ref().map(|_| pinned.contains(&ask.request));
-                let limit = (lane.batch.fits(saved, candidates.len())
+                let limit = ((lane.batch.fits(saved, candidates.len())
+                    && (saved.is_some() || cfg.is_none_or(|c| candidates.len() < c.length)))
                     || (saved.is_none() && !units && train.live.is_none()))
                     && candidates.first().is_none_or(|c| !c.alone);
                 if train.include(units, ready.len(), candidates.len(), limit)? {
@@ -965,16 +1042,8 @@ impl Lander {
                         };
                     match plan {
                         Ok(next) => {
-                            let candidate = Candidate {
-                                alone,
-                                flow: flow.cloned(),
-                                ask,
-                                answered,
-                                view,
-                                unit: judged.targets[0].unit.clone(),
-                                scope: judged.scope.clone(),
-                                rows: judged.rows.clone(),
-                            };
+                            let candidate =
+                                Candidate::new(ask, answered, view, &judged, alone, flow);
                             let member = train.admit(ask, visit, &mut judged)?;
                             if !skip
                                 && active.is_none()
@@ -1007,6 +1076,48 @@ impl Lander {
                         Err(e) => return Err(e),
                     }
                 } else {
+                    unchanged &= saved_positions.get(ready.len()).is_some_and(|p| {
+                        p.request == ask.request
+                            && p.visit == visit
+                            && Some(&p.staged) == judged.staged.as_ref()
+                            && (!units || p.targets == judged.targets)
+                    });
+                    if (full_flow || matches!(formation, Formation::Later))
+                        && let Some(c) = cfg
+                        && !candidates.is_empty()
+                        && !judged.targets[0].platforms.is_empty()
+                        && ready.len() == candidates.len() + successor.paths.len()
+                        && (unchanged || successor.paths.len() < c.length.min(lane.batch.limit()))
+                    {
+                        let ws = &lane.remotes.as_ref().context("no Git remotes")?.ws;
+                        let published = judged
+                            .main
+                            .replace(ready[candidates.len() - 1].staged.merge.clone());
+                        let previous_root = following.iter().any(|c| c.unit == plan::REPOSITORY);
+                        let next = successor.plan(ws, &judged, ask, previous_root).await;
+                        judged.main = published;
+                        match next {
+                            Ok(tip) if tip.platforms == plans[0].platforms => {
+                                following.push(Candidate::new(
+                                    ask, answered, view, &judged, alone, flow,
+                                ));
+                                successor.paths.push(
+                                    judged
+                                        .change
+                                        .as_ref()
+                                        .context("missing successor paths")?
+                                        .paths
+                                        .clone(),
+                                );
+                                successor
+                                    .member_paths
+                                    .extend(judged.member_paths.iter().cloned());
+                            }
+                            Ok(_) => (),
+                            Err(e) if e.is::<Unmet>() || !judged.standing.needs(5) => (),
+                            Err(e) => return Err(e),
+                        }
+                    }
                     ready.push(train.admit(ask, visit, &mut judged)?);
                 }
             } else if let Some(member) = &judged.staged
@@ -1043,9 +1154,14 @@ impl Lander {
         });
         // Keep gate-free membership in memory only. A previous job must
         // drain before the queue can be dispatched without its gate.
-        let untested = !candidates.is_empty()
-            && candidates.iter().all(|c| c.flow.is_some())
-            && !crate::flow::Flow::gate(candidates.iter().filter_map(|c| c.flow.as_ref()));
+        let untested = gate_free(&candidates);
+        // A later tested member can require a gate for a waived prefix.
+        // Decide only after collecting the compatible group in queue order.
+        let successor_len = if gate_free(&following) {
+            0
+        } else {
+            following.len()
+        };
         let waived = untested
             && candidates
                 .iter()
@@ -1145,10 +1261,14 @@ impl Lander {
         if let Some(gate) = gate.as_ref().filter(|g| g.unit_train())
             && let Some(tip) = plans.get(gate.width() - 1)
         {
-            let remote = lane.remotes.as_ref().context("no Git remotes")?;
-            (_, train.planned) = tip
-                .unit_plan(gate, async |files| remote.ws.texts(files).await)
-                .await?;
+            // Kept compiles resolve both files together, including the
+            // reviewed plan of a unit absent from the comparison base.
+            if cfg.is_none() || gate.search.is_some() {
+                let remote = lane.remotes.as_ref().context("no Git remotes")?;
+                (_, train.planned) = tip
+                    .unit_plan(gate, async |files| remote.ws.texts(files).await)
+                    .await?;
+            }
             train.targets = gate.whole()?;
         }
         if let Some(first) = train.members.first() {
@@ -1301,6 +1421,139 @@ impl Lander {
         let answers = journal.train_answers().clone();
         let jobs = journal.train_jobs().clone();
         let spent = journal.train_spent();
+        let mut kept_progress = None;
+        let mut review = review::Check {
+            minutes: 20,
+            ..Default::default()
+        };
+        if let Some(gate) = &gate {
+            for (ask, _, judged) in &statuses {
+                if !gate.members.iter().any(|m| m.request == ask.request) {
+                    continue;
+                }
+                review.held |= !judged.standing.only_gate_open() && !judged.standing.holds();
+                if judged.standing.review_wait().is_some() {
+                    review.missing.insert(ask.request.clone());
+                    if let Some(flow) = &judged.standing.flow {
+                        review.minutes = flow.minutes;
+                    }
+                }
+            }
+        }
+        if let (Some(config), Some(batch), Some(current)) = (cfg, train.live, gate.as_ref())
+            && train.draining.is_none()
+            && !plans.is_empty()
+            && current.search.is_none()
+        {
+            let view = &candidates[current.width() - 1].view;
+            let events =
+                complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
+            let remote = lane.remotes.as_ref().context("no Git remotes")?;
+            let look = ahead::Look {
+                config,
+                settings: s,
+                remote,
+                gate: current,
+                later,
+                pinned: pinned_first || (full_flow && successor_len > 0),
+                batch,
+                events: &events,
+                compiled_events: &compiled_events,
+                successor: successor_len,
+            };
+            let result = Box::pin(self.ahead(journal, look, train, &mut review)).await;
+            if !later {
+                lane.train_recheck_at = review.due;
+            }
+            kept_progress = Some(result?);
+        } else if cfg.is_some()
+            && journal.train_gate().is_none()
+            && !journal.ahead().rows.is_empty()
+            && journal.train_wait().is_none()
+        {
+            self.clean_ahead(journal, &s.figures, true).await?;
+        }
+        if let Some((index, failure)) = train.failed_compile.take() {
+            train.again = true;
+            let remote = lane.remotes.as_ref().context("no Git remotes")?;
+            let prefix = journal
+                .ahead()
+                .rows
+                .get(..=index)
+                .context("lost failed prefix")?
+                .to_vec();
+            drop(slot);
+            candidates.extend(following);
+            let contributing = candidates.get(..=index).context("missing compile visits")?;
+            let mut through = u64::MAX;
+            for (row, candidate) in prefix.iter().zip(contributing) {
+                let m = &row.member;
+                ensure!(
+                    candidate.ask.request == m.request,
+                    "compile visit order changed"
+                );
+                let answered = &candidate.answered;
+                through = through.min(candidate.view.through);
+                let fresh = remote.ask(Some((m.staged.pr, &answered.issues))).await?;
+                if fresh.receiver != answered.receiver
+                    || !fresh.source.is_some_and(|v| {
+                        v.head == m.staged.head
+                            && v.visit == m.visit
+                            && v.visit == answered.visit
+                            && v.facts == answered.facts
+                    })
+                {
+                    return Ok(());
+                }
+            }
+            let main = &prefix[0].member.staged.main;
+            if remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() != Some(main) {
+                return Ok(());
+            }
+            let made = self.history.lock().await.made();
+            let mut slot = r.slot.lock().await;
+            let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+            let record = failure.evidence(self.hub.as_ref()).await?;
+            journal.refresh().await?;
+            ensure!(
+                journal.lease_token() == lease
+                    && journal.train_gate() == gate.as_ref()
+                    && journal.ahead().rows.starts_with(&prefix)
+                    && prefix[index]
+                        .jobs
+                        .iter()
+                        .any(|job| job.id == failure.request && job.build() == failure.build)
+                    && prefix.iter().enumerate().all(|(i, row)| {
+                        journal.train().get(i).is_some_and(|m| {
+                            m.request == row.member.request
+                                && m.staged == row.member.staged
+                                && m.visit == row.member.visit
+                        }) && revised.iter().any(|a| {
+                            a.request == row.member.request
+                                && a.head == row.member.staged.head
+                                && journal.queue().asks().contains(a)
+                        })
+                    }),
+                "compile prefix changed during refusal"
+            );
+            let member = &prefix[index].member;
+            let ask = revised
+                .iter()
+                .find(|a| a.request == member.request)
+                .context("failed member left")?;
+            let why = format!("{failure}: {}", failure.told(&record));
+            let (through, _) = self.train_tail(contributing, through).await?;
+            ensure!(
+                contributing.iter().all(|c| c.view.through <= through),
+                "compile history moved back"
+            );
+            let aside = aside::set_aside(ask, &member.visit, (through, made), &why)?;
+            self.check_train_figures(s, &lane.repo, lane.batch)?;
+            journal
+                .refuse_compile(ask, refused(ask, isolate::FAILED, &why, Some(main)), aside)
+                .await?;
+            return Ok(());
+        }
         drop(slot);
         let mut passed = without_gate.filter(|_| dispatch_free).map(|group| {
             train.active = group.members.len();
@@ -1322,46 +1575,22 @@ impl Lander {
                 "different probe platforms"
             );
             let saved = (&jobs, &answers, spent);
-            let progress = self
-                .train_gate(s, r, remote, &gate, plan, view, saved, train)
-                .await?;
-            let previous_start = reviews.since;
-            let mut missing = BTreeSet::new();
-            let mut landable = true;
-            let mut minutes = 20;
-            for (ask, _, judged) in &statuses {
-                if !gate.members.iter().any(|m| m.request == ask.request) {
-                    continue;
-                }
-                landable &= judged.standing.only_gate_open() || judged.standing.holds();
-                if judged.standing.review_wait().is_some() {
-                    missing.insert(ask.request.clone());
-                    if let Some(flow) = &judged.standing.flow {
-                        minutes = flow.minutes;
+            let progress = match kept_progress {
+                Some(progress) => progress,
+                None => {
+                    let progress = self
+                        .train_gate(s, r, remote, &gate, plan, view, saved, train)
+                        .await?;
+                    if review.update(&mut reviews, self.now(), &progress) {
+                        let mut slot = r.slot.lock().await;
+                        let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+                        journal.save_review_wait(&gate, reviews).await?;
                     }
+                    lane.train_recheck_at = review.due;
+                    train.again |= review.expired;
+                    progress
                 }
-            }
-            reviews.observe(
-                self.now(),
-                matches!(&progress, Progress::Passed(_)) && !missing.is_empty(),
-            );
-            // Expiry removes the members even if old jobs are still draining.
-            // The replacement gate remains fenced by train_ended.
-            let expired = if reviews.since.is_some() {
-                lane.train_recheck_at = reviews.deadline(self.now(), minutes);
-                lane.train_recheck_at.is_none()
-            } else {
-                false
             };
-            if expired {
-                reviews.exclude(missing);
-                train.again = true;
-            }
-            if expired || previous_start != reviews.since {
-                let mut slot = r.slot.lock().await;
-                let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
-                journal.save_review_wait(&gate, reviews).await?;
-            }
             match progress {
                 Progress::Waiting => {}
                 // Replacement can make the proof complete while a
@@ -1375,13 +1604,13 @@ impl Lander {
                 {
                     train.draining = Some(gate.tip().merge.clone());
                 }
-                Progress::Passed(_) if !landable => {
+                Progress::Passed(_) if review.held => {
                     train.isolating = Some(match lane.train_recheck_at {
                         Some(due) => format!(
                             "train gate passed, waiting for review until {}",
                             hgl_ai_kit::clock::utc_stamp(due)
                         ),
-                        None if expired => "review wait expired, forming a new train".into(),
+                        None if review.expired => "review wait expired, forming a new train".into(),
                         None => "train gate passed, waiting for landing proofs".into(),
                     });
                 }
@@ -1438,6 +1667,9 @@ impl Lander {
             }
             let body = judged.status(ask, place)?;
             if lane.told.get(&ask.request) != Some(&body) {
+                if let Some(note) = train.notes.get(&ask.pr) {
+                    tracing::info!(repo=%ask.repo,pr=ask.pr,position=?train.members.iter().position(|m|m.pr==ask.pr).map(|i|i+1),work=%note,"stack progress");
+                }
                 self.tell(ask, &body).await?;
                 lane.told.insert(ask.request.clone(), body);
             }
@@ -1718,6 +1950,34 @@ struct Candidate<'a> {
     unit: String,
     scope: Vec<String>,
     rows: Value,
+}
+
+impl<'a> Candidate<'a> {
+    fn new(
+        ask: &'a LandAsk,
+        answered: Asked,
+        view: View,
+        judged: &Judged,
+        alone: bool,
+        flow: Option<&crate::flow::Flow>,
+    ) -> Self {
+        Self {
+            alone,
+            flow: flow.cloned(),
+            ask,
+            answered,
+            view,
+            unit: judged.targets[0].unit.clone(),
+            scope: judged.scope.clone(),
+            rows: judged.rows.clone(),
+        }
+    }
+}
+
+fn gate_free(candidates: &[Candidate<'_>]) -> bool {
+    !candidates.is_empty()
+        && candidates.iter().all(|c| c.flow.is_some())
+        && !crate::flow::Flow::gate(candidates.iter().filter_map(|c| c.flow.as_ref()))
 }
 
 fn concerns(candidates: &[Candidate<'_>], m: &Message) -> bool {

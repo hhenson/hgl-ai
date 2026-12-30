@@ -287,8 +287,11 @@ impl Journal {
     pub(crate) async fn needs_drain(hub: &dyn Hub, repo: &str) -> Result<bool> {
         let name = format!("{DISPATCH}{}", queue::token(repo)?);
         let doc = hub.doc_get(&name).await?;
-        Ok(doc
-            .is_some_and(|d| reserves(&d.value) || part::<bool>(&d.value, "train_place").is_err()))
+        Ok(doc.is_some_and(|d| {
+            reserves(&d.value)
+                || d.value.get("compile_ahead").is_some()
+                || part::<bool>(&d.value, "train_place").is_err()
+        }))
     }
 
     /// Restore a train that only a part of the dispatch document still has. A followed

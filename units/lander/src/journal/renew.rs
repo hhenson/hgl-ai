@@ -1464,6 +1464,7 @@ impl Sorter<'_> {
         kept.gates = last_of_each(rows(raw, "gates", sound, dropped), dropped);
         // Without its row a new head cannot stop a build that is not recorded yet.
         kept.sent = rows(raw, "sent", SentGate::is_sound, dropped);
+        kept.ahead = part(raw, "compile_ahead")?.unwrap_or_default();
         kept.train = rows(
             raw,
             "train",

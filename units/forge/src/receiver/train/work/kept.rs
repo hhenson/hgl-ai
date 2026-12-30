@@ -44,26 +44,5 @@ pub(super) fn request(build: &Value) -> Result<()> {
 }
 
 pub(super) fn admission(build: &Value, run: &Value) -> Result<()> {
-    let gate = build.get("gate").context("missing gate admission")?;
-    let scope = &gate["request"]["body"];
-    ensure!(
-        gate["run"] == run["id"]
-            && gate["event"] == run["asked"]["event"]["id"]
-            && run["build"] == build["id"]
-            && run["builder"] == build["host"]
-            && run["recipe_rev"] == scope["test_rev"]
-            && run["full"] == true
-            && same(
-                run,
-                build,
-                &["tree", "base_sha", "unit", "platform", "arch", "head"]
-            )
-            && if build["unit"] == "repository" {
-                run["test_plan"] == scope["plan"]
-            } else {
-                run.get("test_plan").is_none()
-            },
-        "wrong admitted gate run"
-    );
-    Ok(())
+    hgl_ai_kit::kept_gate::check_run_binding(build, run)
 }
