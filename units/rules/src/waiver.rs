@@ -3,11 +3,12 @@ use crate::{edit, redact::single_line, schema, validate::map};
 use anyhow::{Context, Result, ensure};
 use chrono::Duration;
 use hgl_ai_kit::{
-    Hub, Time,
+    Hub, Place, Time,
     clock::{parse_stamp, utc_stamp},
+    hub::{is_head, key_token},
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fmt::Write};
+use std::collections::BTreeMap;
 
 // Add a proof once every service enforcing it reads task waivers.
 pub(crate) const READABLE_PROOFS: &[&str] = &[];
@@ -93,52 +94,74 @@ fn task(waiver: &Value) -> Option<(&str, u64)> {
     Some((waiver["repo"].as_str()?, waiver["issue"].as_u64()?))
 }
 
-fn task_key(repo: &str, issue: u64) -> String {
-    let mut key = String::from("doc.state.task.");
-    for byte in repo.bytes() {
-        if byte.is_ascii_alphanumeric() || byte == b'-' {
-            key.push(char::from(byte));
-        } else {
-            write!(key, "_{byte:02x}").unwrap();
-        }
-    }
-    write!(key, ".{issue}").unwrap();
-    key
-}
-
-/// The state projection can lag a set. Only a task document written after
-/// the waiver was set can provide evidence that its head was superseded.
+/// A projection can be rewritten without observing a head. Use the event
+/// cited by the PR projection only if it records that very push.
 pub async fn prune_superseded(h: &dyn Hub, doc: &mut Value) -> Result<bool> {
     let mut tasks = BTreeMap::new();
     for (_, waiver) in map(&doc["waivers"]) {
         if let Some((repo, issue)) = task(waiver)
             && !tasks.contains_key(&(repo.to_owned(), issue))
         {
-            let state = h.doc_get(&task_key(repo, issue)).await?;
-            tasks.insert((repo.to_owned(), issue), state);
+            let head = observed_head(h, repo, issue).await?;
+            tasks.insert((repo.to_owned(), issue), head);
         }
     }
     Ok(retain(doc, |waiver| {
         let Some((repo, issue)) = task(waiver) else {
             return true;
         };
-        let Some(Some(state)) = tasks.get(&(repo.to_owned(), issue)) else {
+        let Some(Some((head, observed))) = tasks.get(&(repo.to_owned(), issue)) else {
             return true;
         };
         let Some(at) = waiver["set"]["at"].as_str().and_then(parse_stamp) else {
             return true;
         };
-        let head = state.value["pr"]["head"].as_str().filter(|head| {
-            head.len() == 40
-                && head
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-        });
-        state.created < at + Duration::seconds(1)
-            || state.value["repo"] != repo
-            || state.value["issue"] != issue
-            || head.is_none_or(|head| waiver["head"] == head)
+        *observed < at + Duration::seconds(1) || waiver["head"] == head.as_str()
     }))
+}
+
+async fn observed_head(h: &dyn Hub, repo: &str, issue: u64) -> Result<Option<(String, Time)>> {
+    let Ok(token) = key_token(repo) else {
+        return Ok(None);
+    };
+    let Some(task) = h
+        .doc_get(&format!("doc.state.task.{token}.{issue}"))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(pr) = task.value["pr"]["number"].as_u64() else {
+        return Ok(None);
+    };
+    if task.value["repo"] != repo || task.value["issue"] != issue {
+        return Ok(None);
+    }
+    let Some(doc) = h.doc_get(&format!("doc.state.pr.{token}.{pr}")).await? else {
+        return Ok(None);
+    };
+    let Some(head) = doc.value["head"].as_str().filter(|head| is_head(head)) else {
+        return Ok(None);
+    };
+    let Some(place) = doc.value["folded"]["place"].as_u64() else {
+        return Ok(None);
+    };
+    let Some(event) = h.read_at(&Place::new("EVT", place)).await? else {
+        return Ok(None);
+    };
+    let Some(about) = &event.env.about else {
+        return Ok(None);
+    };
+    if doc.value["folded"]["id"] != event.env.id
+        || event.env.kind != "evt.forge.pr"
+        || event.env.sender != "forge"
+        || event.body["kind"] != "pull-request-synchronized"
+        || about.repo.as_deref() != Some(repo)
+        || about.pr != Some(pr)
+        || about.head.as_deref() != Some(head)
+    {
+        return Ok(None);
+    }
+    Ok(Some((head.to_owned(), event.env.time)))
 }
 
 fn describe(id: &str, waiver: &Value, status: &str) -> String {

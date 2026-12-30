@@ -131,20 +131,53 @@ async fn a_newer_observed_head_removes_a_stored_waiver_on_the_next_write() {
     let ctx = context(&hub);
     clock.set("2026-12-29T11:59:59Z".parse().unwrap());
     let state = hub.connect("state");
-    let key = "doc.state.task.demo.691";
-    let mut row = json!({"repo":"demo","issue":691,"pr":{"number":12,"head":"a".repeat(40)}});
-    let revision = state.doc_create(key, row.clone()).await.unwrap();
+    let forge = hub.connect("forge");
+    let push = |id: &str, n, head: String| {
+        Draft::new(
+            "evt.forge.pr",
+            json!({"kind":"pull-request-synchronized","push":n}),
+        )
+        .id(id)
+        .about(hgl_ai_kit::hub::About {
+            repo: Some("demo".into()),
+            pr: Some(12),
+            head: Some(head),
+            ..Default::default()
+        })
+    };
+    let older = forge
+        .publish(push("older-push", 1, "a".repeat(40)))
+        .await
+        .unwrap();
+    state
+        .doc_create(
+            "doc.state.task.demo.691",
+            json!({"repo":"demo","issue":691,"pr":{"number":12,"head":"a".repeat(40)}}),
+        )
+        .await
+        .unwrap();
     clock.advance(Duration::seconds(2));
     ctx.hub.doc_create(RULES, stored()).await.unwrap();
 
-    // An observation older than the waiver cannot prove it was superseded.
-    ok(&ctx, &set("change", "tasks_in_hand", json!(2))).await;
+    let key = "doc.state.pr.demo.12";
+    let mut row = json!({"repo":"demo","number":12,"head":"a".repeat(40),
+        "folded":{"id":older.id,"place":older.place.seq}});
+    // A newly written projection can still cite a push older than the waiver.
+    let revision = state.doc_create(key, row.clone()).await.unwrap();
+    let archived = ok(&ctx, &set("archive", "tasks_in_hand", json!(2))).await;
+    ok(&ctx, &set("change", "tasks_in_hand", json!(3))).await;
     assert_eq!(current(&ctx).await["waivers"], stored()["waivers"]);
 
-    row["pr"]["head"] = json!("c".repeat(40));
+    let newer = forge
+        .publish(push("newer-push", 2, "c".repeat(40)))
+        .await
+        .unwrap();
+    row["head"] = json!("c".repeat(40));
+    row["folded"] = json!({"id":newer.id,"place":newer.place.seq});
     state.doc_update(key, row, revision).await.unwrap();
-    ok(&ctx, &set("next", "tasks_in_hand", json!(3))).await;
-    assert!(current(&ctx).await.get("waivers").is_none());
+    // An unrelated controller revert can trigger the automatic cleanup.
+    ok(&ctx, &controller(revert("restore", &archived["revision"]))).await;
+    assert_eq!(current(&ctx).await, json!({"tasks_in_hand":2}));
     let log = store::log(ctx.hub.as_ref()).await.unwrap();
     assert_eq!(
         log.last().unwrap()["keys"],

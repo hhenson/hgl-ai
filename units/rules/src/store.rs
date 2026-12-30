@@ -479,17 +479,8 @@ pub(crate) async fn apply_with_waiver_readers(
                                     .retain(|key| key != "flow");
                             }
                         }
-                        if m.body.get("revert").is_some() {
-                            waiver::prune(&mut doc, now);
-                            waiver::prune_superseded(h, &mut doc).await?;
-                            let keys = event["keys"].as_array_mut().unwrap();
-                            keys.retain(|key| key != "waivers");
-                            if old.get("waivers") != doc.get("waivers") {
-                                keys.push(json!("waivers"));
-                            }
-                        }
                         let key = m.body["key"].as_str().unwrap_or_default();
-                        let checked = if key.starts_with("waivers.") || key.is_empty() {
+                        let checked = if key.starts_with("waivers.") {
                             waiver::attribute(&old, &mut doc, &event, base.0, &stamp, now, readable)
                         } else {
                             Ok(())
@@ -505,6 +496,22 @@ pub(crate) async fn apply_with_waiver_readers(
                 {
                     break 'edit Err(err);
                 }
+                let plan = match plan {
+                    Ok((mut doc, mut event)) if event["verb"] == "revert" => {
+                        waiver::prune(&mut doc, now);
+                        waiver::prune_superseded(h, &mut doc).await?;
+                        let checked = waiver::attribute(
+                            &old, &mut doc, &event, base.0, &stamp, now, readable,
+                        );
+                        let keys = event["keys"].as_array_mut().unwrap();
+                        keys.retain(|key| key != "waivers");
+                        if old.get("waivers") != doc.get("waivers") {
+                            keys.push(json!("waivers"));
+                        }
+                        checked.map(|()| (doc, event))
+                    }
+                    plan => plan,
+                };
                 // v2 CapsWrite: a retry which has already converged is
                 // unchanged even when the caller's snapshot is stale. A
                 // revert compares after its holds are normalized.
