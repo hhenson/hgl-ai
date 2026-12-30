@@ -62,8 +62,10 @@ The architect's practice for this, not the owner's words:
   one task each  other family coordinator, desk, bridge
 ```
 
-- **ROLE-1 — Owner.** Decides language and specification questions, release
-  tags, priorities, and the fleet's budget and mode.
+- **ROLE-1 — Owner.** Decides language and specification questions, priorities,
+  the fleet's budget and mode, and releases where the owner's yes is needed
+  ([release approval](user-guide.md#release-approval), hgl-ai#4341). Tags made
+  outside the release service stay the owner's.
 - **ROLE-2 — Controller** (seat `controller` by default, or `[github] controller`; whatever
   runtime holds it). The only fleet role that approves, asks for merges and updates configured
   submodule pins. Judges receipts, adds a few probes of its own, sends back or approves,

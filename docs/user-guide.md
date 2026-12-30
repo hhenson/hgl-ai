@@ -361,7 +361,8 @@ flowchart LR
 | Landing | Controller and designated lander | The controller's Land ask, a service or operator merge on the forge, and a `Landed` comment. Configured submodule pins are updated where needed; `projects.toml` entries are not pin-bumped. The task's directory is removed. |
 | Deploy | Controller | For `hgl-ai` itself only. See below. |
 
-What you decide: priorities, `needs-owner` questions, and release tags. On
+What you decide: priorities, `needs-owner` questions, and releases where your yes
+is needed ([Release approval](#release-approval)). On
 `hgl-ai`, the label `risk-high` on an issue or pull request demands the
 strictest review. Anyone may add it; only your removal clears it.
 
@@ -453,6 +454,31 @@ standard error and do not stop deployment.
 ## Releases
 
 Versions are `YEAR.MONTH.COUNT`, for example `2026.11.1`.
+
+### Release approval
+
+The policy of the v3 release service (owner, 2026-12-24, hgl-ai#4341;
+[release card](../design/v3/3-contracts.md#release)). `approval.REPO` under
+`[release.prepare]` sets it for each repository, and `hgl-ai release status` shows it:
+
+A release is complete when its commit is on `main`, its version is the one to release,
+every proof and the rehearsal passed, every landing since the last release is reviewed,
+and the repository has no open P1 bug and no open issue labelled `release-blocker`.
+
+| Case | What happens |
+| --- | --- |
+| It is complete, `approval` is `none` (the default) | The release goes out without a question. You are told once it is out. |
+| It is complete, `approval` is `owner` | You are asked once. Your yes counts for that version and commit only. |
+| A proof, a review or the rehearsal is missing or failed, whatever `approval` says | Nothing goes out and you are not asked. The cause becomes an issue, and the release goes on once it is mended. |
+| A P1 bug or a `release-blocker` issue is open, whatever `approval` says | Nothing goes out and you are not asked. The release waits until that issue is resolved, then goes on. |
+| You want it out before a hold of these two kinds ends | `hgl-ai release override publish REPO COMMIT --reason REASON` asks for your yes and names each thing that is missing, failed or still open. It gives no yes itself. |
+
+The service does not tag or publish yet: a run stops before the tag, and
+`override publish` comes with a later piece (hgl-ai#4357,
+[release unit](../units/release/README.md)). Until then a release goes out by the
+instructions below, and the owner pushes or authorises each tag.
+
+### Release without the service
 
 Follow the operator release procedure in [Cut a release](install.md#cut-a-release)
 for automatic verification, release-back publication and optional tap landing.
