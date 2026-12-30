@@ -92,7 +92,7 @@ pub fn hand_over(
         "root has not kept this key as the one of {name}"
     );
     if host.tables.contains_key("install") {
-        let logins = host.settings()?.logins;
+        let logins = crate::logins::read(host, &host.settings()?.logins)?.whole()?;
         let agent = logins.iter().find(|(_, login)| login.user == given.login);
         ensure!(
             agent.is_none(),

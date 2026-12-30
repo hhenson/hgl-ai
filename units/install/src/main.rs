@@ -27,6 +27,7 @@ mod isolation;
 mod limits;
 mod linux;
 mod login;
+mod logins;
 mod mac_pairs;
 mod managed;
 mod owner;
@@ -407,11 +408,14 @@ fn single_user(args: &[&str]) -> Result<()> {
         ["install", "login", account, "--runtime", runtime, rest @ ..]
             if rest.iter().all(|a| matches!(*a, "--pasted" | "--reauth")) =>
         {
-            let mut host = login.open()?;
+            let host = login.open_to_read()?;
             let user = host.settings()?.user;
             let pasted = rest.contains(&"--pasted") || *runtime == "claude";
             let reauth = rest.contains(&"--reauth");
-            login::install(&mut host, account, runtime, &user, pasted, reauth)
+            login::install(&host, account, runtime, &user, pasted, reauth)
+        }
+        ["install", "login", account, "--remove"] => {
+            whole(login::remove(&login.open_to_read()?, account))
         }
         _ => anyhow::bail!("--single-user does not go with this command, see help install"),
     }
@@ -760,9 +764,9 @@ async fn install(args: &[&str]) -> Result<()> {
             [] | ["--pasted"] | ["--reauth"] | ["--pasted", "--reauth"] | ["--reauth", "--pasted"]
         ) =>
         {
-            let mut host = client::Host::open()?;
+            let host = client::Host::open_to_read()?;
             return login::install(
-                &mut host,
+                &host,
                 account,
                 runtime,
                 user,
@@ -770,10 +774,13 @@ async fn install(args: &[&str]) -> Result<()> {
                 rest.contains(&"--reauth"),
             );
         }
+        ["install", "login", account, "--remove"] => {
+            return whole(login::remove(&client::Host::open_to_read()?, account));
+        }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
             report!("install programs [--root DIR] [--contracts] [--replace] [ROLE...]");
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall mac-budget BUILD_STAGE HEADROOM_GIB V2_GIB V3_JOBS < V2_CONFIG\ninstall mac-host < PROFILE\ninstall mac-pairs < FILE\ninstall mac-pairs --build (in the build home, for that FILE)\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall release FILE (as root)\ninstall window FILE [--to v2|v3|none [--reconciled COMMIT] [--despite REASON]] (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall start [--wait DUR] NAMES...\ninstall rights < request\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall clear-reads\ninstall switch --quiesced --effects-settled < profile\ninstall prepare|stage|apply|stop --single-user (a person's own Mac: stage < FILE, apply [--bridge-exit-seconds N], stop [SERVICE...])\ninstall login ACCOUNT --runtime RUNTIME [--pasted] [--reauth] --single-user\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256 [--replace]\ninstall prune-backups DIR --keep COUNT\ndoctor [--single-user] [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--verify-restore DIR] [--json]"
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall login ACCOUNT --remove [--single-user]\ninstall root BRIDGE USER\ninstall mac-budget BUILD_STAGE HEADROOM_GIB V2_GIB V3_JOBS < V2_CONFIG\ninstall mac-host < PROFILE\ninstall mac-pairs < FILE\ninstall mac-pairs --build (in the build home, for that FILE)\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall release FILE (as root)\ninstall window FILE [--to v2|v3|none [--reconciled COMMIT] [--despite REASON]] (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall start [--wait DUR] NAMES...\ninstall rights < request\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall clear-reads\ninstall switch --quiesced --effects-settled < profile\ninstall prepare|stage|apply|stop --single-user (a person's own Mac: stage < FILE, apply [--bridge-exit-seconds N], stop [SERVICE...])\ninstall login ACCOUNT --runtime RUNTIME [--pasted] [--reauth] --single-user\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256 [--replace]\ninstall prune-backups DIR --keep COUNT\ndoctor [--single-user] [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--verify-restore DIR] [--json]"
             );
             return Ok(());
         }

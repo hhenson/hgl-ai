@@ -675,7 +675,25 @@ impl Host {
         Self::open_at(home, cfg!(target_os = "macos"))
     }
 
+    /// For a command that never saves the host file. Others of its kind run beside it.
+    pub fn open_to_read() -> Result<Self> {
+        let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
+        Self::open_with(
+            home,
+            cfg!(target_os = "macos"),
+            files::DirectoryLock::shared,
+        )
+    }
+
     pub(crate) fn open_at(home: PathBuf, mac: bool) -> Result<Self> {
+        Self::open_with(home, mac, files::DirectoryLock::acquire)
+    }
+
+    fn open_with(
+        home: PathBuf,
+        mac: bool,
+        lock_as: fn(File) -> Result<files::DirectoryLock>,
+    ) -> Result<Self> {
         ensure!(
             home.is_absolute()
                 && !home.as_os_str().as_encoded_bytes().contains(&b':')
@@ -707,7 +725,7 @@ impl Host {
                 base.join("bridge/host.toml"),
             )
         };
-        let lock = files::DirectoryLock::acquire(lock).context("installation in progress")?;
+        let lock = lock_as(lock).context("installation in progress")?;
         let previous = managed.read(&file)?;
         verify_host(&managed, &base, &home, previous.as_deref())?;
         let tables: toml::Table = toml::from_str(previous.as_deref().unwrap_or_default())
@@ -727,6 +745,12 @@ impl Host {
             record_limit: crate::managed::READ_LIMIT,
             expired: RefCell::default(),
         })
+    }
+
+    /// Let other commands of install go on, such as while a person signs in. What was read
+    /// stays as it was, and nothing may be saved after this.
+    pub fn unlock(&self) -> Result<()> {
+        Ok(self._lock.unlock()?)
     }
 
     /// The figures in force: the defaults before the first stage.
@@ -836,7 +860,7 @@ impl Host {
     }
 
     // Kit readers see only their own table. Rebuild the bridge view on
-    // every save, including logins installed before bridge staging.
+    // every save, with the logins from before each had a file (`logins`).
     fn record(&self, tables: &mut toml::Table, settings: &Settings) -> Result<String> {
         if self.role != Role::Build {
             let bridge = tables

@@ -338,7 +338,8 @@ usage) [ ! -e "$HOME/signed-out" ] && echo '{usage}' ;;
 health) echo '{}'; exit 1 ;;
 login)
     [ "$2" = --request ] && [ "$4" = --json ]
-    grep -q '"account":"claude-b"' "$3" || exit 1
+    account=$(sed -n 's/.*"account":"\(claude-[bc]\)".*/\1/p' "$3")
+    [ -n "$account" ] || exit 1
     echo '{}'
     if [ -e "$HOME/cancel" ]; then
         cat "$HOME/cancel"
@@ -356,7 +357,7 @@ login)
         *) echo secret-on-error >&2; exit 1 ;;
         esac
     fi
-    echo '{}' ;;
+    echo '{}' | sed "s/claude-b/$account/" ;;
 *) exit 1 ;;
 esac
 "#,
@@ -367,6 +368,10 @@ esac
             &["install", "stage"],
             &self.stage(&format!("seat-{runtime}"), &script),
         ));
+    }
+    /// The file of a login.
+    fn registered(&self, account: &str) -> PathBuf {
+        self.base.join(format!("bridge/logins/{account}.toml"))
     }
     fn login(&self, runtime: &str, account: &str, input: &str) -> Output {
         run(
@@ -1150,9 +1155,15 @@ fn login_is_private_before_registration_and_doctor_keeps_failing_checks() {
     }
     assert_eq!(fs::read(&f.file).unwrap(), before);
     assert!(bridge()["logins"].as_table().unwrap().is_empty());
+    let own = f.registered("claude-b");
+    assert!(!own.exists());
     ok(&f.login("claude", "claude-b", "correct\n"));
-    let saved = fs::read(&f.file).unwrap();
+    // Held open, so that no later file has its number.
+    let first = fs::File::open(&own).unwrap();
+    let number = |m: fs::Metadata| m.ino();
+    let ino = || number(own.metadata().unwrap());
     ok(&f.login("claude", "claude-b", ""));
+    assert_eq!(ino(), number(first.metadata().unwrap()));
     write(&f.home.join("signed-out"), "yes");
     let out = f.login("claude", "claude-b", "correct\n");
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--reauth"));
@@ -1170,9 +1181,11 @@ fn login_is_private_before_registration_and_doctor_keeps_failing_checks() {
         ],
         "correct\n",
     ));
-    assert_eq!(fs::read(&f.file).unwrap(), saved);
-    let logins = bridge()["logins"].clone();
-    let row = logins["claude-b"].as_table().unwrap();
+    // The bridge knows a new sign-in by the new file.
+    assert_ne!(ino(), number(first.metadata().unwrap()));
+    assert_eq!(fs::read(&f.file).unwrap(), before);
+    assert_eq!(own.metadata().unwrap().mode() & 0o777, 0o600);
+    let row: toml::Table = hgl_ai_kit::settings::load_from(&own, "login").unwrap();
     assert_eq!(row.len(), 3);
     assert_eq!(row["runtime"].as_str(), Some("claude"));
     assert_eq!(row["user"].as_str(), Some(f.user.as_str()));
@@ -1183,7 +1196,7 @@ fn login_is_private_before_registration_and_doctor_keeps_failing_checks() {
     ok(&run(&f.home, &["install", "stage"], &stage));
     assert_eq!(fs::read(&f.file).unwrap(), saved);
     let table = bridge();
-    assert_eq!(table["logins"], logins);
+    assert!(table["logins"].as_table().unwrap().is_empty());
     assert_eq!(table["host"].as_str(), Some("one"));
     assert_eq!(table["roles"].as_str(), f.base.join("bin/roles").to_str());
     let hub: hgl_ai_kit::settings::HubSettings = table["hub"].clone().try_into().unwrap();
@@ -1194,7 +1207,7 @@ fn login_is_private_before_registration_and_doctor_keeps_failing_checks() {
     assert_eq!(seat["logins"].as_str(), f.base.join("logins").to_str());
     let text = fs::read_to_string(&f.file).unwrap();
     assert!(!text.contains("correct"));
-    assert!(text.contains("[install.logins.claude-b]"));
+    assert!(!text.contains("claude-b"));
     assert_eq!(
         f.base.join("logins/claude-b").metadata().unwrap().mode() & 0o777,
         0o700
@@ -1214,6 +1227,66 @@ fn login_is_private_before_registration_and_doctor_keeps_failing_checks() {
             .iter()
             .any(|c| c["name"] == "seat-claude forge" && c["level"] == "fail")
     );
+    // Doctor reads the login from its file, and names a file that it cannot read.
+    let named = |checks: &Value, name: &str| {
+        let mut rows = checks.as_array().unwrap().iter();
+        rows.any(|c| c["name"] == name)
+    };
+    assert!(named(&checks, "claude-b usage"));
+    write(&own, "[login]\nruntime = 1\n");
+    let out = run(&f.home, &["doctor", "--json"], "");
+    let checks: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(named(&checks, "bridge/logins/claude-b.toml"));
+    assert!(!named(&checks, "claude-b usage"));
+}
+
+#[test]
+fn sign_ins_go_on_beside_each_other_and_a_login_can_be_removed() {
+    use std::io::{BufRead, BufReader};
+    let f = Fixture::new();
+    f.adaptor("claude");
+    let words = ["install", "login", "claude-b", "--runtime", "claude"];
+    let mut first = fixture_command(&f.home)
+        .args(words)
+        .args(["--user", &f.user])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(first.stderr.take().unwrap()).lines();
+    // From here on it waits for the code.
+    assert!(said.any(|line| line.unwrap().starts_with("Open ")));
+    let remove = |account: &str| run(&f.home, &["install", "login", account, "--remove"], "");
+    for out in [
+        f.login("claude", "claude-b", "correct\n"),
+        remove("claude-b"),
+    ] {
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("of claude-b is in progress"), "{stderr}");
+    }
+    ok(&f.login("claude", "claude-c", "correct\n"));
+    // A stage is not held up either, and what it saves stays.
+    let stage = f.stage("bridge", "#!/bin/sh\nexit 0\n");
+    ok(&run(&f.home, &["install", "stage"], &stage));
+    let saved = fs::read(&f.file).unwrap();
+    assert!(!f.registered("claude-b").exists());
+    let mut code = first.stdin.take().unwrap();
+    code.write_all(b"correct\n").unwrap();
+    drop(code);
+    assert!(first.wait().unwrap().success());
+    for account in ["claude-b", "claude-c"] {
+        assert!(f.registered(account).is_file(), "{account}");
+    }
+
+    ok(&remove("claude-b"));
+    assert!(!f.registered("claude-b").exists());
+    assert!(f.registered("claude-c").is_file());
+    assert!(f.base.join("logins/claude-b").is_dir());
+    let again = remove("claude-b");
+    ok(&again);
+    assert!(String::from_utf8_lossy(&again.stdout).contains("not registered"));
+    assert_eq!(fs::read(&f.file).unwrap(), saved);
 }
 
 #[test]
@@ -1223,11 +1296,9 @@ fn a_native_login_is_unique_for_the_user_and_runtime() {
     ok(&f.login("agy", "claude-b", ""));
     assert!(!f.login("agy", "other", "").status.success());
     assert!(!f.base.join("logins/other").exists());
-    let table: toml::Table = hgl_ai_kit::settings::load_from(&f.file, "bridge").unwrap();
-    assert_eq!(
-        table["logins"]["claude-b"]["login_dir"].as_bool(),
-        Some(false)
-    );
+    let own = f.registered("claude-b");
+    let row: toml::Table = hgl_ai_kit::settings::load_from(&own, "login").unwrap();
+    assert_eq!(row["login_dir"].as_bool(), Some(false));
 }
 
 // The built adaptor with the stand-in for its vendor's CLI (hgl-ai#3863).
@@ -1284,22 +1355,13 @@ fn the_real_agy_adaptor_signs_in_the_selected_account_alone() {
     ok(&stage(select));
     let selected = file();
     assert_eq!(table()["seat-agy"]["account"].as_str(), Some("agy-a"));
-    let registered = || {
-        let own = table();
-        let logins = |unit: &str| {
-            own[unit]
-                .get("logins")
-                .and_then(|v| v.get("agy-a"))
-                .is_some()
-        };
-        [logins("install"), logins("bridge")]
-    };
-    assert_eq!(registered(), [false, false]);
+    let registered = || f.registered("agy-a").is_file();
+    assert!(!registered());
     refused(login("agy-b", good));
     refused(login("agy-a", "another-code\n"));
     assert_eq!(file(), selected);
     ok(&login("agy-a", good));
-    assert_eq!(registered(), [true, true]);
+    assert!(registered());
 
     // Again, with the selection and without it. Another account changes nothing.
     let signed_in = file();
@@ -1312,7 +1374,7 @@ fn the_real_agy_adaptor_signs_in_the_selected_account_alone() {
     // Another runtime signs in beside it, by a device code.
     f.adaptor("codex");
     ok(&f.login("codex", "claude-b", ""));
-    assert_eq!(registered(), [true, true]);
+    assert!(registered());
     assert_eq!(table()["seat-agy"]["account"].as_str(), Some("agy-a"));
 }
 
@@ -1438,7 +1500,7 @@ fn cli_cap_tree_and_checks_receive_the_exact_caller_argv() {
 }
 
 #[test]
-fn cancellation_during_paste_releases_the_install_lock() {
+fn cancellation_during_paste_releases_the_lock_of_the_login() {
     let f = Fixture::new();
     f.adaptor("claude");
     for (reason, said) in [

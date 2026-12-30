@@ -206,8 +206,19 @@ the command line.
    `install login ACCOUNT --runtime RUNTIME --user USER` before adding a
    rules row. Claude uses a paste, others a device code unless given
    `--pasted`. A successful sign-in records the runtime, user and
-   `login_dir` capability under `[install.logins.<account>]`. Each host
-   file write also generates `[bridge.logins.<account>]` for discovery.
+   `login_dir` capability in a file of its own, `bridge/logins/<account>.toml`
+   beside `bin` and `logins`. It does not write the host file, and a bridge with
+   hgl-ai#5684 takes the login up without a restart. An older bridge does not
+   see it. Logins that the host file has from before, under
+   `[install.logins.<account>]` and `[bridge.logins.<account>]`, stay in force
+   until a file of the same account replaces them.
+   Sign-ins of several accounts can run at once, and a stage beside them. A
+   second one of the same account is refused meanwhile, and so is one of
+   another account where the CLI keeps one login per user.
+   `install login ACCOUNT --remove` takes the registration away: it removes the
+   file, or for a login of the host file writes one with `removed = true`. The
+   CLI keeps its own sign-in in `logins/<account>`. Take the account out of the
+   rules first.
    A failed sign-in shows the adaptor's reason. It shows only "login refused"
    where the reason has a code, an address, a credential or control characters.
    A retry verifies the registered sign-in with usage. Use `--reauth`
@@ -600,6 +611,7 @@ session. No Mac has run this yet: its tests play launchd, the account records an
 | `install prepare` | Makes the private directories. What is there stays |
 | `install stage < FILE` | As step 3, for `bridge.<host>`, `builder.<host>`, `tester.<host>`, roles, seat adaptors and commands. Put `credentials/<role>.<host>.cred` there first, 0600. For `scheduler` see "One scheduler for the fleet". The workers also need `toolchain`, `[tree]`, `[contracts]` and their tools, as in "The build home of a Mac". `[landing]`, `[manifests]`, the workers' forge login, shared places and every other service are refused |
 | `install login ACCOUNT --runtime RUNTIME [--pasted] [--reauth]` | Signs an account in. A runtime whose CLI has no login directory of its own on macOS (Claude, AGY) is refused: it could replace your own sign-in |
+| `install login ACCOUNT --remove` | Takes the registration away, see step 5. The CLI keeps its own sign-in |
 | `install apply [--bridge-exit-seconds N]` | Writes and loads a LaunchAgent for each staged service, now and for each login. One that runs with the same definition is left alone, one that ended is started again, and one that was disabled is enabled. `N` is how long the bridge may end its running turns before launchd kills it: 86400, or what an earlier run set |
 | `install stop [SERVICE...]` | Ends all or these, and removes their definitions. The stack stays. Do it before a stage that replaces a program, for all services before one that replaces `cap`, then `apply` |
 | `doctor` | Also has rows for the directories, for each LaunchAgent and for each profile's confinement. After `prepare` alone it has the first two |
