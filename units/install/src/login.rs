@@ -1,6 +1,6 @@
 use crate::{
     client::{Host, Limits, Login, Role, Settings},
-    files,
+    files, logins,
     sys::{Cmd, Output, RealSystem, System},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -282,8 +282,8 @@ fn refusal(result: &Value, address: Option<&str>, codes: &[String]) -> String {
 
 // Only the challenge and the checked reason of a failed login reach the terminal.
 // Ignore stderr and never include a raw request, result or pasted input in an error
-// or a durable record. Each step of a failed login's end has `limit`: the install lock
-// is held until then.
+// or a durable record. Each step of a failed login's end has `limit`: the account's
+// lock is held until then.
 fn interact(cmd: Cmd, account: &str, pasted: bool, limit: Duration) -> Result<()> {
     let mut child = cmd
         .command()
@@ -386,8 +386,10 @@ fn interact(cmd: Cmd, account: &str, pasted: bool, limit: Duration) -> Result<()
     Ok(())
 }
 
+/// `host` is open to read, and unlocked before anything here takes long. The lock of the
+/// account is held until its file is written, and the host file is not touched.
 pub fn install(
-    host: &mut Host,
+    host: &Host,
     account: &str,
     runtime: &str,
     user: &str,
@@ -395,9 +397,15 @@ pub fn install(
     reauth: bool,
 ) -> Result<()> {
     ensure!(account_ok(account), "invalid account");
-    crate::console::no_agent(user)?;
-    let mut settings = host.settings()?;
+    ensure!(host.role != Role::Build, "a build home takes no login");
+    let settings = host.settings()?;
     let cmd = adaptor(host, &settings, user, runtime)?;
+    // A further user has an adaptor of their own, which no stage here replaces.
+    let staged = (user == settings.user).then_some(runtime);
+    // Root sets a login apart first and hands over then: one of the two sees the other.
+    let _pending = logins::signing_in(host, user, staged)?;
+    crate::console::no_agent(&host.home, user)?;
+    host.unlock()?;
     if user != settings.user {
         crate::places::check(host, &cmd)?;
     }
@@ -421,7 +429,18 @@ pub fn install(
         "{runtime} has no login directory of its own on this Mac, so its sign-in could replace \
          yours. A single-user Mac takes no login of it"
     );
-    for (name, old) in &settings.logins {
+    let held = logins::hold(host, account, (!available).then_some((user, runtime)))?;
+    held.replaceable()?;
+    let mut found = logins::read(host, &settings.logins)?;
+    // This sign-in replaces it.
+    found.faults.remove(&logins::shown(account));
+    let registered = if available {
+        found.logins
+    } else {
+        // One that cannot be read could be the native login.
+        found.whole()?
+    };
+    for (name, old) in &registered {
         if name == account {
             ensure!(
                 old.user == user && old.runtime == runtime && old.login_dir == available,
@@ -480,23 +499,29 @@ pub fn install(
     } else {
         interact(cmd.args(["login", account, by]), account, pasted, limit)?;
     }
-    settings.logins.insert(
-        account.to_owned(),
-        Login {
-            user: user.into(),
-            runtime: runtime.into(),
-            login_dir: available,
-        },
-    );
-    host.save(&settings)
+    held.register(&Login {
+        user: user.into(),
+        runtime: runtime.into(),
+        login_dir: available,
+    })
 }
 
-pub fn root_script(bridge: &str, user: &str) -> Result<()> {
+/// Take the registration away. The sign-in of the CLI itself stays in its directory.
+pub fn remove(host: &Host, account: &str) -> Result<()> {
+    if logins::remove(host, &host.settings()?.logins, account)? {
+        report!("{account} is removed. The sign-in of its CLI stays");
+    } else {
+        report!("{account} is not registered here");
+    }
+    Ok(())
+}
+
+pub fn root_script(home: &std::path::Path, bridge: &str, user: &str) -> Result<()> {
     ensure!(
         valid_user(bridge) && valid_user(user) && bridge != user,
         "invalid service accounts"
     );
-    crate::console::no_agent(user)?;
+    crate::console::no_agent(home, user)?;
     let digest = crate::client::digest(&std::fs::read(std::env::current_exe()?)?);
     report!(
         "{}",
