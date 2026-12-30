@@ -1376,6 +1376,17 @@ mod flow_tests {
             why,
             format!("omitted tested. waived tested by owner until {until} - incident")
         );
+        omitted["flow"][0]["set"] = json!({
+            "by":"operator","reason":"restoration","rev":10,"at":utc_stamp(clock.now())
+        });
+        let mut attributed = push(&omitted, 6, &head, clock.now());
+        attributed.describe_testing(false, true);
+        assert_eq!(
+            attributed.exception(5).unwrap(),
+            format!(
+                "omitted tested by operator - restoration. waived tested by owner until {until} - incident"
+            )
+        );
         assert!(one.live(clock.now()));
         clock.advance(minute);
         assert!(!one.live(clock.now()));

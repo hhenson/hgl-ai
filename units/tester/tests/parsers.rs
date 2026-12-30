@@ -259,7 +259,7 @@ fn clang() {
 
 #[test]
 fn msvc() {
-    let (p, _) = run(ParserKind::Msvc, "msvc.txt");
+    let (p, log) = run(ParserKind::Msvc, "msvc.txt");
     let e: Vec<_> = p
         .errors
         .iter()
@@ -276,6 +276,13 @@ fn msvc() {
             ),
             (Some("main.obj"), None, None, Some("LNK2019")),
             (None, None, None, Some("LNK1120")),
+            (Some(r"C:\out\a.obj"), None, None, Some("LNK2019")),
+            (
+                Some(r"C:\Program Files (x86)\sdk\a.h"),
+                Some(7),
+                Some(3),
+                Some("C2065")
+            ),
         ]
     );
     assert_eq!(p.errors[0].message, "'widht': undeclared identifier");
@@ -284,7 +291,24 @@ fn msvc() {
         "the project suffix is cut"
     );
     let kinds: Vec<_> = p.warnings.iter().map(|w| w.kind()).collect();
-    assert_eq!(kinds, ["C4101", "C4996", "D9002"]);
+    assert_eq!(kinds, ["C4101", "C4996", "D9002", "C4996", "C4996"]);
+    let evidence = |f: &hgl_ai_tester::parse::Found| at(&log, f.start, f.end);
+    assert_eq!(
+        evidence(&p.errors[3]),
+        r"C:\out\a.obj : error LNK2019: unresolved external symbol f"
+    );
+    assert_eq!(
+        evidence(&p.errors[4]),
+        r"C:\Program Files (x86)\sdk\a.h(7,3): error C2065: undeclared identifier"
+    );
+    for (warning, message) in p.warnings[3..].iter().zip(["use [old]", "use [new]"]) {
+        assert_eq!(warning.message, message);
+        assert_eq!(warning.count, 2);
+        assert_eq!(
+            evidence(warning),
+            format!("a.cpp(3): warning C4996: {message}")
+        );
+    }
 }
 
 #[test]

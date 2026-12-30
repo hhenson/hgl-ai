@@ -918,14 +918,23 @@ fn mounted_replay(local: &Local, root: &Path, source: &Source, config: &CxxCache
     let tree = "d".repeat(40);
     let history = format!("{} {tree}\n", "a".repeat(40));
     let mut reference = Vec::new();
+    let mut seed_namespace = String::new();
     // Two independent cold compiles prove byte equality even without a hit.
     // Then read the first job's sealed seed, changing one input at a time.
-    for case in ["seed", "cold", "warm", "header", "flag", "compiler", "sdk"] {
+    for case in [
+        "seed", "cold", "warm", "header", "flag", "compiler", "sdk", "repoint",
+    ] {
         let ws = super::store::tests::tree_workspace(&work, case);
         let build = Path::new(&ws.build);
         let src = Path::new(&ws.src);
-        let sdk = build.with_file_name("sdk");
-        fs::create_dir(&sdk).unwrap();
+        // Keep the mounted name fixed. Only repoint changes the root,
+        // and its header is byte-identical to the seed's.
+        let sdk = work.join(if case == "repoint" {
+            "sdk-v2"
+        } else {
+            "sdk-v1"
+        });
+        fs::create_dir_all(&sdk).unwrap();
         let header = if case == "header" { 2 } else { 1 };
         let api = if case == "sdk" { 2 } else { 1 };
         let flag = if case == "flag" { 2 } else { 1 };
@@ -978,17 +987,24 @@ fn mounted_replay(local: &Local, root: &Path, source: &Source, config: &CxxCache
             &mut env,
         );
         let mounts = Mounts::new(&ws, std::iter::once(("demo".into(), sdk))).unwrap();
+        mounts.map_environment(&mut env);
+        let value = |key: &str| &env.iter().find(|(k, _)| k == key).unwrap().1;
+        assert_eq!(value("SDK"), "/mnt/hgl/HGL_SDK_DEMO");
+        let namespace = value("CCACHE_NAMESPACE");
+        if case == "seed" {
+            seed_namespace = namespace.clone();
+        } else {
+            assert_eq!(namespace != &seed_namespace, case == "repoint", "{case}");
+        }
         let mut cmd = replay_shell();
-        cmd.current_dir(build)
-            .envs(env.into_iter().map(|(k, v)| (k, mounts.translate(&v))))
-            .args([
-                "-ec",
-                r#"
+        cmd.current_dir(build).envs(env).args([
+            "-ec",
+            r#"
                 for n in $(seq "$COUNT"); do
                     "$CXX" -g "-DFLAG=$FLAG" -I"$SDK" -c "$SRC/unit$n.cpp" -o "$PWD/$n.o"
                 done
                 "#,
-            ]);
+        ]);
         mounts.install(&mut cmd).unwrap();
         let out = cmd.output().unwrap();
         assert!(out.status.success(), "{case}: {out:?}");

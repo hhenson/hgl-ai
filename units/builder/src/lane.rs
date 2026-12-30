@@ -46,8 +46,11 @@ use std::{
     sync::Arc,
 };
 
-/// The Ready reuse policy a stored `ready_key` was written under.
-const READY_POLICY: &str = "ready.v5";
+/// Older Ready passes screened batch tips only at home. A non-full repository
+/// plan already has a separate key and cannot answer a full unit train.
+fn ready_can_answer_full_gate(b: &Value) -> bool {
+    b["unit"] != crate::unit::REPOSITORY || b["full"] == true
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
@@ -1240,7 +1243,12 @@ impl Lane {
     // (hgl-ai#2688), from answering a gate. The base pins a reviewed plan.
     // `checks`: see `checks_choice`.
     pub(crate) fn ready_key(&self, b: &Value, base: &str, checks: &Value) -> Option<String> {
-        let mut input = json!([READY_POLICY, self.ready_input(b, base, checks)?]);
+        let policy = if b["repo"] != crate::unit::HOME && ready_can_answer_full_gate(b) {
+            "ready.v6"
+        } else {
+            "ready.v5"
+        };
+        let mut input = json!([policy, self.ready_input(b, base, checks)?]);
         // A pass from before hgl-ai#3595 has no plan of the tests, and `full` decides it.
         if b["unit"] == crate::unit::REPOSITORY {
             let full = b["full"] == true;
@@ -1638,9 +1646,24 @@ impl Lane {
             // it had no effect on step selection. Artifact reuse uses the work key above.
             whole.bind_proof(&mut inputs, meta.base_sha.as_deref(), id);
         }
+        // The original producer must itself be a gate for this task and tip.
+        // Outside HOME there is no local target check, so use the batch marker
+        // to isolate admission without changing the artifact work key.
+        if purpose == "gate"
+            && b["full"] == true
+            && !compiling
+            && (train || (repo != crate::unit::HOME && self.batch_tip(&ws.src, head)?))
+        {
+            inputs["train_gate"] = json!({
+                "base":main, "tip":head, "checkout":sha,
+                "pr":meta.issue, "issue":task_issue(record),
+                "requester":b["requester"]
+            });
+        }
+        let screen_batch = repo == crate::unit::HOME || ready_can_answer_full_gate(b);
         let ready_key = if purpose == "ready"
             && !left_for_train
-            && (repo != crate::unit::HOME || !self.batch_tip(&ws.src, head)?)
+            && (!screen_batch || !self.batch_tip(&ws.src, head)?)
             && compare::ready_reusable(&recipe, &ws)
             && whole.as_ref().is_none_or(|w| w.compared.is_some())
             && self

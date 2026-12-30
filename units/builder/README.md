@@ -1289,9 +1289,15 @@ recipe adds the base to the work and admission identity. Without a
 base, a fallback may read a ref that moves while it runs, so the job
 shares and replays no result. Its Ready result answers a gate only when
 the Ready job had a prepared base, and only for that exact base
-(#5687). A Ready build of a branch at a Batch tip in this repository
-stores no Ready key. Its gate must prove the chain and routing PR first.
-Keys from before this check (`ready.v5` is current) answer no gate.
+(#5687).
+
+In `hgl-ai`, a Ready build at a Batch tip stores no Ready key. Its gate
+must prove the chain and routing PR first. Other repositories also omit
+the key at a Batch tip when the Ready pass could answer a full gate.
+Those repositories use `ready.v6` for all units except `repository`,
+which uses it only for full plans. Non-full `repository` plans and all
+Ready builds in `hgl-ai` keep `ready.v5`. A gate accepts only keys from
+the policy that applies to it.
 
 ## The steps of a whole repository
 
@@ -1398,12 +1404,22 @@ and each installed SDK directory at `/mnt/hgl/HGL_SDK_<NAME>`. The checkout's
 Cargo home stays under the build directory at `/mnt/hgl/build/cargo-home`. Later steps
 see the same names, including in CMake files. The lane needs a non-root
 account, unprivileged user namespaces and an existing `/mnt` directory.
-Keep job and SDK roots outside `/mnt`, which the child covers with a private
-tmpfs. Setup failure stops the step before the recipe runs.
+Keep job and SDK roots and their resolved targets outside `/mnt`, which
+the child covers with a private tmpfs. The builder checks these paths
+before setup. Aliases to supported directories work.
+
+The builder first tries private mounts in a child process. If the host
+refuses them, the builder warns once and remembers the refusal for the
+life of the process. Jobs then use host paths and share less of the C++
+cache. Other trial errors stop the step and leave the next job free to
+try again. After a successful trial, a failure setting up a step's mounts
+stops that step before the recipe runs.
 
 The supervisor keeps the real paths for grants, collection and cleanup.
 It translates the names in logs and parsed failures back to those paths.
-The cache key includes the selected SDK tag and commit on Linux. Precompiled
+On Linux the cache key includes the selected SDK tag and commit. Native
+jobs also key on each installed SDK directory's guest name and resolved
+host path, so changing a target invalidates reuse across jobs. Precompiled
 headers retain their existing bypass. Foreground checkouts and macOS keep
 their host paths.
 
