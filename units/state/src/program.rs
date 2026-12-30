@@ -1,6 +1,6 @@
 //! The program: the service with `serve`, else one command of `command.rs`.
-use crate::redact::single_line;
-use anyhow::Result;
+use crate::{Projector, Shown, redact::single_line};
+use anyhow::{Context, Result};
 use hgl_ai_kit::{
     Check, UtcClock,
     command::{Command, Ctx, Done, Usage, WithValue, hub},
@@ -19,6 +19,23 @@ struct Settings {
     hub: HubSettings,
 }
 
+/// What the service alone reads. A command takes [`Settings`], so a bad value here
+/// stops none.
+#[derive(serde::Deserialize)]
+struct Served {
+    hub: HubSettings,
+    usual_durations: Option<i64>,
+}
+impl Served {
+    fn load(ctx: &Ctx) -> Result<(HubSettings, Shown)> {
+        settings::load_from::<Self>(&ctx.host_file()?, "state")?.checked()
+    }
+    fn checked(self) -> Result<(HubSettings, Shown)> {
+        let shown = self.usual_durations.map(Shown::new).transpose();
+        Ok((self.hub, shown.context("[state]")?.unwrap_or_default()))
+    }
+}
+
 pub struct Program;
 
 impl Command for Program {
@@ -32,7 +49,14 @@ impl Command for Program {
         let mut checks = Vec::with_capacity(3);
         match load_hub_settings(ctx) {
             Ok(hub) => {
-                checks.push(Check::ok("settings", "[state.hub] loaded"));
+                checks.push(match Served::load(ctx) {
+                    Ok(_) => Check::ok("settings", "[state.hub] loaded"),
+                    Err(error) => Check::fail(
+                        "settings",
+                        single_line(&format!("{error:#}"), 256),
+                        "correct usual_durations in [state] of the host file, or take it out",
+                    ),
+                });
                 checks.push(check_credential(&hub));
             }
             Err(error) => {
@@ -72,10 +96,12 @@ impl Command for Program {
             .block_on(async {
                 // The service connects as itself, never by a turn's relay.
                 if ctx.args.is_empty() || ctx.args == ["serve"] {
-                    let cfg = settings()?;
+                    let (cfg, shown) = Served::load(ctx)?;
                     let clock = Arc::new(UtcClock);
                     let hub = NatsHub::connect(&cfg.url, &cfg.credential_path()?, clock).await?;
-                    crate::start(Arc::new(hub)).await?.join().await?;
+                    let projector = Projector::default().showing(shown);
+                    let running = crate::start_with(Arc::new(hub), projector).await?;
+                    running.join().await?;
                     return Ok(Done::new(Value::Null, ""));
                 }
                 // In a control seat's turn there may be no host file: it is read only
@@ -243,6 +269,32 @@ mod tests {
             let check = check_schemas(bad);
             assert_eq!(check.level, Level::Fail, "{bad}: {check:?}");
             assert!(check.fix.is_some(), "{bad}: {check:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_service_reads_usual_durations() {
+        let table = |line: &str| {
+            format!("[state]\n{line}\n[state.hub]\nurl = \"hub\"\ncredential = \"key\"\n")
+        };
+        let path = std::path::Path::new("host.toml");
+        let served = |line: &str| {
+            let read = settings::parse_at::<Served>(&table(line), path, "state");
+            read.map_err(anyhow::Error::from)
+                .and_then(Served::checked)
+                .map(|(_, shown)| shown)
+        };
+        assert_eq!(served("").unwrap(), Shown::default());
+        assert_eq!(
+            served("usual_durations = 7").unwrap(),
+            Shown::new(7).unwrap()
+        );
+        for bad in ["0", "-3", "201", "1.5", "\"many\"", "[]"] {
+            let line = format!("usual_durations = {bad}");
+            let why = format!("{:#}", served(&line).unwrap_err());
+            assert!(why.contains("usual_durations"), "{bad}: {why}");
+            let command = settings::parse_at::<Settings>(&table(&line), path, "state");
+            assert_eq!(command.unwrap().hub.url, "hub", "{bad}");
         }
     }
 

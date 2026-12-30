@@ -31,6 +31,7 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::Mutex;
+pub use usual::Shown;
 
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
@@ -1108,8 +1109,12 @@ impl Picture {
         Ok(true)
     }
     // After a live event, and once at the end of a replay.
-    fn publish_summaries(&mut self) -> Result<()> {
-        let usual = self.usual.documents().into_iter().map(|d| ("usual", d));
+    fn publish_summaries(&mut self, shown: Shown) -> Result<()> {
+        let usual = self
+            .usual
+            .documents(shown)
+            .into_iter()
+            .map(|d| ("usual", d));
         let days = self.days.documents().into_iter().map(|d| ("day", d));
         for (kind, (key, doc)) in usual.chain(days) {
             ensure!(
@@ -1119,6 +1124,29 @@ impl Picture {
             self.publish(key, doc);
         }
         Ok(())
+    }
+    // Those that `docs` has. It must not get one more: a late link reads
+    // everything where a document is in the later picture alone.
+    fn show_usual_again(&mut self, shown: Shown) {
+        for (key, doc) in self.usual.all(shown) {
+            if self.docs.contains_key(&key) {
+                self.publish(key, doc);
+            }
+        }
+    }
+    // Have the next `publish` compare every usual document with the stored one,
+    // which can be of another `usual_durations`. Gives the keys that `docs` had
+    // not, for the caller to take out again.
+    fn compare_usual(&mut self, shown: Shown) -> Vec<String> {
+        let mut added = Vec::new();
+        for (key, doc) in self.usual.all(shown) {
+            self.dirty.insert(key.clone());
+            if !self.docs.contains_key(&key) {
+                self.docs.insert(key.clone(), Arc::new(doc));
+                added.push(key);
+            }
+        }
+        added
     }
 }
 
@@ -1451,7 +1479,7 @@ async fn replay(
         .values()
         .max_by_key(|v| v["place"].as_u64())
         .cloned();
-    picture.publish_summaries()?;
+    picture.publish_summaries(reading.shown)?;
     if before.is_none() {
         repair_partial(hub, picture, &excluded, reading).await?;
     }
@@ -1670,11 +1698,23 @@ impl Projector {
         }))
     }
 
+    /// Show the last `durations` of each step in `doc.state.usual`, in place of
+    /// the usual number. For one that has not started.
+    pub fn showing(mut self, durations: Shown) -> Self {
+        let inner = Arc::get_mut(&mut self.0).expect("a projector that has not started");
+        inner.reading.shown = durations;
+        self
+    }
+
     async fn load(&self, hub: &dyn Hub) -> Result<()> {
         let mut slot = self.0.slot.lock().await;
         let reading = &self.0.reading;
         let mut picture = restore(hub, None, None, reading).await?;
+        let added = picture.compare_usual(reading.shown);
         publish(hub, &mut picture, reading).await?;
+        for key in added {
+            picture.docs.remove(&key);
+        }
         picture.resave |= picture.through > picture.saved_through;
         self.save(hub, &mut picture).await;
         *slot = Some(picture);
@@ -1846,7 +1886,7 @@ impl Projector {
                     "NOTE evidence changed after validation"
                 );
                 p.entries += 1;
-                p.publish_summaries()?;
+                p.publish_summaries(reading.shown)?;
                 Some(p)
             }
             Some(p) if appends(&p) && msg.place.seq > p.through && disposition(msg).is_none() => {
