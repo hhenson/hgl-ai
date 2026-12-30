@@ -1,6 +1,5 @@
 //! Keep immutable EVT positions and delivery identities in private state.
 //! Only retained originals can supply evidence and are read from the leader.
-mod visit;
 use super::*;
 use crate::receiver::facts::Database;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -214,7 +213,7 @@ pub(super) fn current(
     places: &[u64],
     required: Option<&Value>,
 ) -> Result<()> {
-    use visit::{Change, Transition, Visit};
+    use hgl_ai_kit::landing::{Change, Transition, Visit};
     let mut latest = None;
     let mut order = Visit::default();
     let mut anchored = required.is_none();
