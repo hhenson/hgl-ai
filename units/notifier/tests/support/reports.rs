@@ -6,6 +6,45 @@ use hgl_ai_notifier::{gate_speed, report, schema};
 
 const SPEED: &str = "doc.notifier.gate-speed";
 
+#[tokio::test]
+async fn report_replay_recognizes_set_aside_reader_stalls() {
+    let fleet = Fleet::new(&[]).await;
+    fleet.start().await.stop().await;
+    for (id, name, version) in [
+        ("reader-full", "reader-stopped", 4),
+        ("reader-minimal", "reader-stopped-minimal", 4),
+        ("reader-wrong-version", "reader-stopped", 2),
+    ] {
+        let path = format!("watcher/evt.watcher.stall.v4.examples/ok/{name}.json");
+        let mut event: Value = serde_json::from_str(&CONTRACTS[&path]).unwrap();
+        event["env"]["id"] = json!(id);
+        event["env"]["v"] = json!(version);
+        fleet.bus.inject(
+            "evt.watcher.stall",
+            serde_json::to_vec(&event).unwrap(),
+        );
+        fleet
+            .overridden("watcher", &format!("skip-{id}"), "skip", id, false)
+            .await;
+    }
+    let next = report::post(&fleet.notifier(), "seat-a", "Reader stalls.")
+        .await
+        .unwrap();
+    let aside: Vec<_> = next
+        .aside
+        .iter()
+        .map(|a| (a.id.as_str(), a.kind.as_str()))
+        .collect();
+    assert_eq!(
+        aside,
+        [
+            ("reader-full", "evt.watcher.stall"),
+            ("reader-minimal", "evt.watcher.stall"),
+            ("reader-wrong-version", "unknown"),
+        ]
+    );
+}
+
 impl Fleet {
     /// With a gate-speed report of `demo`, at `minutes` after the clock's start.
     async fn timed(minutes: i64) -> Self {

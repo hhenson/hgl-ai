@@ -1,4 +1,4 @@
-//! Stalls (`evt.watcher.stall.v2`) and tick re-notification (`evt.scheduler.tick.v1`),
+//! Stalls (`evt.watcher.stall`) and tick re-notification (`evt.scheduler.tick.v1`),
 //! on the hub in memory with scripted time (no sleeps).
 
 use super::*;
@@ -128,6 +128,52 @@ impl Fleet {
             Some(doc) => state.doc_update(name, value, doc.revision).await.unwrap(),
             None => state.doc_create(name, value).await.unwrap(),
         };
+    }
+}
+
+#[tokio::test]
+async fn reader_stopped_examples_name_the_wait_and_group_replays() {
+    for name in ["reader-stopped", "reader-stopped-minimal"] {
+        let path = format!("watcher/evt.watcher.stall.v4.examples/ok/{name}.json");
+        let mut event: Value = serde_json::from_str(&CONTRACTS[&path]).unwrap();
+        let fleet = Fleet::new(&[]).await;
+        let mut up = fleet.start().await;
+        let original = stall::key(&event["body"]);
+
+        for (field, value) in [
+            ("reader", json!("state~other")),
+            ("since", json!("20261228T222300Z")),
+        ] {
+            let mut other = event["body"].clone();
+            other[field] = value;
+            assert_ne!(stall::key(&other), original);
+        }
+
+        for (id, waiting, makes_item) in [
+            ("reader-wait", 12, true),
+            ("reader-wait-replay", 13, false),
+        ] {
+            event["env"]["id"] = json!(id);
+            event["body"]["waiting"] = json!(waiting);
+            assert_eq!(stall::key(&event["body"]), original);
+            let place = fleet.inject_stall(&event);
+            let status = up
+                .running
+                .wait(|s| s.handled.iter().any(|(at, ..)| *at == place))
+                .await;
+            let (_, _, outcome) = status.handled.iter().find(|(at, ..)| *at == place).unwrap();
+            assert_eq!(*outcome, Handled::Done, "{name}");
+            let item = fleet.item(id).await;
+            if makes_item {
+                assert_eq!(
+                    item.unwrap()["title"],
+                    "stall: State reader stopped (12 waiting) since 20261228T222200Z"
+                );
+            } else {
+                assert!(item.is_none(), "{name}");
+            }
+        }
+        up.stop().await;
     }
 }
 

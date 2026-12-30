@@ -22,7 +22,7 @@ use serde_json::{Value, to_value};
 use crate::{
     gate_speed,
     item::{Asked, QUESTION, shown},
-    redact, schema,
+    redact, schema, stall,
     service::{ANSWER, OVERRIDES, contract, is_override},
 };
 
@@ -267,9 +267,7 @@ async fn window(hub: &dyn Hub, prior: &Report, tail: &Place) -> hub::Result<Wind
         at = place.clone();
         if let EventStep::Event(m) = step {
             // An event can be stored twice under its id.
-            let known = contract(&m.env.kind)
-                .is_some_and(|(id, v)| m.env.v == v && schema::accepts(&id, &m.body));
-            if known && seen.insert(m.env.id.clone()) {
+            if accepts_event(&m) && seen.insert(m.env.id.clone()) {
                 window.take(&m);
             }
         }
@@ -277,12 +275,19 @@ async fn window(hub: &dyn Hub, prior: &Report, tail: &Place) -> hub::Result<Wind
     for aside in &mut window.aside {
         // The hub refuses this unit what it does not consume, and each note.
         match hub.fetch(&aside.id).await {
-            Ok(Some(m)) => aside.kind = m.env.kind,
+            Ok(Some(m)) if m.env.kind != stall::KIND || accepts_event(&m) => {
+                aside.kind = m.env.kind;
+            }
             Err(e @ HubError::Unreachable { .. }) => return Err(e),
-            Ok(None) | Err(_) => {}
+            Ok(_) | Err(_) => {}
         }
     }
     Ok(window)
+}
+
+fn accepts_event(m: &Message) -> bool {
+    contract(&m.env.kind, m.env.v)
+        .is_some_and(|(id, v)| m.env.v == v && schema::accepts(&id, &m.body))
 }
 
 /// Keep the newest `most` of `list`. How many went.

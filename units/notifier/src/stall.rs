@@ -1,4 +1,4 @@
-//! Stalls (`evt.watcher.stall.v2`) and their re-notification on later `watch` ticks
+//! Stalls (`evt.watcher.stall`) and their re-notification on later `watch` ticks
 //! (`evt.scheduler.tick.v1`): initial urgent push, deduplication, doubling repeat wait,
 //! current-state verification via `doc.state.*`, and clearing once resolved.
 
@@ -1322,7 +1322,7 @@ fn seat_parts_display(v: &Value) -> String {
 
 /// Canonical deduplication key for an `evt.watcher.stall` body, naming the stalled thing
 /// rather than moving counters or event ids. Includes `since` for `ready_stalled` and
-/// `not_run_wait` build/run so a fresh wait after resolution/retry alerts immediately;
+/// `reader_stopped` and `not_run_wait` build/run so a fresh wait alerts immediately;
 /// gate stalls key by `(repo, pr, head, main)` and track `named_ids`.
 pub fn key(b: &Value) -> String {
     let raw = match text(b, "kind") {
@@ -1374,6 +1374,18 @@ pub fn key(b: &Value) -> String {
         "unread_inbox" => format!("unread_inbox:{}", text(b, "seat")),
         "schedule_missed" => format!("schedule_missed:{}", text(b, "schedule")),
         "scheduler_stale" => "scheduler_stale".into(),
+        "reader_stopped" => {
+            let wait = [
+                text(b, "service"),
+                text(b, "stream"),
+                text(b, "reader"),
+                text(b, "since"),
+            ];
+            format!(
+                "reader_stopped:{}",
+                serde_json::to_string(&wait).expect("reader wait fields are strings")
+            )
+        }
         "restart_hold" => format!("restart_hold:{}:{}", text(b, "host"), num(b, "hold")),
         "reboot_pending" => format!("reboot_pending:{}", text(b, "host")),
         "not_run_wait" => match text(b, "target") {
@@ -1439,6 +1451,17 @@ pub fn title(on: &str, b: &Value, repeat: bool) -> String {
 
 fn detail(on: &str, b: &Value) -> String {
     match text(b, "kind") {
+        "reader_stopped" => {
+            let mut service = text(b, "service").to_owned();
+            if let Some(initial) = service.get_mut(..1) {
+                initial.make_ascii_uppercase();
+            }
+            format!(
+                "{service} reader stopped ({} waiting) since {}",
+                num(b, "waiting"),
+                text(b, "since")
+            )
+        }
         "nightly" => {
             let mut s = format!(
                 "nightly {} {} {}",
