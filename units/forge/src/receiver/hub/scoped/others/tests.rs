@@ -418,7 +418,7 @@ impl Events for Busy {
         let wire = match &self.race {
             Some((at, wire)) if *at == seq => wire.clone(),
             _ => {
-                if seq % 2 == 0 {
+                if seq.is_multiple_of(2) {
                     example!("builder/evt.builder.built.v2.examples/ok/release-pass-unit")
                 } else {
                     about(examples().remove(0), seq)
