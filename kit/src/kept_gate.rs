@@ -9,7 +9,8 @@ pub fn trigger_selected(on: Option<&[String]>, trigger: &str) -> bool {
 
 /// The gate's skip reason. A pull-request gate also accepts train steps.
 pub fn trigger_skip(on: Option<&[String]>, trigger: &str) -> Option<&'static str> {
-    if trigger_selected(on, trigger) || (trigger == "pull-request" && trigger_selected(on, "train")) {
+    if trigger_selected(on, trigger) || (trigger == "pull-request" && trigger_selected(on, "train"))
+    {
         return None;
     }
     let on = on?;
