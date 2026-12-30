@@ -1078,38 +1078,6 @@ pub struct Out {
     pub stderr: String,
 }
 
-/// Held while git works on a shared clone; released when dropped.
-pub(crate) type CloneGuard = Box<dyn std::any::Any + Send>;
-
-/// File and git operations on an executor's host, for [`checkout`] and [`remove_job`].
-pub(crate) trait HostOps: Executor {
-    /// The directory of the shared clones under `root`.
-    fn clones_dir(&self, root: &str) -> String {
-        format!("{root}/clones")
-    }
-    /// The directory of the job directories under `root`.
-    fn jobs_dir(&self, root: &str) -> String {
-        format!("{root}/jobs")
-    }
-    /// Exclusive use of the shared clone `clone` (its config, refs and worktrees) for a
-    /// checkout or a removal.
-    fn lock_clone(&self, clone: &str) -> Result<CloneGuard, HostError>;
-    /// [`Self::lock_clone`] without waiting: `None` while another holds it.
-    fn try_lock_clone(&self, clone: &str) -> Result<Option<CloneGuard>, HostError>;
-    fn exists(&self, path: &str) -> Result<bool, HostError>;
-    /// `path` is a directory itself, not a link to one.
-    fn is_dir(&self, path: &str) -> Result<bool, HostError>;
-    fn mkdirs(&self, path: &str) -> Result<(), HostError>;
-    fn remove(&self, path: &str) -> Result<(), HostError>;
-    /// Check a worktree job's host-local `source` and return what git is handed to read the
-    /// commit object from. Only a local executor has one.
-    fn worktree_source(&self, _source: &str) -> Result<String, HostError> {
-        Err(HostError::Failed(
-            "a worktree build reads a host-local source; this executor has none".into(),
-        ))
-    }
-}
-
 /// Only the objects and a pinned branch enter the workspace. In particular, Git
 /// configuration, templates, fetch diagnostics and the remote URL stay private to
 /// the checkout transport. The mirror is new for each run and cleaned with its scratch.
@@ -1168,11 +1136,7 @@ pub fn job_dir(root: &str, id: &str) -> String {
 
 /// Require Git to report the commit it resolved. An empty successful exit is
 /// insufficient to establish that a remote fetch or worktree has the object.
-fn resolve_commit(
-    h: &(impl Executor + ?Sized),
-    cwd: &str,
-    rev: &str,
-) -> Result<Option<String>, HostError> {
+fn resolve_commit(h: &local::Local, cwd: &str, rev: &str) -> Result<Option<String>, HostError> {
     let out = h.git(
         cwd,
         &[
@@ -1187,7 +1151,7 @@ fn resolve_commit(
     Ok((out.ok && crate::check_head(sha).is_ok()).then(|| sha.to_owned()))
 }
 
-fn resolve_origin_base(h: &dyn HostOps, clone: &str, base: &str) -> Result<String, Prep> {
+fn resolve_origin_base(h: &local::Local, clone: &str, base: &str) -> Result<String, Prep> {
     if let Some(sha) = resolve_commit(h, clone, &format!("refs/remotes/origin/{base}"))? {
         return Ok(sha);
     }
@@ -1198,12 +1162,7 @@ fn resolve_origin_base(h: &dyn HostOps, clone: &str, base: &str) -> Result<Strin
     })
 }
 
-fn fetch_checkout(
-    h: &(impl HostOps + ?Sized),
-    clone: &str,
-    repo: &str,
-    args: &[&str],
-) -> Result<(), Prep> {
+fn fetch_checkout(h: &local::Local, clone: &str, repo: &str, args: &[&str]) -> Result<(), Prep> {
     let out = h.git(clone, args)?;
     if out.ok {
         return Ok(());
@@ -1224,7 +1183,7 @@ fn fetch_checkout(
 }
 
 /// Fetch through the host's configured Git transport, including PR and train pins.
-fn fetch_origin(h: &(impl HostOps + ?Sized), clone: &str, c: &Checkout) -> Result<(), Prep> {
+fn fetch_origin(h: &local::Local, clone: &str, c: &Checkout) -> Result<(), Prep> {
     let origin = h.git(clone, &["remote", "get-url", "origin"])?;
     let set = if origin.ok && origin.stdout.trim() == c.url {
         Out {
@@ -1275,7 +1234,7 @@ fn fetch_origin(h: &(impl HostOps + ?Sized), clone: &str, c: &Checkout) -> Resul
 
 /// Reconstruct the coordinator's clean merges using only commits from origin.
 fn project_base(
-    h: &dyn HostOps,
+    h: &local::Local,
     clone: &str,
     parts: &[String],
     expected: &str,
@@ -1318,12 +1277,12 @@ fn project_base(
 /// Check out `c` under `root`: a bare clone per repository (`clones/<repo>`, fetched),
 /// and `jobs/<id>/src` (or the slot's `src`) a detached worktree at `head`, or at `base`
 /// with `head` merged.
-pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Workspace, Prep> {
-    let clone = format!("{}/{}", h.clones_dir(root), c.repo);
+pub(crate) fn checkout(h: &local::Local, root: &str, c: &Checkout) -> Result<Workspace, Prep> {
+    let clone = format!("{}/{}", h.clones_dir().display(), c.repo);
     let job = match &c.slot {
         Some(slot) => slot.clone(),
         None if c.shell => format!("{root}/shells/{}", c.id),
-        None => format!("{}/{}", h.jobs_dir(root), c.id),
+        None => format!("{}/{}", h.jobs_dir().display(), c.id),
     };
     let src = format!("{job}/src");
     // One checkout or removal at a time on the shared clone: git locks its config and
@@ -1452,7 +1411,7 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
     Ok(ws)
 }
 
-fn prepare_submodules(h: &(impl HostOps + ?Sized), ws: &Workspace) -> Result<(), Prep> {
+fn prepare_submodules(h: &local::Local, ws: &Workspace) -> Result<(), Prep> {
     if h.exists(&format!("{}/.gitmodules", ws.src))? {
         let s = h.git(
             &ws.src,
@@ -1469,20 +1428,15 @@ fn prepare_submodules(h: &(impl HostOps + ?Sized), ws: &Workspace) -> Result<(),
 }
 
 /// Fetch the worktree job's commit object `head` into the shared `clone` from the host-local
-/// `source` (a git directory or a bundle, checked by [`HostOps::worktree_source`]). Git only
+/// `source` (a git directory or a bundle, checked by [`local::worktree_source`]). Git only
 /// reads the source: it writes no ref, no `FETCH_HEAD` and nothing in the requester's
 /// worktree, index or branches, and takes no option from the path (it follows `--`). Only
 /// the `file` transport is allowed, so no path is read as a remote or a helper. A builder of
 /// another OS user needs only read access to the source, a git directory or a bundle: the
 /// fetch runs `upload-pack`, which does not apply the ownership check of `safe.directory`
 /// (tested with a simulated foreign owner).
-fn fetch_worktree(
-    h: &(impl HostOps + ?Sized),
-    clone: &str,
-    source: &str,
-    head: &str,
-) -> Result<(), Prep> {
-    let path = h.worktree_source(source)?;
+fn fetch_worktree(h: &local::Local, clone: &str, source: &str, head: &str) -> Result<(), Prep> {
+    let path = local::worktree_source(source).map_err(HostError::Failed)?;
     let o = h.git(
         clone,
         &[
@@ -1524,7 +1478,7 @@ fn fetch_worktree(
 /// `.git` a step left in a tracked directory, which a later commit can make a
 /// submodule.
 fn update_in_place(
-    h: &dyn HostOps,
+    h: &local::Local,
     clone: &str,
     src: &str,
     next: &[&str],
@@ -1562,7 +1516,7 @@ fn update_in_place(
 }
 
 /// Remove a job's worktree and directory; of a slot, only its `build` and `tmp`.
-pub(crate) fn remove_job(h: &dyn HostOps, ws: &Workspace) -> Result<(), HostError> {
+pub(crate) fn remove_job(h: &local::Local, ws: &Workspace) -> Result<(), HostError> {
     let _guard = match &ws.clone {
         Some(c) => Some(h.lock_clone(c)?),
         None => None,
@@ -1571,7 +1525,7 @@ pub(crate) fn remove_job(h: &dyn HostOps, ws: &Workspace) -> Result<(), HostErro
 }
 
 /// [`remove_job`] with the clone already locked (inside [`checkout`]).
-fn remove_job_locked(h: &dyn HostOps, ws: &Workspace) -> Result<(), HostError> {
+fn remove_job_locked(h: &local::Local, ws: &Workspace) -> Result<(), HostError> {
     let Some(job) = &ws.job else { return Ok(()) };
     if ws.slot {
         // A tree-owned checkout has per-build scratch and keeps its warm
