@@ -59,64 +59,25 @@ fn task_from_parts(parts: &Value) -> Option<Value> {
     }
 }
 
-fn matches_flow_condition(patterns: &Value, value: &str) -> bool {
-    patterns.as_array().is_some_and(|patterns| {
-        patterns
-            .iter()
-            .filter_map(Value::as_str)
-            .any(|pattern| hgl_ai_kit::glob(pattern, value))
-    })
-}
-
-fn has_flow_row(rows: &[Value], task: &Value, repo: &str) -> bool {
-    for row in rows {
-        let when = &row["when"];
-        if when
-            .get("repo")
-            .is_some_and(|patterns| !matches_flow_condition(patterns, repo))
-        {
-            continue;
+fn review_since(pr: &Value, task: &Value, head: &str, in_flight: bool) -> Option<DateTime<Utc>> {
+    if let Some(waits) = task["open_waits"].as_array() {
+        if waits.iter().any(|wait| wait["on"] == "gate") {
+            return None;
         }
-        if let Some(patterns) = when.get("labels") {
-            let Some(labels) = task["labels"].as_array() else {
-                return false;
-            };
-            if !labels
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|label| matches_flow_condition(patterns, label))
-            {
-                continue;
-            }
-        }
-        // An applicable row with facts we cannot establish can mask a later row.
-        return when.as_object().is_none_or(|conditions| {
-            conditions
-                .keys()
-                .all(|key| matches!(key.as_str(), "repo" | "labels"))
-        });
+        return waits.iter().find(|wait| wait["on"] == "review")?["since"]
+            .as_str()
+            .and_then(parse_stamp);
     }
-    false
-}
-
-fn has_landing_rules(
-    rules: &Rules,
-    task: &Value,
-    repo: &str,
-    issue: u64,
-    head: &str,
-    now: DateTime<Utc>,
-) -> bool {
-    has_flow_row(&rules.flow, task, repo)
-        || rules.waivers.values().any(|waiver| {
-            waiver["repo"] == repo
-                && waiver["issue"].as_u64() == Some(issue)
-                && waiver["head"] == head
-                && waiver["until"]
-                    .as_str()
-                    .and_then(parse_stamp)
-                    .is_some_and(|until| now < until)
-        })
+    for wait in [&pr["waits"], &task["waits"]] {
+        if wait["on"] == "review" {
+            return wait["since"].as_str().and_then(parse_stamp);
+        }
+    }
+    let ready = &pr["unread_ready"];
+    if !in_flight && ready["head"] == head {
+        return ready["at"].as_str().and_then(parse_stamp);
+    }
+    None
 }
 
 fn landing_wait_reason(pr: &Value, task: &Value) -> Option<&'static str> {
@@ -195,62 +156,48 @@ pub fn check_ready_stalled(
             .copied()
             .filter(|task| issue.is_none() || task["issue"].as_u64() == issue)
             .unwrap_or(&Value::Null);
-        let issue = issue.or_else(|| task["issue"].as_u64()).unwrap_or(number);
-        let reason = has_landing_rules(rules, task, repo, issue, head, now)
-            .then(|| landing_wait_reason(pr, task))
-            .flatten();
+        let reason = landing_wait_reason(pr, task);
+        let operator_limit = limits
+            .operator_silent
+            .map(|limit| ("operator_silent", limit));
+        let landing_limit = if let Some(review) = rules.lander.review_wait(repo)
+            && reason.is_some()
+            && Some(review) > limits.operator_silent
+        {
+            Some(("review_wait", review))
+        } else {
+            operator_limit
+        };
         let review_limit = if reason.is_some() {
-            Some(("review_wait", rules.lander.review_wait(repo)))
+            landing_limit
         } else {
             limits.ready_stalled.map(|limit| ("ready_stalled", limit))
         };
-        // Review wait: `waits.on == "review"`, or `unread_ready` at the current head.
-        if let Some((name, limit)) = review_limit {
-            let review_since = if waits_on == Some("review") {
-                pr["waits"]["since"].as_str().and_then(parse_stamp)
-            } else {
-                None
-            }
-            .or_else(|| {
-                // A Ready can predate a review wait in the lander's queue.
-                let ur = pr.get("unread_ready").filter(|_| reason.is_none())?;
-                (ur["head"].as_str() == Some(head))
-                    .then(|| ur["at"].as_str().and_then(parse_stamp))
-                    .flatten()
+        if let Some((name, limit)) = review_limit
+            && let Some(since) = review_since(pr, task, head, reason.is_some())
+            && now - since >= limit
+        {
+            let stamp = utc_stamp(since);
+            let body = json!({
+                "kind": "ready_stalled",
+                "repo": repo,
+                "pr": number,
+                "head": head,
+                "since": stamp,
+                "limit": limit_secs(name, limit),
             });
-            if let Some(since) = review_since
-                && now - since >= limit
-            {
-                let stamp = utc_stamp(since);
-                let body = json!({
-                    "kind": "ready_stalled",
-                    "repo": repo,
-                    "pr": number,
-                    "head": head,
-                    "since": stamp,
-                    "limit": limit_secs(name, limit),
-                });
-                let summary = format!(
-                    "PR {repo}#{number} at {} waiting on review since {stamp}",
-                    &head[..8]
-                );
-                stalls.push(Stall::simple(
-                    format!("ready-stalled:{repo}#{number}:{head}:review"),
-                    about.clone(),
-                    body,
-                    summary,
-                ));
-            }
+            let summary = format!(
+                "PR {repo}#{number} at {} waiting on review since {stamp}",
+                &head[..8]
+            );
+            stalls.push(Stall::simple(
+                format!("ready-stalled:{repo}#{number}:{head}:review"),
+                about.clone(),
+                body,
+                summary,
+            ));
         }
-        // There is no dedicated landing limit. While work is in flight, use
-        // the longer of the operator wait and the hard limit on a turn.
-        let landing_limit = match (reason, limits.operator_silent, limits.turn_timeout) {
-            (Some(_), operator, Some(turn)) if Some(turn) > operator => {
-                Some(("turn_timeout", turn))
-            }
-            (_, operator, _) => operator.map(|limit| ("operator_silent", limit)),
-        };
-        if (waits_on == Some("landing") || (waits_on == Some("gate") && reason.is_some()))
+        if matches!(waits_on, Some("landing" | "gate"))
             && let Some((name, limit)) = landing_limit
             && let Some(since) = pr["waits"]["since"].as_str().and_then(parse_stamp)
             && now - since >= limit

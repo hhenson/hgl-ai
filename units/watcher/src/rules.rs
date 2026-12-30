@@ -24,10 +24,6 @@ pub struct Rules {
     #[serde(default)]
     pub lander: LanderRules,
     #[serde(default)]
-    pub flow: Vec<Value>,
-    #[serde(default)]
-    pub waivers: BTreeMap<String, Value>,
-    #[serde(default)]
     pub fleet: FleetRules,
     #[serde(default)]
     pub dispatch_hold: Holds,
@@ -150,10 +146,10 @@ pub struct LanderRules {
 }
 
 impl LanderRules {
-    pub fn review_wait(&self, repo: &str) -> TimeDelta {
-        let minutes = self.review_wait.get(repo).copied().unwrap_or(20);
+    pub fn review_wait(&self, repo: &str) -> Option<TimeDelta> {
+        let minutes = *self.review_wait.get(repo)?;
         let minutes = i64::try_from(minutes).unwrap_or(i64::MAX);
-        TimeDelta::try_minutes(minutes).unwrap_or(TimeDelta::MAX)
+        Some(TimeDelta::try_minutes(minutes).unwrap_or(TimeDelta::MAX))
     }
 }
 
