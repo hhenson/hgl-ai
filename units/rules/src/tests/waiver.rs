@@ -127,7 +127,12 @@ async fn no_waivers_or_flow_keeps_an_ordinary_edit_and_show() {
 
 #[tokio::test]
 async fn head_cleanup_works_on_either_side_of_state_folding() {
-    for (state_first, stale_link) in [(false, false), (true, false), (true, true)] {
+    for (state_first, stale_link, legacy) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
         let (hub, clock) = MemoryHub::scripted();
         let ctx = context(&hub);
         let state = hub.connect("state");
@@ -150,11 +155,7 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
             .as_str()
             .unwrap()
             .to_owned();
-        let older_head = if stale_link {
-            "a".repeat(40)
-        } else {
-            waived_head.clone()
-        };
+        let older_head = waived_head.clone();
         let older = forge
             .publish(push("older", 1, 12, older_head.clone()))
             .await
@@ -171,7 +172,17 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
         };
         clock.advance(Duration::seconds(2));
         ctx.hub.doc_create(RULES, stored()).await.unwrap();
-        assert_eq!(Rules.handle(&ctx, &older).await, Handled::Done);
+        if legacy {
+            ctx.hub
+                .doc_create(
+                    "doc.rules.waiver-push.demo.12",
+                    json!({"push":1,"head":older_head,"at":"20261229T115959Z"}),
+                )
+                .await
+                .unwrap();
+        } else {
+            assert_eq!(Rules.handle(&ctx, &older).await, Handled::Done);
+        }
         if let Some(replacement) = replacement {
             assert_eq!(Rules.handle(&ctx, &replacement).await, Handled::Done);
         }
@@ -191,8 +202,8 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
         let newer = forge.read_at(&newer.place).await.unwrap().unwrap();
         assert_eq!(Rules.handle(&ctx, &newer).await, Handled::Done);
         if stale_link {
-            // PR 12 never carried the waived head. Its push cannot end the
-            // waiver while the task's link to the replacement PR is delayed.
+            // Both PRs carried the waived head. The old task link is
+            // insufficient to attribute the subsequent push to this waiver.
             ok(&ctx, &set("next", "tasks_in_hand", json!(4))).await;
             assert_eq!(current(&ctx).await["waivers"], stored()["waivers"]);
         } else if state_first {

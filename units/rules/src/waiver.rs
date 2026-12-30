@@ -98,8 +98,27 @@ fn push_key(token: &str, pr: u64) -> String {
     format!("doc.rules.waiver-push.{token}.{pr}")
 }
 
-fn head_key(token: &str, pr: u64, head: &str) -> String {
-    format!("doc.rules.waiver-head.{token}.{pr}.{head}")
+fn head_key(token: &str, head: &str) -> String {
+    format!("doc.rules.waiver-head-link.{token}.{head}")
+}
+
+async fn remember_head(h: &dyn Hub, token: &str, pr: u64, head: &str, at: &str) -> Result<()> {
+    let key = head_key(token, head);
+    for _ in 0..ATTEMPTS {
+        let old = h.doc_get(&key).await?;
+        let value = match old.as_ref().map(|doc| &doc.value) {
+            Some(value) if value["ambiguous"] == true => return Ok(()),
+            Some(value) if value["pr"] != pr => json!({"ambiguous":true}),
+            Some(value) if value["at"].as_str().is_some_and(|first| first <= at) => {
+                return Ok(());
+            }
+            _ => json!({"pr":pr,"at":at}),
+        };
+        if store::cas(h, &key, value, old.as_ref()).await?.is_some() {
+            return Ok(());
+        }
+    }
+    bail!("waiver head link kept changing")
 }
 
 fn push_visits(value: &Value) -> &[Value] {
@@ -127,10 +146,7 @@ pub async fn record_head(h: &dyn Hub, event: &Message) -> Result<()> {
     };
     let token = key_token(repo).map_err(anyhow::Error::msg)?;
     let at = utc_stamp(event.env.time);
-    let seen = head_key(&token, pr, head);
-    if h.doc_get(&seen).await?.is_none() {
-        store::cas(h, &seen, json!({"at":at}), None).await?;
-    }
+    remember_head(h, &token, pr, head, &at).await?;
     let Some(push) = event.body["push"].as_u64().filter(|push| *push > 0) else {
         return Ok(());
     };
@@ -141,6 +157,15 @@ pub async fn record_head(h: &dyn Hub, event: &Message) -> Result<()> {
         // Read both older formats during upgrade.
         let prior = old.as_ref().map(|doc| &doc.value);
         let mut visits = prior.map_or_else(Vec::new, |value| push_visits(value).to_vec());
+        // Migrate older push evidence before a newer push can evict it.
+        for visit in &visits {
+            if let (Some(head), Some(at)) = (
+                visit["head"].as_str().filter(|head| is_head(head)),
+                visit["at"].as_str().filter(|at| parse_stamp(at).is_some()),
+            ) {
+                remember_head(h, &token, pr, head, at).await?;
+            }
+        }
         if visits.iter().any(|visit| visit["push"] == push) {
             return Ok(());
         }
@@ -205,8 +230,9 @@ async fn superseded(h: &dyn Hub, waiver: &Value) -> Result<bool> {
         return Ok(false);
     }
     // A stale task link cannot establish the identity of the waived head.
-    let seen = h.doc_get(&head_key(&token, pr, head)).await?;
+    let seen = h.doc_get(&head_key(&token, head)).await?;
     Ok(seen
+        .filter(|doc| doc.value["pr"] == pr && doc.value["ambiguous"] != true)
         .and_then(|doc| parse_stamp(doc.value["at"].as_str()?))
         .is_some_and(|observed| observed <= at))
 }
