@@ -587,7 +587,7 @@ to inspect the selected release and active revision. With explicit version
 sources, the preview reads every file at the same main commit, checks the
 versions agree, and calculates a candidate from the current version and
 remote tags. Semver supports `--part major|minor|patch` (default `patch`).
-See the [workspace, lockfile and TOML key configuration](../release.toml).
+See the workspace, lockfile and TOML key configuration (`release.toml`, gone with v2).
 
 Execution takes a per-repository hub lease and records the version, base,
 configuration revision, PR head and publication progress under

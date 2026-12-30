@@ -6,7 +6,6 @@ build/
 target/
 /tooling/release-run.local.conf
 /tooling/release-run.log
-!/crates/build/
 
 # Python bytecode from scratch prototypes
 __pycache__/
