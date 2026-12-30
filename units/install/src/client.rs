@@ -8,6 +8,7 @@ pub(crate) mod mac_budget;
 pub(crate) mod mac_host;
 mod pins;
 mod program;
+pub(crate) mod programs;
 pub(crate) mod single_user;
 use crate::{
     files,
@@ -278,16 +279,16 @@ struct Tree {
     #[serde(default)]
     shared_places: bool,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Program {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
     settings: toml::Table,
     /// Changes that the reviewed build holds, where a first start needs them.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     includes: Vec<String>,
     /// Replace the staged program and its settings with these.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     replace: bool,
     manifest: PathBuf,
     path: PathBuf,

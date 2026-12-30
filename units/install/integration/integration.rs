@@ -386,6 +386,50 @@ esac
 }
 
 #[test]
+fn stage_from_the_running_installers_package() {
+    let f = Fixture::new();
+    let root = f.home.join("package");
+    let installer = root.join("units/install/bin/hgl-ai-install");
+    let bridge = root.join("units/bridge/bin/hgl-ai-bridge");
+    for path in [&installer, &bridge] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    fs::copy(fixture_binary(), &installer).unwrap();
+    write(
+        &root.join("units/bridge/unit.toml"),
+        &Archive::unit("bridge"),
+    );
+    write(&bridge, "#!/bin/sh\nexit 0\n");
+    let programs = |args: &[&str]| {
+        Command::new(&installer)
+            .args(["install", "programs"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = programs(&["bridge.one"]);
+    ok(&out);
+    let tables = String::from_utf8(out.stdout).unwrap();
+    let json = programs(&["--json", "bridge.one"]);
+    ok(&json);
+    let result: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(result["messages"][0], tables.trim_end());
+    let bad = programs(&["--json", "bridge.one", "unknown"]);
+    assert_eq!(bad.status.code(), Some(1));
+    let result: Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(result["ok"], false);
+    assert!(result["error"].as_str().unwrap().contains("unknown"));
+
+    let profile = format!(
+        "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n{tables}",
+        f.user,
+        identity("uname", "-n")
+    );
+    ok(&run(&f.home, &["install", "stage"], &profile));
+    assert!(f.base.join("bin/bridge.one").is_file());
+}
+
+#[test]
 fn pinned_no_arg_entrypoints_are_idempotent_and_do_not_enable_any_job() {
     let f = Fixture::new();
     let script = "#!/bin/sh\n[ \"$#\" = 0 ]\n";

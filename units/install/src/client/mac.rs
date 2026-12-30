@@ -614,7 +614,7 @@ pub(super) fn scratch_disk(settings: &toml::Table) -> Result<String> {
 /// The files of a contract tree by their path in it. An installed one is
 /// private. The reviewed digest covers the bytes read here, and only those are
 /// published, so the modes of a source do not matter.
-fn tree(root: &Path, installed: bool) -> Result<BTreeMap<String, Vec<u8>>> {
+pub(super) fn tree(root: &Path, installed: bool) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut files = BTreeMap::new();
     let mut dirs = vec![root.to_owned()];
     while let Some(dir) = dirs.pop() {
@@ -651,7 +651,7 @@ fn tree(root: &Path, installed: bool) -> Result<BTreeMap<String, Vec<u8>>> {
 
 /// The digest of what `find . -type f | LC_ALL=C sort | xargs shasum -a 256`
 /// prints in the tree.
-fn tree_digest(files: &BTreeMap<String, Vec<u8>>) -> String {
+pub(super) fn tree_digest(files: &BTreeMap<String, Vec<u8>>) -> String {
     let lines = files
         .iter()
         .map(|(name, bytes)| format!("{}  ./{name}\n", digest(bytes)));
