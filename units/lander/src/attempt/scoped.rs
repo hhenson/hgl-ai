@@ -46,7 +46,7 @@ pub(super) fn check_names(land: &Value) -> Result<()> {
 }
 
 /// The evidence that v6 and v7 need, each on its own stream. What else a mark
-/// may bind is for the receiver alone, which took each mark that is recovered.
+/// may bind is for the receiver alone, which checks it before the push lands.
 pub(super) fn check(repo: &str, hub: &[Bound], prs: impl Iterator<Item = u64>) -> Result<()> {
     let token = queue::token(repo)?;
     let mut streams = BTreeMap::new();
@@ -72,22 +72,19 @@ pub(super) fn check(repo: &str, hub: &[Bound], prs: impl Iterator<Item = u64>) -
         );
         Ok(())
     };
-    for kind in history::kinds(false, false) {
+    // The designer's read rests on all three of its kinds or on none. The
+    // architect's bar adds the objection alone.
+    let read = ["evt.roles.done", "evt.coordinator.decision"]
+        .iter()
+        .any(|kind| bounds.contains_key(kind));
+    let bar = bounds.contains_key("evt.roles.blocked");
+    for kind in history::kinds(read, bar) {
         need(EVENTS, kind)?;
     }
     need("KV_doc_rules", "$KV.doc_rules.rules")?;
     need("KV_doc_owner", "$KV.doc_owner.thread.>")?;
     for pr in prs {
         need("KV_doc_forge", &format!("$KV.doc_forge.risk.{token}.{pr}"))?;
-    }
-    // The designer's read rests on all three or on none.
-    if ["evt.roles.done", "evt.coordinator.decision"]
-        .iter()
-        .any(|kind| bounds.contains_key(kind))
-    {
-        for kind in history::kinds(true, false) {
-            need(EVENTS, kind)?;
-        }
     }
     // Only an exact key names the work that the gate rests on.
     for (stream, records) in WORK {

@@ -282,6 +282,19 @@ fn a_scoped_mark_without_its_scope_or_a_bound_is_refused() {
             assert!(refused(&bad), "{subject} {value}");
         }
     }
+    // The architect's bar adds the objection without the designer's read.
+    for good in [&single, &units] {
+        let mut barred = good.clone();
+        let rows = barred["land"]["evidence"]["hub"].as_array_mut().unwrap();
+        let mut objection = rows[0].clone();
+        assert_eq!(objection["stream"], "EVT");
+        objection["subject"] = "evt.roles.blocked".into();
+        rows.push(objection);
+        assert!(!refused(&barred));
+        let rows = barred["land"]["evidence"]["hub"].as_array_mut().unwrap();
+        rows.last_mut().unwrap()["stream"] = "OTHER".into();
+        assert!(refused(&barred));
+    }
     // A scope that the typed mark would drop.
     for (field, value) in [("pr", 12), ("issue", 7)] {
         let mut bad = units.clone();
