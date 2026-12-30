@@ -1004,7 +1004,9 @@ proxy are yours to check before the command, which cannot see them (#4030):
   login gives up its earlier key. The hub takes the change by a reload, so no v3 service stops.
 - **Its login is set apart first**, in `/etc/hgl-v3/console-login`, before the handover. From
   then on no agent signs in under it, also while a run was cut off before the service. To give
-  up on that login remove the file, or run the command with another one.
+  up on that login run the command with another one. Without another one, remove the file, and
+  where `/etc/systemd/system/hgl-v3-console.service` names the login as its `User=`, that too
+  once the service is disabled: a stopped service still sets its login apart.
 - **To move it to another hub:** `systemctl disable --now hgl-v3-console`, remove the key's
   file, and run the command for the other hub. The next `install apply` of the hub that it leaves gives
   the console a new key in that hub's login, by a reload. That key asks nothing, as at the
@@ -1158,8 +1160,10 @@ key is this App's: the unit's own proof is #4349.
 - **To take it away:**
   1. As root: `systemctl disable --now hgl-v3-release`. Delete the user `v3-release` on the
      forge, and the App's key on GitHub. The tag rules may stay.
-  2. As root, remove `/etc/hgl-v3/release-key.toml` and `release-login`. While the key is there, doctor has a failed row
-     `release service` and the hub keeps the key.
+  2. As root, remove `/etc/hgl-v3/release-key.toml`. While it is there, doctor has a failed row
+     `release service` and the hub keeps the key. Only where an agent is to have the login
+     later, remove `/etc/hgl-v3/release-login` and
+     `/etc/systemd/system/hgl-v3-release.service` too: each sets the login apart.
   3. Stop and disable the v3 services, since a key goes. Then apply the hub's own profile
      again (`install profile`, `install apply`), which restarts the hub, and start them.
   4. Remove the unit's login with its home, or `release.cred`, `forge.token` and the App's key

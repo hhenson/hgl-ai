@@ -48,6 +48,11 @@ pub struct Tuning {
     pub stall_repeat_min_seconds: u32,
     /// Seconds up to which an active stall's repeat wait doubles.
     pub stall_repeat_max_seconds: u32,
+    /// Minutes that events are gathered, or wait for the deputy, at most, whatever the rules say.
+    pub wake_most_minutes: u32,
+    /// Bytes of a row as JSON that the record of wakes keeps as it is. A longer one is kept as
+    /// its event and a digest.
+    pub wake_row_bytes: u32,
 }
 
 impl Default for Tuning {
@@ -62,6 +67,8 @@ impl Default for Tuning {
             release_headlines: 5,
             stall_repeat_min_seconds: 3600,
             stall_repeat_max_seconds: 28_800,
+            wake_most_minutes: 1440,
+            wake_row_bytes: 1024,
         }
     }
 }
@@ -72,7 +79,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 9] = [
+const KEYS: [Key; 11] = [
     Key {
         name: "attempt_seconds",
         range: 1..=120,
@@ -119,6 +126,18 @@ const KEYS: [Key; 9] = [
         name: "stall_repeat_max_seconds",
         range: 1..=604_800,
         slot: |t| &mut t.stall_repeat_max_seconds,
+    },
+    Key {
+        name: "wake_most_minutes",
+        // Less than the 14 days for which the hub holds an event, and the least `keep_days`.
+        range: 1..=10_080,
+        slot: |t| &mut t.wake_most_minutes,
+    },
+    Key {
+        name: "wake_row_bytes",
+        // The least is above a row that is an event and a digest.
+        range: 512..=16_384,
+        slot: |t| &mut t.wake_row_bytes,
     },
 ];
 

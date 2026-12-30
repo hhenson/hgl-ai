@@ -118,8 +118,10 @@ fn said(host: &Host, dir: &File, account: &str) -> Result<(Said, Option<String>)
     let mut table: toml::Table = settings::parse_at(&text, name.as_ref(), "login")?;
     let said = match table.remove("removed") {
         None | Some(toml::Value::Boolean(false)) => {
-            let login = table.try_into::<Login>();
-            Said::Login(login.map_err(|e| anyhow!("{}", e.message().trim_end()))?)
+            // By the kit, whose errors have no value of the file in them.
+            let own = toml::Table::from_iter([("login".to_owned(), table.into())]);
+            let own = toml::to_string(&own)?;
+            Said::Login(settings::parse_at(&own, name.as_ref(), "login")?)
         }
         Some(toml::Value::Boolean(true)) if table.is_empty() => Said::Removed,
         Some(_) => bail!("removed goes with no other key, and is true"),
@@ -407,6 +409,11 @@ mod tests {
             Ok(())
         };
         put("bad.toml", "[login]\nruntime = 'codex'\n", 0o600)?;
+        put(
+            "typed.toml",
+            "[login]\nruntime = 'codex'\nuser = 'a'\nlogin_dir = 'private-word'\n",
+            0o600,
+        )?;
         put("both.toml", "[login]\nremoved = true\nuser = 'a'\n", 0o600)?;
         put("long.toml", &"#".repeat(LIMIT as usize + 1), 0o600)?;
         put(
@@ -425,9 +432,13 @@ mod tests {
         assert_eq!(loose.len(), 1);
         assert_eq!(loose[0].0, "bridge/logins/open.toml");
         assert_eq!(loose[0].1, "its mode is 0644, not 0600");
-        let bad = ["No", "bad", "both", "link", "long"].map(shown);
+        let bad = ["No", "bad", "both", "link", "long", "typed"].map(shown);
         assert!(found.faults.keys().eq(&bad), "{:?}", found.faults);
         assert!(found.faults[&bad[1]].contains("`user`"));
+        // It says what is wrong, and not what the key was set to.
+        let typed = &found.faults[&bad[5]];
+        assert!(typed.contains("wrong type"), "{typed}");
+        assert!(!typed.contains("private-word"), "{typed}");
         assert!(found.whole().is_err());
         // Each can be signed in over, and removed.
         for account in ["bad", "open"] {
@@ -436,7 +447,7 @@ mod tests {
             held.register(&login("codex"))?;
             assert_eq!(file(&host, account).metadata()?.mode() & 0o777, 0o600);
         }
-        for account in ["both", "link", "long"] {
+        for account in ["both", "link", "long", "typed"] {
             assert!(remove(&host, &base, account)?, "{account}");
         }
         assert!(at("good.toml").is_file());

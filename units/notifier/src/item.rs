@@ -399,7 +399,8 @@ pub struct Row {
     when: BTreeMap<String, Vec<String>>,
 }
 
-/// The longest text, or row as JSON, that the record of wakes keeps as it is, in bytes.
+/// The longest subject of a wake, or key of a stall, that is kept as it is, in bytes. Rows have
+/// the setting `wake_row_bytes`.
 const LONG: usize = 1024;
 
 /// Canonical representation of a field name or scalar value for bounded stall matching:
@@ -413,22 +414,48 @@ pub fn canonical_token(raw: &str) -> String {
     }
 }
 
+fn digest(text: &str) -> String {
+    format!("sha256:{}", sha256_hex(text.as_bytes()))
+}
+
 /// `text`, or its digest where it is long: the same text always gives the same.
 pub(crate) fn short(text: String) -> String {
     match text.len() <= LONG {
         true => text,
-        false => format!("sha256:{}", sha256_hex(text.as_bytes())),
+        false => digest(&text),
     }
 }
 
 impl Row {
     /// The row as the record of wakes names it: itself, or its event and a digest where it
-    /// is long, since the rules can give one row nearly a whole document.
-    pub(crate) fn kept(&self) -> Self {
+    /// has more than `most` bytes, since the rules can give one row nearly a whole document.
+    pub(crate) fn kept(&self, most: usize) -> Self {
         let whole = serde_json::to_string(self).expect("a row is JSON");
-        match whole.len() <= LONG {
+        match whole.len() <= most || self.is_own() {
             true => self.clone(),
-            false => Self::named(&self.event, "(row)", short(whole)),
+            false => self.named_by(&whole),
+        }
+    }
+
+    /// The row as its event and a digest, however short it is.
+    pub(crate) fn digested(&self) -> Self {
+        self.named_by(&serde_json::to_string(self).expect("a row is JSON"))
+    }
+
+    fn named_by(&self, whole: &str) -> Self {
+        Self::named(&self.event, "(row)", digest(whole))
+    }
+
+    /// Whether the record made this row: a digest of it would name another row.
+    fn is_own(&self) -> bool {
+        let mut fields = self.when.iter();
+        let (Some((field, values)), None) = (fields.next(), fields.next()) else {
+            return false;
+        };
+        match (field.as_str(), &values[..]) {
+            ("(row)", [value]) => value.starts_with("sha256:") && value.len() == 71,
+            ("(rows)", [value]) => value == "others",
+            _ => false,
         }
     }
 
