@@ -4022,13 +4022,20 @@ async fn within<T>(w: &W, log: &Log, what: &str, wait: impl Future<Output = T>) 
             .map(|row| format!("{} {}", row.name, row.value))
             .collect();
         panic!(
-            "waited 120 s for {what}\nfollow documents, as written:\n{}\nruns of roles: {}\nlog:\n{}",
+            "waited 120 s for {what}\nfollow documents, as written, without deletions:\n{}\nruns of roles: {}\nlog:\n{}",
             follows.join("\n"),
             json!(w.roles.runs()),
             String::from_utf8_lossy(&log.0.said.lock().unwrap()),
         );
     };
     out
+}
+
+/// Wait until `watch` gives the deletion of its document. [`MemoryHub::writes`] has none.
+#[cfg(feature = "integration")]
+async fn deleted(watch: &mut kit::Revisions) {
+    use futures::StreamExt;
+    while !watch.next().await.unwrap().unwrap().is_deleted() {}
 }
 
 #[cfg(feature = "integration")]
@@ -4082,12 +4089,9 @@ async fn an_idle_offer_pushes_once_and_projects_ready_without_a_turn() {
     let mut withdrawn = offer.clone();
     withdrawn["branches"]["44"]["reason"] = json!("train");
     let train = coord.doc_update(key, withdrawn, first).await.unwrap();
+    let mut flights = bridge.doc_watch(flight).await.unwrap();
     arm.open();
-    let retired = w.h.p.hub.until(|hub| {
-        hub.writes()
-            .iter()
-            .any(|row| row.name == flight && row.value.is_null())
-    });
+    let retired = deleted(&mut flights);
     within(&w, &log, "the withdrawn offer to be retired", retired).await;
     assert!(w.roles.runs().is_empty());
     within(&w, &log, "the stop after the withdrawal", running.stop())
@@ -4103,14 +4107,9 @@ async fn an_idle_offer_pushes_once_and_projects_ready_without_a_turn() {
     armed["offer_revision"] = json!(at.0);
     bridge.doc_create(flight, armed).await.unwrap();
     w.roles.answer(1, json!({"outcome":"not_pushed","head":H1}));
-    let before_restart = w.h.p.hub.writes().len();
+    let mut flights = bridge.doc_watch(flight).await.unwrap();
     let running = w.start().await;
-    let checked = w.h.p.hub.until(|hub| {
-        hub.writes()
-            .iter()
-            .skip(before_restart)
-            .any(|row| row.name == flight && row.value.is_null())
-    });
+    let checked = deleted(&mut flights);
     within(
         &w,
         &log,
@@ -4257,17 +4256,13 @@ async fn an_uncertain_push_without_an_offer_only_checks_ancestry() {
     let at = state.doc_create(pr, row.clone()).await.unwrap();
     w.roles.answer(1, example("cannot-tell")["result"].clone());
     w.roles.answers(unchanged["result"].clone());
+    let mut flights = bridge.doc_watch(key).await.unwrap();
     let running = w.start().await;
-    let retired = |hub: &MemoryHub| {
-        hub.writes()
-            .iter()
-            .any(|row| row.name == key && row.value.is_null())
-    };
     // Wait for the bridge to process the child exit before advancing its retry clock.
     let refused = async {
         tokio::select! {
             biased;
-            () = w.h.p.hub.until(retired) => panic!("the failed check released the PR before retry"),
+            () = deleted(&mut flights) => panic!("the failed check released the PR before retry"),
             () = log.0.check_failed.notified() => {}
         }
     };
@@ -4278,7 +4273,7 @@ async fn an_uncertain_push_without_an_offer_only_checks_ancestry() {
     );
     assert_eq!(w.roles.runs(), vec![expected.clone()]);
     within(&w, &log, "the beat after the failed check", w.beats(1)).await;
-    let again = w.h.p.hub.until(retired);
+    let again = deleted(&mut flights);
     within(&w, &log, "the second check to retire the attempt", again).await;
     within(&w, &log, "the stop after the second check", running.stop())
         .await
