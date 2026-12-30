@@ -461,12 +461,15 @@ The policy of the v3 release service (owner, 2026-12-24, hgl-ai#4341;
 [release card](../design/v3/3-contracts.md#release)). `approval.REPO` under
 `[release.prepare]` sets it for each repository, and `hgl-ai release status` shows it:
 
+A release is complete when every proof and the rehearsal passed, every landing since the
+last release is reviewed, and no P1 bug or `release-blocker` issue is open.
+
 | Case | What happens |
 | --- | --- |
-| Every proof holds, `approval` is `none` (the default) | The release goes out without a question. You are told once it is out. |
-| Every proof holds, `approval` is `owner` | You are asked once. Your yes counts for that version and commit only. |
-| A proof is missing, whatever `approval` says | Nothing goes out and you are not asked. The cause becomes an issue, and the release goes on once it is mended. |
-| You want it out before that | `hgl-ai release override publish REPO COMMIT` asks for your yes and names each missing proof. It gives no yes itself. |
+| It is complete, `approval` is `none` (the default) | The release goes out without a question. You are told once it is out. |
+| It is complete, `approval` is `owner` | You are asked once. Your yes counts for that version and commit only. |
+| A proof, a review or the rehearsal is missing or failed, or a blocker is open, whatever `approval` says | Nothing goes out and you are not asked. The cause becomes an issue, and the release goes on once it is mended. |
+| You want it out before that | `hgl-ai release override publish REPO COMMIT --reason REASON` asks for your yes and names each thing that is missing, failed or still open. It gives no yes itself. |
 
 The service does not tag or publish yet: a run stops before the tag, and
 `override publish` comes with a later piece (hgl-ai#4357,
