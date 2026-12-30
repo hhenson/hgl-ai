@@ -456,7 +456,6 @@ impl Worker {
 
     pub(super) async fn protected(&self, h: &dyn Hub, id: &str) -> Result<bool> {
         let rows = self.history(h).await?;
-        let now = utc_stamp(h.clock().now());
         let mut aliases = BTreeSet::new();
         for doc in rows.values() {
             let r = &doc.value;
@@ -464,9 +463,10 @@ impl Worker {
                 && r["proof"] == "compiled"
                 && (work(r) == id || r["id"] == id)
             {
-                // On restart the durable handoff covers even the interval
-                // before the tester creates its run. Expiry cannot lift this pin.
-                if live(r, &now)
+                // A gate write from before restart can still arrive on any
+                // alias. Only a recorded end fences that revision. If the
+                // gate won first, the end preserves it and its run pins us.
+                if (r["compile_only"]["keep"].is_object() && r["reservation_ended"].is_null())
                     || pinned(h, r).await?
                     || r["transfer_until"]
                         .as_i64()
@@ -497,6 +497,7 @@ impl Worker {
     pub(super) async fn sweep_packs(&self, h: &dyn Hub) -> Result<()> {
         let rows = self.history(h).await?;
         let now = utc_stamp(h.clock().now());
+        let mut prune = Vec::new();
         for doc in rows.values() {
             let r = &doc.value;
             if r["host"] != self.lane.cfg.host {
@@ -512,8 +513,13 @@ impl Worker {
                 self.end_pack(h, field(r, "id")?, None).await?;
             }
             if r["prune_pending"] == true && !live(r, &now) {
-                self.mark_gone(h, field(r, "id")?, false).await?;
+                prune.push(field(r, "id")?);
             }
+        }
+        // The producer may precede its aliases in the snapshot. Finish
+        // their end writes first, then recheck protection under the lock.
+        for id in prune {
+            self.mark_gone(h, id, false).await?;
         }
         Ok(())
     }

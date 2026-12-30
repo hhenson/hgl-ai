@@ -787,14 +787,10 @@ async fn packed_bytes_and_build_rows_must_still_match() {
     assert!(get(h.as_ref(), FIRST).await.unwrap().value["gate"].is_null());
 }
 
-#[tokio::test(start_paused = true)]
-async fn gate_of_reused_compile_checks_and_pins_the_producer() {
-    let (memory, h) = hub();
-    let root = tempfile::tempdir().unwrap();
-    let w = worker(root.path()).await;
-    let mut m = kept(&w, h.as_ref()).await;
-    let source = get(h.as_ref(), FIRST).await.unwrap();
-    let mut alias = prepared(&w, h.as_ref(), SECOND, FIRST).await;
+async fn kept_alias(w: &Worker, h: &dyn Hub) -> Message {
+    let mut m = kept(w, h).await;
+    let source = get(h, FIRST).await.unwrap();
+    let mut alias = prepared(w, h, SECOND, FIRST).await;
     let reused = alias.value["reused"].clone();
     alias.value = source.value.clone();
     alias.value.as_object_mut().unwrap().remove("published");
@@ -802,11 +798,63 @@ async fn gate_of_reused_compile_checks_and_pins_the_producer() {
     alias.value["id"] = SECOND.into();
     alias.value["asked"]["request"]["env"]["id"] = "another-compile".into();
     alias.value["asked"]["request"]["body"]["id"] = SECOND.into();
-    w.store_result(h.as_ref(), &mut alias).await.unwrap();
-    publish(h.as_ref(), &alias.value, &w.lane).await.unwrap();
+    w.store_result(h, &mut alias).await.unwrap();
+    publish(h, &alias.value, &w.lane).await.unwrap();
     m.body["build"] = SECOND.into();
-    w.end_pack(h.as_ref(), FIRST, Some(FIRST)).await.unwrap();
+    w.end_pack(h, FIRST, Some(FIRST)).await.unwrap();
+    m
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_fences_a_gate_write_still_in_flight_on_an_alias() {
+    for end_first in [false, true] {
+        let (memory, clock) = MemoryHub::scripted();
+        let (memory, h) = on(memory);
+        let root = tempfile::tempdir().unwrap();
+        let old = worker(root.path()).await;
+        let ask = kept_alias(&old, h.as_ref()).await;
+        let write = memory.gate(&format!("put:{}", key(SECOND)));
+        let restart = async {
+            write.reached().await;
+            clock.advance(chrono::Duration::minutes(1));
+            let new = worker(root.path()).await;
+            // The producer has ended. The alias looks expired, but the
+            // old process's write can still win on the alias revision.
+            new.mark_gone(h.as_ref(), FIRST, false).await.unwrap();
+            assert!(file(&new, FIRST).exists());
+            if end_first {
+                new.sweep_packs(h.as_ref()).await.unwrap();
+                let ended = get(h.as_ref(), SECOND).await.unwrap();
+                assert_eq!(ended.value["reservation_ended"]["reason"], "deadline");
+                assert!(!file(&new, FIRST).exists());
+            }
+            write.open();
+            new
+        };
+        let (reply, new) = tokio::join!(old.request(h.clone(), &ask), restart);
+        let reply = reply.unwrap();
+        new.sweep_packs(h.as_ref()).await.unwrap();
+        let alias = get(h.as_ref(), SECOND).await.unwrap().value;
+        assert_eq!(alias["reservation_ended"]["reason"], "deadline");
+        if end_first {
+            assert_eq!(reply.value.unwrap()["kind"], "pack_expired");
+            assert!(alias["gate"].is_null());
+        } else {
+            assert_eq!(reply.state, hgl_ai_kit::State::Accepted);
+            assert_eq!(alias["gate"]["run"], reply.value.unwrap()["id"]);
+            assert!(file(&new, FIRST).exists());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn gate_of_reused_compile_checks_and_pins_the_producer() {
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path()).await;
+    let mut m = kept_alias(&w, h.as_ref()).await;
     let mut d = get(h.as_ref(), FIRST).await.unwrap();
+    let tree = d.value["tree"].clone();
     d.value["tree"] = "b".repeat(40).into();
     let rev = h
         .doc_update(&d.name, d.value.clone(), d.revision)
@@ -816,7 +864,7 @@ async fn gate_of_reused_compile_checks_and_pins_the_producer() {
         w.request(h.clone(), &m).await.unwrap().value.unwrap()["kind"],
         "wrong_tree"
     );
-    d.value["tree"] = source.value["tree"].clone();
+    d.value["tree"] = tree;
     h.doc_update(&d.name, d.value, rev).await.unwrap();
     m.env.id = "gate-alias".into();
     let barrier = memory.gate(&format!("put:{}", key(SECOND)));
