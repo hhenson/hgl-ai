@@ -741,7 +741,9 @@ impl MemoryHub {
                 c.acked.remove(order);
                 c.taken.remove(order);
                 let delivered = c.delivered.remove(order);
-                if stream == NOTES && let Some(count) = delivered {
+                if stream == NOTES
+                    && let Some(count) = delivered
+                {
                     c.past_note_deliveries
                         .insert((reader.created, *order), count);
                 }
