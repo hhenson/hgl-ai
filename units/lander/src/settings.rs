@@ -560,6 +560,9 @@ pub struct Settings {
     pub(crate) compile_ahead: BTreeMap<String, CompileAhead>,
     #[serde(default)]
     pub write_v5: bool,
+    /// Write `landing-attempt.v6` and v7. Only once every reader of them runs.
+    #[serde(default)]
+    pub write_scoped: bool,
     #[serde(default)]
     pub recipe_wait: BTreeMap<String, RecipeWait>,
     /// Opt-in for shared repository trains (sole `repository` target) or unit trains.
@@ -705,6 +708,11 @@ impl Live {
         );
         let line = if settings.write_v5 {
             format!("{line}, write_v5 true")
+        } else {
+            line
+        };
+        let line = if settings.write_scoped {
+            format!("{line}, write_scoped true")
         } else {
             line
         };
@@ -1011,6 +1019,19 @@ mod tests {
                 assert!(why.is_some(), "{key} {bad}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_marks_are_written_only_where_the_host_says_so() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), FILE)?;
+        let live = Live::open(file.path())?;
+        assert!(!live.current().write_scoped);
+        assert!(!live.shown().0.contains("write_scoped"));
+        std::fs::write(file.path(), format!("{FILE}write_scoped=true\n"))?;
+        assert!(live.current().write_scoped);
+        assert!(live.shown().0.ends_with(", write_scoped true"));
         Ok(())
     }
 
