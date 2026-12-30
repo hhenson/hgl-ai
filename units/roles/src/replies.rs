@@ -84,8 +84,7 @@ pub fn check_matches(request: &Value) -> Result<()> {
     if let Some(notes) = request["notes"].as_array() {
         for (index, item) in notes.iter().enumerate() {
             if let Some(wait) = item.get("matched").filter(|wait| !wait.is_null()) {
-                MatchKind::read(wait)
-                    .map_err(|why| anyhow!("notes[{index}].matched: {why}"))?;
+                MatchKind::read(wait).map_err(|why| anyhow!("notes[{index}].matched: {why}"))?;
             }
         }
     }
@@ -367,7 +366,8 @@ mod tests {
     #[test]
     fn a_turn_refuses_misplaced_results_before_selecting_a_parser() {
         let wait = &crate::job::example("matched-debug-report")["notes"][0]["matched"];
-        let result = &crate::job::example("matched-release-result")["notes"][0]["matched"]["result"];
+        let result =
+            &crate::job::example("matched-release-result")["notes"][0]["matched"]["result"];
         for name in ["matched-debug-report", "landed-distil"] {
             let mut turn = crate::job::example(name);
             assert!(crate::parse_turn(&turn).is_ok(), "{name}");
