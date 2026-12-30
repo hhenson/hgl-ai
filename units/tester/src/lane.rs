@@ -954,9 +954,19 @@ impl Lane {
     pub(crate) fn artifact_wait(&self) -> chrono::Duration {
         chrono::Duration::seconds(self.figures().artifact_wait_seconds.into())
     }
+    pub(crate) fn check_compiled_event(&self, m: &hgl_ai_kit::Message) -> Result<()> {
+        let errors = self
+            .contracts
+            .lock()
+            .unwrap()
+            .check("evt.builder.built.v3", &m.to_json());
+        ensure!(errors.is_empty(), "{}", errors.join(", "));
+        Ok(())
+    }
     /// What the builder's contract has against `record`.
     fn build_errors(&self, record: &Value) -> Vec<String> {
         let schema = if record.get("reservation_ended").is_some()
+            || record["gate"].is_object()
             || record["compile_only"].get("keep").is_some()
         {
             "doc.builder.build.v4"
@@ -1095,6 +1105,15 @@ impl Lane {
             return Ok(());
         };
         let maker = self.build(h, from).await?;
+        if b["gate"].is_object() {
+            ensure!(
+                maker["tree"] == b["tree"]
+                    && maker["host"] == b["reused"]["host"]
+                    && maker["reused"].is_null()
+                    && inventory(&maker)? == inventory(b)?,
+                "different kept pack producer"
+            );
+        }
         if b["ready_placement"].is_string() {
             ensure!(
                 maker["host"] == b["host"] && artifact_host(&maker)? == field(b, "host")?,
@@ -1562,6 +1581,7 @@ impl Lane {
             log_dir: dir,
             ..Default::default()
         };
+        crate::plan::check_pack(r, b, &recipe, digest(text.as_bytes()), &opts)?;
         #[cfg(unix)]
         let opts = {
             let mut opts = opts;

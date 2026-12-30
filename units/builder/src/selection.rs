@@ -41,14 +41,14 @@ fn comparison_head(exec: &dyn Executor, ws: &Workspace, base: &str) -> Option<St
     (ancestry.ok && ancestry.stderr.is_empty()).then(|| head.to_owned())
 }
 
-fn compare(
+pub(crate) fn compare(
     exec: &dyn Executor,
-    ws: &Workspace,
+    src: &str,
     comparison: Option<(&str, &str)>,
     paths: &[String],
 ) -> Selection {
     let specs: Vec<_> = paths.iter().map(|p| format!(":(top,glob){p}")).collect();
-    match diff_status(exec, ws, comparison, &specs) {
+    match diff_status(exec, src, comparison, &specs) {
         Some(true) => Selection::Matched,
         Some(false) => Selection::Unrelated,
         None => Selection::Unavailable,
@@ -63,14 +63,14 @@ fn unnamed_change(
     comparison: Option<(&str, &str)>,
     named: &[String],
 ) -> Option<bool> {
-    diff_status(exec, ws, comparison, &unnamed_pathspecs(named))
+    diff_status(exec, &ws.src, comparison, &unnamed_pathspecs(named))
 }
 
 /// Whether the change between the base and the head touches `specs`; `None` when it
 /// cannot be told.
 fn diff_status(
     exec: &dyn Executor,
-    ws: &Workspace,
+    src: &str,
     comparison: Option<(&str, &str)>,
     specs: &[String],
 ) -> Option<bool> {
@@ -91,7 +91,7 @@ fn diff_status(
         "--",
     ];
     args.extend(specs.iter().map(String::as_str));
-    match exec.git(&ws.src, &args) {
+    match exec.git(src, &args) {
         Ok(out) if out.stderr.is_empty() => match out.code {
             Some(0) => Some(false),
             Some(1) => Some(true),
@@ -270,7 +270,7 @@ pub(crate) fn plan_release<'a>(
         Some(paths),
     ) = (trigger, release)
         && let Some(head) = comparison_head(exec, ws, base)
-        && compare(exec, ws, Some((base, &head)), paths) == Selection::Matched
+        && compare(exec, &ws.src, Some((base, &head)), paths) == Selection::Matched
     {
         return plan_release(exec, ws, steps, &Trigger::Nightly, purpose, named, None);
     }
@@ -296,7 +296,7 @@ pub(crate) fn plan_release<'a>(
     };
     plan_for(steps, trigger, purpose, |paths| match unnamed {
         Some(true) => Selection::Unnamed,
-        Some(false) => compare(exec, ws, comparison, paths),
+        Some(false) => compare(exec, &ws.src, comparison, paths),
         None => Selection::Unavailable,
     })
 }
@@ -323,12 +323,12 @@ pub(crate) fn plan_whole<'a>(
         && let Some(head) = comparison_head(exec, ws, base)
         && let Some(recipes) = diff_status(
             exec,
-            ws,
+            &ws.src,
             Some((base, &head)),
             &RECIPE_FILES.map(String::from),
         )
         && let cut = release.map_or(Selection::Unrelated, |paths| {
-            compare(exec, ws, Some((base, &head)), paths)
+            compare(exec, &ws.src, Some((base, &head)), paths)
         })
         && cut != Selection::Unavailable
     {
@@ -378,6 +378,9 @@ pub(crate) mod tests {
 
     #[derive(Default)]
     pub(crate) struct FakeExec {
+        pub(crate) sdks: Vec<String>,
+        /// Candidate build and test files for a fast-forward comparison.
+        pub(crate) placement: Option<(&'static str, &'static str)>,
         pub(crate) diff_changed: bool,
         /// A scripted tree: the paths the change touches. Diffs answer by matching their
         /// pathspecs against it, as git does; without it `diff_changed` answers every diff.
@@ -396,7 +399,7 @@ pub(crate) mod tests {
             "fake"
         }
         fn sdk_names(&self) -> Vec<String> {
-            Vec::new()
+            self.sdks.clone()
         }
         fn sdk(&self, _: &str) -> Option<String> {
             None
@@ -434,6 +437,22 @@ pub(crate) mod tests {
         }
         fn git(&self, _: &str, args: &[&str]) -> Result<Out, HostError> {
             self.ran.lock().unwrap().push(args[0].into());
+            if let Some((recipe, tests)) = self.placement {
+                let text = match args {
+                    ["merge-base", base, _] => Some(*base),
+                    ["show", file] if file.ends_with(":recipe.toml") => Some(recipe),
+                    ["show", file] if file.ends_with(":tests.toml") => Some(tests),
+                    _ => None,
+                };
+                if let Some(text) = text {
+                    return Ok(Out {
+                        ok: true,
+                        code: Some(0),
+                        stdout: text.into(),
+                        ..Default::default()
+                    });
+                }
+            }
             if self
                 .fail
                 .is_some_and(|f| args.iter().any(|a| a.contains(f)))

@@ -33,6 +33,7 @@ mod recovery;
 mod replies;
 mod repositories;
 mod requests;
+mod resume;
 mod role_service;
 mod routing;
 mod seat;

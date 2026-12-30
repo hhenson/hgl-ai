@@ -308,6 +308,39 @@ async fn history(bus: &Bus, value: &Value) -> Result<Vec<Value>> {
     Ok(notes)
 }
 
+/// A later reader or failed preparation on the new host did not transfer
+/// the checkout. Look for the newest confirmed writer in this life.
+fn resume_head<'a>(value: &'a Value, host: &str) -> Option<&'a str> {
+    let life = bindings::life(value);
+    let (writer, head) = list(value, "turns").iter().rev().find_map(|row| {
+        let body = &row["body"];
+        if !bindings::of_life(row, life) || body["can_write"] != true {
+            return None;
+        }
+        let end = &row["owed"]["done"]["body"];
+        [end, body].into_iter().find_map(|proof| {
+            if proof["forge_has"] != true {
+                return None;
+            }
+            Some((body["host"].as_str()?, proof["end_head"].as_str()?))
+        })
+    })?;
+    (writer != host).then_some(head)
+}
+
+/// Use the same selection at request creation, admission and preparation.
+/// An unpaid end must first recover its own checkout and checkpoint.
+pub(super) fn required_head<'a>(value: &'a Value, turn: &Value) -> Option<&'a str> {
+    let start = &turn["start"];
+    if turn.get("ends_task").is_some()
+        || turn.get("owed").is_some()
+        || !matches!(start["role"].as_str(), Some("implementor" | "pin-updater"))
+    {
+        return None;
+    }
+    resume_head(value, start["host"].as_str()?)
+}
+
 impl Order<'_> {
     /// Whether it is a reviewer's first round, or that again: roles starts a new session for
     /// it beside a saved one (`Job::resume`). A note that names no round is of the first.
@@ -479,6 +512,9 @@ impl Order<'_> {
             }
         }
         turn["start"] = start;
+        if let Some(head) = required_head(value, &turn) {
+            request["target"]["resume_head"] = json!(head);
+        }
         let mut job = Job {
             id,
             turn,
@@ -585,6 +621,7 @@ pub(super) async fn begin(
         None => by.is_null() || ways::readies(&doc.value).is_some_and(|r| r["request"] == *by),
     };
     let ready = asked
+        && required_head(&doc.value, &job.turn) == job.request["target"]["resume_head"].as_str()
         && bindings::in_force(&doc.value)
             .is_some_and(|b| b["host"] == host && b["number"] == job.turn["binding"])
         && doc.value.get("turn").is_none()
@@ -803,7 +840,7 @@ pub(super) fn run(
         warning,
         ending: false,
     };
-    let program = opts.roles.clone();
+    let program = accounts::Program::roles(opts);
     if let Some(link) = &bus.link {
         link.runs(true);
     }
@@ -2388,6 +2425,65 @@ mod tests {
     /// The bridge's bus, and the state unit that writes threads.
     fn bus() -> (Bus, Arc<dyn Hub>) {
         Bus::test_with_state()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reassignment_uses_the_last_confirmed_writer_of_this_life() {
+        let (bus, state) = bus();
+        let host = bus.host().unwrap();
+        let name = "worker.impl.demo.12";
+        let cfg = SeatConfig {
+            name: name.into(),
+            role: "implementor".into(),
+            binding: json!({"number":2,"host":host,"model":"model-a"}),
+            text: String::new(),
+        };
+        state
+            .doc_create(
+                "doc.state.thread.demo.12",
+                json!({"repo":"demo","issue":12}),
+            )
+            .await
+            .unwrap();
+        let msg = note("note.assign", "coordinator", Some(12));
+        let body = json!({"host":"previous","binding":1,"can_write":true,
+            "forge_has":true,"end_head":H1});
+        let mut value = json!({"bindings":[{"number":1,"host":"previous"},cfg.binding],
+            "turns":[{"body":body},{"body":{"can_write":false,"host":host,"end_head":H3}}]});
+        for expected in [None, Some(H1), Some(H2)] {
+            value["turns"][0]["body"]["forge_has"] = json!(expected == Some(H1));
+            if expected == Some(H2) {
+                value["turns"][0]["owed"]["done"]["body"] = json!({"forge_has":true,"end_head":H2});
+            }
+            let order = Order {
+                cfg: &cfg,
+                value: &value,
+                control: None,
+                note: Some((&msg, 1)),
+                owing: None,
+                ready: None,
+                again: false,
+                rules: 1,
+                document: &Value::Null,
+            };
+            let job = order.job(&bus).await.unwrap().unwrap();
+            assert_eq!(job.request["target"]["repo"], "demo");
+            assert_eq!(job.request["target"]["resume_head"].as_str(), expected);
+            assert!(job.request.get("create").is_none());
+            let recovery = Order {
+                owing: Some(&value["turns"][0]),
+                ..order
+            };
+            let job = recovery.job(&bus).await.unwrap().unwrap();
+            assert!(job.request["target"].get("resume_head").is_none());
+        }
+        assert_eq!(resume_head(&value, "previous"), None);
+        value["bindings"][1]["again"] = json!(true);
+        assert_eq!(resume_head(&value, host), None);
+        value["bindings"][1]["again"] = json!(false);
+        value["turns"][0]["owed"] = json!({"committed":H2});
+        assert_eq!(resume_head(&value, host), None);
+        assert_eq!(resume_head(&json!({"turns":[]}), host), None);
     }
 
     #[tokio::test(start_paused = true)]

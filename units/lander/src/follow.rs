@@ -673,7 +673,7 @@ async fn record(
                 ws.commit_exists(merge).await?,
                 Unrecordable(format!("the merge commit of #{pr} is not on main: {merge}"))
             );
-            let made = remotes.made(merge).await?;
+            let made = remotes.made(repo, merge).await?;
             if made.is_empty() && stated_member(hub, repo, pr, head, merge).await? {
                 return Ok(Recorded::new(main, true, Versions::new()));
             }
@@ -860,7 +860,7 @@ async fn own_landing(
     unit: &str,
     step: &str,
 ) -> Result<bool> {
-    let lands = remotes.made(step).await?;
+    let lands = remotes.made(repo, step).await?;
     for land in &lands {
         let id = landed_id(repo, land.pr, step);
         if stated(hub, &id, step).await? {

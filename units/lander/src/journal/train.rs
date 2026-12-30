@@ -40,7 +40,28 @@ pub(super) struct Reviewed {
 impl SavedTrain {
     pub(super) fn validate(&self, record: &Record) -> Result<()> {
         let train = &self.attempt;
-        attempt::Train::read(json!(train))?;
+        ensure!(
+            attempt::Train::read(json!(train))? == *train,
+            "inconsistent train version"
+        );
+        train.check_repo(&record.ask.repo)?;
+        if train.v == 5 {
+            ensure!(
+                self.remaining && !self.stack && record.review.revision == train.land.rules_rev,
+                "invalid saved flow revision or suffix"
+            );
+            let reviews = self
+                .prefix
+                .iter()
+                .map(|m| &m.review)
+                .chain([&record.review]);
+            for (review, member) in reviews.zip(&train.land.members) {
+                ensure!(
+                    review.judged == member.audit()?,
+                    "saved flow decision differs from mark"
+                );
+            }
+        }
         self.validate_units(record)?;
         ensure!(
             self.aside.as_ref().is_none_or(
@@ -78,6 +99,7 @@ impl SavedTrain {
         for (i, ((ask, staged), (base, member))) in steps.zip(train.steps()).enumerate() {
             ensure!(
                 requests.insert(&ask.request)
+                    && member.issue.is_none_or(|task| task == ask.task())
                     && ask.pr == member.pr
                     && ask.head == member.head
                     && staged.main == base
@@ -264,8 +286,11 @@ impl Journal {
     pub(crate) async fn needs_drain(hub: &dyn Hub, repo: &str) -> Result<bool> {
         let name = format!("{DISPATCH}{}", queue::token(repo)?);
         let doc = hub.doc_get(&name).await?;
-        Ok(doc
-            .is_some_and(|d| reserves(&d.value) || part::<bool>(&d.value, "train_place").is_err()))
+        Ok(doc.is_some_and(|d| {
+            reserves(&d.value)
+                || d.value.get("compile_ahead").is_some()
+                || part::<bool>(&d.value, "train_place").is_err()
+        }))
     }
 
     /// Restore a train that only a part of the dispatch document still has. A followed
@@ -522,7 +547,7 @@ impl Record {
         }
         let (saved, gate) = match (&self.train, gate) {
             (None, None) => return Ok(()),
-            (Some(saved), None) if saved.stack => return Ok(()),
+            (Some(saved), None) if saved.stack || !saved.attempt.needs_gate() => return Ok(()),
             (None, Some(gate))
                 if !gate.unit_train()
                     && gate.search.is_none()
@@ -883,6 +908,8 @@ impl Journal {
                 read: decision.read.clone(),
             });
             entries.push(attempt::Member {
+                issue: None,
+                judged: None,
                 pr: staged.pr,
                 head: staged.head.clone(),
                 visit: asked.visit.clone(),
@@ -924,6 +951,9 @@ impl Journal {
                 receiver: primary.clone(),
                 nonce: nonce.clone(),
                 land: attempt::Batch {
+                    repo: None,
+                    rules_rev: None,
+                    hold_labels: None,
                     by: By::Rules,
                     base: base.clone(),
                     tip: tip.merge.clone(),

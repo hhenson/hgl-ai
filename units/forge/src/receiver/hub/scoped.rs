@@ -32,6 +32,8 @@ pub fn scoped_events() -> &'static [String] {
 
 #[derive(Serialize, Deserialize)]
 pub(in crate::receiver) struct Tasks {
+    pub history: std::path::PathBuf,
+    pub flow: Option<Value>,
     pub repo: String,
     numbers: BTreeSet<u64>,
     pub members: BTreeMap<u64, u64>,
@@ -66,14 +68,20 @@ impl Tasks {
         }
         ensure!(!tasks.is_empty(), "missing tasks");
         Ok(Self {
+            history: Default::default(),
+            flow: None,
             repo: repo.into(),
             numbers,
             members: tasks,
         })
     }
 
-    pub fn check(&self, bounds: &[Bound]) -> Result<()> {
-        train_bounds(bounds)?;
+    pub(in crate::receiver) fn subjects(bounds: &[Bound], flow: bool) -> Result<BTreeSet<&str>> {
+        if flow {
+            super::validate_bounds(bounds, false)?
+        } else {
+            train_bounds(bounds)?
+        }
         let mut streams = BTreeMap::new();
         let mut subjects = BTreeSet::new();
         for b in bounds {
@@ -81,8 +89,17 @@ impl Tasks {
                 *streams.entry(&b.stream).or_insert(b.created) == b.created,
                 "inconsistent stream creation"
             );
-            subjects.insert(b.subject.as_str());
+            ensure!(
+                subjects.insert(b.subject.as_str()) || !flow,
+                "duplicate bound {}",
+                b.subject
+            );
         }
+        Ok(subjects)
+    }
+
+    pub fn check(&self, bounds: &[Bound]) -> Result<()> {
+        let subjects = Self::subjects(bounds, false)?;
         for subject in scoped_events()
             .iter()
             .map(String::as_str)
@@ -246,6 +263,19 @@ fn event(tasks: &Tasks, bounds: &[Bound], seq: u64, subject: &str, data: &[u8]) 
 }
 
 impl Reader {
+    /// Check the bound and stream identity and return the retained floor.
+    /// The floor can advance during a scan as old events expire.
+    pub(in crate::receiver) async fn coverage(&self, b: &Bound, previous: u64) -> Result<u64> {
+        let info = self
+            .ask(format!("{API_PREFIX}.STREAM.INFO.{EVENTS}"), json!({}))
+            .await?;
+        tail(&info, std::slice::from_ref(b), previous)?;
+        Ok(info["state"]["first_seq"]
+            .as_u64()
+            .context("missing EVT start")?
+            .max(1))
+    }
+
     pub(in crate::receiver) async fn check(
         &self,
         bounds: &[Bound],
@@ -268,29 +298,11 @@ impl Reader {
         let mut seq = after;
         while seq < end {
             seq += 1;
-            let reply = self
-                .ask(
-                    format!("{API_PREFIX}.STREAM.MSG.GET.{EVENTS}"),
-                    json!({"seq":seq}),
-                )
-                .await?;
-            let read = || -> Result<()> {
-                // GET is addressed to the EVT leader. The normal reply
-                // carries only the sequence and subject inside the message.
-                for row in [&reply, &reply["message"]] {
-                    ensure!(
-                        row.get("stream").is_none_or(|s| s == EVENTS),
-                        "wrong stream"
-                    );
-                }
-                let subject = reply["message"]["subject"]
-                    .as_str()
-                    .context("missing subject")?
-                    .to_owned();
-                let data = super::payload(reply, &subject, seq)?;
-                event(tasks, bounds, seq, &subject, &data)
-            };
-            if let Err(error) = read() {
+            let read = self
+                .event_at(seq)
+                .await
+                .and_then(|(subject, data)| event(tasks, bounds, seq, &subject, &data));
+            if let Err(error) = read {
                 if error.is::<Passed>() {
                     // Do not attribute a blocking place to a replacement stream.
                     tail(&info().await?, bounds, end)?;

@@ -1,0 +1,9 @@
+{
+  "id": "gate-pack_missing",
+  "state": "refused",
+  "reason": "A reserved test executable is missing.",
+  "value": {
+    "build": "20261218-164114-a70105",
+    "kind": "pack_missing"
+  }
+}

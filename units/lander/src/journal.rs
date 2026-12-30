@@ -1090,6 +1090,7 @@ impl SentGate {
 /// All that one fenced write replaces.
 #[derive(Clone)]
 struct Kept {
+    ahead: crate::ahead::Book,
     queue: Queue,
     attempt: Option<Record>,
     drops: Vec<Dropped>,
@@ -1126,6 +1127,7 @@ struct Kept {
 impl Kept {
     fn empty(repo: &str) -> Result<Self> {
         Ok(Self {
+            ahead: Default::default(),
             queue: Queue::new(repo)?,
             attempt: None,
             drops: Vec::new(),
@@ -1263,6 +1265,9 @@ impl Kept {
         }
         if !self.sent.is_empty() {
             value["sent"] = json!(self.sent);
+        }
+        if self.ahead != Default::default() {
+            value["compile_ahead"] = json!(self.ahead);
         }
         if !self.train.is_empty() {
             value["train"] = json!(self.train);
@@ -1939,6 +1944,7 @@ impl Journal {
         };
         in_part("untold", named)?;
         Ok(Kept {
+            ahead: part(value, "compile_ahead")?.unwrap_or_default(),
             queue,
             attempt,
             drops,
@@ -2471,6 +2477,19 @@ impl Journal {
 
     pub(crate) fn sent(&self) -> &[SentGate] {
         &self.kept.sent
+    }
+
+    pub(crate) fn ahead(&self) -> &crate::ahead::Book {
+        &self.kept.ahead
+    }
+
+    pub(crate) async fn save_ahead(&mut self, book: &crate::ahead::Book) -> Result<()> {
+        if self.ahead() == book {
+            return Ok(());
+        }
+        let mut kept = self.kept.clone();
+        kept.ahead = book.clone();
+        self.save(kept).await
     }
 
     pub(crate) fn train(&self) -> &[Admission] {
@@ -3504,6 +3523,7 @@ impl Journal {
                 }
                 record.archive_overlaps(self.hub.as_ref()).await?;
             }
+            kept.ahead.landed(&record.staged.merge);
             kept.replace_gate(None);
             kept.queue.settle(&record.ask, true)?;
             if record.train.as_ref().is_some_and(|train| !train.stack) {

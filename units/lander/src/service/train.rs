@@ -3,6 +3,7 @@
 use super::*;
 use crate::journal::{Admission, Cost, MemberCheck, TrainGate, TrainJobs, TrainWork};
 
+pub(super) mod ahead;
 mod aside;
 pub(super) mod capacity;
 mod formation;
@@ -62,6 +63,9 @@ impl Merges {
 #[derive(Default)]
 pub(super) struct Train {
     live: Option<Batch>,
+    pub(super) compiling: bool,
+    notes: BTreeMap<u64, String>,
+    failed_compile: Option<(String, String)>,
     members: Vec<Staged>,
     paths: Vec<BTreeSet<String>>,
     member_paths: Vec<crate::tier::MemberPaths>,
@@ -336,6 +340,10 @@ impl Train {
         if index < self.active {
             line += &format!(", refused attempts: {}", self.refusals);
         }
+        if let Some(note) = self.notes.get(&pr) {
+            line.push_str(", ");
+            line.push_str(note);
+        }
         standing.take(9, Ok(()));
         standing.says(9, &line);
     }
@@ -510,6 +518,8 @@ impl Lander {
     /// Settle saved pushes before this point. Do not start a retry, a probe
     /// or another push while the operator takes the repository out of service.
     pub(super) async fn drain_train(&self, j: &mut Journal, repo: &str) -> Result<bool> {
+        self.clean_ahead(j, &self.settings.current().figures, true)
+            .await?;
         let Some(gate) = j.train_gate().cloned() else {
             capacity::release(self.hub.as_ref(), j, repo).await?;
             return Ok(false);
@@ -646,7 +656,7 @@ impl Lander {
         refused_visits: &BTreeSet<u64>,
         formation: Formation<'_>,
     ) -> Result<()> {
-        let (lease, order, active, jobs, mut answers, recheck, mut reviews) = {
+        let (lease, order, active, jobs, mut answers, recheck, mut reviews, build_ids) = {
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
             (
@@ -657,6 +667,12 @@ impl Lander {
                 journal.train_answers().clone(),
                 journal.train_wait().cloned(),
                 journal.review_wait().clone(),
+                journal
+                    .ahead()
+                    .rows
+                    .iter()
+                    .flat_map(|p| p.jobs.iter().map(|j| j.build().to_owned()))
+                    .collect::<BTreeSet<_>>(),
             )
         };
         let pinned_first = if let Formation::Pinned(first) = formation {
@@ -665,6 +681,13 @@ impl Lander {
         } else {
             false
         };
+        let cfg = s.compile_ahead.get(&lane.repo).copied().filter(|_| {
+            jobs.is_empty()
+                && active.as_ref().is_none_or(|g| g.search.is_none())
+                && lane.train.as_ref().is_some_and(|t| t.live.is_some())
+        });
+        lane.train.as_mut().expect("train").compiling = cfg.is_some();
+        let mut compiled_events = BTreeMap::new();
         let mut plans = Vec::new();
         let mut candidates: Vec<Candidate<'_>> = Vec::new();
         let pinned = active
@@ -771,7 +794,10 @@ impl Lander {
             let (asked, mut view, mut judged) = looked?;
             // A prefix can invalidate evidence that still holds on published
             // main. Only a standalone terminal judgement ends an entry.
-            if judged.standing.end().is_some() && !ready.is_empty() {
+            if judged.standing.end().is_some()
+                && !ready.is_empty()
+                && !(cfg.is_some() && judged.prefix_conflict)
+            {
                 let prefix = lane.train.replace(Train::default());
                 let standalone = self.look(lane, s, ask, None).await;
                 lane.train = prefix;
@@ -814,6 +840,24 @@ impl Lander {
                 continue;
             }
             let eligible = judged.stands && judged.standing.join_gate();
+            if !build_ids.is_empty() && cfg.is_some() && eligible {
+                for event in
+                    complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?
+                {
+                    if event.env.kind == "evt.builder.built"
+                        && event.env.v == 3
+                        && event
+                            .env
+                            .about
+                            .as_ref()
+                            .is_some_and(|a| a.pr == Some(ask.pr))
+                        && let Some(id) = event.body["id"].as_str()
+                        && build_ids.contains(id)
+                    {
+                        compiled_events.insert(id.to_owned(), event.clone());
+                    }
+                }
+            }
             if let Some(parked) = &mut solo
                 && !parked
                     .can_pass(
@@ -870,7 +914,8 @@ impl Lander {
                     ensure!(first.rows == judged.rows, "train gate settings changed");
                 }
                 let saved = active.as_ref().map(|_| pinned.contains(&ask.request));
-                let limit = lane.batch.fits(saved, candidates.len())
+                let limit = (lane.batch.fits(saved, candidates.len())
+                    && (saved.is_some() || cfg.is_none_or(|c| candidates.len() < c.length)))
                     || (saved.is_none() && !units && train.live.is_none());
                 if train.include(units, ready.len(), candidates.len(), limit)? {
                     let remote = lane.remotes.as_ref().context("no Git remotes")?;
@@ -1188,7 +1233,63 @@ impl Lander {
         let answers = journal.train_answers().clone();
         let jobs = journal.train_jobs().clone();
         let spent = journal.train_spent();
+        let saved_visits: BTreeMap<_, _> = journal
+            .train()
+            .iter()
+            .map(|m| (m.request.clone(), m.visit.clone()))
+            .collect();
+        let mut kept_progress = None;
+        if let (Some(config), Some(batch), Some(current)) = (cfg, train.live, gate.as_ref())
+            && train.draining.is_none()
+            && !plans.is_empty()
+            && current.search.is_none()
+        {
+            let view = &candidates[current.width() - 1].view;
+            let events =
+                complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
+            let look = ahead::Look {
+                config,
+                settings: s,
+                remote: lane.remotes.as_ref().context("no Git remotes")?,
+                gate: current,
+                later,
+                pinned: pinned_first,
+                batch,
+                events: &events,
+                compiled_events: &compiled_events,
+            };
+            kept_progress = Some(Box::pin(self.ahead(journal, look, train)).await?);
+        } else if cfg.is_some()
+            && journal.train_gate().is_none()
+            && !journal.ahead().rows.is_empty()
+            && journal.train_wait().is_none()
+        {
+            self.clean_ahead(journal, &s.figures, true).await?;
+        }
         drop(slot);
+        if let Some((request, why)) = train.failed_compile.take() {
+            train.again = true;
+            let ask = revised
+                .iter()
+                .find(|a| a.request == request)
+                .context("failed member left")?;
+            let (_, _, judged) = statuses
+                .iter()
+                .find(|(a, _, _)| a.request == request)
+                .context("failed member missing")?;
+            let remote = lane.remotes.as_ref().context("no Git remotes")?;
+            let source = remote.ask(Some((ask.pr, &[]))).await?;
+            if source
+                .source
+                .is_some_and(|v| v.head == ask.head && saved_visits.get(&request) == Some(&v.visit))
+                && remote.ws.remote_ref(&remote.forge, MAIN).await? == judged.main
+            {
+                self.check_train_enabled(&lane.repo, lane.batch)?;
+                self.terminal(r, s, ask, judged, isolate::FAILED, &why)
+                    .await?;
+            }
+            return Ok(());
+        }
         // Verdicts received since the first decision wake a new round.
         // This pass only updates admissions and statuses.
         if let Some(gate) = gate.filter(|_| !later && !plans.is_empty()) {
@@ -1201,9 +1302,13 @@ impl Lander {
                 "different probe platforms"
             );
             let saved = (&jobs, &answers, spent);
-            let progress = self
-                .train_gate(s, r, remote, &gate, plan, view, saved, train)
-                .await?;
+            let progress = match kept_progress {
+                Some(progress) => progress,
+                None => {
+                    self.train_gate(s, r, remote, &gate, plan, view, saved, train)
+                        .await?
+                }
+            };
             let previous_start = reviews.since;
             let mut missing = BTreeSet::new();
             let mut landable = true;
@@ -1314,6 +1419,9 @@ impl Lander {
             }
             let body = judged.status(ask, place)?;
             if lane.told.get(&ask.request) != Some(&body) {
+                if let Some(note) = train.notes.get(&ask.pr) {
+                    tracing::info!(repo=%ask.repo,pr=ask.pr,position=?train.members.iter().position(|m|m.pr==ask.pr).map(|i|i+1),work=%note,"stack progress");
+                }
                 self.tell(ask, &body).await?;
                 lane.told.insert(ask.request.clone(), body);
             }

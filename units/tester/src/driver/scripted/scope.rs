@@ -214,6 +214,34 @@ fn run(build: &Build) -> Summary {
 }
 
 #[test]
+fn kept_repository_executes_only_the_admitted_rows() {
+    use crate::examples::{Examples, example};
+    let examples = Examples::new();
+    let player = hgl_ai_kit::testing::player::Player::new(&examples.roots()).unwrap();
+    let b = example(&player, "doc.builder.build.v4", "kept-repository.json");
+    let r = example(&player, "doc.tester.run.v2", "kept-repository.json");
+    let mut build = Build::from_recipe(
+        Recipe::parse(
+            "repo='demo-whole'\nunit='repository'\n[[step]]\nname='unit'\nrun='unit'\n\
+        [[step]]\nname='night'\nrun='night'\non=['nightly']\n",
+        )
+        .unwrap(),
+    );
+    build.opts.train = true;
+    build.opts.release = true;
+    build.opts.plan =
+        Some(serde_json::from_value(crate::plan::test_plan(&r, &b).unwrap().clone()).unwrap());
+    crate::plan::check_pack(&r, &b, &build.recipe, 7, &build.opts).unwrap();
+    let s = run(&build);
+    assert_eq!(s.status, BuildStatus::Pass);
+    assert_eq!(statuses(&s), [StepStatus::Pass, StepStatus::Skipped]);
+    assert_eq!(
+        json!(s.steps[1].trigger_skip),
+        r["steps"][1]["trigger_skip"]
+    );
+}
+
+#[test]
 fn a_plan_decides_in_place_of_the_scope() {
     use crate::build::{StepSelection, TriggerSkip};
     use StepStatus::{Pass, Skipped};

@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "Level: the task's. req.builder.gate, a whole request. The lander asks the owning builder (env.host) to reserve this compiled pack for one full gate run. Match env.about to the original gate. Reply with gate-answer.v1. See contracts/README.md.",
+  "properties": {
+    "build": {
+      "$ref": "summary.v1.schema.json#/properties/id"
+    },
+    "tree": {
+      "$ref": "summary.v1.schema.json#/properties/tree"
+    },
+    "base_sha": {
+      "$ref": "summary.v1.schema.json#/properties/base_sha"
+    },
+    "stack": {
+      "$ref": "req.builder.run.v3.schema.json#/properties/compile_only/properties/keep/properties/stack"
+    },
+    "unit": {
+      "$ref": "evt.builder.built.v2.schema.json#/properties/unit"
+    },
+    "platform": {
+      "$ref": "summary.v1.schema.json#/properties/platform"
+    },
+    "arch": {
+      "$ref": "summary.v1.schema.json#/properties/arch"
+    },
+    "recipe_rev": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Build recipe revision."
+    },
+    "test_rev": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Test recipe revision, the run's recipe_rev."
+    },
+    "plan": {
+      "description": "Every full gate test row for this platform in recipe order. Reject empty, duplicate, missing, extra or changed rows. Only the recipe's trigger may skip a row.",
+      "type": "array",
+      "items": {
+        "$ref": "doc.builder.build.v2.schema.json#/properties/test_plan/items",
+        "properties": {
+          "selection": {
+            "enum": []
+          },
+          "left_for": {
+            "enum": []
+          }
+        }
+      }
+    },
+    "steps": {
+      "enum": []
+    },
+    "without": {
+      "enum": []
+    },
+    "times": {
+      "enum": []
+    },
+    "worktree_trigger": {
+      "enum": []
+    }
+  },
+  "required": [
+    "build",
+    "tree",
+    "base_sha",
+    "stack",
+    "unit",
+    "platform",
+    "arch",
+    "recipe_rev",
+    "test_rev",
+    "plan"
+  ]
+}

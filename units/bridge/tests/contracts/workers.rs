@@ -92,6 +92,12 @@ turn=$(of "$request" '"turn_id":"([^"]*)"')
 owed=$(of "$request" '"owed":\{[^}]*"turn":"([^"]*)"')
 number=$(of "$request" '"binding":\{[^}]*"number":([0-9]+)')
 start=$(cat "HEAD" 2>/dev/null || echo "H0")
+# A fresh host has only main until Roles takes the requested commit.
+if [ -f main ] && [ ! -f "HEAD" ]; then
+  start=$(of "$request" '"target":\{[^}]*"resume_head":"([0-9a-f]+)"')
+  if [ -z "$start" ]; then start=$(cat main); fi
+  echo "$start" > "HEAD"
+fi
 forge=$(cat "HEAD.forge" 2>/dev/null || echo "H0")
 last=$(cat "HEAD.last" 2>/dev/null)
 from=answer
@@ -508,9 +514,13 @@ impl W {
 
     /// The bridge of the other host, with a `roles` of its own.
     async fn second(&self) -> (Running, Script) {
+        self.second_with_head(self.h.opts.data_dir.join("head"))
+            .await
+    }
+
+    async fn second_with_head(&self, head: PathBuf) -> (Running, Script) {
         let mut opts = on(&self.h.opts, "second");
         opts.data_dir.push("second");
-        let head = self.h.opts.data_dir.join("head");
         let roles = Script::new(opts.data_dir.join("roles"), head, wrote(H2));
         opts.roles = roles.program();
         (self.start_as(opts).await, roles)

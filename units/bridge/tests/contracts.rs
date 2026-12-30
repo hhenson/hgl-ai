@@ -140,15 +140,18 @@ fn on(opts: &Options, host: &str) -> Options {
     }
 }
 
-/// `hgl-ai tree`, played: no turn has a tree, and nothing else works.
+/// The scripted forge has the writer's commit. No turn holds a tree.
 fn no_claims(words: &[&str]) -> (i32, Value) {
+    if words[0] == "verify-head" {
+        return (0, freeing(words));
+    }
     if words[0] != "free" {
         return (1, json!({"error":"not played","code":"tree"}));
     }
     (0, json!({"key":freeing(words)["key"],"freed":false}))
 }
 
-/// The request of a `tree free`.
+/// The request file of a tree command.
 fn freeing(words: &[&str]) -> Value {
     assert_eq!((words[1], words[3]), ("--request", "--json"));
     serde_json::from_slice(&std::fs::read(words[2]).unwrap()).unwrap()

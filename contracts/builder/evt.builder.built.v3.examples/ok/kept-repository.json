@@ -1,0 +1,68 @@
+{
+  "env": {
+    "id": "whole-compiled-44",
+    "kind": "evt.builder.built",
+    "v": 3,
+    "time": "20261218T164400Z",
+    "sender": "builder.lab1",
+    "about": {
+      "repo": "demo-whole",
+      "pr": 2444,
+      "head": "081758b904176822cd468d609fe391b124fd07d3"
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261218-164114-b70361",
+    "repo": "demo-whole",
+    "head": "081758b904176822cd468d609fe391b124fd07d3",
+    "host": "lab1",
+    "platform": "linux",
+    "arch": "x86_64",
+    "executor": "local",
+    "purpose": "gate",
+    "unit": "repository",
+    "base_sha": "dd89230b3cad6c215c3fa63ace259db25906413a",
+    "tree": "ccbf88defa6735783eca30df2ca7b5c14d2f6444",
+    "recipe_rev": 41,
+    "started_at": "20261218T164114Z",
+    "log_dir": "",
+    "steps": [
+      {
+        "name": "compile",
+        "status": "pass",
+        "selection": "full"
+      },
+      {
+        "name": "lint",
+        "status": "pass"
+      },
+      {
+        "name": "publish",
+        "status": "skipped",
+        "trigger_skip": "main-only"
+      },
+      {
+        "name": "pack",
+        "status": "pass",
+        "index": 4,
+        "artifacts": [
+          "artifacts/pack/tests/unit",
+          "artifacts/pack/tests/night"
+        ]
+      }
+    ],
+    "status": "pass",
+    "compile_only": {
+      "keep": {
+        "stack": "stack-whole-44",
+        "until": "20261219T164000Z"
+      },
+      "quick_steps": [
+        "lint"
+      ]
+    },
+    "proof": "compiled",
+    "compared": "dd89230b3cad6c215c3fa63ace259db25906413a"
+  }
+}

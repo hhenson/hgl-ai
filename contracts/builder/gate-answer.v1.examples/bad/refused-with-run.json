@@ -1,0 +1,10 @@
+{
+  "id": "gate-test-42",
+  "state": "refused",
+  "reason": "The pack is missing.",
+  "value": {
+    "build": "20261218-164114-a70105",
+    "id": "20261218-164510-a70106",
+    "kind": "pack_missing"
+  }
+}

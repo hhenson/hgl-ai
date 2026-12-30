@@ -1,5 +1,5 @@
 //! Resolve the task of each locked PR and the repository gate's records.
-//! These marks carry exact document revisions, without unit gate EVT pairs.
+//! Flow marks also cite the repository gate events for the train.
 use super::*;
 use crate::receiver::train::Landing;
 use crate::receiver::train::scope::RepositoryGate;
@@ -9,6 +9,7 @@ pub(in crate::receiver::train) fn verify(
     cfg: &Config,
     tasks: &hub::Tasks,
     owner: &str,
+    dir: &std::path::Path,
     land: &Landing,
     tree: &str,
     repository: Option<&RepositoryGate>,
@@ -20,6 +21,7 @@ pub(in crate::receiver::train) fn verify(
     hub::within(&hub::runtime()?, wait(&cfg.hub_wait)?, async {
         let source = hub::Reader::open(cfg).await?;
         let inputs = land.inputs();
+        let mut risks = Vec::new();
         for member in &inputs {
             let subject = format!("$KV.doc_forge.risk.{token}.{}", member.pr);
             let mut matches = bounds.iter().filter(|b| b.subject == subject);
@@ -47,6 +49,11 @@ pub(in crate::receiver::train) fn verify(
                     .context("missing task for PR")?,
                 member.head,
             )?;
+            risks.push(doc);
+        }
+        if tasks.flow.is_some() {
+            crate::receiver::flow::verify(&source, tasks, bounds, &risks, dir, cfg, &mut schemas)
+                .await?;
         }
         // Unit mode already verifies every event and record in verify_all.
         let Some(gate) = repository else {
@@ -70,7 +77,56 @@ pub(in crate::receiver::train) fn verify(
             .get(&last.pr)
             .context("missing routing task")?;
         let proof = Proof::new(&source, &tasks.repo, target, None, Some(task), schemas);
-        proof.repository(gate).await
+        let Some(flow) = &tasks.flow else {
+            return proof.repository(gate).await;
+        };
+        let mut citations = None;
+        for m in flow["members"].as_array().context("missing members")? {
+            for need in m["judged"]["needs"].as_array().context("missing needs")? {
+                if need["name"] == "tested" && need.get("proof").is_some() {
+                    let places = &need["proof"]["places"];
+                    ensure!(
+                        citations
+                            .replace(places)
+                            .is_none_or(|prior| prior == places),
+                        "inconsistent tested places"
+                    );
+                }
+            }
+        }
+        let mut ids = BTreeMap::new();
+        for at in citations
+            .and_then(Value::as_array)
+            .context("missing tested places")?
+        {
+            let seq = at.as_u64().context("invalid tested place")?;
+            let (subject, data) = source.event_at(seq).await?;
+            ensure!(
+                bounds
+                    .iter()
+                    .any(|b| b.subject == subject && seq <= b.after),
+                "unbound tested place {seq}"
+            );
+            let event: Value = serde_json::from_slice(&data)?;
+            let id = event["body"]["id"].as_str().context("missing work id")?;
+            ensure!(
+                ids.insert((subject, id.to_owned()), seq).is_none(),
+                "repeated tested event"
+            );
+        }
+        proof
+            .repository_cited(gate, Some(ids), || {
+                use crate::receiver::train::scope::{Objects, Source as _};
+                let recipe = Objects(cfg).file(proof.target.base, "recipe.toml")?;
+                let candidate = Objects(cfg).file(proof.target.tree, "recipe.toml")?;
+                gate.root.full_repository(
+                    &tasks.repo,
+                    &recipe,
+                    &candidate,
+                    cfg.judge_repository.as_deref() == Some(tasks.repo.as_str()),
+                )
+            })
+            .await
     })
 }
 

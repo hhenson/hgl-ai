@@ -156,7 +156,11 @@ impl Change {
         Self::of(&tests, &paths)
     }
 
-    pub(super) fn of(tests: &str, paths: &BTreeSet<String>) -> Result<Self> {
+    pub(crate) fn nightly(&self) -> bool {
+        self.release.is_some()
+    }
+
+    pub(crate) fn of(tests: &str, paths: &BTreeSet<String>) -> Result<Self> {
         Self::from_tests(Tests::parse(tests)?, paths)
     }
 
