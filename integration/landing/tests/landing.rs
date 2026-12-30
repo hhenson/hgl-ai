@@ -20,11 +20,12 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
     net::unix::pipe,
     process::{Child, Command},
 };
 
+#[path = "landing/barrier.rs"]
+mod barrier;
 #[path = "landing/forge.rs"]
 mod forge;
 #[path = "landing/peers.rs"]
@@ -35,6 +36,7 @@ mod release;
 mod scoped;
 #[path = "landing/tasks.rs"]
 mod tasks;
+use barrier::Barrier;
 use forge::{Forge, MAIN, MARK};
 use scoped::Marks;
 use tasks::{Farm, REPO};
@@ -172,10 +174,8 @@ async fn document(hub: &NatsHub, name: &str, wanted: impl Fn(&Value) -> bool) ->
     }
 }
 
-/// Install the receiver as the forge's README has it, with a barrier before it.
-/// The barrier holds the next push of `main` until the test opens it, and then no
-/// other while `once` is there. It returns the end that opens it.
-async fn install(root: &Path, forge: &Forge, hub: &LaidOut, marks: Marks) -> pipe::Sender {
+/// Install the receiver as the forge's README has it.
+async fn install(root: &Path, forge: &Forge, hub: &LaidOut, marks: Marks) {
     let dir = root.display();
     let state = root.join("state");
     std::fs::create_dir(&state).unwrap();
@@ -210,22 +210,6 @@ async fn install(root: &Path, forge: &Forge, hub: &LaidOut, marks: Marks) -> pip
             0o755,
         );
     }
-    ok(Command::new("mkfifo")
-        .arg(root.join("held"))
-        .arg(root.join("open")))
-    .await;
-    let [once, held, open] = ["once", "held", "open"].map(|name| quoted(&root.join(name)));
-    let barrier = format!(
-        "#!/bin/sh\ncase $(cat) in *{MAIN}*) ;; *) exit 0 ;; esac\n\
-         mkdir {once} 2>/dev/null || exit 0\necho held > {held}\nread x < {open}\n"
-    );
-    put(&hooks.join("pre-receive.d/barrier"), &barrier, 0o755);
-    // Open for reading too, and held to the end: neither the open nor a write waits for
-    // the hook, which can end before it reads.
-    let mut open = pipe::OpenOptions::new();
-    open.read_write(true)
-        .open_sender(root.join("open"))
-        .unwrap()
 }
 
 /// The lander's second host: a bare repository. It returns where that says each commit
@@ -391,7 +375,8 @@ async fn land(root: &Path, marks: Marks, operator: &OnceLock<NatsHub>, forge: &O
 
     // Both programs read the same landing settings, as on one host.
     private(&root.join("landing.toml"), &marks.landing());
-    let mut open = install(root, forge, &hub, marks).await;
+    install(root, forge, &hub, marks).await;
+    let mut barrier = Barrier::install(root, forge).await;
 
     // The forge's adaptor, with its webhook.
     let hook = format!("http://{}/hook", forge::address(2));
@@ -460,68 +445,31 @@ async fn land(root: &Path, marks: Marks, operator: &OnceLock<NatsHub>, forge: &O
             .until("the adaptor serves", |m| m.env.kind == "evt.forge.up")
             .await;
         if marks != Marks::Strict {
-            return Box::pin(scoped::land(root, &hub, &mut farm, &mut open)).await;
+            return Box::pin(scoped::land(&hub, &mut farm, &mut barrier)).await;
         }
         let first = farm.start("demo", "a").await;
-        farm.ask(&first).await;
-
-        // The lander has read everything and pushes. An event comes first.
-        pushes(root, &mut farm.events).await;
-        let fence = forge_ref(forge, MARK)
-            .await
-            .expect("the lander's fence passed the receiver");
         let other = About {
             repo: Some("other".into()),
             issue: Some(9),
             head: Some(first.head.clone()),
             ..Default::default()
         };
-        let late = farm
-            .bridge
-            .publish(peers::turn(&other, &first.main))
-            .await
-            .unwrap()
-            .place;
-        assert_eq!(forge_ref(forge, MAIN).await.as_ref(), Some(&first.main));
-        open.write_all(b"go\n").await.unwrap();
-
-        let merge = farm.landed(&first).await;
-        farm.closed(&first, &merge).await;
-
-        // Both attempts are counted, the refusal by the place that was late.
-        let counted = |v: &Value| v["counted"].as_array().is_some_and(|c| c.len() == 2);
-        let dispatch = document(&farm.state, "doc.lander.dispatch.demo", counted).await;
-        let [refused, taken] = [0, 1].map(|n| dispatch.value["counted"][n].clone());
-        let passed = &refused["outcome"]["hub"];
-        assert_eq!(passed["subject"], "evt.bridge.turn", "{refused}");
+        let turn = peers::turn(&other, &first.main);
+        let landed = barrier::retried(&mut barrier, &mut farm, &first, turn, 0);
+        let mark = Box::pin(landed).await.mark;
         assert_eq!(
-            (&passed["stream"], &passed["found"]),
-            (&json!("EVT"), &json!(late.seq))
-        );
-        assert!(passed["after"].as_u64().unwrap() < late.seq);
-        assert_eq!(taken["outcome"], "landed");
-
-        // The attempt that landed is a mark of the forge, after the fence. The
-        // refused one is not.
-        let stated = stated(forge, &fence).await;
-        let of = |n: &Value| stated.iter().find(|a| a["nonce"] == n["nonce"]);
-        let attempt = of(&taken).expect("the mark of the landing");
-        assert_eq!(
-            (&attempt["v"], &attempt["land"]["by"]),
+            (&mark["v"], &mark["land"]["by"]),
             (&json!(1), &json!("rules"))
         );
-        assert_eq!(attempt["land"]["head"], *first.head);
-        assert!(of(&refused).is_none(), "{stated:?}");
+        assert_eq!(mark["land"]["head"], *first.head);
 
         // Another task, of another unit: the same programs and the same settings.
         let second = farm.start("extra", "b").await;
         assert_ne!(second.main, first.main);
         // The adaptor is away while it lands, and catches up when it starts.
-        std::fs::remove_dir(root.join("once")).unwrap();
-        farm.ask(&second).await;
-        pushes(root, &mut farm.events).await;
+        barrier.ask(&mut farm, &second).await;
         adaptor.kill().await.unwrap();
-        open.write_all(b"go\n").await.unwrap();
+        barrier.open().await;
         let merge = farm.landed(&second).await;
         std::fs::copy(root.join("adaptor.toml"), root.join("adaptor-again.toml")).unwrap();
         adaptor = start(root, "adaptor-again", &program("hgl-ai-forge"), &[]);
@@ -538,17 +486,6 @@ async fn land(root: &Path, marks: Marks, operator: &OnceLock<NatsHub>, forge: &O
         ended = server.wait() => panic!("Forgejo ended: {ended:?}"),
         () = gate => panic!("the played builder ended"),
         () = landing => {}
-    }
-}
-
-/// Until the barrier holds a push of `main`.
-async fn pushes(root: &Path, events: &mut Events) {
-    let held = pipe::OpenOptions::new().open_receiver(root.join("held"));
-    let mut held = held.unwrap();
-    let mut said = [0; 5];
-    tokio::select! {
-        read = held.read_exact(&mut said) => assert_eq!(read.unwrap(), 5),
-        m = events.until("never", |_| false) => panic!("{}", m.body),
     }
 }
 

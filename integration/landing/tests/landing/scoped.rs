@@ -3,17 +3,14 @@
 //! trains, v6 for one with a single gate. In each push something is stored after the
 //! lander's last read. Only a turn of another task lets the refs move.
 use crate::{
-    Events, UNITS, document,
-    forge::{Forge, MAIN, MARK},
-    forge_ref, peers, pushes, stated,
+    UNITS,
+    barrier::{Barrier, Retried, TURN, counted, mark_of, retried},
+    peers,
     tasks::{Farm, Task},
 };
 use hgl_ai_kit::{About, Hub, testing::layout::LaidOut};
 use serde_json::{Value, json};
-use std::path::Path;
-use tokio::{io::AsyncWriteExt, net::unix::pipe};
 
-const TURN: &str = "evt.bridge.turn";
 const PLATFORM: &str = "linux-x86_64";
 const WHOLE: &str = "repository";
 
@@ -152,37 +149,12 @@ impl Marks {
     }
 }
 
-/// What became of the attempts so far, which are this many.
-async fn counted(farm: &Farm<'_>, many: usize) -> Vec<Value> {
-    let rows = |v: &Value| v["counted"].as_array().cloned().unwrap_or_default();
-    let enough = |v: &Value| rows(v).len() >= many;
-    let doc = document(&farm.state, "doc.lander.dispatch.demo", enough).await;
-    let counted = rows(&doc.value);
-    assert_eq!(counted.len(), many, "{counted:?}");
-    counted
-}
-
-/// Until the barrier holds the push of this task. It returns the mark from before it.
-async fn held(root: &Path, events: &mut Events, forge: &Forge, task: &Task) -> String {
-    pushes(root, events).await;
-    assert_eq!(forge_ref(forge, MAIN).await.as_ref(), Some(&task.main));
-    let fence = forge_ref(forge, MARK).await;
-    fence.expect("the lander's fence passed the receiver")
-}
-
-/// The mark that states this attempt, if the forge took it after `fence`.
-async fn mark_of(farm: &Farm<'_>, fence: &str, attempt: &Value) -> Option<Value> {
-    let marks = stated(farm.forge, fence).await;
-    marks.into_iter().find(|m| m["nonce"] == attempt["nonce"])
-}
-
-pub async fn land(root: &Path, hub: &LaidOut, farm: &mut Farm<'_>, open: &mut pipe::Sender) {
+pub async fn land(hub: &LaidOut, farm: &mut Farm<'_>, barrier: &mut Barrier<'_>) {
     let marks = farm.marks;
 
     // A turn of another task of the same repository: the first attempt moves both refs.
     let first = farm.start("demo", "a").await;
-    farm.ask(&first).await;
-    let fence = held(root, &mut farm.events, farm.forge, &first).await;
+    let fence = barrier.ask(farm, &first).await;
     let other = About {
         repo: Some("demo".into()),
         issue: Some(999),
@@ -191,7 +163,7 @@ pub async fn land(root: &Path, hub: &LaidOut, farm: &mut Farm<'_>, open: &mut pi
     };
     let turn = peers::turn(&other, &first.main);
     let late = farm.bridge.publish(turn).await.unwrap().place.seq;
-    open.write_all(b"go\n").await.unwrap();
+    barrier.open().await;
     let merge = farm.landed(&first).await;
     let attempts = counted(farm, 1).await;
     assert_eq!(attempts[0]["outcome"], "landed", "{attempts:?}");
@@ -203,41 +175,22 @@ pub async fn land(root: &Path, hub: &LaidOut, farm: &mut Farm<'_>, open: &mut pi
 
     // A turn of the member's own reviewer: neither ref moves. The next attempt has read it.
     let second = farm.start("extra", "b").await;
-    std::fs::remove_dir(root.join("once")).unwrap();
-    farm.ask(&second).await;
-    let fence = held(root, &mut farm.events, farm.forge, &second).await;
     let turn = peers::read(&second.about);
-    let late = farm.bridge.publish(turn).await.unwrap().place.seq;
-    open.write_all(b"go\n").await.unwrap();
-    let merge = farm.landed(&second).await;
-    let attempts = counted(farm, 3).await;
-    let (refused, taken) = (&attempts[1], &attempts[2]);
-    let passed = &refused["outcome"]["hub"];
-    assert_eq!(passed["subject"], TURN, "{refused}");
-    assert_eq!(passed["stream"], "EVT");
-    assert_eq!(passed["found"], json!(late));
-    assert!(passed["after"].as_u64().unwrap() < late);
-    assert_eq!(mark_of(farm, &fence, refused).await, None);
-    assert_eq!(taken["outcome"], "landed");
-    let mark = mark_of(farm, &fence, taken).await;
-    let mark = mark.expect("the mark of the landing");
+    let landed = Box::pin(retried(barrier, farm, &second, turn, 1)).await;
+    let Retried { late, merge, mark } = landed;
     assert!(marks.check(&mark, &second, &merge) >= late, "{mark}");
-    farm.closed(&second, &merge).await;
 
     // A place that nobody can read: neither ref moves. The lander cannot get past it
     // either, so this comes last, and from here on the test takes no event.
     let third = farm.start("demo", "c").await;
-    std::fs::remove_dir(root.join("once")).unwrap();
-    farm.ask(&third).await;
-    let fence = held(root, &mut farm.events, farm.forge, &third).await;
+    let fence = barrier.ask(farm, &third).await;
     let sent = hub.admin().publish(TURN, "broken".into()).await.unwrap();
     let broken = sent.await.unwrap().sequence;
-    open.write_all(b"go\n").await.unwrap();
+    barrier.refused(farm.forge, &third, &fence).await;
     let attempts = counted(farm, 4).await;
     let refused = &attempts[3];
     let why = refused["outcome"]["other"].as_str().unwrap_or_default();
     let place = format!("unreadable EVT place {broken}");
     assert!(why.contains(&place), "{refused}");
-    assert_eq!(forge_ref(farm.forge, MAIN).await, Some(third.main));
     assert_eq!(mark_of(farm, &fence, refused).await, None);
 }

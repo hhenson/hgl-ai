@@ -44,10 +44,17 @@ servers:
 | `Units` | two units, each with its gate | v7 `units`, a train of one | `train_repositories` of the lander, `unit_train_repositories` and `judge_repository` of the receiver |
 | `Repository` | one gate, `repository` | v6 | |
 
-The receiver has `landing_settings` in every run. For these marks it also reads the
-recipes, the risk record and the records of the played gate, and proves them. Each of the
-two lands three tasks. The barrier holds the first push of each while something is stored
-in the hub:
+The receiver has `landing_settings` in every run. For both marks it compares them with the
+mark and checks the risk record. Of the gate it checks:
+
+- v7 `units`: the records of the build and the run, their events, and that their steps are
+  those of the units' recipes, which it reads itself.
+- v6: the merge's `tests.toml` and the records of the build and the run. It does not
+  rebuild the steps from `recipe.toml`: it does so only for a kept compile gate, which is
+  not played here.
+
+Each of the two runs lands two tasks and has a third refused. The barrier, a hook before
+the receiver, holds the first push of each while something is stored in the hub:
 
 1. A turn of another task of the same repository. The first attempt moves `main` and the
    mark, whose bound on the turns is before that turn.
@@ -56,7 +63,12 @@ in the hub:
 3. A turn that cannot be read. Neither ref moves, and the refusal names the place. The run
    ends here, as the lander gets no further either.
 
-Not covered: a train of two or more, v7 `repository`, and later events other than turns.
+After a refusal the lander first pushes a fence, which moves the mark alone. The barrier
+holds that too, in the first run as well, while the test compares both refs with where they
+were before the refused push.
+
+Not covered: a train of two or more, v7 `repository`, a kept compile gate, and
+later events other than turns.
 
 The settings have one `[[forge.ready]]` row for the repository and a gate row for each
 gate. They are written before the programs start. No other program starts again. One
