@@ -9769,6 +9769,34 @@ async fn a_not_run_stall_that_names_its_seat_by_parts_is_a_row_of_the_task() {
     }
 }
 
+#[tokio::test]
+async fn reader_stopped_stalls_are_recorded_and_replayed() {
+    for name in ["reader-stopped", "reader-stopped-minimal"] {
+        let (_, c) = context();
+        let stall = example("evt.watcher.stall.v4", name);
+        apply(&Projector::default(), &c, stall.clone(), 1).await;
+        let entry = get(&c, "event.00000000000000000001").await;
+        assert_eq!(entry["message"]["body"], stall["body"], "{name}");
+        assert_eq!(entry["message"]["env"]["v"], 4, "{name}");
+        assert!(entry.get("pending").is_none(), "{name}");
+
+        let live = picture(&c).await;
+        apply(&Projector::default(), &c, stall, 1).await;
+        assert_eq!(picture(&c).await, live, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_reader_stopped_stall_with_zero_waiting_is_refused() {
+    let (_, c) = context();
+    let stall = serde_json::from_str(
+        &inputs::CONTRACTS["watcher/evt.watcher.stall.v4.examples/bad/reader-stopped-zero-waiting.json"],
+    )
+    .unwrap();
+    refuse(&Projector::default(), &c, stall, 1, "zero waiting").await;
+    assert!(c.hub.doc_keys("doc.state.event.").await.unwrap().is_empty());
+}
+
 /// The coordinator's escalation, its note as the bridge takes it, and the
 /// controller's turn on it (hgl-ai#5125).
 fn escalation(reason: &str) -> [Value; 4] {
