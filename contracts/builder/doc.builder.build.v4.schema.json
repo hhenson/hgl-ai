@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. doc.builder.build.<id>, the value. Use v4 for reserved compile-only builds. Keep v3's RunRecord and require compile_only.keep both in the record and in its original request. The builder copies keep unchanged. Unreserved builds retain their existing record contracts.",
+  "$ref": "doc.builder.build.v3.schema.json",
+  "type": "object",
+  "properties": {
+    "compile_only": {
+      "type": "object",
+      "required": [
+        "keep"
+      ]
+    },
+    "asked": {
+      "properties": {
+        "request": {
+          "properties": {
+            "body": {
+              "properties": {
+                "compile_only": {
+                  "required": [
+                    "keep"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "reservation_ended": {
+      "description": "The builder alone records the first end of compile_only.keep, even while the build is in progress. It preserves this field on every later write. A deadline end uses keep.until as its time. An expired deadline is effective even before this field is written.",
+      "type": "object",
+      "properties": {
+        "at": {
+          "$ref": "../common/envelope.v1.schema.json#/properties/time"
+        },
+        "reason": {
+          "enum": [
+            "release",
+            "deadline"
+          ]
+        }
+      },
+      "required": [
+        "at",
+        "reason"
+      ]
+    }
+  },
+  "required": [
+    "compile_only"
+  ]
+}

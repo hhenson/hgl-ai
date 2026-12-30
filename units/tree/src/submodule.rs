@@ -569,9 +569,24 @@ impl Trees {
     /// is an error, which the caller can retry.
     pub(crate) fn served(&self, task: &Path, address: &str, commits: &[String]) -> Result<bool> {
         let tmp = clean::scratch_dir(task)?;
-        let empty = tempfile::tempdir_in(&tmp).map_err(|e| TreeError::io(&tmp, e))?;
+        self.served_in(&tmp, address, commits)
+    }
+
+    /// Probe origin from an empty repository in the caller's scratch directory.
+    pub(crate) fn served_in(
+        &self,
+        scratch: &Path,
+        address: &str,
+        commits: &[String],
+    ) -> Result<bool> {
+        let empty = tempfile::tempdir_in(scratch).map_err(|e| TreeError::io(scratch, e))?;
         let at = empty.path();
-        let env = [("GIT_DIR", at.as_os_str())];
+        let objects = at.join("objects");
+        let env = [
+            ("GIT_DIR", at.as_os_str()),
+            ("GIT_OBJECT_DIRECTORY", objects.as_os_str()),
+            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", std::ffi::OsStr::new("")),
+        ];
         let git = &self.git.git;
         git.run_env(at, ["init", "--quiet", "--bare", "--template="], &env)?;
         let fetch = [
@@ -580,6 +595,7 @@ impl Trees {
             "--depth=1",
             "--filter=tree:0",
             "--no-tags",
+            "--no-recurse-submodules",
             "--no-write-fetch-head",
             "--",
             address,

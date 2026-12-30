@@ -26,6 +26,23 @@ const HEALTH_MAX_GIT_DEPTH: usize = 32;
 /// before `hgl_ai_kit::command::parse` reads and decodes any request payload, so
 /// malformed JSON or an open stdin still returns `Usage` (exit 2) without blocking.
 pub fn health_usage_error(args: &[String]) -> Option<Usage> {
+    let (words, has_request) = tree_words(args);
+    let rest = match words.as_slice() {
+        ["tree", "health", rest @ ..] | ["health", rest @ ..] => rest,
+        _ => return None,
+    };
+    if let Some(extra) = rest.first() {
+        let msg = format!("unexpected argument {extra:?}; {HEALTH_USAGE}");
+        return Some(Usage(msg));
+    }
+    if has_request {
+        let msg = format!("health takes no --request; {HEALTH_USAGE}");
+        return Some(Usage(msg));
+    }
+    None
+}
+
+fn tree_words(args: &[String]) -> (Vec<&str>, bool) {
     let mut words = Vec::new();
     let mut has_request = false;
     let mut it = args.iter();
@@ -49,23 +66,23 @@ pub fn health_usage_error(args: &[String]) -> Option<Usage> {
             _ => words.push(arg.as_str()),
         }
     }
-    let rest = match words.as_slice() {
-        ["tree", "health", rest @ ..] | ["health", rest @ ..] => rest,
-        _ => return None,
-    };
-    if let Some(extra) = rest.first() {
-        let msg = format!("unexpected argument {extra:?}; {HEALTH_USAGE}");
-        return Some(Usage(msg));
-    }
-    if has_request {
-        let msg = format!("health takes no --request; {HEALTH_USAGE}");
-        return Some(Usage(msg));
-    }
-    None
+    (words, has_request)
 }
 
-/// Dispatch CLI arguments while rejecting invalid `health` invocations before decoding
-/// any `--request` payload.
+pub fn is_verify_head(args: &[String]) -> bool {
+    matches!(tree_words(args).0.as_slice(), ["tree", "verify-head", ..])
+}
+
+fn verify_error(code: &str, error: impl std::fmt::Display) -> anyhow::Error {
+    let message = single_line(&error.to_string(), 1024);
+    WithValue::new(
+        anyhow::anyhow!("{message}"),
+        json!({"code": code, "error": message}),
+    )
+    .into()
+}
+
+/// Validate health arguments before reading input and report verify-head request errors as JSON.
 pub fn run_args(
     args: &[String],
     parse: impl FnOnce(&[String], &mut dyn std::io::Read) -> anyhow::Result<Ctx>,
@@ -75,7 +92,13 @@ pub fn run_args(
 ) -> i32 {
     let parsed = match health_usage_error(args) {
         Some(usage) => Err(usage.into()),
-        None => parse(args, stdin),
+        None => parse(args, stdin).map_err(|error| {
+            if is_verify_head(args) && !error.is::<Usage>() {
+                verify_error("bad-request", error)
+            } else {
+                error
+            }
+        }),
     };
     hgl_ai_kit::command::run_parsed(&Tree, args, parsed, stdin, out, err)
 }
@@ -278,6 +301,54 @@ struct Settings {
     stale_after: Option<String>,
 }
 
+impl Settings {
+    fn trees(&self) -> anyhow::Result<Trees> {
+        anyhow::ensure!(
+            valid_name(&self.host, false) && self.remote.clone_url.contains("{repo}"),
+            "invalid tree host or clone_url"
+        );
+        Ok(Trees::with(
+            Layout::new(settings::expand(&self.work_root)?)?,
+            &self.host,
+            &self.remote,
+            Git::default(),
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+struct VerifyHead {
+    repo: String,
+    head: String,
+}
+
+fn verify_head(ctx: &Ctx) -> anyhow::Result<Done> {
+    let request: VerifyHead = ctx
+        .request
+        .as_ref()
+        .ok_or_else(|| verify_error("bad-request", "verify-head requires a request"))
+        .and_then(|value| place::parse(value).map_err(|e| verify_error("bad-request", e)))?;
+    check_task_repo(&request.repo).map_err(|e| verify_error("bad-request", e))?;
+    check_head(&request.head).map_err(|e| verify_error("bad-request", e))?;
+    let trees = ctx
+        .host_file()
+        .and_then(|path| settings::load_from::<Settings>(&path, "tree").map_err(Into::into))
+        .and_then(|config| config.trees())
+        .map_err(|e| verify_error("not-clean", e))?;
+    trees
+        .verify_head(&request.repo, &request.head)
+        .map_err(|e| {
+            let code = match &e {
+                TreeError::Refused(code, _) => *code,
+                _ => "not-clean",
+            };
+            verify_error(code, e)
+        })?;
+    let value = json!({"repo": request.repo, "head": request.head});
+    let text = value.to_string();
+    Ok(Done::new(value, text))
+}
+
 impl Command for Tree {
     fn unit(&self) -> &str {
         "tree"
@@ -358,6 +429,7 @@ impl Tree {
                  tree list [--local] [--stale] [--repo REPO] [--seat SEAT] \
                  [--kind task|review|test|debug|gate|main] [--limit N] [--no-size] [--json], \
                  tree health [--json], \
+                 tree verify-head --request FILE --json, \
                  or tree override release KEY --at ID --reason TEXT --json"
                     .into(),
             )
@@ -367,6 +439,9 @@ impl Tree {
         };
         if *cmd == "health" {
             return self.run_health_with(ctx, args, probe_default_git, &probe_git_lock);
+        }
+        if *cmd == "verify-head" && args.is_empty() {
+            return verify_head(ctx);
         }
         let legacy_remove = |args: &[&str]| {
             matches!(
@@ -387,16 +462,7 @@ impl Tree {
             _ => return Err(usage().into()),
         };
         let config: Settings = settings::load_from(&ctx.host_file()?, "tree")?;
-        anyhow::ensure!(
-            valid_name(&config.host, false) && config.remote.clone_url.contains("{repo}"),
-            "invalid tree host or clone_url"
-        );
-        let trees = Trees::with(
-            Layout::new(settings::expand(&config.work_root)?)?,
-            &config.host,
-            &config.remote,
-            Git::default(),
-        );
+        let trees = config.trees()?;
         let request = ctx.request.as_ref().unwrap_or(&Value::Null);
         let result = match (*cmd, args) {
             ("list", _) => {
