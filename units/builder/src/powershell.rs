@@ -22,8 +22,20 @@ pub(crate) fn select<'a>(recipe: &'a Recipe, name: &str) -> Result<&'a crate::St
 }
 
 /// Plan one Windows x64 step. The caller supplies a trusted tree with its
-/// prerequisites already staged. No checkout, service or cap is involved.
+/// prerequisites already staged. Compile width is capped at eight jobs or
+/// the recipe's smaller limit.
 pub fn plan(tree: &Path, text: &str, name: &str) -> Result<Command, RecipeError> {
+    plan_with_jobs(tree, text, name, DEFAULT_STEP_JOBS)
+}
+
+pub(crate) const DEFAULT_STEP_JOBS: usize = 8;
+
+pub(crate) fn plan_with_jobs(
+    tree: &Path,
+    text: &str,
+    name: &str,
+    host_jobs: usize,
+) -> Result<Command, RecipeError> {
     let recipe = Recipe::parse(text).map_err(RecipeError::told)?;
     let step = select(&recipe, name)?;
     let run = step
@@ -33,6 +45,11 @@ pub fn plan(tree: &Path, text: &str, name: &str) -> Result<Command, RecipeError>
     for (key, value) in recipe.env.iter().chain(&step.env) {
         env.push((key.clone(), expand_vars(value, &env)));
     }
+    let jobs = step
+        .jobs
+        .or(step.min_jobs)
+        .map_or(host_jobs, |jobs| host_jobs.min(jobs as usize));
+    crate::step_width::bound_windows_jobs(jobs, &mut env);
     let mut cmd = Command::new("powershell.exe");
     cmd.current_dir(tree.join(&step.cwd))
         .envs(env)
@@ -77,6 +94,50 @@ run.windows = "cargo build"
             .collect::<std::collections::BTreeMap<_, _>>();
         assert_eq!(env["FIRST"], "it's $unknown");
         assert_eq!(env["SECOND"], "it's $unknown & more");
+    }
+
+    #[test]
+    fn plans_compile_width_after_recipe_and_step_environment() {
+        let recipe = r#"
+repo = "sample"
+[[step]]
+name = "compile"
+run.windows = "cargo build"
+"#;
+        for (extra, host_jobs, expected) in [
+            ("jobs = 4", 8, ["4", "4", "4"]),
+            ("jobs = 12", 8, ["8", "8", "8"]),
+            (
+                "jobs = 4\nenv = { CMAKE_BUILD_PARALLEL_LEVEL = '2' }",
+                8,
+                ["4", "4", "2"],
+            ),
+            ("min_jobs = 2\nmemory_per_job_mib = 512", 8, ["2", "2", "2"]),
+            ("", 8, ["8", "8", "8"]),
+            ("", 3, ["3", "3", "3"]),
+        ] {
+            let cmd = plan_with_jobs(
+                Path::new("tree"),
+                &format!("{recipe}{extra}"),
+                "compile",
+                host_jobs,
+            )
+            .unwrap();
+            let env = cmd.get_envs().collect::<std::collections::BTreeMap<_, _>>();
+            for (key, value) in [
+                "CARGO_BUILD_JOBS",
+                "RUST_TEST_THREADS",
+                "CMAKE_BUILD_PARALLEL_LEVEL",
+            ]
+            .into_iter()
+            .zip(expected)
+            {
+                assert_eq!(
+                    env[std::ffi::OsStr::new(key)],
+                    Some(std::ffi::OsStr::new(value))
+                );
+            }
+        }
     }
 
     #[test]
