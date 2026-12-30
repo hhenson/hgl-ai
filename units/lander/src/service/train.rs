@@ -336,11 +336,7 @@ impl Train {
             let why = refused.fold(why.to_owned(), |why, refused| format!("{why}: {refused}"));
             standing.replace(5, on(5, why));
         }
-        let mut line = format!(
-            "{name} member {} of {}",
-            index + 1 - start,
-            end - start
-        );
+        let mut line = format!("{name} member {} of {}", index + 1 - start, end - start);
         let note = self.notes.get(&pr);
         if note.is_none() {
             line += &format!(" on {}", member.main);

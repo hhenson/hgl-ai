@@ -27,7 +27,10 @@ fn long_compile_note_keeps_gate_and_refusal_count_on_line_nine() {
     let status = active_judged.standing.status(&active, None, &[], (1, 2));
     let record = status["lines"][8]["record"].as_str().unwrap();
     assert_eq!(record.len(), crate::standing::LINE);
-    assert!(record.contains(&format!("refused attempts: 2, {gate}")), "{record}");
+    assert!(
+        record.contains(&format!("refused attempts: 2, {gate}")),
+        "{record}"
+    );
 
     train.describe(next.pr, &mut next_judged);
     let status = next_judged.standing.status(&next, None, &[], (2, 2));
