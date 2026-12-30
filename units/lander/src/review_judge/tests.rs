@@ -1357,6 +1357,52 @@ mod flow_tests {
     }
 
     #[test]
+    fn stale_main_does_not_clear_an_open_finding_or_end_the_ask() {
+        let doc = json!({"flow":[{"id":"parallel","steps":{
+            "join":{"needs":[]},"land":{"needs":["no-finding","tested"]}}}]});
+        let mut s = pending(read(&doc, "head", Time::UNIX_EPOCH));
+        assert!(s.join_gate() && s.only_gate_open());
+        s.open_finding(anyhow::anyhow!("review findings at EVT 17"));
+        assert!(!s.can_join());
+        assert!(s.end().is_none());
+        assert!(s.review_wait().is_none());
+        assert!(!s.only_gate_open());
+    }
+
+    #[test]
+    fn draft_and_question_waivers_do_not_skip_signoff_or_receiver_coverage() {
+        let clock = ScriptedClock::at_epoch();
+        let head = "a".repeat(40);
+        let mut doc = json!({"flow":[{"id":"fast","steps":{
+            "join":{"needs":["pull-request","no-hold"]},
+            "land":{"needs":["pull-request","no-hold","signed","tested"]}}}],
+            "waivers":{}});
+        let check = |doc: &Value| {
+            let mut s = pending(read(doc, &head, clock.now()));
+            s.proof(1, crate::tier::require_ready(true));
+            s.proof::<()>(7, Err(on(7, "owner-question label")));
+            s
+        };
+        let s = check(&doc);
+        assert!(!s.can_join() && !s.only_gate_open());
+        for proof in ["pull-request", "no-hold"] {
+            doc["waivers"][proof] = json!({"repo":"hgl-ai","issue":5,"head":head,"proof":proof,
+                "until":utc_stamp(clock.now()+crate::settings::seconds(60)),
+                "set":{"by":"owner","reason":"urgent","rev":2,"at":utc_stamp(clock.now())}});
+        }
+        let mut s = check(&doc);
+        assert!(s.join_gate() && s.only_gate_open());
+        s.proof::<()>(3, Err(on(3, "missing sign-off")));
+        assert!(s.join_gate() && !s.only_gate_open());
+        let mut s = check(&doc);
+        let risk = crate::risk::At::with_closing_issue();
+        s.receiver_coverage(&risk, &[12, 41]);
+        assert!(s.join_gate() && s.only_gate_open());
+        s.receiver_coverage(&risk, &[12]);
+        assert!(!s.can_join() && !s.only_gate_open());
+    }
+
+    #[test]
     fn exact_head_waivers_expire_and_the_gate_is_always_required() {
         let clock = ScriptedClock::at_epoch();
         let head = "a".repeat(40);
@@ -1437,6 +1483,11 @@ mod flow_tests {
         assert_eq!(f.unknown(false), Some("future"));
         let j = f.judged.unwrap();
         assert_eq!(j["rule"], json!({"id":"fast","rev":7,"needs":["future"]}));
+        assert!(
+            j["exceptions"].as_array().unwrap().contains(
+                &json!({"proof":"tested","kind":"omitted","by":"owner","reason":"urgent"})
+            )
+        );
         assert_eq!(
             j["exceptions"][0],
             json!({"proof":"pull-request","kind":"omitted","by":"owner","reason":"urgent"})

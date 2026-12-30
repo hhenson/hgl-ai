@@ -2301,7 +2301,7 @@ impl Lander {
             let Ok(originals) = complete_originals(&view.events, &view.passed) else {
                 continue;
             };
-            let Ok(tier) = crate::tier::from_originals(target, &originals) else {
+            let Ok((tier, _)) = crate::tier::bound(target, &originals) else {
                 continue;
             };
             let cutoff =
@@ -3600,7 +3600,7 @@ impl Lander {
         };
         let originals =
             complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
-        let after = crate::tier::from_originals(target, &originals)?.after;
+        let after = crate::tier::bound(target, &originals)?.0.after;
         let cutoff = Asked::cutoff(asked.ok(), after);
         let after = cutoff.request_after(&originals);
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
@@ -4615,6 +4615,7 @@ impl Unit for Front {
         checks.push(caught_up(lander.hub.as_ref(), history, tail).await);
         let figures = lander.settings.current().figures;
         checks.push(Batch::health(lander.hub.as_ref(), figures.batch).await);
+        checks.push(crate::flow::health(lander.hub.as_ref()).await);
         let (first, most) = (figures.attempts_counted, figures.attempts_hub_percent);
         let counted = lander.counted.lock().expect("attempts").clone();
         let lines: Vec<_> = counted

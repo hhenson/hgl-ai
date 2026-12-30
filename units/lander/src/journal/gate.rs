@@ -423,7 +423,7 @@ impl Gate<'_> {
                 return Err(e);
             }
         }
-        let seen = crate::tier::from_originals(target, &originals)?;
+        let (seen, _) = crate::tier::bound(target, &originals)?;
         let until = lease.min(hub.clock().now() + self.risk_wait);
         let proof = risk::ask(hub, target, seen.stay, until).await;
         proof.map_err(|e| on(1, format!("{e:#}")))
@@ -524,14 +524,14 @@ impl Gate<'_> {
             return (st, None);
         };
 
-        let seen = st.take(1, crate::tier::from_originals(target, &originals));
+        let seen = st.take(1, crate::tier::bound(target, &originals));
         let settings = self.read_settings().and_then(|read| {
             // Its line can have been set since the round began.
             ensure!(!follow::is_followed(&read.1, target.repo), follow::REFUSED);
             Ok(read)
         });
         let settings = st.take(5, settings);
-        let (Some(seen), Some((settings, file))) = (seen, settings) else {
+        let (Some((seen, draft)), Some((settings, file))) = (seen, settings) else {
             st.take::<()>(1, Err(anyhow::anyhow!("not judged without the settings")));
             return (st, None);
         };
@@ -616,6 +616,7 @@ impl Gate<'_> {
             );
             st.apply(flow);
         }
+        st.proof(1, crate::tier::require_ready(draft));
         st.proof(4, require_clear_threads(target, &originals));
         if let Some((at, labels)) = &risk {
             st.proof(1, at.closes_only_the_task());
@@ -633,7 +634,9 @@ impl Gate<'_> {
         };
         // Where the tier is unknown, the review is required.
         let waived = match &tier {
-            Some(Ok((tier, read))) if !tier.review_receipt && *read == settings => Some(tier.tier),
+            Some(Ok((tier, read, _))) if !tier.review_receipt && *read == settings => {
+                Some(tier.tier)
+            }
             _ => None,
         };
         let mut review = None;
@@ -680,7 +683,7 @@ impl Gate<'_> {
                 } else {
                     ends(Status::Fails, "findings", "BLOCKED", why)
                 };
-                st.proof::<()>(4, Err(e));
+                st.open_finding(e);
             }
         }
         // Whatever the review lacks, a freeze is shown beside it.
@@ -711,7 +714,12 @@ impl Gate<'_> {
             let why = format!("ok: passed on {mains}, and its inputs are the same now");
             st.says(5, &why);
         }
-        let tier = tier.and_then(|tier| st.take(1, tier));
+        let tier = tier
+            .and_then(|tier| st.take(1, tier))
+            .map(|(assessment, text, questions)| {
+                st.proof(7, questions);
+                (assessment, text)
+            });
         let current =
             async { crate::tier::require_current(self.events, self.passed, current_evt().await?) };
         st.take(1, current.await);
@@ -762,7 +770,7 @@ impl Gate<'_> {
         }
         let asked = self.asked.map_err(|why| anyhow::anyhow!("{why}"));
         if let (Some(asked), Some((risk, _))) = (st.take(6, asked), &risk) {
-            st.proof(6, risk.covered(&asked.issues));
+            st.receiver_coverage(risk, &asked.issues);
         }
         let (
             Some(facts),

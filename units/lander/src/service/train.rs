@@ -682,6 +682,15 @@ impl Lander {
         let mut ordered: Vec<_> = asks.iter().collect();
         ordered.sort_by_key(|(ask, _)| places.get(&ask.request).copied().unwrap_or(usize::MAX));
         reviews.retain(|id| asks.iter().any(|(a, _)| a.request == id));
+        if !reviews.excluded.is_empty() {
+            let ws = &lane.remotes.as_ref().context("no Git remotes")?.ws;
+            let queued: Vec<_> = ordered.iter().map(|(ask, _)| ask).collect();
+            reviews
+                .extend(&queued, &order, &lane.gates, async |a, b| {
+                    ws.is_ancestor(a, b).await
+                })
+                .await?;
+        }
         let mut deferred = BTreeSet::new();
         let mut ready = Vec::new();
         let mut statuses = Vec::new();
@@ -1166,7 +1175,7 @@ impl Lander {
             let progress = self
                 .train_gate(s, r, remote, &gate, plan, view, saved, train)
                 .await?;
-            let prior_reviews = reviews.clone();
+            let previous_start = reviews.since;
             let mut missing = BTreeSet::new();
             let mut landable = true;
             let mut minutes = 20;
@@ -1182,8 +1191,26 @@ impl Lander {
                     }
                 }
             }
-            if !matches!(&progress, Progress::Passed(_)) || missing.is_empty() {
-                reviews.since = None;
+            reviews.observe(
+                self.now(),
+                matches!(&progress, Progress::Passed(_)) && !missing.is_empty(),
+            );
+            // Expiry removes the members even if old jobs are still draining.
+            // The replacement gate remains fenced by train_ended.
+            let expired = if reviews.since.is_some() {
+                lane.train_recheck_at = reviews.deadline(self.now(), minutes);
+                lane.train_recheck_at.is_none()
+            } else {
+                false
+            };
+            if expired {
+                reviews.exclude(missing);
+                train.again = true;
+            }
+            if expired || previous_start != reviews.since {
+                let mut slot = r.slot.lock().await;
+                let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+                journal.save_review_wait(&gate, reviews).await?;
             }
             match progress {
                 Progress::Waiting => {}
@@ -1199,23 +1226,14 @@ impl Lander {
                     train.draining = Some(gate.tip().merge.clone());
                 }
                 Progress::Passed(_) if !landable => {
-                    train.isolating = Some("train gate passed, waiting for landing proofs".into());
-                    if !missing.is_empty() {
-                        if let Some(due) = reviews.deadline(self.now(), minutes) {
-                            lane.train_recheck_at = Some(due);
-                            train.isolating = Some(format!(
-                                "train gate passed, waiting for review until {}",
-                                hgl_ai_kit::clock::utc_stamp(due)
-                            ));
-                        } else {
-                            reviews
-                                .exclude(&gate.members, &missing, &lane.gates, async |a, b| {
-                                    remote.ws.is_ancestor(a, b).await
-                                })
-                                .await?;
-                            train.again = true;
-                        }
-                    }
+                    train.isolating = Some(match lane.train_recheck_at {
+                        Some(due) => format!(
+                            "train gate passed, waiting for review until {}",
+                            hgl_ai_kit::clock::utc_stamp(due)
+                        ),
+                        None if expired => "review wait expired, forming a new train".into(),
+                        None => "train gate passed, waiting for landing proofs".into(),
+                    });
                 }
                 Progress::Passed(work) => {
                     train.passed = true;
@@ -1256,11 +1274,6 @@ impl Lander {
                         return Ok(());
                     }
                 }
-            }
-            if reviews != prior_reviews {
-                let mut slot = r.slot.lock().await;
-                let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
-                journal.save_review_wait(&gate, reviews).await?;
             }
         }
         for (ask, place, mut judged) in statuses {

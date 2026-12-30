@@ -327,6 +327,18 @@ impl Standing {
         None
     }
 
+    /// The receiver must have been asked about every issue in the refreshed
+    /// evidence, even when the row omits merges.
+    pub(crate) fn receiver_coverage(&mut self, risk: &crate::risk::At, asked: &[u64]) {
+        self.take(6, risk.covered(asked));
+    }
+
+    /// A stale-main answer leaves the finding open without ending the ask.
+    pub(crate) fn open_finding(&mut self, why: anyhow::Error) {
+        self.join_failed |= self.needs(4);
+        self.proof::<()>(4, Err(why));
+    }
+
     pub(crate) fn needs(&self, item: usize) -> bool {
         self.flow.as_ref().is_none_or(|f| f.land(item))
     }
