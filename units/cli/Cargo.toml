@@ -1,7 +1,7 @@
 [package]
 name = "hgl-ai-cli"
 description = "The hgl-ai command"
-version = "2026.12.12"
+version = "2026.12.13"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
