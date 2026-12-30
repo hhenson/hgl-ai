@@ -509,8 +509,15 @@ impl Handling<'_> {
             let id = order.id.clone();
             (id, Stepped::turn(asked, None, aside, Some(order)))
         } else {
-            if let Err(why) = at_rest(hub, &j.row, worker, false).await? {
-                return refused(why);
+            let doc = match at_rest(hub, &j.row, worker, false).await? {
+                Ok(doc) => doc,
+                Err(why) => return refused(why),
+            };
+            // The worker can finish another turn while at_rest checks its note.
+            if let Some(turn) = &stall.turn
+                && took_notes_after(&doc, &json!(turn))
+            {
+                return refused(GONE.into());
             }
             let aside = held(hub, worker, &binding).await?.into_iter().collect();
             let id = format!("route-{}", asked.key());
