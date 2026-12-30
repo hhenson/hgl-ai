@@ -26,6 +26,7 @@
       "properties": {
         "proof": {"type": "null"},
         "compile_only": {"type": "null"},
+        "reservation_ended": {"enum": []},
         "asked": {
           "properties": {
             "request": {
@@ -93,13 +94,21 @@
               ]
             },
             "proof": {"type": "null"}
-          }
+          },
+          "oneOf": [
+            {"properties": {"reservation_ended": {"enum": []}}},
+            {"required": ["reservation_ended"], "properties": {"compile_only": {"required": ["keep"]}}}
+          ]
         },
         {
           "$ref": "evt.builder.built.v3.schema.json",
           "properties": {
             "status": {"const": "pass"}
-          }
+          },
+          "oneOf": [
+            {"properties": {"reservation_ended": {"enum": []}}},
+            {"required": ["reservation_ended"], "properties": {"compile_only": {"required": ["keep"]}}}
+          ]
         }
       ]
     }

@@ -199,8 +199,8 @@ did the work until the last reservation on those bytes ends. Builds without
 
 When a reservation loses its last live stack, including when the stack
 lands or is discarded, the lander sends `req.builder.release-pack.v1`.
-If the request names no host, the receiving builder resolves the host from
-the build record and passes the request on when needed.
+The lander sets `env.host` to the owning builder's host from the build
+record. The builder refuses a release without that target.
 The reservation ends on release or at the deadline, whichever comes first.
 The builder records the first end in `doc.builder.build.v3.reservation_ended`
 even if the build is still in progress, and preserves it on every later write.
@@ -230,9 +230,14 @@ parallel at every member's kept prefix.
 It matches answers by request id and build and compares each program at
 adjacent positions in merge order. A pass immediately below a failure
 identifies the member that introduced that failure. At the first member,
-a failure on its own build identifies that member. Missing packs,
-missing results and `not_run` leave that comparison unresolved. The
-results are findings. Neither the compile proof nor the named results
+a failure on its own build identifies that member. One round finds every
+visible pass-to-fail transition, including multiple transitions for the
+same program. A fail-to-fail pair leaves the later member unresolved:
+an earlier failure can mask an independent failure in that member.
+To resolve it, rebuild the remaining stack after removing the identified
+changes and run the gate again. Missing packs, missing results and
+`not_run` also leave comparisons unresolved. The results are findings.
+Neither the compile proof nor the named results
 satisfy `tested` or authorize landing.
 
 Enable scoped requests only after the builder honors reservations and
