@@ -3989,23 +3989,26 @@ impl std::io::Write for Log {
     }
 }
 
-/// `wait` with a limit of its own, which says what did not come (hgl-ai#7175). Without it
-/// the nightly stops the whole program, and what its other tests said is lost. The limit is
-/// of real time and on a thread of its own: the paused clock of Tokio would pass any at once
-/// while a command runs. The line on stderr comes also where a step of the bridge never gives
-/// the test its turn again; the panic comes only where it does.
+/// What `wait` gives, or none once `limit` of real time is over: a guard against a hang
+/// around the wait for an event. It is on a thread of its own, as the paused clock of Tokio
+/// would pass any limit at once while a command runs. The line on stderr comes also where a
+/// step of the bridge never gives the test its turn again; the caller gets none only where it
+/// does.
 #[cfg(feature = "integration")]
-async fn within<T>(w: &W, log: &Log, what: &str, wait: impl Future<Output = T>) -> T {
+async fn in_time<T>(
+    limit: std::time::Duration,
+    what: &str,
+    wait: impl Future<Output = T>,
+) -> Option<T> {
     use std::{io::Write, sync::mpsc};
     let (done, ended) = mpsc::channel::<()>();
     let (tell, late) = tokio::sync::oneshot::channel();
     let name = what.to_owned();
     std::thread::spawn(move || {
-        // test-sleeps: exception: guards a hang around the wait for an event
-        let ended = ended.recv_timeout(std::time::Duration::from_secs(120));
-        if ended == Err(mpsc::RecvTimeoutError::Timeout) {
+        // test-sleeps: exception: real-time hang guard around the wait for an event
+        if ended.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
             // Not by `eprintln`, whose text libtest holds back until the test ends.
-            let _ = writeln!(std::io::stderr(), "\nwaited 120 s for {name}");
+            let _ = writeln!(std::io::stderr(), "\nwaited {limit:?} for {name}");
             let _ = tell.send(());
         }
     });
@@ -4015,6 +4018,15 @@ async fn within<T>(w: &W, log: &Log, what: &str, wait: impl Future<Output = T>) 
         Ok(()) = late => None,
     };
     drop(done);
+    out
+}
+
+/// `wait` with a limit of its own, which says what did not come (hgl-ai#7175). Without it
+/// the nightly stops the whole program, and what its other tests said is lost.
+#[cfg(feature = "integration")]
+async fn within<T>(w: &W, log: &Log, what: &str, wait: impl Future<Output = T>) -> T {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+    let out = in_time(LIMIT, what, wait).await;
     let Some(out) = out else {
         let writes = w.h.p.hub.writes().into_iter();
         let follows: Vec<_> = writes
@@ -4022,7 +4034,7 @@ async fn within<T>(w: &W, log: &Log, what: &str, wait: impl Future<Output = T>) 
             .map(|row| format!("{} {}", row.name, row.value))
             .collect();
         panic!(
-            "waited 120 s for {what}\nfollow documents, as written, without deletions:\n{}\nruns of roles: {}\nlog:\n{}",
+            "waited {LIMIT:?} for {what}\nfollow documents, as written, without deletions:\n{}\nruns of roles: {}\nlog:\n{}",
             follows.join("\n"),
             json!(w.roles.runs()),
             String::from_utf8_lossy(&log.0.said.lock().unwrap()),
@@ -4044,8 +4056,8 @@ async fn an_idle_offer_pushes_once_and_projects_ready_without_a_turn() {
     let mut w = W::new().await;
     let (log, _logging) = Log::start();
     w.roles.answers(json!({"outcome":"pushed","head":H3}));
-    let running = w.start().await;
-    w.bind("impl", 1).await;
+    let running = within(&w, &log, "the first start", w.start()).await;
+    within(&w, &log, "the bind of the worker", w.bind("impl", 1)).await;
     let state = w.h.p.connect("state");
     let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
     let body = json!({"branch":"topic","headline":"Keep the fix","text":"Release passed"});
@@ -4108,7 +4120,7 @@ async fn an_idle_offer_pushes_once_and_projects_ready_without_a_turn() {
     bridge.doc_create(flight, armed).await.unwrap();
     w.roles.answer(1, json!({"outcome":"not_pushed","head":H1}));
     let mut flights = bridge.doc_watch(flight).await.unwrap();
-    let running = w.start().await;
+    let running = within(&w, &log, "the start with an armed attempt", w.start()).await;
     let checked = deleted(&mut flights);
     within(
         &w,
@@ -4142,7 +4154,7 @@ async fn an_idle_offer_pushes_once_and_projects_ready_without_a_turn() {
     newer["landings"][0]["main"] = json!(H0);
     w.roles.answers(json!({"outcome":"current","head":H1}));
     coord.doc_update(key, newer, live.revision).await.unwrap();
-    let running = w.start().await;
+    let running = within(&w, &log, "the start with a newer main", w.start()).await;
     let newer = w.until(journal, |row| row["main"] == H0);
     let next = within(&w, &log, "the outcome for the newer main", newer).await;
     assert_eq!(next["last_push"], saved["last_push"]);
@@ -4226,8 +4238,8 @@ async fn a_push_during_a_negative_check_is_rechecked_even_without_prior_state() 
 async fn an_uncertain_push_without_an_offer_only_checks_ancestry() {
     let mut w = W::new().await;
     let (log, _logging) = Log::start();
-    let running = w.start().await;
-    w.bind("impl", 1).await;
+    let running = within(&w, &log, "the first start", w.start()).await;
+    within(&w, &log, "the bind of the worker", w.bind("impl", 1)).await;
     within(&w, &log, "the stop after the bind", running.stop())
         .await
         .unwrap();
@@ -4257,7 +4269,7 @@ async fn an_uncertain_push_without_an_offer_only_checks_ancestry() {
     w.roles.answer(1, example("cannot-tell")["result"].clone());
     w.roles.answers(unchanged["result"].clone());
     let mut flights = bridge.doc_watch(key).await.unwrap();
-    let running = w.start().await;
+    let running = within(&w, &log, "the start with an uncertain push", w.start()).await;
     // Wait for the bridge to process the child exit before advancing its retry clock.
     let refused = async {
         tokio::select! {
@@ -4297,7 +4309,7 @@ async fn an_uncertain_push_without_an_offer_only_checks_ancestry() {
     row["head"] = example("moved-head")["result"]["head"].clone();
     state.doc_update(pr, row, at).await.unwrap();
     w.roles.answers(pushed["result"].clone());
-    let running = w.start().await;
+    let running = within(&w, &log, "the start after the branch moved", w.start()).await;
     let sent = w.until(journal, |row| row["sent"].is_string());
     let saved = within(&w, &log, "the late push and its Ready", sent).await;
     within(&w, &log, "the last stop", running.stop())
