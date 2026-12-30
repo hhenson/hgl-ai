@@ -15,6 +15,9 @@ pub trait Admin: Send + Sync + 'static {
         Ok(None)
     }
     fn remove_place(&self, key: &str, id: &str, life: Option<u64>) -> Result<Value>;
+    fn removal_receipt(&self, _key: &str, _id: &str) -> Result<Value> {
+        bail!("no removal receipt")
+    }
     fn refresh(&self, repo: &str, unit: &str) -> Result<()>;
 }
 
@@ -25,7 +28,7 @@ impl Admin for Lane {
         Ok(rows
             .iter()
             .find(|row| row["key"] == key)
-            .map(|row| row["life"].as_u64().unwrap_or(0)))
+            .and_then(|row| row["life"].as_u64()))
     }
 
     fn remove_place(&self, key: &str, id: &str, life: Option<u64>) -> Result<Value> {
@@ -34,8 +37,22 @@ impl Admin for Lane {
         let life = life.map(|n| n.to_string());
         if let Some(life) = life.as_deref() {
             args.extend(["--life", life]);
+        } else if key.split('=').count() == 3 {
+            // No life to give tree for a retired or damaged place. A
+            // checkout may have appeared while the plan was being saved.
+            ensure!(self.life(key)?.is_none(), "{key} now has a life, ask again");
         }
         self.tree("remove", &args, None)
+    }
+    fn removal_receipt(&self, key: &str, id: &str) -> Result<Value> {
+        // Tree checks the receipt before the opening under the same lock.
+        // Its openings are hex UUIDs. A fresh, prefixed value cannot name
+        // one, even on a manual reopening in the very same life.
+        let probe = format!("receipt-{}", hgl_ai_kit::hub::new_id());
+        let args = [key, "--salvage", "--id", id, "--opening", &probe];
+        let result = self.tree("remove", &args, None)?;
+        ensure!(result["repeated"] == true, "no receipt for {id}");
+        Ok(result)
     }
     fn refresh(&self, repo: &str, unit: &str) -> Result<()> {
         self.refresh_recipe(repo, unit)
@@ -185,31 +202,42 @@ impl Worker {
         );
         let issue = issue.map(str::parse::<u64>).transpose()?;
         let lock = self.cleanup.clone().lock_owned().await;
-        let history = self.history(h).await?;
-        // Bind retries to the original place and end, even if the process
-        // dies after tree records the removal but before the kit answers.
+        // Only the creator may initiate a task removal. A successor cannot
+        // tell whether the original command even reached tree.
         let name = format!("doc.builder.salvage.{id}");
-        let plan = match h.doc_get(&name).await? {
+        let (plan, fence) = match h.doc_get(&name).await? {
             Some(doc) => {
                 ensure!(doc.value["key"] == key, "different removal key");
-                ensure!(
-                    issue.is_none() || doc.value["life"].is_u64(),
-                    "no task place at first request"
-                );
-                doc.value
+                (doc.value, None)
             }
             None => {
-                let (life, target) = if let Some(issue) = issue {
+                // Exclude local make and copy from the first observation
+                // through removal, also when a retired place has no list
+                // row or a damaged life.json gives no life to pass.
+                let lane = self.lane.clone();
+                let place = key.to_owned();
+                let fence = self.on_checkout(move || Ok(lane.fence(&place))).await?;
+                let mut plan = json!({"key":key});
+                if let Some(issue) = issue {
+                    let history = self.history(h).await?;
+                    let mut builds = Vec::new();
+                    for doc in history.values() {
+                        let row = &doc.value;
+                        if self.of_task_here(row, repo, issue)
+                            && row["gone"] != true
+                            && !pending(row)
+                        {
+                            builds.push(field(row, "id")?);
+                        }
+                    }
+                    plan["builds"] = json!(builds);
+                    plan["target"] = self.salvage_target(h, repo, issue).await?;
                     let admin = self.admin.clone();
                     let place = key.to_owned();
-                    let life = self.on_checkout(move || admin.life(&place)).await?;
-                    (life, self.salvage_target(h, repo, issue).await?)
-                } else {
-                    (None, Value::Null)
-                };
-                let plan = json!({"key":key,"life":life,"target":target});
+                    plan["life"] = self.on_checkout(move || admin.life(&place)).await?.into();
+                }
                 h.doc_create(&name, plan.clone()).await?;
-                plan
+                (plan, Some(fence))
             }
         };
         let life = plan["life"].as_u64();
@@ -219,19 +247,22 @@ impl Worker {
         // exclude automatic removal until its blocking thread returns.
         let (result, _lock) = self
             .on_checkout(move || {
-                let result = admin.remove_place(&place, &request, life)?;
+                let result = match fence {
+                    None if issue.is_some() => admin.removal_receipt(&place, &request)?,
+                    _ => admin.remove_place(&place, &request, life)?,
+                };
+                drop(fence);
                 Ok((result, lock))
             })
             .await?;
         if let Some(issue) = issue {
             let handled = self.finish_salvage(h, repo, issue, &plan["target"]).await?;
-            if !handled && result["repeated"] != true {
-                for doc in history.values() {
-                    let row = &doc.value;
-                    // A waiting build still writes at the revision it read.
-                    if self.of_task_here(row, repo, issue) && row["gone"] != true && !pending(row) {
-                        self.mark_gone(h, field(row, "id")?, true).await?;
-                    }
+            if !handled {
+                // A receipt proves removal, not the completion of these writes.
+                // Never add builds that came after the original request.
+                for build in plan["builds"].as_array().into_iter().flatten() {
+                    self.mark_gone(h, build.as_str().context("invalid salvage build")?, true)
+                        .await?;
                 }
             }
         }

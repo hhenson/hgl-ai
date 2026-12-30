@@ -17,7 +17,7 @@ async fn removal_records_the_whole_tree_result_or_refuses_with_its_error() {
     )
     .unwrap();
     let item = json!({"host":"host-a","id":"host-a=demo=12"});
-    for example in [
+    for (number, example) in [
         include_str!(
             "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/removed-with-salvage.json"
         ),
@@ -26,11 +26,12 @@ async fn removal_records_the_whole_tree_result_or_refuses_with_its_error() {
         ),
         include_str!("../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/in-use.json"),
         include_str!("../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/already-gone.json"),
-    ] {
+    ].into_iter().enumerate() {
         let ex: Value = serde_json::from_str(example).unwrap();
         fs::write(root.join("remove.json"), ex["result"].to_string()).unwrap();
         fs::write(root.join("remove.exit"), ex["exit"].to_string()).unwrap();
-        let outcome = worker.remove_override(h.as_ref(), &item, "override").await;
+        let id = format!("override-{number}");
+        let outcome = worker.remove_override(h.as_ref(), &item, &id).await;
         assert_eq!(
             fs::read_to_string(root.join("removed")).unwrap(),
             "host-a=demo=12 --salvage\n"
@@ -42,6 +43,23 @@ async fn removal_records_the_whole_tree_result_or_refuses_with_its_error() {
             assert_eq!(outcome.unwrap_err().to_string(), ex["result"]["error"]);
         }
     }
+    // Tree omits life for a damaged record. Salvage may still keep the
+    // whole place, and a replay must return that same path by id.
+    fs::write(root.join("life.json"), "{").unwrap();
+    let kept = json!({"key":item["id"],"id":"damaged","kept":{"dir":"kept/demo-12"}});
+    fs::write(root.join("remove.json"), kept.to_string()).unwrap();
+    fs::write(root.join("remove.exit"), "0").unwrap();
+    let salvage = || worker.remove_override(h.as_ref(), &item, "damaged");
+    assert_eq!(salvage().await.unwrap().after, Some(kept.clone()));
+    let mut repeated = kept;
+    repeated["repeated"] = true.into();
+    fs::write(root.join("remove.json"), repeated.to_string()).unwrap();
+    assert_eq!(salvage().await.unwrap().after, Some(repeated));
+    assert_eq!(
+        fs::read_to_string(root.join("removed")).unwrap(),
+        "host-a=demo=12 --salvage\n"
+    );
+    fs::remove_file(root.join("removed")).unwrap();
     for example in [
         include_str!(
             "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/removed-by-its-opening.json"

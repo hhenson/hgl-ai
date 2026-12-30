@@ -1638,6 +1638,15 @@ Only the operator's `tree-remove` override passes `--salvage`. It records
 the path tree returns for saved work and finishes pending cleanup, keeping
 any artifacts still used by a successful build of main.
 
+For a task, the builder keeps new local checkouts of that place waiting while
+it reads the life, records the affected builds and asks tree to remove it.
+It passes the listed life, including zero, and leaves it out when tree cannot
+tell the life. This lets tree keep a damaged place whole. If the request comes
+again after an interruption, the builder asks only for tree's receipt under
+the original request ID. With that receipt it can finish marking the original
+builds gone. Without one, the operator must ask anew, since a manual reopening
+can leave the life number unchanged.
+
 The builder asks `tree list --no-size`: the walk for the sizes takes minutes on a
 host with many checkouts (#6569). A tree from before that option is asked without it.
 

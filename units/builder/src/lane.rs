@@ -157,16 +157,22 @@ fn task_of(place: &str) -> String {
     parts.join("=")
 }
 
-struct Fence<'a> {
-    lane: &'a Lane,
+#[derive(Default)]
+struct Fences {
+    held: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    released: std::sync::Condvar,
+}
+
+pub(crate) struct Fence {
+    fences: Arc<Fences>,
     task: String,
 }
 
-impl Drop for Fence<'_> {
+impl Drop for Fence {
     fn drop(&mut self) {
-        let mut fenced = self.lane.fenced.lock().unwrap();
+        let mut fenced = self.fences.held.lock().unwrap();
         fenced.remove(&self.task);
-        self.lane.unfenced.notify_all();
+        self.fences.released.notify_all();
     }
 }
 
@@ -190,8 +196,7 @@ pub struct Lane {
     /// has it.
     openings: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     /// The tasks for whose places tree works here now. See [`Lane::fence`].
-    fenced: std::sync::Mutex<std::collections::BTreeSet<String>>,
-    unfenced: std::sync::Condvar,
+    fences: Arc<Fences>,
     /// See [`Lane::free_at`].
     releases: releases::Releases,
     gates: gates::Gates,
@@ -506,8 +511,7 @@ impl Lane {
             workspaces: Default::default(),
             taking: Default::default(),
             openings: Default::default(),
-            fenced: Default::default(),
-            unfenced: Default::default(),
+            fences: Default::default(),
             releases: Default::default(),
             gates: Default::default(),
             returned: Default::default(),
@@ -637,19 +641,22 @@ impl Lane {
     }
     /// Keep every other make, copy and removal of this process off the task of `place` until
     /// this goes. Those of other tasks go on.
-    fn fence(&self, place: &str) -> Fence<'_> {
+    pub(crate) fn fence(&self, place: &str) -> Fence {
         let task = task_of(place);
-        let mut fenced = self.fenced.lock().unwrap();
+        let mut fenced = self.fences.held.lock().unwrap();
         while !fenced.insert(task.clone()) {
-            fenced = self.unfenced.wait(fenced).unwrap();
+            fenced = self.fences.released.wait(fenced).unwrap();
         }
-        Fence { lane: self, task }
+        Fence {
+            fences: self.fences.clone(),
+            task,
+        }
     }
 
     /// Whether [`Self::fence`] would wait.
     #[cfg(test)]
     pub(crate) fn is_fenced(&self, place: &str) -> bool {
-        self.fenced.lock().unwrap().contains(&task_of(place))
+        self.fences.held.lock().unwrap().contains(&task_of(place))
     }
 
     /// Remove `place` in the opening `opening`, at the end known by `id`. Tree judges both

@@ -689,14 +689,76 @@ fn salvage_request(site: &Ended) -> (Message, Override) {
     (message(&body), serde_json::from_value(body).unwrap())
 }
 
-/// Stop before the kit redelivers. Even losing the builder's write entirely
-/// leaves tree's receipt, which must protect the replacement checkout.
 #[tokio::test(start_paused = true)]
-async fn an_override_replayed_by_a_successor_keeps_the_reopened_place() {
-    for lost in [false, true] {
+async fn an_unlisted_place_that_appears_while_saving_the_plan_is_left_alone() {
+    let site = Ended::new().await;
+    let (ask, ov) = salvage_request(&site);
+    site.script.tree.lock().unwrap().list = Some(json!([]));
+    let write = site.memory.gate("create:doc.builder.salvage.ask");
+    let change = async {
+        write.reached().await;
+        assert!(site.worker.lane.is_fenced(TASK));
+        site.open("second");
+        site.script.tree.lock().unwrap().list = Some(json!([{"key":TASK,"life":0}]));
+        write.open();
+    };
+    let removal = site.worker.way(site.h.clone(), &ask, &ov);
+    let (result, ()) = tokio::join!(removal, change);
+    assert!(result.is_err());
+    assert_eq!(site.place(), stands("second", 0));
+    assert!(!site.worker.lane.is_fenced(TASK));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plan_without_a_receipt_cannot_remove_a_manual_reopening() {
+    for listed in [true, false] {
         let site = Ended::new().await;
         let (ask, ov) = salvage_request(&site);
-        let write = site.memory.gate("create:doc.builder.tree-result.ask");
+        if !listed {
+            site.script.tree.lock().unwrap().list = Some(json!([]));
+        }
+        // The plan was committed, but its creator never got to run tree.
+        let lost = Faulty::at(&site.h, "create", "doc.builder.salvage.ask", Fault::Lost, 1);
+        assert!(site.worker.way(lost, &ask, &ov).await.is_err());
+        assert_eq!(site.place(), stands("first", 0));
+        let mut other = ask.clone();
+        other.env.id = "other".into();
+        site.worker.way(site.h.clone(), &other, &ov).await.unwrap();
+        site.open("second");
+        {
+            let mut tree = site.script.tree.lock().unwrap();
+            tree.list = Some(json!([{"key":TASK,"life":7}]));
+            tree.place.as_mut().unwrap().unpushed = true;
+        }
+        let next = Worker::new(Lane::new(site.worker.lane.cfg.clone()).await.unwrap());
+        let replay = next.way(site.h.clone(), &ask, &ov).await;
+        assert_eq!(replay.unwrap_err().to_string(), "other-opening");
+        let tree = site.script.tree.lock().unwrap();
+        assert_eq!(tree.removed.len(), 1);
+        let place = tree.place.as_ref().unwrap();
+        assert_eq!(place.opening.as_deref(), Some("second"));
+        assert!(place.unpushed);
+    }
+}
+
+/// Stop before the kit redelivers. Even losing the first build update
+/// leaves tree's receipt and the original set of builds to finish.
+#[tokio::test(start_paused = true)]
+async fn an_override_replayed_by_a_successor_keeps_the_reopened_place() {
+    for (lost, listed) in [(false, true), (true, true), (true, false)] {
+        let site = Ended::new().await;
+        let (ask, ov) = salvage_request(&site);
+        site.build(FIRST, "pass", None, Some("first")).await;
+        if !listed {
+            // A retired place can still have work for tree to save.
+            site.script.tree.lock().unwrap().list = Some(json!([]));
+        }
+        let before_mark = lost && listed;
+        let write = if before_mark {
+            site.memory.gate(&format!("put:{}", key(FIRST)))
+        } else {
+            site.memory.gate("create:doc.builder.tree-result.ask")
+        };
         let start = site.worker.tree_override(site.h.clone(), &ask, &ov);
         assert!(start.await.is_none());
         write.reached().await;
@@ -707,6 +769,7 @@ async fn an_override_replayed_by_a_successor_keeps_the_reopened_place() {
             write.open();
         }
         site.worker.finish_tree_overrides().await;
+        assert_eq!(site.saved(FIRST).await["gone"] == true, !before_mark);
         site.open("second");
         {
             let mut tree = site.script.tree.lock().unwrap();
@@ -727,12 +790,11 @@ async fn an_override_replayed_by_a_successor_keeps_the_reopened_place() {
             };
             assert_eq!(change.after.unwrap()["repeated"] == true, lost);
         }
+        assert_eq!(site.saved(FIRST).await["gone"], true);
         assert!(site.saved(SECOND).await["gone"].is_null());
         let tree = site.script.tree.lock().unwrap();
-        assert_eq!(
-            tree.removed,
-            [format!("{TASK} --salvage --id ask --life 7")]
-        );
+        let life = if listed { " --life 7" } else { "" };
+        assert_eq!(tree.removed, [format!("{TASK} --salvage --id ask{life}")]);
         let place = tree.place.as_ref().unwrap();
         assert_eq!(place.opening.as_deref(), Some("second"));
         assert!(place.unpushed);
