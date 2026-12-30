@@ -1519,19 +1519,20 @@ async fn unsent_turn(
     if let Some(checkpoint) = checkpoint {
         prepared["checkpoint"] = checkpoint;
     }
-    // The journal drops it before anything is asked. So one that is stated as refused below is
-    // never sent by a later turn, also where the journal cannot be written by then.
-    if let Err(e) = ck.journal(|rec| rec.unsent = None) {
-        return Ok(ck.held_back(j, result, draft, &start, &e.to_string(), control));
-    }
+    // Until this turn may act, the journal keeps the Ready. It is dropped before its build is
+    // asked for, so one that is stated as refused below is never sent by a later turn. Where it
+    // cannot be dropped nothing is asked for, and the same order can send it later.
+    let dropped = match work::WithoutUnsent::stage(&ck.dir) {
+        Ok(dropped) => dropped,
+        Err(e) => return Ok(ck.held_back(j, result, draft, &start, &e.to_string(), control)),
+    };
     let refused = control.prepare(&prepared).await.denied();
     if refused.is_some() || control.ended().is_some() {
-        // This turn did not get to act on it, and the same order can come again.
-        if let Err(e) = ck.journal(|rec| rec.unsent = Some(unsent)) {
-            tracing::warn!("the Ready is not kept, and the model has to ask again: {e}");
-        }
         let why = refused.unwrap_or_default();
         return Ok(ck.held_back(j, result, draft, &start, &why, control));
+    }
+    if let Err(e) = dropped.commit() {
+        return Ok(ck.held_back(j, result, draft, &start, &e.to_string(), control));
     }
     let end = json!({"head":start,"branch":"task","pushed":true,"commits":[]});
     draft.round_end(&end, true);

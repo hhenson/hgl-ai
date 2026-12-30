@@ -160,43 +160,45 @@ fn the_ready_build_follows_a_round_end_that_is_paid_late() {
     assert_eq!(f.run.runs().len(), 2);
 }
 
-/// hgl-ai#6699: the kept Ready was checked, and then its build cannot be asked for.
-#[test]
-fn a_kept_ready_whose_build_cannot_be_asked_for_is_stated_as_refused() {
-    let f = Fixture::new();
-    let (first, git) = f.held_up();
-    finish(git);
-    assert_eq!(f.unprepared(&alone(&first, 2))["outcome"], "clean");
-    assert!(f.journal_has("unsent"));
-    let journal = f.src.parent().unwrap().join("work.json");
-    let (r, p) = f.bound(&again(&assign(), 3), |p| {
-        fs::write(&journal, "{").unwrap();
-        prepared::accept(p)
-    });
-    assert_eq!(p.expect("a request")["writes"], false, "{r}");
-    refused_ready(&f, &r, "EOF while parsing");
-    assert_eq!(f.run.runs().len(), 1);
+impl Fixture {
+    /// The work of the held-up turn is pushed, and the journal keeps its Ready.
+    fn kept(&self) {
+        let (first, git) = self.held_up();
+        finish(git);
+        assert_eq!(self.unprepared(&alone(&first, 2))["outcome"], "clean");
+        assert!(self.journal_has("unsent"));
+    }
+    /// A directory where the journal's replacement `name` is written, which no user can write
+    /// as a file. The journal itself stays readable.
+    fn blocks_journal(&self, name: &str) -> PathBuf {
+        let dir = self.src.parent().unwrap();
+        let scratch = Some(dir.join("tmp")).filter(|tmp| tmp.is_dir());
+        let scratch = scratch.unwrap_or(dir.to_path_buf());
+        let path = scratch.join(format!(".work.json.{name}.tmp"));
+        fs::create_dir(&path).unwrap();
+        path
+    }
+    /// The order comes again as `turn`, and its kept Ready goes out with no run of the model.
+    fn sends_kept(&self, turn: u64) {
+        let r = self.prepared(&again(&assign(), turn), false);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        let build = find(&r, "req.builder.run").expect("a Ready build");
+        assert_eq!(build["body"]["head"], self.head());
+        assert!(!self.journal_has("unsent"));
+        assert_eq!(self.run.runs().len(), 1);
+    }
 }
 
-/// The write of the journal fails, and the old one stays readable. The Ready is refused, and
-/// is not in that journal: the order that comes again goes to the model.
+/// hgl-ai#6699: the build of a kept Ready cannot be asked for, as the journal cannot be
+/// written. The Ready is refused, and the order that comes again goes to the model.
 #[test]
 fn a_refused_kept_ready_is_not_sent_later_where_the_journal_could_not_be_written() {
     let f = Fixture::new();
-    let (first, git) = f.held_up();
-    finish(git);
-    assert_eq!(f.unprepared(&alone(&first, 2))["outcome"], "clean");
-    assert!(f.journal_has("unsent"));
-    let dir = f.src.parent().unwrap();
-    let scratch = Some(dir.join("tmp")).filter(|tmp| tmp.is_dir());
-    let scratch = scratch.unwrap_or(dir.to_path_buf());
+    f.kept();
     let mut blocked = None;
     let request = again(&assign(), 3);
     let (output, p) = f.asked(&request, |p, role| {
-        // A directory where the replacement is written, which no user can write as a file.
-        let path = scratch.join(format!(".work.json.{}.tmp", role.id()));
-        fs::create_dir(&path).unwrap();
-        blocked = Some(path);
+        blocked = Some(f.blocks_journal(&role.id().to_string()));
         prepared::accept(p)
     });
     let r = f.checked(&request, &prepared::ARGS, output);
@@ -212,24 +214,66 @@ fn a_refused_kept_ready_is_not_sent_later_where_the_journal_could_not_be_written
     assert_eq!(f.run.runs().len(), 2);
 }
 
-/// The turn that would send it may not act, so nothing was asked for and nothing refused.
+/// The turn that would send it may not act, so nothing was asked for and nothing refused. No
+/// write is needed to keep it.
 #[test]
 fn a_kept_ready_outlives_a_turn_that_the_bridge_refuses() {
     let f = Fixture::new();
-    let (first, git) = f.held_up();
-    finish(git);
-    assert_eq!(f.unprepared(&alone(&first, 2))["outcome"], "clean");
-    let (r, p) = f.bound(&again(&assign(), 3), prepared::refuse);
+    f.kept();
+    let mut blocked = None;
+    let request = again(&assign(), 3);
+    let (output, p) = f.asked(&request, |p, role| {
+        blocked = Some(f.blocks_journal(&role.id().to_string()));
+        prepared::refuse(p)
+    });
+    let r = f.checked(&request, &prepared::ARGS, output);
     assert_eq!(p.expect("a request")["writes"], false, "{r}");
     assert_eq!(r["outcome"], "prep-failed", "{r}");
     assert!(find(&r, "req.builder.run").is_none(), "{r}");
     assert!(f.journal_has("unsent"));
 
-    let r = f.prepared(&again(&assign(), 4), false);
-    assert_eq!(r["outcome"], "clean", "{r}");
-    assert!(find(&r, "req.builder.run").is_some(), "{r}");
-    assert!(!f.journal_has("unsent"));
-    assert_eq!(f.run.runs().len(), 1);
+    fs::remove_dir(blocked.unwrap()).unwrap();
+    f.sends_kept(4);
+}
+
+#[test]
+fn a_kept_ready_outlives_a_role_that_is_killed_while_it_waits_for_the_bridge() {
+    let f = Fixture::new();
+    f.kept();
+    let (output, p) = f.asked(&again(&assign(), 3), |_, role| {
+        role.kill();
+        None
+    });
+    assert!(p.is_some() && !output.status.success(), "{output:?}");
+    assert!(f.journal_has("unsent"));
+    f.sends_kept(4);
+}
+
+#[test]
+fn a_kept_ready_that_cannot_be_dropped_is_not_asked_for_and_stays() {
+    let f = Fixture::new();
+    f.kept();
+    // Before the bridge is asked.
+    let blocked = f.blocks_journal("unsent");
+    let r = f.unprepared(&again(&assign(), 3));
+    assert_eq!(r["outcome"], "prep-failed", "{r}");
+    assert!(r["why"].as_str().unwrap().contains("File exists"), "{r}");
+    assert!(f.journal_has("unsent"));
+    fs::remove_dir(blocked).unwrap();
+
+    // And after it accepted.
+    let journal = f.src.parent().unwrap().join("work.json");
+    let whole = fs::read(&journal).unwrap();
+    let (r, p) = f.bound(&again(&assign(), 4), |p| {
+        fs::write(&journal, "{").unwrap();
+        prepared::accept(p)
+    });
+    assert_eq!(p.expect("a request")["writes"], false, "{r}");
+    assert_eq!(r["outcome"], "prep-failed", "{r}");
+    assert!(r.get("failure").is_none(), "{r}");
+    assert!(find(&r, "req.builder.run").is_none(), "{r}");
+    fs::write(&journal, whole).unwrap();
+    f.sends_kept(5);
 }
 
 /// The repeated note can come before the round end was paid: its turn pays, and sends.

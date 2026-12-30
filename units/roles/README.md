@@ -385,11 +385,12 @@ Where the work is pushed and the round end then refuses the Ready, or cannot ask
 for its build, the turn is `failed` with the ending `crashed`, and
 `failure.ready_refused` has the pushed `head` and the `reason` (#6699). The same
 holds for a turn that brings an order again and cannot ask for the kept Ready's
-build. That turn drops the kept Ready from the journal before it asks the bridge,
-and puts it back only where it may not act, so no later turn sends a Ready that
-was stated as refused. A run that failed itself, a round end that is owed or
-refused, a pin updater's turn and one that takes in a release pass do not state
-it.
+build. The journal keeps that Ready until the bridge has accepted the turn, also
+where the role is killed, and drops it before the build is asked for. So no later
+turn sends a Ready that was stated as refused. If it cannot be dropped, nothing
+is asked for: the turn ends `prep-failed` and the Ready stays kept. A run that
+failed itself, a round end that is owed or refused, a pin updater's turn and one
+that takes in a release pass do not state it.
 
 The role reads `platforms` of `units/UNIT/unit.toml` as data and runs
 nothing of a recipe. `--platform` limits the list to one OS. Of what is
