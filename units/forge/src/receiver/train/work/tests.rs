@@ -660,7 +660,9 @@ fn ready_request_binds_the_task_recipient_and_build_scope() {
     other["asked"]["request"]["body"]["issue"] = json!(8);
     assert!(ready_request(&other).is_err());
 
-    for key in ["repo", "unit", "purpose", "head", "platform", "arch", "host"] {
+    for key in [
+        "repo", "unit", "purpose", "head", "platform", "arch", "host",
+    ] {
         let mut other = worker.clone();
         other["asked"]["request"]["body"][key] = json!("other");
         assert!(ready_request(&other).is_err(), "{key}");

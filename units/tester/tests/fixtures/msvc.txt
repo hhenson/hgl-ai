@@ -5,3 +5,9 @@ C:\work\src\runtime\cpp\src\text.cpp(9,3): warning C4996: 'strcpy': This functio
 main.obj : error LNK2019: unresolved external symbol "void __cdecl hglrt::start(void)" (?start@hglrt@@YAXXZ) referenced in function main [C:\work\build\demo.vcxproj]
 LINK : fatal error LNK1120: 1 unresolved externals [C:\work\build\demo.vcxproj]
 cl : command line warning D9002: ignoring unknown option '-fno-omit-frame-pointer'
+C:\out\a.obj : error LNK2019: unresolved external symbol f
+C:\Program Files (x86)\sdk\a.h(7,3): error C2065: undeclared identifier
+a.cpp(3): warning C4996: use [old]
+a.cpp(3): warning C4996: use [new]
+a.cpp(3): warning C4996: use [old] [C:\out\a.vcxproj]
+a.cpp(3): warning C4996: use [new] [C:\out\a.vcxproj]

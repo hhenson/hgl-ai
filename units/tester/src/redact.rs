@@ -26,20 +26,46 @@ static AFTER_PATH: LazyLock<Regex> = LazyLock::new(|| {
 fn name_paths(s: &str, known: &[(&std::path::Path, &str)]) -> String {
     let mut s = credentials(s);
     for (path, name) in known {
-        let Some(path) = path
-            .to_str()
-            .map(|p| p.trim_end_matches('/'))
-            .filter(|p| p.starts_with('/'))
-        else {
+        let Some(path) = path.to_str() else {
             continue;
         };
-        let matches = s
-            .match_indices(path)
-            .map(|(start, _)| start..start + path.len());
+        let windows = path.strip_prefix(r"\\?\").unwrap_or(path);
+        let drive = matches!(windows.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic());
+        let path = if drive {
+            windows.trim_end_matches(['/', '\\'])
+        } else {
+            path.trim_end_matches('/')
+        };
+        let drive_root = drive && path.len() == 2;
+        let pattern;
+        let matches: Box<dyn Iterator<Item = _>> = if drive {
+            let body = path
+                .split(['/', '\\'])
+                .map(regex::escape)
+                .collect::<Vec<_>>()
+                .join(r"[/\\]");
+            let separator = if drive_root { r"[/\\]" } else { "" };
+            let Ok(compiled) = Regex::new(&format!(r"(?i)(?:\\\\\?\\)?{body}{separator}")) else {
+                continue;
+            };
+            pattern = compiled;
+            Box::new(pattern.find_iter(&s).map(|m| m.range()))
+        } else if path.starts_with('/') {
+            Box::new(
+                s.match_indices(path)
+                    .map(|(start, _)| start..start + path.len()),
+            )
+        } else {
+            continue;
+        };
         if let Some(named) = replace_path_matches(&s, matches, |span| {
-            AFTER_PATH
-                .is_match(&s[span.end..])
-                .then_some((span.end, *name))
+            if drive_root {
+                Some((span.end - 1, *name))
+            } else {
+                AFTER_PATH
+                    .is_match(&s[span.end..])
+                    .then_some((span.end, *name))
+            }
         }) {
             s = named;
         }
