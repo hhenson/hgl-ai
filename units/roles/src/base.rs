@@ -219,6 +219,8 @@ pub async fn load(
         }
         Value::Null
     });
+    // The turn runs once, so nothing was set before.
+    let _ = j.figures.set(rules["roles"].clone());
     if !base.unknown() {
         base.layers = wanted(j, &rules, extra);
     }

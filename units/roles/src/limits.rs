@@ -333,6 +333,23 @@ impl Limits {
         count.of(&self.set)
     }
 
+    /// The count on `host`: that of `figures`, the rules' `roles`, else the host file's.
+    pub fn count_on(&self, count: &Count, figures: &Value, host: &str) -> u64 {
+        let own = self.count(count);
+        let figure = &figures[count.name][host];
+        if figure.is_null() {
+            return own;
+        }
+        let (name, least, most) = (count.name, count.least, count.most);
+        let figure = figure.as_u64().filter(|n| (least..=most).contains(n));
+        figure.unwrap_or_else(|| {
+            tracing::warn!(
+                "roles.{name}.{host} of the rules is no number from {least} to {most}: {own} holds"
+            );
+            own
+        })
+    }
+
     /// The address of `repo` on the forge, or why there is none.
     pub fn clone_url(&self, repo: &str) -> Result<String, String> {
         if let Some(why) = &self.tree_url_error {

@@ -2,9 +2,11 @@
 //! across turns and removes it with the task. Only build is copied to a gate.
 use crate::{
     Env,
-    limits::{CARGO_BUILD_JOBS, Limits, RUST_TEST_THREADS},
+    job::Job,
+    limits::{CARGO_BUILD_JOBS, Count, Limits, RUST_TEST_THREADS},
 };
 use anyhow::{Context, Result, ensure};
+use serde_json::Value;
 use std::{
     env,
     ffi::OsStr,
@@ -48,6 +50,7 @@ fn child(parent: &Path, name: &str, device: u64) -> Result<PathBuf> {
 pub(super) fn grant(
     cmd: &mut Command,
     env: &Env,
+    j: &Job,
     limits: &Limits,
     task: &Path,
     checkout: &Path,
@@ -79,6 +82,11 @@ pub(super) fn grant(
     let home = child(&root, "home", device)?;
     let target = child(&root, "target", device)?;
 
+    let figures = j.figures.get().unwrap_or(&Value::Null);
+    let count = |count: &Count| {
+        let count = limits.count_on(count, figures, &j.binding.host);
+        count.to_string()
+    };
     cmd.arg("--writable")
         .arg(&home)
         .arg("--writable")
@@ -87,14 +95,8 @@ pub(super) fn grant(
         .env("TMPDIR", tmp)
         .env("CARGO_HOME", home)
         .env("CARGO_TARGET_DIR", target)
-        .env(
-            "CARGO_BUILD_JOBS",
-            limits.count(&CARGO_BUILD_JOBS).to_string(),
-        )
-        .env(
-            "RUST_TEST_THREADS",
-            limits.count(&RUST_TEST_THREADS).to_string(),
-        );
+        .env("CARGO_BUILD_JOBS", count(&CARGO_BUILD_JOBS))
+        .env("RUST_TEST_THREADS", count(&RUST_TEST_THREADS));
     Ok(())
 }
 
