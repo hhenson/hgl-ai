@@ -1088,9 +1088,10 @@ uncertain outcome leaves the draft for recovery.
   refused, such as a private repository. A forge adaptor from before #4550 does not
   know v2, so it no longer answers these roles.
 - A worker's `req.forge.write` is a new issue only (`create_issue`), in its task's
-  repository and with `unit:*` labels alone. The bridge puts a first line in its
-  text that names the role, task and seat (#4455). A control seat's writes go as they
-  are, and the forge unit checks them.
+  repository and with `unit:*` labels alone, each with a unit's name as
+  `file.unit.v1` has it (`^[a-z][a-z0-9-]{0,31}$`, #5223). The bridge puts a first
+  line in its text that names the role, task and seat (#4455). A control seat's
+  writes go as they are, and the forge unit checks them.
 - The role `triage` sends `req.forge.write` at v3; every other role that may send it
   sends v1 (#4554). Only v3 has `close_issue`, so only triage closes an issue.
 - A refusal gives the bridge's own reason in one line, masked and cut. An error of
