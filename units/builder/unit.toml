@@ -3,6 +3,7 @@ job = "Builds one tree and says whether it built."
 platforms = ["linux-x86_64", "macos-arm64"]
 provides = [
   "req.builder.cancel.v1", "req.builder.run.v3", "req.builder.release-pack.v1",
+  "req.builder.gate.v1", "gate-answer.v1",
   "doc.builder.build.v3", "doc.builder.build.v4", "evt.builder.built.v3",
   "req.builder.run.v2", "req.builder.again.v2", "override.builder.v2", "override.builder.v3",
   "req.builder.log.v1",

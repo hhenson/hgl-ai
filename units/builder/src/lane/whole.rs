@@ -354,6 +354,52 @@ run = "true"
     }
 
     #[test]
+    fn kept_full_gate_preserves_selections_skips_and_synthetic_packing() {
+        use crate::lane::compile;
+        let text = BUILD
+            .replacen(
+                "run = \"true\"",
+                "run = \"cargo test --no-run --message-format=json\"\nparser = \"cargo\"",
+                1,
+            )
+            .replace("run = \"true\"", "run = \"cargo check\"");
+        let tests = Recipe::test_plan(&format!("{TESTS}{RELEASE}")).unwrap();
+        for cut in [false, true] {
+            let mut recipe = Recipe::parse(&text).unwrap();
+            let exec = change(&[if cut { "releases/1.md" } else { "src/a.rs" }]);
+            let w = plan(
+                &exec,
+                &ws(),
+                "x86_64",
+                (&recipe, &tests),
+                base(),
+                (true, Purpose::Gate),
+            );
+            let mut b = json!({"purpose":"gate","unit":"repository","base":base(),"full":true,"compile_only":{"keep":{},"quick_steps":["manual"]}});
+            if cut {
+                b["compile_only"]["quick_steps"] = json!(["manual", "sdk"]);
+            }
+            let proof = compile::evidence(&recipe, Some(&w), true, &b, "tree", 1);
+            compile::select_for(&mut recipe, &b, crate::build::Platform::Linux, Some(&w)).unwrap();
+            assert_eq!(recipe.steps.len(), 3);
+            assert_eq!(w.compared, base());
+            assert_eq!(proof["build"][0]["name"], "checks-change");
+            assert_eq!(
+                proof["build"][4]["selection"],
+                if cut { "nightly" } else { "full" }
+            );
+            assert_eq!(
+                proof["build"][6]["status"],
+                if cut { "pass" } else { "skipped" }
+            );
+            assert_eq!(proof["build"][6]["trigger_skip"].is_string(), !cut);
+            assert_eq!(proof["build"][7], json!({"name":"pack","status":"pass"}));
+            assert_eq!(proof["tests"], w.test_plan);
+            assert_eq!(proof["tests"][2]["trigger_skip"].is_string(), !cut);
+        }
+    }
+
+    #[test]
     fn a_change_of_a_release_path_runs_the_nights_steps() {
         let tests = format!("{TESTS}{RELEASE}");
         let every = ["compile", "manual", "sdk", "unit", "links", "full"];
