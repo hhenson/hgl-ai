@@ -91,6 +91,7 @@ impl Train {
     pub(super) fn check_flow(&self) -> Result<()> {
         let land = &self.land;
         let repo = land.repo.as_deref().context("missing train repository")?;
+        let token = crate::queue::token(repo)?;
         self.visit_bound()?;
         let bound = |stream: &str, subject: &str| -> Result<u64> {
             let mut rows = land
@@ -114,7 +115,7 @@ impl Train {
         for m in &land.members {
             bound(
                 "KV_doc_forge",
-                &format!("$KV.doc_forge.risk.{repo}.{}", m.pr),
+                &format!("$KV.doc_forge.risk.{token}.{}", m.pr),
             )?;
             m.audit()?.context("missing member decision")?;
             if m.proves("no-hold") {

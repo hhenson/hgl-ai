@@ -34,6 +34,44 @@ pub(crate) struct Made {
     pub train: Vec<u64>,
 }
 
+impl Made {
+    /// Forge can also report the tip for a prefix member. Keep all PRs
+    /// together so the caller never records a second, by-hand landing.
+    fn from_train(repo: &str, merge: &str, train: &Train) -> Result<Option<Self>> {
+        let Some((base, member)) = train.steps().find(|(_, m)| m.merge == merge) else {
+            return Ok(None);
+        };
+        train.check_repo(repo)?;
+        Ok(Some(Self {
+            pr: member.pr,
+            base: base.into(),
+            head: member.head.clone(),
+            by: By::Rules,
+            train: train.land.members.iter().map(|m| m.pr).collect(),
+        }))
+    }
+}
+
+#[test]
+fn a_prior_flow_landing_names_the_whole_train_at_each_merge() -> Result<()> {
+    let text = include_str!(
+        "../../../contracts/lander/landing-attempt.v5.examples/ok/train-tested-waiver.json"
+    );
+    let Mark::Train(train) = Mark::read(&format!("lander mark\n\n{text}"))? else {
+        panic!("expected a train");
+    };
+    for (base, member) in train.steps() {
+        let made = Made::from_train("demo", &member.merge, &train)?.unwrap();
+        assert_eq!(made.pr, member.pr);
+        assert_eq!(made.base, base);
+        assert_eq!(made.head, member.head);
+        assert_eq!(made.train, [12, 14]);
+        assert!(Made::from_train("other", &member.merge, &train).is_err());
+    }
+    assert!(Made::from_train("demo", &train.land.base, &train)?.is_none());
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Staged {
     pub pr: u64,
@@ -187,17 +225,10 @@ impl Remotes {
                     }
                 }
                 Mark::Train(train) => {
-                    if let Some((_, member)) = train.steps().find(|(_, m)| m.merge == merge) {
-                        train.check_repo(repo)?;
+                    if let Some(made) = Made::from_train(repo, merge, &train)? {
                         let main = self.required_main().await?;
                         self.verify_train(&train, &main).await?;
-                        lands.push(Made {
-                            pr: member.pr,
-                            base: base.clone(),
-                            head: head.clone(),
-                            by: By::Rules,
-                            train: train.land.members.iter().map(|m| m.pr).collect(),
-                        });
+                        lands.push(made);
                     }
                 }
             }

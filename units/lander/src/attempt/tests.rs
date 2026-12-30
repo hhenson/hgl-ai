@@ -161,6 +161,20 @@ fn earlier_marks_ignore_flow_extensions_and_keep_the_original_gate() -> Result<(
 }
 
 #[test]
+fn flow_risk_uses_the_key_token_but_waivers_name_the_repository() -> Result<()> {
+    let mut mark = example!("lander/landing-attempt.v5.examples/ok/flow-with-waiver");
+    let land = &mut mark["land"];
+    land["repo"] = "demo.one_two".into();
+    land["members"][0]["judged"]["needs"][1]["waiver"]["value"]["repo"] = "demo.one_two".into();
+    land["evidence"]["hub"][3]["subject"] = "$KV.doc_forge.risk.demo_2eone_5ftwo.12".into();
+    let train = Train::read(mark.clone())?;
+    train.check_repo("demo.one_two")?;
+    mark["land"]["evidence"]["hub"][3]["subject"] = "$KV.doc_forge.risk.demo.one_two.12".into();
+    assert!(Train::read(mark).is_err());
+    Ok(())
+}
+
+#[test]
 fn flow_recovery_rejects_mixed_revisions_tasks_and_missing_support() {
     assert!(
         Train::read(example!(

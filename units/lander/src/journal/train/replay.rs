@@ -217,12 +217,44 @@ fn flow_restart_keeps_tasks_and_exceptions_with_or_without_a_gate() -> Result<()
             assert_eq!(events[0].body["train_remaining"]["members"][0]["issue"], 13);
         }
         for (event, member) in events.iter().zip(&train.land.members) {
+            let id = landed_id("demo", member.pr, &member.merge);
+            assert_eq!(event.id.as_deref(), Some(id.as_str()));
+            assert_eq!(event.about.as_ref().unwrap().issue, member.issue);
             assert_eq!(event.body["judged"], member.audit()?.unwrap());
         }
         raw["attempt"]["review"]["judged"]["exceptions"] =
             json!([{"proof":"signed","kind":"omitted"}]);
         assert!(Journal::restore("demo", &raw).is_err());
     }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flow_set_aside_binds_the_original_waiver_on_the_replacement() -> Result<()> {
+    let (memory, _) = MemoryHub::scripted();
+    let hub = memory.connect("lander");
+    let mut kept = from_mark(include_str!(
+        "../../../../../contracts/lander/landing-attempt.v5.examples/ok/train-tested-waiver.json"
+    ))?;
+    let mut record = kept.attempt.take().unwrap();
+    let by = "confirm-train";
+    record.primary = "1".repeat(32);
+    record.train.as_mut().unwrap().aside = Some(by.into());
+    kept.drops.push(Dropped {
+        by: by.into(),
+        ask: record.ask.clone(),
+        aside: Some(json!({"attempt":record.nonce,"receiver":record.primary,
+            "outcome":Said::Landed.word(),"merge":record.staged.merge,
+            "decision":record.decision_digest()?})),
+        confirmed: Some(json!(record)),
+    });
+    record.validate("demo")?;
+    record.verify_aside(by, &kept, &hub).await?;
+    let member = &mut record.train.as_mut().unwrap().attempt.land.members[1];
+    // Changing only the waiver ID leaves the public exceptions identical.
+    member.judged.as_mut().unwrap()["tested_waiver"]["id"] = json!("another-waiver");
+    record.validate("demo")?;
+    assert!(record.verify_aside(by, &kept, &hub).await.is_err());
     Ok(())
 }
 
