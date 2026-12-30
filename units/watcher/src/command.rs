@@ -8,7 +8,7 @@ use hgl_ai_kit::command::{self, Command, Ctx, Done, Usage, WithValue};
 use serde_json::{Value, json};
 
 use crate::disk::{self, LARGEST};
-use crate::readers::Placements;
+use crate::readers::{self, Placements};
 use crate::{schema, service, stall};
 
 pub const USAGE: &str = "usage: hgl-ai watcher <serve|check|health|override>";
@@ -71,8 +71,15 @@ pub async fn run_check_with_placements(hub: &dyn Hub, placements: &Placements) -
             return Err(anyhow!("{}: invalid {id}", stall.key));
         }
     }
+    let incomplete = if picture.rules.limits().reader_stopped.is_some()
+        && readers::placements_missing(placements)
+    {
+        Some(readers::MISSING_PLACEMENTS.to_owned())
+    } else {
+        picture.readers.incomplete()
+    };
     let mut text = String::new();
-    if stalls.is_empty() {
+    if stalls.is_empty() && incomplete.is_none() {
         text.push_str("fleet healthy\n");
     }
     for stall in &stalls {
@@ -101,6 +108,15 @@ pub async fn run_check_with_placements(hub: &dyn Hub, placements: &Placements) -
             .map(|(name, bytes)| format!("{name} {}", disk::human_bytes(*bytes)))
             .collect();
         writeln!(text, "largest trees: {}", list.join(", ")).expect("string write");
+    }
+    if let Some(reason) = incomplete {
+        let err = anyhow!("reader stall check incomplete: {reason}");
+        return Err(WithValue::new(
+            err,
+            json!({ "stalls": bodies, "reader_check_error": reason }),
+        )
+        .text(text)
+        .into());
     }
     if stalls.is_empty() {
         return Ok(Done::new(json!(bodies), text));

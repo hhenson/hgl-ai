@@ -2222,6 +2222,61 @@ async fn an_invalid_stall_is_never_owed() {
 /// The service's own checks. The way back to an older program (README) rests on the count
 /// of owed events, and on none where the ledger cannot be read.
 #[tokio::test]
+async fn incomplete_reader_check_preserves_other_stalls() {
+    use hgl_ai_watcher::readers::Placements;
+
+    let (mem, clock) = MemoryHub::scripted();
+    clock.set(t("20261220T120000Z"));
+    let hub = mem.connect("watcher");
+    mem.connect("rules")
+        .doc_create(
+            "doc.rules.rules",
+            json!({"stall_limits": {"reader_stopped": "3m", "scheduler_stale": "2m"}}),
+        )
+        .await
+        .unwrap();
+
+    let checks = service::health_checks(&hub).await;
+    assert!(
+        checks
+            .iter()
+            .any(|c| c.line().starts_with("fail reader-placements"))
+    );
+    let err = cmd::run_check(&hub).await.unwrap_err();
+    let result = err.downcast_ref::<command::WithValue>().unwrap();
+    assert_eq!(result.value["stalls"], json!([]));
+    assert!(result.error.to_string().contains("watcher.placements"));
+    assert!(!result.text.contains("fleet healthy"));
+
+    mem.connect("scheduler")
+        .doc_create(
+            "doc.scheduler.heartbeat",
+            json!({
+                "instance": "host-1:42",
+                "lease": 1,
+                "at": "20261220T115500Z",
+                "schedules": 1,
+                "armed": 1,
+                "overdue": 0
+            }),
+        )
+        .await
+        .unwrap();
+    let placements = Placements::from([(
+        "host-a".into(),
+        BTreeMap::from([("state".into(), "state".into())]),
+    )]);
+    let err = cmd::run_check_with_placements(&hub, &placements)
+        .await
+        .unwrap_err();
+    let result = err.downcast_ref::<command::WithValue>().unwrap();
+    assert!(result.error.to_string().contains("state~state"));
+    assert_eq!(result.value["stalls"][0]["kind"], "scheduler_stale");
+    assert!(result.text.contains("scheduler heartbeat stale"));
+    assert!(hub.doc_get(LEDGER_KEY).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn health_checks_are_of_the_rules_and_the_ledger() {
     let (mem, clock) = MemoryHub::scripted();
     let hub = mem.connect("watcher");

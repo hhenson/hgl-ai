@@ -17,6 +17,13 @@ pub(crate) const DEPLOY_PREFIX: &str = "doc.deploy.host.";
 /// Expected placements, keyed by host, then unit, with the hub identity as the value.
 pub type Placements = BTreeMap<String, BTreeMap<String, String>>;
 
+pub(crate) const MISSING_PLACEMENTS: &str =
+    "reader_stopped is enabled but watcher.placements has no readers";
+
+pub(crate) fn placements_missing(placements: &Placements) -> bool {
+    placements.values().all(BTreeMap::is_empty)
+}
+
 #[derive(Debug, Default)]
 pub struct Observations {
     states: BTreeMap<String, (String, ReaderState)>,
@@ -24,6 +31,13 @@ pub struct Observations {
 }
 
 impl Observations {
+    pub(crate) fn incomplete(&self) -> Option<String> {
+        (!self.unknown.is_empty()).then(|| {
+            let readers = self.unknown.iter().cloned().collect::<Vec<_>>().join(", ");
+            format!("could not observe EVT readers: {readers}")
+        })
+    }
+
     pub(crate) fn reconciles(&self, key: &str) -> bool {
         !key.strip_prefix("reader_stopped:EVT:")
             .and_then(|tail| tail.split_once(':'))

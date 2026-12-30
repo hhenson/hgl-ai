@@ -29,6 +29,13 @@ fn reader(ctx: &command::Ctx) -> Result<settings::HubSettings> {
     })
 }
 
+fn placements(ctx: &command::Ctx) -> Result<Placements> {
+    if ctx.host_file.is_none() && ctx.env.contains_key(std::ffi::OsStr::new(RELAY_ENV)) {
+        return Ok(Placements::new());
+    }
+    Ok(settings::load_from::<Reader>(&ctx.host_file()?, "watcher")?.placements)
+}
+
 fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -50,7 +57,7 @@ impl command::Command for WatcherCmd {
         let checks = runtime().and_then(|rt| {
             rt.block_on(async {
                 let hub = command::hub(ctx, || reader(ctx)).await?;
-                Ok(service::health_checks(hub.as_ref()).await)
+                Ok(service::health_checks_with_placements(hub.as_ref(), &placements(ctx)?).await)
             })
         });
         checks.unwrap_or_else(|e| {
@@ -94,14 +101,7 @@ impl command::Command for WatcherCmd {
             match action.expect("action parsed") {
                 cmd::Action::Check => {
                     let hub = command::hub(ctx, || reader(ctx)).await?;
-                    let placements = if ctx.host_file.is_none()
-                        && ctx.env.contains_key(std::ffi::OsStr::new(RELAY_ENV))
-                    {
-                        Placements::new()
-                    } else {
-                        settings::load_from::<Reader>(&ctx.host_file()?, "watcher")?.placements
-                    };
-                    cmd::run_check_with_placements(hub.as_ref(), &placements).await
+                    cmd::run_check_with_placements(hub.as_ref(), &placements(ctx)?).await
                 }
                 cmd::Action::Serve => {
                     let path = ctx.host_file()?;

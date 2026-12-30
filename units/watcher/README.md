@@ -46,6 +46,11 @@ report records it as installed. Update the placements and restart Watcher when
 retiring a host or service. A backlog starts aging on the first scan that sees it.
 If a report or reader observation is unavailable, Watcher keeps that reader's
 previous wait and continues the other checks.
+Health fails if the rule is enabled and the placement inventory is empty.
+`watcher check` returns an error when it cannot complete the reader check,
+including when run through a relay that cannot inspect readers. It still reports
+other stalls. In JSON, an incomplete result includes `reader_check_error` and
+`stalls`.
 Advancing the acknowledgement floor, draining the backlog, or recreating the durable
 ends that wait. A stall reports the service, the current count of unsettled events,
 and when the wait was first observed.
