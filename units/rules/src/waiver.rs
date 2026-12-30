@@ -128,10 +128,7 @@ async fn binding_at(
         {
             if let Some(push) = doc.value["push"].as_u64()
                 && let Some(receipt) = h.doc_get(&receipt_key(token, pr, push)).await?
-                && (receipt.value["issue"].as_u64() != Some(issue)
-                    || receipt.value["issue_place"]
-                        .as_u64()
-                        .is_some_and(|observed| observed != place))
+                && attribution_at(&receipt.value, at) != Some((issue, place))
             {
                 continue;
             }
@@ -139,6 +136,34 @@ async fn binding_at(
         }
     }
     Ok(latest.map(|(_, pr)| pr))
+}
+
+fn attribution(visit: &Value) -> Option<(Time, u64, u64)> {
+    let (at, place) = match visit["issue_place"].as_u64() {
+        Some(place) => (&visit["issue_at"], place),
+        None => (&visit["at"], visit["place"].as_u64()?),
+    };
+    Some((parse_stamp(at.as_str()?)?, place, visit["issue"].as_u64()?))
+}
+
+fn attribution_at(visit: &Value, cutoff: Time) -> Option<(u64, u64)> {
+    let current = attribution(visit);
+    let history = visit["attributions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            Some((
+                parse_stamp(entry["at"].as_str()?)?,
+                entry["place"].as_u64()?,
+                entry["issue"].as_u64()?,
+            ))
+        });
+    history
+        .chain(current)
+        .filter(|(at, _, _)| *at <= cutoff)
+        .max_by_key(|(at, place, _)| (*at, *place))
+        .map(|(_, place, issue)| (issue, place))
 }
 
 fn push_visits(value: &Value) -> &[Value] {
@@ -250,7 +275,19 @@ async fn remember_push(
             return Ok(None);
         }
         let mut value = original.unwrap_or(incoming).clone();
+        let previous_attribution = attribution(&value);
         merge_attribution(&mut value, incoming);
+        if let Some((at, place, issue)) = previous_attribution
+            && previous_attribution != attribution(&value)
+        {
+            if !value["attributions"].is_array() {
+                value["attributions"] = json!([]);
+            }
+            value["attributions"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"at":utc_stamp(at),"place":place,"issue":issue}));
+        }
         if old.as_ref().is_some_and(|doc| doc.value == value)
             || store::cas(h, &key, value.clone(), old.as_ref())
                 .await?

@@ -132,6 +132,7 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
         (false, false, "late-link"),
         (true, false, ""),
         (true, true, ""),
+        (true, true, "corrected"),
         (true, true, "replacement-open"),
         (true, false, "push"),
         (true, false, "open"),
@@ -155,7 +156,7 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
                 {
                     None
                 } else if legacy == "unrelated" && pr == 13
-                    || matches!(id, "supplement" | "other-1" | "other-2")
+                    || matches!(id, "supplement" | "other-1" | "other-2" | "corrected")
                 {
                     Some(692)
                 } else {
@@ -222,6 +223,14 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
                     .await
                     .unwrap();
             }
+        }
+        if legacy == "corrected" {
+            let corrected = forge
+                .publish(push("corrected", 1, 13, waived_head.clone()))
+                .await
+                .unwrap();
+            let corrected = forge.read_at(&corrected.place).await.unwrap().unwrap();
+            assert_eq!(Rules.handle(&ctx, &corrected).await, Handled::Done);
         }
         let archived = ok(&ctx, &set("archive", "tasks_in_hand", json!(2))).await;
         ok(&ctx, &set("change", "tasks_in_hand", json!(3))).await;
