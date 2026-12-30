@@ -396,6 +396,7 @@ impl Settings {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Login {
     pub user: String,
     pub runtime: String,

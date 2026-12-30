@@ -220,10 +220,12 @@ pub fn user_of(unit: &str) -> Option<String> {
     user.map(str::to_owned)
 }
 
-pub fn no_agent(user: &str) -> Result<()> {
+/// The service names its login, and before there is one, root's file does. `home` is of the hub.
+pub fn no_agent(home: &Path, user: &str) -> Result<()> {
     for name in hub::APART {
+        let own = [login(name)?, hub::login_apart(home, name)?];
         ensure!(
-            login(name)?.as_deref() != Some(user),
+            !own.iter().flatten().any(|own| own == user),
             "{user} is the own login of {name}: no agent may run under it (hgl-ai#3931)"
         );
     }

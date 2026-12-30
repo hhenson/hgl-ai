@@ -12,7 +12,7 @@ use rustix::{
 use std::{
     cell::RefCell,
     collections::BTreeMap,
-    fs::File,
+    fs::{File, Metadata},
     io::Write,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
@@ -134,6 +134,20 @@ impl Managed {
         Ok(())
     }
 
+    /// How the owner, the mode or the links differ from those of what is made here.
+    pub fn unlike(&self, m: &Metadata, wanted: u32) -> Option<String> {
+        let mode = m.mode() & 0o777;
+        if m.uid() != self.uid {
+            Some(format!("UID {} owns it, not {}", m.uid(), self.uid))
+        } else if mode != wanted {
+            Some(format!("its mode is {mode:04o}, not {wanted:04o}"))
+        } else if m.is_file() && m.nlink() != 1 {
+            Some("it has another hard link".into())
+        } else {
+            None
+        }
+    }
+
     pub fn read(&self, path: &Path) -> Result<Option<String>> {
         let dir = self.dir(path.parent().unwrap())?;
         let file = match crate::files::open_at(&dir, path.file_name().unwrap()) {
@@ -142,17 +156,10 @@ impl Managed {
             Err(e) => return Err(e.into()),
         };
         let m = file.metadata()?;
-        let mode = m.mode() & 0o777;
-        let wrong = if !m.is_file() {
-            Some("it is no plain file".to_owned())
-        } else if m.uid() != self.uid {
-            Some(format!("UID {} owns it, not {}", m.uid(), self.uid))
-        } else if mode != 0o600 {
-            Some(format!("its mode is {mode:04o}, not 0600"))
-        } else if m.nlink() != 1 {
-            Some("it has another hard link".into())
+        let wrong = if m.is_file() {
+            self.unlike(&m, 0o600)
         } else {
-            None
+            Some("it is no plain file".into())
         };
         if let Some(wrong) = wrong {
             bail!("unsafe managed file: {wrong}");

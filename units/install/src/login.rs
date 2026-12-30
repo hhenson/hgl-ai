@@ -402,8 +402,9 @@ pub fn install(
     let cmd = adaptor(host, &settings, user, runtime)?;
     // A further user has an adaptor of their own, which no stage here replaces.
     let staged = (user == settings.user).then_some(runtime);
+    // Root sets a login apart first and hands over then: one of the two sees the other.
     let _pending = logins::signing_in(host, user, staged)?;
-    crate::console::no_agent(user)?;
+    crate::console::no_agent(&host.home, user)?;
     host.unlock()?;
     if user != settings.user {
         crate::places::check(host, &cmd)?;
@@ -498,8 +499,6 @@ pub fn install(
     } else {
         interact(cmd.args(["login", account, by]), account, pasted, limit)?;
     }
-    // A console that was given this user before this began may have its service only now.
-    crate::console::no_agent(user)?;
     held.register(&Login {
         user: user.into(),
         runtime: runtime.into(),
@@ -517,12 +516,12 @@ pub fn remove(host: &Host, account: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn root_script(bridge: &str, user: &str) -> Result<()> {
+pub fn root_script(home: &std::path::Path, bridge: &str, user: &str) -> Result<()> {
     ensure!(
         valid_user(bridge) && valid_user(user) && bridge != user,
         "invalid service accounts"
     );
-    crate::console::no_agent(user)?;
+    crate::console::no_agent(home, user)?;
     let digest = crate::client::digest(&std::fs::read(std::env::current_exe()?)?);
     report!(
         "{}",

@@ -1571,6 +1571,14 @@ async fn the_consoles_key_can_ask_from_its_own_login() -> Result<()> {
         );
         assert!(runs.get() && creds.join("console.cred").exists());
         drop(pending);
+        // Root sets the login apart before this, so none begins until there is a service.
+        console::no_agent(&p.home, "page")?;
+        let apart = by_root.join(hub::login_file("console"));
+        fs::write(&apart, "page\n")?;
+        fs::set_permissions(&apart, fs::Permissions::from_mode(0o644))?;
+        let said = console::no_agent(&p.home, "page").unwrap_err().to_string();
+        assert!(said.contains("the own login of console"), "{said}");
+        console::no_agent(&p.home, "svc")?;
         console::hand_over(&host, "console", &handover(&key), control)?;
         console::hand_over(&host, "console", &handover(&key), control)?;
     }

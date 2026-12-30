@@ -724,7 +724,7 @@ async fn install(args: &[&str]) -> Result<()> {
             host.check_first(&stage).await?;
             return host.stage(stage);
         }
-        ["install", "root", bridge, user] => return login::root_script(bridge, user),
+        ["install", "root", bridge, user] => return login::root_script(&home()?, bridge, user),
         ["install", "mac-budget", stage, headroom, share, jobs] => {
             return client::mac_budget::run(stage.as_ref(), headroom, share, jobs);
         }

@@ -6,35 +6,21 @@ use crate::{
     client::{Host, Login},
     files::{self, DirectoryLock},
 };
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use hgl_ai_kit::{adaptor::binding::account_ok, settings};
 use rustix::{
     fs::{AtFlags, Dir, Mode, OFlags, openat, unlinkat},
     io::Errno,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
-    collections::BTreeMap,
-    fs::File,
-    io::ErrorKind,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::PathBuf,
+    collections::BTreeMap, fs::File, io::ErrorKind, os::unix::fs::OpenOptionsExt, path::PathBuf,
 };
 
 /// As the bridge has it.
 const LIMIT: u64 = 16 * 1024;
 const DIR: &str = "bridge/logins";
 const REMOVED: &str = "[login]\nremoved = true\n";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Entry {
-    #[serde(default)]
-    removed: bool,
-    runtime: Option<String>,
-    user: Option<String>,
-    login_dir: Option<bool>,
-}
 
 #[derive(Serialize)]
 struct Record<'a> {
@@ -109,25 +95,10 @@ impl Found {
     /// The logins, where each file can be read.
     pub fn whole(self) -> Result<BTreeMap<String, Login>> {
         if let Some((name, why)) = self.faults.first_key_value() {
-            anyhow::bail!("cannot read {name}: {why}");
+            bail!("cannot read {name}: {why}");
         }
         Ok(self.logins)
     }
-}
-
-/// How the owner, the mode or the links of `of` differ from what install makes.
-fn loose(host: &Host, of: &File, mode: u32) -> Result<Option<String>> {
-    let m = of.metadata()?;
-    let (uid, now) = (host.managed.uid(), m.mode() & 0o777);
-    Ok(if m.uid() != uid {
-        Some(format!("UID {} owns it, not {uid}", m.uid()))
-    } else if now != mode {
-        Some(format!("its mode is {now:04o}, not {mode:04o}"))
-    } else if m.is_file() && m.nlink() != 1 {
-        Some("it has another hard link".into())
-    } else {
-        None
-    })
 }
 
 /// What the bridge would take from the file, and how it is loose.
@@ -138,25 +109,22 @@ fn said(host: &Host, dir: &File, account: &str) -> Result<(Said, Option<String>)
         Err(Errno::NOENT) => return Ok((Said::Nothing, None)),
         Err(e) => return Err(e.into()),
     };
-    ensure!(file.metadata()?.is_file(), "it is no plain file");
-    let loose = loose(host, &file, 0o600)?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "it is no plain file");
+    let loose = host.managed.unlike(&meta, 0o600);
     let bytes = files::read_bounded(file, LIMIT)?;
     let bytes = bytes.with_context(|| format!("it has more than {LIMIT} bytes"))?;
     let text = String::from_utf8(bytes).map_err(|_| anyhow!("it is not UTF-8"))?;
-    let entry: Entry = settings::parse_at(&text, name.as_ref(), "login")?;
-    if entry.removed {
-        ensure!(
-            entry.runtime.is_none() && entry.user.is_none() && entry.login_dir.is_none(),
-            "removed = true goes with no other key"
-        );
-        return Ok((Said::Removed, loose));
-    }
-    let login = Login {
-        user: entry.user.context("missing key `user`")?,
-        runtime: entry.runtime.context("missing key `runtime`")?,
-        login_dir: entry.login_dir.context("missing key `login_dir`")?,
+    let mut table: toml::Table = settings::parse_at(&text, name.as_ref(), "login")?;
+    let said = match table.remove("removed") {
+        None | Some(toml::Value::Boolean(false)) => {
+            let login = table.try_into::<Login>();
+            Said::Login(login.map_err(|e| anyhow!("{}", e.message().trim_end()))?)
+        }
+        Some(toml::Value::Boolean(true)) if table.is_empty() => Said::Removed,
+        Some(_) => bail!("removed goes with no other key, and is true"),
     };
-    Ok((Said::Login(login), loose))
+    Ok((said, loose))
 }
 
 /// The logins in force: `base`, those of the host file, with the files over them.
@@ -169,7 +137,7 @@ pub fn read(host: &Host, base: &BTreeMap<String, Login>) -> Result<Found> {
     let Some(dir) = opened(host)? else {
         return Ok(found);
     };
-    if let Some(why) = loose(host, &dir, 0o700)? {
+    if let Some(why) = host.managed.unlike(&dir.metadata()?, 0o700) {
         found.loose.insert(DIR.into(), why);
     }
     for item in Dir::read_from(&dir)? {
@@ -352,7 +320,7 @@ mod tests {
     use hgl_ai_kit::testing::hub_process::OwnedDir;
     use std::{
         fs,
-        os::unix::fs::{PermissionsExt, symlink},
+        os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     };
 
     fn home() -> Result<(OwnedDir, Host)> {

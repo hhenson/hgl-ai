@@ -1311,6 +1311,23 @@ fn a_native_login_is_unique_for_the_user_and_runtime() {
     assert_eq!(row["login_dir"].as_bool(), Some(false));
 }
 
+#[test]
+fn no_sign_in_begins_under_a_login_that_root_has_set_apart() {
+    let f = Fixture::new();
+    f.adaptor("claude");
+    let by_root = f.home.join("by-root");
+    fs::DirBuilder::new().mode(0o755).create(&by_root).unwrap();
+    let apart = by_root.join("console-login");
+    // No service names it yet.
+    write(&apart, &format!("{}\n", f.user));
+    let out = f.login("claude", "claude-b", "correct\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && stderr.contains("no agent may run under it"));
+    assert!(!f.registered("claude-b").exists());
+    write(&apart, "page\n");
+    ok(&f.login("claude", "claude-b", "correct\n"));
+}
+
 // The built adaptor with the stand-in for its vendor's CLI (hgl-ai#3863).
 #[test]
 #[ignore = "needs the program of seat-agy: sh real.sh"]

@@ -194,12 +194,27 @@ impl Forge {
             .await
     }
 
-    /// The revision of the unit's `tests.toml` in this commit, as the lander has it.
-    pub async fn recipe(&self, commit: &str, unit: &str) -> u64 {
-        let file = format!("{commit}:units/{unit}/tests.toml");
-        let blob = self.git("writer", &["show", &file]).await + "\n";
+    /// Git in the repository as Forgejo stores it.
+    pub async fn stored(&self, args: &[&str]) -> String {
+        let mut git = Command::new("git");
+        ok(git.arg("--git-dir").arg(self.bare()).args(args)).await
+    }
+
+    /// What a gate at `head` reads: the tree, and the revision of the target's
+    /// `tests.toml`, as the lander has it. The lander keeps the tip of a train on the
+    /// forge for its gate, and no task has that commit.
+    pub async fn gated(&self, head: &str, target: &str) -> (String, u64) {
+        let tree = format!("{head}^{{tree}}");
+        let tree = self.stored(&["rev-parse", &tree]).await;
+        let file = match target {
+            "repository" => format!("{head}:tests.toml"),
+            unit => format!("{head}:units/{unit}/tests.toml"),
+        };
+        // The end of the last line is not in the output.
+        let blob = self.stored(&["show", &file]).await + "\n";
         let digest = Sha256::digest(blob);
-        u64::from_be_bytes(digest[..8].try_into().unwrap()) >> 1
+        let revision = u64::from_be_bytes(digest[..8].try_into().unwrap()) >> 1;
+        (tree, revision)
     }
 
     /// Bring a ref of the forge into the work repository.
