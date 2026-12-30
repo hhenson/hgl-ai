@@ -1,4 +1,6 @@
-//! Platform and architecture alternatives in a Ready request.
+//! Ready request placement and the identity of the asking seat.
+mod target;
+pub use target::check_target;
 
 use serde_json::Value;
 
