@@ -1476,7 +1476,8 @@ impl Handling<'_> {
         if self.prove(hub, task, &mut j).await? {
             rev = j.save(hub, Some(rev)).await?;
         }
-        if j.row.recheck_pin(hub, &tuning).await? {
+        let pin_check = j.row.recheck_pin(hub, &tuning).await?;
+        if matches!(pin_check, pin::Recheck::Removed) {
             rev = j.save(hub, Some(rev)).await?;
         }
         self.settle(hub, &mut j, &mut rev).await?;
@@ -1534,7 +1535,10 @@ impl Handling<'_> {
             return Ok(ControlFlow::Break(None));
         }
         // A parked row makes no new order until the wake.
-        if wait.is_some() || (j.row.review.step.is_none() && j.row.pin_block().is_none()) {
+        if wait.is_some()
+            || matches!(pin_check, pin::Recheck::WaitForEnd)
+            || (j.row.review.step.is_none() && j.row.pin_block().is_none())
+        {
             return Ok(ControlFlow::Break(None));
         }
         // Nothing new goes out while a question to the owner is open, but for

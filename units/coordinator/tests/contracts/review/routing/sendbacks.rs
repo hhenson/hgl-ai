@@ -626,14 +626,15 @@ const PIN: &str = "doc.bridge.seat.worker.pin.demo.12";
 
 fn refused_pin(end: &Message) -> Message {
     let mut m = event("roles/evt.roles.blocked.v1.examples/ok/blocked", 0);
-    m.env.id = "blocked-pin".into();
+    let head = end.body["end_head"].as_str().unwrap();
+    m.env.id = format!("blocked-{}", end.env.id);
     m.env.time = end.env.time;
     m.env.seat = None;
     m.env.seat_parts = Some(serde_json::from_value(end.body["seat"].clone()).unwrap());
     m.env.role = Some("pin-updater".into());
-    m.env.about.as_mut().unwrap().head = Some(HEAD.into());
+    m.env.about.as_mut().unwrap().head = Some(head.into());
     m.body["text"] = json!(format!(
-        "[pin-updater] Pins pushed at {HEAD} on update-pins and Ready blocked. Assign an implementor to inspect the merge and submit Ready with an explanation if the deletion is intended. Ready refused: src/lib.rs lost 50 lines from main in {HEAD}. If intended, include `Intentional merge deletion {HEAD} src/lib.rs: REASON` in the Ready body."
+        "[pin-updater] Pins pushed at {head} on update-pins and Ready blocked. Assign an implementor to inspect the merge and submit Ready with an explanation if the deletion is intended. Ready refused: src/lib.rs lost 50 lines from main in {head}. If intended, include `Intentional merge deletion {head} src/lib.rs: REASON` in the Ready body."
     ));
     m
 }
@@ -641,7 +642,14 @@ fn refused_pin(end: &Message) -> Message {
 async fn pin_end(p: &Player, end: &Message) {
     revise(p, "bridge.host-a", PIN, |doc| {
         doc.as_object_mut().unwrap().remove("turn");
-        doc["turns"] = json!([{"id":end.env.id,"body":end.body}]);
+        if doc["turns"].is_null() {
+            doc["turns"] = json!([]);
+        }
+        let mut row = json!({"id":end.env.id,"body":end.body});
+        if end.body["forge_has"] == false {
+            row["owed"] = json!({"host":end.body["host"], "committed":end.body["end_head"]});
+        }
+        doc["turns"].as_array_mut().unwrap().push(row);
     })
     .await;
 }
@@ -667,7 +675,7 @@ async fn offer_pin_room(p: &Player, ctx: &Ctx) {
     play(ctx, &room).await;
 }
 
-async fn later_pin_turn(p: &Player, ctx: &Ctx, push: bool) {
+fn later_pin(push: bool) -> Message {
     let mut later = pinned(0);
     later.env.id = "later-pin".into();
     later.env.time = hgl_ai_kit::clock::parse_stamp("20261219T090100Z").unwrap();
@@ -684,15 +692,98 @@ async fn later_pin_turn(p: &Player, ctx: &Ctx, push: bool) {
             later.body.as_object_mut().unwrap().remove(key);
         }
     }
-    revise(p, "bridge.host-a", PIN, |doc| {
-        doc["turns"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"id":later.env.id,"body":later.body}));
-    })
-    .await;
+    later
+}
+
+async fn later_pin_turn(p: &Player, ctx: &Ctx, mut later: Message) {
+    pin_end(p, &later).await;
     inject(p, &mut later);
     play(ctx, &later).await;
+}
+
+async fn park_blocked_pin(p: &Player, ctx: &Ctx) {
+    bind_pin(p, 1).await;
+    fill_pin_account(p).await;
+    upgrade(p, 20);
+    let mut end = pinned(0);
+    end.body["outcome"] = json!("blocked");
+    let mut blocked = refused_pin(&end);
+    inject(p, &mut blocked);
+    inject(p, &mut end);
+    pin_end(p, &end).await;
+    play(ctx, &end).await;
+    play(ctx, &blocked).await;
+    parked_pin(p);
+}
+
+#[tokio::test]
+async fn room_during_a_pin_writer_waits_for_its_head_before_the_first_note() {
+    for head in [HEAD, NEXT] {
+        let (mut p, unit, ctx) = setup_unopened(19, true, None, None).await;
+        let answering = p.answer_requests(&unit).await;
+        park_blocked_pin(&p, &ctx).await;
+        let mut later = later_pin(true);
+        later.body["end_head"] = json!(head);
+        revise(&p, "bridge.host-a", PIN, |doc| {
+            doc["turn"] = json!({"id":later.body["id"], "binding":1,
+                "started_at":later.body["started_at"], "prepared":{"writes":true},
+                "start":{"can_write":true,"start_head":HEAD}});
+        })
+        .await;
+        if head == NEXT {
+            later.body["outcome"] = json!("blocked");
+            let mut blocked = refused_pin(&later);
+            inject(&p, &mut blocked);
+            play(&ctx, &blocked).await;
+        }
+        offer_pin_room(&p, &ctx).await;
+        parked_pin(&p);
+        assert!(all(&p, "note.sendback").is_empty());
+        later_pin_turn(&p, &ctx, later).await;
+        let notes = all(&p, "note.sendback");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            notes[0].env.about.as_ref().unwrap().head.as_deref(),
+            Some(head)
+        );
+        assert!(text(&notes[0]).contains(&format!("Pins pushed at {head} on update-pins")));
+        assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+        assert!(decisions(&p, "escalate").is_empty());
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_later_pin_push_confirmed_by_round_end_retires_the_parked_head() {
+    let (mut p, unit, ctx) = setup_unopened(19, true, None, None).await;
+    let answering = p.answer_requests(&unit).await;
+    park_blocked_pin(&p, &ctx).await;
+    let mut later = later_pin(true);
+    later.body["forge_has"] = json!(false);
+    later.body["owed_host"] = json!("host-a");
+    let mut done = event("bridge/evt.bridge.turn.v2.examples/ok/round-end-done", 0);
+    done.env.id = "paid-pin".into();
+    done.body["from_turn"] = json!(later.env.id);
+    for key in [
+        "id", "seat", "host", "binding", "task", "family", "end_head",
+    ] {
+        done.body[key] = later.body[key].clone();
+    }
+    later_pin_turn(&p, &ctx, later).await;
+    parked_pin(&p);
+    revise(&p, "bridge.host-a", PIN, |doc| {
+        doc["turns"][1]["owed"]["done"] = json!({"id":done.env.id, "body":done.body});
+    })
+    .await;
+    inject(&p, &mut done);
+    play(&ctx, &done).await;
+    offer_pin_room(&p, &ctx).await;
+    assert!(all(&p, "req.bridge.bind").is_empty());
+    assert!(all(&p, "note.sendback").is_empty());
+    assert!(decisions(&p, "escalate").is_empty());
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -727,7 +818,7 @@ async fn a_pushed_pin_before_a_pr_waits_for_proof_and_room_then_starts_once() {
         if !running {
             parked_pin(&p);
             // The next turn ends without writing. The blocked push stands.
-            later_pin_turn(&p, &ctx, false).await;
+            later_pin_turn(&p, &ctx, later_pin(false)).await;
             parked_pin(&p);
         }
         offer_pin_room(&p, &ctx).await;
@@ -767,19 +858,8 @@ async fn a_pushed_pin_before_a_pr_waits_for_proof_and_room_then_starts_once() {
 async fn a_parked_pin_stops_on_closure_or_merge_and_reports_lost_proof() {
     for change in ["closed", "merged", "pushed", "lost"] {
         let (mut p, unit, ctx, _) = setup_candidate(19, true, false, None, None).await;
-        bind_pin(&p, 1).await;
-        fill_pin_account(&p).await;
-        upgrade(&p, 20);
         let answering = p.answer_requests(&unit).await;
-        let mut end = pinned(0);
-        end.body["outcome"] = json!("blocked");
-        let mut blocked = refused_pin(&end);
-        inject(&p, &mut blocked);
-        inject(&p, &mut end);
-        pin_end(&p, &end).await;
-        play(&ctx, &end).await;
-        play(&ctx, &blocked).await;
-        parked_pin(&p);
+        park_blocked_pin(&p, &ctx).await;
         match change {
             "closed" | "merged" => {
                 let mut stop = if change == "closed" {
@@ -791,7 +871,7 @@ async fn a_parked_pin_stops_on_closure_or_merge_and_reports_lost_proof() {
                 inject(&p, &mut stop);
                 play(&ctx, &stop).await;
             }
-            "pushed" => later_pin_turn(&p, &ctx, true).await,
+            "pushed" => later_pin_turn(&p, &ctx, later_pin(true)).await,
             _ => revise(&p, "bridge.host-a", PIN, |doc| doc["turns"] = json!([])).await,
         }
         offer_pin_room(&p, &ctx).await;

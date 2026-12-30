@@ -23,6 +23,40 @@ pub(super) enum Proof {
     Missing,
 }
 
+pub(super) enum Recheck {
+    Unchanged,
+    WaitForEnd,
+    Removed,
+}
+
+/// The bridge leaves the writer's end intact when a later round pays its
+/// debt. Only the completion of this particular end proves its push.
+fn pushed_head(turn: &Value) -> Option<&str> {
+    let body = &turn["body"];
+    let done = &turn["owed"]["done"]["body"];
+    let proof = if body["forge_has"] == true {
+        body
+    } else if done["phase"] == "round-end-done"
+        && done["forge_has"] == true
+        && turn["id"].is_string()
+        && done["from_turn"] == turn["id"]
+        && ["id", "seat", "binding", "host", "task"]
+            .iter()
+            .all(|&key| done[key] == body[key])
+        && turn["owed"]["committed"]
+            .as_str()
+            .or_else(|| body["end_head"].as_str())
+            .is_none_or(|head| done["end_head"] == head)
+    {
+        done
+    } else {
+        return None;
+    };
+    proof["end_head"]
+        .as_str()
+        .filter(|head| crate::events::commit(head))
+}
+
 impl Block {
     pub fn read(m: &Message, at: At, turn: String, binding: u64) -> Option<Self> {
         let head = m.env.about.as_ref()?.head.as_ref()?;
@@ -64,8 +98,16 @@ impl Block {
             return Ok(Proof::Missing);
         }
         let running = &doc["turn"];
-        if running["id"] == self.turn && running["binding"] == self.binding {
-            return Ok(Proof::Running);
+        // A successor can already have pushed and sent its own refusal
+        // before its end is stored. An unprepared turn can still write.
+        if running["id"].is_string() {
+            if running["binding"] != self.binding {
+                return Ok(Proof::Missing);
+            }
+            let prepared = running["prepared"].is_object() || running["retained"] == true;
+            if running["id"] == self.turn || !prepared || running["start"]["can_write"] != false {
+                return Ok(Proof::Running);
+            }
         }
         // A later turn alone says nothing about the branch. Only a
         // confirmed change of head supersedes the blocked push.
@@ -97,9 +139,7 @@ impl Block {
             b["seat"] == doc["seat"]
                 && b["binding"] == self.binding
                 && b["can_write"] == true
-                && b["forge_has"] == true
-                && b["end_head"].as_str().is_some_and(crate::events::commit)
-                && b["end_head"] != self.head
+                && pushed_head(t).is_some_and(|head| head != self.head)
         }) {
             return Ok(Proof::Superseded);
         }
@@ -129,20 +169,21 @@ impl Block {
 impl Row {
     /// The original stop was consumed when the push was verified. If that
     /// proof disappears while waiting, put the stop back for the controller.
-    pub(super) async fn recheck_pin(&mut self, hub: &dyn Hub, tuning: &Tuning) -> Result<bool> {
+    pub(super) async fn recheck_pin(&mut self, hub: &dyn Hub, tuning: &Tuning) -> Result<Recheck> {
         let Some(pin) = self.pending_pin() else {
-            return Ok(false);
+            return Ok(Recheck::Unchanged);
         };
         match pin.proof(hub, self).await? {
-            Proof::Pushed => return Ok(false),
+            Proof::Running => return Ok(Recheck::WaitForEnd),
+            Proof::Pushed => return Ok(Recheck::Unchanged),
             Proof::Superseded => (),
-            Proof::Running | Proof::Missing => {
+            Proof::Missing => {
                 let report = pin.lost(self, &rules(hub).await?, tuning);
                 self.reports.push(report);
             }
         }
         self.routing.pin = None;
-        Ok(true)
+        Ok(Recheck::Removed)
     }
 
     pub(in crate::dispatch) fn has_pin_correction(&self) -> bool {
