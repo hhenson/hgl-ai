@@ -10,6 +10,7 @@ fail() {
   exit 1
 }
 
+. "$(dirname "$0")/sha256.sh"
 cd "$RUNNER_TEMP/dist"
 read -ra targets <<< "$RELEASE_TARGETS"
 files=()
@@ -18,7 +19,7 @@ for target in "${targets[@]}"; do
   bundle="$archive.sigstore.json"
   # Check the named archive, regardless of the filename in the sidecar.
   if ! read -r digest _ < "$archive.sha256" ||
-    [[ ! $digest =~ ^[0-9a-f]{64}$ || $(sha256sum "$archive" | cut -d' ' -f1) != "$digest" ]]; then
+    [[ ! $digest =~ ^[0-9a-f]{64}$ || $(sha256 "$archive" | cut -d' ' -f1) != "$digest" ]]; then
     fail "Checksum verification failed for $archive."
   fi
   [[ -s $bundle ]] || fail "Missing or empty $bundle."
@@ -33,6 +34,6 @@ done
 # Publication downloads the artifacts again. Bind it to exactly these files.
 {
   echo 'manifest<<EOF'
-  sha256sum "${files[@]}"
+  sha256 "${files[@]}"
   echo EOF
 } >> "$GITHUB_OUTPUT"

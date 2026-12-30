@@ -76,6 +76,7 @@ owner sets:
 | --- | --- |
 | `integration/`, `design/`, `docs/`, `units/README.md`, `README.md`, `AGENTS.md` | yes |
 | `recipe.toml`, `tests.toml`, `integration.toml` | yes |
+| `scratch-prototypes/` | yes. Nothing that the farm runs uses it |
 | `ci/`, `golive/`, `tooling/`, `packaging/`, `examples/`, `skill/`, `.github/` | yes. No gate runs these scripts: their own tests (`*-test.sh`, `test-*.sh`, `packaging/v3-macos/test.sh`) are run by hand |
 | `.gitignore`, `LICENSE` | yes |
 | `rust-toolchain.toml` | **never**: its gate is `sh ci/v3-gate.sh`, with and without `--hub`, run by hand, and it lands by the operator's `override merge` |
