@@ -136,7 +136,8 @@ hgl-ai gh bump hgl-ai --dry-run
 hgl-ai gh bump hgl-ai
 ```
 
-The second command authorises the release. It opens the version PR and waits
+The second command authorises the release. The release service has
+a policy of its own: [release approval](user-guide.md#release-approval). `gh bump` opens the version PR and waits
 for the landing gate. Direct releases tag the verified merge commit. Releases
 back from a fork follow the publication steps below. It waits for the tag workflows, checks each published archive's
 SHA-256 against its sidecar, requires every configured companion to be uploaded

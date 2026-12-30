@@ -361,7 +361,8 @@ flowchart LR
 | Landing | Controller and designated lander | The controller's Land ask, a service or operator merge on the forge, and a `Landed` comment. Configured submodule pins are updated where needed; `projects.toml` entries are not pin-bumped. The task's directory is removed. |
 | Deploy | Controller | For `hgl-ai` itself only. See below. |
 
-What you decide: priorities, `needs-owner` questions, and release tags. On
+What you decide: priorities, `needs-owner` questions, and releases where your yes
+is needed ([Release approval](#release-approval)). On
 `hgl-ai`, the label `risk-high` on an issue or pull request demands the
 strictest review. Anyone may add it; only your removal clears it.
 
@@ -453,6 +454,26 @@ standard error and do not stop deployment.
 ## Releases
 
 Versions are `YEAR.MONTH.COUNT`, for example `2026.11.1`.
+
+### Release approval
+
+The policy of the v3 release service (owner, 2026-12-24, hgl-ai#4341;
+[release card](../design/v3/3-contracts.md#release)). `approval.REPO` under
+`[release.prepare]` sets it for each repository, and `hgl-ai release status` shows it:
+
+| Case | What happens |
+| --- | --- |
+| Every proof holds, `approval` is `none` (the default) | The release goes out without a question. You are told once it is out. |
+| Every proof holds, `approval` is `owner` | You are asked once. Your yes counts for that version and commit only. |
+| A proof is missing, whatever `approval` says | Nothing goes out and you are not asked. The cause becomes an issue, and the release goes on once it is mended. |
+| You want it out before that | `hgl-ai release override publish REPO COMMIT` asks for your yes and names each missing proof. It gives no yes itself. |
+
+The service does not tag or publish yet: a run stops before the tag, and
+`override publish` comes with a later piece (hgl-ai#4357,
+[release unit](../units/release/README.md)). Until then a release goes out by the
+instructions below, and the owner pushes or authorises each tag.
+
+### Release without the service
 
 Follow the operator release procedure in [Cut a release](install.md#cut-a-release)
 for automatic verification, release-back publication and optional tap landing.

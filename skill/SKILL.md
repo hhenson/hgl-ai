@@ -222,8 +222,11 @@ Use the JSON body below for `receipt`.
 - Tests wait on events or use scripted/virtual time; no sleeps or generic time-outs in
   any tier (owner 2026-12-12, hgl-ai#1941). For hgl-ai, the owner's 2026-12-13 direction
   supersedes the path-gated integration part of hgl-ai#305: real-time and real-process
-  tests move to a periodic integration tier outside the merge gate (migration tracked
-  under hgl-ai#1942; schedule and failure-handling decisions remain open). Other
+  tests run in a periodic integration tier outside the merge gate: nightly on Linux and
+  macOS, for a release and on request (`docs/testing-plan.md`, decisions 1 and 2,
+  hgl-ai#1942). A missing nightly result is escalated after 24 hours. For a confirmed
+  serious regression the controller holds the affected pull requests; fixes and unrelated
+  work go on. A release needs complete passing results at its exact commit. Other
   repositories keep real-time and real-process tests in their integration tier. A new
   sleep, polling loop or deadline assertion in a test is a P2 review finding; convert
   flaky timing tests instead of widening time-outs (HPH, 2026-11-29, "I dislike realtime

@@ -375,7 +375,9 @@ if [ "$platform" != Darwin ]; then
                     index("week") != null and ($short == null or index("5h") != null))' >/dev/null ||
                 no "expected print $print and guard windows for $scope. Verify the sign-in before retrying"
             printf %s "$current" >"$at/now.json"
-            # A guard matches one model. Use a separate key for each additional model.
+            # A limit of scope all applies to every model of the login, a narrower one
+            # to the model of its guard. Each model still gets a key of its own, for its
+            # task waivers and its max_age_s.
             jq -e --arg l "$login" --arg k "$kind" --arg h "$target_host" --arg p "$peer" \
                 --arg f "$family" --arg m "$model" --argjson r "$now" --arg s "$scope" \
                 --arg role "$only_role" --argjson n "${workers:-null}" --argjson age "${MAX_AGE_SECONDS:-1800}" \
