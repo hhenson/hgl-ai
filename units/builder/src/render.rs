@@ -875,13 +875,22 @@ fn status_meta(out: &mut String, row: &Value, raw_status: Option<&str>) {
     }
     if let Some(stack) = row["compile_only"]["keep"]["stack"].as_str() {
         let until = opt_str(&row["compile_only"]["keep"], "until").unwrap_or("-");
-        let size = row["pack_bytes"]
-            .as_u64()
-            .map_or_else(|| "pending".to_owned(), |n| format!("{n} bytes"));
+        let size = row["pack_bytes"].as_u64().map_or_else(
+            || {
+                if matches!(row["status"].as_str(), Some("queued" | "running"))
+                    && row["reservation_ended"].is_null()
+                {
+                    "pending".to_owned()
+                } else {
+                    "not reserved".to_owned()
+                }
+            },
+            |n| format!("{n} bytes"),
+        );
         let _ = writeln!(
             out,
             "pack:     stack generation {} until {} ({size})",
-            clean(stack, 100),
+            clean(stack, 160),
             clean(until, 32)
         );
         if let Some(reason) = row["reservation_ended"]["reason"].as_str() {

@@ -269,6 +269,10 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
             names.insert(format!("artifacts/{rel}"));
         }
     }
+    // Only compiler outputs count. A tracked fixture cannot stand in for a suite.
+    let compiled = job
+        .compile_archived
+        .map(|archived| (names.clone(), archived));
     let unit = job.recipe.unit.as_deref().context("no unit")?;
     // The kit and the contracts have files of the whole repository, by their paths there.
     let is_area = crate::unit::is_area(unit);
@@ -419,6 +423,24 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
         "no release test recipe"
     );
     let started = std::time::Instant::now();
+    if !is_area && let Some((programs, archived)) = compiled {
+        // These reviewed scripts check each executable before archiving it.
+        let tests = fs::read_to_string(tmp.path().join("pack/tests.toml"))?;
+        if !archived.is_empty() {
+            let archive = format!("artifacts/compile/{unit}-tests.tar");
+            ensure!(
+                s.steps.iter().any(|row| row.artifacts.contains(&archive)),
+                "missing reviewed producer for {archive}"
+            );
+        }
+        area::verify_programs(
+            &tests,
+            (lane.exec.platform(), lane.arch.as_str()),
+            &programs,
+            unit,
+            archived,
+        )?;
+    }
     let resources = crate::exec::resource::prepare(lane, job, tmp.path(), cancel);
     if !resources.is_empty() {
         s.wall_ms = s

@@ -73,6 +73,61 @@ pub(super) fn check_suites(
     Ok(())
 }
 
+/// Check entry points against compiler outputs before including tracked
+/// fixtures. Ordinary units can compile extra targets and test variants.
+pub(super) fn verify_programs(
+    tests: &str,
+    (platform, arch): (Platform, &str),
+    packed: &BTreeSet<String>,
+    unit: &str,
+    archived: &[&str],
+) -> Result<()> {
+    let recipe = Recipe::test_plan(tests)?;
+    let mut unpacked = false;
+    let mut any = false;
+    for step in recipe
+        .steps
+        .iter()
+        .filter(|s| s.applies(platform) && s.on_arch(Some(arch)))
+    {
+        let mut suite = false;
+        let mut inside = false;
+        for command in step.run_for(platform).unwrap_or_default().split("&&") {
+            let words: Vec<_> = command.split_ascii_whitespace().collect();
+            suite = match words.as_slice() {
+                ["tar", "-xf", path]
+                    if !archived.is_empty()
+                        && *path == format!("artifacts/compile/{unit}-tests.tar") =>
+                {
+                    unpacked = true;
+                    false
+                }
+                ["cd", dir] if unpacked && *dir == format!("units/{unit}") => {
+                    inside = true;
+                    false
+                }
+                [program, ..] => {
+                    let path = hgl_ai_kit::command_path::resolve(&step.cwd, program);
+                    let made = if inside {
+                        path.strip_prefix("tests/")
+                            .is_some_and(|name| archived.contains(&name))
+                    } else {
+                        path.starts_with("tests/")
+                            && packed.contains(&format!("artifacts/pack/{path}"))
+                    };
+                    ensure!(made, "missing compiled test program {path}");
+                    true
+                }
+                [] => anyhow::bail!("empty test command"),
+            };
+        }
+        ensure!(suite, "no program for {}", step.name);
+        any = true;
+    }
+    ensure!(any, "no applicable test suite");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +160,18 @@ mod tests {
             let why = check_data(&tree(&linked)).unwrap_err().to_string();
             assert!(why.starts_with("contracts/demo/link.json is a link"));
         }
+    }
+
+    #[test]
+    fn a_manifest_or_a_partial_set_of_outputs_cannot_prove_compilation() {
+        let tests = "repo='demo'\n[[step]]\nname='suite'\nrun='tests/a && tests/b'\n";
+        let on = (Platform::Linux, "x86_64");
+        let mut files = BTreeSet::new();
+        for name in ["a", "b"] {
+            assert!(verify_programs(tests, on, &files, "demo", &[]).is_err());
+            files.insert(format!("artifacts/pack/tests/{name}"));
+        }
+        verify_programs(tests, on, &files, "demo", &[]).unwrap();
     }
 
     #[test]

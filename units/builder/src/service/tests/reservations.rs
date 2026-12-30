@@ -171,6 +171,13 @@ async fn one_charge_per_producer_until_last_release() {
         if id == THIRD {
             assert_eq!(d.value["status"], "fail");
             assert!(d.value["proof"].is_null());
+            let stack = "x".repeat(160);
+            d.value["compile_only"]["keep"]["stack"] = stack.clone().into();
+            let show = crate::render::status(&d.value);
+            assert!(
+                show.contains(&stack) && show.contains("not reserved"),
+                "{show}"
+            );
             assert!(
                 d.value["reason"]
                     .as_str()
@@ -209,6 +216,148 @@ async fn deadlines_are_bounded_by_the_live_setting_and_the_contract() {
         ..Default::default()
     });
     assert!(check(61).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_executable_after_restart_refuses_reuse() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path()).await;
+    let mut first = prepared(&w, h.as_ref(), FIRST, FIRST).await;
+    let program = file(&w, FIRST).with_file_name("tests").join("suite");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::write(&program, b"test").unwrap();
+    first.value["steps"][0]["artifacts"]
+        .as_array_mut()
+        .unwrap()
+        .push("artifacts/pack/tests/suite".into());
+    w.store_result(h.as_ref(), &mut first).await.unwrap();
+    assert_eq!(first.value["proof"], "compiled");
+    drop(w);
+    std::fs::rename(&program, program.with_file_name("other")).unwrap();
+    let w = worker(root.path()).await;
+    let mut second = prepared(&w, h.as_ref(), SECOND, FIRST).await;
+    w.store_result(h.as_ref(), &mut second).await.unwrap();
+    assert_eq!(second.value["status"], "fail");
+    assert!(second.value["proof"].is_null() && second.value["pack_bytes"].is_null());
+    assert!(
+        second.value["reason"]
+            .as_str()
+            .unwrap()
+            .contains("tests/suite")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiry_between_pieces_and_before_local_open() {
+    let (memory, clock) = MemoryHub::scripted();
+    let (memory, h) = on(memory);
+    memory.unit("tester", "tester", true);
+    let tester = memory.connect("tester.host-a");
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let w = worker(&path).await;
+    for id in [FIRST, SECOND] {
+        let mut d = prepared(&w, h.as_ref(), id, FIRST).await;
+        w.store_result(h.as_ref(), &mut d).await.unwrap();
+    }
+    let name = "doc.tester.run.transfer";
+    tester
+        .doc_create(name, json!({"status":"running","build":SECOND}))
+        .await
+        .unwrap();
+    w.mark_gone(h.as_ref(), FIRST, false).await.unwrap();
+    let kind = "req.builder.artifact";
+    let mut b = json!({"id":SECOND,"step":"artifacts/pack/tests.toml","bytes":"0-2"});
+    let piece = w
+        .local_read(h.as_ref(), kind, &b, false)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(piece["data"], STANDARD.encode(b"de"));
+    let offer = w
+        .local_read(h.as_ref(), kind, &b, true)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    drop(w);
+    clock.advance(chrono::Duration::minutes(2));
+    let w = worker(&path).await;
+    w.sweep_packs(h.as_ref()).await.unwrap();
+    assert_eq!(
+        std::fs::read(offer["path"].as_str().unwrap()).unwrap(),
+        b"demo"
+    );
+    b["bytes"] = "2-4".into();
+    let piece = w
+        .local_read(h.as_ref(), kind, &b, false)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(piece["data"], STANDARD.encode(b"mo"));
+    let run = tester.doc_get(name).await.unwrap().unwrap();
+    tester
+        .doc_update(name, json!({"status":"pass","build":SECOND}), run.revision)
+        .await
+        .unwrap();
+    clock.advance(chrono::Duration::minutes(1));
+    w.sweep_packs(h.as_ref()).await.unwrap();
+    assert!(!file(&w, FIRST).exists());
+}
+
+fn kept_request(w: &Worker, h: &dyn Hub) -> Value {
+    let until = utc_stamp(h.clock().now() + chrono::Duration::seconds(1));
+    w.initial(
+        h,
+        FIRST,
+        json!({"request":{"env":{"v":3,"sender":"lander"},"body":{
+            "repo":"demo","unit":"demo","purpose":"gate","id":FIRST,
+            "compile_only":{"keep":{"stack":FIRST,"until":until}}
+        }}}),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_outlasting_keep_refuses_only_a_new_id() {
+    let (memory, clock) = MemoryHub::scripted();
+    let (_, h) = on(memory);
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path()).await;
+    let mut r = kept_request(&w, h.as_ref());
+    w.check_deadline(h.as_ref(), &r).unwrap();
+    w.stamp(h.as_ref(), &mut r).await.unwrap();
+    clock.advance(chrono::Duration::seconds(2));
+    assert!(w.submit(h.clone(), r.clone()).await.is_err());
+    assert!(h.doc_get(&key(FIRST)).await.unwrap().is_none());
+    r["status"] = "pass".into();
+    h.doc_create(&key(FIRST), r.clone()).await.unwrap();
+    assert!(w.submit(h.clone(), r).await.unwrap().repeated);
+}
+
+#[tokio::test(start_paused = true)]
+async fn release_during_retry_validation_is_inherited() {
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path()).await;
+    w.quiesce();
+    let mut old = kept_request(&w, h.as_ref());
+    old["status"] = "not-run".into();
+    h.doc_create(&key(FIRST), old.clone()).await.unwrap();
+    let gate = memory.gate(&format!("get:{}", key(SECOND)));
+    let m = message(&json!({}));
+    let retry = w.again_as(h.clone(), &m, &old, "again", SECOND.into());
+    let release = async {
+        gate.reached().await;
+        w.end_pack(h.as_ref(), FIRST, Some(FIRST)).await.unwrap();
+        gate.open();
+    };
+    let (answer, ()) = tokio::join!(retry, release);
+    answer.unwrap();
+    let r = get(h.as_ref(), SECOND).await.unwrap().value;
+    assert_eq!(r["reservation_ended"]["reason"], "release");
 }
 
 #[test]

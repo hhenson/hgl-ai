@@ -64,7 +64,32 @@ impl Worker {
         Ok(Reply::done())
     }
 
+    // Re-read after validation and again before charging. The link survives
+    // a restart or a replacement submitted by a successor.
+    pub(super) async fn inherit_end(&self, h: &dyn Hub, r: &mut Value) -> Result<()> {
+        let mut parent = r["reservation_parent"].as_str().map(str::to_owned);
+        let mut seen = BTreeSet::new();
+        while let Some(id) = parent {
+            ensure!(seen.insert(id.clone()), "cyclic reservation retry");
+            let old = get(h, &id).await?.value;
+            ensure!(
+                old["compile_only"]["keep"] == r["compile_only"]["keep"],
+                "different reservation"
+            );
+            if let Some(end) = old.get("reservation_ended") {
+                if r["reservation_ended"].is_null() {
+                    r["reservation_ended"] = end.clone();
+                }
+                break;
+            }
+            parent = old["reservation_parent"].as_str().map(str::to_owned);
+        }
+        expire(r, &utc_stamp(h.clock().now()));
+        Ok(())
+    }
+
     pub(super) async fn end_pack(&self, h: &dyn Hub, id: &str, stack: Option<&str>) -> Result<()> {
+        let _guard = self.pack_changes.lock().await;
         loop {
             let Some(mut d) = h.doc_get(&key(id)).await? else {
                 // Fence the ID before acknowledging a missing record. A delayed
@@ -134,15 +159,53 @@ impl Worker {
         Ok(true)
     }
 
-    async fn reserve_pack(&self, h: &dyn Hub, r: &mut Value) -> Result<()> {
+    async fn verify_pack(&self, h: &dyn Hub, r: &Value) -> Result<u64> {
         let producer = work(r).to_owned();
         crate::build::check_build_id(&producer)?;
         let dir = self.lane.cfg.root.join("artifacts").join(&producer);
-        let bytes = tokio::task::spawn_blocking(move || {
-            ensure!(dir.join("pack/tests.toml").is_file(), "missing test pack");
-            size(&dir)
+        let inventory = if r["id"] == producer {
+            r.clone()
+        } else {
+            get(h, &producer).await?.value
+        };
+        tokio::task::spawn_blocking(move || {
+            let bytes = size(&dir)?;
+            let artifacts = inventory["steps"]
+                .as_array()
+                .context("missing pack inventory")?
+                .iter()
+                .flat_map(|step| step["artifacts"].as_array().into_iter().flatten());
+            let resources = inventory["resources"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|resource| resource.get("artifact"));
+            let mut manifest = false;
+            for item in artifacts.chain(resources) {
+                let relative = item
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("artifacts/"))
+                    .context("invalid pack inventory")?;
+                ensure!(
+                    relative
+                        .split('/')
+                        .all(|part| !matches!(part, "" | "." | ".."))
+                        && dir.join(relative).is_file(),
+                    "missing pack file {relative}"
+                );
+                manifest |= relative == "pack/tests.toml";
+            }
+            ensure!(manifest, "missing test pack");
+            if let Some(expected) = inventory["pack_bytes"].as_u64() {
+                ensure!(bytes == expected, "changed pack size");
+            }
+            Ok(bytes)
         })
-        .await??;
+        .await?
+    }
+
+    async fn reserve_pack(&self, h: &dyn Hub, r: &mut Value, bytes: u64) -> Result<()> {
+        let producer = work(r).to_owned();
         let rows = self.history(h).await?;
         let now = utc_stamp(h.clock().now());
         expire(r, &now);
@@ -198,18 +261,30 @@ impl Worker {
             || !r["base_sha"].is_string()
             || !r["without"].is_null()
             || !passed("pack")
+            || r["planned"]
+                .as_array()
+                .is_some_and(|steps| steps.iter().any(|name| !name.as_str().is_some_and(passed)))
             || !quick.all(|name| name.as_str().is_some_and(passed))
         {
             r["status"] = "fail".into();
             r["reason"] = "incomplete compilation or pack".into();
             return self.save(h, d).await;
         }
-        let _guard = if r["compile_only"]["keep"].is_object() {
-            let guard = self.pack_changes.lock().await;
+        let _guard = self.pack_changes.lock().await;
+        let bytes = match self.verify_pack(h, &d.value).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.is::<HubError>() => return Err(error),
+            Err(error) => {
+                d.value["status"] = "fail".into();
+                d.value["reason"] = crate::build::not_run_reason(&error.to_string()).into();
+                return self.save(h, d).await;
+            }
+        };
+        if d.value["compile_only"]["keep"].is_object() {
             self.merge_end(h, d).await?;
-            expire(&mut d.value, &utc_stamp(h.clock().now()));
+            self.inherit_end(h, &mut d.value).await?;
             if d.value["reservation_ended"].is_null()
-                && let Err(error) = self.reserve_pack(h, &mut d.value).await
+                && let Err(error) = self.reserve_pack(h, &mut d.value, bytes).await
             {
                 if error.is::<HubError>() {
                     return Err(error);
@@ -219,10 +294,7 @@ impl Worker {
                 d.value["reservation_failed"] = true.into();
                 return self.save(h, d).await;
             }
-            Some(guard)
-        } else {
-            None
-        };
+        }
         d.value["proof"] = "compiled".into();
         self.save(h, d).await
     }
@@ -230,12 +302,39 @@ impl Worker {
     pub(super) async fn protected(&self, h: &dyn Hub, id: &str) -> Result<bool> {
         let rows = self.history(h).await?;
         let now = utc_stamp(h.clock().now());
-        Ok(rows.values().any(|doc| {
+        let mut aliases = BTreeSet::new();
+        for doc in rows.values() {
             let r = &doc.value;
-            r["host"] == self.lane.cfg.host
-                && live(r, &now)
-                && work(r) == id
-                && r["proof"] == "compiled"
+            if r["host"] == self.lane.cfg.host && r["proof"] == "compiled" && work(r) == id {
+                if live(r, &now) {
+                    return Ok(true);
+                }
+                aliases.insert(field(r, "id")?);
+            }
+        }
+        if aliases.is_empty() {
+            return Ok(false);
+        }
+        if self
+            .transfers
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|end| *end > h.clock().now())
+        {
+            return Ok(true);
+        }
+        // The run, including a run on an alias, spans multiple artifact
+        // requests and local opens. Its durable row also covers a restart.
+        let runs = h.doc_hold("doc.tester.run.").await?.newest().await?;
+        Ok(runs.values().any(|doc| {
+            let run = &doc.value;
+            pending(run)
+                && ["build", "for"].iter().any(|key| {
+                    run[*key]
+                        .as_str()
+                        .is_some_and(|build| aliases.contains(build))
+                })
         }))
     }
 

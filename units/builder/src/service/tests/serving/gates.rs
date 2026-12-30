@@ -27,16 +27,24 @@ async fn two_generations_share_compilation_and_neither_starts_tests() {
     use crate::unit::REPOSITORY;
     let site = Site::with_unit(
         REPOSITORY,
-        "[[step]]\nname='compile'\nrun='true'\n[[step]]\nname='lint'\nrun='true'\n",
+        "[[step]]\nname='compile'\nparser='cargo'\nrun='cargo test --no-run --message-format=json'\n[[step]]\nname='lint'\nrun='true'\n",
         None,
         |_| {},
     )
     .await;
     fs::write(
         site.root.path().join("task/src/tests.toml"),
-        "repo='hgl-ai'\n[[step]]\nname='suite'\nrun='false'\n",
+        "repo='hgl-ai'\n[[step]]\nname='suite'\nrun='tests/suite'\n",
     )
     .unwrap();
+    site.run(|ws, _, log, _| {
+        let file = Path::new(&ws.build).join("suite");
+        fs::write(&file, "suite").unwrap();
+        let artifact = json!({"reason":"compiler-artifact","target":{"name":"suite","kind":["test"]},
+            "profile":{"test":true},"executable":file});
+        fs::write(log, format!("{artifact}\n")).unwrap();
+        Script::pass()
+    });
     let until = utc_stamp(site.h.clock().now() + chrono::Duration::hours(1));
     for id in [FIRST, SECOND] {
         let mut ask = gate(&site, id, REPOSITORY)["asked"].take();

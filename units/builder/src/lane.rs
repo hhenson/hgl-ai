@@ -328,6 +328,8 @@ pub(crate) struct InvalidSteps(crate::recipe::RecipeError);
 pub(crate) struct Unsupervised(pub Box<Summary>);
 
 pub struct Prepared {
+    /// Compile-only plan, with the suites verified inside its archive, if any.
+    pub compile_archived: Option<&'static [&'static str]>,
     pub checked_base: String,
     pub work_key: String,
     pub ready_key: Option<String>,
@@ -1520,8 +1522,16 @@ impl Lane {
             .filter(|s| omitted(&decisions, s, platform, Some(&self.arch)))
             .map(|s| s.name.clone())
             .collect();
+        let mut compile_archived = None;
         if compiling {
             compile::select(&mut recipe, b, platform)?;
+            compile_archived = Some(compile::pin_packers(
+                self,
+                &ws.src,
+                package,
+                &mut recipe,
+                platform,
+            )?);
             ensure!(
                 recipe.steps.iter().all(|s| !left_out.contains(&s.name)),
                 "compile step omitted"
@@ -1551,8 +1561,7 @@ impl Lane {
             "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
         // checks change judges the merge chain, even a member undone at the tip.
         if compiling {
-            inputs["compile_only"] =
-                json!({"base_sha":meta.base_sha,"quick_steps":b["compile_only"]["quick_steps"]});
+            inputs["compile_only"] = json!({"planner":2,"base_sha":meta.base_sha,"quick_steps":b["compile_only"]["quick_steps"]});
         }
         if train {
             inputs["train"] = json!({"base":main, "tip":head});
@@ -1716,6 +1725,7 @@ impl Lane {
             ..planning
         };
         Ok(Prepared {
+            compile_archived,
             checked_base: main.to_owned(),
             work_key,
             ready_key,

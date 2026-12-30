@@ -606,6 +606,7 @@ pub struct Worker {
     packs: Arc<crate::pieces::Recent<Summary>>,
     pack_access: Arc<tokio::sync::RwLock<()>>,
     pack_changes: Arc<tokio::sync::Mutex<()>>,
+    transfers: Arc<Mutex<HashMap<String, hgl_ai_kit::clock::Time>>>,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     /// What the last look at the ages of the claims found.
     claims_seen: Arc<tokio::sync::watch::Sender<Option<hgl_ai_kit::Check>>>,
@@ -677,6 +678,7 @@ impl Worker {
             artifact_claims: Default::default(),
             pack_access: Default::default(),
             pack_changes: Default::default(),
+            transfers: Default::default(),
             lane,
             #[cfg(all(test, feature = "integration"))]
             missing_input: None,
@@ -754,26 +756,45 @@ impl Worker {
         r["admitted"] = json!({"evt":evt.created,"seen":evt.last});
         Ok(())
     }
-    async fn submit(&self, h: Bus, r: Value) -> Result<Reply> {
+    async fn submit(&self, h: Bus, mut r: Value) -> Result<Reply> {
+        let creating = if r["reservation_parent"].is_string() {
+            let guard = self.pack_changes.lock().await;
+            self.inherit_end(h.as_ref(), &mut r).await?;
+            Some(guard)
+        } else {
+            None
+        };
         let id = field(&r, "id")?;
         crate::build::check_build_id(id)?;
         let mut reply = Reply {
             value: Some(json!({"id":id})),
             ..Reply::accepted()
         };
-        let written = h.doc_create(&key(id), r.clone()).await;
+        // Placement and stamping may have outlasted the reservation. A retry
+        // of a previously accepted ID must still get its original answer.
+        let existing = if creating.is_none()
+            && let Err(error) = self.check_deadline(h.as_ref(), &r)
+        {
+            Some(h.doc_get(&key(id)).await?.ok_or(error)?)
+        } else {
+            match h.doc_create(&key(id), r.clone()).await {
+                Ok(_) => None,
+                Err(HubError::Conflict { .. }) => Some(get(h.as_ref(), id).await?),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        drop(creating);
         // Only now: the ID may have been kept meanwhile, for a build that found no record.
         if !ids::keeps(h.as_ref(), &r).await? {
             ids::withdraw(h.as_ref(), &r).await?;
             return Err(IdTaken.into());
         }
-        match written {
-            Ok(_) => match r["status"] == "queued" {
+        match existing {
+            None => match r["status"] == "queued" {
                 true => self.start_queued(h, id).await?,
                 false => publish(h.as_ref(), &r, &self.lane).await?,
             },
-            Err(HubError::Conflict { .. }) => {
-                let old = get(h.as_ref(), id).await?;
+            Some(old) => {
                 if !same_build(&old.value, &r, &self.lane.cfg.host) {
                     return Err(IdTaken.into());
                 }
@@ -786,7 +807,6 @@ impl Worker {
                 }
                 reply.repeated = true;
             }
-            Err(e) => return Err(e.into()),
         }
         Ok(reply)
     }
@@ -2326,6 +2346,7 @@ async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
     let mut body = r.clone();
     for k in [
         "reservation_ended",
+        "reservation_parent",
         "pack_bytes",
         "reservation_failed",
         "prune_pending",
@@ -2651,9 +2672,9 @@ impl Worker {
                 .script
                 .as_ref()
                 .and_then(|script| script.artifact_read.lock().unwrap().take());
-            let value = tokio::task::spawn_blocking(move || {
-                let _reader = reader;
-                crate::log::artifact(
+            let producer = pack.id.clone();
+            let (value, _reader) = tokio::task::spawn_blocking(move || {
+                let value = crate::log::artifact(
                     &root,
                     &pack,
                     &step,
@@ -2662,9 +2683,19 @@ impl Worker {
                     large,
                     #[cfg(test)]
                     before_read,
-                )
+                )?;
+                Ok::<_, anyhow::Error>((value, reader))
             })
             .await??;
+            // Offers are opened after this reply. Cover the gap to the next
+            // piece even for a reader that has no tester run document.
+            if b["bytes"].is_string() {
+                let now = h.clock().now();
+                let until = now + chrono::Duration::from_std(self.lane.cfg.waits.get().reply_kept)?;
+                let mut transfers = self.transfers.lock().unwrap();
+                transfers.retain(|_, end| *end > now);
+                transfers.insert(producer, until);
+            }
             return Ok(Reply::value(value));
         }
         let d = get(h, field(b, "id")?).await?;
@@ -2747,8 +2778,8 @@ impl Worker {
             });
         }
         let mut r = self.initial(h.as_ref(), &id, old["asked"].clone());
-        if let Some(end) = old.get("reservation_ended") {
-            r["reservation_ended"] = end.clone();
+        if r["compile_only"]["keep"].is_object() {
+            r["reservation_parent"] = old["id"].clone();
         }
         ensure!(
             way != "without" || r["compile_only"].is_null(),
