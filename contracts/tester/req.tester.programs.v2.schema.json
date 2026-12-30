@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Level: the task's. req.tester.programs, a whole request. Keep v1 authorization, execution and replies. Before fetching or running anything, check doc.builder.build.v3 for compiled proof, the exact tree and compile_only.keep.stack. The reservation is live only while compile_only.keep.until is in the future and reservation_ended is absent. See contracts/README.md.",
+  "description": "Level: the task's. req.tester.programs, a whole request. Keep v1 authorization, execution and replies. Before fetching or running anything, check doc.builder.build.v4 for compiled proof, the exact tree and compile_only.keep.stack. The reservation is live only while compile_only.keep.until is in the future and reservation_ended is absent. See contracts/README.md.",
   "$ref": "req.tester.programs.v1.schema.json",
   "type": "object",
   "properties": {

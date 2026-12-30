@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Level: the task's. req.builder.run, a whole request. Keep v2's BuildJob fields, authorization and accepted reply with the build id. Only the lander can ask for compile_only. Acceptance proves nothing. Read doc.builder.build.v3 and evt.builder.built.v3 for the outcome.",
+  "description": "Level: the task's. req.builder.run, a whole request. Keep v2's BuildJob fields, authorization and accepted reply with the build id. Only the lander can ask for compile_only. Acceptance proves nothing. Read doc.builder.build.v4 for a reserved build, doc.builder.build.v3 for an unreserved build, and evt.builder.built.v3 for the outcome.",
   "$ref": "req.builder.run.v2.schema.json",
   "type": "object",
   "properties": {

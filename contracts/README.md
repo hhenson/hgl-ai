@@ -177,7 +177,9 @@ tests. A v2 successful gate event requires that handoff.
 The lander sends `compile_only: {}` for compilation and packing alone, or
 names extra build steps in `compile_only.quick_steps`. The initial reply
 acknowledges the build id. The builder records the result in
-`doc.builder.build.v3` and publishes `evt.builder.built.v3`. Only a successful
+`doc.builder.build.v3` for unreserved compile-only work or
+`doc.builder.build.v4` for work with `compile_only.keep`. It publishes
+`evt.builder.built.v3` in either case. Only a successful
 compile-only gate carries `proof` set to `compiled` for its `tree` and
 `base_sha`. Omitting `compile_only` keeps the ordinary gate.
 
@@ -202,7 +204,7 @@ lands or is discarded, the lander sends `req.builder.release-pack.v1`.
 The lander sets `env.host` to the owning builder's host from the build
 record. The builder refuses a release without that target.
 The reservation ends on release or at the deadline, whichever comes first.
-The builder records the first end in `doc.builder.build.v3.reservation_ended`
+The builder records the first end in `doc.builder.build.v4.reservation_ended`
 even if the build is still in progress, and preserves it on every later write.
 Release is idempotent. Return `done` once the end is durable, including on
 repeats. If the build record is already gone, return `done` only when that
