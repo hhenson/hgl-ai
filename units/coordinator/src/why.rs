@@ -71,9 +71,23 @@ enum Shared {
     Broken(String),
 }
 
+/// Whether the hub gave the document and its value is no JSON. The kit has
+/// [`HubError::Invalid`] for that and for a request that failed, and only its
+/// text tells them apart. Any other text is a failed read.
+fn not_json(error: &HubError, key: &str) -> bool {
+    let HubError::Invalid(why) = error else {
+        return false;
+    };
+    why.split_once(&format!("{key} at "))
+        .and_then(|(_, rest)| rest.split_once(' '))
+        .is_some_and(|(revision, rest)| {
+            revision.parse::<u64>().is_ok() && rest.starts_with("is not JSON: ")
+        })
+}
+
 /// Join the parts that the bridge stored before it published the end. One
-/// that is absent or is not this end's gives up the whole. A hub that does
-/// not answer is an error, as it says nothing of the parts.
+/// that is absent or is not this end's gives up the whole. A read that fails
+/// is an error, as it says nothing of the part.
 async fn shared_message(hub: &dyn Hub, event: &Message) -> Result<Shared> {
     let count = match event.body.get("last_message_parts") {
         Some(count) if event.env.v == 3 => count,
@@ -96,7 +110,7 @@ async fn shared_message(hub: &dyn Hub, event: &Message) -> Result<Shared> {
         let value = match hub.doc_get(&key).await {
             Ok(Some(doc)) => doc.value,
             Ok(None) => return Ok(broken("is missing")),
-            Err(HubError::Invalid(_)) => return Ok(broken("is invalid")),
+            Err(error) if not_json(&error, &key) => return Ok(broken("is invalid")),
             Err(error) => return Err(error.into()),
         };
         let text = value["text"].as_str().unwrap_or_default();

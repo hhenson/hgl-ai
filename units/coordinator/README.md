@@ -2084,8 +2084,8 @@ Where the turn's end names the parts of its complete message
 them. If one is missing or invalid, it shows the summary in the turn record and
 a last line that names the part. An older end, or one whose message could not be
 stored, has the summary alone. A last line marks a summary that was cut. For an
-end that does not say whether it was, the command judges by the length. If the
-hub cannot be reached or refuses the read, the command fails.
+end that does not say whether it was, the command judges by the length. If a
+read fails, the command fails too, and does not take the part for missing.
 
 For each Ready build with a recorded placement, `why` also shows its ID,
 current host and reason. It reads these together from the builder's record

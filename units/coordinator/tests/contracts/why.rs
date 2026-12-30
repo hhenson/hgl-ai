@@ -1,6 +1,6 @@
 //! `coordinator why` on the kit's hub in memory: the contract's examples as
 //! the hub would hold them, and what a read may not do.
-use super::*;
+use super::{faulty_read_hub::FaultyReadHub, *};
 use hgl_ai_coordinator::why;
 use hgl_ai_kit::{HubError, command};
 
@@ -285,6 +285,49 @@ fn turn_message_marks_a_missing_or_invalid_part_and_shows_the_summary() {
     assert_ne!(code, 0);
     assert!(err.contains("part 1 of 2"), "{err}");
     assert!(err.contains("has no summary"), "{err}");
+}
+
+/// The kit has one kind of error for a value that is no JSON and for a request
+/// that the hub failed.
+#[test]
+fn turn_message_does_not_take_a_failed_read_for_an_invalid_part() {
+    let rig = Rig::new();
+    let end = remote_end("faulty-end");
+    rig.part(&end, 0, "Worked through ", |_| ());
+    let bytes = serde_json::to_vec(&end).unwrap();
+    let place = rig.player.hub.inject("evt.bridge.turn", bytes);
+    let key = "doc.bridge.turn-message.faulty-end.1";
+    let read = |error: HubError| {
+        let hub = FaultyReadHub {
+            inner: rig.cmd.hub.clone(),
+            list_error: None,
+            extra_keys: Vec::new(),
+            faults: [(key.to_owned(), error)].into(),
+        };
+        let read = why::turn_message(&hub, place.seq);
+        rig.cmd.runtime.block_on(read)
+    };
+    let stored = format!("{key} at 7 is not JSON: expected value at line 1 column 1");
+    let shown = read(HubError::Invalid(stored)).unwrap().text;
+    assert!(
+        shown.contains("part 2 of 2 of the complete message is invalid"),
+        "{shown}"
+    );
+    for failed in [
+        HubError::Invalid(format!("reading {key}: insufficient resources")),
+        HubError::Invalid("opening bucket doc_bridge: stream not found".into()),
+        HubError::Denied {
+            subject: key.into(),
+            who: "coordinator".into(),
+        },
+        HubError::Unreachable {
+            url: "nats://hub:4222".into(),
+            reason: "no answer".into(),
+        },
+    ] {
+        let error = read(failed.clone()).unwrap_err();
+        assert_eq!(error.downcast_ref::<HubError>(), Some(&failed));
+    }
 }
 
 #[test]
