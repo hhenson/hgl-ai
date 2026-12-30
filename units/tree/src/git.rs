@@ -245,6 +245,13 @@ impl TreeGit {
             .map(|(k, v)| ((*k).to_string(), (*v).to_owned()))
             .collect();
         if bare {
+            // The clone lock covers this object store. A Git environment inherited
+            // from another checkout must not redirect writes or supply objects.
+            vars.push((
+                "GIT_OBJECT_DIRECTORY".into(),
+                cwd.join("objects").into_os_string(),
+            ));
+            vars.push(("GIT_ALTERNATE_OBJECT_DIRECTORIES".into(), OsString::new()));
             argv.extend([OsString::from("--git-dir"), git_dir.into_os_string()]);
         } else {
             vars.push(("GIT_DIR".into(), git_dir.into_os_string()));

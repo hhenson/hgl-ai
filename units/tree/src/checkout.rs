@@ -468,24 +468,28 @@ impl Trees {
     /// clone's own copy proves nothing.
     fn take_served_base(&self, clone: &Path, dir: &Path, repo: &str, base: &str) -> Result<()> {
         mkdir(&dir.join("tmp"))?;
-        self.take_served_commit(clone, dir, repo, base, "base")
+        let scratch = clean::scratch_dir(dir)?;
+        self.fetch_served_commit(clone, &scratch, repo, base, "base")
+            .map_err(|error| TreeError::BranchBlocked(error.to_string()))
     }
 
-    pub(super) fn take_served_commit(
+    fn fetch_served_commit(
         &self,
         clone: &Path,
-        dir: &Path,
+        scratch: &Path,
         repo: &str,
         commit: &str,
         kind: &str,
     ) -> Result<()> {
-        if !self.serves(&dir.join("src"), repo, commit)? {
-            return Err(TreeError::BranchBlocked(format!(
-                "requested {kind} is not on the forge"
-            )));
-        }
         let url = self.remote.clone_url_for(repo);
-        self.fetch_commits(clone, &url, &[commit.to_owned()])
+        let ids = [commit.to_owned()];
+        if !self.served_in(scratch, &url, &ids)? {
+            return Err(TreeError::Refused(
+                "not-on-forge",
+                format!("requested {kind} is not on the forge"),
+            ));
+        }
+        self.fetch_commits(clone, &url, &ids)
             .map_err(|_| TreeError::BranchBlocked(format!("could not fetch the requested {kind}")))
     }
 
@@ -496,9 +500,22 @@ impl Trees {
         repo: &str,
         head: &str,
     ) -> Result<()> {
-        self.take_served_commit(clone, dir, repo, head, "head")?;
+        self.fetch_exact_head(clone, &clean::scratch_dir(dir)?, repo, head)
+            .map_err(|error| TreeError::BranchBlocked(error.to_string()))
+    }
+
+    /// Fetch the named head under the clone lock without opening a task place.
+    pub(super) fn verify_head(&self, repo: &str, head: &str) -> Result<()> {
+        let _guard = self.lock_clone(repo)?;
+        let clone = self.ensure_clone(repo)?;
+        self.fetch_exact_head(&clone, self.layout.root(), repo, head)
+    }
+
+    fn fetch_exact_head(&self, clone: &Path, scratch: &Path, repo: &str, head: &str) -> Result<()> {
+        self.fetch_served_commit(clone, scratch, repo, head, "head")?;
         if !self.commit_object(clone, head)? {
-            return Err(TreeError::BranchBlocked(
+            return Err(TreeError::Refused(
+                "not-on-forge",
                 "requested head is not a commit".into(),
             ));
         }

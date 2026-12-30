@@ -35,6 +35,87 @@ fn at(f: &Fixture, made: &Value, branch: &str, head: &str) -> PathBuf {
     tree
 }
 
+fn verify(head: &str) -> Value {
+    json!({"repo": "demo", "head": head})
+}
+
+#[test]
+fn verify_head_fetches_a_commit_served_only_by_id_without_making_a_tree() {
+    let f = Fixture::new();
+    f.delete_topic();
+    f.git
+        .run(
+            &f.root.join("demo.git"),
+            ["config", "uploadpack.allowAnySHA1InWant", "true"],
+        )
+        .unwrap();
+    second_host(&f);
+
+    let request = verify(&f.head);
+    let path = f.root.join("verify-head.json");
+    fs::write(&path, request.to_string()).unwrap();
+    let foreign_objects = f.root.join("foreign-objects");
+    fs::create_dir(&foreign_objects).unwrap();
+    let output = f
+        .command(&["verify-head", "--request", path.to_str().unwrap()])
+        .env("GIT_OBJECT_DIRECTORY", &foreign_objects)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        request
+    );
+
+    let work = f.root.join("second");
+    assert!(fs::read_dir(&foreign_objects).unwrap().next().is_none());
+    assert!(!work.join(".tasks").exists());
+    assert!(!work.join(".main").exists());
+    assert_eq!(f.ok(&["list", "--no-size"], Value::Null), json!([]));
+    assert_eq!(
+        f.git
+            .run(&work.join("clones/demo"), ["cat-file", "-t", &f.head])
+            .unwrap()
+            .trim(),
+        "commit"
+    );
+}
+
+#[test]
+fn verify_head_refuses_missing_and_local_only_commits_without_changing_a_tree() {
+    let f = Fixture::new();
+    let tree = f.topic();
+    let src = tree.join("src");
+    let local = commit(&f.git, &src, "mine", "mine", "mine");
+    let claim = fs::read(tree.join("user.json")).unwrap();
+    let task = fs::read(tree.join("task.json")).unwrap();
+    fs::write(src.join("edit"), "keep").unwrap();
+
+    let cmd = ["verify-head"];
+    f.err(&cmd, verify(&"1".repeat(40)), "not-on-forge");
+    f.err(&cmd, verify(&local), "not-on-forge");
+    f.err(&cmd, verify("0123"), "bad-request");
+    assert_eq!(f.ok(&cmd, verify(&f.head)), verify(&f.head));
+    f.disconnect();
+    f.err(&cmd, verify(&f.head), "not-clean");
+
+    assert_eq!(f.head(&tree), local);
+    assert_eq!(fs::read(tree.join("user.json")).unwrap(), claim);
+    assert_eq!(fs::read(tree.join("task.json")).unwrap(), task);
+    assert_eq!(fs::read_to_string(src.join("edit")).unwrap(), "keep");
+}
+
+#[test]
+fn verify_head_refuses_an_annotated_tag_object() {
+    let f = Fixture::new();
+    f.git
+        .run(&f.seed, ["tag", "-a", "v1", "-m", "tag", &f.base])
+        .unwrap();
+    f.git.run(&f.seed, ["push", "origin", "v1"]).unwrap();
+    let tag = f.git.run(&f.seed, ["rev-parse", "v1"]).unwrap();
+    f.err(&["verify-head"], verify(tag.trim()), "not-on-forge");
+}
+
 #[test]
 fn exact_worker_starts_from_old_main_without_a_task_push() {
     let f = Fixture::new();
