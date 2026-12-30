@@ -264,6 +264,7 @@ async fn only_the_admitted_run_can_prove_the_gate_after_restart() -> Result<()> 
         assert!(kept::verdict(&h, &j, &d, &r, &[&b], rows).await.is_err());
         let pass = kept::verdict(&h, &j, &d, &r, &[&b, &v], rows).await?;
         assert_eq!((pass.build, pass.verdict, pass.records.len()), (10, 11, 2));
+        assert!(pass.kept);
         r.value["id"] = "20261218-164510-c00000".into();
         assert!(
             kept::verdict(&h, &j, &d, &r, &[&b, &v], rows)

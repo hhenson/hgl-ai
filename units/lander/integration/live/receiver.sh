@@ -2,6 +2,7 @@
 # The forge's receiver as the tests play it, by the contracts of #2962: a
 # question gets one answer and is refused, and a landing is checked against
 # the source branch, its visit and the forge's facts. Installed as pre-receive.
+# It reads no hub: it checks neither the work behind a gate nor any later event.
 # Files beside it: `id`, its identity; `facts`, the digest of the forge's facts;
 # `refuse`, a hub refusal for the next landing (its NONCE is filled in); `hang-up`
 # ends the next landing with no reason; while `no-fence` is there, no mark is taken

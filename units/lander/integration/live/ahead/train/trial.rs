@@ -414,8 +414,8 @@ async fn a_saved_train_checks_every_intervening_turn() -> Result<()> {
                 .unwrap();
             assert_eq!(turn["stream"], "EVT");
             assert!(turn["after"].as_u64().unwrap() >= last);
-            // Only turns go on to the last read. The real receiver refuses
-            // this push for the label, also with a scoped mark.
+            // Only turns go on to the last read. Whether a label after its
+            // bound passes is for the receiver, which no script here plays.
             let issues = bounds
                 .iter()
                 .find(|b| b["subject"] == "evt.forge.issue")
@@ -460,19 +460,9 @@ async fn a_saved_train_checks_every_intervening_turn() -> Result<()> {
 
 /// Forge tells of new labels on this issue or pull request. It returns the place.
 async fn labelled(run: &Run, number: u64, names: &[&str]) -> Result<u64> {
-    let mut event: Value = serde_json::from_str(include_str!(
-        "../../../../../../contracts/forge/evt.forge.issue.v1.examples/ok/labelled.json"
-    ))?;
-    event["body"]["number"] = json!(number);
-    event["body"]["names"] = json!(names);
-    event["body"]["labels"] = json!((1..=names.len()).collect::<Vec<_>>());
-    let event = Draft::new("evt.forge.issue", event["body"].take())
-        .id(format!("labelled-{number}"))
-        .about(About {
-            repo: Some("demo".into()),
-            ..Default::default()
-        });
-    Ok(run.fleet.hub("forge").publish(event).await?.place.seq)
+    let event = crate::risk::labelled(&format!("labelled-{number}"), "demo", number, names);
+    let forge = run.fleet.hub("forge");
+    Ok(forge.publish(jetstream::draft(&event)).await?.place.seq)
 }
 
 /// What a scoped mark lets pass is never about a member: its task, a hold, its

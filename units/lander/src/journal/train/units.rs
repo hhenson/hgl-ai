@@ -171,6 +171,20 @@ pub(super) fn mark_rows(proofs: &[Proved]) -> Vec<attempt::GatePass> {
 }
 
 impl TrainWork {
+    /// The scoped mark that the receiver can prove this work for. A stack has
+    /// individual gates. Of a repository gate it takes two members or more, and
+    /// for work that was compiled ahead it needs the events, which only v5 cites.
+    pub(super) fn scope(&self) -> Option<attempt::Mode> {
+        if self.stack {
+            None
+        } else if self.gate.unit_train() {
+            Some(attempt::Mode::Units)
+        } else {
+            (self.gate.members.len() > 1 && !self.passes.iter().any(|p| p.kept))
+                .then_some(attempt::Mode::Repository)
+        }
+    }
+
     /// The whole gate for the record: a member's own decision holds only its share.
     pub(super) fn proofs(&self) -> Result<Vec<Proved>> {
         let targets = self.gate.targets()?;

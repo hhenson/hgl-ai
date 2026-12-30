@@ -120,36 +120,44 @@ push and report refusals on line 9 of each active train member.
 ## Scoped landing marks
 
 With `[lander] write_scoped = true` a landing by the default rules names the
-task of each member, so that the receiver passes later turns of other tasks
+task of each member, so that the receiver can tell later events of other tasks
 (#6850, "Scoped landing marks" in `contracts/README.md`):
 
 | Landing | Mark |
 | --- | --- |
 | a group, or one member, with a unit gate | v7 `units` instead of v4 |
-| a group with a repository gate | v7 `repository` instead of v2 |
-| one change of a repository whose only row is `repository`, passed on the `main` that it lands on | v6 instead of v1 |
-| any other single change, a [stack](#gates-ahead), an override, a fence | as before |
+| a group of two or more with a repository gate, no build of it [compiled ahead](#compiling-ahead) | v7 `repository` instead of v2 |
+| one change outside a group, of a repository whose only row is `repository`, passed on the `main` that it lands on | v6 instead of v1 |
+| any other single change, any other group, a [stack](#gates-ahead), an override, a fence | as before |
 | a destination with a land step | v5, as before |
+
+Two of these keep the old mark as the receiver could not prove the new one. The
+gate of a group of one runs on its merge, and v6 needs work on the head of the
+PR. A build compiled ahead needs its events, and v7 `repository` cites none.
 
 The task is the one that the change was judged for, or the PR where the ask
 names none. The exact mark is saved under the lease before its only push,
-also for v6 (`scoped` in the record). Restart, renewal, set-aside and the
-recognition of earlier landings compare or read the whole mark. A `waiver`
-mark has no writer and is not read, as the receiver refuses it.
+also for v6 (`scoped` in the record). Restart, renewal and the recognition of
+earlier landings compare or read the whole mark. The set-aside of a group does
+so too where the primary has its history. That of a single, v1 or v6, does not:
+it rests on the operator's outcome and on `main`. A `waiver` mark has no writer
+and is not read, as the receiver refuses it.
 
-**It passes turns only.** The receiver refuses a push for any other later
-event on a bound subject, also with a scoped mark. That includes
-`evt.forge.issue` for a label on an issue outside the group, the refusals of
-#7131. The lander does check each such event up to its last read, and stops
-only for one about a member, but the contract keeps those bounds at the first
-read. To pass them needs a change of the contract first (#7137).
+**What passes is for the receiver.** The contract text lets only turns of other
+tasks pass. The receiver in this repository (`hub/scoped/others.rs` of
+`units/forge`) also passes other events, such as a label on an issue outside
+the group (#7131), if the risk records show all that the members rest on.
+Which of the two a deployed receiver does depends on its build. An event about
+a member is refused by both. The scripted receiver of the tests here checks
+neither later events nor the work behind a gate.
 
 Order of the rollout, as the lander cannot check the first two steps:
 
 1. The Forge receiver (#6845) and the install access window (#6909) read v6
    and v7 everywhere, and the receiver has `landing_settings`.
-2. Both slots of the lander run this reader.
-   A run against the real receiver (#7138) has passed.
+2. Both slots of the lander run this reader. A run against the real receiver
+   under turn traffic (#7138) has passed, and its result is on that issue. It
+   has not been made yet.
 3. Set `write_scoped = true` on every holder. It counts from the next look.
 
 To roll back set it to false first. Keep the readers while a saved attempt or

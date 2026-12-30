@@ -4,7 +4,8 @@
 //! refuses a mark that lacks one of these bounds. Check the same here, before
 //! a mark is saved and again when one is recovered.
 use super::*;
-use crate::{history, queue};
+use crate::{builds, history, queue};
+use hgl_ai_kit::hub::EVENTS;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const SINGLE: u64 = 6;
@@ -19,11 +20,58 @@ pub(crate) enum Mode {
     Units,
 }
 
+/// The streams that the receiver may read (contracts/receiver/hub.toml).
+const BUCKETS: [&str; 5] = ["rules", "builder", "tester", "owner", "forge"];
+const WORK: [&str; 2] = ["$KV.doc_builder.build.", "$KV.doc_tester.run."];
+
+/// Whether the receiver takes a bound on this subject of this stream.
+fn fits(b: &Bound) -> bool {
+    let mut tokens = b.subject.split('.').peekable();
+    while let Some(token) = tokens.next() {
+        let wild = token == "*" || token == ">" && tokens.peek().is_none();
+        if token.is_empty()
+            || token.contains(char::is_whitespace)
+            || !wild && token.contains(['*', '>', '\0'])
+        {
+            return false;
+        }
+    }
+    if b.stream == EVENTS {
+        return b.subject.starts_with("evt.")
+            && !b.subject.starts_with("evt.receiver.")
+            && !b.subject.contains(['*', '>']);
+    }
+    let bucket = b.stream.strip_prefix("KV_doc_");
+    bucket.is_some_and(|bucket| {
+        BUCKETS.contains(&bucket) && b.subject.starts_with(&format!("$KV.doc_{bucket}."))
+    })
+}
+
+/// The receiver refuses a train that names the scope of a single landing, and
+/// a member of another repository. The typed mark has no place for either.
+pub(super) fn check_names(land: &Value) -> Result<()> {
+    ensure!(
+        land.get("pr").is_none() && land.get("issue").is_none(),
+        "ambiguous train scope"
+    );
+    let repo = land["repo"].as_str().context("missing scoped repository")?;
+    let members = land["members"].as_array().context("missing members")?;
+    ensure!(
+        members.iter().all(|m| {
+            m.get("repo")
+                .is_none_or(|r| r.as_str().is_some_and(|r| r.eq_ignore_ascii_case(repo)))
+        }),
+        "conflicting member repository"
+    );
+    Ok(())
+}
+
 pub(super) fn check(repo: &str, hub: &[Bound], prs: impl Iterator<Item = u64>) -> Result<()> {
     let token = queue::token(repo)?;
     let mut streams = BTreeMap::new();
     let mut subjects = BTreeSet::new();
     for b in hub {
+        ensure!(fits(b), "a scoped bound on {} of {}", b.subject, b.stream);
         ensure!(
             *streams.entry(&b.stream).or_insert(b.created) == b.created,
             "scoped evidence from two creations of {}",
@@ -56,10 +104,13 @@ pub(super) fn check(repo: &str, hub: &[Bound], prs: impl Iterator<Item = u64>) -
             need(kind)?;
         }
     }
-    for records in ["$KV.doc_builder.build.", "$KV.doc_tester.run."] {
+    // Only an exact key names the work that the gate rests on.
+    for records in WORK {
+        let mut ids = subjects.iter().filter_map(|s| s.strip_prefix(records));
+        let first = ids.next().context("missing scoped work revision")?;
         ensure!(
-            subjects.iter().any(|s| s.starts_with(records)),
-            "missing scoped work revision"
+            builds::valid_id(first) && ids.all(builds::valid_id),
+            "a scoped work revision without its key"
         );
     }
     Ok(())

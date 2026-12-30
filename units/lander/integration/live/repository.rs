@@ -3,7 +3,7 @@
 use super::*;
 use hgl_ai_lander::builds::Change;
 
-const ONLY: &str = "[github.gate.demo.units.repository]\nverdicts=['linux-x86_64']\n";
+pub(super) const ONLY: &str = "[github.gate.demo.units.repository]\nverdicts=['linux-x86_64']\n";
 const DEMO: &str = "[github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n";
 const PAUSED: &str = "no build yet: new repository gates are held (figures.batch is 0)";
 
@@ -156,6 +156,21 @@ async fn a_scoped_single_names_its_task_and_settles_from_the_saved_mark() -> Res
         assert_eq!((&land["pr"], &land["issue"]), (&json!(34), &json!(12)));
         let kept = hub.writes().into_iter().rfind(|w| w.name == KEY).unwrap();
         assert_eq!(kept.value["attempt"]["scoped"], sent[0]);
+        // The receiver takes only work on the head and base that the mark names.
+        let bounds = land["evidence"]["hub"].as_array().unwrap().iter();
+        let work: Vec<_> = bounds
+            .filter_map(|b| b["subject"].as_str()?.strip_prefix("$KV.doc_builder."))
+            .collect();
+        assert!(!work.is_empty());
+        for key in work {
+            let build = fleet
+                .hub("lander")
+                .doc_get(&format!("doc.builder.{key}"))
+                .await?;
+            let build = build.unwrap().value;
+            assert_eq!(build["head"], land["head"]);
+            assert_eq!(build["base_sha"], land["base"]);
+        }
         assert_eq!(stated(&hub, LANDED).len(), 1);
         running.stop().await?;
     }

@@ -137,7 +137,9 @@ impl Train {
         // Other marks may use these names for unrelated extensions.
         let v = value["v"].as_u64();
         let scoped = v == Some(scoped::TRAIN);
-        if !scoped {
+        if scoped {
+            scoped::check_names(&value["land"])?;
+        } else {
             value["land"]
                 .as_object_mut()
                 .context("missing train")?

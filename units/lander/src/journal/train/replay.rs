@@ -627,6 +627,23 @@ fn each_member_takes_its_own_share_of_one_proof_and_the_mark_takes_it_all() -> R
         BTreeMap::from([("doc.builder.build.5".into(), 5)])
     );
 
+    assert_eq!(work.scope(), Some(attempt::Mode::Units));
+    work.passes[0].kept = true;
+    assert_eq!(work.scope(), Some(attempt::Mode::Units));
+    let targets = std::mem::take(&mut work.gate.members[0].targets);
+    work.gate.platforms = both.to_vec();
+    assert_eq!(work.scope(), None);
+    work.passes[0].kept = false;
+    assert_eq!(work.scope(), Some(attempt::Mode::Repository));
+    work.stack = true;
+    assert_eq!(work.scope(), None);
+    work.stack = false;
+    let last = work.gate.members.pop().unwrap();
+    assert_eq!(work.scope(), None);
+    work.gate.members.push(last);
+    work.gate.platforms.clear();
+    work.gate.members[0].targets = targets;
+
     let mut other = second.clone();
     other.merge = "7".repeat(40);
     assert!(work.of(&other).is_err());

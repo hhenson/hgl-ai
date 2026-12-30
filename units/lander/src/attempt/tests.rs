@@ -244,6 +244,51 @@ fn a_scoped_mark_without_its_scope_or_a_bound_is_refused() {
             }
         }
     }
+    // Each bound is of the stream that has its subject, and of one work record.
+    for good in [&single, &units] {
+        for (subject, field, value) in [
+            ("evt.bridge.turn", "stream", "OTHER"),
+            ("evt.bridge.turn", "stream", "KV_doc_rules"),
+            ("$KV.doc_rules.rules", "stream", "EVT"),
+            ("$KV.doc_rules.rules", "stream", "KV_doc_lander"),
+            (
+                "$KV.doc_builder.build.",
+                "subject",
+                "$KV.doc_builder.build.>",
+            ),
+            (
+                "$KV.doc_builder.build.",
+                "subject",
+                "$KV.doc_builder.build.*",
+            ),
+            (
+                "$KV.doc_builder.build.",
+                "subject",
+                "$KV.doc_builder.build.other",
+            ),
+            ("$KV.doc_tester.run.", "subject", "$KV.doc_tester.run.>"),
+        ] {
+            let mut bad = good.clone();
+            let rows = bad["land"]["evidence"]["hub"].as_array_mut().unwrap();
+            let row = rows
+                .iter_mut()
+                .find(|b| b["subject"].as_str().unwrap().starts_with(subject))
+                .unwrap();
+            row[field] = value.into();
+            assert!(refused(&bad), "{subject} {value}");
+        }
+    }
+    // A scope that the typed mark would drop.
+    for (field, value) in [("pr", 12), ("issue", 7)] {
+        let mut bad = units.clone();
+        bad["land"][field] = value.into();
+        assert!(refused(&bad), "{field}");
+    }
+    let mut member = units.clone();
+    member["land"]["members"][1]["repo"] = "Demo".into();
+    assert!(!refused(&member));
+    member["land"]["members"][1]["repo"] = "other".into();
+    assert!(refused(&member));
     let mut mixed = single;
     mixed["land"]["members"] = serde_json::json!([]);
     assert!(refused(&mixed));

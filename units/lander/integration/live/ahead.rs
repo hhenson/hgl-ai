@@ -1774,25 +1774,32 @@ mod train {
         Ok(())
     }
 
+    /// Its gate ran on the merge, and a scoped single proves work on the head.
     #[tokio::test]
     async fn only_one_ready_member_uses_the_single_landing_contract() -> Result<()> {
-        let (run, _) = repository(&["src/a"], 1).await?;
-        let (members, _) = run.lander.preview_train_gate("demo").await?;
-        pass_tip(&run, &members[0]).await?;
-        assert!(run.lander.exercise_train("demo").await?);
-        assert_eq!(landings(&run.hub), [34]);
-        let sent = attempts(&run.fleet.rig.primary);
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0]["v"], 1);
-        assert!(
-            stated(&run.hub, LANDED)[0]
-                .body
-                .get("train_remaining")
-                .is_none()
-        );
-        assert_eq!(sent[0]["land"]["head"], members[0].head);
-        assert_eq!(run.fleet.on(MAIN).await?, members[0].merge);
-        run.running.stop().await?;
+        for scoped in [false, true] {
+            let (run, _) = repository(&["src/a"], 1).await?;
+            if scoped {
+                run.fleet.scoped()?;
+            }
+            let (members, _) = run.lander.preview_train_gate("demo").await?;
+            pass_tip(&run, &members[0]).await?;
+            assert!(run.lander.exercise_train("demo").await?);
+            assert_eq!(landings(&run.hub), [34]);
+            let sent = attempts(&run.fleet.rig.primary);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["v"], 1);
+            assert!(sent[0]["land"].get("issue").is_none());
+            assert!(
+                stated(&run.hub, LANDED)[0]
+                    .body
+                    .get("train_remaining")
+                    .is_none()
+            );
+            assert_eq!(sent[0]["land"]["head"], members[0].head);
+            assert_eq!(run.fleet.on(MAIN).await?, members[0].merge);
+            run.running.stop().await?;
+        }
         Ok(())
     }
 

@@ -37,6 +37,8 @@ pub struct DispatchPass {
     pub records: BTreeMap<String, Revision>,
     /// Of a unit train: the build that each event behind the tests names.
     pub(crate) triggers: BTreeMap<String, String>,
+    /// The build was compiled ahead and its tests were admitted later.
+    pub(crate) kept: bool,
 }
 
 fn string(v: &Value) -> &str {

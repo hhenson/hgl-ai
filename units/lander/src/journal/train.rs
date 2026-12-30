@@ -964,10 +964,10 @@ impl Journal {
         // requires jobs requested for the batch commit itself.
         let gate = (work.gate.unit_train() && !work.stack && !proofs.is_empty())
             .then(|| units::mark_rows(&proofs));
-        // No scoped mode covers a stack, whose members have individual gates.
-        let scoped = !v5 && !work.stack && last.gate.write_scoped;
+        let mode = work.scope().filter(|_| !v5 && last.gate.write_scoped);
         let (train, single) = if !v5 && reviewed.len() == 1 && gate.is_none() {
             // One member of a repository-only train uses the single-landing contract.
+            // Its gate ran on the merge. v6 proves work on the head of the PR only.
             let entry = entries.pop().context("missing member")?;
             let land = Land {
                 repo: None,
@@ -981,12 +981,7 @@ impl Journal {
             };
             (None, Some(land))
         } else {
-            let mut mode = None;
-            if scoped {
-                mode = Some(match gate {
-                    Some(_) => attempt::Mode::Units,
-                    None => attempt::Mode::Repository,
-                });
+            if mode.is_some() {
                 for (entry, member) in entries.iter_mut().zip(&reviewed) {
                     entry.issue = Some(member.ask.task());
                 }
@@ -994,7 +989,7 @@ impl Journal {
             let mut attempt = attempt::Train {
                 v: if v5 {
                     5
-                } else if scoped {
+                } else if mode.is_some() {
                     7
                 } else if gate.is_some() {
                     4
@@ -1005,7 +1000,7 @@ impl Journal {
                 nonce: nonce.clone(),
                 land: attempt::Batch {
                     mode,
-                    repo: scoped.then(|| self.repo.clone()),
+                    repo: mode.map(|_| self.repo.clone()),
                     rules_rev: None,
                     hold_labels: None,
                     by: By::Rules,
@@ -1098,17 +1093,7 @@ impl Journal {
                 let evidence = land.evidence.as_mut().context("missing single evidence")?;
                 bind_turns(&mut evidence.hub, read, through)?;
             }
-            if takes_scope(&last.gate, &record.proofs) {
-                let task = record.ask.task();
-                let mark = Attempt::scoped(&record.primary, &record.nonce, land, &self.repo, task);
-                let message = mark.message()?;
-                record.scoped = Some(Box::new(mark));
-                allowed()?;
-                self.save_mark(&record).await?;
-                message
-            } else {
-                Attempt::new(&record.primary, &record.nonce, Some(land)).message()?
-            }
+            Attempt::new(&record.primary, &record.nonce, Some(land)).message()?
         } else {
             let saved = record.train.as_mut().context("missing train")?;
             if turns {
