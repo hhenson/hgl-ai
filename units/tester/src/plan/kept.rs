@@ -136,11 +136,10 @@ pub(crate) fn check_result(r: &Value, b: &Value, s: &Summary) -> Result<()> {
                     && row.left_for.is_none()
                     && match row.trigger_skip {
                         Some(_) => step.status == StepStatus::Skipped,
-                        None if s.status == BuildStatus::Pass => step.status == StepStatus::Pass,
-                        // An earlier failure may stop the rest of an ordinary gate.
-                        None =>
-                            step.status != StepStatus::Running
-                                && (step.status != StepStatus::Skipped || step.reason.is_some()),
+                        // A failed step can block its siblings. fit_result keeps
+                        // the failure and their statuses but may drop reasons.
+                        None if s.status == BuildStatus::Fail => step.status != StepStatus::Running,
+                        None => step.status == StepStatus::Pass,
                     }),
         "result differs from the admitted plan"
     );

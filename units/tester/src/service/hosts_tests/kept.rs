@@ -487,3 +487,28 @@ fn a_real_failure_can_stop_an_admitted_sibling() {
     s.steps[1].reason = Some("needs step contract, which did not pass".into());
     plan::check_result(&r, &b, &s).unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_compacted_failure_keeps_its_verdict_on_recovery() {
+    let mut two = Two::new();
+    let (h, t) = two.tester("test-a", linux(), &[]);
+    let (b, _) = admission(&two, false).await;
+    let id = field(&b["gate"], "run").unwrap();
+    let mut run = two.example("doc.tester.run.v2", "kept-gate.json");
+    run["status"] = "fail".into();
+    run["steps"][0]["status"] = "fail".into();
+    run["steps"][0]["artifacts"] = json!(["x".repeat(RUN_LIMIT)]);
+    run["steps"][1]["status"] = "skipped".into();
+    run["steps"][1]["reason"] = "needs step contract, which did not pass".into();
+
+    fit_result(&mut run).unwrap();
+    assert_eq!(run["status"], "fail");
+    assert!(run["steps"][1].get("reason").is_none());
+    h.doc_create(&key(id), run.clone()).await.unwrap();
+    t.jobs.recover(h.as_ref(), id).await.unwrap();
+    let saved = get(h.as_ref(), id).await.unwrap().value;
+    assert_eq!(saved["status"], "fail");
+    let verdict = h.fetch(&format!("run-{id}-v")).await.unwrap().unwrap();
+    assert_eq!(verdict.body["word"], "fail");
+    assert_eq!(verdict.body["steps"], run["steps"]);
+}
