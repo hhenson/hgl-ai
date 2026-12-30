@@ -99,6 +99,8 @@ pub enum ReviewerRef {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct When {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Vec<String>>,
     /// Globs over the repository name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<Vec<String>>,
@@ -121,6 +123,7 @@ impl When {
     pub fn keys(&self) -> impl Iterator<Item = (&'static str, &[String])> {
         [
             ("repo", &self.repo),
+            ("labels", &self.labels),
             ("authors_within", &self.authors_within),
             ("authors_include", &self.authors_include),
             ("class", &self.class),
@@ -351,7 +354,7 @@ pub(crate) fn check_id(what: &str, id: &str) -> Result<(), Fault> {
     }
 }
 
-fn check_globs(at: &str, key: &str, globs: &[String]) -> Result<(), String> {
+pub(crate) fn check_globs(at: &str, key: &str, globs: &[String]) -> Result<(), String> {
     if globs.is_empty() || globs.len() > MAX_GLOBS {
         return Err(format!("{at}: {key} lists 1 to {MAX_GLOBS} values"));
     }
@@ -1018,6 +1021,7 @@ mod retained_tests {
 
     fn rejected(doc: &PolicyDoc) {
         let change = Change {
+            labels: None,
             repo: Fact::Known("demo".into()),
             authors: Fact::Known(vec!["gpt".into()]),
             contributors: Fact::Known(vec!["author".into()]),

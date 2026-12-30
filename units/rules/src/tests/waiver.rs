@@ -129,6 +129,7 @@ async fn no_waivers_or_flow_keeps_an_ordinary_edit_and_show() {
 async fn head_cleanup_works_on_either_side_of_state_folding() {
     for (state_first, stale_link, legacy) in [
         (false, false, ""),
+        (false, false, "late-link"),
         (true, false, ""),
         (true, true, ""),
         (true, true, "replacement-open"),
@@ -148,11 +149,13 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
             .id(id)
             .about(hgl_ai_kit::hub::About {
                 repo: Some("demo".into()),
-                issue: Some(if legacy == "unrelated" && pr == 13 {
-                    692
+                issue: if legacy == "replacement-open" && pr == 12 {
+                    None
+                } else if legacy == "unrelated" && pr == 13 {
+                    Some(692)
                 } else {
-                    691
-                }),
+                    Some(691)
+                },
                 pr: Some(pr),
                 head: Some(head),
                 ..Default::default()
@@ -205,6 +208,15 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
                 .unwrap();
         } else if let Some(replacement) = replacement {
             assert_eq!(Rules.handle(&ctx, &replacement).await, Handled::Done);
+            // Simulate a PR-only marker newer than the explicit replacement
+            // binding, as an older writer could leave behind.
+            if stale_link {
+                let key = format!("doc.rules.waiver-head.demo.12.{waived_head}");
+                ctx.hub
+                    .doc_create(&key, json!({"at":"20261229T120000Z"}))
+                    .await
+                    .unwrap();
+            }
         }
         let archived = ok(&ctx, &set("archive", "tasks_in_hand", json!(2))).await;
         ok(&ctx, &set("change", "tasks_in_hand", json!(3))).await;
@@ -214,7 +226,7 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
         let row = json!({"repo":"demo","issue":691,"pr":{"number":12,"head":older_head}});
         if state_first {
             let mut projected = row.clone();
-            if !stale_link {
+            if matches!(legacy, "open" | "push") || stale_link && legacy.is_empty() {
                 projected["pr"]["head"] = json!("c".repeat(40));
             }
             state.doc_create(task, projected).await.unwrap();
@@ -248,6 +260,14 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
             assert_eq!(Rules.handle(&ctx, &moved).await, Handled::Done);
             assert!(current(&ctx).await.get("waivers").is_none());
         } else if state_first {
+            assert!(current(&ctx).await.get("waivers").is_none());
+        } else if legacy == "late-link" {
+            assert_eq!(current(&ctx).await["waivers"], stored()["waivers"]);
+            let mut projected = row;
+            projected["pr"]["head"] = json!("c".repeat(40));
+            state.doc_create(task, projected).await.unwrap();
+            clock.advance(Duration::seconds(1));
+            store::expire(ctx.hub.as_ref(), clock.now()).await.unwrap();
             assert!(current(&ctx).await.get("waivers").is_none());
         } else {
             assert_eq!(current(&ctx).await["waivers"], stored()["waivers"]);

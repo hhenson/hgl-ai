@@ -690,7 +690,7 @@ pub async fn expire(h: &dyn Hub, time: Time) -> Result<()> {
     // Each removal is a revision and an event with that hold's end.
     for _ in 0..=crate::dispatch_hold::MAX_HOLDS {
         if apply(h, Input::Tick(time)).await?.value.is_none() {
-            return Ok(());
+            return apply(h, Input::HeadChanged).await.map(|_| ());
         }
     }
     bail!("more holds to expire")

@@ -1384,6 +1384,7 @@ impl Proofs {
         let signoff_refused = withheld.is_some_and(|o| last_signoff.newer(&o.at()));
         let signed = signed_at.seq > 0 && withheld.is_none();
         let change = Change {
+            labels: snapshot.labels.get(task).cloned(),
             repo: Fact::Known(task.repo.clone()),
             authors: Fact::Known(c.writers.iter().cloned().collect()),
             contributors: Fact::Known(contributors.into_iter().collect()),
