@@ -38,6 +38,14 @@ fn exceptions_must_still_match_at_the_final_decision() {
 }
 
 #[test]
+fn rules_of_another_revision_refuse_even_if_they_say_the_same() {
+    let (land, rules) = example();
+    let judged = land["rules_rev"].as_u64().unwrap();
+    let err = final_rules(&land, &rules, judged + 1).unwrap_err();
+    assert!(err.to_string().contains("rules_rev expected"), "{err:#}");
+}
+
+#[test]
 fn only_one_of_two_changes_uses_the_review_waiver() {
     let (mut land, mut rules) = example();
     let mut second = land["members"][0].clone();

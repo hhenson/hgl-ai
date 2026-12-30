@@ -293,13 +293,19 @@ fn event(
     .into())
 }
 
-/// What the last check reads of EVT.
+/// What the last check reads of the hub.
 trait Events {
+    /// Refuse if the document, or any of the set, was written after its bound.
+    async fn document(&self, bound: &Bound) -> Result<()>;
     async fn info(&self) -> Result<Value>;
     async fn read(&self, seq: u64) -> Result<(String, Vec<u8>)>;
 }
 
 impl Events for Reader {
+    async fn document(&self, bound: &Bound) -> Result<()> {
+        self.unchanged(std::slice::from_ref(bound)).await
+    }
+
     async fn info(&self) -> Result<Value> {
         self.ask(format!("{API_PREFIX}.STREAM.INFO.{EVENTS}"), json!({}))
             .await
@@ -310,9 +316,13 @@ impl Events for Reader {
     }
 }
 
-/// Read every place up to one fixed tail. Events that arrive meanwhile do not
-/// move it, so steady traffic cannot keep an attempt here.
+/// No later write of a bound document passes. Then read every place up to one
+/// fixed tail. Events that arrive meanwhile do not move it, so steady traffic
+/// cannot keep an attempt here.
 async fn scan(source: &impl Events, bounds: &[Bound], tasks: &Tasks) -> Result<()> {
+    for b in bounds.iter().filter(|b| b.stream != EVENTS) {
+        source.document(b).await?;
+    }
     let after = bounds
         .iter()
         .filter(|b| b.stream == EVENTS)
@@ -361,9 +371,6 @@ impl Reader {
         let Some(tasks) = tasks else {
             return self.unchanged(bounds).await;
         };
-        for b in bounds.iter().filter(|b| b.stream != EVENTS) {
-            self.unchanged(std::slice::from_ref(b)).await?;
-        }
         scan(self, bounds, tasks).await
     }
 }

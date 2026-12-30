@@ -77,7 +77,10 @@ pub fn places(text: &str, terms: &[String], side: usize) -> Vec<Found> {
         folded.push(c);
         from.resize(folded.len(), bytes);
     });
-    // Each word where it is, then those that stand side by side as one.
+    let sentences = sentences(text);
+    let of = |at: usize| sentences.partition_point(|s| s.end <= at);
+    let sentence_of = |at: usize| of(from[at].start);
+    // Join matches that start in the same sentence. An individual phrase can cross one.
     let mut spans: Vec<(Range<usize>, Vec<usize>)> = Vec::new();
     let found = terms.iter().enumerate();
     let mut found: Vec<_> = found
@@ -90,7 +93,8 @@ pub fn places(text: &str, terms: &[String], side: usize) -> Vec<Found> {
     for (r, n) in found {
         match spans.last_mut() {
             Some((last, terms))
-                if r.start <= last.end || folded.get(last.end..r.start) == Some(" ") =>
+                if sentence_of(last.start) == sentence_of(r.start)
+                    && (r.start <= last.end || folded.get(last.end..r.start) == Some(" ")) =>
             {
                 last.end = last.end.max(r.end);
                 terms.push(n);
@@ -104,13 +108,11 @@ pub fn places(text: &str, terms: &[String], side: usize) -> Vec<Found> {
         terms.dedup();
         terms.len()
     };
-    let sentences = sentences(text);
-    let of = |at: usize| sentences.partition_point(|s| s.end <= at);
     let mut out = Vec::new();
     let mut rest = &spans[..];
     while let Some((first, _)) = rest.first() {
-        let sentence = of(from[first.start].start);
-        let same = rest.partition_point(|(r, _)| of(from[r.start].start) == sentence);
+        let sentence = sentence_of(first.start);
+        let same = rest.partition_point(|(r, _)| sentence_of(r.start) == sentence);
         let (here, next) = rest.split_at(same);
         rest = next;
         // The most words together, and of those the first.
@@ -233,6 +235,17 @@ mod tests {
             [hit("\u{130}stanbul: ", "cafe\u{301}", ", déjà vu")]
         );
         assert_eq!(at("x", "y"), []);
+    }
+
+    #[test]
+    fn adjacent_words_on_separate_lines_have_separate_hits() {
+        let words = terms("red green blue gold silver");
+        for newline in ["\n", "\r\n"] {
+            let text = format!("red green blue vs gold{newline}silver");
+            let found = places(&text, &words, 40);
+            let hits: Vec<_> = found.iter().map(|f| (f.hit.as_str(), f.terms)).collect();
+            assert_eq!(hits, [("red green blue", 4), ("silver", 1)]);
+        }
     }
 
     #[test]

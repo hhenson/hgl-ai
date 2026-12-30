@@ -353,7 +353,8 @@ async fn scoped_repo<'a>(forge: &'a Forge, name: &str) -> Repo<'a> {
 }
 
 /// Stop after pre-receive, then put 200 turns inside the final check, and after
-/// each a label on an issue. One case puts the hold label on a member instead.
+/// each a label on an issue. One case puts the hold label on a member instead,
+/// and one writes the rules again.
 #[tokio::test]
 async fn only_unrelated_events_let_both_refs_advance() {
     let forge = Forge::start().await;
@@ -363,9 +364,17 @@ async fn only_unrelated_events_let_both_refs_advance() {
         .await
         .unwrap();
     let labels = hub.connect("forge", Arc::new(UtcClock)).await.unwrap();
-    for (index, case) in ["unrelated", "withdraw", "unreadable", "legacy", "held"]
-        .into_iter()
-        .enumerate()
+    let rules = hub.connect("rules", Arc::new(UtcClock)).await.unwrap();
+    for (index, case) in [
+        "unrelated",
+        "withdraw",
+        "unreadable",
+        "legacy",
+        "held",
+        "ruled",
+    ]
+    .into_iter()
+    .enumerate()
     {
         let settings = format!(
             "[landing]\noverriders=['operator']\n[github.gate.{case}.units.repository]\nverdicts=['linux-x86_64']\n"
@@ -419,6 +428,14 @@ async fn only_unrelated_events_let_both_refs_advance() {
                     .await
                     .unwrap();
                 continue;
+            }
+            if n == 89 && case == "ruled" {
+                let old = rules.doc_get(RULES).await.unwrap().unwrap();
+                let new = rules
+                    .doc_update(RULES, old.value, old.revision)
+                    .await
+                    .unwrap();
+                blocking = Some(new.0);
             }
             let withdraw = n == 89 && case == "withdraw";
             let issue = if withdraw { 13 } else { 100 + n };

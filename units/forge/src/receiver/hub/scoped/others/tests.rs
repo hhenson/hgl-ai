@@ -199,22 +199,30 @@ fn what_is_not_certain_refuses() {
     passed(read(&tasks, &bounds, &nameless));
 }
 
-/// A label a second, and each read takes a second too. So as many events
-/// arrive during the check as there were before it.
+/// A label on another issue a second, and each read takes a second too. So as
+/// many events arrive during the check as there were before it.
 struct Busy {
     start: Instant,
     created: Value,
-    hold: u64,
+    /// What races the attempt, and its place.
+    race: Option<(u64, Value)>,
+    /// The document that was written after its bound was read.
+    written: Option<&'static str>,
 }
 
 const FIRST: u64 = 4100;
+/// The newest event when the check begins.
+const NEWEST: u64 = FIRST + 150;
 
 impl Busy {
-    fn new(bounds: &[Bound], hold: u64) -> Self {
+    async fn new(bounds: &[Bound], race: Option<Value>) -> Self {
+        let start = Instant::now();
+        advance(Duration::from_secs(NEWEST - FIRST)).await;
         Self {
-            start: Instant::now(),
+            start,
             created: json!(bounds[0].created),
-            hold,
+            race: race.map(|wire| (NEWEST, wire)),
+            written: None,
         }
     }
 
@@ -224,6 +232,19 @@ impl Busy {
 }
 
 impl Events for Busy {
+    async fn document(&self, bound: &Bound) -> Result<()> {
+        anyhow::ensure!(
+            self.written != Some(bound.subject.as_str()),
+            Passed {
+                stream: bound.stream.clone(),
+                subject: bound.subject.clone(),
+                after: bound.after,
+                found: bound.after + 1,
+            }
+        );
+        Ok(())
+    }
+
     async fn info(&self) -> Result<Value> {
         Ok(json!({"config":{"name":"EVT"},"created":self.created,
             "state":{"first_seq":1,"last_seq":self.last()}}))
@@ -232,13 +253,14 @@ impl Events for Busy {
     async fn read(&self, seq: u64) -> Result<(String, Vec<u8>)> {
         advance(Duration::from_secs(1)).await;
         (seq <= self.last()).then_some(()).context("no event yet")?;
-        let mut wire = examples().remove(if seq == self.hold { 2 } else { 0 });
-        if seq == self.hold {
-            rename(&mut wire, "demo", 14);
-            wire["body"]["names"] = json!(["hold"]);
-        } else {
-            rename(&mut wire, "demo", seq);
-        }
+        let wire = match &self.race {
+            Some((at, wire)) if *at == seq => wire.clone(),
+            _ => {
+                let mut wire = examples().remove(0);
+                rename(&mut wire, "demo", seq);
+                wire
+            }
+        };
         let subject = wire["env"]["kind"].as_str().unwrap().to_owned();
         Ok((subject, serde_json::to_vec(&wire)?))
     }
@@ -247,19 +269,80 @@ impl Events for Busy {
 #[tokio::test(start_paused = true)]
 async fn a_group_lands_while_an_unrelated_issue_changes_every_second() {
     let (tasks, bounds) = evidence();
-    let busy = Busy::new(&bounds, 0);
-    advance(Duration::from_secs(150)).await;
+    let busy = Busy::new(&bounds, None).await;
     scan(&busy, &bounds, &tasks).await.unwrap();
-    assert_eq!(busy.last(), FIRST + 300, "the check followed the traffic");
+    assert_eq!(busy.last(), NEWEST + 150, "the check followed the traffic");
+}
+
+/// The same traffic with one event about PR 14 or its task as the newest.
+async fn refuses(race: Value) {
+    let (tasks, bounds) = evidence();
+    let subject = race["env"]["kind"].as_str().unwrap().to_owned();
+    let busy = Busy::new(&bounds, Some(race)).await;
+    let err = scan(&busy, &bounds, &tasks).await.unwrap_err();
+    let passed = err.downcast_ref::<Passed>();
+    let passed = passed.unwrap_or_else(|| panic!("{subject}: {err:#}"));
+    assert_eq!(
+        (passed.subject.as_str(), passed.after, passed.found),
+        (subject.as_str(), 4100, NEWEST)
+    );
+}
+
+fn about(mut wire: Value, n: u64) -> Value {
+    rename(&mut wire, "demo", n);
+    wire
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_hold_label_among_unrelated_issue_events_refuses_the_attempt() {
+async fn a_hold_label_on_a_member_or_its_task_refuses_the_racing_attempt() {
+    for (example, n) in [(0, 13), (2, 14)] {
+        let mut label = about(examples().remove(example), n);
+        label["body"]["names"] = json!(["hold"]);
+        refuses(label).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_head_of_a_member_refuses_the_racing_attempt() {
+    let push = example!("forge/evt.forge.pr.v1.examples/ok/synchronized");
+    refuses(about(push, 14)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_review_of_a_member_refuses_the_racing_attempt() {
+    refuses(about(examples().remove(3), 14)).await;
+    refuses(about(examples().remove(9), 14)).await;
+    refuses(about(
+        example!("roles/evt.roles.receipt.v2.examples/ok/findings"),
+        14,
+    ))
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gate_result_of_a_member_refuses_the_racing_attempt() {
+    for example in 4..=7 {
+        refuses(about(examples().remove(example), 14)).await;
+    }
+    // A run on a build of this gate, whatever task it names.
+    let mut again = about(examples().remove(6), 99);
+    again["body"]["build"] = json!("20261222-120000-ab0001");
+    refuses(again).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_write_of_any_bound_document_refuses_the_racing_attempt() {
     let (tasks, bounds) = evidence();
-    // The newest event when the check begins.
-    let hold = FIRST + 150;
-    let busy = Busy::new(&bounds, hold);
-    advance(Duration::from_secs(150)).await;
-    let result = scan(&busy, &bounds, &tasks).await;
-    assert_eq!(passed(result), (4100, hold));
+    for (subject, after) in [
+        ("$KV.doc_rules.rules", 31),
+        ("$KV.doc_forge.risk.demo.14", 96),
+        ("$KV.doc_owner.thread.>", 44),
+        ("$KV.doc_builder.build.20261222-120000-ab0001", 871),
+        ("$KV.doc_tester.run.20261222-120000-cd0001", 513),
+    ] {
+        let mut busy = Busy::new(&bounds, None).await;
+        busy.written = Some(subject);
+        let result = scan(&busy, &bounds, &tasks).await;
+        assert_eq!(passed(result), (after, after + 1), "{subject}");
+    }
 }
