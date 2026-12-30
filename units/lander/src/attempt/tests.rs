@@ -365,6 +365,7 @@ fn a_v2_refusal_reports_the_blocking_place() -> Result<()> {
     let line = |prefix: &str, body: &Value| format!("remote: {prefix}{body}\n");
     let refusal = line(REFUSED_V2, &blocked);
     let read = Refusal::read(&refusal, "scoped-units").unwrap();
+    assert_eq!(read.action(false, true), "judge again");
     assert_eq!(serde_json::to_value(read.hub)?, blocked["hub"]);
     assert!(Refusal::read(&refusal, "another-attempt").is_none());
     let other = Refusal::read(&line(REFUSED_V2, &unreadable), "scoped-units").unwrap();
@@ -509,5 +510,43 @@ fn a_unit_train_refuses_incomplete_or_ambiguous_evidence() {
         let mut value = good.clone();
         *value.pointer_mut(path).unwrap() = bad;
         assert!(Train::read(value).is_err(), "{path}");
+    }
+}
+
+#[test]
+fn flow_refusals_preserve_the_member_and_reason_and_explain_what_follows() {
+    for (reason, changed, action) in [
+        ("rules_rev expected 44, received 43", true, "judge again"),
+        ("PR 12 reviewed waiver expired", true, "judge again"),
+        (
+            "PR 12 no-hold repository frozen",
+            false,
+            "wait, then judge again",
+        ),
+        (
+            "PR 12 no-finding blocking review",
+            false,
+            "wait, then judge again",
+        ),
+        (
+            "PR 12 tested missing evt.builder.built",
+            false,
+            "wait, then judge again",
+        ),
+        (
+            "PR 12 row revision expected 40, received 41",
+            false,
+            "wait, then judge again",
+        ),
+        ("unreadable EVT place 4200", false, "wait, then judge again"),
+    ] {
+        let output = format!(
+            "remote: {REFUSED_V2}{}",
+            serde_json::json!({"nonce":"mine","reason":reason})
+        );
+        let refusal = Refusal::read(&output, "mine").unwrap();
+        assert_eq!(refusal.reason, reason);
+        assert_eq!(refusal.action(changed, false), action);
+        assert_eq!(refusal.action(false, true), "ask the operator");
     }
 }

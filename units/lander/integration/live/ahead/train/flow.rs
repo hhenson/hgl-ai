@@ -159,3 +159,539 @@ async fn a_lost_acceptance_does_not_block_gate_free_renewal() -> Result<()> {
     }
     Ok(())
 }
+
+pub(super) async fn flow_needs(run: &Run, needs: &[&str]) -> Result<()> {
+    let file = run.fleet.dir.path().join("host.toml");
+    let text = std::fs::read_to_string(&file)?;
+    std::fs::write(file, text.replace("[lander]", "[lander]\nwrite_v5=true"))?;
+    let rules = run.fleet.hub("rules");
+    let key = "doc.rules.rules";
+    let mut doc = rules.doc_get(key).await?.unwrap();
+    doc.value["flow"] =
+        json!([{"id":"quick","steps":{"join":{"needs":[]},"land":{"needs":needs}}}]);
+    rules.doc_update(key, doc.value, doc.revision).await?;
+    Ok(())
+}
+
+pub(super) async fn waive_tests(run: &Run, pr: u64) -> Result<()> {
+    flow_needs(run, &["tested"]).await?;
+    waive_test_need(run, pr).await
+}
+
+async fn waive_test_need(run: &Run, pr: u64) -> Result<()> {
+    let rules = run.fleet.hub("rules");
+    let key = "doc.rules.rules";
+    let mut doc = rules.doc_get(key).await?.unwrap();
+    let now = run.fleet.clock.now();
+    let head = run.fleet.on(&format!("refs/pull/{pr}/head")).await?;
+    doc.value["waivers"] = json!({"incident":{
+        "repo":"demo","issue":pr - 22,"head":head,"proof":"tested",
+        "until":utc_stamp(now + seconds(86400)),
+        "set":{"by":"operator","at":utc_stamp(now),"rev":1,"reason":"incident"}
+    }});
+    rules.doc_update(key, doc.value, doc.revision).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_missing_unit_recipe_splits_a_mixed_gate_in_either_order() -> Result<()> {
+    for first in [true, false] {
+        let mut files = ["units/rules/src/a", "units/demo/src/b"];
+        if !first {
+            files.reverse();
+        }
+        let manifest = (
+            "units/rules/unit.toml",
+            "name='rules'\nplatforms=['linux-x86_64']\n",
+        );
+        let rig = rig_with(&[manifest], &[(files[0], "2\n")]).await?;
+        let run = asked_of(set_up(rig, Work::Silent, 6).await?, &files, "").await?;
+        caught_up(&run).await?;
+        live::enable(&run, 16, 4)?;
+        waive_tests(&run, if first { 34 } else { 35 }).await?;
+        let plan = run.lander.preview_unit_plan("demo").await?;
+        if first {
+            assert!(plan.is_empty());
+            assert!(run.lander.exercise_train("demo").await?);
+            assert_eq!(landings(&run.hub), [34]);
+        } else {
+            assert_eq!(plan.len(), 1);
+            assert_eq!(plan[0].1.body["unit"], "demo");
+        }
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn removing_a_manifest_lands_without_announcing_the_removed_unit() -> Result<()> {
+    let path = "units/demo/unit.toml";
+    let mut rig = rig_with(&CHECKS, &[("units/demo/src/a", "2\n")]).await?;
+    let ws = &rig.primary;
+    let base = &rig.staged.main;
+    let removal = format!("0 {}\t{path}\0", "0".repeat(40));
+    let head = with_index_row(ws, base, removal.as_bytes(), "remove unit").await?;
+    for name in [SOURCE, "refs/pull/34/head"] {
+        ws.run_checked(&["update-ref", name, &head], None, None)
+            .await?;
+    }
+    rig.staged = rig.remote.stage(34, base, &head, Time::UNIX_EPOCH).await?;
+    let run = asked_of(set_up(rig, Work::Silent, 6).await?, &[path], "").await?;
+    caught_up(&run).await?;
+    flow_needs(&run, &[]).await?;
+    assert!(run.lander.exercise_train("demo").await?);
+    let event = stated(&run.hub, LANDED).pop().unwrap();
+    assert_eq!(event.body["units"], json!([]));
+    run.running.stop().await?;
+    Ok(())
+}
+
+async fn first_review_pending(files: &[&str], stacked: bool) -> Result<(Run, Vec<Draft>)> {
+    let rig = super::super::super::repository::change("", None, &[files[0]]).await?;
+    let set = set_up(rig, Work::Silent, 6).await?;
+    Fleet::rows(
+        set.0.dir.path(),
+        "[github.gate.demo.units.repository]\nverdicts=['linux-x86_64']\n",
+    )?;
+    let parent = stacked.then(|| set.0.rig.staged.head.clone());
+    split_asks_with_parent(set, files, "evt.roles.receipt", 0, None, parent.as_deref()).await
+}
+
+async fn waiting_for_first_review(files: &[&str], stacked: bool, reverse: bool) -> Result<Run> {
+    let (run, mut asks) = first_review_pending(files, stacked).await?;
+    if reverse {
+        asks.reverse();
+    }
+    for ask in asks {
+        trial::accepted(&run, ask).await?;
+    }
+    caught_up(&run).await?;
+    Ok(run)
+}
+
+#[tokio::test]
+async fn a_gate_free_review_wait_leaves_independent_members_ready() -> Result<()> {
+    for stacked in [false, true] {
+        // The second change either overlaps the first on a separate branch
+        // or carries it in its history. Only the third can land.
+        let files = ["src/a", if stacked { "src/b" } else { "src/a" }, "src/c"];
+        let run = waiting_for_first_review(&files, stacked, false).await?;
+        live::enable(&run, 16, 4)?;
+        flow_needs(&run, &["reviewed"]).await?;
+        assert!(run.lander.exercise_train("demo").await?);
+        assert_eq!(landings(&run.hub), [36]);
+        assert!(stated(&run.hub, GATE).is_empty());
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_earlier_descendant_waits_for_its_ancestors_review() -> Result<()> {
+    for missing in [false, true] {
+        descendant_first(missing).await?;
+    }
+    Ok(())
+}
+
+async fn remove_first_risk(run: &Run) -> Result<()> {
+    let forge = run.fleet.hub("forge");
+    let key = "doc.forge.risk.demo.34";
+    let risk = forge.doc_get(key).await?.unwrap();
+    forge.doc_delete(key, risk.revision).await?;
+    Ok(())
+}
+
+async fn restore_first_risk(run: &Run) -> Result<()> {
+    run.fleet
+        .adaptor
+        .refresh(34, &run.fleet.rig.staged.head, None)
+        .await?;
+    Ok(())
+}
+
+async fn supply_first_review(run: &Run) -> Result<()> {
+    let mut facts = run.fleet.facts().await?;
+    facts.retain(|m| m.env.kind == "evt.roles.receipt");
+    run.fleet.publish(&facts).await?;
+    caught_up(run).await
+}
+
+#[tokio::test]
+async fn restored_risk_allows_testing_while_review_is_pending() -> Result<()> {
+    let run = waiting_for_first_review(&["src/a"], false, false).await?;
+    live::enable(&run, 16, 4)?;
+    flow_needs(&run, &["reviewed", "tested"]).await?;
+    remove_first_risk(&run).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    assert!(trial::requests(&run).is_empty());
+
+    restore_first_risk(&run).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    assert_eq!(trial::requests(&run).len(), 1);
+    let tip = live::saved_tip(&run).await?;
+    answer_at(&run, &tip, PASS, 1).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    assert!(attempts(&run.fleet.rig.primary).is_empty());
+
+    supply_first_review(&run).await?;
+    assert!(run.lander.exercise_train("demo").await?);
+    assert_eq!(landings(&run.hub), [34]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+async fn descendant_first(missing: bool) -> Result<()> {
+    let run = waiting_for_first_review(&["src/a", "src/b"], true, true).await?;
+    live::enable(&run, 16, 4)?;
+    flow_needs(&run, &["reviewed"]).await?;
+    if missing {
+        remove_first_risk(&run).await?;
+    }
+    // The first look reaches the ancestor through a prefix conflict.
+    // The next look must respect the saved dependency in reverse order.
+    for round in 0..2 {
+        if missing && round == 1 {
+            restore_first_risk(&run).await?;
+        }
+        assert_descendant_waits(&run).await?;
+    }
+    supply_first_review(&run).await?;
+    assert!(run.lander.exercise_train("demo").await?);
+    assert_eq!(landings(&run.hub), [34]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_passed_gate_waits_for_a_newly_queued_ancestor() -> Result<()> {
+    let (run, asks) = first_review_pending(&["src/a", "src/b"], true).await?;
+    let [ancestor, descendant]: [Draft; 2] = asks.try_into().unwrap();
+    live::enable(&run, 16, 4)?;
+    flow_needs(&run, &["reviewed", "tested"]).await?;
+    waive_test_need(&run, 34).await?;
+    trial::accepted(&run, descendant).await?;
+    caught_up(&run).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    let tip = live::saved_tip(&run).await?;
+    assert_eq!(tip.pr, 35);
+    answer_at(&run, &tip, PASS, 1).await?;
+    trial::accepted(&run, ancestor).await?;
+    caught_up(&run).await?;
+    assert_descendant_waits(&run).await?;
+    run.running.stop().await?;
+    Ok(())
+}
+
+async fn assert_descendant_waits(run: &Run) -> Result<()> {
+    assert!(!run.lander.exercise_train("demo").await?);
+    assert!(attempts(&run.fleet.rig.primary).is_empty());
+    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
+    assert_eq!(
+        saved.value["review_wait"]["excluded"]["land-35"],
+        json!(["land-34"])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn expiry_releases_a_single_even_when_review_is_required_to_join() -> Result<()> {
+    let run = waiting_for_first_review(&["src/a"], false, false).await?;
+    waive_tests(&run, 34).await?;
+    let rules = run.fleet.hub("rules");
+    let key = "doc.rules.rules";
+    let mut doc = rules.doc_get(key).await?.unwrap();
+    let now = run.fleet.clock.now();
+    let until = utc_stamp(now + seconds(1));
+    doc.value["flow"][0]["steps"] = json!({
+        "join":{"needs":["reviewed"]}, "land":{"needs":["no-hold","tested"]}
+    });
+    doc.value["waivers"]["incident"]["until"] = json!(until);
+    doc.value["freezes"] = json!({"demo":{
+        "by":"owner","reason":"release","at":utc_stamp(now),"until":until
+    }});
+    rules.doc_update(key, doc.value, doc.revision).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    let held = told(&run.hub, 34).pop().unwrap();
+    assert!(row(&held, 7).1.contains("repository frozen"));
+    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
+    assert_eq!(
+        saved.value["review_wait"]["excluded"]["land-34"],
+        json!(["land-34"])
+    );
+    assert!(stated(&run.hub, GATE).is_empty());
+    run.fleet.clock.advance(seconds(1));
+    assert!(!run.lander.exercise_train("demo").await?);
+    assert!(!stated(&run.hub, GATE).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_contract_without_a_test_row_still_needs_the_designer_read() -> Result<()> {
+    let path = "contracts/a.json";
+    let rig = rig_with(&CHECKS, &[(path, "2\n")]).await?;
+    let run = asked_of(set_up(rig, Work::Silent, 6).await?, &[path], "").await?;
+    caught_up(&run).await?;
+    flow_needs(&run, &["pull-request"]).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    let status = told(&run.hub, 34).pop().unwrap();
+    assert!(
+        row(&status, 1)
+            .1
+            .contains("designer's read of the contract"),
+        "{status:?}"
+    );
+    assert!(attempts(&run.fleet.rig.primary).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn multiple_deployments_hold_only_that_member_before_dispatch() -> Result<()> {
+    let files = units::FILES;
+    let rig = rig_with(&CHECKS, &[(files[0], "2\n"), (files[1], "2\n")]).await?;
+    held_deployment(rig, "multiple deployments").await
+}
+
+#[tokio::test]
+async fn invalid_manifest_platforms_hold_only_that_member_before_dispatch() -> Result<()> {
+    let rig = rig_with(
+        &CHECKS,
+        &[("units/demo/unit.toml", "name='demo'\nplatforms=['bogus']\n")],
+    )
+    .await?;
+    held_deployment(rig, "invalid deployment unit or platforms").await
+}
+
+async fn held_deployment(rig: Rig, why: &str) -> Result<()> {
+    let files = units::FILES;
+    let run = asked_of(
+        set_up(rig, Work::Silent, 6).await?,
+        &[files[0], files[2]],
+        "",
+    )
+    .await?;
+    caught_up(&run).await?;
+    flow_needs(&run, &[]).await?;
+    let admitted = run.lander.preview_train("demo").await?;
+    assert_eq!(admitted.iter().map(|m| m.pr).collect::<Vec<_>>(), [35]);
+    let status = told(&run.hub, 34).pop().unwrap();
+    assert!(row(&status, 1).1.contains(why), "{status:?}");
+    assert!(run.lander.exercise_train("demo").await?);
+    assert_eq!(landings(&run.hub), [35]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mark_only_renewal_keeps_the_merged_platforms_without_test_verdicts() -> Result<()> {
+    let path = units::FILES[0];
+    let rig = rig_with(&CHECKS, &[(path, "2\n")]).await?;
+    let run = asked_of(set_up(rig, Work::Silent, 6).await?, &[path], "").await?;
+    caught_up(&run).await?;
+    flow_needs(&run, &[]).await?;
+    Fleet::rows(
+        run.fleet.dir.path(),
+        "[github.gate.demo.units.demo]\nverdicts=[]\n",
+    )?;
+    run.hub.cut(LANDED, 0);
+    assert!(run.lander.exercise_train("demo").await.is_err());
+    assert!(landings(&run.hub).is_empty());
+    let mut expected = Value::Null;
+    let (at, _) = edit(&run.fleet, |raw| {
+        expected = raw["attempt"]["unit"].clone();
+        raw["attempt"] = Value::Null;
+    })
+    .await?;
+    assert_eq!(
+        expected,
+        json!({"unit":"demo","platforms":["linux-x86_64"]})
+    );
+    let run = run.restarted().await?;
+    done(renewal(&run.fleet, at).await?);
+    let event = stated(&run.hub, LANDED).pop().unwrap();
+    assert_eq!(event.body["units"], json!([expected]));
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_host_pause_after_saving_stops_an_individual_flow_push() -> Result<()> {
+    use super::super::super::queue_renew::held_at;
+    let (run, _) = repository(&["src/a"], 1).await?;
+    flow_needs(&run, &[]).await?;
+    {
+        let mut round = std::pin::pin!(live::idle(&run));
+        let saved = held_at(
+            &run.hub,
+            round.as_mut(),
+            &format!("wrote:{KEY}"),
+            super::super::super::saved,
+        )
+        .await;
+        run.fleet.figures(&format!(
+            "batch=0\nretry_seconds={RETRY}\nlease_seconds={}",
+            3 * RETRY
+        ))?;
+        saved.open();
+        round.await;
+    }
+    assert!(attempts(&run.fleet.rig.primary).is_empty());
+    assert!(landings(&run.hub).is_empty());
+    figure(&run.fleet, 6)?;
+    run.until(|h| !landings(h).is_empty()).await?;
+    assert_eq!(landings(&run.hub), [34]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_empty_row_lands_without_gate_paths_or_platforms() -> Result<()> {
+    let (run, _) = repository(&["src/a"], 1).await?;
+    flow_needs(&run, &[]).await?;
+    Fleet::rows(
+        run.fleet.dir.path(),
+        "[github.gate.demo.units.repository]\npaths=['other/']\nverdicts=[]\n",
+    )?;
+    run.until(|h| !landings(h).is_empty()).await?;
+    assert_eq!(landings(&run.hub), [34]);
+    assert!(stated(&run.hub, GATE).is_empty());
+    let event = stated(&run.hub, LANDED).pop().unwrap();
+    assert_eq!(event.body["units"], json!([]));
+    assert_eq!(
+        event.body["judged"]["exceptions"].as_array().unwrap().len(),
+        7
+    );
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeating_a_gate_free_refusal_reports_the_next_action_after_settlement() -> Result<()> {
+    let (run, _) = repository(&["src/a"], 1).await?;
+    flow_needs(&run, &[]).await?;
+    let hooks = run.fleet.rig.primary.path().join("hooks");
+    for action in ["wait, then judge again", "ask the operator"] {
+        std::fs::write(
+            hooks.join("refuse"),
+            "hgl-refused {\"nonce\":\"NONCE\",\"reason\":\"member 34: no-hold refused\"}\n",
+        )?;
+        assert!(run.lander.exercise_train("demo").await.is_err());
+        let status = told(&run.hub, 34).pop().unwrap();
+        let (_, why) = row(&status, 9);
+        assert!(why.contains(action) && why.contains("no-hold"), "{why}");
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        assert!(landings(&run.hub).is_empty());
+    }
+    assert!(run.lander.exercise_train("demo").await?);
+    assert_eq!(landings(&run.hub), [34]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_flow_push_saves_each_exception_and_never_requests_omitted_tests() -> Result<()> {
+    for count in [1, 2] {
+        let (run, _) = repository(&["src/a", "src/b"][..count], count).await?;
+        if count == 2 {
+            live::enable(&run, 16, 4)?;
+        }
+        let file = run.fleet.dir.path().join("host.toml");
+        let text = std::fs::read_to_string(&file)?;
+        std::fs::write(
+            file,
+            text.replace("[lander]", "[lander]\nwrite_v5=true\nhold_labels=[]"),
+        )?;
+        let rules = run.fleet.hub("rules");
+        let key = "doc.rules.rules";
+        let mut doc = rules.doc_get(key).await?.unwrap();
+        let until = utc_stamp(run.fleet.clock.now() + seconds(3600));
+        let set = json!({"by":"operator","at":utc_stamp(run.fleet.clock.now()),"rev":1,"reason":"incident"});
+        doc.value["flow"] = json!([{"id":"fast","set":set,"steps":{"join":{"needs":[]},"land":{"needs":["reviewed"]}}}]);
+        doc.value["waivers"] = json!({"first":{"repo":"demo","issue":12,"head":run.fleet.rig.staged.head,
+            "proof":"reviewed","until":until,"set":set}});
+        let revision = rules.doc_update(key, doc.value, doc.revision).await?;
+        run.until(|h| landings(h).len() == count).await?;
+        assert!(stated(&run.hub, GATE).is_empty());
+        let sent = attempts(&run.fleet.rig.primary);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["v"], 5);
+        let land = &sent[0]["land"];
+        assert_eq!(land["rules_rev"], revision.0);
+        assert!(land.get("gate").is_none() && land.get("hold_labels").is_none());
+        let events = stated(&run.hub, LANDED);
+        for (i, event) in events.iter().enumerate() {
+            let member = &land["members"][i];
+            assert_eq!(member["issue"], 12 + i as u64);
+            let review = &member["judged"]["needs"][0];
+            assert_eq!(review.get("waiver").is_some(), i == 0);
+            assert_eq!(review.get("proof").is_some(), i != 0);
+            let audit = &event.body["judged"];
+            assert_eq!(audit["rule"]["needs"], json!(["reviewed"]));
+            let exceptions = audit["exceptions"].as_array().unwrap();
+            assert!(
+                exceptions
+                    .iter()
+                    .any(|e| e["proof"] == "tested" && e["kind"] == "omitted")
+            );
+            assert_eq!(
+                exceptions
+                    .iter()
+                    .any(|e| e["kind"] == "waived" && e["until"] == until),
+                i == 0
+            );
+        }
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn changing_rules_or_expiring_the_waiver_after_saving_prevents_the_push() -> Result<()> {
+    use super::super::super::queue_renew::held_at;
+    for expire in [false, true] {
+        let (run, _) = repository(&["src/a"], 1).await?;
+        let file = run.fleet.dir.path().join("host.toml");
+        let text = std::fs::read_to_string(&file)?;
+        std::fs::write(file, text.replace("[lander]", "[lander]\nwrite_v5=true"))?;
+        let rules = run.fleet.hub("rules");
+        let key = "doc.rules.rules";
+        let mut doc = rules.doc_get(key).await?.unwrap();
+        let now = run.fleet.clock.now();
+        doc.value["flow"] =
+            json!([{"id":"quick","steps":{"join":{"needs":[]},"land":{"needs":["tested"]}}}]);
+        doc.value["waivers"] = json!({"first":{"repo":"demo","issue":12,"head":run.fleet.rig.staged.head,
+            "proof":"tested","until":utc_stamp(now+seconds(1)),
+            "set":{"by":"operator","at":utc_stamp(now),"rev":1,"reason":"incident"}}});
+        let rev = rules
+            .doc_update(key, doc.value.clone(), doc.revision)
+            .await?;
+        {
+            let look = run.lander.exercise_train("demo");
+            tokio::pin!(look);
+            let gate = held_at(
+                &run.hub,
+                look.as_mut(),
+                &format!("wrote:{KEY}"),
+                super::super::super::saved,
+            )
+            .await;
+            if expire {
+                run.fleet.clock.advance(seconds(1));
+            } else {
+                doc.value["waivers"] = json!({});
+                rules.doc_update(key, doc.value, rev).await?;
+            }
+            gate.open();
+            assert!(look.await.is_err());
+        }
+        assert!(attempts(&run.fleet.rig.primary).is_empty());
+        assert!(landings(&run.hub).is_empty());
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        assert!(!run.lander.exercise_train("demo").await?);
+        assert!(!stated(&run.hub, GATE).is_empty());
+        run.running.stop().await?;
+    }
+    Ok(())
+}

@@ -257,7 +257,7 @@ pub struct Checked<'a> {
     pub(crate) early: BTreeSet<u64>,
     excluded: Excluded,
     /// Whether an eligible sign-off is later than every objection.
-    signed: bool,
+    pub(crate) signed: Option<u64>,
     objection: Option<Objection>,
 }
 
@@ -667,7 +667,7 @@ pub(crate) struct Open {
 
 impl<'a> Checked<'a> {
     pub(crate) fn require_signoff(&self) -> anyhow::Result<()> {
-        if self.signed {
+        if self.signed.is_some() {
             return Ok(());
         }
         if let Some(Objection { seq, seat }) = &self.objection {
@@ -895,7 +895,7 @@ impl<'a> Checked<'a> {
         // One that an objection withdrew is no sign-off, yet its family stays among the
         // signers: an objection must not let that family fill a stage closed to it.
         let mut signers = BTreeSet::new();
-        let mut signed = false;
+        let mut signed = None;
         let objected = reviews.objection.as_ref().map_or(0, |o| o.seq);
         let mut receipts = Vec::new();
         for review in reviews.eligible {
@@ -908,7 +908,9 @@ impl<'a> Checked<'a> {
             if review.signoff {
                 if result.is_ok() && proven {
                     signers.insert(text("family"));
-                    signed |= m.place.seq > objected;
+                    if m.place.seq > objected {
+                        signed = Some(m.place.seq);
+                    }
                 }
                 continue;
             }

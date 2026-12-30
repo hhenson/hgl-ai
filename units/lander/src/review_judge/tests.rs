@@ -1291,22 +1291,95 @@ mod flow_tests {
     };
     use serde_json::{Value, json};
 
-    fn read(doc: &Value, head: &str, now: Time) -> Flow {
+    fn urgent() -> Change {
         let mut change = gpt_change();
         change.labels = vec!["urgent".into()];
-        Flow::read(
+        change
+    }
+
+    fn read(doc: &Value, head: &str, now: Time) -> Flow {
+        evaluate(doc, 5, head, now, &urgent(), false)
+    }
+
+    fn push(doc: &Value, issue: u64, head: &str, now: Time) -> Flow {
+        evaluate(doc, issue, head, now, &urgent(), true)
+    }
+
+    fn evaluate(
+        doc: &Value,
+        issue: u64,
+        head: &str,
+        now: Time,
+        change: &Change,
+        writer: bool,
+    ) -> Flow {
+        Flow::for_push(
             doc,
             Target {
                 repo: "hgl-ai",
-                issue: 5,
+                issue,
                 pr: 8,
                 head,
                 main: "",
             },
-            &change,
+            change,
             &Limits::default(),
             now,
+            writer,
         )
+    }
+
+    #[test]
+    fn only_land_repositories_switch_and_empty_needs_take_no_gate_or_holds() {
+        let mut doc = json!({"flow":[{"id":"quick","when":{"repo":["hgl-*"]},"steps":{"land":{"needs":[]}}}]});
+        let now = Time::UNIX_EPOCH;
+        let old = read(&doc, "head", now);
+        assert!(old.mark.is_none() && old.land(5));
+        let f = push(&doc, 5, "head", now);
+        assert!((1..=7).all(|n| !f.land(n)));
+        assert_eq!(f.mark.unwrap()["omitted"].as_array().unwrap().len(), 7);
+        doc["flow"][0]["when"]["repo"] = json!(["demo"]);
+        for legacy in [
+            doc,
+            json!({}),
+            json!({"flow":[{"id":"old","steps":{"join":{"needs":[]}}}]}),
+        ] {
+            assert_eq!(push(&legacy, 5, "head", now), read(&legacy, "head", now));
+        }
+    }
+
+    #[test]
+    fn waivers_follow_the_member_and_the_last_instant_of_the_push() {
+        let clock = ScriptedClock::at_epoch();
+        let head = "b".repeat(40);
+        let minute = crate::settings::seconds(60);
+        let until = utc_stamp(clock.now() + minute);
+        let doc = json!({"flow":[{"id":"quick","steps":{"land":{"needs":["tested","signed"]}}}],
+ "waivers":{"w":{"repo":"hgl-ai","issue":5,"head":head,"proof":"tested","until":until,
+ "set":{"by":"owner","reason":"incident","rev":9,"at":utc_stamp(clock.now())}}}});
+        let one = push(&doc, 5, &head, clock.now());
+        let two = push(&doc, 6, &head, clock.now());
+        assert!(!one.land(5) && one.land(3) && two.land(5));
+        assert!(Flow::gate([&one, &two]));
+        assert!(!Flow::gate([&one]));
+        assert!(push(&doc, 5, &"c".repeat(40), clock.now()).land(5));
+        let mut omitted = doc.clone();
+        omitted["flow"][0]["steps"]["land"]["needs"] = json!([]);
+        let absent = push(&omitted, 6, &head, clock.now());
+        assert!(Flow::gate([&one, &absent]));
+        omitted["waivers"]["w"]["issue"] = json!(6);
+        let mut support = push(&omitted, 6, &head, clock.now());
+        assert!(!Flow::gate([&one, &support]));
+        support.describe_testing(false, true);
+        let why = support.exception(5).unwrap();
+        assert_eq!(
+            why,
+            format!("omitted tested. waived tested by owner until {until} - incident")
+        );
+        assert!(one.live(clock.now()));
+        clock.advance(minute);
+        assert!(!one.live(clock.now()));
+        assert!(push(&doc, 5, &head, clock.now()).land(5));
     }
 
     fn pending(flow: Flow) -> Standing {
