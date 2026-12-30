@@ -1702,10 +1702,7 @@ impl Projector {
     /// the usual number.
     pub fn showing(durations: Shown) -> Self {
         Self(Arc::new(Inner {
-            reading: Reading {
-                shown: durations,
-                ..Default::default()
-            },
+            reading: Reading::showing(durations),
             ..Default::default()
         }))
     }

@@ -40,6 +40,12 @@ pub(super) struct Reading {
 }
 
 impl Reading {
+    pub fn showing(shown: Shown) -> Self {
+        Self {
+            shown,
+            ..Self::default()
+        }
+    }
     fn now(&self) -> MutexGuard<'_, Now> {
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }
