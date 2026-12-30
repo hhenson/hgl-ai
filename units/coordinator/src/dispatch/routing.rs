@@ -29,6 +29,7 @@ mod dispute;
 pub(super) mod failed;
 mod landed;
 mod one_more;
+mod pin;
 mod quota;
 mod report;
 mod rerun;
@@ -63,6 +64,8 @@ const LATE: &str = "late: received after its until";
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Routing {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin: Option<Box<pin::Block>>,
     review: Option<Order>,
     // A landing problem can need attention while a reviewer is still due.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -370,6 +373,8 @@ impl Routing {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Intent {
     head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
     pr: u64,
     action: String,
     recipient: Option<Seat>,
@@ -496,9 +501,14 @@ impl From<&str> for Why {
 
 impl Intent {
     fn new(c: &Candidate, action: &str, recipient: Option<Seat>, reason: String) -> Self {
+        Self::at_head(&c.head, c.pr, action, recipient, reason)
+    }
+
+    fn at_head(head: &str, pr: u64, action: &str, recipient: Option<Seat>, reason: String) -> Self {
         Self {
-            head: c.head.clone(),
-            pr: c.pr,
+            head: head.into(),
+            branch: None,
+            pr,
             action: action.into(),
             recipient,
             reason,
@@ -575,10 +585,15 @@ impl Intent {
         }
     }
     fn escalate(c: &Candidate, rules: &Rules, why: Why, max_bytes: usize) -> Self {
+        Self::alert_at(&c.head, c.pr, rules, why, max_bytes)
+    }
+
+    fn alert_at(head: &str, pr: u64, rules: &Rules, why: Why, max_bytes: usize) -> Self {
         Self {
             whole: format!("{:x}", Sha256::digest(&why.whole)),
-            ..Self::new(
-                c,
+            ..Self::at_head(
+                head,
+                pr,
                 "escalate",
                 control(rules, "controller"),
                 single_line(&why.text, max_bytes),
@@ -610,7 +625,7 @@ impl Order {
         proofs: &Proofs,
     ) -> Result<()> {
         let (pr, head) = (self.intent.pr, &self.intent.head);
-        if self.visit_origin.is_none() {
+        if self.visit_origin.is_none() && self.intent.rule.as_deref() != Some(pin::RULE) {
             self.visit_origin = history.ready_origin(hub, head, self.visit).await?;
         }
         if self.trigger_origin.is_none() {
@@ -691,7 +706,7 @@ impl Order {
         About {
             repo: Some(t.repo.clone()),
             issue: Some(t.issue),
-            pr: Some(self.intent.pr),
+            pr: (self.intent.pr != 0).then_some(self.intent.pr),
             head: Some(self.intent.head.clone()),
             ..Default::default()
         }
@@ -739,6 +754,9 @@ impl Order {
         }
         if i.action == "sendback" {
             let mut body = json!({"text":i.text});
+            if let Some(branch) = &i.branch {
+                body["branch"] = json!(branch);
+            }
             if let Some(base) = &i.conflict {
                 body["conflict"] = json!({"base":base});
             }
@@ -754,7 +772,7 @@ impl Order {
         let text = format!(
             "[coord] {title} {}#{} at {}. {}{}",
             t.repo,
-            i.pr,
+            if i.pr == 0 { t.issue } else { i.pr },
             i.head,
             i.reason,
             again.unwrap_or_default()
@@ -1458,6 +1476,12 @@ impl Handling<'_> {
         if self.prove(hub, task, &mut j).await? {
             rev = j.save(hub, Some(rev)).await?;
         }
+        if let Some(pin) = j.row.pin_block()
+            && !matches!(pin.proof(hub, &j.row).await?, pin::Proof::Pushed)
+        {
+            j.row.routing.pin = None;
+            rev = j.save(hub, Some(rev)).await?;
+        }
         self.settle(hub, &mut j, &mut rev).await?;
         Box::pin(self.settle_read(hub, &mut j, &mut rev)).await?;
         self.hand_back(hub, &mut j, &mut rev, trigger).await?;
@@ -1513,7 +1537,7 @@ impl Handling<'_> {
             return Ok(ControlFlow::Break(None));
         }
         // A parked row makes no new order until the wake.
-        if wait.is_some() || j.row.review.step.is_none() {
+        if wait.is_some() || (j.row.review.step.is_none() && j.row.pin_block().is_none()) {
             return Ok(ControlFlow::Break(None));
         }
         // Nothing new goes out while a question to the owner is open, but for
@@ -1551,8 +1575,12 @@ impl Handling<'_> {
         let stuck = (candidate.is_none() && !j.row.work.ended && j.row.forge_conflicts)
             .then(|| j.row.review.stuck(task, &rules))
             .flatten();
+        let blocked = j.row.pin_block().map(|p| p.at);
+        if blocked.is_some() {
+            candidate = None;
+        }
         let ready = candidate.as_ref().or(stuck.as_ref());
-        let ready_at = ready.map(|c| j.row.review.ready_place(task, &rules, c));
+        let ready_at = blocked.or_else(|| ready.map(|c| j.row.review.ready_place(task, &rules, c)));
         let visit = j.row.review.visit();
         let reads = candidate.is_none() && j.row.review.awaits_read();
         let mut signoff = None;
@@ -1605,11 +1633,10 @@ impl Handling<'_> {
         {
             sendback = None;
         }
-        if sendback.is_none()
-            && let Some(c) = &stuck
-        {
+        if sendback.is_none() && (blocked.is_some() || stuck.is_some()) {
             let by = (&rules, rules_doc.revision);
-            let back = Box::pin(self.unstick(hub, &mut j, c, by, (known, newer))).await?;
+            let back =
+                Box::pin(self.unstick(hub, &mut j, stuck.as_ref(), by, (known, newer))).await?;
             (sendback, snapshot, spent) = back;
         }
         if let Some(c) = &mut candidate {
@@ -1772,7 +1799,7 @@ impl Handling<'_> {
                     sendback = sendback.filter(|back| !back.untold);
                 }
                 let at = rules_doc.revision;
-                sendback = j.row.or_told(sendback, c, &rules, at, &tuning);
+                sendback = j.row.or_told(sendback, &rules, at, &tuning);
             }
             let objected = withheld.is_some();
             contested = withheld.and_then(|o| {
@@ -2079,8 +2106,11 @@ impl Handling<'_> {
             let unrun_alert = slot == Slot::Alert && unrun_alert;
             let same = match (&old, &want) {
                 (Some(o), Some(i)) => {
-                    visit.as_ref().is_some_and(|v| v.holds(o.visit()))
-                        && (unrun_alert || !(unread || reviewing && early))
+                    (if blocked.is_some() {
+                        j.row.visits(o)
+                    } else {
+                        visit.as_ref().is_some_and(|v| v.holds(o.visit()))
+                    }) && (unrun_alert || !(unread || reviewing && early))
                         && o.matches(i, (!unrun_alert).then_some(rules_doc.revision))
                 }
                 (None, None) => true,
