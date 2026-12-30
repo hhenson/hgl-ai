@@ -157,6 +157,7 @@ run --purpose iterate --repo REPO --issue N --head SHA --unit UNIT --steps A,B
                                        TEST only the named build steps
 again BUILD                            ask again for a build that did not run
 status BUILD                           its record, and the command that gets past its state
+status --salvage ID                    the recorded tree answer for a tree-remove request
 show BUILD                             the same record, including any kept pack
 list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM]
      [--host HOST] [--purpose PURPOSE] [--limit N]
@@ -412,6 +413,7 @@ pub(crate) async fn serve(
     }
     tracing::info!("no request is taken any more: exiting after the running builds");
     worker.quiesce();
+    worker.finish_tree_overrides().await;
     // After a start that failed the lock stays: it may have left more than its builds.
     if let Some(ownership) = &mut owning
         && local
@@ -1281,6 +1283,26 @@ pub(crate) async fn client(
             }
             let text = render::resources(&rows);
             Ok(Done::new(rows.into(), text))
+        }
+        "status" if args.first().is_some_and(|s| s == "--salvage") => {
+            let [_, id] = args else {
+                bail!("status --salvage ID")
+            };
+            ensure!(hgl_ai_kit::hub::is_id(id), "invalid request id");
+            let doc = h
+                .doc_get(&format!("doc.builder.salvage.{id}"))
+                .await?
+                .with_context(|| format!("no salvage journal for request {id}"))?;
+            let plan = doc.value;
+            let status = if plan.get("answer").is_some() {
+                "removed"
+            } else if plan.get("refused").is_some() {
+                "refused"
+            } else {
+                "no recorded answer from tree"
+            };
+            display(json!({"request":id,"task":plan["key"],"status":status,
+                "answer":plan["answer"],"refused":plan["refused"]}))
         }
         "status" | "show" => {
             let id = args.first().with_context(|| format!("{cmd} BUILD"))?;

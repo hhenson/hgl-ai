@@ -82,13 +82,15 @@ impl Site {
     }
 
     async fn serve(&self) -> Running {
+        let late = standby::Late::new(true);
+        late.begin(Builder::new(
+            Contracts::built().unwrap(),
+            self.worker.clone(),
+        ));
         Builder::service(self.h.clone())
             .boot(self.h.clock().now(), Some("Display-Name"))
             .started(self.h.clock().now())
-            .start(Builder::new(
-                Contracts::built().unwrap(),
-                self.worker.clone(),
-            ))
+            .start(late)
             .await
             .unwrap()
     }

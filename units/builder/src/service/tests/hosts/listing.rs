@@ -68,6 +68,200 @@ async fn requests_are_answered_during_a_slow_list_and_before_the_build_has_its_c
     ownership.abort();
 }
 
+async fn accepted_beside_tree(memory: &MemoryHub, site: &Site) {
+    let bridge = memory.connect("bridge.host-a");
+    let until = bridge.clock().now() + chrono::Duration::seconds(60);
+    let answer = reply(bridge.request(ready(SECOND).host(LINUX), until).await);
+    assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
+    let saved = get(site.h.as_ref(), SECOND).await.unwrap().value;
+    assert_eq!(saved["issue"], 12);
+    assert_eq!(saved["status"], "queued");
+}
+
+/// hgl-ai#6661: the old removal of task 13 is inside tree. The service still
+/// accepts task 12, and tree sees the new opening before acting on the old one.
+#[tokio::test(start_paused = true)]
+async fn a_run_is_accepted_during_an_end_and_the_new_opening_survives() {
+    let (memory, clock) = fleet();
+    let site = Site::scripted(&memory, LINUX).await;
+    site.control("draining").await;
+    let h = site.h.as_ref();
+    had_place(h, LINUX, "demo", 13).await;
+    let script = site.worker.lane.cfg.script.clone().unwrap();
+    script.tree.lock().unwrap().place = Some(crate::lane::scripted::Place {
+        opening: Some("first".into()),
+        ..Default::default()
+    });
+    let ownership = site.worker.start(site.h.clone()).await.unwrap();
+    site.worker.slots.first_look().await;
+    let mut service = site.serve().await;
+    clock.advance(chrono::Duration::seconds(2));
+    let evt = h.stream_state(landing::EVT).await.unwrap();
+    let mut end = decided((&memory, h), "closed", ("demo", 13), evt.last + 1).await;
+    end.body["trigger_evt_created"] = json!(evt.created);
+    end.body["rule"] = "end".into();
+    end.body["to"] = Value::Null;
+    end.body["reason"] = "task ended".into();
+    end.body["candidates"] = json!([]);
+    let (begins, release) = hold(&script.remove);
+    memory.inject(landing::EVT, end.encode());
+    let handled = |s: &hgl_ai_kit::Status| {
+        s.stuck.is_some() || s.handled.iter().any(|(_, id, _)| id == &end.env.id)
+    };
+    let status = service.wait(handled).await;
+    assert!(
+        status
+            .handled
+            .iter()
+            .any(|(_, id, result)| id == &end.env.id && *result == Handled::Done),
+        "{status:?}"
+    );
+    begins.await.unwrap();
+    let mut retry = Box::pin(site.worker.resume_landings(h));
+    assert!(retry.as_mut().now_or_never().is_none());
+    assert!(site.worker.cleanup.try_lock().is_err());
+    // Even another delivery needing the same lock for cleanup cannot
+    // block admission. It must save its half and leave removal to the owner.
+    end.env.id = "replayed-end".into();
+    memory.inject(landing::EVT, end.encode());
+    service
+        .wait(|s| s.handled.iter().any(|(_, id, _)| id == "replayed-end"))
+        .await;
+    accepted_beside_tree(&memory, &site).await;
+
+    let seen = h.stream_state(landing::EVT).await.unwrap().last;
+    let mut new = record(THIRD, "running");
+    new["issue"] = 13.into();
+    new["admitted"] = json!({"evt":evt.created,"seen":seen});
+    new["openings"][LINUX] = json!({"id":"second","evt":evt.created,"seen":seen});
+    h.doc_create(&key(THIRD), new).await.unwrap();
+    {
+        let mut tree = script.tree.lock().unwrap();
+        let place = tree.place.as_mut().unwrap();
+        place.opening = Some("second".into());
+        place.unpushed = true;
+    }
+    release.send(()).unwrap();
+    retry.await.unwrap();
+    service.stop().await.unwrap();
+    site.worker.quiesce();
+    ownership.abort();
+    site.worker.drained().await;
+    let name = landing::landing(h, "demo", 13);
+    assert_eq!(h.doc_get(&name).await.unwrap().unwrap().value["done"], true);
+    let saved = get(h, THIRD).await.unwrap().value;
+    assert_eq!(saved["status"], "running");
+    assert!(saved["gone"].is_null());
+    let tree = script.tree.lock().unwrap();
+    let place = tree.place.as_ref().unwrap();
+    assert_eq!(place.opening.as_deref(), Some("second"));
+    assert!(place.unpushed && tree.removed.is_empty());
+}
+
+/// Cancelling the override's waiter must not let the owner issue another
+/// removal while the first blocking command still runs.
+#[tokio::test(start_paused = true)]
+async fn a_second_stop_keeps_automatic_cleanup_behind_a_held_override() {
+    let (memory, _) = fleet();
+    let site = Site::scripted(&memory, LINUX).await;
+    let h = site.h.as_ref();
+    let worker = &site.worker;
+    let script = worker.lane.cfg.script.as_ref().unwrap();
+    had_place(h, LINUX, "demo", 12).await;
+    let end = ended_with(h, 9, json!([])).await;
+    worker.queue_landing(h, "demo", 12, end).await.unwrap();
+    let (begins, release) = hold(&script.remove);
+    let body = json!({"way":"tree-remove","item":{"id":"host-a=demo=13","host":LINUX},
+        "reason":"save"});
+    let ask = message(&body);
+    let ov = serde_json::from_value(body).unwrap();
+    assert!(
+        worker
+            .tree_override(site.h.clone(), &ask, &ov)
+            .await
+            .is_none()
+    );
+    begins.await.unwrap();
+    worker.end_running();
+    worker.finish_tree_overrides().await;
+    assert!(worker.cleanup.try_lock().is_err());
+    let mut automatic = Box::pin(worker.remove_saved(h));
+    assert!(automatic.as_mut().now_or_never().is_none());
+    assert!(script.tree.lock().unwrap().removed.is_empty());
+    release.send(()).unwrap();
+    automatic.await;
+    let tree = script.tree.lock().unwrap();
+    assert_eq!(
+        tree.removed,
+        ["host-a=demo=13 --salvage --id ask", "host-a=demo=12"]
+    );
+}
+
+// Play the checkout of main without fetching the recipe from a repository.
+struct TreeAdmin(Arc<Lane>);
+
+impl Admin for TreeAdmin {
+    fn remove_place(&self, key: &str, id: &str, life: Option<u64>) -> Result<Value> {
+        self.0.remove_place(key, id, life)
+    }
+
+    fn refresh(&self, repo: &str, _: &str) -> Result<()> {
+        let ask = json!({"kind":"main","repo":repo});
+        self.0.tree("make", &[], Some(ask))?;
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_is_accepted_while_each_tree_override_waits_for_its_reply() {
+    for way in ["tree-remove", "recipe"] {
+        let (memory, clock) = fleet();
+        memory.only("req.builder.override", &["operator"]);
+        let mut site = Site::scripted(&memory, LINUX).await;
+        site.control("draining").await;
+        let lane = site.worker.lane.clone();
+        let script = lane.cfg.script.clone().unwrap();
+        site.worker = site.worker.with_admin(Arc::new(TreeAdmin(lane)));
+        let mut service = site.serve().await;
+        let (item, hook) = if way == "tree-remove" {
+            (json!({"id":"host-a=demo=13","host":LINUX}), &script.remove)
+        } else {
+            (json!({"id":"demo","repo":"demo"}), &script.make)
+        };
+        let (begins, release) = hold(hook);
+        let op = memory.connect("operator");
+        let until = op.clock().now() + chrono::Duration::minutes(5);
+        let body = json!({"way":way,"item":item,"reason":"test"});
+        let ask = Draft::new("req.builder.override", body)
+            .v(2)
+            .host(LINUX)
+            .id(way);
+        let mut pending = op.request(ask, until);
+        tokio::select! {
+            answer = &mut pending => panic!("early {way} answer: {answer:?}"),
+            begun = begins => begun.unwrap(),
+        }
+        accepted_beside_tree(&memory, &site).await;
+        service.wait(|s| !s.deferred.is_empty()).await;
+        clock.advance(chrono::Duration::seconds(30));
+        service.wait(|s| s.deferred.len() >= 2).await;
+        assert!(pending.as_mut().now_or_never().is_none());
+        let outcome = site.worker.tree_overrides.lock().unwrap()[way]
+            .answer
+            .clone();
+        release.send(()).unwrap();
+        assert!(matches!(outcome.await, WayOutcome::Done(_)));
+        clock.advance(chrono::Duration::seconds(30));
+        let answer = reply(pending.await);
+        assert_eq!(answer.body["state"], "done", "{}", answer.body);
+        service.stop().await.unwrap();
+        site.worker.quiesce();
+        site.worker.drained().await;
+        let tree = script.tree.lock().unwrap();
+        assert_eq!(tree.removed.len() + tree.makes.len(), 1);
+    }
+}
+
 /// The first list of a start took minutes, and meanwhile the host counted as away. An ended
 /// build of the former start still has the checkout that the new one asks for.
 #[tokio::test(start_paused = true)]

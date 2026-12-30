@@ -3397,7 +3397,35 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
         fs::write(root.join("host.toml"), waits).unwrap();
         site.worker.lane.cfg.waits.reread();
 
-        let ownership = site.worker.start(site.h.clone()).await.unwrap();
+        let mut event: Value = serde_json::from_str(include_str!(
+            "../../../../../contracts/lander/evt.lander.landed.v1.examples/ok/by-rules.json"
+        ))
+        .unwrap();
+        let platform = site.worker.lane.platform();
+        event["body"]["merge"]["resulting_main"] = landed.into();
+        event["body"]["units"] = json!([{"unit":"demo","platforms":[platform]}]);
+        let bytes = serde_json::to_vec(&event).unwrap();
+        let landed = Message::decode(&bytes, hgl_ai_kit::Place::new("EVT", 1)).unwrap();
+        let id = next_id(&landed, &format!("demo-{platform}"));
+        let name = key(&id);
+
+        // Hold the job's read on the worker's own connection. The handler can
+        // read the same key while projecting a claim, even before it is queued.
+        let (started, claim) = oneshot::channel();
+        let started = Mutex::new(Some(started));
+        let memory = site.memory.clone();
+        let build = name.clone();
+        let own = Faulty::picked(&site.h, move |call, key, _| {
+            if call == "get"
+                && key == build
+                && let Some(tx) = started.lock().unwrap().take()
+            {
+                let _ = tx.send(memory.gate(&format!("get:{key}")));
+            }
+            Fault::No
+        });
+        let ownership = site.worker.start(own).await.unwrap();
+        site.worker.slots.first_look().await;
         let examples = hosts::examples::Examples::new();
         let contracts = Contracts::open(&examples.roots()).unwrap();
         let mut service = Builder::service(site.h.clone())
@@ -3410,18 +3438,6 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
             let mut signs = site.h.doc_watch(alive).await.unwrap();
             signs.next().await.unwrap().unwrap();
         }
-
-        let mut event: Value = serde_json::from_str(include_str!(
-            "../../../../../contracts/lander/evt.lander.landed.v1.examples/ok/by-rules.json"
-        ))
-        .unwrap();
-        let platform = site.worker.lane.platform();
-        event["body"]["merge"]["resulting_main"] = landed.into();
-        event["body"]["units"] = json!([{"unit":"demo","platforms":[platform]}]);
-        let bytes = serde_json::to_vec(&event).unwrap();
-        let landed = Message::decode(&bytes, hgl_ai_kit::Place::new("EVT", 1)).unwrap();
-        let id = next_id(&landed, &format!("demo-{platform}"));
-        let name = key(&id);
 
         // The first write of the landing fails, so the event is stuck and then skipped.
         let first = if per_host {
@@ -3449,24 +3465,22 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
         answered(ask("skip").await);
         assert!(site.h.doc_get(&name).await.unwrap().is_none());
 
-        // Once the handler creates the queued build, only its job reads the record.
-        let queued = site.memory.gate(&format!("create:{name}"));
-        let claim = async {
-            queued.reached().await;
-            let claim = site.memory.gate(&format!("get:{name}"));
-            queued.open();
-            claim
-        };
-        let (answer, claim) = tokio::join!(ask("unskip"), claim);
-        answered(answer);
-        claim.reached().await;
-        assert!(site.memory.stored().iter().all(|s| s.subject != BUILT));
-        claim.open();
-
-        let failed = async { while site.armed.recv().await.unwrap() != RETRY {} };
-        tokio::select! {
-            () = site.worker.drained() => {}
-            () = failed => panic!("the claim failed on the hub of the handler"),
+        answered(ask("unskip").await);
+        {
+            let failed = async { while site.armed.recv().await.unwrap() != RETRY {} };
+            tokio::pin!(failed);
+            let claim = tokio::select! {
+                gate = claim => gate.unwrap(),
+                () = site.worker.drained() => panic!("no job claimed {name} after unskip"),
+                () = &mut failed => panic!("claim retried before reading {name}"),
+            };
+            claim.reached().await;
+            assert!(site.memory.stored().iter().all(|s| s.subject != BUILT));
+            claim.open();
+            tokio::select! {
+                () = site.worker.drained() => {}
+                () = &mut failed => panic!("the claim failed on the hub of the handler"),
+            }
         }
         let row = site.saved(&id).await;
         assert_eq!(row["status"], "pass", "{row}");
