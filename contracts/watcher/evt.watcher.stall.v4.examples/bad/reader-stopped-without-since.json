@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "stall-reader-state-20261228-222500",
+    "kind": "evt.watcher.stall",
+    "v": 4,
+    "time": "20261228T222500Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "reader_stopped",
+    "service": "state",
+    "stream": "EVT",
+    "reader": "state~state",
+    "waiting": 12,
+    "limit": {
+      "name": "reader_stopped",
+      "seconds": 180
+    }
+  }
+}

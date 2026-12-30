@@ -8,7 +8,7 @@ use hgl_ai_kit::{
     hub::{is_head, is_repo, key_token},
 };
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 // Add a proof once every service enforcing it reads task waivers.
 pub(crate) const READABLE_PROOFS: &[&str] = &[];
@@ -142,8 +142,32 @@ fn push_visits(value: &Value) -> &[Value] {
     }
 }
 
-/// Record that this PR carried the head and keep the two highest distinct
-/// push heads. Keeping both preserves the evidence across a return push.
+fn merge_push(visits: &mut Vec<Value>, incoming: &Value) {
+    if let Some(visit) = visits
+        .iter_mut()
+        .find(|visit| visit["push"] == incoming["push"])
+    {
+        let attribution_place = visit["issue_place"].as_u64().or(visit["place"].as_u64());
+        if incoming["issue"].is_u64()
+            && (!visit["issue"].is_u64() || incoming["place"].as_u64() > attribution_place)
+        {
+            visit["issue"] = incoming["issue"].clone();
+            visit["issue_place"] = incoming["place"].clone();
+        }
+    } else {
+        visits.push(incoming.clone());
+    }
+
+    visits.sort_by_key(|visit| std::cmp::Reverse(visit["push"].as_u64()));
+    let mut heads = BTreeMap::<Option<u64>, BTreeSet<String>>::new();
+    visits.retain(|visit| {
+        let seen = heads.entry(visit["issue"].as_u64()).or_default();
+        seen.len() < 2 && seen.insert(visit["head"].as_str().unwrap_or_default().to_owned())
+    });
+}
+
+/// Keep the two highest distinct push heads for each issue, including a
+/// separate group for pushes the forge has yet to link to an issue.
 pub async fn record_head(h: &dyn Hub, event: &Message) -> Result<()> {
     let Some(about) = &event.env.about else {
         return Ok(());
@@ -193,16 +217,8 @@ pub async fn record_head(h: &dyn Hub, event: &Message) -> Result<()> {
                 }
             }
         }
-        if visits.iter().any(|visit| visit["push"] == push) {
-            return Ok(());
-        }
-        visits.push(incoming.clone());
-        visits.sort_by_key(|visit| std::cmp::Reverse(visit["push"].as_u64()));
-        let latest = visits[0]["head"].clone();
-        let other = visits.iter().skip(1).find(|visit| visit["head"] != latest);
-        let mut kept = vec![&visits[0]];
-        kept.extend(other);
-        let value = json!({"visits":kept});
+        merge_push(&mut visits, &incoming);
+        let value = json!({"visits":visits});
         if prior == Some(&value) || store::cas(h, &key, value, old.as_ref()).await?.is_some() {
             return Ok(());
         }
@@ -308,6 +324,49 @@ pub fn consequence(doc: &Value, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_push_adds_issue_without_refreshing_observation_time() {
+        let mut visits = vec![json!({"push":1,"head":"a","at":"20261229T120000Z","place":10})];
+        merge_push(
+            &mut visits,
+            &json!({
+                "push":1,"head":"a","at":"20261229T120001Z","place":20,"issue":692
+            }),
+        );
+        merge_push(
+            &mut visits,
+            &json!({
+                "push":1,"head":"a","at":"20261229T120002Z","place":30,"issue":null
+            }),
+        );
+        assert_eq!(
+            visits,
+            vec![json!({
+                "push":1,"head":"a","at":"20261229T120000Z","place":10,"issue":692,"issue_place":20
+            })]
+        );
+    }
+
+    #[test]
+    fn compaction_retains_intervening_heads_for_each_issue() {
+        let mut visits = Vec::new();
+        for (push, issue, head) in [
+            (1, 691, "a"),
+            (2, 691, "b"),
+            (3, 691, "a"),
+            (4, 692, "c"),
+            (5, 692, "d"),
+            (6, 692, "e"),
+        ] {
+            merge_push(&mut visits, &json!({"push":push,"issue":issue,"head":head}));
+        }
+        let pushes: Vec<_> = visits
+            .iter()
+            .map(|visit| visit["push"].as_u64().unwrap())
+            .collect();
+        assert_eq!(pushes, [6, 5, 3, 2]);
+    }
 
     #[test]
     fn a_supported_proof_can_be_waived_for_one_exact_change_for_a_day() {
