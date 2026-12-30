@@ -321,7 +321,17 @@ and the findings part of `no-finding`, check that the subjects used are
 bound and each cited place is covered by its bound and holds a readable
 event of the right kind for the repository and PR. The lander judges
 sufficiency, carry, whether a proof is due and whether a finding blocks.
-For `no-hold`, verify the absence of blocking holds using the bound inputs.
+For the blocking-thread part of `no-finding`, cite the latest original
+Forge review or thread snapshot of the current visit at the exact PR and
+head. The receiver checks the bound `evt.forge.review` place for a valid
+Forge event with `blocking: 0` and uses the bound PR and review inputs
+to rule out a superseding snapshot or a move to another visit.
+For `no-hold`, both readers use the same protected lander `hold_labels`
+configuration. Check the current PR labels from the bound Forge risk
+record and locked Forge facts against those labels, trimming whitespace
+and ignoring ASCII case. Check the destination for an active repository
+freeze in the bound rules document at the final decision. Refuse when
+either check fails or its inputs cannot be verified.
 For `tested`, verify the repository gate as in v2 or the complete
 unit/platform gate as in v4, covering the exact train and tree. Cite
 the places of the build and release verdicts and bind their supporting
@@ -351,7 +361,11 @@ refs and the full chain before reporting success.
 
 After success, copy the saved row and exceptions to each member's
 `evt.lander.landed.v1.judged` and its PR comment. Include the setter,
-reason and waiver deadline. Use the original event IDs on recovery.
+reason and waiver deadline. For a member with `judged.tested_waiver`
+in the mark, report both an `omitted` exception from the row and a
+separate `waived` exception from the supporting waiver for `tested`.
+The latter carries the waiver's setter, reason and deadline in both
+the event and comment. Use the original event IDs on recovery.
 
 Deploy v5 readers in the Forge receiver, the install access window and
 the lander's recovery paths for restart, renewal, set-aside and

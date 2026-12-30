@@ -39,29 +39,8 @@
         "members": {
           "type": "array",
           "items": {
-            "type": "object",
+            "$ref": "landing-attempt.v7.schema.json#/properties/land/properties/members/items",
             "properties": {
-              "issue": {
-                "$ref": "landing-attempt.v6.schema.json#/properties/land/properties/issue"
-              },
-              "pr": {
-                "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/pr"
-              },
-              "head": {
-                "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/head"
-              },
-              "visit": {
-                "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/visit"
-              },
-              "merge": {
-                "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/merge"
-              },
-              "issues": {
-                "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/issues"
-              },
-              "facts": {
-                "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/facts"
-              },
               "judged": {
                 "type": "object",
                 "properties": {
@@ -179,13 +158,6 @@
               }
             },
             "required": [
-              "issue",
-              "pr",
-              "head",
-              "visit",
-              "merge",
-              "issues",
-              "facts",
               "judged"
             ]
           },

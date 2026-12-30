@@ -18,7 +18,7 @@
         },
         "exceptions": {
           "type": "array",
-          "description": "Once for each default land proof left out by the row or waived despite being required. For an omission copy both by and reason from the row's set. Omit both only when the row has no set (rev 0). For a waiver always copy both from the waiver's set.",
+          "description": "Once for each default land proof left out by the row or waived despite being required. For a v5 member with tested_waiver, report both the omitted tested need and a separate waived tested entry for the supporting waiver. For an omission copy both by and reason from the row's set. Omit both only when the row has no set (rev 0). For a waiver always copy both from the waiver's set and, for v5, include until.",
           "items": {
             "type": "object",
             "properties": {
