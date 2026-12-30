@@ -2247,6 +2247,8 @@ fn diagnostic_selection_does_not_retry_or_accept_unreported_programs() {
     let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
         let name = log.file_stem().unwrap().to_str().unwrap();
         calls.lock().unwrap().push(name.to_owned());
+        #[cfg(unix)]
+        assert_eq!(step.final_output_only, name == "suite");
         match name {
             "suite" => {
                 assert!(
@@ -2315,6 +2317,8 @@ fn diagnostic_requires_the_requested_report_and_the_final_program_start() {
     );
     build.opts.keep_going = true;
     let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+        #[cfg(unix)]
+        assert!(step.final_output_only);
         if step.name == "inline" {
             return StepRun {
                 exit: Some(1),

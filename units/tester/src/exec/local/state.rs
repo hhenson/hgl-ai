@@ -533,6 +533,8 @@ mod tests {
         ) -> Result<Workspace> {
             let step = StepSpec {
                 #[cfg(unix)]
+                final_output_only: false,
+                #[cfg(unix)]
                 reuse: None,
                 log_budget: 0,
                 limit_slice: false,

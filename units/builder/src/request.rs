@@ -63,6 +63,20 @@ use serde_json::{Value, json};
 pub fn check(m: &Message) -> Result<()> {
     let b = &m.body;
     let env = &m.env;
+    if let Some(options) = b.get("compile_only") {
+        ensure!(
+            env.v == 3
+                && options.is_object()
+                && b["purpose"] == "gate"
+                && b.get("test").is_none()
+                && b.get("steps").is_none(),
+            "compile_only requires a v3 gate without a test handoff or step selection"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for name in options["quick_steps"].as_array().into_iter().flatten() {
+            ensure!(seen.insert(name.as_str()), "duplicate quick step");
+        }
+    }
     let about = env.about.as_ref();
     let same_repo = about.is_some_and(|a| a.repo.as_deref() == b["repo"].as_str());
     let same_head = about.is_some_and(|a| a.head.as_deref() == b["head"].as_str());
@@ -238,6 +252,9 @@ pub fn trigger(body: &Value) -> crate::build::Trigger {
 }
 
 pub fn handoff(body: &Value) -> Option<Value> {
+    if body["compile_only"].is_object() {
+        return None;
+    }
     match body["purpose"].as_str()? {
         "iterate" | "custom" => body.get("test").cloned(),
         _ => Some(json!({"release":true})),
@@ -257,6 +274,7 @@ pub(crate) fn same_ask(a: &Value, b: &Value) -> bool {
             .iter()
             .all(|k| a["env"][k] == b["env"][k])
         && [
+            "compile_only",
             "measurement",
             "id",
             "repo",

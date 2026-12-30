@@ -23,6 +23,60 @@ fn gate_at(site: &Site, id: &str, unit: &str, base: &str) -> Value {
 }
 
 #[tokio::test(start_paused = true)]
+async fn two_generations_share_compilation_and_neither_starts_tests() {
+    use crate::unit::REPOSITORY;
+    let recipe = include_str!("../../../../../../recipe.toml");
+    // Site supplies repo and unit.
+    let steps = &recipe[recipe.find("[[step]]").unwrap()..];
+    let site = Site::with_unit(REPOSITORY, steps, None, |_| {}).await;
+    fs::write(
+        site.root.path().join("task/src/tests.toml"),
+        include_str!("../../../../../../tests.toml"),
+    )
+    .unwrap();
+    site.run(|ws, _, log, _| {
+        let file = Path::new(&ws.build).join("hgl_ai_checks");
+        fs::write(&file, "suite").unwrap();
+        let artifact = json!({"reason":"compiler-artifact","target":{"name":"hgl_ai_checks","kind":["lib"]},
+            "profile":{"test":true},"executable":file});
+        fs::write(log, format!("{artifact}\n")).unwrap();
+        Script::pass()
+    });
+    let until = utc_stamp(site.h.clock().now() + chrono::Duration::hours(1));
+    for id in [FIRST, SECOND] {
+        let mut ask = gate(&site, id, REPOSITORY)["asked"].take();
+        ask["request"]["env"]["v"] = 3.into();
+        ask["request"]["body"]["compile_only"] = json!({"keep":{"stack":id,"until":until}});
+        let r = site.worker.initial(site.h.as_ref(), id, ask);
+        site.worker.submit(site.h.clone(), r).await.unwrap();
+        let row = site.ended(id).await;
+        site.worker.drained().await;
+        assert_eq!(row["proof"], "compiled", "{row}");
+        assert_eq!(row["base_sha"], MAIN);
+        assert_eq!(row["planned"], json!(["compile"]));
+        assert!(row["pack_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(
+            row["reused"]["from"].as_str(),
+            (id == SECOND).then_some(FIRST)
+        );
+        let event = site
+            .memory
+            .stored()
+            .iter()
+            .filter(|m| m.subject == BUILT)
+            .map(|m| m.decode().unwrap())
+            .find(|m| m.body["id"] == id)
+            .unwrap();
+        assert_eq!(event.env.v, 3);
+        assert_eq!(event.body["proof"], "compiled");
+        assert_eq!(event.body["compile_only"], row["compile_only"]);
+        for k in ["test", "test_plan", "tests", "verdict"] {
+            assert!(row.get(k).is_none() && event.body.get(k).is_none(), "{k}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_plain_repository_gate_reuses_only_work_on_its_base() {
     use crate::unit::REPOSITORY;
 

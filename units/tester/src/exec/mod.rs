@@ -232,6 +232,9 @@ pub struct Resource {
 /// One step to run.
 #[derive(Debug, Clone)]
 pub struct StepSpec {
+    /// The last packed command alone supplies a named finding's parser input.
+    #[cfg(unix)]
+    pub(crate) final_output_only: bool,
     #[cfg(unix)]
     pub(crate) reuse: Option<std::sync::Arc<crate::lane::reuse::View>>,
     /// Remaining bytes in this suite’s retained output.

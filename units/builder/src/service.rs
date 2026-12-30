@@ -26,6 +26,7 @@ mod absent;
 mod accepted;
 mod admin;
 pub(crate) mod alive;
+mod reservations;
 pub use admin::Admin;
 mod beside;
 mod cancel;
@@ -71,6 +72,9 @@ fn judged(r: &Value) -> bool {
     matches!(r["status"].as_str(), Some("pass" | "fail"))
 }
 fn retryable_result(r: &Value) -> bool {
+    if r["reservation_failed"] == true {
+        return true;
+    }
     if r["status"] == "not-run"
         && (r["not_run_cause"] == "ended" || r["reason"] == "executor lost supervision")
     {
@@ -457,6 +461,7 @@ impl Builder {
     fn check(&self, m: &Message) -> Result<()> {
         let id = match m.env.kind.as_str() {
             "evt.coordinator.decision" => "evt.coordinator.decision.v2".into(),
+            "req.builder.run" if m.env.v == 3 => "req.builder.run.v3".into(),
             "req.builder.run" | "req.builder.again" => format!("{}.v2", m.env.kind),
             "req.builder.override" => format!("override.builder.v{}", m.env.v),
             kind => format!("{kind}.v1"),
@@ -583,6 +588,12 @@ impl Unit for Builder {
     }
 }
 
+struct ArtifactPack {
+    summary: Summary,
+    compiled: bool,
+    renew_after: tokio::sync::Mutex<Option<hgl_ai_kit::Time>>,
+}
+
 #[derive(Clone)]
 pub struct Worker {
     lane: Arc<Lane>,
@@ -598,7 +609,9 @@ pub struct Worker {
     reserved: Arc<Mutex<BTreeMap<String, queue::Hold>>>,
     replies: replies::Replies,
     /// The builds whose pieces were asked for last, by the ID that was asked for.
-    packs: Arc<crate::pieces::Recent<Summary>>,
+    packs: Arc<crate::pieces::Recent<ArtifactPack>>,
+    pack_access: Arc<tokio::sync::RwLock<()>>,
+    pack_changes: Arc<tokio::sync::Mutex<()>>,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     /// What the last look at the ages of the claims found.
     claims_seen: Arc<tokio::sync::watch::Sender<Option<hgl_ai_kit::Check>>>,
@@ -668,6 +681,8 @@ impl Worker {
             admin: lane.clone(),
             history: Default::default(),
             artifact_claims: Default::default(),
+            pack_access: Default::default(),
+            pack_changes: Default::default(),
             lane,
             #[cfg(all(test, feature = "integration"))]
             missing_input: None,
@@ -731,6 +746,9 @@ impl Worker {
                 }
             }
         }
+        if b["compile_only"].is_object() {
+            r["compile_only"] = b["compile_only"].clone();
+        }
         r["asked"] = asked;
         r
     }
@@ -742,26 +760,51 @@ impl Worker {
         r["admitted"] = json!({"evt":evt.created,"seen":evt.last});
         Ok(())
     }
-    async fn submit(&self, h: Bus, r: Value) -> Result<Reply> {
+    async fn submit(&self, h: Bus, mut r: Value) -> Result<Reply> {
+        let creating = if r["reservation_parent"].is_string() {
+            let guard = self.pack_changes.lock().await;
+            self.inherit_end(h.as_ref(), &mut r).await?;
+            Some(guard)
+        } else {
+            None
+        };
         let id = field(&r, "id")?;
         crate::build::check_build_id(id)?;
         let mut reply = Reply {
             value: Some(json!({"id":id})),
             ..Reply::accepted()
         };
-        let written = h.doc_create(&key(id), r.clone()).await;
+        // Placement and stamping may have outlasted the reservation. A retry
+        // of a previously accepted ID must still get its original answer.
+        let existing = if creating.is_none()
+            && let Err(error) = self.check_deadline(h.as_ref(), &r)
+        {
+            Some(h.doc_get(&key(id)).await?.ok_or(error)?)
+        } else {
+            match h.doc_create(&key(id), r.clone()).await {
+                Ok(_) => None,
+                Err(HubError::Conflict { .. }) => Some(get(h.as_ref(), id).await?),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        drop(creating);
+        if existing.is_none() && r["reservation_parent"].is_string() {
+            // Creation committed. A transient outage must not turn the
+            // queued retry into a refusal before we dispatch it.
+            self.insist(h.as_ref(), id, || self.reconcile_retry(h.as_ref(), id))
+                .await?;
+        }
         // Only now: the ID may have been kept meanwhile, for a build that found no record.
         if !ids::keeps(h.as_ref(), &r).await? {
             ids::withdraw(h.as_ref(), &r).await?;
             return Err(IdTaken.into());
         }
-        match written {
-            Ok(_) => match r["status"] == "queued" {
+        match existing {
+            None => match r["status"] == "queued" {
                 true => self.start_queued(h, id).await?,
                 false => publish(h.as_ref(), &r, &self.lane).await?,
             },
-            Err(HubError::Conflict { .. }) => {
-                let old = get(h.as_ref(), id).await?;
+            Some(old) => {
                 if !same_build(&old.value, &r, &self.lane.cfg.host) {
                     return Err(IdTaken.into());
                 }
@@ -774,7 +817,6 @@ impl Worker {
                 }
                 reply.repeated = true;
             }
-            Err(e) => return Err(e.into()),
         }
         Ok(reply)
     }
@@ -904,7 +946,18 @@ impl Worker {
     /// the record has a later revision, so a write under way at the takeover fails.
     async fn save(&self, h: &dyn Hub, d: &mut Doc) -> Result<()> {
         ensure!(!self.fenced.is_cancelled(), "successor took over");
-        d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
+        let write = h.doc_update(&d.name, d.value.clone(), d.revision).await;
+        d.revision = match write {
+            Err(HubError::Conflict { .. })
+                if d.value["compile_only"]["keep"].is_object()
+                    && (d.value["reservation_ended"].is_null()
+                        || d.value["proof"] == "compiled")
+                    && self.merge_end(h, d).await? =>
+            {
+                h.doc_update(&d.name, d.value.clone(), d.revision).await?
+            }
+            other => other?,
+        };
         Ok(())
     }
     /// [`Self::save`], where the write counts also if only its answer was lost: the record
@@ -1192,6 +1245,9 @@ impl Worker {
         if !d.value["openings"].is_null() {
             waiting["openings"] = d.value["openings"].clone();
         }
+        if let Some(end) = d.value.get("reservation_ended") {
+            waiting["reservation_ended"] = end.clone();
+        }
         d.value = waiting;
         self.save(h, d).await?;
         Ok(QueuedAgain.into())
@@ -1274,6 +1330,7 @@ impl Worker {
         }
         if r["purpose"] == "gate"
             && r["replaces"].is_null()
+            && r["compile_only"].is_null()
             && let Some((summary, proof)) = self.ready_gate(h.as_ref(), r).await?
         {
             r["fingerprint"] = proof["fingerprint"].clone();
@@ -1447,6 +1504,9 @@ impl Worker {
                     waiting["gate_place"] = r["gate_place"].clone();
                     if !r["openings"].is_null() {
                         waiting["openings"] = r["openings"].clone();
+                    }
+                    if let Some(end) = d.value.get("reservation_ended") {
+                        waiting["reservation_ended"] = end.clone();
                     }
                     d.value = waiting;
                     return self.save(h.as_ref(), &mut d).await;
@@ -2003,7 +2063,7 @@ impl Worker {
         }
         // The successor's claim may still be to come, so the revision alone does not do.
         ensure!(!self.fenced.is_cancelled(), "successor took over");
-        h.doc_update(&d.name, d.value.clone(), d.revision).await?;
+        self.store_result(h, &mut d).await?;
         // The row has ended now, whether or not its result can be published.
         self.keep(h, &d.value).await;
         publish(h, &d.value, &self.lane).await
@@ -2294,6 +2354,19 @@ async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
         return Err(IdTaken.into());
     }
     let mut body = r.clone();
+    for k in [
+        "reservation_ended",
+        "reservation_parent",
+        "transfer_until",
+        "pack_bytes",
+        "reservation_failed",
+        "prune_pending",
+    ] {
+        body.as_object_mut().unwrap().remove(k);
+    }
+    if !judged(r) {
+        body.as_object_mut().unwrap().remove("compile_only");
+    }
     let about = change(r);
     for k in [
         "taking_tree",
@@ -2346,7 +2419,9 @@ async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
     };
     // v1 of a result has no parts and no plan. A reader of v1 would take the result for
     // unasked, or a step that the plan left out for one that ran.
-    let v = if judged(r) && r["purpose"] == "ready" && r["base_sha"].is_string() {
+    let v = if judged(r) && r["compile_only"].is_object() {
+        3
+    } else if judged(r) && r["purpose"] == "ready" && r["base_sha"].is_string() {
         4
     } else if judged(r) && (!parts.is_null() || PLAN.iter().any(|k| !r[*k].is_null())) {
         2
@@ -2566,12 +2641,13 @@ impl Worker {
             && h.host() == Some(self.lane.cfg.host.as_str())
             && m.env.host.as_deref() == h.host()
             && m.env.sender.strip_prefix("tester.") == h.host();
-        self.local_read(h, &m.env.kind, &m.body, local).await
+        self.local_read_until(h, &m.env.kind, &m.body, local, m.env.until)
+            .await
     }
     /// What the build `id` packed here. The artifacts of a passed build never change, so
     /// only the first piece of a build asks the hub (hgl-ai#6604). Once they are removed,
     /// the files say so.
-    async fn pack(&self, h: &dyn Hub, id: &str) -> Result<Arc<Summary>> {
+    async fn pack(&self, h: &dyn Hub, id: &str) -> Result<Arc<ArtifactPack>> {
         if let Some(pack) = self.packs.get(id, self.lane.cfg.waits.get().artifact_cache) {
             return Ok(pack);
         }
@@ -2588,14 +2664,30 @@ impl Worker {
             d.value["status"] == "pass" && leader.value["removed"] != true,
             "no artifacts"
         );
-        let pack = Arc::new(serde_json::from_value::<Summary>(leader.value)?);
+        let pack = Arc::new(ArtifactPack {
+            compiled: leader.value["proof"] == "compiled",
+            summary: serde_json::from_value(leader.value)?,
+            renew_after: Default::default(),
+        });
         self.packs
             .put(id, pack.clone(), self.lane.cfg.waits.get().artifact_cache);
         Ok(pack)
     }
+    #[cfg(test)]
     async fn local_read(&self, h: &dyn Hub, kind: &str, b: &Value, local: bool) -> Result<Reply> {
+        self.local_read_until(h, kind, b, local, None).await
+    }
+    async fn local_read_until(
+        &self,
+        h: &dyn Hub,
+        kind: &str,
+        b: &Value,
+        local: bool,
+        until: Option<hgl_ai_kit::Time>,
+    ) -> Result<Reply> {
         if kind == "req.builder.artifact" {
             let root = self.lane.cfg.root.clone();
+            let reader = self.pack_access.clone().read_owned().await;
             let pack = self.pack(h, field(b, "id")?).await?;
             let step = b["step"].as_str().context("no path")?.to_owned();
             let bytes = b["bytes"].as_str().map(str::to_owned);
@@ -2607,19 +2699,40 @@ impl Worker {
                 .script
                 .as_ref()
                 .and_then(|script| script.artifact_read.lock().unwrap().take());
-            let value = tokio::task::spawn_blocking(move || {
-                crate::log::artifact(
+            let transfer = (pack.compiled && bytes.is_some()).then(|| pack.clone());
+            let (value, _reader) = tokio::task::spawn_blocking(move || {
+                let value = crate::log::artifact(
                     &root,
-                    &pack,
+                    &pack.summary,
                     &step,
                     bytes.as_deref(),
                     local,
                     large,
                     #[cfg(test)]
                     before_read,
-                )
+                )?;
+                Ok::<_, anyhow::Error>((value, reader))
             })
             .await??;
+            // Keep the read guard until the next piece or local open is
+            // protected durably, before returning an offer to the tester.
+            if let Some(pack) = transfer {
+                let clock = h.clock();
+                let deadline =
+                    until.unwrap_or_else(|| clock.now() + self.lane.cfg.waits.get().reply_kept);
+                // Bound even a stalled write or a wait behind another reader.
+                // The tester asks for a refused piece again with a new ID.
+                let held = tokio::select! {
+                    biased;
+                    () = clock.until(deadline) => false,
+                    result = self.hold_transfer(h, &pack, deadline) => result?,
+                };
+                if !held {
+                    return Ok(Reply::refused(
+                        "transfer deadline passed, ask again with a new id",
+                    ));
+                }
+            }
             return Ok(Reply::value(value));
         }
         let d = get(h, field(b, "id")?).await?;
@@ -2702,6 +2815,13 @@ impl Worker {
             });
         }
         let mut r = self.initial(h.as_ref(), &id, old["asked"].clone());
+        if r["compile_only"]["keep"].is_object() {
+            r["reservation_parent"] = old["id"].clone();
+        }
+        ensure!(
+            way != "without" || r["compile_only"].is_null(),
+            "cannot omit a compile-only step"
+        );
         let leader = match &now {
             Some(d) if work(old) == old["id"] => d.clone(),
             _ => get(h.as_ref(), work(old)).await?,
@@ -3043,6 +3163,11 @@ impl Worker {
         Ok(())
     }
     async fn mark_gone(&self, h: &dyn Hub, id: &str, retained: bool) -> Result<()> {
+        crate::build::check_build_id(id)?;
+        let _access = self.pack_access.write().await;
+        let _changes = self.pack_changes.lock().await;
+        let deferred = !retained && self.protected(h, id).await?;
+        let retained = retained || deferred;
         if !retained {
             let path = self.lane.cfg.root.join("artifacts").join(id);
             if path.exists() {
@@ -3053,6 +3178,11 @@ impl Worker {
         loop {
             let mut d = get(h, id).await?;
             d.value["gone"] = true.into();
+            if deferred {
+                d.value["prune_pending"] = true.into();
+            } else {
+                d.value.as_object_mut().unwrap().remove("prune_pending");
+            }
             if !retained {
                 d.value["removed"] = true.into();
                 // Thousands of names, which nobody can fetch any more, and each builder
@@ -3079,6 +3209,7 @@ impl Worker {
     async fn request(&self, h: Bus, m: &Message) -> Result<Reply> {
         self.check_identity(h.as_ref())?;
         match m.env.kind.as_str() {
+            "req.builder.release-pack" => self.release_pack(h.as_ref(), m).await,
             "req.builder.cancel" => self.cancel_work(h.as_ref(), m).await,
             "req.builder.run" => {
                 let id = field(&m.body, "id")?;
@@ -3093,6 +3224,7 @@ impl Worker {
                 if h.doc_get(&key(id)).await?.is_some() {
                     return self.submit(h, r).await;
                 }
+                self.check_deadline(h.as_ref(), &r)?;
                 self.stamp(h.as_ref(), &mut r).await?;
                 if h.host().is_some() {
                     self.admit_request(h.as_ref(), m, &mut r).await?;

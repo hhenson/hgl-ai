@@ -2,6 +2,7 @@
 //! publication. A tree is taken through its command, never a second clone.
 mod checks;
 pub(crate) mod compare;
+pub(crate) mod compile;
 mod faults;
 mod files;
 pub(crate) mod gates;
@@ -327,6 +328,8 @@ pub(crate) struct InvalidSteps(crate::recipe::RecipeError);
 pub(crate) struct Unsupervised(pub Box<Summary>);
 
 pub struct Prepared {
+    /// Compile-only plan, with the suites verified inside its archive, if any.
+    pub compile_archived: Option<&'static [&'static str]>,
     pub checked_base: String,
     pub work_key: String,
     pub ready_key: Option<String>,
@@ -1454,7 +1457,8 @@ impl Lane {
             ws.base_sha = Some(base.clone());
             meta.base = Some(base);
         }
-        let whole = whole::planned(unit, purpose)
+        let compiling = b["compile_only"].is_object();
+        let whole = (!compiling && whole::planned(unit, purpose))
             .then(|| {
                 self.plan_whole(
                     &ws,
@@ -1518,6 +1522,21 @@ impl Lane {
             .filter(|s| omitted(&decisions, s, platform, Some(&self.arch)))
             .map(|s| s.name.clone())
             .collect();
+        let mut compile_archived = None;
+        if compiling {
+            compile::select(&mut recipe, b, platform)?;
+            compile_archived = Some(compile::pin_packers(
+                self,
+                &ws.src,
+                package,
+                &mut recipe,
+                platform,
+            )?);
+            ensure!(
+                recipe.steps.iter().all(|s| !left_out.contains(&s.name)),
+                "compile step omitted"
+            );
+        }
         let without = record["without"].as_str();
         let custom = purpose == "custom";
         for step in &mut recipe.steps {
@@ -1541,6 +1560,9 @@ impl Lane {
             "checks":judge.as_ref().map(|j| &j.identity),
             "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
         // checks change judges the merge chain, even a member undone at the tip.
+        if compiling {
+            inputs["compile_only"] = json!({"planner":3,"base_sha":meta.base_sha,"quick_steps":b["compile_only"]["quick_steps"]});
+        }
         if train {
             inputs["train"] = json!({"base":main, "tip":head});
         }
@@ -1636,7 +1658,7 @@ impl Lane {
             env.push(("HGL_AI_ARTIFACTS".into(), path));
         }
         let mut known = None;
-        if let Some(judge) = judge {
+        if let Some(judge) = judge.filter(|_| !compiling) {
             env.push((driver::known::CHECKS_ENV.into(), judge.path.clone()));
             add_checks(&mut recipe, purpose, main)?;
             known = self.known_main(&ws, main, &tree, judge)?.map(Arc::new);
@@ -1703,6 +1725,7 @@ impl Lane {
             ..planning
         };
         Ok(Prepared {
+            compile_archived,
             checked_base: main.to_owned(),
             work_key,
             ready_key,

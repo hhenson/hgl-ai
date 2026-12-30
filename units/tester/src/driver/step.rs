@@ -398,6 +398,12 @@ impl StepContext<'_> {
         Ok(StepSpec {
             #[cfg(unix)]
             reuse: None,
+            #[cfg(unix)]
+            final_output_only: self
+                .opts
+                .program_ids
+                .as_ref()
+                .is_some_and(|ids| ids.contains_key(&step.name)),
             log_budget: crate::exec::launch::PIPED_LOG_BYTES,
             slice: Default::default(),
             limit_slice: self
@@ -1275,18 +1281,29 @@ fn packed_selected(
     budget: u64,
     only: Option<Vec<String>>,
 ) -> Completion {
+    let opts = Options {
+        release: true,
+        times,
+        only,
+        ..Default::default()
+    };
+    packed_with_options(root, recipe, script, budget, opts)
+}
+
+#[cfg(all(unix, test, feature = "integration"))]
+fn packed_with_options(
+    root: PathBuf,
+    recipe: &Recipe,
+    script: &str,
+    budget: u64,
+    mut opts: Options,
+) -> Completion {
     let step = &recipe.steps[0];
     let marks = root.join("marks");
     std::fs::create_dir_all(&marks).unwrap();
     let mark = marks.join("mark").display().to_string();
     let (ws, exec) = packed_fixture(&root, script, &marks);
-    let opts = Options {
-        release: true,
-        times,
-        only,
-        log_dir: root,
-        ..Default::default()
-    };
+    opts.log_dir = root;
     let cancel = Cancel::default();
     let ctx = StepContext {
         started: Instant::now(),

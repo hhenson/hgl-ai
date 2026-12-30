@@ -388,9 +388,17 @@ impl Worker {
         } = self.placement_data_at(h, b, resolved, installed).await?;
         let trigger = request::trigger(b);
         let steps: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
-        let checks = b["repo"] == "hgl-ai";
+        let checks = b["repo"] == "hgl-ai" && b["compile_only"].is_null();
         let mut generated_checks = Vec::new();
         if let Some(recipe) = &mut recipe {
+            if b["compile_only"].is_object()
+                && let Some(platform) = b["platform"].as_str()
+            {
+                if let Some(arch) = b["arch"].as_str() {
+                    recipe.steps.retain(|s| s.on_arch(Some(arch)));
+                }
+                crate::lane::compile::select(recipe, b, platform.parse()?)?;
+            }
             // Like Lane::prepare, the unit runs without path filtering.
             for step in &mut recipe.steps {
                 step.paths = None;
@@ -759,6 +767,9 @@ impl Worker {
 
     pub(super) async fn route(&self, h: &dyn Hub, m: &Message) -> Result<Option<String>> {
         self.check_identity(h)?;
+        if m.env.kind == "req.builder.release-pack" {
+            return Ok(m.env.host.clone());
+        }
         let id = field(&m.body, "id")?;
         crate::build::check_build_id(id)?;
         if m.env.kind == "req.builder.run" {
