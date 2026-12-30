@@ -10531,6 +10531,7 @@ fn state_health_checks_settings_credential_and_schemas_offline() {
         "[state.hub]\nurl = \"nats://127.0.0.1:4222\"\n",
         "[state.hub]\nurl = \"nats://127.0.0.1:4222\"\ncredential = \"x\"\nextra = 1\n",
         "[state.hub]\nurl = \"   \"\ncredential = \"x\"\n",
+        "[state]\nusual_durations = 0\n[state.hub]\nurl = \"hub\"\ncredential = \"x\"\n",
     ] {
         fs::write(&host_file, bad_toml).unwrap();
         let (code, out, _) = run(&state_json);
@@ -10544,6 +10545,10 @@ fn state_health_checks_settings_credential_and_schemas_offline() {
         );
         assert_eq!(check_of(&report, "schemas")["level"], "ok", "{bad_toml:?}");
     }
+    // The last of them. The service names it, and does not start.
+    let (code, _, err) = run(&["serve", "--host-file", host_arg]);
+    assert_eq!(code, EXIT_FAIL);
+    assert!(err.contains("usual_durations is 0"), "{err}");
 
     // Configured URL (including password-only userinfo) is never echoed in either format.
     let secret = "pw".repeat(8);

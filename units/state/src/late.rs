@@ -132,7 +132,7 @@ impl Picture {
                 return Ok(Some(format!("{named} contradicts earlier NOTE evidence")));
             }
         }
-        self.publish_summaries()?;
+        self.publish_summaries(reading.shown)?;
         Ok(None)
     }
 }
