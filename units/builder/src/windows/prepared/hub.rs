@@ -15,7 +15,7 @@ use serde_json::Value;
 use std::{
     ffi::OsStr,
     fs::File,
-    io::{BufRead, ErrorKind},
+    io::{BufRead, ErrorKind, Read, Write},
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -69,7 +69,7 @@ impl LiveStepWidth {
 
     pub(in crate::windows) fn reread(&mut self) -> usize {
         if let Some(path) = &self.path {
-            match settings::load_from::<StepWidth>(path, "builder") {
+            match read_step_width(path) {
                 Ok(width) => self.jobs = width.jobs(),
                 Err(ConfigError::Read { source, .. })
                     if !self.explicit && source.kind() == ErrorKind::NotFound => {}
@@ -86,6 +86,49 @@ impl LiveStepWidth {
     }
 }
 
+fn read_step_width(path: &Path) -> Result<StepWidth, ConfigError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.into(),
+        source,
+    })?;
+    if text.trim().is_empty() {
+        return Err(ConfigError::Invalid("empty host settings".into()));
+    }
+    settings::parse_at(&text, path, "builder")
+}
+
+const STEP_WIDTH_FILE: &str = "step-width";
+
+// The hub worker holds builder.lock through owner completion, so the
+// standby reads this file only after the active service has drained.
+fn seed_for_build(root: &Directory, width: &mut LiveStepWidth) -> Result<usize> {
+    let saved = match root.read(STEP_WIDTH_FILE) {
+        Ok(file) => {
+            let mut text = String::new();
+            file.take(32).read_to_string(&mut text)?;
+            let jobs = text.trim().parse::<NonZeroU32>()?.get() as usize;
+            width.jobs = jobs;
+            Some(jobs)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let jobs = width.reread();
+    if saved != Some(jobs) {
+        save_step_width(root, jobs)?;
+    }
+    Ok(jobs)
+}
+
+fn save_step_width(root: &Directory, jobs: usize) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(root.path())?;
+    writeln!(file, "{jobs}")?;
+    file.as_file().sync_all()?;
+    file.persist(root.path().join(STEP_WIDTH_FILE))
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
 #[test]
 fn step_width_reads_the_current_host_setting() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -100,6 +143,8 @@ fn step_width_reads_the_current_host_setting() -> Result<()> {
     assert_eq!(width.reread(), 3);
     std::fs::write(&path, "[builder]\nstep_jobs =")?;
     assert_eq!(width.reread(), 3);
+    std::fs::write(&path, "\n  ")?;
+    assert_eq!(width.reread(), 3);
     let mut next_owner = LiveStepWidth {
         path: Some(path.clone()),
         explicit: false,
@@ -110,6 +155,24 @@ fn step_width_reads_the_current_host_setting() -> Result<()> {
     assert_eq!(width.reread(), 3);
     std::fs::write(&path, "[builder]\nstep_jobs = 5\n")?;
     assert_eq!(width.reread(), 5);
+    Ok(())
+}
+
+#[test]
+fn standby_uses_the_ceiling_saved_by_the_active_service() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = Directory::open(dir.path(), false)?;
+    let path = dir.path().join("host.toml");
+    let mut standby = LiveStepWidth {
+        path: Some(path.clone()),
+        explicit: true,
+        jobs: 8,
+    };
+    save_step_width(&root, 3)?;
+    std::fs::write(&path, "")?;
+    assert_eq!(seed_for_build(&root, &mut standby)?, 3);
+    std::fs::write(&path, "[builder]\n")?;
+    assert_eq!(seed_for_build(&root, &mut standby)?, 8);
     Ok(())
 }
 
@@ -142,7 +205,7 @@ impl Backend for Native {
         // A previous owner can still be draining. Its admission marker
         // commits the ID, so never repeat the checkout or any of its steps.
         if !self.root.live.path().join(id).try_exists()? {
-            let seed = width.reread();
+            let seed = seed_for_build(&self.root.root, &mut width)?;
             let (mut owner, _, mut output) = start(
                 &self.program,
                 self.root.root.path(),
@@ -159,6 +222,9 @@ impl Backend for Native {
             width.jobs = serde_json::from_str::<NonZeroU32>(&line)
                 .context("invalid owner step ceiling")?
                 .get() as usize;
+            if width.jobs != seed {
+                save_step_width(&self.root.root, width.jobs)?;
+            }
         }
         inspect(&self.root, id, Inspect::Hub)
     }
