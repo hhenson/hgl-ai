@@ -741,6 +741,15 @@ async fn an_entry_for_another_task_is_a_conflict_not_our_place() {
     }
 }
 
+async fn legacy_alert(p: &Player) {
+    revise(p, "coordinator", "doc.coordinator.pool", |d| {
+        let routing = &mut d["row"]["routing"];
+        let order = routing.as_object_mut().unwrap().remove("alert").unwrap();
+        routing["review"] = order;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_request_the_lander_refuses_at_once_goes_to_the_controller() {
     let (mut p, unit, ctx, m) = issue_12().await;
@@ -755,8 +764,13 @@ async fn a_request_the_lander_refuses_at_once_goes_to_the_controller() {
     assert_eq!((asked(&p).len(), said.len()), (1, 1));
     let why = said[0].body["reason"].as_str().unwrap();
     assert!(why.contains("settle the push first"), "{why}");
+    legacy_alert(&p).await;
     give(&ctx, &m).await;
     assert_eq!((asked(&p).len(), decisions(&p, "escalate").len()), (1, 1));
+    assert_eq!(
+        standing(&ctx).await["routing"]["alert"]["id"],
+        said[0].env.id
+    );
     assert!(answering.findings().is_empty());
     keeps_contracts(&mut p, &unit);
 }
@@ -1109,6 +1123,7 @@ async fn an_operator_can_repeat_a_cleared_review_after_the_lander_disagrees() {
     assert!(refusal(take(&unrelated).await).contains("no review request stands"));
 
     give(&ctx, &re(&p, stands(43, MAIN, "fails"))).await;
+    legacy_rejection(&p).await;
     assert!(decisions(&p, "escalate").iter().any(|m| {
         m.body["reason"]
             .as_str()
@@ -1646,7 +1661,7 @@ async fn join_at_ready_keeps_the_review_and_sends_late_findings_back_once() {
     give(&ctx, &re(&p, stands(41, MAIN, "missing"))).await;
     let row = standing(&ctx).await;
     assert_eq!(row["routing"]["land"]["denied_at"], 0);
-    assert!(row["routing"]["land"]["review_rejection"].is_null());
+    assert!(row["routing"]["land"]["confirmed_rejection"].is_null());
     assert!(decisions(&p, "escalate").is_empty());
     upgrade(&p, 45);
     let mut finding = receipt(&asks(&p)[0], 46, NEON, "findings");
@@ -1717,16 +1732,65 @@ async fn a_staffed_task_waits_for_state_to_fold_the_removal_of_urgent() {
     keeps_contracts(&mut p, &unit);
 }
 
+// Before missing and failed receipts were distinguished both saved this marker.
+async fn legacy_rejection(p: &Player) {
+    revise(p, "coordinator", "doc.coordinator.pool", |d| {
+        let land = &mut d["row"]["routing"]["land"];
+        assert_eq!(land["missing"], 43);
+        land.as_object_mut().unwrap().remove("confirmed_rejection");
+        land["review_rejection"] = json!({"seq":43,"origin":land["origins"]["missing"]});
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_plain_missing_receipt_cannot_authorize_an_operator_repeat() {
     let (p, _, ctx, _a) = queued(|_| ()).await;
-    give(&ctx, &re(&p, stands(43, MAIN, "missing"))).await;
+    let missing = re(&p, stands(43, MAIN, "missing"));
+    give(&ctx, &missing).await;
     let land = standing(&ctx).await["routing"]["land"].clone();
     assert_eq!(land["denied_at"], 43);
-    assert!(land["review_rejection"].is_null());
+    assert!(land["confirmed_rejection"].is_null());
+    legacy_rejection(&p).await;
+    give(&ctx, &missing).await;
     let step = super::ask_again::step("missing-only", |_| ());
     let why = crate::step::refusal(super::ask_again::take(&lands(), &ctx, &step).await);
     assert!(why.contains("no review request stands"), "{why}");
+}
+
+#[tokio::test]
+async fn a_waiver_after_a_console_refusal_starts_one_first_ask() {
+    for (failure, kind, need) in [
+        ("review", "BLOCKED", "reviewed"),
+        ("blocked", "CONFLICT", "merges"),
+    ] {
+        let (mut p, unit, ctx, m) = setup_route(14, true, false).await;
+        let _a = p.answer_requests(&unit).await;
+        give(&ctx, &m).await;
+        let no = names(refusal(42, failure, kind, false), "console-ask");
+        give(&ctx, &no).await;
+        assert!(standing(&ctx).await["routing"]["land"].is_null());
+        assert!(asked(&p).is_empty());
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["flow"] = json!([{"id":"quick","steps":{"join":{"needs":[need]}}}]);
+            waive_join(r, need);
+        })
+        .await;
+        let edit = changed(43);
+        for event in [&edit, &no, &edit] {
+            give(&ctx, event).await;
+            assert_eq!(asked(&p).len(), 1, "{need}");
+            let row = standing(&ctx).await;
+            assert_eq!(row["routing"]["land"]["prior"], "console-ask");
+        }
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+fn waive_join(r: &mut Value, need: &str) {
+    r["waivers"] = json!({"once":{"repo":"demo","issue":12,"head":HEAD,
+        "proof":need,"until":"20991230T120000Z",
+        "set":{"rev":42,"at":"20261220T090000Z","by":"operator","reason":"urgent"}}});
 }
 
 #[tokio::test]
@@ -1739,12 +1803,7 @@ async fn removing_the_blocking_proof_renews_a_refused_ask_only_once() {
         queue(&p, None).await;
         give(&ctx, &re(&p, refusal(42, failure, kind, false))).await;
         assert_eq!(asked(&p).len(), 1);
-        revise(&p, "rules", "doc.rules.rules", |r| {
-            r["waivers"] = json!({"once":{"repo":"demo","issue":12,"head":HEAD,
-                "proof":need,"until":"20991230T120000Z",
-                "set":{"rev":42,"at":"20261220T090000Z","by":"operator","reason":"urgent"}}});
-        })
-        .await;
+        revise(&p, "rules", "doc.rules.rules", |r| waive_join(r, need)).await;
         give(&ctx, &changed(43)).await;
         assert_eq!(asked(&p).len(), 2, "{need}");
         give(&ctx, &re(&p, refusal(44, failure, kind, false))).await;

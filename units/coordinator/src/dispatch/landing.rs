@@ -68,6 +68,9 @@ pub(super) struct Land {
     // The latest review judgment rejected the evidence, even if a later
     // queue status did not judge review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed_rejection: Option<At>,
+    // Older rows also set this for a missing receipt. Check the answer once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     review_rejection: Option<At>,
     // Families that wrote the change, by the lander's chain of turns.
     wrote: BTreeSet<String>,
@@ -291,7 +294,7 @@ impl Land {
     fn rejected_review(&self) -> Option<At> {
         match &self.state {
             // A carry cutoff alone does not prove the lander rejected a review.
-            Standing::Queued if self.status.1.is_none() => self.review_rejection,
+            Standing::Queued if self.status.1.is_none() => self.confirmed_rejection,
             Standing::Refused(r) if r.failure == "review" => Some(r.at()),
             _ => None,
         }
@@ -321,8 +324,38 @@ impl Land {
         }
     }
 
+    async fn rejected_at(&self, hub: &dyn Hub, said: &Refusals, at: At) -> Result<bool> {
+        let entry = self.entry.as_ref().unwrap_or(&self.request);
+        let rejects =
+            |a: &Said| matches!(a.what, What::Status(Review::Failed | Review::Wrote(_), _));
+        if let Some(a) = said.heard(entry)
+            && a.pr == self.pr
+            && a.head.as_ref() == Some(&self.head)
+            && a.at().same_place(&at)
+        {
+            return Ok(rejects(a));
+        }
+        // A later unjudged status can have displaced the original answer.
+        let origin = Origin::of_place(hub, &ANSWERS, at.seq, |m| {
+            self.word(m).is_some_and(|w| {
+                self.names(w.request())
+                    && match w {
+                        Word::Status(a) => rejects(&a),
+                        Word::Refused(r) => r.retry && r.failure == "review",
+                    }
+            })
+        })
+        .await?;
+        Ok(origin != Origin::GONE && at.same_place(&At::of(at.seq, Some(origin))))
+    }
+
     /// Find the EVT of each place that an earlier version saved without it.
     async fn date(&mut self, hub: &dyn Hub, said: &Refusals, history: &History) -> Result<()> {
+        if let Some(at) = self.review_rejection.take()
+            && self.rejected_at(hub, said, at).await?
+        {
+            self.confirmed_rejection = Some(at);
+        }
         if self.origins.visit.is_none() {
             self.origins.visit = history.ready_origin(hub, &self.head, self.visit).await?;
         }
@@ -484,7 +517,7 @@ impl Land {
                 if matches!(review, Review::Unjudged)
                     || (self.parallel_review && matches!(review, Review::Missing))
                 {
-                    self.review_rejection = self.rejected_review();
+                    self.confirmed_rejection = self.rejected_review();
                 }
                 self.status = (a.seq, None);
                 self.origins.status = a.origin;
@@ -492,7 +525,7 @@ impl Land {
                 match review {
                     Review::Holds => {
                         (self.denied_at, self.origins.denied) = (0, None);
-                        self.review_rejection = None;
+                        self.confirmed_rejection = None;
                     }
                     // It says nothing new of the review.
                     Review::Unjudged => (),
@@ -500,13 +533,13 @@ impl Land {
                     // Another review mends no broken chain.
                     Review::Breaks(at) => {
                         self.status.1 = Some(at.clone());
-                        self.review_rejection = None;
+                        self.confirmed_rejection = None;
                     }
                     Review::Missing | Review::Failed | Review::Wrote(_) => {
                         self.deny(a.at());
                         // Missing ends tentative carry. Only a failed receipt or
                         // an identified writer authorizes repeating a cleared order.
-                        self.review_rejection =
+                        self.confirmed_rejection =
                             (!matches!(review, Review::Missing)).then(|| a.at());
                         self.missing = Some(a.seq);
                         self.origins.missing = a.origin;
@@ -564,7 +597,7 @@ impl Land {
         // An older one says nothing against the newest status.
         if r.failure == "review" && self.news(r.at()) {
             self.deny(r.at());
-            self.review_rejection = Some(r.at());
+            self.confirmed_rejection = Some(r.at());
             self.status.0 = r.seq;
             self.origins.status = r.origin;
         }
@@ -1222,6 +1255,7 @@ impl Handling<'_> {
                 .filter(|l| matches!(l.state, Standing::Refused(_)))
                 .map(|l| l.entry.clone().unwrap_or_else(|| l.request.clone())),
             denied_at: same.map_or(0, |l| l.denied_at),
+            confirmed_rejection: None,
             review_rejection: None,
             wrote: same.map_or_else(BTreeSet::new, |l| l.wrote.clone()),
             status: (0, None),
@@ -1282,6 +1316,13 @@ impl Handling<'_> {
             && entry.as_ref().is_none_or(|e| e.request == last.request)
         {
             let mut found = self.begin(hub, &j.row, (from, rev), ask, None).await?;
+            // This external entry predates our first decision. Its refusal
+            // proves that the blocking requirement applied then. Only the
+            // replacement should inherit today's omissions and waivers.
+            found.parallel_review = false;
+            found.without_merges = false;
+            found.without_hold = false;
+            found.without_findings = false;
             found.end(last);
             // The operator's word renews it at once.
             found.wanted = found.asked.take();
@@ -1554,7 +1595,7 @@ impl Land {
             self.status = (0, None);
             self.origins.status = None;
             self.missing = None;
-            self.review_rejection = None;
+            self.confirmed_rejection = None;
             self.unsigned = None;
         }
         self.state = Standing::Queued;

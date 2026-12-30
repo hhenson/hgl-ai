@@ -2001,14 +2001,23 @@ impl Handling<'_> {
         {
             let intent = Intent::escalate(ask.change, &rules, why.into(), tuning.escalation_bytes);
             let told = j.row.routing.unrun_told(now);
-            let saved = j.row.routing.alert.as_ref().filter(|order| {
+            let matches_alert = |order: &Order| {
                 if !now.holds(order.visit()) {
                     return false;
                 }
                 let mut want = intent.clone();
                 want.recipient = order.intent.recipient.clone();
                 order.matches(&want, None)
-            });
+            };
+            // Older rows kept landing alerts in the review slot. The
+            // decision may already be out while its note is still due.
+            if j.row.routing.alert.is_none()
+                && j.row.routing.review.as_ref().is_some_and(matches_alert)
+            {
+                j.row.routing.alert = j.row.routing.review.take().map(Box::new);
+                rev = j.save(hub, Some(rev)).await?;
+            }
+            let saved = j.row.routing.alert.as_deref().filter(|o| matches_alert(o));
             let due = match saved {
                 _ if told != Some(true) => true,
                 Some(order) if order.intent.recipient == intent.recipient => true,

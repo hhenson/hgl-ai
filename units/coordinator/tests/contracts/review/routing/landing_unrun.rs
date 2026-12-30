@@ -165,6 +165,7 @@ async fn an_unsent_controller_note_is_recovered_after_a_rules_edit() {
     assert_eq!(dispatch.handle(&ctx, &no).await, Handled::Done);
     let decision = decisions(&p, "escalate").pop().unwrap();
     assert!(all(&p, "note.escalate").is_empty());
+    legacy_alert(&p).await;
 
     let revised = longer_wait(&p, 49).await;
     for _ in 0..2 {
@@ -188,6 +189,7 @@ async fn an_unpublished_alert_goes_to_the_new_controller() {
     assert!(matches!(lands().handle(&ctx, &no).await, Handled::Stuck(_)));
     assert!(told(&p).is_empty());
     assert!(all(&p, "note.escalate").is_empty());
+    legacy_alert(&p).await;
 
     revise(&p, "rules", "doc.rules.rules", |r| {
         change_controllers(r, "renamed");
