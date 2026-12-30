@@ -371,6 +371,7 @@ impl Worker {
         let check_omissions = recipe.as_ref().is_some_and(|r| !r.left_out.is_empty());
         let mut packages = Value::Null;
         let mut merged = None;
+        let compiling = b["compile_only"].is_object();
         let kept = crate::lane::compile::kept_repository(b);
         let mut release_cut = (kept && base == Some(head)).then_some(false);
         if let Some(base) = base.filter(|base| *base != head)
@@ -387,7 +388,7 @@ impl Worker {
             // A conflict, a bad candidate or a missing object belongs to
             // checkout. Keep routing by the known base and platform.
             match tokio::task::spawn_blocking(move || {
-                lane.gate_metadata(&src, &base, &head, &name, kept)
+                lane.gate_metadata(&src, &base, &head, &name, kept, compiling)
             })
             .await?
             {

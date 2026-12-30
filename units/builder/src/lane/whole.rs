@@ -541,6 +541,17 @@ run = 'true'
     }
 
     #[test]
+    fn a_typed_error_in_tests_toml_keeps_its_place_when_compile_is_ignored() {
+        let text = "repo = 'demo'\n[[step]]\nname = 'test'\ncompile = ['unknown']\nrun = 47283\n";
+        let error = format!("{:?}", tests_of(text).unwrap_err());
+        assert!(
+            error.starts_with("tests.toml: TOML parse error at line 5, column "),
+            "{error}"
+        );
+        assert!(!error.contains("47283"), "{error}");
+    }
+
+    #[test]
     fn a_name_in_both_files_is_an_error_of_the_recipe() {
         let [build, tests] = [BUILD, TESTS].map(|text| Recipe::parse(text).unwrap());
         assert_eq!(distinct(&build, &tests), Ok(()));

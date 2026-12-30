@@ -1,0 +1,6 @@
+{
+  "name": "compile-tests",
+  "run": "set -e\ncargo test --locked --no-run --message-format=json",
+  "parser": "cargo",
+  "compile": "suites"
+}

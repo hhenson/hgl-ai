@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "step.v2: `step.v1` with one more trigger in `on`, `train` (hgl-ai#6210); each other property is that of `step.v1`, by reference, and it takes each step that `step.v1` takes. v2's `Step` (crates/build-client/src/recipe.rs), one `[[step]]` of `recipe.toml` or of `tests.toml`, read as JSON. A part of a file: an example is the value. Each pattern is v2's check. A reader keeps the rest of v2's check of a step (`Recipe::validate`), which these words cannot say: a nonempty `on` and `paths`, paths and `cwd` that stay inside the checkout, `needs` that name an earlier step, `cxx_cache` with a declared source, and memory limits that fit. Added: `arch`, `target`, `package`, `sockets`, `terminal`.",
+  "description": "step.v2: `step.v1` with one more trigger in `on`, `train` (hgl-ai#6210); each other property is that of `step.v1`, by reference, and it takes each step that `step.v1` takes. v2's `Step` (crates/build-client/src/recipe.rs), one `[[step]]` of `recipe.toml` or of `tests.toml`, read as JSON. A part of a file: an example is the value. Each pattern is v2's check. A reader keeps the rest of v2's check of a step (`Recipe::validate`), which these words cannot say: a nonempty `on` and `paths`, paths and `cwd` that stay inside the checkout, `needs` that name an earlier step, `cxx_cache` with a declared source, and memory limits that fit. Added: `arch`, `target`, `package`, `sockets`, `terminal`, `compile`.",
   "type": "object",
   "properties": {
     "name": {"$ref": "step.v1.schema.json#/properties/name"},
@@ -25,6 +25,7 @@
     "macos_debug": {"$ref": "step.v1.schema.json#/properties/macos_debug"},
     "time": {"$ref": "step.v1.schema.json#/properties/time"},
     "parser": {"$ref": "step.v1.schema.json#/properties/parser"},
+    "compile": {"$ref": "step.v1.schema.json#/properties/compile"},
     "needs": {"$ref": "step.v1.schema.json#/properties/needs"},
     "artifacts": {"$ref": "step.v1.schema.json#/properties/artifacts"},
     "patterns": {"$ref": "step.v1.schema.json#/properties/patterns"},

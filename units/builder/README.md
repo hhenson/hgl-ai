@@ -9,13 +9,15 @@ and the requested `quick_steps` from the landed recipe. It packs the
 test programs without handing them to the tester. A pass carries
 `proof: compiled` for the merged tree and base. It gives no test verdict.
 
-Compile-only planning recognizes Cargo builds, test compilation with
-`--no-run`, and reviewed `sh pack.sh` scripts. The Cargo parser collects
-the programs from JSON compiler messages. Quick steps and prerequisites
-must also be recognized build commands, including the repository's format
-and Clippy checks. Review a new wrapper or command in `src/lane/compile.rs`
-before using it in a gate. Packing checks the release plan against the
-compiled suites. Reuse checks the original file inventory again.
+In the activated recipe, `compile = "build"` selects a producer and
+`compile = "suites"` selects a test program producer. A step marked
+`compile = "check"` runs when requested or needed. These steps can use
+multiline scripts. Quick steps and prerequisites need a `compile` role or
+a recognized command. Steps without the key use the existing command
+rules for Cargo builds, test compilation with `--no-run`, reviewed
+`sh pack.sh` scripts and checks. The Cargo parser collects programs from
+JSON compiler messages. Packing checks the release plan against the compiled
+suites. Reuse checks the original file inventory again.
 
 With `compile_only.keep`, the stack generation and UTC deadline are
 recorded from acceptance. The pass and its charge for the producer's

@@ -458,6 +458,31 @@ pub struct CxxCache {
     pub direct: bool,
 }
 
+/// The role of an activated step in a compile-only build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompileKind {
+    Check,
+    Build,
+    Suites,
+    /// A value rejected by build recipe validation.
+    #[serde(skip)]
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for CompileKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Defer validation until the reader knows whether compile is relevant.
+        let value = toml::Value::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            Some("check") => Self::Check,
+            Some("build") => Self::Build,
+            Some("suites") => Self::Suites,
+            _ => Self::Invalid,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -468,6 +493,8 @@ pub struct Step {
     pub package: Option<String>,
     pub name: String,
     pub run: Run,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile: Option<CompileKind>,
     #[serde(default = "dot")]
     pub cwd: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -709,11 +736,29 @@ impl Recipe {
         Ok(r)
     }
 
+    #[cfg(unix)]
+    fn without_compile(text: &str) -> Result<Self, RecipeError> {
+        let mut recipe: Self =
+            toml::from_str(text).map_err(|e| RecipeError::Parse(e.to_string()))?;
+        for step in &mut recipe.steps {
+            step.compile = None;
+        }
+        Ok(recipe)
+    }
+
+    /// Compile-ahead only uses roles from the activated recipe.
+    #[cfg(unix)]
+    pub(crate) fn compile_candidate(text: &str) -> Result<Self, RecipeError> {
+        let recipe = Self::without_compile(text)?;
+        recipe.validate()?;
+        Ok(recipe)
+    }
+
     /// Resource needs are resolved by the tester. They introduce no edges
     /// in the builder's joint plan and stay intact in the packed file.
     #[cfg(unix)]
     pub(crate) fn test_plan(text: &str) -> Result<Self, RecipeError> {
-        let mut plan: Self = toml::from_str(text).map_err(|e| RecipeError::Parse(e.to_string()))?;
+        let mut plan = Self::without_compile(text)?;
         for step in &mut plan.steps {
             let mut names = BTreeSet::new();
             for need in step
@@ -900,6 +945,9 @@ impl Recipe {
         }
         for s in &self.steps {
             let at = |m: &str| RecipeError::Invalid(format!("step {:?}: {m}", s.name));
+            if s.compile == Some(CompileKind::Invalid) {
+                return Err(at("compile must be check, build or suites"));
+            }
             if s.arch
                 .as_ref()
                 .is_some_and(|a| a.iter().any(|v| !arch_ok(v)))
@@ -1124,6 +1172,24 @@ time = "40m"
             .plan(Platform::Linux, Some(&["new-step".into()]))
             .unwrap_err();
         assert_eq!(err, RecipeError::MissingStep("new-step".into()));
+    }
+
+    #[test]
+    fn rejects_invalid_compile_roles() {
+        for compile in [r#""""#, r#"["suites"]"#, r#""unknown""#] {
+            let text =
+                format!("repo='demo'\n[[step]]\nname='build'\nrun='true'\ncompile={compile}\n");
+            let error = Recipe::parse(&text).unwrap_err();
+            assert!(error.to_string().contains("compile"), "{error}");
+            #[cfg(unix)]
+            {
+                assert_eq!(
+                    Recipe::compile_candidate(&text).unwrap().steps[0].compile,
+                    None
+                );
+                assert_eq!(Recipe::test_plan(&text).unwrap().steps[0].compile, None);
+            }
+        }
     }
 
     #[test]
