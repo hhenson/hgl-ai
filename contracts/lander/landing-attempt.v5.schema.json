@@ -36,6 +36,14 @@
           "minimum": 1,
           "description": "Exact revision of doc_rules.rules, shared by every member and bound at this revision in evidence.hub."
         },
+        "hold_labels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "The lander's hold_labels at the final decision. Give a nonempty list with no blank entries when a member's no-hold has a proof."
+        },
         "members": {
           "type": "array",
           "items": {

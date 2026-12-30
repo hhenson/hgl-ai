@@ -326,12 +326,18 @@ Forge review or thread snapshot of the current visit at the exact PR and
 head. The receiver checks the bound `evt.forge.review` place for a valid
 Forge event with `blocking: 0` and uses the bound PR and review inputs
 to rule out a superseding snapshot or a move to another visit.
-For `no-hold`, both readers use the same protected lander `hold_labels`
-configuration. Check the current PR labels from the bound Forge risk
-record and locked Forge facts against those labels, trimming whitespace
-and ignoring ASCII case. Check the destination for an active repository
-freeze in the bound rules document at the final decision. Refuse when
-either check fails or its inputs cannot be verified.
+For a `no-hold` proof, the receiver takes the lander's final
+`hold_labels` list from the mark. Refuse an absent or empty list, or a
+blank entry. Check the current PR labels from the bound Forge risk record
+and locked Forge facts against that list, trimming whitespace and ignoring
+ASCII case. Check the destination for an active repository freeze in the
+bound rules document at the final decision. Read the bound owner thread
+set and refuse an open question on the PR, its task or any issue it
+closes, using the bound risk record for those identities. Check their
+current labels against the destination's `owner_question_labels` in the
+landing settings identified by `evidence.settings`. The default is
+`["needs-owner"]`. An empty list disables only the question label check.
+Refuse when any check fails or its inputs cannot be verified.
 For `tested`, verify the repository gate as in v2 or the complete
 unit/platform gate as in v4, covering the exact train and tree. Cite
 the places of the build and release verdicts and bind their supporting

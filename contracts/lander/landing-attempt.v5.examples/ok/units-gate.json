@@ -5,6 +5,7 @@
   "land": {
     "repo": "demo",
     "by": "rules",
+    "hold_labels": ["hold", "freeze"],
     "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "tip": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
     "tree": "ffffffffffffffffffffffffffffffffffffffff",
