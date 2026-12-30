@@ -116,7 +116,10 @@ impl Record {
         let review = Self::landed_review(&self.ask, &self.review)?;
         let platforms = &self.unit.platforms;
         ensure!(
-            !platforms.is_empty()
+            (!platforms.is_empty()
+                || self.train.as_ref().is_some_and(
+                    |s| !s.attempt.needs_gate() && self.unit.unit == crate::plan::REPOSITORY
+                ))
                 && platforms
                     .iter()
                     .collect::<std::collections::BTreeSet<_>>()

@@ -10,8 +10,12 @@ fn dispatch(single: bool) -> Result<Kept> {
     } else {
         include_str!("../../../../../contracts/lander/landing-attempt.v4.examples/ok/units.json")
     };
+    from_mark(mark)
+}
+
+fn from_mark(mark: &str) -> Result<Kept> {
     let train = attempt::Train::read(serde_json::from_str(mark)?)?;
-    let passes = train.land.gate.as_ref().unwrap();
+    let passes = train.land.gate.as_deref().unwrap_or_default();
     let mut kept = Kept::empty("demo")?;
     let mut prefix = Vec::new();
     for (base, m) in train.steps() {
@@ -19,7 +23,8 @@ fn dispatch(single: bool) -> Result<Kept> {
             "../../../../../contracts/lander/req.lander.land.v1.examples/ok/coordinator-task.json"
         ))?;
         req["env"]["id"] = json!(format!("ask-{}", m.pr));
-        req["env"]["about"] = json!({"repo":"demo","pr":m.pr,"head":m.head,"issue":7});
+        req["env"]["about"] =
+            json!({"repo":"demo","pr":m.pr,"head":m.head,"issue":m.issue.unwrap_or(7)});
         let msg = Message::decode(&serde_json::to_vec(&req)?, Place::new("REQ", m.pr))
             .map_err(anyhow::Error::msg)?;
         kept.queue.apply(&msg, Time::UNIX_EPOCH)?;
@@ -44,35 +49,39 @@ fn dispatch(single: bool) -> Result<Kept> {
                 .map(|p| p.platform.clone())
                 .collect(),
         };
-        kept.train.push(Admission {
-            request: ask.request.clone(),
-            visit: m.visit.clone(),
-            after: 10,
-            moved: None,
-            staged: staged.clone(),
-            overlaps: vec![],
-            targets: vec![target.clone()],
-            recipe_wait: None,
-        });
+        if train.needs_gate() {
+            kept.train.push(Admission {
+                request: ask.request.clone(),
+                visit: m.visit.clone(),
+                after: 10,
+                moved: None,
+                staged: staged.clone(),
+                overlaps: vec![],
+                targets: vec![target.clone()],
+                recipe_wait: None,
+            });
+        }
         prefix.push(Reviewed {
             ask,
             staged,
-            unit: Some(target),
+            unit: train.needs_gate().then_some(target),
             read: None,
             review: Judgement {
-                judged: None,
-                revision: Some(31),
+                judged: m.audit()?,
+                revision: train.land.rules_rev.or(Some(31)),
                 outcome: Outcome::Waived { tier: 1 },
             },
         });
     }
-    kept.train_gate = Some(TrainGate {
-        members: kept.train.clone(),
-        platforms: vec![],
-        search: None,
-        restart: None,
-    });
-    kept.train_place = true;
+    if train.needs_gate() {
+        kept.train_gate = Some(TrainGate {
+            members: kept.train.clone(),
+            platforms: vec![],
+            search: None,
+            restart: None,
+        });
+        kept.train_place = true;
+    }
     let proofs = passes
         .iter()
         .enumerate()
@@ -98,7 +107,10 @@ fn dispatch(single: bool) -> Result<Kept> {
     kept.attempt = Some(Record {
         ask: kept.queue.begin(&last.ask)?,
         staged: last.staged,
-        unit: last.unit.unwrap(),
+        unit: last.unit.unwrap_or_else(|| GateUnit {
+            unit: crate::plan::REPOSITORY.into(),
+            platforms: vec![],
+        }),
         review: last.review,
         read: None,
         state: State::Landed,
@@ -178,6 +190,38 @@ async fn takeover_replays_the_original_units_suffix_and_receipt_after_each_event
         let key = publication_key("demo", &record.staged.merge)?;
         let receipt = hub.doc_get(&key).await?.unwrap();
         assert_eq!(receipt.value["members"].as_array().unwrap().len(), count);
+    }
+    Ok(())
+}
+
+#[test]
+fn flow_restart_keeps_tasks_and_exceptions_with_or_without_a_gate() -> Result<()> {
+    for mark in [
+        include_str!(
+            "../../../../../contracts/lander/landing-attempt.v5.examples/ok/units-gate.json"
+        ),
+        include_str!(
+            "../../../../../contracts/lander/landing-attempt.v5.examples/ok/train-tested-waiver.json"
+        ),
+        include_str!(
+            "../../../../../contracts/lander/landing-attempt.v5.examples/ok/flow-with-waiver.json"
+        ),
+    ] {
+        let mut raw = from_mark(mark)?.value()?;
+        let kept = Journal::restore("demo", &raw)?;
+        assert_eq!(kept.value()?, raw);
+        let record = kept.attempt.unwrap();
+        let train = &record.train.as_ref().unwrap().attempt;
+        let events = record.events()?;
+        if events.len() == 2 {
+            assert_eq!(events[0].body["train_remaining"]["members"][0]["issue"], 13);
+        }
+        for (event, member) in events.iter().zip(&train.land.members) {
+            assert_eq!(event.body["judged"], member.audit()?.unwrap());
+        }
+        raw["attempt"]["review"]["judged"]["exceptions"] =
+            json!([{"proof":"signed","kind":"omitted"}]);
+        assert!(Journal::restore("demo", &raw).is_err());
     }
     Ok(())
 }

@@ -152,7 +152,7 @@ impl Remotes {
     /// did not make it. v2's lander commits by the same address, so a mark on the forge has
     /// to state the attempt as well. The pull request that Forge names the merge for can be
     /// another one, whose head it brought.
-    pub(crate) async fn made(&self, merge: &str) -> Result<Vec<Made>> {
+    pub(crate) async fn made(&self, repo: &str, merge: &str) -> Result<Vec<Made>> {
         ensure!(full_head(merge), "invalid merge commit");
         let args = ["show", "-s", "--format=%ce", merge];
         let by = self.ws.run_checked(&args, None, None).await?;
@@ -188,6 +188,7 @@ impl Remotes {
                 }
                 Mark::Train(train) => {
                     if let Some((_, member)) = train.steps().find(|(_, m)| m.merge == merge) {
+                        train.check_repo(repo)?;
                         let main = self.required_main().await?;
                         self.verify_train(&train, &main).await?;
                         lands.push(Made {

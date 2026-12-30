@@ -1843,6 +1843,7 @@ impl Sorter<'_> {
         (primary, train): (&str, &attempt::Train),
     ) -> Result<Option<Landed>> {
         let (repo, r) = (self.repo, self.r);
+        train.check_repo(repo)?;
         let tip = &train.land.tip;
         let exact = attempt["nonce"] == train.nonce || attempt["staged"]["merge"] == *tip;
         let missed = asides.iter().any(|a| {
@@ -1938,6 +1939,8 @@ impl Sorter<'_> {
                 request = row["request"].as_str().map(str::to_owned);
             } else if let Some(event) = &prior[i] {
                 ask.issue = event.env.about.as_ref().and_then(|a| a.issue);
+            } else if let Some(task) = member.issue {
+                ask.issue = (task != pr).then_some(task);
             } else {
                 // Never take the current queue's task or request. Even the
                 // same head may have returned in another task lifetime.
@@ -1960,6 +1963,10 @@ impl Sorter<'_> {
                     .with_context(|| format!("unproved task for train member #{pr}"))?;
                 ask.issue = (task != pr).then_some(task);
             }
+            ensure!(
+                member.issue.is_none_or(|task| task == ask.task()),
+                "different task for train member #{pr}"
+            );
             entries.push((ask, request));
         }
 
@@ -1993,6 +2000,9 @@ impl Sorter<'_> {
             } else {
                 let units = match &deployed {
                     Some(units) => json!(units),
+                    None if !train.needs_gate() => {
+                        json!(follow::touched(ws, r.file, repo, (base, merge)).await?)
+                    }
                     None if merge == tip => {
                         json!(follow::touched(ws, r.file, repo, (&train.land.base, tip)).await?)
                     }
@@ -2000,6 +2010,13 @@ impl Sorter<'_> {
                 };
                 json!({"merge":moved,"units":units,"mark":"rules"})
             };
+            if let Some(audit) = member.audit()? {
+                if events.is_some() || prior[i].is_some() {
+                    ensure!(body["judged"] == audit, "conflicting flow decision {id}");
+                } else {
+                    body["judged"] = audit;
+                }
+            }
             if let Some(units) = deployed {
                 ensure!(
                     body["units"] == json!(units),
