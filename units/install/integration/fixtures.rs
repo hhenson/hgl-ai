@@ -132,7 +132,7 @@ async fn isolated_jetstream() -> Result<()> {
         )
         .await;
     assert!(matches!(denied,Err(HubError::Denied{ref subject,..}) if subject=="req.lander.land"));
-    // The console's key reads, and asks for nothing that the contracts let it ask.
+    // The key held by the hub's login can read and cannot send requests.
     let key = Credential::load("console", &paths.root.join("credentials/console.cred"))?;
     let console = NatsHub::connect_with(hub.url(), &key, clock.clone()).await?;
     assert!(console.doc_get("doc.state.check").await?.is_none());
@@ -1455,9 +1455,9 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
 }
 
 /// hgl-ai#3931: the console's key moves to a login of its own while the services run. It
-/// asks nothing there either, until `ASK_NOTHING` lets it.
+/// may send the requests granted by the contracts once it moves.
 #[tokio::test]
-async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Result<()> {
+async fn the_consoles_key_can_ask_from_its_own_login() -> Result<()> {
     use crate::console::{self, Files, Handover};
     let (dir, p, paths, server) = setup()?;
     let manager = FixtureManager::new(&dir, server, &p);
@@ -1577,7 +1577,7 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
     let connects = &raw.statistics().connects;
     assert_eq!(connects.load(std::sync::atomic::Ordering::Relaxed), 1);
 
-    // The earlier key is nobody's now. The new one reads, and asks nothing.
+    // The earlier key is retired. The new one can send the contracted requests.
     assert!(connect(&earlier).await.is_err());
     let layout = hub::contracts()?;
     let console = "console".to_owned();
@@ -1586,10 +1586,12 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
     assert!(asks.iter().any(|r| r.name == "req.owner.answer"));
     for request in asks {
         let answer = ask(&given, &request.name.replace('*', "rules")).await?;
-        assert!(denied(&answer), "{}: {answer:?}", request.name);
+        assert!(answer.is_ok(), "{}: {answer:?}", request.name);
     }
 
-    // No other line of the hub's file is another one, but its name.
+    assert!(denied(&ask(&given, "req.lander.land").await?));
+
+    // Only the console line and the generated server name change.
     let now = conf()?;
     let others = |conf: &str| -> Vec<String> {
         let lines = conf.lines().skip(1).filter(|l| !l.ends_with("  # console"));
