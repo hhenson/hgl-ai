@@ -88,6 +88,7 @@ pub(super) struct Before {
 }
 
 pub struct Gate<'a> {
+    pub write_v5: bool,
     /// `Err`: why the forge cannot check a landing.
     pub asked: Result<&'a Asked, &'a str>,
     pub events: &'a [Message],
@@ -136,9 +137,11 @@ pub(super) struct Decision {
     bar: bool,
     settings: String,
     questions: Option<Questions>,
-    flow: Flow,
+    pub(super) flow: Flow,
+    pub(super) snapshot: Option<u64>,
+    pub(super) signoff: Option<u64>,
     risk: risk::At,
-    holds: Vec<String>,
+    pub(super) holds: Vec<String>,
     limits: Limits,
 }
 
@@ -169,6 +172,7 @@ async fn assess(
     waived: Option<u8>,
     limits: &Limits,
     above_predecessor: bool,
+    write_v5: bool,
 ) -> Result<(Judgement, PolicyDoc)> {
     let mut policy = PolicyDoc::read(hub, limits).await;
     if above_predecessor {
@@ -177,7 +181,14 @@ async fn assess(
     let rules = policy.map_err(anyhow::Error::msg)?;
     rules.rows().map_err(|e| anyhow::anyhow!("{e}"))?;
     let now = hub.clock().now();
-    let flow = Flow::read(&rules.flow, facts.target, &facts.change, limits, now);
+    let flow = Flow::for_push(
+        &rules.flow,
+        facts.target,
+        &facts.change,
+        limits,
+        now,
+        write_v5,
+    );
     let mut review = judged(Ok(&rules), facts, limits);
     if flow.land(2) {
         review = required(Ok(&rules), facts, review, waived, limits)?;
@@ -189,6 +200,14 @@ async fn assess(
     }
     review.judged = flow.judged;
     Ok((review, rules))
+}
+
+pub(super) async fn same_revision(hub: &dyn Hub, revision: Option<u64>) -> Result<()> {
+    ensure!(
+        PolicyDoc::current_revision(hub).await? == revision,
+        "rules changed during gate"
+    );
+    Ok(())
 }
 
 fn require_unfrozen(rules: &PolicyDoc, repo: &str, now: hgl_ai_kit::Time) -> Result<()> {
@@ -204,6 +223,10 @@ fn require_unfrozen(rules: &PolicyDoc, repo: &str, now: hgl_ai_kit::Time) -> Res
 /// revision is read again last before the push, so a label put on until then
 /// stops it.
 fn require_unheld(pr: &[String], holds: &[String]) -> Result<()> {
+    ensure!(
+        !holds.is_empty() && holds.iter().all(|label| !label.trim().is_empty()),
+        "no-hold requires nonempty hold_labels"
+    );
     let held = pr.iter().filter(|label| {
         let label = label.trim();
         holds.iter().any(|h| h.trim().eq_ignore_ascii_case(label))
@@ -239,6 +262,12 @@ impl Decision {
     pub(super) async fn before(&self, hub: &dyn Hub) -> Result<Vec<Before>> {
         let mut before = Vec::new();
         for kind in history::kinds(self.read.is_some(), self.bar) {
+            if self.flow.mark.is_some()
+                && self.passes.is_empty()
+                && (kind.starts_with("evt.builder.") || kind.starts_with("evt.tester."))
+            {
+                continue;
+            }
             before.push(Before {
                 at: hub.stream_state(kind).await?,
                 revision: None,
@@ -258,11 +287,13 @@ impl Decision {
                 event: false,
             });
         }
-        before.push(Before {
-            at: hub.stream_state(&format!("{PREFIX}>")).await?,
-            revision: None,
-            event: false,
-        });
+        if self.flow.mark.is_none() || self.flow.land(7) {
+            before.push(Before {
+                at: hub.stream_state(&format!("{PREFIX}>")).await?,
+                revision: None,
+                event: false,
+            });
+        }
         Ok(before)
     }
 
@@ -305,8 +336,15 @@ impl Decision {
             Outcome::Waived { tier } => Some(tier),
             _ => None,
         };
-        let (current, rules) =
-            assess(hub, facts, waived, &self.limits, self.above_predecessor).await?;
+        let (current, rules) = assess(
+            hub,
+            facts,
+            waived,
+            &self.limits,
+            self.above_predecessor,
+            self.flow.mark.is_some(),
+        )
+        .await?;
         ensure!(
             current == self.review,
             "rules changed during gate ({})",
@@ -344,10 +382,7 @@ impl Decision {
         if let Some(q) = &self.questions {
             q.verify(hub).await?;
         }
-        ensure!(
-            PolicyDoc::current_revision(hub).await? == self.review.revision,
-            "rules changed during gate"
-        );
+        same_revision(hub, self.review.revision).await?;
         self.verify_work(hub).await?;
         // The last hub read before the push (req.forge.refresh-risk.v1, step 6).
         self.risk.verify(hub).await
@@ -362,14 +397,13 @@ impl Decision {
         now: hgl_ai_kit::Time,
         holds: &[String],
     ) -> Result<()> {
-        ensure!(
-            self.flow.until.is_none_or(|end| now < end),
-            "waiver expired during gate"
-        );
+        ensure!(self.flow.live(now), "waiver expired during gate");
         if self.flow.land(7) {
             require_unfrozen(rules, repo, now)?;
         }
-        ensure!(self.holds == holds, "hold labels changed during gate");
+        if self.flow.mark.is_none() || self.flow.land(7) {
+            ensure!(self.holds == holds, "hold labels changed during gate");
+        }
         self.verify_settings(settings)
     }
 
@@ -564,15 +598,18 @@ impl Gate<'_> {
         let rules = policy.as_ref().map_err(String::as_str);
         // On line 1: the coordinator asks for the read itself, and would take
         // another line for a missing review or sign-off.
-        let contract = self.unit == plan::CONTRACTS;
-        let needed = match contract {
-            true => Ok(true),
-            false => Box::pin(read_needed(remote, target, staged, &file, stage)).await,
+        let flow =
+            self.write_v5 && rules.is_ok_and(|doc| crate::flow::applies(&doc.flow, target.repo));
+        let needed = if self.unit == plan::CONTRACTS {
+            Ok(Some(ReadPath::Contract))
+        } else {
+            Box::pin(read_needed(remote, target, staged, &file, stage, flow)).await
         };
         let read = needed.and_then(|needed| {
-            if !needed {
+            let Some(path) = needed else {
                 return Ok(None);
-            }
+            };
+            let contract = matches!(path, ReadPath::Contract);
             // Read the designer from the current rules on every check.
             let designer = policy.as_ref().ok().and_then(PolicyDoc::designer);
             let listed = revocations(&file)?;
@@ -607,16 +644,20 @@ impl Gate<'_> {
             }
         };
         if let (Ok(doc), Some(facts), Some(_)) = (rules, &facts, names) {
-            let flow = Flow::read(
+            let flow = Flow::for_push(
                 &doc.flow,
                 target,
                 &facts.change,
                 &self.limits,
                 hub.clock().now(),
+                self.write_v5,
             );
             st.apply(flow);
         }
-        if st.wait_for_draft(draft, || require_clear_threads(target, &originals)) {
+        let mut snapshot = None;
+        if st.wait_for_draft(draft, || {
+            require_clear_threads(target, &originals).map(|at| snapshot = Some(at))
+        }) {
             return (st, None);
         }
         if let Some((at, labels)) = &risk {
@@ -624,14 +665,29 @@ impl Gate<'_> {
             st.proof(7, require_unheld(&labels.pr.current, &holds));
         }
         let read = st.proof(1, read).flatten();
+        if proof.is_some()
+            && st
+                .flow
+                .as_ref()
+                .is_some_and(|f| f.mark.is_some() && f.land(1))
+        {
+            let clean = async {
+                let commits = remote.ws.commit_messages(&staged.main, &ask.head).await?;
+                crate::closing::check(self.full_repo, ask.task(), &commits)?;
+                crate::hygiene::check(&remote.ws, staged).await?
+            };
+            st.proof(1, clean.await);
+        }
         // Taken below, in the order of the lines. The review needs it here.
+        let flow = st.flow.as_ref().filter(|f| f.mark.is_some());
+        let need_tier = flow.is_none_or(|f| [1, 2, 3].iter().any(|&n| f.land(n) || f.join(n)));
         let tier = match &risk {
-            Some((_, labels)) => Some(
+            Some((_, labels)) if need_tier => Some(
                 remote
                     .landing_tier_snapshot(target, mark, labels, self.settings, self.scope, stage)
                     .await,
             ),
-            None => None,
+            _ => None,
         };
         // Where the tier is unknown, the review is required.
         let waived = match &tier {
@@ -694,13 +750,26 @@ impl Gate<'_> {
             Err(why) => Err(anyhow::anyhow!("holds unread: {why}")),
         };
         st.proof(7, unfrozen);
+        // A shared pass covers the whole tip, even for members omitting tested.
+        // Check deployment eligibility before admission and again at dispatch.
+        // An unsupported member must not poison the rest of the queue.
         let gate = match stage {
+            Stage::Single if !st.needs(5) => Ok((Vec::new(), Vec::new(), Vec::new())),
             Stage::Single => {
                 self.passes(hub, remote, target, staged, &originals, cutoff, &file)
                     .await
             }
             Stage::Member { .. } => match train {
+                work if !st.needs(5) && work.is_none_or(|w| w.passes.is_empty()) => {
+                    Box::pin(ungated_target(remote, staged))
+                        .await
+                        .map(|unit| (vec![unit], Vec::new(), Vec::new()))
+                        .map_err(|e| on(1, format!("cannot record deployment: {e:#}")))
+                }
                 None => Err(on(5, "waiting for the train gate")),
+                Some(work) if work.passes.is_empty() && st.needs(5) => {
+                    Err(on(5, "tested is required again"))
+                }
                 Some(work) => {
                     self.member_passes(remote, target, staged, &file, stage, work)
                         .await
@@ -708,6 +777,10 @@ impl Gate<'_> {
             },
         };
         let gate = st.take(5, gate);
+        if !st.needs(5) && train.is_none() {
+            // Standing only. A v5 write always goes through dispatch_train.
+            st.says(5, "testing not required");
+        }
         let bases = gate.iter().flat_map(|(_, _, bases)| bases.iter().flatten());
         let mains: BTreeSet<_> = bases.map(Base::name).collect();
         if !mains.is_empty() {
@@ -715,12 +788,28 @@ impl Gate<'_> {
             let why = format!("ok: passed on {mains}, and its inputs are the same now");
             st.says(5, &why);
         }
-        let tier = tier
-            .and_then(|tier| st.take(1, tier))
-            .map(|(assessment, text, questions)| {
+        let tier = match tier {
+            Some(Ok((assessment, text, questions))) => {
                 st.proof(7, questions);
-                (assessment, text)
-            });
+                Some((assessment, text))
+            }
+            other if st.flow.as_ref().is_some_and(|f| f.mark.is_some()) => {
+                if let Some((_, labels)) = &risk {
+                    st.proof(7, crate::tier::owner_questions(&file, target.repo, labels));
+                }
+                if let Some(Err(e)) = other {
+                    // A tier needed only to join cannot veto landing singly.
+                    for item in 1..=3 {
+                        st.proof::<()>(item, Err(anyhow::anyhow!("{e}")));
+                    }
+                } else {
+                    st.proof(3, Ok(()));
+                }
+                None
+            }
+            Some(Err(e)) => st.take(1, Err(e)),
+            None => None,
+        };
         let current =
             async { crate::tier::require_current(self.events, self.passed, current_evt().await?) };
         st.take(1, current.await);
@@ -748,7 +837,15 @@ impl Gate<'_> {
         if let Some((_, labels)) = &risk {
             subjects.extend(labels.subjects.iter().cloned());
         }
-        let questions = st.proof(7, require_clear_questions(hub, &subjects).await);
+        let questions = if st
+            .flow
+            .as_ref()
+            .is_some_and(|f| f.mark.is_some() && !f.land(7) && !f.join(7))
+        {
+            None
+        } else {
+            st.proof(7, require_clear_questions(hub, &subjects).await)
+        };
         if risk.is_none() {
             let unread = anyhow::anyhow!("the labels of the pull request are unknown");
             st.take::<()>(7, Err(unread));
@@ -786,6 +883,8 @@ impl Gate<'_> {
         };
         review.judged = flow.judged.clone();
         let decision = Decision {
+            snapshot,
+            signoff: bar.then_some(facts.signed).flatten(),
             flow: flow.clone(),
             review,
             above_predecessor,
@@ -1070,6 +1169,17 @@ impl Gate<'_> {
     }
 }
 
+async fn ungated_target(remote: &Remotes, staged: &Staged) -> Result<GateUnit> {
+    let ws = &remote.ws;
+    let files = crate::evidence::carry::files(ws, &staged.main, &staged.merge, false).await?;
+    let names = super::landed::deployable(ws, &staged.merge, &files).await?;
+    let mut units = super::landed::ungated(ws, &staged.merge, staged.pr, &names).await?;
+    Ok(units.pop().unwrap_or_else(|| GateUnit {
+        unit: plan::REPOSITORY.into(),
+        platforms: Vec::new(),
+    }))
+}
+
 /// The gate's platforms by the protected settings.
 pub(crate) fn platforms(file: &Value, repo: &str, unit: &str) -> Result<Vec<String>> {
     let row = &file["github"]["gate"][repo]["units"][unit];
@@ -1087,21 +1197,31 @@ pub(crate) fn platforms(file: &Value, repo: &str, unit: &str) -> Result<Vec<Stri
     Ok(platforms)
 }
 
-/// Whether the merge touches a path of the owner's `read_paths`, by the settings
-/// of this check.
+enum ReadPath {
+    Contract,
+    Listed,
+}
+
+/// Classify a designer read from the merge and the owner's current read paths.
 async fn read_needed(
     remote: &Remotes,
     target: Target<'_>,
     staged: &Staged,
     file: &Value,
     stage: Stage<'_>,
-) -> Result<bool> {
+    flow: bool,
+) -> Result<Option<ReadPath>> {
     let listed = crate::tier::read_paths(file, target.repo)?;
-    if listed.is_empty() {
-        return Ok(false);
+    if listed.is_empty() && !flow {
+        return Ok(None);
     }
     let paths = remote.landing_paths(target, &staged.merge, stage).await?;
-    Ok(crate::tier::touches(&paths, &listed))
+    // Test planning may have no row for contracts, or a repository
+    // fallback. The designer read follows the actual changed paths.
+    if flow && paths.iter().any(|path| path.starts_with("contracts/")) {
+        return Ok(Some(ReadPath::Contract));
+    }
+    Ok(crate::tier::touches(&paths, &listed).then_some(ReadPath::Listed))
 }
 
 /// Restatements have their own build/run IDs. Re-enveloping a previous
@@ -1189,7 +1309,7 @@ async fn require_clear_questions(hub: &dyn Hub, subjects: &risk::Issues) -> Resu
 // Forge applies v2's blocking_threads rules. Only the latest original
 // review or thread count at this PR and head can establish zero. A PR
 // read's unresolved total does not distinguish blocking threads.
-fn require_clear_threads(target: Target<'_>, originals: &[&Message]) -> Result<()> {
+fn require_clear_threads(target: Target<'_>, originals: &[&Message]) -> Result<u64> {
     for m in originals.iter().rev() {
         let Some(a) = &m.env.about else { continue };
         if m.env.sender != "forge"
@@ -1230,7 +1350,7 @@ fn require_clear_threads(target: Target<'_>, originals: &[&Message]) -> Result<(
             let why = format!("{count} blocking review threads");
             return Err(ends(Status::Fails, "unresolved", "BLOCKED", why));
         }
-        return Ok(());
+        return Ok(m.place.seq);
     }
     anyhow::bail!("missing blocking thread count")
 }
@@ -1309,6 +1429,27 @@ mod tests {
                 "invalid owner thread"
             );
         }
+        Ok(())
+    }
+    #[test]
+    fn an_empty_list_cannot_prove_no_hold() {
+        assert!(require_unheld(&[], &[]).is_err());
+        assert!(require_unheld(&[], &[" ".into()]).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_revision_change_before_the_push_requires_another_judgement() -> Result<()> {
+        let (hub, _) = MemoryHub::scripted();
+        let rules = hub.connect("rules");
+        let lander = hub.connect("lander");
+        let rev = rules
+            .doc_create(PolicyDoc::RULES, serde_json::json!({}))
+            .await?;
+        same_revision(&lander, Some(rev.0)).await?;
+        rules
+            .doc_update(PolicyDoc::RULES, serde_json::json!({"flow":[]}), rev)
+            .await?;
+        assert!(same_revision(&lander, Some(rev.0)).await.is_err());
         Ok(())
     }
 }

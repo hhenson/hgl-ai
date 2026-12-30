@@ -2038,15 +2038,13 @@ impl Sorter<'_> {
             } else if let Some(m) = &prior[i] {
                 m.body.clone()
             } else {
-                let units = match &deployed {
-                    Some(units) => json!(units),
-                    None if !train.needs_gate() => {
-                        json!(follow::touched(ws, r.file, repo, (base, merge)).await?)
-                    }
-                    None if merge == tip => {
+                let units = match (&deployed, &ungated) {
+                    (Some(units), _) => json!(units),
+                    (None, Some(names)) => json!(landed::ungated(ws, merge, pr, names).await?),
+                    (None, None) if merge == tip => {
                         json!(follow::touched(ws, r.file, repo, (&train.land.base, tip)).await?)
                     }
-                    None => json!([]),
+                    (None, None) => json!([]),
                 };
                 json!({"merge":moved,"units":units,"mark":"rules"})
             };

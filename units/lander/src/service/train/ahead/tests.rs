@@ -150,6 +150,23 @@ name="night"
 run="night"
 on=["nightly"]"#;
     let plan = RecipePlan::read(build, tests, "linux-x86_64", true, false, true)?;
+    let triggers = r#"[[step]]
+name="train"
+run="train"
+on=["train"]
+[[step]]
+name="publish"
+run="publish"
+on=["main","release"]"#;
+    let pull = RecipePlan::read(build, triggers, "linux-x86_64", true, false, false)?;
+    assert_eq!(
+        pull.tests,
+        json!([{"name":"train"},{"name":"publish","trigger_skip":"main-release-only"}])
+    );
+    let night = RecipePlan::read(build, triggers, "linux-x86_64", true, true, false)?;
+    assert_eq!(night.tests[0]["trigger_skip"], "trigger-mismatch");
+    let unit = RecipePlan::read(build, tests, "linux-x86_64", false, false, false)?;
+    assert_eq!(unit.tests, json!([{"name":"unit"}]));
     assert_eq!(plan.quick.len(), 5);
     assert!(plan.quick.contains(&"fmt".to_owned()));
     assert_eq!(

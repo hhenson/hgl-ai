@@ -90,6 +90,10 @@ fn highest_tier(labels: &[String]) -> Option<u8> {
         .find_map(|(tier, name)| has_label(labels, name).then_some(tier))
 }
 
+pub(crate) fn owner_questions(settings: &Value, repo: &str, labels: &Labels) -> Result<()> {
+    Gate::read(settings, repo)?.check_questions(labels)
+}
+
 impl Gate {
     fn read(settings: &Value, repo: &str) -> Result<Self> {
         ensure!(

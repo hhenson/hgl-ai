@@ -19,28 +19,6 @@ fn applies(step: &Value, os: &str, cpu: &str) -> bool {
             })
 }
 
-fn skip(step: &Value, night: bool) -> Option<&'static str> {
-    let on = step["on"].as_array()?;
-    if on.iter().any(|s| {
-        if night {
-            s == "nightly"
-        } else {
-            s == "pull-request" || s == "train"
-        }
-    }) {
-        return None;
-    }
-    Some(if on.iter().all(|s| s == "main") {
-        "main-only"
-    } else if on.iter().all(|s| s == "release") {
-        "release-only"
-    } else if on.iter().all(|s| s == "release" || s == "main") {
-        "main-release-only"
-    } else {
-        "trigger-mismatch"
-    })
-}
-
 impl RecipePlan {
     pub(super) fn read(
         build: &str,
@@ -52,6 +30,7 @@ impl RecipePlan {
     ) -> Result<Self> {
         let (os, arch) = platform.split_once('-').context("invalid gate platform")?;
         let cpu = if arch == "arm64" { "aarch64" } else { arch };
+        let trigger = if night { "nightly" } else { "pull-request" };
         let test_rev = plan::recipe_rev(tests.as_bytes());
         let mut quick = Vec::new();
         let mut builds = Vec::new();
@@ -78,14 +57,17 @@ impl RecipePlan {
             {
                 let name = step["name"].as_str().context("missing gate step name")?;
                 let mut row = json!({"name":name});
+                let on = step
+                    .get("on")
+                    .map(|v| serde_json::from_value::<Vec<String>>(v.clone()))
+                    .transpose()
+                    .context("invalid gate triggers")?;
+                let on = on.as_deref();
                 if !building && !whole {
-                    if step["on"]
-                        .as_array()
-                        .is_some_and(|on| on.iter().all(|t| t == "nightly"))
-                    {
+                    if on.is_some_and(|on| on.iter().all(|t| t == "nightly")) {
                         continue;
                     }
-                } else if let Some(reason) = skip(step, night) {
+                } else if let Some(reason) = hgl_ai_kit::kept_gate::trigger_skip(on, trigger) {
                     if !building || name != "pack" {
                         row["trigger_skip"] = reason.into();
                     }

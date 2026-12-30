@@ -2,6 +2,7 @@
 //! push. The prefix is pinned alongside it, including each saved review.
 use super::*;
 
+mod flow;
 #[cfg(test)]
 mod replay;
 mod units;
@@ -705,6 +706,7 @@ pub(crate) struct TrainWork {
 }
 
 pub(crate) struct MemberCheck<'a> {
+    pub planned: Option<&'a crate::flow::Flow>,
     pub ask: &'a LandAsk,
     pub gate: Gate<'a>,
     pub proof: Proof,
@@ -838,6 +840,8 @@ impl Journal {
         );
         let current = if work.stack {
             self.train_gate().is_none() && members.len() >= 2 && work.gate.unit_train()
+        } else if work.passes.is_empty() {
+            self.train_gate().is_none() && self.train().starts_with(members)
         } else {
             self.train_gate() == Some(&work.gate) && self.train().starts_with(members)
         };
@@ -845,7 +849,11 @@ impl Journal {
             work.gate.search.is_none() && checks.len() == members.len() && current,
             "train changed before dispatch"
         );
-        let proofs = work.proofs()?;
+        let proofs = if work.passes.is_empty() {
+            Vec::new()
+        } else {
+            work.proofs()?
+        };
         self.unspent(tip, &mark, &primary)?;
         let mut kept = self.kept.clone();
         let active = kept.queue.begin(last.ask)?;
@@ -896,11 +904,19 @@ impl Journal {
                     async || Ok(check.through),
                 )
                 .await?;
+            ensure!(
+                decision.flow.mark.as_ref() == check.planned.and_then(|f| f.mark.as_ref()),
+                "landing row or waiver changed during train formation"
+            );
             observations.push(decision.before(hub.as_ref()).await?);
             reviewed.push(Reviewed {
-                unit: match work.gate.unit_train() {
-                    true => Some(decision.changed()?.clone()),
-                    false => None,
+                unit: if work.passes.is_empty() {
+                    let deployed = decision.changed()?;
+                    crate::plan::is_unit(&deployed.unit).then(|| deployed.clone())
+                } else if work.gate.unit_train() {
+                    Some(decision.changed()?.clone())
+                } else {
+                    None
                 },
                 ask: check.ask.clone(),
                 staged: staged.clone(),
@@ -929,11 +945,14 @@ impl Journal {
             ));
         }
         let nonce = hub::new_id();
-        let final_review = reviewed.pop().context("missing final review")?;
+        let v5 = decisions.iter().any(|d| d.flow.mark.is_some());
+        ensure!(v5 || !proofs.is_empty(), "cannot skip a legacy gate");
+        ensure!(!v5 || !work.stack, "flow landing needs a fresh train");
         // Individual gate repositories use the v2 atomic push. The v4 receiver
         // requires jobs requested for the batch commit itself.
-        let gate = (work.gate.unit_train() && !work.stack).then(|| units::mark_rows(&proofs));
-        let (train, single) = if reviewed.is_empty() && gate.is_none() {
+        let gate = (work.gate.unit_train() && !work.stack && !proofs.is_empty())
+            .then(|| units::mark_rows(&proofs));
+        let (train, single) = if !v5 && reviewed.len() == 1 && gate.is_none() {
             // One member of a repository-only train uses the single-landing contract.
             let entry = entries.pop().context("missing member")?;
             let land = Land {
@@ -946,8 +965,14 @@ impl Journal {
             };
             (None, Some(land))
         } else {
-            let attempt = attempt::Train {
-                v: if gate.is_some() { 4 } else { 2 },
+            let mut attempt = attempt::Train {
+                v: if v5 {
+                    5
+                } else if gate.is_some() {
+                    4
+                } else {
+                    2
+                },
                 receiver: primary.clone(),
                 nonce: nonce.clone(),
                 land: attempt::Batch {
@@ -963,16 +988,20 @@ impl Journal {
                     evidence: combined(evidence)?,
                 },
             };
+            if v5 {
+                flow::fill(&mut attempt, &self.repo, &decisions, &mut reviewed, &proofs)?;
+            }
             let saved = SavedTrain {
                 stack: work.stack,
                 attempt,
-                prefix: reviewed,
+                prefix: reviewed.drain(..reviewed.len() - 1).collect(),
                 overlaps: work.gate.overlaps(),
                 remaining: true,
                 aside: None,
             };
             (Some(Box::new(saved)), None)
         };
+        let final_review = reviewed.pop().context("missing final review")?;
         let mut record = Record {
             ask: active,
             staged: tip.clone(),
@@ -988,10 +1017,22 @@ impl Journal {
             state: State::Dispatched,
         };
         record.validate(&self.repo)?;
+        if record.gate_free()
+            && !kept
+                .attempt
+                .as_ref()
+                .is_some_and(|old| record.repeats_free_decision(old))
+        {
+            kept.train_refusals = 0;
+        }
         kept.attempt = Some(record.clone());
         allowed()?;
         self.save(kept).await?;
         self.refresh().await?;
+        if v5 && record.proofs.is_empty() {
+            // Pinning a prefix without a gate can revise its queue entries.
+            record = self.record().context("missing saved train")?.clone();
+        }
         // Recheck every member after saving. All observations predate this
         // second collect, including the bounds on sets of documents.
         let mut policies = Vec::new();
@@ -1050,6 +1091,9 @@ impl Journal {
         for decision in &decisions {
             decision.unchanged(hub.as_ref()).await?;
         }
+        if v5 {
+            gate::same_revision(hub.as_ref(), record.review.revision).await?;
+        }
         for ((check, decision), rules) in checks.iter().zip(&decisions).zip(&policies) {
             let gate = &check.gate;
             decision.settled(
@@ -1062,6 +1106,9 @@ impl Journal {
             ensure!(!(gate.news)(), "news of the train during the last checks");
         }
         allowed()?;
+        if v5 {
+            flow::live(&decisions, hub.clock().now())?;
+        }
         self.push(remote, &record, &next).await
     }
 }

@@ -161,6 +161,7 @@ struct Lane {
     /// Per-look train state. Rebuild from the journal on every look.
     train: Option<train::Train>,
     batch: Batch,
+    flow_destination: bool,
     merges: BTreeMap<String, train::Merges>,
     review_ancestry: BTreeMap<(String, String), bool>,
     /// Conflicts that cannot be decided on this look's view of main.
@@ -208,6 +209,7 @@ impl Lane {
             stack: Stack::default(),
             train: None,
             batch: Batch::Unavailable,
+            flow_destination: false,
             merges: BTreeMap::new(),
             review_ancestry: BTreeMap::new(),
             main_wait: BTreeMap::new(),
@@ -1684,7 +1686,8 @@ impl Lander {
             follow::end(self.hub.as_ref(), &lane.repo).await?;
             lane.served = true;
         }
-        lane.batch = Batch::read(self.hub.as_ref(), &lane.repo, s.figures.batch).await;
+        (lane.batch, lane.flow_destination) =
+            Batch::for_repo(self.hub.as_ref(), &lane.repo, &s).await?;
         let mut trouble = None;
         lane.stuck = None;
         lane.unread = false;
@@ -1867,18 +1870,26 @@ impl Lander {
         lane.changes.retain(|request, _| open(request));
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
-        let selected = s.train_repositories.contains(&lane.repo);
+        let selected = s.train_repositories.contains(&lane.repo) || lane.flow_destination;
         let enabled = selected && lane.batch.allows_train(pinned_gate.is_some());
         let prioritize = match &lane.train {
             Some(train) => train.dispatches(),
             None => enabled,
         };
+        // A pinned head can contain a queued ancestor whose own flow
+        // proofs are still missing. Check the full queue before dispatch.
+        // Formation still takes gate membership from the saved admissions.
         let pinned_gate = pinned_gate.as_ref().filter(|_| prioritize);
         let pinned_pulls = pinned_gate.map(|gate| {
-            gate.members
+            let mut pulls = gate
+                .members
                 .iter()
                 .map(|m| m.staged.pr)
-                .collect::<BTreeSet<_>>()
+                .collect::<BTreeSet<_>>();
+            if lane.flow_destination {
+                pulls.extend(asks.iter().map(|(ask, _)| ask.pr));
+            }
+            pulls
         });
         // Before any landing of this round, so that the events keep the order of `main`.
         let (more, unrecorded) = match self.by_hand(&lane.repo, remotes, &file).await {
@@ -1990,7 +2001,9 @@ impl Lander {
             if live {
                 lane.train = Some(train::Train::live(lane.batch));
             }
-            let formation = pinned_gate.map_or(train::Formation::All, train::Formation::Pinned);
+            let formation = pinned_gate
+                .filter(|_| !lane.flow_destination)
+                .map_or(train::Formation::All, train::Formation::Pinned);
             let form = self.form_train(lane, &r, &s, &asks, &refused_visits, formation);
             let mut result = Box::pin(form).await;
             // Once the pinned gate has had its decision, waiting work can
@@ -3212,6 +3225,7 @@ impl Lander {
         held: &'a dyn Fn() -> LocalBoxFuture<'a, Result<()>>,
     ) -> Gate<'a> {
         Gate {
+            write_v5: s.write_v5,
             asked,
             events: &view.events,
             passed: &view.passed,
@@ -3343,12 +3357,12 @@ impl Lander {
             Err(e) => return Err(e),
         };
         let closes = closing::check(&s.full(&ask.repo), ask.task(), &commits);
-        if closes.is_err() {
-            j.standing.take(1, closes);
-            return Ok(j);
-        }
-        let clean = hygiene::check(ws, &staged).await?;
-        if clean.is_err() {
+        let clean = if closes.is_ok() {
+            hygiene::check(ws, &staged).await?
+        } else {
+            closes
+        };
+        if clean.is_err() && !lane.flow_destination {
             j.standing.take(1, clean);
             return Ok(j);
         }
@@ -3372,10 +3386,15 @@ impl Lander {
             Err(e) => return Err(e),
         };
         let paths = changes.combined();
+        let mut unplanned = None;
         let chosen = match landing_file(s) {
-            Ok(file) => choose(ws, &ask.repo, &file, &paths, [main, &staged.merge])
-                .await?
-                .map(|unit| (unit, file)),
+            Ok(file) => match choose(ws, &ask.repo, &file, &paths, [main, &staged.merge]).await? {
+                Err(e) if lane.flow_destination => {
+                    unplanned = Some(e);
+                    Ok((plan::REPOSITORY.to_owned(), file))
+                }
+                other => other.map(|unit| (unit, file)),
+            },
             Err(e) => Err(on(5, e.to_string())),
         };
         let Some((unit, file)) = j.standing.take(1, chosen) else {
@@ -3394,7 +3413,12 @@ impl Lander {
             staged: &staged,
             checks: s.checks.as_deref(),
         };
-        let targets = if lane.train.is_some() && !plan::whole(&j.rows) {
+        let targets = if let Some(e) = unplanned {
+            if lane.train.is_some() && !plan::whole(&j.rows) {
+                j.member_paths = Some(changes);
+            }
+            Err(e)
+        } else if lane.train.is_some() && !plan::whole(&j.rows) {
             let result = source.member_targets(&unit, &changes).await;
             j.member_paths = Some(changes);
             result
@@ -3448,7 +3472,39 @@ impl Lander {
                 stage,
             )
             .await;
-        if let Err(e) = gate {
+        if let Err(e) = clean {
+            if j.standing.flow.as_ref().is_some_and(|f| f.mark.is_some()) {
+                j.standing.proof::<()>(1, Err(e));
+            } else {
+                j.standing.take::<()>(1, Err(e));
+            }
+        }
+        if !j.standing.needs(5) && lane.train.is_some() {
+            // An optional gate may have failed after choosing platforms,
+            // for example when a unit recipe was missing. Keep that member
+            // out of shared tests in either position in the train.
+            if gate.is_err() {
+                j.targets.clear();
+            }
+            if j.targets.is_empty() {
+                let originals =
+                    complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
+                let push = crate::tier::bound(target, &originals)?.0.after;
+                let cutoff = Asked::cutoff(asked.ok(), push);
+                j.after = cutoff.request_after(&originals);
+                j.moved = cutoff.timed_bound();
+                // A gate-free admission carries no test platforms. Dispatch
+                // derives the deployment from the actual first-parent diff.
+                j.targets.push(GateUnit {
+                    unit,
+                    platforms: Vec::new(),
+                });
+            }
+            j.stands = true;
+        }
+        if let Err(e) = gate
+            && j.standing.needs(5)
+        {
             j.standing.replace(5, e);
         }
         j.staged = Some(staged);
@@ -3665,6 +3721,10 @@ impl Lander {
             .iter()
             .map(|t| plan::tests_file_at(&ask.repo, &t.unit, main, &staged.merge))
             .collect();
+        if lane.train.is_some() {
+            j.after = after;
+            j.moved = cutoff.timed_bound();
+        }
         let recipes = remotes.ws.texts(&files).await?;
         // Without it no pass of a whole repository counts, so none is asked for.
         let change = match changed.unit.as_str() {

@@ -176,27 +176,16 @@ pub(crate) async fn verdict(
                 b,
                 &["tree", "base_sha", "unit", "platform", "arch", "recipe_rev"]
             )
-            && gate["run"] == r["id"]
-            && gate["event"] == r["asked"]["event"]["id"]
-            && r["build"] == b["id"]
-            && r["builder"] == b["host"]
-            && r["full"] == true
-            && r["recipe_rev"] == scope["test_rev"]
-            && same(
-                b,
-                r,
-                &[
-                    "repo", "unit", "purpose", "tree", "head", "base_sha", "platform", "arch"
-                ]
-            )
+            && same(b, r, &["repo", "purpose"])
             && if whole {
-                b["compared"] == b["base_sha"] && r["test_plan"] == scope["plan"]
+                b["compared"] == b["base_sha"]
             } else {
-                r.get("test_plan").is_none() && b.get("compared").is_none()
+                b.get("compared").is_none()
             },
         "wrong kept gate handoff"
     );
     check_run_scope(r, true)?;
+    hgl_ai_kit::kept_gate::check_run_binding(b, r)?;
     ensure!(
         event(built, b, job, true)
             && event(tested, r, job, false)

@@ -129,6 +129,25 @@ async fn recheck_after_landing(expires: bool) -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_passed_flow_gate_defers_an_unqueued_visit_that_would_fail() -> Result<()> {
+    let (run, _) = repository(&["src/a", "src/b"], 1).await?;
+    enable(&run, 16, 4)?;
+    flow::flow_needs(&run, &["tested"]).await?;
+    observe_pull(&run, 35).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    let tip = saved_tip(&run).await?;
+    pass_tip(&run, &tip).await?;
+    let moves = run.fleet.rig.primary.path().join("hooks/moves-35");
+    std::fs::write(&moves, "")?;
+    base_edit(&run, 35).await?;
+    assert!(run.lander.exercise_train("demo").await?);
+    assert_eq!(landings(&run.hub), [34]);
+    assert!(moves.exists());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_ask_appended_during_judgement_does_not_delay_a_passed_train() -> Result<()> {
     let (run, later) = repository(&["src/a", "src/b", "src/c"], 1).await?;
     assert!(!run.lander.exercise_train("demo").await?);

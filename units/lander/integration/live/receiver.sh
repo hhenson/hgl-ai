@@ -106,7 +106,7 @@ text=$(git show --no-patch --format=%B "$mark" -- | sed -n 3p)
 nonce=$(field nonce)
 [ "$(git show --no-patch --format=%s "$mark" --)" = "lander mark" ] || refuse "no attempt"
 version=$(field v)
-case $version in 1 | 2 | 4) ;; *) refuse "an unknown version" ;; esac
+case $version in 1 | 2 | 4 | 5) ;; *) refuse "an unknown version" ;; esac
 [ "$(field receiver)" = "$id" ] || refuse "the attempt names another receiver"
 previous=$(git rev-list --no-walk --parents "$mark" -- | cut -d' ' -f2- -s)
 [ "${previous:-$zero}" = "$mark_old" ] || refuse "the mark does not follow the previous one"
@@ -126,6 +126,27 @@ if [ -e "$here/refuse" ]; then
   sed "s/NONCE/$nonce/" "$here/refuse" >&2
   rm "$here/refuse"
   exit 1
+fi
+# Strip each nested judgement before reading the member fields with
+# the v2 fixture. Keep the original JSON in attempts for the Rust checks.
+if [ "$version" = 5 ]; then
+  text=$(printf '%s\n' "$text" | awk '
+    {
+      while (match($0, /"judged":\{/)) {
+        printf "%s", substr($0,1,RSTART-1)
+        depth=1
+        quoted=0
+        for(i=RSTART+RLENGTH;i<=length($0);i++) {
+          c=substr($0,i,1)
+          if (quoted && c=="\\") {i++; continue}
+          if (c=="\"") quoted=!quoted
+          if (!quoted && c=="{") depth++
+          if (!quoted && c=="}" && --depth==0) break
+        }
+        $0=substr($0,i+2)
+      }
+      print
+    }')
 fi
 by=$(field by)
 case $by in rules | override) ;; *) refuse "neither by the rules nor an override" ;; esac
@@ -156,8 +177,8 @@ if [ "$version" != 1 ]; then
     parent=$merge
     n=$((n + 1))
   done
-  # Only v4 covers a train of one.
-  [ "$n" -gt 1 ] || [ "$version" = 4 ] || refuse "incomplete train"
+  # v4 and v5 cover a train of one.
+  [ "$n" -gt 1 ] || [ "$version" = 4 ] || [ "$version" = 5 ] || refuse "incomplete train"
   [ "$parent" = "$main" ] || refuse "incomplete train"
   exit 0
 fi
