@@ -54,7 +54,7 @@ needed to keep server-side credentials from agents.
 
    Compiled GitHub fleet defaults are being retired. Before upgrading, set the
    keys reported by `hgl-ai doctor` explicitly on every host, including service
-   accounts. [The HGL example](../examples/hgl-github.toml) records the current
+   accounts. The HGL example (`examples/hgl-github.toml`, gone with v2) records the current
    fleet gates, pin mappings and tier-three paths; merge it with each host's
    existing settings, preserving intentional overrides. Include `spec_repos = ["hgl_spec", "hgl_core"]`
    in `[github]` on every installation before upgrading past the built-in owner-merged list.
@@ -62,7 +62,7 @@ needed to keep server-side credentials from agents.
 
    Model tables, screen bindings, the Slack API base and permalink origins and
    Kimi usage origins have no compiled defaults either (hgl-ai#850); merge
-   [the host example](../examples/hgl-host.toml) with each host's configuration
+   the host example (`examples/hgl-host.toml`, gone with v2) with each host's configuration
    the same way.
 
 ## Profiles and boundaries

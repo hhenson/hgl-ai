@@ -46,23 +46,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - id: metadata
-        shell: bash
-        run: |
-          version=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "hgl-ai") | .version')
-          if [[ ! $version =~ ^[1-9][0-9]{3}\.([1-9]|1[0-2])\.[1-9][0-9]*$ ]]; then
-            echo '::error::The workspace version must be YEAR.MONTH.COUNT (for example 2026.11.1).'
-            exit 1
-          fi
-          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "$version" ]]; then
-            echo "::error::Release tag does not match the workspace version (expected $version)"
-            exit 1
-          fi
-          commit=$(git rev-parse HEAD)
-          printf 'version=%s\ncommit=%s\n' "$version" "$commit" >> "$GITHUB_OUTPUT"
       - name: Test release recovery
         if: github.event_name == 'workflow_dispatch' && github.ref_type != 'tag'
         run: bash ci/test-release.sh
+      # v2's package went with its code. The release from v3 replaces this step by one that
+      # reads the version, and ci/release-package.sh by one that packs the units. Until then
+      # every run ends here and the jobs below are skipped.
+      - id: metadata
+        run: |
+          echo '::error::No package is built from v3 yet.'
+          exit 1
 
   # Published and verified, an earlier run's build to adopt, or a build (FORGE-12).
   plan:

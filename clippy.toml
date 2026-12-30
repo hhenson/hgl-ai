@@ -1,2 +1,0 @@
-# Keep nested awaits small relative to the merge train's 2 MiB stack.
-future-size-threshold = 32768

@@ -1,8 +1,8 @@
 # v3 units
 
-v3 is built whole, beside v2, in this repository (hgl-ai#2379). Its architecture is
-`design/v3/`. "v3" is three directories: `contracts/`, `kit/` and `units/`. Nothing of
-v3 replaces a part of v2 while it is built.
+v3's architecture is `design/v3/`. "v3" is three directories: `contracts/`, `kit/` and
+`units/`. v2, which it replaced, is gone from the tree. A path of `crates/` or `recipes/`
+in a README or a comment names v2's code in the history, at the commit that the README gives.
 
 ## The layout
 
@@ -18,29 +18,24 @@ ci/v3-hub-units.txt     the units that are gated on Linux only
 ci/v3-nightly.sh        the nightly run, with its systemd user service and timer beside it
 ```
 
-The kit and each unit are packages with a `[workspace]` table of their own. The root
-workspace is `crates/*` and does not see them: a change to v2 builds nothing of v3, and
-a change to a unit builds one directory. `contracts/README.md` gives a contract's id
+The kit and each unit are packages with a `[workspace]` table of their own, and the root
+has no manifest: a change to a unit builds one directory. `contracts/README.md` gives a contract's id
 and files.
 
-## The rules while v3 is built
+## The rules
 
 1. **One change, one unit:** one directory under `units/`, or the kit, or the
    contracts, or the rest of the repository. `checks change` allows two exceptions.
    - A change to `kit/Cargo.toml` or `kit/Cargo.lock` may also refresh unit lock
      files and touch nothing else.
-   - A change under `recipes/` may also update `crates/build/tests/recipes.rs` and
-     examples under `contracts/builder/file.builder.recipe.v1.examples/`. Every
-     changed path must match the recipe row in `units/checks/one-area.tsv`.
-     Contract compatibility rules still apply.
+   - A row of `units/checks/one-area.tsv` names paths that may change together. Its one
+     row, of `recipes/`, is v2's and has nothing left to match.
 2. **A unit builds against the kit and the contracts of its own tree,** by path. A
    change to the kit or contracts gates the kit and every unit: the kit's own tests
    read `contracts/` too, some of them in its integration tier. After its first task
    the kit's interface only grows, as a contract does.
-3. **A lock file of the kit or of a unit takes its third-party packages only at the
-   versions that the root `Cargo.lock` names,** from the same source, while v2 is in the
-   tree. A package that v2 does not have needs a change to v2 first. Without that file it
-   takes them from a registry, never from Git, and `lock-lag` reports the versions behind.
+3. **A lock file of the kit or of a unit takes its third-party packages from a
+   registry,** never from Git. `lock-lag` reports a version that is behind the others'.
 4. **Contracts come before units and only grow.** One that proves wrong gets a new
    major version beside it; nothing is deployed, so that costs little.
 5. **Code is moved, never linked, and not written again without a reason.** A unit
@@ -49,14 +44,10 @@ and files.
    that unit's contract. A rewrite is stated in the task with its reason. A unit's
    README names the v2 commit that it was copied from, so a later fix to v2 can be
    found and carried over.
-6. **The gate of a v3 change is two steps of v2's recipe,** `v3` and `v3-hub`, which
-   run `ci/v3-gate.sh`, for pull requests only. They run no integration test: the
-   nightly and the release do. A unit that runs on the hub host only
-   is listed in `ci/v3-hub-units.txt` and gated on Linux by `v3-hub`. Every other unit,
-   the kit and the contracts are gated on Linux and macOS by `v3`. A unit's own change
-   cannot edit the list: that change would touch two areas.
-7. **Nothing of v3 runs in the fleet,** and v3 never uses v2's streams, buckets or
-   identities.
+6. **The gate of a change is v3's own builder and tester,** by the `recipe.toml` and the
+   `tests.toml` of its area. They run no integration test: the nightly and the release do.
+   `ci/v3-hub-units.txt` lists the units that run on the hub host only.
+7. **v3 never uses v2's streams, buckets or identities.**
 8. **What v2 does and a card does not name moves with the code and stays.** v2's
    behaviour is dropped only where a card's "Never" forbids it or a task's "Not
    carried" list names it. A record that a unit keeps for itself is a document under
@@ -78,38 +69,33 @@ and `contracts/`. The root `recipe.toml` checks test separation, scripts, the co
 tests of the separation check. The landing rehearsal belongs to the root
 `integration.toml`.
 The owner's landing settings, `units.repository.paths`, list what it covers, and v3
-refuses every other path (hgl-ai#3546, hgl-ai#3591):
+refuses every other path (hgl-ai#3546, hgl-ai#3591). This tree needs this list, which the
+owner sets:
 
-| Path | Until v2 is retired | After |
-| --- | --- | --- |
-| `integration/`, `design/`, `docs/`, `units/README.md`, `README.md`, `AGENTS.md` | in the list | in the list |
-| `recipe.toml`, `tests.toml`, `integration.toml` | v2 lands them | added to the list |
-| `ci/v3-*` | v2 lands them | the nightly run keeps them (`ci/v3-nightly.sh`): added to the list |
-| `.gitignore`, `.gitattributes`, `LICENSE` | v2 lands them | added to the list |
-| `.cargo/`, `clippy.toml`, `rust-toolchain.toml` | v2 lands them | **never in the list** |
-| the rest, such as `crates/`, `recipes/`, `packaging/`, the root `Cargo.toml` | v2 lands them | they go with v2, or the change that keeps one names its gate |
+| Path | In the list |
+| --- | --- |
+| `integration/`, `design/`, `docs/`, `units/README.md`, `README.md`, `AGENTS.md` | yes |
+| `recipe.toml`, `tests.toml`, `integration.toml` | yes |
+| `ci/`, `golive/`, `tooling/`, `packaging/`, `examples/`, `skill/`, `.github/` | yes. No gate runs these scripts: their own tests (`*-test.sh`, `test-*.sh`, `packaging/v3-macos/test.sh`) are run by hand |
+| `.gitignore`, `LICENSE` | yes |
+| `rust-toolchain.toml` | **never**: its gate is `sh ci/v3-gate.sh`, with and without `--hub`, run by hand, and it lands by the operator's `override merge` |
 
 - **An entry is a prefix** (`file.lander.landing.v1`), also one that names a file:
   `README.md` covers `README.md.old` too. No build reads such a file.
 - **The two recipe files.** v3 builds a change by the `recipe.toml` that is on `main`, and
   tests it by the change's own `tests.toml`. So a change repairs a broken `tests.toml` by its
-  own gate, but no gate of v3 passes while the `recipe.toml` on `main` is broken. Until v2
-  is retired v2 lands both files, and that is the repair. After it the repair is the
-  operator's `override merge`, so v2 is not retired before the lander has it
-  (hgl-ai#2962). A new `recipe.toml` first runs with the change after it.
-- **`ci/v3-*`** stay when v2 goes: the nightly run uses the gate script and its helpers
-  (hgl-ai#6719). Their proof, `ci/v3-gate-test.sh`, compiles its fixtures, which v3's tester
-  never does. It is v2's nightly step `v3-gate-integration`, and is run by hand after that.
+  own gate, but no gate of v3 passes while the `recipe.toml` on `main` is broken. The repair is
+  then the operator's `override merge` (hgl-ai#2962). A new `recipe.toml` first runs with the change after it.
+- **`ci/v3-*`** serve the nightly run (hgl-ai#6719). Their proof, `ci/v3-gate-test.sh`,
+  compiles its fixtures, which v3's tester never does, so it is run by hand.
 - **`literals`** reads these paths too, and `ci/v3-literals.tsv` lists what a file here
   keeps, with the reason. The list lands with the file: it is in the same area.
 - **`script`**, a rule of `checks units`, holds Python, Ruby and Perl files to
   `scratch-prototypes/`. It took over from v2's `structure`, whose counts were of `crates/`.
 
-Cargo, Clippy and rustup search the parent directories, so `.cargo/`, `clippy.toml` and
-`rust-toolchain.toml` reach the build of every unit, and the gate of `repository` builds no
-unit's change. The change that retires v2 removes them, except the toolchain file, for
-which it names its gate. What a unit still needs of the others moves into that unit or
-`kit/` first.
+Cargo, Clippy and rustup search the parent directories, so a `.cargo/`, a `clippy.toml` or a
+`Cargo.toml` in the root would reach the build of every unit, and the gate of `repository`
+builds no unit. The root has none of them; the toolchain file is the one exception.
 
 ## What the gate runs
 
