@@ -182,12 +182,14 @@ compile-only gate carries `proof` set to `compiled` for its `tree` and
 `base_sha`. Omitting `compile_only` keeps the ordinary gate.
 
 For stack work, the lander supplies `compile_only.keep` with a unique stack
-generation id and a UTC deadline. Each build keeps its original generation.
-Appending a member preserves all earlier prefixes. Removing or changing
-a member preserves the prefixes below that position. Build the affected
-suffix under a fresh generation, and release a reservation only when no
-live stack still uses that prefix. The deadline must be after acceptance
-and at most 24 hours from it. Before reporting `compiled`, the builder durably reserves
+generation id and a UTC deadline. The first member starts a fresh
+generation. When a member joins at the end, build it under the current
+tip's generation and keep all earlier packs. When
+a member leaves or its head changes, assign a fresh generation from that
+position up. A move of the base gives every position a fresh generation.
+Prefixes below a change keep their generations and packs.
+The deadline must be after acceptance and at most 24 hours from it.
+Before reporting `compiled`, the builder durably reserves
 the test pack under its build id through that deadline. If it cannot reserve
 the full pack, the build fails. The event and record copy the reservation
 scope. The builder preserves the reservation across restarts and ordinary
