@@ -751,7 +751,10 @@ fn reassigned_writer_starts_at_the_confirmed_commit_with_normal_create_defaults(
     let f = Fixture::new();
     let main = f.head();
     f.git
-        .run(&f.src, ["commit", "-qm", "previous writer", "--allow-empty"])
+        .run(
+            &f.src,
+            ["commit", "-qm", "previous writer", "--allow-empty"],
+        )
         .unwrap();
     let head = f.head();
     f.git
