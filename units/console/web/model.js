@@ -735,18 +735,18 @@ function cost(rows, locale) {
 /** A part of a document's name, as `key_token` of kit/src/hub/seat.rs writes a seat's. */
 export const token = (name) => name.replace(/[^A-Za-z0-9-]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
 
-/** The longest that notifier gathers events or has one wait, whatever the rules say
- *  (units/notifier/src/wake.rs). */
-const MOST_MINUTES = 24 * 60;
+/** The longest that notifier gathers events or has one wait, in minutes, whatever the rules say:
+ *  its setting, as its record states it. */
+const mostMinutes = (docs) => docs[COUNTS]?.most_minutes ?? 1440;
 
 /** Another row can have the note of a wake, so none is promised for each. */
 const notes = (r) => `Can send the deputy a note for a wake, at most ${some(r.per_day, "note")} a day.`;
 
-/** What a row of `wakes` does with its event. */
+/** What a row of `wakes` does with its event. `most`: the longest wait. */
 const WAKES = {
   count: () => "Counts its wakes only: it starts nothing.",
   beside: (r) => `${notes(r)} You get the event as without this row.`,
-  instead: (r) => `${notes(r)} Where it sends the note, an event that goes to you waits up to ${Math.min(r.minutes, MOST_MINUTES)} min for the deputy's message, but one of priority P1 never waits.`,
+  instead: (r, most) => `${notes(r)} Where it sends the note, an event that goes to you waits up to ${Math.min(r.minutes, most)} min for the deputy's message, but one of priority P1 never waits.`,
 };
 
 /** The `when` of a row in words. Each value is quoted: one can have " or " in it. */
@@ -794,6 +794,7 @@ export function deputy(docs, locale = []) {
   const { powers, wakes, deputy: section } = docs[RULES] ?? {};
   const { name = "deputy", limits = {} } = section ?? {};
   const counted = docs[CARDS]?.rows;
+  const most = mostMinutes(docs);
   const acts = [...new Set([...Object.keys(POWERS), ...Object.keys(powers ?? {})])].map((act) => {
     const [row, cards] = [powers?.[act], counted?.find((r) => r.act === act)];
     const columns = [row?.asked, row?.alone];
@@ -817,7 +818,7 @@ export function deputy(docs, locale = []) {
     powers: Boolean(powers),
     there: Boolean(section),
     asks: Boolean(section) && ["at_once", "tap"].includes(powers?.rule?.asked),
-    gather: Math.min(wakes?.gather_minutes ?? 5, MOST_MINUTES),
+    gather: Math.min(wakes?.gather_minutes ?? 5, most),
     days: [...new Set(rows.map((r) => r.day))].sort((a, b) => text(b, a)).map((day) => {
       const its = rows.filter((r) => r.day === day);
       const [said, woken, all] = [turns(its.filter((r) => r.for === "said")), turns(its.filter((r) => r.for === "wake")), turns(its)];
@@ -827,7 +828,7 @@ export function deputy(docs, locale = []) {
       key: `${i} ${r.event}`,
       event: r.event,
       when: where(r.when),
-      does: WAKES[r.stage]?.(r) ?? r.stage,
+      does: WAKES[r.stage]?.(r, most) ?? r.stage,
     })),
   };
 }
@@ -1271,10 +1272,14 @@ function unitSays(u, up, alive) {
   return ["", "Installed"];
 }
 
+/** Whether a record that is written each `every_s` is so old that its writer is silent. The writer
+ *  states after how many times; three where it does not. */
+const overdue = ({ at, every_s, silent_after = 3 }, now) => now - time(at) > 1000 * silent_after * every_s;
+
 /**
  * Each unit on each host, those that need a look first. A service whose last sign of life is
- * older than three of its beats is `silent`, since that sign: it has stopped, or cannot
- * reach the hub.
+ * older than `silent_after` of its beats is `silent`, since that sign: it has stopped, or
+ * cannot reach the hub.
  */
 export function services(docs, now) {
   const rows = new Map();
@@ -1291,7 +1296,7 @@ export function services(docs, now) {
   }
   for (const [name, a] of Object.entries(docs)) {
     if (!/^doc\.[^.]+\.alive\./.test(name)) continue;
-    at(a.host, a.unit).alive = { ...a, silent: now - time(a.at) > 3000 * a.every_s };
+    at(a.host, a.unit).alive = { ...a, silent: overdue(a, now) };
   }
   const first = { bad: 0, work: 1 };
   return [...rows.values()].map(({ unit, host, deployed: u, up, alive }) => {
@@ -1606,7 +1611,7 @@ export function machines(docs, now) {
   }
   return Array.from(hosts.values(), (load) => {
     const n = load.now ?? {};
-    const silent = !load.at || now - time(load.at) > 3000 * load.every_s;
+    const silent = !load.at || overdue(load, now);
     const part = (used, all) => (used === undefined || !all ? null : { share: Math.min(100, (100 * used) / all), says: bytes(used, all) });
     const volumes = n.volumes?.length ? n.volumes
       : [{ name: "Disk", used_bytes: n.disk_used_bytes, total_bytes: n.disk_total_bytes, busy_pct: n.disk_busy_pct, bytes_per_s: n.disk_bytes_per_s }];
