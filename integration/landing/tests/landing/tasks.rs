@@ -4,6 +4,7 @@ use crate::{
     Events, document,
     forge::{Forge, MAIN},
     forge_ref, ok, peers,
+    scoped::Marks,
 };
 use hgl_ai_kit::{About, Answer, Draft, Hub, Message, Reply, State, hub::nats::NatsHub};
 use serde_json::{Value, json};
@@ -16,6 +17,8 @@ const RECEIPT: &str = "Review receipt:";
 
 pub struct Farm<'a> {
     pub forge: &'a Forge,
+    /// What the lander writes, by its settings.
+    pub marks: Marks,
     /// Each commit that the second host's `main` moves to, on a line.
     pub second: pipe::Receiver,
     pub events: Events,
@@ -158,17 +161,17 @@ impl Farm<'_> {
         assert_eq!(reply.state, State::Accepted, "{reply:?}");
     }
 
-    /// The task lands by the gate of its own unit: one merge of the judged head
+    /// The task lands by the gate of its own unit, or of the repository: one merge of the judged head
     /// onto the judged main, on both hosts. It returns the merge.
     pub async fn landed(&mut self, task: &Task) -> String {
         let landed = |m: &Message| m.env.kind == "evt.lander.landed";
         let landed = self.events.until("landed", landed).await;
         assert_eq!(landed.env.about.unwrap().pr, task.about.pr);
-        let units = json!([{"unit": task.unit, "platforms": ["linux-x86_64"]}]);
-        assert_eq!(landed.body["units"], units);
-        assert_eq!(self.events.gated(&task.head), [task.unit]);
-
+        assert_eq!(landed.body["units"], self.marks.deployed(task.unit));
         let merge = landed.body["merge"]["merge_commit"].as_str().unwrap();
+        let judged = self.marks.judged(&task.head, merge);
+        assert_eq!(self.events.gated(judged), [self.marks.target(task.unit)]);
+
         assert_eq!(landed.body["merge"]["previous_main"], *task.main);
         assert_eq!(forge_ref(self.forge, MAIN).await.as_deref(), Some(merge));
         let git = async |bare, args: &[&str]| {

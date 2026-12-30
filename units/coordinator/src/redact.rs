@@ -31,8 +31,12 @@ pub fn turn_summary(body: &serde_json::Value) -> Option<String> {
             _ => "\\",
         })
         .into_owned();
-    // A UTF-8 cut can leave up to three unused bytes before the ellipsis.
-    if summary.len() >= 8189 && summary.ends_with('…') {
+    // An older end does not say whether its summary was cut. A UTF-8 cut can
+    // leave up to three unused bytes before the ellipsis.
+    let cut = body["summary_truncated"]
+        .as_bool()
+        .unwrap_or_else(|| summary.len() >= 8189 && summary.ends_with('…'));
+    if cut {
         text.push_str("\n… (cut in the turn record)");
     }
     (!text.trim().is_empty()).then_some(text)
@@ -90,6 +94,19 @@ mod tests {
             turn_summary(&turn)
                 .unwrap()
                 .ends_with("\n… (cut in the turn record)")
+        );
+
+        // The end's own word goes before the guess by length.
+        let turn = serde_json::json!({"summary": turn["summary"], "summary_truncated": false});
+        assert!(
+            !turn_summary(&turn)
+                .unwrap()
+                .contains("cut in the turn record")
+        );
+        let turn = serde_json::json!({"summary": "Short…", "summary_truncated": true});
+        assert_eq!(
+            turn_summary(&turn).as_deref(),
+            Some("Short…\n… (cut in the turn record)")
         );
     }
 

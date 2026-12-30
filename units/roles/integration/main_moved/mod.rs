@@ -940,6 +940,7 @@ fn a_loss_made_after_the_ready_was_taken_is_refused_at_the_round_end() {
     for part in ["lost 98 lines", &format!("in merge {merge} ")] {
         assert!(why.contains(part), "{part}: {why}");
     }
+    refused_ready(&f, &r, "lost 98 lines");
 }
 
 /// Install a resolution tree with the same parents a real merge would have.

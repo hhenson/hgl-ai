@@ -276,6 +276,7 @@ fn a_ready_that_could_not_be_checked_is_sent_when_the_note_comes_again() {
     f.pushed(&r);
     let why = r["failure"]["why"].as_str().unwrap();
     assert!(why.contains("no Ready was sent"), "{why}");
+    assert!(r["failure"].get("ready_refused").is_none(), "{r}");
     let head = f.head();
 
     forge(&["update-ref", "refs/heads/main", &main]);

@@ -118,17 +118,12 @@ fn by_root(home: &Path) -> (std::path::PathBuf, u32) {
     }
 }
 
-/// The public key of `principal` for the hub of this home, if the key itself is with a login
-/// of its own: as root keeps it, and from no file that the hub's login, and so an agent,
-/// could write. An earlier key that an interrupted handover left here is then nobody's: the
-/// hub is told this one.
-pub fn apart(home: &Path, principal: &str) -> Result<Option<String>> {
+/// The text of the file `name` that `install {principal}` keeps in root's directory, if it is
+/// there: from no file that another could have written.
+fn from_root(home: &Path, principal: &str, name: &str) -> Result<Option<String>> {
     use std::os::unix::fs::MetadataExt;
-    if !APART.contains(&principal) {
-        return Ok(None);
-    }
     let (dir, root) = by_root(home);
-    let file = dir.join(kept_file(principal));
+    let file = dir.join(name);
     let state = match file.symlink_metadata() {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -146,8 +141,37 @@ pub fn apart(home: &Path, principal: &str) -> Result<Option<String>> {
          again",
         file.display()
     );
-    let kept = kept(&std::fs::read_to_string(&file)?)
-        .with_context(|| format!("cannot read {}", file.display()))?;
+    let text = std::fs::read_to_string(&file);
+    Ok(Some(text.with_context(|| {
+        format!("cannot read {}", file.display())
+    })?))
+}
+
+/// Root's file with the login of `principal`. It is there before the handover, and so before
+/// the service that names the login too.
+pub fn login_file(principal: &str) -> String {
+    format!("{principal}-login")
+}
+
+/// The login that root has set apart for `principal`.
+pub fn login_apart(home: &Path, principal: &str) -> Result<Option<String>> {
+    let text = from_root(home, principal, &login_file(principal))?;
+    Ok(text.map(|text| text.trim_end().to_owned()))
+}
+
+/// The public key of `principal` for the hub of this home, if the key itself is with a login
+/// of its own: as root keeps it, and from no file that the hub's login, and so an agent,
+/// could write. An earlier key that an interrupted handover left here is then nobody's: the
+/// hub is told this one.
+pub fn apart(home: &Path, principal: &str) -> Result<Option<String>> {
+    if !APART.contains(&principal) {
+        return Ok(None);
+    }
+    let file = kept_file(principal);
+    let Some(text) = from_root(home, principal, &file)? else {
+        return Ok(None);
+    };
+    let kept = kept(&text).with_context(|| format!("cannot read {file}"))?;
     if kept.home != home {
         return Ok(None);
     }
