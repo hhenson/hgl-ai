@@ -328,6 +328,8 @@ pub(crate) struct InvalidSteps(crate::recipe::RecipeError);
 pub(crate) struct Unsupervised(pub Box<Summary>);
 
 pub struct Prepared {
+    /// Expected evidence from the full planner before compile-only filtering.
+    pub gate_plan: Option<Value>,
     /// Compile-only plan, with the suites verified inside its archive, if any.
     pub compile_archived: Option<&'static [&'static str]>,
     pub checked_base: String,
@@ -1458,7 +1460,8 @@ impl Lane {
             meta.base = Some(base);
         }
         let compiling = b["compile_only"].is_object();
-        let whole = (!compiling && whole::planned(unit, purpose))
+        let kept_full = b["compile_only"]["keep"].is_object() && b["full"] == true;
+        let whole = ((!compiling || kept_full) && whole::planned(unit, purpose))
             .then(|| {
                 self.plan_whole(
                     &ws,
@@ -1522,15 +1525,26 @@ impl Lane {
             .filter(|s| omitted(&decisions, s, platform, Some(&self.arch)))
             .map(|s| s.name.clone())
             .collect();
+        let gate_plan = kept_full.then(|| {
+            compile::evidence(
+                &recipe,
+                whole.as_ref(),
+                judge.is_some(),
+                b,
+                &tree,
+                recipe_rev,
+            )
+        });
         let mut compile_archived = None;
         if compiling {
-            compile::select(&mut recipe, b, platform)?;
+            compile::select_for(&mut recipe, b, platform, whole.as_ref())?;
             compile_archived = Some(compile::pin_packers(
                 self,
                 &ws.src,
                 package,
                 &mut recipe,
                 platform,
+                whole.as_ref(),
             )?);
             ensure!(
                 recipe.steps.iter().all(|s| !left_out.contains(&s.name)),
@@ -1561,7 +1575,7 @@ impl Lane {
             "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
         // checks change judges the merge chain, even a member undone at the tip.
         if compiling {
-            inputs["compile_only"] = json!({"planner":3,"base_sha":meta.base_sha,"quick_steps":b["compile_only"]["quick_steps"]});
+            inputs["compile_only"] = json!({"planner":if kept_full {4} else {3},"base_sha":meta.base_sha,"quick_steps":b["compile_only"]["quick_steps"]});
         }
         if train {
             inputs["train"] = json!({"base":main, "tip":head});
@@ -1574,7 +1588,10 @@ impl Lane {
         }
         // A marked step's result follows its exact comparison inputs, never
         // the tree alone. The driver decides the skip from the same options.
-        let planning = compare::planning(b, purpose)?;
+        let mut planning = compare::planning(b, purpose)?;
+        if kept_full {
+            planning.compile_only = false;
+        }
         if let Some(base) = driver::checks_proof_base(&recipe, &ws, &planning, meta.builder_job)
             .map_err(anyhow::Error::msg)?
         {
@@ -1658,9 +1675,16 @@ impl Lane {
             env.push(("HGL_AI_ARTIFACTS".into(), path));
         }
         let mut known = None;
-        if let Some(judge) = judge.filter(|_| !compiling) {
+        if let Some(judge) = judge.filter(|_| {
+            !compiling
+                || generated_checks("gate").any(|c| compile::requested(b, &format!("checks-{c}")))
+        }) {
             env.push((driver::known::CHECKS_ENV.into(), judge.path.clone()));
-            add_checks(&mut recipe, purpose, main)?;
+            if compiling {
+                compile::add_quick_checks(&mut recipe, b, main)?;
+            } else {
+                add_checks(&mut recipe, purpose, main)?;
+            }
             known = self.known_main(&ws, main, &tree, judge)?.map(Arc::new);
         }
         let mut only = planning.only.clone();
@@ -1725,6 +1749,7 @@ impl Lane {
             ..planning
         };
         Ok(Prepared {
+            gate_plan,
             compile_archived,
             checked_base: main.to_owned(),
             work_key,

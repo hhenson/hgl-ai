@@ -12,7 +12,7 @@ async fn service() {
     let e = examples::Examples::new();
     // Play every request against its own fixture. The kept gate and its
     // release share an ID, an addressed host and a 24-hour time window.
-    for stack in [false, true] {
+    for (stack, gate) in [(false, false), (true, false), (true, true)] {
         let roots = e.roots();
         let root = tempfile::tempdir().unwrap();
         let path = root.path().to_path_buf();
@@ -27,8 +27,12 @@ async fn service() {
             .retain(|v| {
                 let id = v.as_str().unwrap();
                 if id.starts_with("req.") || id.starts_with("override.") {
-                    return stack
-                        == matches!(id, "req.builder.run.v3" | "req.builder.release-pack.v1");
+                    if id == "req.builder.gate.v1" {
+                        return gate;
+                    }
+                    return !gate
+                        && stack
+                            == matches!(id, "req.builder.run.v3" | "req.builder.release-pack.v1");
                 }
                 true
             });
@@ -43,6 +47,17 @@ async fn service() {
             },
             |hub| async move {
                 let contracts = Contracts::open(&roots).unwrap();
+                if gate {
+                    // Replay the committed handoff. The separate worker tests admit
+                    // a real pack with the revision calculated from its bytes.
+                    let accepted = include_str!(
+                        "../../../contracts/builder/doc.builder.build.v4.examples/ok/gate-accepted.json"
+                    );
+                    let mut row: serde_json::Value = serde_json::from_str(accepted).unwrap();
+                    row["published"] = true.into();
+                    let name = format!("doc.builder.build.{}", row["id"].as_str().unwrap());
+                    hub.doc_create(&name, row).await.unwrap();
+                }
                 let worker = if stack {
                     state::stack(hub.as_ref(), &path, &contracts).await
                 } else {

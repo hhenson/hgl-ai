@@ -247,6 +247,64 @@ async fn one_of_two_rescuers_gets_the_build() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn stale_first_takeover_cannot_delete_a_directly_transferred_pack() {
+    let (memory, clock) = fleet();
+    let a = Site::new(&memory, LINUX).await;
+    let b = Site::new(&memory, MAC).await;
+    let owner = placement::split_worker(&a, "pr", "night", false).await;
+    let peer = placement::split_worker(&b, "night", "pr", false).await;
+    peer.admit();
+    let h = a.h.as_ref();
+    let mut ask = placement::split_ask(h);
+    ask.body["compile_only"]["keep"]["until"] =
+        utc_stamp(clock.now() + patience() + chrono::Duration::minutes(5)).into();
+    let mut row = owner.initial(h, FIRST, json!({"request":ask.to_json()}));
+    row["status"] = "running".into();
+    h.doc_create(&key(FIRST), row).await.unwrap();
+    later(&clock, &b, patience()).await;
+
+    // The scan first chooses a peer, then checks this host's eligibility.
+    // Pause the second inventory read after it ruled out an active attempt.
+    let control = format!("get:doc.builder.control.{LINUX}");
+    let election = memory.gate(&control);
+    let final_check = memory.gate(&control);
+    let pack = peer
+        .lane
+        .cfg
+        .root
+        .join("artifacts")
+        .join(FIRST)
+        .join("pack");
+    let transfer = async {
+        election.reached().await;
+        election.open();
+        final_check.reached().await;
+        sign(h, LINUX).await;
+        let mut d = get(h, FIRST).await.unwrap();
+        owner
+            .queue_compile_on(h, &mut d, MAC, &Cancel::default())
+            .await
+            .unwrap();
+        let mut moved = get(b.h.as_ref(), FIRST).await.unwrap();
+        assert_eq!(moved.value["host"], MAC);
+        fs::create_dir_all(&pack).unwrap();
+        fs::write(pack.join("tests.toml"), "demo").unwrap();
+        moved.value["tree"] = "1".repeat(40).into();
+        moved.value["base_sha"] = ask.body["base"].clone();
+        moved.value["status"] = "pass".into();
+        moved.value["steps"] =
+            json!([{"name":"pack","status":"pass","artifacts":["artifacts/pack/tests.toml"]}]);
+        peer.store_result(b.h.as_ref(), &mut moved).await.unwrap();
+        assert_eq!(moved.value["pack_bytes"], 4);
+        final_check.open();
+    };
+    tokio::join!(look(&peer, &b.h), transfer);
+    let saved = get(b.h.as_ref(), FIRST).await.unwrap();
+    assert_eq!(saved.value["proof"], "compiled");
+    peer.verify_pack(b.h.as_ref(), &saved.value).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_builder_that_is_back_in_time_keeps_its_build() {
     let (memory, clock) = fleet();
     let a = Site::new(&memory, LINUX).await;

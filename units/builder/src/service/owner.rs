@@ -311,9 +311,16 @@ impl Worker {
         }
         // Only the job itself takes its record. Another write to it here would make the
         // job's next one fail.
-        let d = self.claim_record(h, d).await?;
+        let mut d = self.claim_record(h, d).await?;
         if !queued(&d) {
             return Ok(None);
+        }
+        // A peer can assign a kept compile after resolving the trigger.
+        // Only this host knows its executor.
+        if d.value["moved"].is_array()
+            && crate::lane::compile::kept_repository(asked_body(&d.value["asked"]))
+        {
+            d.value["executor"] = self.lane.exec.kind().into();
         }
         let end_asked = self.end_asked(h, id).await?;
         Ok(Some((d, end_asked)))
@@ -330,9 +337,11 @@ impl Worker {
             let id = field(r, "id")?;
             // The same request may come here meanwhile. The job that starts first takes
             // the record.
-            if r["host"] == self.lane.cfg.host
-                && r["status"] == "queued"
-                && !accepted::is_unplaced(r)
+            if r["compile_return"] == self.lane.cfg.host
+                && self.accept_compile_return(h.as_ref(), doc).await?
+                || r["host"] == self.lane.cfg.host
+                    && r["status"] == "queued"
+                    && !accepted::is_unplaced(r)
             {
                 self.dispatch(h.clone(), id.into());
             }
