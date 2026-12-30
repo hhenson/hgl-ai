@@ -1,13 +1,13 @@
 //! Write-side checks and warnings for flow rules.
 use crate::{
-    glob,
+    edit, glob,
     redact::single_line,
     schema,
     validate::{map, rows, text},
 };
 use anyhow::{Result, ensure};
 use hgl_ai_kit::hub;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeSet;
 
 const JOIN: &[&str] = &[
@@ -87,26 +87,10 @@ pub fn attribute(old: &Value, doc: &mut Value, event: &Value, base: u64, stamp: 
     let Some(incoming) = doc.get_mut("flow").and_then(Value::as_array_mut) else {
         return;
     };
+    let set = edit::attribution(event, base, stamp);
     for row in incoming {
-        let Some(fields) = row.as_object_mut() else {
-            continue;
-        };
-        fields.remove("set");
-        if let Some(prior) = rows(&old["flow"]).find(|prior| prior["id"] == row["id"]) {
-            let mut content = prior.clone();
-            if let Some(fields) = content.as_object_mut() {
-                fields.remove("set");
-            }
-            if *row == content && prior.get("set").is_some() {
-                *row = prior.clone();
-                continue;
-            }
-        }
-        let mut set = json!({"rev":base,"at":stamp,"by":event["by"],"reason":event["reason"]});
-        if let Some(thread) = event.get("thread") {
-            set["thread"] = thread.clone();
-        }
-        row["set"] = set;
+        let prior = rows(&old["flow"]).find(|prior| prior["id"] == row["id"]);
+        edit::attribute(row, prior, &set);
     }
 }
 
@@ -206,6 +190,7 @@ fn warnings_with_budget(flow: &Value, mut budget: glob::Budget) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn exhausted_shadow_budget_still_reports_omitted_proofs() {

@@ -1,4 +1,4 @@
-//! The watcher's single event: `evt.watcher.stall.v2`.
+//! The watcher's stall event.
 
 use chrono::TimeDelta;
 use hgl_ai_kit::About;
@@ -43,7 +43,7 @@ pub struct Stall {
     pub level_tag: Option<String>,
     /// Envelope `about` field.
     pub about: Option<About>,
-    /// The `evt.watcher.stall.v2` body.
+    /// The stall event body.
     pub body: Value,
     /// One-line human-readable description.
     pub summary: String,
@@ -63,7 +63,16 @@ impl Stall {
     }
 }
 
-/// The `limit` object on an `evt.watcher.stall.v2` body.
+/// New reader stalls use v4. Existing stalls and persisted outbox entries keep v2.
+pub(crate) fn contract(body: &Value) -> (&'static str, u32) {
+    if body["kind"] == "reader_stopped" {
+        ("evt.watcher.stall.v4", 4)
+    } else {
+        ("evt.watcher.stall.v2", 2)
+    }
+}
+
+/// The `limit` object on a stall event body.
 pub fn limit_secs(name: &str, limit: TimeDelta) -> Value {
     let secs = limit.num_seconds();
     if secs > 0 {

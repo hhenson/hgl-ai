@@ -5,9 +5,10 @@ use crate::{
     redact::single_line,
     schema,
     screen::ScreenRule,
+    waiver,
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Message, hub};
+use hgl_ai_kit::{Message, Time, hub};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,6 +21,33 @@ pub fn check_reason(reason: &str) -> Result<()> {
         "reason must be one line of 1 to 200 bytes"
     );
     Ok(())
+}
+
+pub fn attribution(event: &Value, base: u64, stamp: &str) -> Value {
+    let mut set = json!({"rev":base,"at":stamp,"by":event["by"],"reason":event["reason"]});
+    if let Some(thread) = event.get("thread") {
+        set["thread"] = thread.clone();
+    }
+    set
+}
+
+/// Record a change in content, keeping the original attribution on a no-op.
+pub fn attribute(value: &mut Value, prior: Option<&Value>, set: &Value) {
+    let Some(fields) = value.as_object_mut() else {
+        return;
+    };
+    fields.remove("set");
+    if let Some(prior) = prior
+        && prior.get("set").is_some()
+    {
+        let mut content = prior.clone();
+        content.as_object_mut().unwrap().remove("set");
+        if *value == content {
+            *value = prior.clone();
+            return;
+        }
+    }
+    value["set"] = set.clone();
 }
 
 /// Who may ask for a change of a key.
@@ -38,13 +66,14 @@ use Asker::{Controller, Operator, Owner};
 /// is set by [`ANYONE`]. To let another asker set a key, add it to the key's row.
 /// In a row `*` is one name of a map. Its key holds more than that field, so such a row
 /// limits only the field.
-const SETTERS: [(&str, &[Asker]); 19] = [
+const SETTERS: [(&str, &[Asker]); 20] = [
     ("runbook", &[Owner, Operator]),
     ("seat", &[Owner, Operator]),
     ("context", &[Owner, Operator]),
     ("screen_rules", &[Owner, Operator]),
     ("review", &[Owner, Operator]),
     ("flow", &[Owner, Operator]),
+    ("waivers", &[Owner, Operator]),
     ("lander", &[Owner, Operator]),
     // Its menu, and its limits for a day (hgl-ai#3954).
     ("deputy", &[Owner, Operator]),
@@ -309,6 +338,10 @@ fn write(
         section != "flow" || sub.is_none(),
         "set flow as a whole list"
     );
+    ensure!(
+        section != "waivers" || sub.is_some() || value.is_null(),
+        "use waivers.ID"
+    );
     if section == "lander" {
         let repo = sub
             .and_then(|s| s.strip_prefix("batch."))
@@ -407,10 +440,11 @@ fn screen_rules(v: Option<&Value>) -> Option<Value> {
 /// What a row of [`SETTERS`] limits, as its readers see it: screen rules typed, with
 /// their defaults, the bridge hosts with their seats as sets, and the owner-only actions
 /// with their default.
-fn view(row: &str, doc: &Value) -> Value {
+fn view(row: &str, doc: &Value, now: Time) -> Value {
     match row {
         // An empty reviewer group is a valid named selector. Never prune it.
         "review" => doc[row].clone(),
+        "waivers" => waiver::unexpired(&doc[row], now),
         "screen_rules" => effective(screen_rules(doc.get(row)).as_ref().or(doc.get(row))),
         "fleet.bridge_hosts" => {
             let hosts = &doc["fleet"]["bridge_hosts"];
@@ -441,11 +475,11 @@ fn field(v: &Value, path: &str) -> Value {
 
 /// Field edits, whole-section replacements and reverts must leave what their asker may
 /// not set as it was, as its readers see it.
-pub fn authorize_change(m: &Message, old: &Value, doc: &Value) -> Result<()> {
+pub fn authorize_change(m: &Message, old: &Value, doc: &Value, now: Time) -> Result<()> {
     let asker = asker(m)?;
     for (row, may) in SETTERS {
         let allowed = asker.is_some_and(|a| may.contains(&a));
-        if !allowed && view(row, old) != view(row, doc) {
+        if !allowed && view(row, old, now) != view(row, doc, now) {
             return Err(refusal(m, row, may));
         }
     }

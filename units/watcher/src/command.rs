@@ -8,7 +8,8 @@ use hgl_ai_kit::command::{self, Command, Ctx, Done, Usage, WithValue};
 use serde_json::{Value, json};
 
 use crate::disk::{self, LARGEST};
-use crate::{schema, service};
+use crate::readers::{self, Placements};
+use crate::{schema, service, stall};
 
 pub const USAGE: &str = "usage: hgl-ai watcher <serve|check|health|override>";
 
@@ -58,16 +59,27 @@ pub fn grouped_health(cmd: &dyn Command, ctx: &Ctx) -> Result<Done> {
 /// `hgl-ai watcher check`: run every check once and print what a tick would publish,
 /// without publishing anything or touching the ledger.
 pub async fn run_check(hub: &dyn Hub) -> Result<Done> {
-    let (stalls, picture) = service::check_once(hub).await?;
+    run_check_with_placements(hub, &Placements::new()).await
+}
+
+pub async fn run_check_with_placements(hub: &dyn Hub, placements: &Placements) -> Result<Done> {
+    let (stalls, picture) = service::check_once_with_placements(hub, placements).await?;
     let bodies: Vec<Value> = stalls.iter().map(|s| s.body.clone()).collect();
-    if let Some(stall) = stalls
-        .iter()
-        .find(|stall| !schema::accepts("evt.watcher.stall.v2", &stall.body))
-    {
-        return Err(anyhow!("{}: invalid evt.watcher.stall.v2", stall.key));
+    for stall in &stalls {
+        let (id, _) = stall::contract(&stall.body);
+        if !schema::accepts(id, &stall.body) {
+            return Err(anyhow!("{}: invalid {id}", stall.key));
+        }
     }
+    let incomplete = if picture.rules.limits().reader_stopped.is_some()
+        && readers::placements_missing(placements)
+    {
+        Some(readers::MISSING_PLACEMENTS.to_owned())
+    } else {
+        picture.readers.incomplete()
+    };
     let mut text = String::new();
-    if stalls.is_empty() {
+    if stalls.is_empty() && incomplete.is_none() {
         text.push_str("fleet healthy\n");
     }
     for stall in &stalls {
@@ -96,6 +108,15 @@ pub async fn run_check(hub: &dyn Hub) -> Result<Done> {
             .map(|(name, bytes)| format!("{name} {}", disk::human_bytes(*bytes)))
             .collect();
         writeln!(text, "largest trees: {}", list.join(", ")).expect("string write");
+    }
+    if let Some(reason) = incomplete {
+        let err = anyhow!("reader stall check incomplete: {reason}");
+        return Err(WithValue::new(
+            err,
+            json!({ "stalls": bodies, "reader_check_error": reason }),
+        )
+        .text(text)
+        .into());
     }
     if stalls.is_empty() {
         return Ok(Done::new(json!(bodies), text));

@@ -212,6 +212,17 @@ oversized reply leaves the outcome of a send unknown.
 `testing::relay::PlayedRelay` is that endpoint in front of a hub in memory. Give a command
 its `env()` as `ctx.env`; `exchanges()` has the lines, in the contract's form.
 
+## Inspecting a durable reader
+
+`Hub::reader_state("state", "state", EVENTS)` reads the state of `state~state`
+without opening it, pulling a message or settling a delivery. It needs the stream's
+consumer information right. Only a missing reader returns `Ok(None)`. A refusal or
+an unavailable hub returns an error.
+
+Compare `settled` (the stream sequence at the acknowledgement floor) only while
+`created` stays the same. A replacement starts its own history. `waiting` counts
+matching messages still to deliver and deliveries still awaiting settlement.
+
 ## Read rights
 
 `Layout::with_units` takes each `unit.toml` beside the `hub.toml` files
