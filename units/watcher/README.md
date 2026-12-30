@@ -1,13 +1,13 @@
 # Watcher
 
 The v3 watcher unit (`hgl-ai#2399`, card **watcher** in `design/v3/3-contracts.md`): looks
-for what is stuck and publishes `evt.watcher.stall.v2`. It never acts on a stall and keeps
+for what is stuck and publishes `evt.watcher.stall`. It never acts on a stall and keeps
 no limit in its code.
 
-- **Provides:** `evt.watcher.stall.v2`.
+- **Provides:** `evt.watcher.stall.v2` and `evt.watcher.stall.v4`.
 - **Consumes:** `evt.scheduler.tick.v1`, `doc.scheduler.heartbeat.v1`, `doc.rules.v2`,
   `doc.state.task.v1`, `doc.state.pr.v1`, `doc.state.seat.v2`, `doc.state.host.v1`,
-  `doc.state.unit.v1`.
+  `doc.state.unit.v1`, `doc.deploy.host.v1`.
 - **Commands:** `hgl-ai watcher serve`, `hgl-ai watcher check [--json]`,
   `hgl-ai watcher health`, `hgl-ai watcher override <skip|unskip> ...`.
 
@@ -25,6 +25,35 @@ another unit is needed. A fresh heartbeat clears the incident at once. Where the
 heartbeat, the limit counts from when the watcher first missed it, also for a tick and for
 `watcher check`.
 This is a time-out inside a part and no timed job (hgl-ai#999, Q3, option a).
+
+## Stopped event readers
+
+Deploy State (#7003) and Notifier (#7004) with v4 support before setting
+`stall_limits.reader_stopped` in `doc.rules.v2`. That setting enables the check.
+Owner notifications also require a matching Notifier urgent rule.
+
+In the Watcher host file, list the expected placements by host and unit. Each
+value is the service's hub identity.
+
+```toml
+[watcher.placements.host-a]
+state = "state"
+builder = "builder.host-a"
+```
+
+Watcher checks the standard EVT durable for each listed service whose deployment
+report records it as installed. Update the placements and restart Watcher when
+retiring a host or service. A backlog starts aging on the first scan that sees it.
+If a report or reader observation is unavailable, Watcher keeps that reader's
+previous wait and continues the other checks.
+Health fails if the rule is enabled and the placement inventory is empty.
+`watcher check` returns an error when it cannot complete the reader check,
+including when run through a relay that cannot inspect readers. It still reports
+other stalls. In JSON, an incomplete result includes `reader_check_error` and
+`stalls`.
+Advancing the acknowledgement floor, draining the backlog, or recreating the durable
+ends that wait. A stall reports the service, the current count of unsettled events,
+and when the wait was first observed.
 
 ## The ledger
 
@@ -92,7 +121,7 @@ both `seat` and `parts` and gate `ids` reopening), `restart_hold`, `reboot_pendi
 ### Not carried
 
 - Sending notes to seats or owner `Status` posts directly (watcher publishes
-  `evt.watcher.stall.v2` only; coordinator and notifier act on it).
+  `evt.watcher.stall` only; coordinator and notifier act on it).
 - `sweep` (`crates/gh/src/power/reoffer.rs`), nightly/gate-speed tick serving, host
   directory walks (`largest`/`over_budget` read `doc.state.host.trees`), and Forge/Bus
   live tests that exercise v2's `Bus`, `Forge`, `Gh`, `LandLock`, or controller note
