@@ -10,24 +10,57 @@ mod examples;
 #[tokio::test(start_paused = true)]
 async fn service() {
     let e = examples::Examples::new();
-    let manifest = e.manifest();
-    let roots = e.roots();
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().to_path_buf();
-    contract::service_with(
-        &e.roots(),
-        &manifest,
-        |_| {},
-        |hub| async move {
-            let contracts = Contracts::open(&roots).unwrap();
-            let worker = state::seed(hub.as_ref(), &path, &contracts).await;
-            Builder::service(hub)
-                .start(Builder::new(contracts, worker))
-                .await
-        },
-    )
-    .await
-    .assert_clean();
+    // Play every request against its own fixture. The kept gate and its
+    // release share an ID, an addressed host and a 24-hour time window.
+    for stack in [false, true] {
+        let roots = e.roots();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_path_buf();
+        let manifest = path.join("unit.toml");
+        let mut unit: toml::Table = include_str!("../unit.toml").parse().unwrap();
+        unit.get_mut("provides")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .retain(|v| {
+                let id = v.as_str().unwrap();
+                if id.starts_with("req.") || id.starts_with("override.") {
+                    return stack
+                        == matches!(id, "req.builder.run.v3" | "req.builder.release-pack.v1");
+                }
+                true
+            });
+        if stack {
+            unit.get_mut("consumes")
+                .unwrap()
+                .as_array_mut()
+                .unwrap()
+                .retain(|v| !v.as_str().unwrap().starts_with("evt."));
+        }
+        std::fs::write(&manifest, toml::to_string(&unit).unwrap()).unwrap();
+        contract::service_with(
+            &e.roots(),
+            &manifest,
+            |player| {
+                if stack {
+                    player.clock.set("2026-12-18T16:42:00Z".parse().unwrap());
+                }
+            },
+            |hub| async move {
+                let contracts = Contracts::open(&roots).unwrap();
+                let worker = if stack {
+                    state::stack(hub.as_ref(), &path, &contracts).await
+                } else {
+                    state::seed(hub.as_ref(), &path, &contracts).await
+                };
+                Builder::service(hub)
+                    .start(Builder::new(contracts, worker))
+                    .await
+            },
+        )
+        .await
+        .assert_clean();
+    }
 }
 
 #[test]
