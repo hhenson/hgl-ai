@@ -27,6 +27,8 @@ pub(crate) enum Train {
     #[default]
     Ordinary,
     Single,
+    /// A merge of HEAD onto MAIN at RESTAGED_TIP, with the same tree as HEAD.
+    Staged(u64),
     Two,
     WrongFirstTree,
     Revert,
@@ -262,7 +264,7 @@ impl Executor for Script {
         let train = *self.train.lock().unwrap();
         let merged_recipe = self.merged_recipe.lock().unwrap().clone();
         let changed = self.merged.load(Ordering::Relaxed) && merged_recipe.is_some();
-        let tip = if train == Train::Restaged || changed {
+        let tip = if matches!(train, Train::Restaged | Train::Staged(_)) || changed {
             RESTAGED_TIP
         } else {
             HEAD
@@ -309,6 +311,9 @@ impl Executor for Script {
             ["rev-parse", "HEAD"] | ["log", ..] => tip,
             ["--no-replace-objects", "show", "--no-patch", .., at, "--"] => match (*at, train) {
                 (_, Train::Ordinary) => &format!("{TREE}\0{MAIN}\0ordinary"),
+                (RESTAGED_TIP, Train::Staged(pr)) => {
+                    &format!("{TREE}\0{MAIN} {HEAD}\0Batch: merge #{pr} at {HEAD}")
+                }
                 (HEAD, Train::Single) => {
                     &format!("{TREE}\0{MAIN} {ONE}\0Batch: merge #12 at {ONE}")
                 }
@@ -337,6 +342,7 @@ impl Executor for Script {
             ] => {
                 assert_eq!(*attr, format!("--attr-source={parent}"));
                 match (*parent, *member, train) {
+                    (MAIN, HEAD, Train::Staged(_)) => TREE,
                     (MAIN, ONE, Train::Single | Train::WrongFirstTree) => TREE,
                     (MAIN, ONE, _) => FIRST_TREE,
                     (FIRST_MERGE, TWO, Train::Revert) => SECOND_TREE,
@@ -365,7 +371,7 @@ impl Executor for Script {
             | ["--no-replace-objects", "diff-tree", .., MAIN, TWO] => "A\0units/second/change\0",
             ["--no-replace-objects", "diff-tree", .., MAIN, TREE] => match train {
                 Train::Revert => "A\0units/second/change\0",
-                Train::Ordinary | Train::Single => &change,
+                Train::Ordinary | Train::Single | Train::Staged(_) => &change,
                 _ => "A\0units/demo/change\0A\0units/second/change\0",
             },
             ["rev-parse", "HEAD^{tree}"] | ["--no-replace-objects", "write-tree"] => TREE,
