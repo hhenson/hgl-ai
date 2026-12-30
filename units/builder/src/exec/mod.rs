@@ -782,6 +782,13 @@ const FETCH_MAIN: &[&str] = &[
     "+refs/heads/main:refs/remotes/origin/main",
 ];
 
+/// The recipe inputs needed before its selected steps run.
+#[derive(Default)]
+pub struct FetchInputs<'a> {
+    pub steps: &'a [&'a crate::recipe::Step],
+    pub sources: &'a [crate::recipe::Source],
+}
+
 pub trait Executor: Send + Sync {
     /// `local`, `container` or `ssh`.
     fn kind(&self) -> &'static str;
@@ -897,9 +904,9 @@ pub trait Executor: Send + Sync {
     /// build scripts, no package scripts, no checkout configuration). Its logs go into
     /// `log_dir`. `Err` says why; the build is then not run, never failed (hgl-ai#555).
     /// `dir` is the unit's directory in the checkout, `.` for the checkout itself. It has
-    /// the default lockfiles. `steps` are the selected steps, which can name further
+    /// the default lockfiles. `inputs.steps` are the selected steps, which can name further
     /// Cargo manifests relative to their working directories.
-    /// It also stages `sources` (hgl-ai#636) and returns each one's variable and
+    /// It also stages `inputs.sources` (hgl-ai#636) and returns each one's variable and
     /// directory; an executor that does not stage them returns none, and a step that
     /// needs one is not run.
     fn fetch_dependencies(
@@ -907,8 +914,7 @@ pub trait Executor: Send + Sync {
         _ws: &Workspace,
         _dir: &str,
         _cargo: Option<&CargoPaths>,
-        _steps: &[&crate::recipe::Step],
-        _sources: &[crate::recipe::Source],
+        _inputs: FetchInputs<'_>,
         _log_dir: &Path,
         _cancel: &Cancel,
     ) -> Result<Vec<(String, String)>, String> {

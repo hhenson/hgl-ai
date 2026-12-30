@@ -1130,8 +1130,10 @@ fn drive_inner<const WIDTH: usize>(
             ws,
             &dir,
             opts.cargo.as_ref(),
-            &steps,
-            &sources,
+            crate::exec::FetchInputs {
+                steps: &steps,
+                sources: &sources,
+            },
             log_dir,
             cancel,
         ) {

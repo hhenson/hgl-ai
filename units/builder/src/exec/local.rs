@@ -18,8 +18,8 @@ mod tree;
 
 use super::launch::Launcher;
 use super::{
-    Cancel, CargoPaths, Checkout, Executor, HostError, HostOps, Out, Prep, Probe, StepRun,
-    StepSpec, Takeover, Unremoved, Workspace, checkout, expand_vars, remove_job, wildcard,
+    Cancel, CargoPaths, Checkout, Executor, FetchInputs, HostError, HostOps, Out, Prep, Probe,
+    StepRun, StepSpec, Takeover, Unremoved, Workspace, checkout, expand_vars, remove_job, wildcard,
 };
 
 pub struct Local {
@@ -860,8 +860,7 @@ impl Local {
         ws: &Workspace,
         dir: &str,
         cargo: Option<&CargoPaths>,
-        steps: &[&crate::recipe::Step],
-        sources: &[crate::recipe::Source],
+        inputs: FetchInputs<'_>,
         log_dir: &Path,
         cancel: &Cancel,
     ) -> Result<Vec<(String, String)>, String> {
@@ -917,7 +916,7 @@ impl Local {
                 toolchain: None,
             },
         };
-        let fetches = super::fetch::plan(&paths, &tools, steps, log_dir)?;
+        let fetches = super::fetch::plan(&paths, &tools, inputs.steps, log_dir)?;
         if let Some(super::fetch::Tool::Cargo(cargo, _)) = fetches.first().map(|f| &f.tool) {
             paths.rust = crate::cache::fetch_env::resolve_rust(
                 &home,
@@ -953,7 +952,7 @@ impl Local {
         super::fetch::prepare_shared(&paths, &mut runs, log_dir, &mut runner)?;
         let step_home = step_cargo_home(&roots.cache, cargo);
         super::fetch::link_step_cargo_home(&step_home, &layout.cargo)?;
-        self.profiled_sources(&layout, sources, log_dir, cancel)
+        self.profiled_sources(&layout, inputs.sources, log_dir, cancel)
     }
 
     fn profiled_sources(
@@ -1887,8 +1886,15 @@ impl Executor for Local {
         let mut dependency = ws.clone();
         dependency.src = src.to_string_lossy().into_owned();
         std::fs::create_dir_all(log_dir).map_err(|e| format!("Cargo fetch logs: {e}"))?;
-        self.profiled_fetch(&dependency, ".", cargo, &[], &[], log_dir, cancel)
-            .map(|_| ())
+        self.profiled_fetch(
+            &dependency,
+            ".",
+            cargo,
+            FetchInputs::default(),
+            log_dir,
+            cancel,
+        )
+        .map(|_| ())
     }
 
     fn gate_preflight(
@@ -1943,8 +1949,7 @@ cargo fetch --offline --locked --target "$host""#;
         ws: &Workspace,
         dir: &str,
         cargo: Option<&CargoPaths>,
-        steps: &[&crate::recipe::Step],
-        sources: &[crate::recipe::Source],
+        inputs: FetchInputs<'_>,
         log_dir: &Path,
         cancel: &Cancel,
     ) -> Result<Vec<(String, String)>, String> {
@@ -1954,13 +1959,13 @@ cargo fetch --offline --locked --target "$host""#;
                 .map_err(|why| format!("{why}. Repair: {}", crate::cache::apple::REPAIR))?;
             match self.mac_mode(ws) {
                 Ok(MacStepMode::MultiUser) => {
-                    return self.profiled_fetch(ws, dir, cargo, steps, sources, log_dir, cancel);
+                    return self.profiled_fetch(ws, dir, cargo, inputs, log_dir, cancel);
                 }
                 Ok(_) => {}
                 Err(e) => return Err(format!("Seatbelt builder-step: {e}")),
             }
         }
-        self.plain_sources(ws, sources, log_dir, cancel)
+        self.plain_sources(ws, inputs.sources, log_dir, cancel)
     }
 
     fn cxx_store(

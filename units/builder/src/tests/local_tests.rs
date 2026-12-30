@@ -259,8 +259,7 @@ impl Executor for OfflineFetch {
         ws: &crate::exec::Workspace,
         dir: &str,
         _: Option<&crate::exec::CargoPaths>,
-        steps: &[&crate::recipe::Step],
-        sources: &[crate::recipe::Source],
+        crate::exec::FetchInputs { steps, sources }: crate::exec::FetchInputs<'_>,
         _: &Path,
         _: &crate::exec::Cancel,
     ) -> Result<Vec<(String, String)>, String> {
