@@ -22,7 +22,7 @@ fn clone_tree(_source: &Path, _target: &Path) -> std::io::Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
-use crate::place::{Place, User, build_id, invalid, parse, real_dir, turn_id};
+use crate::place::{Actor, Place, User, build_id, invalid, parse, real_dir, turn_id};
 use crate::submodule::Fill;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -57,6 +57,12 @@ struct Ask {
 }
 
 impl Ask {
+    fn implement_head<'a>(&self, create: &'a Value) -> Option<&'a str> {
+        create["head"]
+            .as_str()
+            .filter(|_| matches!(self.create, Some(Create::Implement { .. })))
+    }
+
     /// The one other user whose claim `user` replaces.
     fn owed(&self, user: &User) -> Option<User> {
         match (&self.recover, user) {
@@ -173,7 +179,21 @@ impl Ask {
                     && self.at.is_some() != self.create.is_some()
                     && !matches!(self.create, Some(Create::Review { .. })) =>
             {
-                Self::validate_create(&request["create"])
+                let create = &request["create"];
+                if matches!(self.create, Some(Create::Implement { .. }))
+                    && create.get("head").is_some()
+                    && (self.recover.is_some()
+                        || !matches!(
+                            user,
+                            User::Turn { seat: Actor::Worker { role, .. }, .. }
+                                if matches!(role.as_str(), "impl" | "pin")
+                        ))
+                {
+                    return Err(invalid(
+                        "implement head requires a writer turn without recover",
+                    ));
+                }
+                Self::validate_create(create)
             }
             _ => Err(invalid("invalid make request")),
         }
@@ -269,7 +289,7 @@ impl Trees {
             self.recover_partial(p)?;
         }
         if reused {
-            self.ready_submodules(p)?;
+            self.ready_submodules(p, ask.implement_head(&request["create"]).is_none())?;
         }
         let mut result = json!({"key":key,"dir":dir,"reused":reused});
         if let Some(task) = &p.task {
@@ -310,7 +330,17 @@ impl Trees {
                     made => {
                         let made = made?;
                         // Only a turn can repair what it finds.
-                        self.fill_place(p, if non_turn { Fill::Copy } else { Fill::Worker })?;
+                        if let Some(head) = ask.implement_head(&request["create"]) {
+                            let _guard = self.lock_clone(&p.repo)?;
+                            self.check_exact_worker(dir, &made.file, head)?;
+                            self.checkout_is_clean(&dir.join("src"), head)?;
+                            self.fill_locked(p, Fill::Worker)?;
+                            self.check_exact_worker(dir, &made.file, head)?;
+                            self.checkout_is_clean(&dir.join("src"), head)?;
+                            p.keep_head(head)?;
+                        } else {
+                            self.fill_place(p, if non_turn { Fill::Copy } else { Fill::Worker })?;
+                        }
                         result["reused"] = made.reused.into();
                         if non_turn {
                             self.check_worker_input(p, &made.file)?;
@@ -359,7 +389,7 @@ impl Trees {
     }
 
     /// Before anything moves the checkout: its paths are still those of the stopped fill.
-    fn ready_submodules(&self, place: &Place) -> Result<()> {
+    fn ready_submodules(&self, place: &Place, note_pins: bool) -> Result<()> {
         let _guard = self.lock_clone(&place.repo)?;
         if self.verify_checkout(&place.dir, &place.repo).is_err() {
             // The checks that follow judge it.
@@ -367,7 +397,8 @@ impl Trees {
         }
         let src = place.dir.join("src");
         self.drop_unfinished(&src)?;
-        if place.suffix != Some("gate")
+        if note_pins
+            && place.suffix != Some("gate")
             && let Err(e) = self.note_submodules(&src)
         {
             tracing::warn!(key = %place.key, "reading the submodules: {e}");
@@ -437,14 +468,58 @@ impl Trees {
     /// clone's own copy proves nothing.
     fn take_served_base(&self, clone: &Path, dir: &Path, repo: &str, base: &str) -> Result<()> {
         mkdir(&dir.join("tmp"))?;
-        if !self.serves(&dir.join("src"), repo, base)? {
-            return Err(TreeError::BranchBlocked(
-                "requested base is not on the forge".into(),
+        let scratch = clean::scratch_dir(dir)?;
+        self.fetch_served_commit(clone, &scratch, repo, base, "base")
+            .map_err(|error| TreeError::BranchBlocked(error.to_string()))
+    }
+
+    fn fetch_served_commit(
+        &self,
+        clone: &Path,
+        scratch: &Path,
+        repo: &str,
+        commit: &str,
+        kind: &str,
+    ) -> Result<()> {
+        let url = self.remote.clone_url_for(repo);
+        let ids = [commit.to_owned()];
+        if !self.served_in(scratch, &url, &ids)? {
+            return Err(TreeError::Refused(
+                "not-on-forge",
+                format!("requested {kind} is not on the forge"),
             ));
         }
-        let url = self.remote.clone_url_for(repo);
-        self.fetch_commits(clone, &url, &[base.to_owned()])
-            .map_err(|_| TreeError::BranchBlocked("could not fetch the requested base".into()))
+        self.fetch_commits(clone, &url, &ids)
+            .map_err(|_| TreeError::BranchBlocked(format!("could not fetch the requested {kind}")))
+    }
+
+    pub(super) fn take_exact_head(
+        &self,
+        clone: &Path,
+        dir: &Path,
+        repo: &str,
+        head: &str,
+    ) -> Result<()> {
+        self.fetch_exact_head(clone, &clean::scratch_dir(dir)?, repo, head)
+            .map_err(|error| TreeError::BranchBlocked(error.to_string()))
+    }
+
+    /// Fetch the named head under the clone lock without opening a task place.
+    pub(super) fn verify_head(&self, repo: &str, head: &str) -> Result<()> {
+        let _guard = self.lock_clone(repo)?;
+        let clone = self.ensure_clone(repo)?;
+        self.fetch_exact_head(&clone, self.layout.root(), repo, head)
+    }
+
+    fn fetch_exact_head(&self, clone: &Path, scratch: &Path, repo: &str, head: &str) -> Result<()> {
+        self.fetch_served_commit(clone, scratch, repo, head, "head")?;
+        if !self.commit_object(clone, head)? {
+            return Err(TreeError::Refused(
+                "not-on-forge",
+                "requested head is not a commit".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// With a task record, a merge must also join the commits it names, in
@@ -598,14 +673,23 @@ impl Trees {
                 )));
             }
         }
+        let head = ask.implement_head(create);
+        let source = match head {
+            Some(head) => ImplementBranch::Exact {
+                branch: &branch,
+                head,
+            },
+            None => ImplementBranch::Named(&branch),
+        };
         let made = self.create_for_checked(
             &Seat::default(),
             task,
             what,
             delivery.map(|d| (d.stream_created, d.seq)),
-            ImplementBranch::Named(&branch),
+            source,
         )?;
-        if made.reused
+        if head.is_none()
+            && made.reused
             && matches!(what, Create::Implement { .. })
             && let Refresh::Blocked {
                 why,
@@ -628,6 +712,27 @@ impl Trees {
             });
         }
         Ok(made)
+    }
+
+    fn check_exact_worker(&self, dir: &Path, file: &TaskFile, head: &str) -> Result<()> {
+        self.verify_checkout(dir, &file.repo)?;
+        let src = dir.join("src");
+        let branch = file
+            .local()
+            .ok_or_else(|| invalid("missing writable branch"))?;
+        check_branch(branch)?;
+        if self.head_ref(&src)?.as_deref() != Some(format!("refs/heads/{branch}").as_str()) {
+            return Err(TreeError::BranchBlocked(
+                "HEAD is not on the tree's own branch".into(),
+            ));
+        }
+        let current = self.head_and_state(&src)?;
+        if current != head {
+            return Err(TreeError::BranchBlocked(format!(
+                "the working tree stands at {current}"
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) fn verify_checkout(&self, dir: &Path, repo: &str) -> Result<()> {
@@ -676,6 +781,50 @@ impl Trees {
             return Err(unpushed());
         }
         Ok(head)
+    }
+
+    /// Validate both refs independently before moving a checkout to a verified resume head.
+    pub(super) fn exact_move_source(
+        &self,
+        clone: &Path,
+        dir: &Path,
+        file: &TaskFile,
+    ) -> Result<(String, Option<String>)> {
+        let head = self.clean_head(dir, &file.repo)?;
+        let (_, tips) = self.pushed_heads(clone, &file.repo, "")?;
+        let src = dir.join("src");
+        let kept = |id: &str| place::kept_head(dir, id);
+        if !kept(&head)
+            && !self.start_pushed(&src, file, &head, &tips)?
+            && !self.serves(&src, &file.repo, &head)?
+        {
+            return Err(unpushed());
+        }
+        let mut old = None;
+        if let Some(local) = file.local() {
+            check_branch(local)?;
+            if self
+                .live_tree_of(clone, &file.repo, local, Some(dir))?
+                .is_some()
+            {
+                return Err(TreeError::BranchBlocked(
+                    "another tree holds the local branch".into(),
+                ));
+            }
+            old = self.direct_branch_tip(&src, &format!("refs/heads/{local}"))?;
+            if let Some(tip) = old.as_deref()
+                && !kept(tip)
+                && !self.is_pushed(&src, tip, &tips)?
+                && !self.serves(&src, &file.repo, tip)?
+            {
+                return Err(unpushed());
+            }
+        }
+        // The old worktree has passed its cleanliness check, including .gitmodules.
+        if let Err(e) = self.note_submodules(&src) {
+            tracing::warn!(repo = %file.repo, issue = file.issue, "reading the submodules: {e}");
+        }
+        Ok((head, old))
     }
 
     /// [`Trees::published`], where a head that this place proved before still counts: its
@@ -809,8 +958,9 @@ impl Trees {
                 && real_dir(&primary.join("build"))?
             {
                 seed_output(&primary.join("build"), &build)?;
-                drop_cmake_trees(&build)?;
-                seed_roots(primary, dir)?;
+                if drop_cmake_trees(&self.layout, &build)? {
+                    seed_roots(primary, dir)?;
+                }
             } else {
                 mkdir(&build)?
             }
@@ -959,31 +1109,44 @@ fn seed_roots(primary: &Path, dir: &Path) -> Result<()> {
     std::fs::write(&target, record).map_err(|e| TreeError::io(&target, e))
 }
 
-/// Remove the copied build trees of CMake and Ninja that stand directly in `build`. Their
-/// files name the sources of the place that they were made in, which the sandbox on macOS
-/// refuses to a build of another place.
-fn drop_cmake_trees(build: &Path) -> Result<()> {
-    let entries = std::fs::read_dir(build).map_err(|e| TreeError::io(build, e))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| TreeError::io(build, e))?;
-        let dir = entry.path();
-        let kind = entry.file_type().map_err(|e| TreeError::io(&dir, e))?;
-        if !kind.is_dir() {
+/// CMake and Ninja can name sources the macOS sandbox denies to another checkout.
+/// Return whether the copy retained the build root and can use its roots record.
+fn drop_cmake_trees(layout: &Layout, build: &Path) -> Result<bool> {
+    let mut pending = vec![build.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        if has_cmake_marker(&dir)? {
+            if dir == build {
+                remove::remove_dir(layout, &dir)?;
+                mkdir(build)?;
+                return Ok(false);
+            }
+            remove::remove_seeded_child(layout, &dir)?;
             continue;
         }
-        for name in [".ninja_deps", "CMakeCache.txt"] {
-            let marker = dir.join(name);
-            match marker.symlink_metadata() {
-                Ok(_) => {
-                    std::fs::remove_dir_all(&dir).map_err(|e| TreeError::io(&dir, e))?;
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(TreeError::io(&marker, e)),
+        let entries = std::fs::read_dir(&dir).map_err(|e| TreeError::io(&dir, e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| TreeError::io(&dir, e))?;
+            let kind = entry
+                .file_type()
+                .map_err(|e| TreeError::io(&entry.path(), e))?;
+            if kind.is_dir() {
+                pending.push(entry.path());
             }
         }
     }
-    Ok(())
+    Ok(true)
+}
+
+fn has_cmake_marker(dir: &Path) -> Result<bool> {
+    for name in [".ninja_deps", "CMakeCache.txt"] {
+        let marker = dir.join(name);
+        match marker.symlink_metadata() {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(TreeError::io(&marker, e)),
+        }
+    }
+    Ok(false)
 }
 
 fn seed_output(source: &Path, target: &Path) -> Result<()> {
@@ -1009,27 +1172,125 @@ fn seed_output(source: &Path, target: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn a_seeded_build_drops_nested_cmake_and_ninja_trees() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout::new(root.path()).unwrap();
+        let build = layout.root().join("build");
+        for marker in [
+            "native-sdk/case/.ninja_deps",
+            "target/debug/build/pkg/out/build/CMakeCache.txt",
+        ] {
+            let file = build.join(marker);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "paths").unwrap();
+        }
+        fs::write(build.join("target/debug/keep"), "made").unwrap();
+        symlink(root.path(), build.join("native-sdk/linked")).unwrap();
+
+        assert!(drop_cmake_trees(&layout, &build).unwrap());
+        assert!(!build.join("native-sdk/case").try_exists().unwrap());
+        assert!(
+            !build
+                .join("target/debug/build/pkg/out/build")
+                .try_exists()
+                .unwrap()
+        );
+        assert!(build.join("target/debug/keep").is_file());
+        assert!(build.join("native-sdk/linked").is_symlink());
+    }
+
+    #[test]
+    fn a_seeded_build_drops_a_marked_child_under_a_read_only_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout::new(root.path()).unwrap();
+        let build = layout.root().join("build");
+        let parent = build.join("native-sdk");
+        let case = parent.join("case");
+        fs::create_dir_all(&case).unwrap();
+        fs::write(case.join("CMakeCache.txt"), "paths").unwrap();
+        fs::write(parent.join("keep"), "made").unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = drop_cmake_trees(&layout, &build);
+        let mode = fs::metadata(&parent).unwrap().permissions().mode();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.unwrap());
+        assert_eq!(mode & 0o777, 0o555);
+        assert!(!case.try_exists().unwrap());
+        assert!(parent.join("keep").is_file());
+    }
+
+    #[test]
+    fn a_seeded_build_with_a_root_marker_starts_empty() {
+        for marker in ["CMakeCache.txt", ".ninja_deps"] {
+            let root = tempfile::tempdir().unwrap();
+            let layout = Layout::new(root.path()).unwrap();
+            let build = layout.root().join("build");
+            fs::create_dir_all(build.join("objects")).unwrap();
+            fs::write(build.join(marker), "paths").unwrap();
+            fs::write(build.join("objects/one.o"), "made").unwrap();
+
+            assert!(!drop_cmake_trees(&layout, &build).unwrap());
+            assert!(fs::read_dir(&build).unwrap().next().is_none(), "{marker}");
+        }
+    }
 
     #[test]
     fn a_seeded_build_keeps_all_but_the_trees_of_cmake_and_ninja() {
         let root = tempfile::tempdir().unwrap();
+        let layout = Layout::new(root.path().join("work")).unwrap();
+        let build = layout.root().join("build");
         for file in [
             "out",
             "groups/a/lib",
-            "groups/a/CMakeCache.txt",
+            "groups/b/CMakeCache.txt",
             "cpp-plain/CMakeCache.txt",
+            "cpp-plain/_deps/readonly/header.h",
             "cpp-fast/.ninja_deps",
         ] {
-            let file = root.path().join(file);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(file, "made").unwrap();
+            let file = build.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "made").unwrap();
         }
-        drop_cmake_trees(root.path()).unwrap();
-        for kept in ["out", "groups/a/lib", "groups/a/CMakeCache.txt"] {
-            assert!(root.path().join(kept).is_file(), "{kept}");
+        let readonly = build.join("cpp-plain/_deps/readonly");
+        fs::set_permissions(readonly, fs::Permissions::from_mode(0o555)).unwrap();
+        let target = root.path().join("outside");
+        fs::create_dir(&target).unwrap();
+        let outside = target.join("CMakeCache.txt");
+        fs::write(&outside, "original").unwrap();
+        symlink(&target, build.join("linked")).unwrap();
+        symlink(&target, build.join("cpp-fast/linked")).unwrap();
+
+        drop_cmake_trees(&layout, &build).unwrap();
+        assert!(build.join("linked").is_symlink());
+        assert_eq!(fs::read_to_string(outside).unwrap(), "original");
+        for kept in ["out", "groups/a/lib"] {
+            assert!(build.join(kept).is_file(), "{kept}");
         }
-        for gone in ["cpp-plain", "cpp-fast"] {
-            assert!(!root.path().join(gone).exists(), "{gone}");
+        for gone in ["cpp-plain", "cpp-fast", "groups/b"] {
+            assert!(!build.join(gone).try_exists().unwrap(), "{gone}");
+        }
+    }
+
+    #[test]
+    fn a_marker_lookup_denial_stops_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout::new(root.path()).unwrap();
+        let dir = layout.root().join("cpp");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o444)).unwrap();
+        let marker = dir.join(".ninja_deps");
+        // A privileged test runner can still search the directory.
+        if marker.symlink_metadata().unwrap_err().kind() == std::io::ErrorKind::PermissionDenied {
+            assert!(matches!(
+                drop_cmake_trees(&layout, layout.root()),
+                Err(TreeError::Io { path, source })
+                    if path == marker && source.kind() == std::io::ErrorKind::PermissionDenied
+            ));
         }
     }
 }

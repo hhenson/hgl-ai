@@ -43,12 +43,20 @@ makefiles of GCC stop at one. A task that ever had a place as `<repo>#N` keeps
 that name: removals leave their records under it. Each directory has `src`, `build`
 and `tmp`. The first copy seeds its build directory from the idle build
 output of the primary tree, and takes along the builder's record of the roots
-of that output (`tmp/build-generation`). It leaves out the build trees of CMake and
-Ninja, whose files name the sources of the primary tree. Main builds use `.main/<repo>`. One bare clone
+of that output (`tmp/build-generation`). CMake and Ninja files can name the
+primary tree's sources. The copy drops directories at any depth that contain
+`CMakeCache.txt` or `.ninja_deps` and skips symlinks during the walk. If `build`
+itself has either marker, the copy starts with an empty `build` and no roots record.
+Main builds use `.main/<repo>`. One bare clone
 serves the repository. Legacy seat directories still list, rebind and remove.
 
 A stable lock serializes changes to the place. `make` and `copy` leave the
 tree's user in `user.json` until a matching `free`. A reviewer needs `at`.
+
+`tree verify-head --request FILE --json` takes `repo` and a full lowercase
+commit ID in `head`. It checks that the configured origin serves the exact
+commit and fetches it into the shared clone under lock. It returns `repo` and
+`head` without opening a task checkout or taking a user claim.
 
 With `recover`, a turn that first does the round end an earlier turn of its seat owes
 takes the tree over that turn's claim, or takes a free one (hgl-ai#3088). Every other

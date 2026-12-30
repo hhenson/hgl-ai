@@ -456,7 +456,7 @@ impl Lander {
         let (clock, until) = (self.hub.clock(), self.now() + seconds(most));
         let looked = tokio::select! {
             biased;
-            looked = self.look(lane, s, &ask) => Some(looked),
+            looked = self.look(lane, s, &ask, None) => Some(looked),
             () = clock.until(until) => None,
         };
         let judged = match looked {
@@ -479,6 +479,9 @@ impl Lander {
         });
         let by = &named.request.env.sender;
         let mut body = standing.status(&ask, Some(main.as_str()), &units, (1, 1));
+        Batch::read(self.hub.as_ref(), repo, s.figures.batch)
+            .await
+            .show(&mut body);
         // It has no place in the queue.
         body.as_object_mut().context("no status")?.remove("queue");
         body["lines"][7]["record"] = json!(format!(

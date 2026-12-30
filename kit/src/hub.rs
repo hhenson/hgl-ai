@@ -1100,7 +1100,8 @@ pub type Revisions = BoxStream<'static, Result<Doc>>;
 /// `BusError` of v2, without what stays with the units that use it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HubError {
-    /// Exit code 10.
+    /// Exit code 10. For a write, the outcome may be unknown. If the hub received
+    /// the write or it is still in transit, it may take effect after this error.
     #[error("hub unreachable at {url}: {reason}")]
     Unreachable { url: String, reason: String },
     /// The hub refused what this identity may not publish, write, send or read.
@@ -1128,6 +1129,9 @@ pub type Result<T, E = HubError> = std::result::Result<T, E>;
 
 /// The hub, as one identity has connected to it. Each implementation is one of these:
 /// [`memory::MemoryHub`] for the unit tier and the hub on NATS for the rest.
+/// A write that returns [`HubError::Unreachable`] may still take effect. Retry an
+/// event or note with the same id to use the duplicate window in [`Self::publish`].
+/// A document write still has to meet its original revision condition when applied.
 #[async_trait]
 pub trait Hub: Send + Sync {
     /// The identity this connection publishes as: the envelope's sender.
@@ -1272,6 +1276,19 @@ pub trait Hub: Send + Sync {
         Err(HubError::Invalid("bounded reads are unsupported".into()))
     }
 
+    /// Inspect a durable on EVT or NOTE without opening or changing it. Only a
+    /// missing reader gives None. A failed or refused observation is an error.
+    async fn reader_state(
+        &self,
+        _identity: &str,
+        _durable: &str,
+        _stream: &str,
+    ) -> Result<Option<ReaderState>> {
+        Err(HubError::Invalid(
+            "reader information is unsupported".into(),
+        ))
+    }
+
     /// The delivery of the message at `place` to `identity`'s durable name `durable`
     /// is settled: acknowledged or terminated, so it is not given again. It confirms a
     /// settlement whose settler stopped before it could write it down. Both hubs
@@ -1328,6 +1345,27 @@ pub trait Hub: Send + Sync {
     /// The names of the documents under `prefix` (`doc.bridge.note.`), in order
     /// (`state_keys`).
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>>;
+}
+
+/// One observation of a durable reader ([`Hub::reader_state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReaderState {
+    /// Compare progress only while this creation time stays the same.
+    pub created: Time,
+    /// Stream sequence at the acknowledgement floor. A new reader starts
+    /// just before the first retained message, or at the tail of an empty stream.
+    pub settled: u64,
+    /// Matching messages still to deliver plus outstanding deliveries.
+    pub waiting: u64,
+}
+
+fn check_reader(identity: &str, durable: &str, stream: &str) -> Result<()> {
+    if !is_sender(identity) || !is_token(durable) || !matches!(stream, EVENTS | NOTES) {
+        return Err(HubError::Invalid(format!(
+            "{identity:?}, {durable:?} on {stream:?} is not a message reader"
+        )));
+    }
+    Ok(())
 }
 
 /// A stream as the hub has it now, and what was asked for as that stream names it

@@ -253,6 +253,8 @@ async fn the_gate_passes_with_the_replacement_build_and_test() -> Result<()> {
         change: None,
         originals: &[],
         after: 0,
+        visit: None,
+        moved: None,
         asked: &plan::Asked::new(),
         past: None,
         recorded: None,
@@ -412,6 +414,7 @@ async fn role_reuse_follows_the_asking_seat_and_ask_id() {
         assert!(g.pass().await.is_err());
     }
     for change in [
+        |g: &mut Gate| g.maker["notify"] = json!("impl-demo-7"),
         |g: &mut Gate| g.maker["notify_parts"]["issue"] = json!(8),
         |g: &mut Gate| g.maker["asked"]["request"]["env"]["seat_parts"]["issue"] = json!(8),
         |g: &mut Gate| g.maker["asked"]["request"]["body"]["notify"] = json!("impl-demo-7"),
@@ -564,7 +567,7 @@ async fn a_reused_release_run_must_execute_every_test_step() {
             .unwrap();
         assert!(
             DispatchPass::default()
-                .read(&hub.connect("lander"), RUN, id)
+                .read(&hub.connect("lander"), RUN, id, false)
                 .await
                 .is_err()
         );

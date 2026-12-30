@@ -1,5 +1,6 @@
 //! The worker on a scripted hub, checkout, executor and clock.
 mod gates;
+mod merged;
 mod rolls;
 use super::{
     faulty::{Fault, Faulty},
@@ -330,24 +331,29 @@ sha256='0bc8e7d2f7f23a9c31d824955d51e6b61eb4ffbe32ae2615696769d87c3a07a2'
 name='lint'
 run='cargo clippy --message-format=json'
 parser='cargo'
+parallel_safe=true
 [[step]]
 name='runtime-plain'
 run='cmake --build cpp-plain'
 env={CXX='g++-15'}
 cxx_cache={source='ccache-linux', mode='plain'}
 parser='gcc'
+parallel_safe=true
 [[step]]
 name='runtime-plain-test'
 run='ctest --test-dir cpp-plain'
 needs=['step:runtime-plain']
 parser='ctest'
+parallel_safe=true
 [[step]]
 name='compile'
 run='true'
+parallel_safe=true
 [[step]]
 name='check'
 run='true'
 needs=['step:compile']
+parallel_safe=true
 ",
     )
     .await;
@@ -456,7 +462,7 @@ async fn follower_behind_a_failed_leader(site: &Site) -> (String, queue::Hold) {
     started.await.unwrap();
     assert_eq!(site.saved(SECOND).await["phase"], "cleanup");
     drop(go);
-    let busy = slots.beside_build(Some(queue::tree(&site.ask(FIRST))), FIRST, None);
+    let busy = slots.beside_build(Some(queue::tree(&site.ask(FIRST))), FIRST, &Value::Null);
     leader["status"] = "not-run".into();
     leader["published"] = true.into();
     h.doc_update(&key(THIRD), leader, revision).await.unwrap();
@@ -561,6 +567,9 @@ async fn a_handover_through_serve_keeps_one_root_and_one_ledger() {
 
     h.doc_create(&key(FIRST), site.ask(FIRST)).await.unwrap();
     let (up, go) = site.hold_step();
+    let (at_unlock, withdrawn_lock_held) = oneshot::channel();
+    let (unlock, release_lock) = oneshot::channel();
+    *site.script.before_unlock.lock().unwrap() = Some((at_unlock, release_lock));
     let mut outgoing = std::pin::pin!(serve());
     tokio::select! {
         ended = &mut outgoing => panic!("{:?}", ended.err()),
@@ -581,9 +590,14 @@ async fn a_handover_through_serve_keeps_one_root_and_one_ledger() {
     second["replaces"] = FIRST.into();
     h.doc_create(&key(SECOND), second).await.unwrap();
 
-    // The successor comes too early. It is up, and takes neither the lane nor the handover.
     let owner = owner::owner_doc("host-a");
     let before = h.doc_get(&owner).await.unwrap().unwrap().revision;
+    tokio::select! {
+        ended = &mut outgoing => panic!("{:?}", ended.err()),
+        held = withdrawn_lock_held => held.unwrap(),
+    }
+
+    // The successor comes too early. It is up, and takes neither the lane nor the handover.
     let mut successor = std::pin::pin!(serve());
     let ups = |h: &MemoryHub| {
         let stored = h.stored().into_iter();
@@ -619,6 +633,7 @@ async fn a_handover_through_serve_keeps_one_root_and_one_ledger() {
         early = &mut incoming => panic!("not held back by the running step: {early:?}"),
         () = pool.blocked.notified() => {}
     }
+    unlock.send(()).unwrap();
     go.send(()).unwrap();
     outgoing.await.unwrap();
     pool.wake_waiters();
@@ -1799,6 +1814,416 @@ async fn a_lost_job_is_ended_once_and_releases_its_active_entry() {
     );
 }
 
+const ARTIFACT_PATH: &str = "artifacts/lint/report";
+const ARTIFACT_DATA: &[u8] = b"artifact bytes\0\xff";
+const ARTIFACT_LOG: &[u8] = b"lint passed\n";
+
+async fn artifact_site() -> Site {
+    let site =
+        Site::new("[[step]]\nname='lint'\nartifacts=['$HGL_AI_BUILD_DIR/report']\nrun='true'\n")
+            .await;
+    site.run(|ws, _, log, _| {
+        fs::write(Path::new(&ws.build).join("report"), ARTIFACT_DATA).unwrap();
+        fs::write(log, ARTIFACT_LOG).unwrap();
+        Script::pass()
+    });
+    site.submit(FIRST).await;
+    assert_eq!(site.ended(FIRST).await["status"], "pass");
+    site.worker.drained().await;
+
+    site
+}
+
+/// hgl-ai#6392
+#[tokio::test]
+async fn artifact_reads_and_replies_leave_the_builder_responsive() {
+    use hgl_ai_kit::Answer;
+
+    let site = artifact_site().await;
+    let clock = site.h.clock();
+    let until = clock.now() + chrono::Duration::minutes(5);
+    let operator = site.memory.connect("operator");
+    site.memory.only("req.builder.health", &["operator"]);
+    let hold_piece = |n| {
+        let id = format!("piece-{n}");
+        // No other task is polled between storing the request and arming the gate.
+        let (pending, request) = start_artifact_request(&site.memory, &operator, &id, None, until);
+        let subject = request.env.reply.expect("artifact reply inbox");
+        let gate = site.memory.gate(&format!("answer:{subject}"));
+        (subject, gate, pending)
+    };
+    let args = [FIRST.into()];
+    let log = || async {
+        let reply = crate::cli::client(&operator, "log", &args, None)
+            .await
+            .unwrap();
+        assert_eq!(reply.text.as_bytes(), ARTIFACT_LOG);
+        assert_eq!(
+            STANDARD
+                .decode(reply.value["data"].as_str().unwrap())
+                .unwrap(),
+            ARTIFACT_LOG
+        );
+    };
+
+    // The callback runs after opening the artifact and before reading its bytes.
+    let (started, read_started) = oneshot::channel();
+    let (finish, read_finish) = oneshot::channel();
+    *site.script.artifact_read.lock().unwrap() = Some(Box::new(move || {
+        let _ = started.send(());
+        let _ = futures::executor::block_on(read_finish);
+    }));
+    let first_piece = hold_piece(0);
+    let examples = hosts::examples::Examples::new();
+    let service = serve_artifact_fixture(&site, site.h.clone(), &examples).await;
+    tokio::select! {
+        result = read_started => result.unwrap(),
+        () = first_piece.1.reached() => {
+            // A refusal reaches the inbox without ever entering the file read.
+            first_piece.1.open();
+            match first_piece.2.await {
+                Ok(Answer::Reply(reply)) => panic!("reply before the read barrier: {}", reply.body),
+                answer => panic!("artifact request ended before the read barrier: {answer:?}"),
+            }
+        }
+    }
+    log().await;
+    finish.send(()).unwrap();
+    // Each request is stored and its gate armed in one poll of this task.
+    let mut pieces = vec![first_piece];
+    pieces.extend((1..16).map(hold_piece));
+    for (_, gate, _) in &pieces {
+        gate.reached().await;
+    }
+    log().await;
+    let status = crate::cli::client(&operator, "status", &args, None)
+        .await
+        .unwrap();
+    assert_eq!(status.value["id"], FIRST);
+    assert_eq!(status.value["status"], "pass");
+    let Answer::Reply(health) = operator
+        .request(Draft::new("req.builder.health", json!({})), until)
+        .await
+        .unwrap()
+    else {
+        panic!("no health reply");
+    };
+    assert_eq!(health.body["state"], "done");
+    assert_eq!(health.body["value"]["unit"], "builder");
+    let checks = health.body["value"]["checks"].as_array().unwrap();
+    assert!(!checks.is_empty());
+    assert!(
+        checks.iter().all(|check| check["level"] == "ok"),
+        "{health:?}"
+    );
+
+    let request = site.ask(SECOND);
+    let mut body = request["asked"]["request"]["body"].clone();
+    body["purpose"] = "gate".into();
+    body["base"] = crate::lane::scripted::MAIN.into();
+    body["platform"] = json!(site.worker.lane.exec.platform());
+    body["arch"] = site.worker.lane.arch.clone().into();
+    let head = body["head"].as_str().unwrap().to_owned();
+    let gate = Draft::new("req.builder.run", body)
+        .v(2)
+        .about(hgl_ai_kit::About {
+            repo: Some("hgl-ai".into()),
+            pr: Some(12),
+            head: Some(head),
+            ..Default::default()
+        });
+    let lander = site.memory.connect("lander");
+    let Answer::Reply(reply) = lander.request(gate, until).await.unwrap() else {
+        panic!("no gate reply");
+    };
+    assert_eq!(reply.body["state"], "accepted", "{}", reply.body);
+    assert_eq!(reply.body["value"]["id"], SECOND);
+    assert!(
+        pieces
+            .iter()
+            .all(|(subject, _, _)| site.memory.take_reply(subject).is_none())
+    );
+
+    for (_, gate, _) in &pieces {
+        gate.open();
+    }
+    for (_, _, pending) in pieces {
+        let Answer::Reply(reply) = pending.await.unwrap() else {
+            panic!("no artifact reply");
+        };
+        assert_eq!(reply.body["state"], "done", "{}", reply.body);
+        let data = reply.body["value"]["data"].as_str().unwrap();
+        assert_eq!(STANDARD.decode(data).unwrap(), ARTIFACT_DATA);
+    }
+    let row = site.saved(FIRST).await;
+    let b = THIRD;
+    let c = "20261218-163500-4c2a22";
+    for id in [b, c] {
+        let mut row = row.clone();
+        row["id"] = id.into();
+        let file = site
+            .worker
+            .lane
+            .cfg
+            .root
+            .join("artifacts")
+            .join(id)
+            .join("lint/report");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, ARTIFACT_DATA).unwrap();
+        site.h.doc_create(&key(id), row).await.unwrap();
+    }
+    let read = async |h: &dyn Hub, id| {
+        site.worker
+            .local_read(
+                h,
+                "req.builder.artifact",
+                &json!({"id":id,"step":ARTIFACT_PATH}),
+                false,
+            )
+            .await
+    };
+    for id in [b, FIRST, c] {
+        assert!(read(site.h.as_ref(), id).await.is_ok());
+    }
+    // Reduce a populated cache while the remaining inventories are still hits.
+    let waits = &site.worker.lane.cfg.waits;
+    let config = site.root.path().join("host.toml");
+    fs::write(
+        &config,
+        "[builder.waits]\nartifact_cache=2\nreply_refusals=2\nreply_sweep_floor=2\n",
+    )
+    .unwrap();
+    waits.reread();
+    let good = waits.get();
+    assert_eq!(
+        (
+            good.artifact_cache,
+            good.reply_refusals,
+            good.reply_sweep_floor
+        ),
+        (2, 2, 2)
+    );
+    for name in ["artifact_cache", "reply_refusals", "reply_sweep_floor"] {
+        fs::write(&config, format!("[builder.waits]\n{name}=0\n")).unwrap();
+        waits.reread();
+        assert_eq!(waits.get(), good);
+        assert!(waits.shown().refused.unwrap().contains(name));
+    }
+
+    let unreadable = Faulty::picked(&site.h, |call, name, _| {
+        if call == "get" && name.starts_with(PREFIX) {
+            Fault::Invalid
+        } else {
+            Fault::No
+        }
+    });
+    for id in [FIRST, c] {
+        let value = read(unreadable.as_ref(), id).await.unwrap().value.unwrap();
+        assert_eq!(
+            STANDARD.decode(value["data"].as_str().unwrap()).unwrap(),
+            ARTIFACT_DATA
+        );
+    }
+    assert!(read(unreadable.as_ref(), b).await.is_err());
+
+    service.stop().await.unwrap();
+    site.worker.drained().await;
+}
+
+// The caller keeps the schema files alive until the service stops.
+async fn serve_artifact_fixture(
+    site: &Site,
+    hub: Bus,
+    examples: &hosts::examples::Examples,
+) -> hgl_ai_kit::Running {
+    let contracts = Contracts::open(&examples.roots()).unwrap();
+    let service = Builder::service(hub)
+        .start(Builder::new(contracts, site.worker.clone()))
+        .await
+        .unwrap();
+    site.worker.admit();
+    service
+}
+
+fn start_artifact_request<'a>(
+    memory: &MemoryHub,
+    h: &'a dyn Hub,
+    id: &str,
+    taken: Option<&str>,
+    until: hgl_ai_kit::Time,
+) -> (
+    futures::future::BoxFuture<'a, hgl_ai_kit::hub::Result<hgl_ai_kit::Answer>>,
+    Message,
+) {
+    let mut body = json!({"id":FIRST,"step":ARTIFACT_PATH});
+    if let Some(taken) = taken {
+        body["taken"] = taken.into();
+    }
+    let mut pending = h.request(Draft::new("req.builder.artifact", body).id(id), until);
+    if let Some(answer) = pending.as_mut().now_or_never() {
+        panic!("request {id} ended before delivery: {answer:?}");
+    }
+    let request = memory
+        .stored()
+        .into_iter()
+        .filter_map(|entry| entry.decode().ok())
+        .find(|m| m.env.kind == "req.builder.artifact" && m.env.id == id)
+        .expect("stored artifact request");
+    assert_eq!(request.env.sender, h.identity());
+    assert_eq!(request.body["taken"].as_str(), taken);
+    (pending, request)
+}
+
+async fn take_artifact_piece(
+    service: &mut hgl_ai_kit::Running,
+    memory: &MemoryHub,
+    h: &dyn Hub,
+    id: &str,
+    taken: Option<&str>,
+    seconds: i64,
+) {
+    let until = h.clock().now() + chrono::Duration::seconds(seconds);
+    let (pending, request) = start_artifact_request(memory, h, id, taken, until);
+    let place = request.place;
+    let status = service
+        .wait(|status| {
+            status.settled.contains(&place) || status.deferred.iter().any(|deferred| deferred == id)
+        })
+        .await;
+    assert!(
+        status.answered.iter().any(|answered| answered == id),
+        "{status:?}"
+    );
+    let Some(Ok(hgl_ai_kit::Answer::Reply(reply))) = pending.now_or_never() else {
+        panic!("no reply for settled request {id}");
+    };
+    assert_eq!(reply.body["state"], "done", "{id}: {}", reply.body);
+    assert_eq!(
+        STANDARD
+            .decode(reply.body["value"]["data"].as_str().unwrap())
+            .unwrap(),
+        ARTIFACT_DATA
+    );
+}
+
+#[tokio::test]
+async fn taking_artifacts_uses_the_current_sweep_floor() {
+    let site = artifact_site().await;
+    let examples = hosts::examples::Examples::new();
+    let mut service = serve_artifact_fixture(&site, site.h.clone(), &examples).await;
+    let worker = &site.worker;
+    let operator = site.memory.connect("operator");
+    take_artifact_piece(&mut service, &site.memory, &operator, "a", None, 1).await;
+    take_artifact_piece(&mut service, &site.memory, &operator, "b", Some("a"), 10).await;
+    take_artifact_piece(&mut service, &site.memory, &operator, "c", Some("b"), 20).await;
+    assert_eq!(worker.replies.tracked_taken("operator"), ["a", "b"]);
+    site.clock.advance(chrono::Duration::seconds(2));
+    worker.lane.cfg.waits.set(crate::waits::Waits {
+        reply_sweep_floor: 2,
+        ..Default::default()
+    });
+    take_artifact_piece(&mut service, &site.memory, &operator, "d", Some("c"), 20).await;
+    assert_eq!(worker.replies.tracked_taken("operator"), ["b", "c"]);
+    take_artifact_piece(&mut service, &site.memory, &operator, "e", Some("d"), 20).await;
+    site.clock.advance(chrono::Duration::seconds(9));
+    take_artifact_piece(&mut service, &site.memory, &operator, "f", Some("e"), 20).await;
+    assert_eq!(
+        worker.replies.tracked_taken("operator"),
+        ["b", "c", "d", "e"]
+    );
+    worker.lane.cfg.waits.set(crate::waits::Waits {
+        reply_sweep_floor: 5,
+        ..Default::default()
+    });
+    take_artifact_piece(&mut service, &site.memory, &operator, "g", Some("f"), 20).await;
+    assert_eq!(
+        worker.replies.tracked_taken("operator"),
+        ["b", "c", "d", "e", "f"]
+    );
+    take_artifact_piece(&mut service, &site.memory, &operator, "h", Some("g"), 20).await;
+    assert_eq!(
+        worker.replies.tracked_taken("operator"),
+        ["c", "d", "e", "f", "g"]
+    );
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn taking_artifacts_counts_refusals_and_retries_outages() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for (limit, lower_live, attempts, freed) in
+        [(2, false, 3, 0), (5, false, 4, 1), (5, true, 4, 0)]
+    {
+        let mut site = artifact_site().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let hub = Faulty::picked(&site.h, move |call, id, value| {
+            if call != "answer"
+                || id != "retry-a"
+                || !value["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.starts_with("this piece was taken"))
+            {
+                return Fault::No;
+            }
+            match (lower_live, counter.fetch_add(1, Ordering::SeqCst)) {
+                (false, 0) | (true, 2) => Fault::Away,
+                (_, 0..=2) | (true, 3) => Fault::Invalid,
+                _ => Fault::No,
+            }
+        });
+        let examples = hosts::examples::Examples::new();
+        let mut service = serve_artifact_fixture(&site, hub, &examples).await;
+        let worker = &site.worker;
+        let retry = chrono::Duration::seconds(7);
+        let set_limit = |reply_refusals| {
+            worker.lane.cfg.waits.set(crate::waits::Waits {
+                reply_refusals,
+                result_retry: retry.to_std().unwrap(),
+                ..Default::default()
+            })
+        };
+        set_limit(limit);
+        let mut settled = worker.replies.settled.subscribe();
+        let operator = site.memory.connect("operator");
+        take_artifact_piece(&mut service, &site.memory, &operator, "retry-a", None, 60).await;
+        take_artifact_piece(
+            &mut service,
+            &site.memory,
+            &operator,
+            "retry-b",
+            Some("retry-a"),
+            60,
+        )
+        .await;
+        assert_eq!(worker.replies.tracked_taken("operator"), ["retry-a"]);
+        let armed = &mut site.armed;
+        let mut next_retry = async || {
+            while armed.recv().await.unwrap() != retry {}
+        };
+        for completed in 1..attempts {
+            tokio::select! {
+                () = next_retry() => {}
+                _ = settled.changed() => panic!("cleanup stopped after {completed} calls"),
+            }
+            if lower_live && completed == 2 {
+                set_limit(2);
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), completed);
+            site.clock.advance(retry);
+        }
+        tokio::select! {
+            () = next_retry() => panic!("cleanup scheduled a retry after {attempts} calls"),
+            result = settled.changed() => result.unwrap(),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), attempts);
+        assert_eq!(*worker.replies.freed.borrow(), freed);
+        service.stop().await.unwrap();
+    }
+}
+
 /// hgl-ai#3026
 #[tokio::test(start_paused = true)]
 async fn a_cargo_log_with_other_bytes_still_packs_its_programs() {
@@ -2972,7 +3397,35 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
         fs::write(root.join("host.toml"), waits).unwrap();
         site.worker.lane.cfg.waits.reread();
 
-        let ownership = site.worker.start(site.h.clone()).await.unwrap();
+        let mut event: Value = serde_json::from_str(include_str!(
+            "../../../../../contracts/lander/evt.lander.landed.v1.examples/ok/by-rules.json"
+        ))
+        .unwrap();
+        let platform = site.worker.lane.platform();
+        event["body"]["merge"]["resulting_main"] = landed.into();
+        event["body"]["units"] = json!([{"unit":"demo","platforms":[platform]}]);
+        let bytes = serde_json::to_vec(&event).unwrap();
+        let landed = Message::decode(&bytes, hgl_ai_kit::Place::new("EVT", 1)).unwrap();
+        let id = next_id(&landed, &format!("demo-{platform}"));
+        let name = key(&id);
+
+        // Hold the job's read on the worker's own connection. The handler can
+        // read the same key while projecting a claim, even before it is queued.
+        let (started, claim) = oneshot::channel();
+        let started = Mutex::new(Some(started));
+        let memory = site.memory.clone();
+        let build = name.clone();
+        let own = Faulty::picked(&site.h, move |call, key, _| {
+            if call == "get"
+                && key == build
+                && let Some(tx) = started.lock().unwrap().take()
+            {
+                let _ = tx.send(memory.gate(&format!("get:{key}")));
+            }
+            Fault::No
+        });
+        let ownership = site.worker.start(own).await.unwrap();
+        site.worker.slots.first_look().await;
         let examples = hosts::examples::Examples::new();
         let contracts = Contracts::open(&examples.roots()).unwrap();
         let mut service = Builder::service(site.h.clone())
@@ -2985,18 +3438,6 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
             let mut signs = site.h.doc_watch(alive).await.unwrap();
             signs.next().await.unwrap().unwrap();
         }
-
-        let mut event: Value = serde_json::from_str(include_str!(
-            "../../../../../contracts/lander/evt.lander.landed.v1.examples/ok/by-rules.json"
-        ))
-        .unwrap();
-        let platform = site.worker.lane.platform();
-        event["body"]["merge"]["resulting_main"] = landed.into();
-        event["body"]["units"] = json!([{"unit":"demo","platforms":[platform]}]);
-        let bytes = serde_json::to_vec(&event).unwrap();
-        let landed = Message::decode(&bytes, hgl_ai_kit::Place::new("EVT", 1)).unwrap();
-        let id = next_id(&landed, &format!("demo-{platform}"));
-        let name = key(&id);
 
         // The first write of the landing fails, so the event is stuck and then skipped.
         let first = if per_host {
@@ -3024,24 +3465,22 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
         answered(ask("skip").await);
         assert!(site.h.doc_get(&name).await.unwrap().is_none());
 
-        // Once the handler creates the queued build, only its job reads the record.
-        let queued = site.memory.gate(&format!("create:{name}"));
-        let claim = async {
-            queued.reached().await;
-            let claim = site.memory.gate(&format!("get:{name}"));
-            queued.open();
-            claim
-        };
-        let (answer, claim) = tokio::join!(ask("unskip"), claim);
-        answered(answer);
-        claim.reached().await;
-        assert!(site.memory.stored().iter().all(|s| s.subject != BUILT));
-        claim.open();
-
-        let failed = async { while site.armed.recv().await.unwrap() != RETRY {} };
-        tokio::select! {
-            () = site.worker.drained() => {}
-            () = failed => panic!("the claim failed on the hub of the handler"),
+        answered(ask("unskip").await);
+        {
+            let failed = async { while site.armed.recv().await.unwrap() != RETRY {} };
+            tokio::pin!(failed);
+            let claim = tokio::select! {
+                gate = claim => gate.unwrap(),
+                () = site.worker.drained() => panic!("no job claimed {name} after unskip"),
+                () = &mut failed => panic!("claim retried before reading {name}"),
+            };
+            claim.reached().await;
+            assert!(site.memory.stored().iter().all(|s| s.subject != BUILT));
+            claim.open();
+            tokio::select! {
+                () = site.worker.drained() => {}
+                () = &mut failed => panic!("the claim failed on the hub of the handler"),
+            }
         }
         let row = site.saved(&id).await;
         assert_eq!(row["status"], "pass", "{row}");

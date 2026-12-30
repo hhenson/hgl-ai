@@ -2,6 +2,7 @@
 mod deputy;
 #[path = "../tests/support/fault.rs"]
 mod fault;
+mod flow;
 mod health;
 #[path = "../tests/support/inputs.rs"]
 mod inputs;
@@ -17,6 +18,7 @@ mod repos;
 mod review;
 mod show_diff;
 mod tap;
+mod waiver;
 mod ways;
 
 use super::*;

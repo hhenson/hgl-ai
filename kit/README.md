@@ -9,10 +9,13 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | Module | |
 | --- | --- |
 | `admission` | Tester and builder queue markers during pool handover. |
+| `adaptor::forgotten` | Unix forgotten marks. Hold the adaptor lock through recovery, import and tag publication or rollback. |
 | `hub` | The trait, the envelope, a message with its place, a revision. |
 | `hub::memory` | The hub with no process and no real time, for the unit tier; rights from `hub.toml`. |
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
 | `hub::relay` | The hub of a command in a control seat's turn: its bridge's relay. |
+| `landing` | Replay pull request visits and format individual landing exceptions for status and PR comments. |
+| `ready` | Match platform alternatives and check the asking seat and notification target of a Ready build. |
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
@@ -211,6 +214,17 @@ oversized reply leaves the outcome of a send unknown.
 `testing::relay::PlayedRelay` is that endpoint in front of a hub in memory. Give a command
 its `env()` as `ctx.env`; `exchanges()` has the lines, in the contract's form.
 
+## Inspecting a durable reader
+
+`Hub::reader_state("state", "state", EVENTS)` reads the state of `state~state`
+without opening it, pulling a message or settling a delivery. It needs the stream's
+consumer information right. Only a missing reader returns `Ok(None)`. A refusal or
+an unavailable hub returns an error.
+
+Compare `settled` (the stream sequence at the acknowledgement floor) only while
+`created` stays the same. A replacement starts its own history. `waiting` counts
+matching messages still to deliver and deliveries still awaiting settlement.
+
 ## Read rights
 
 `Layout::with_units` takes each `unit.toml` beside the `hub.toml` files
@@ -262,16 +276,18 @@ on one host each read their own. Only a program that uses `Contracts`, `Schemas`
 A service writes `doc.<unit>.alive.<host>` (`alive.v1`) as it starts and then every
 `alive_every`, from a task of its own, until it ends. It proves that the process runs and
 reaches the hub, not that its work goes on: that is `req.<unit>.health`. A reader takes it as
-silent once `at` is older than three times `every_s`. `Alive::name(unit, host)` is its name.
+silent once `at` is older than `silent_after` times `every_s`. `Alive` has 3 where a record
+does not state `silent_after`. `Alive::name(unit, host)` is its name.
 
 ```toml
 [kit]
 alive_every = "60s"   # the default; from 1s to 600s
+silent_after = 3      # the default; from 2 to 100 beats
 ```
 
 - The table is read again at each beat, so a change needs no restart. A bad value keeps the
-  last good one. The value in force is `every_s` of the record.
-- A write that fails is logged and tried at the next beat. While one fails, or the setting is
+  last good one. The values in force are `every_s` and `silent_after` of the record.
+- A write that fails is logged and tried at the next beat. While one fails, or a setting is
   refused, health has the warning `alive`.
 - Of two processes of a unit on one host both write, and the last one stands; `id` is that of
   its `up`. A host with no name has no record.

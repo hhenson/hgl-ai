@@ -212,7 +212,7 @@ async fn omitting_the_sole_step_keeps_the_generated_artifact_checks() {
     site.h.doc_create(&key(FIRST), old.clone()).await.unwrap();
     assert!(
         site.worker
-            .validate_local(site.h.as_ref(), &old["asked"], None)
+            .validate_local(site.h.as_ref(), &old["asked"], None, None)
             .await
             .is_err()
     );

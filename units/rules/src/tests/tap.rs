@@ -74,6 +74,8 @@ async fn each_row_of_setters_needs_the_tap() {
             fleet()["screen_rules"]["r1"].clone(),
         ),
         ("review", "review", review()),
+        ("flow", "flow", example!("flow-as-today.json", "flow")),
+        ("lander", "lander.batch.hgl-ai", json!(5)),
         (
             "deputy",
             "deputy",
@@ -103,6 +105,11 @@ async fn each_row_of_setters_needs_the_tap() {
             "fleet",
             json!({"bridge_hosts":{"build-a":["control"]},"owner_only":actions}),
         ),
+        (
+            "waivers",
+            "waivers.restore",
+            json!({"repo":"demo","issue":1,"head":"a".repeat(40),"proof":"reviewed","until":"20261219T000000Z"}),
+        ),
     ];
     let mut tried: Vec<_> = cases.iter().map(|(row, ..)| *row).collect();
     let mut rows: Vec<_> = edit::rows().collect();
@@ -127,7 +134,19 @@ async fn each_row_of_setters_needs_the_tap() {
         refused(&ctx, &denied, "only the owner").await;
         let mut approved = tapped(m);
         approved.env.id.push_str("-tap");
-        assert_eq!(ok(&ctx, &approved).await["state"], "changed", "{row}");
+        if row == "waivers" {
+            // The tap authorizes the edit. The waiver itself still needs a reader.
+            refuse(&ctx, &approved).await;
+            let reply = Rules.request(&ctx, &approved).await;
+            assert!(
+                reply
+                    .reason
+                    .unwrap()
+                    .contains("can honor waiver of reviewed")
+            );
+        } else {
+            assert_eq!(ok(&ctx, &approved).await["state"], "changed", "{row}");
+        }
     }
 }
 

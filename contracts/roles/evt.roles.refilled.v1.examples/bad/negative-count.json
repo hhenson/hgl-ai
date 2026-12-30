@@ -1,0 +1,53 @@
+{
+  "env": {
+    "id": "refilled-demo-6833",
+    "kind": "evt.roles.refilled",
+    "v": 1,
+    "time": "20261229T120200Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo"
+    },
+    "seat": "triage",
+    "role": "triage"
+  },
+  "body": {
+    "note": "refill-demo-6833",
+    "repo": "demo",
+    "looked_at": -1,
+    "released": [
+      {
+        "issue": 12,
+        "class": "standard",
+        "risk": "ordinary"
+      }
+    ],
+    "unblocked": [
+      {
+        "issue": 12,
+        "blockers": [
+          {
+            "repo": "demo",
+            "issue": 3
+          },
+          {
+            "repo": "demo",
+            "issue": 4
+          }
+        ]
+      }
+    ],
+    "held": [
+      {
+        "issue": 14,
+        "by": "owner",
+        "reason": "Needs a product decision."
+      },
+      {
+        "issue": 16,
+        "by": "operator",
+        "reason": "Waiting for a maintenance window."
+      }
+    ]
+  }
+}

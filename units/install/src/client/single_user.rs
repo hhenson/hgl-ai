@@ -227,11 +227,20 @@ impl Login {
     }
 
     pub fn open(&self) -> Result<Host> {
+        self.open_with(files::DirectoryLock::acquire)
+    }
+
+    /// As [`Host::open_to_read`].
+    pub fn open_to_read(&self) -> Result<Host> {
+        self.open_with(files::DirectoryLock::shared)
+    }
+
+    fn open_with(&self, lock_as: fn(File) -> Result<files::DirectoryLock>) -> Result<Host> {
         ensure!(
             self.root.symlink_metadata().is_ok(),
             "no single-user stack is here yet: run install prepare --single-user"
         );
-        let host = Host::open_at(self.root.clone(), true)?;
+        let host = Host::open_with(self.root.clone(), true, lock_as)?;
         ensure!(
             host.role == Role::Single,
             "{} is no single-user stack",

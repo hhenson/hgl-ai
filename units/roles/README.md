@@ -1,5 +1,18 @@
 # roles
 
+`roles follow --request FILE --json` takes the existing implementor tree while
+the bridge holds a checked offer. It journals the revision, PR, head and main
+under the work lock. It undoes the checkout merge before pushing the exact
+two-parent commit with a lease on the offered head. Tree refreshes the local
+branch on its next use. A retry checks whether the remote contains the
+journaled commit for that target, even after another offer. It ignores local
+Git replacements. If Git pruned an unpublished merge, the role can make it
+again only while both remote refs still match. When the branch moves, the
+role checks its history for the saved commit ID before reading the commit's
+parents. An incomplete walk cannot prove the merge absent. Conflicts name the paths
+and the first-parent changes on main that touched them. The bridge handles
+delivery and any Ready provenance. Follow emits no turn or build request.
+
 `roles turn --request FILE --json` runs one implementor, reviewer or test writer turn, or an
 architect's turn for one sign-off, or a designer's for one read of a contract
 change, or for a worker's lines for a context layer, or the controller's for one
@@ -60,7 +73,13 @@ the message of what a wait ended names the value. All are durations but
 `merge_main`, the two numbers of `bundle_*`, which triage's prompt shows,
 `comment_bytes` and `since_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
 `git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `cargo_build_jobs`, `rust_test_threads`,
-`clone_url`, `record_repos`, `record_bytes`, `ask_words` and `merge_lost_lines`.
+`clone_url`, `record_repos`, `record_bytes`, `skill_bytes`, `ask_words` and `merge_lost_lines`.
+
+For an implementor, `roles.cargo_build_jobs.HOST` and `roles.rust_test_threads.HOST` of
+`doc.rules` go before the host file's two settings. HOST is the binding's host. They come
+with the turn's one read of the rules at its start: a change holds from the next turn, and
+a turn that runs keeps what it has. Where the rules have no whole number from 1 to 256 for
+the host, or cannot be read, the host file's holds. `roles health` shows the host file's.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -83,11 +102,12 @@ the message of what a wait ended names the value. All are durations but
 | `git_busy_tries` | `200` | 1 to 10000 | how often a Git program that another process has open for writing is started |
 | `diagnostic_bytes` | `300` | 100 to 2048 | the bytes that a message has at most of what Git said of a failure |
 | `turn_gib` | `16` | 2 to 512 | the memory limit of one turn in GiB, with all that it starts; cap counts it whole against `total_gib` of all caps on the host |
-| `cargo_build_jobs` | `4` | 1 to 256 | `CARGO_BUILD_JOBS` for an implementor on this host |
-| `rust_test_threads` | `4` | 1 to 256 | `RUST_TEST_THREADS` for that implementor's tests |
+| `cargo_build_jobs` | `4` | 1 to 256 | `CARGO_BUILD_JOBS` for an implementor on this host, unless the rules have a usable figure |
+| `rust_test_threads` | `4` | 1 to 256 | `RUST_TEST_THREADS` for that implementor's tests, unless the rules have a usable figure |
 | `clone_url` | `[tree] clone_url` in the same host file | an address with `{repo}` | where the forge has a repository, to read the context layers and records from; it holds no credential |
 | `record_repos` | none | a list of names | the repositories that `hgl-ai record` reads beside the turn's own |
 | `record_bytes` | `24576` | 1024 to 1048576 | the bytes that `hgl-ai record` prints at most of a file |
+| `skill_bytes` | `4096` | 0 to 65536 | bytes for the skill index including its heading, zero disables it |
 | `record_answer` | `60s` | 5 s to 10 min | for the forge to give `hgl-ai record` its file |
 | `ask_words` | `150` | 10 to 2000 | the words that a question to the owner (`hgl-ai ask`) has at most |
 | `merge_lost_lines` | `20` | 0 to 9223372036854775807 | unexpected main lines a merge can remove from one file at Ready |
@@ -116,6 +136,8 @@ Where cap counts a kill for memory that was not the run's own limit, and
 that kill ended the adaptor or the vendor CLI, the turn fails as `crashed`
 with "host out of memory". Another process of the run that was killed that
 way, such as a build, does not change how the turn ended.
+A turn that the provider refused fails as `refused`, with the provider's message in
+`why`, redacted and cut (#4657). A spent allowance is no refusal.
 A commit that hygiene refuses is no crash (#4242): the turn ends `blocked`,
 and one `evt.roles.blocked` has each rule by name, with its file and line,
 in `commit_refused`. It never has the text found. A round end that runs again
@@ -365,6 +387,17 @@ match, or a Git comparison exceeds 8 MiB of output. A skipped comparison
 leaves independent files and merges eligible for checking. A pin turn that finds definite excess loss reports the pushed head to
 the controller so an implementor can inspect it and submit Ready.
 
+Where the work is pushed and the round end then refuses the Ready, or cannot ask
+for its build, the turn is `failed` with the ending `crashed`, and
+`failure.ready_refused` has the pushed `head` and the `reason` (#6699). The same
+holds for a turn that brings an order again and cannot ask for the kept Ready's
+build. The journal keeps that Ready until the bridge has accepted the turn, also
+where the role is killed, and drops it before the build is asked for. So no later
+turn sends a Ready that was stated as refused. If it cannot be dropped, nothing
+is asked for: the turn ends `prep-failed` and the Ready stays kept. A run that
+failed itself, a round end that is owed or refused, a pin updater's turn and one
+that takes in a release pass do not state it.
+
 The role reads `platforms` of `units/UNIT/unit.toml` as data and runs
 nothing of a recipe. `--platform` limits the list to one OS. Of what is
 left it takes the platform of this host, else the first one listed, and
@@ -540,7 +573,8 @@ hgl-ai issue new --title T (--body TEXT | --body-file FILE) [--unit NAME] [--jso
 ```
 
 It is one `req.forge.write` with `create_issue` through the relay, in the
-repository of the task. `--unit` gives the one label `unit:NAME`. The bridge
+repository of the task. `--unit` gives the one label `unit:NAME`, and takes a name as
+`file.unit.v1` has it (`^[a-z][a-z0-9-]{0,31}$`). The bridge
 checks it again and names the proposer in the text. Secrets are masked first.
 
 The `key` is a digest of the turn, the repository, the title, the body and the
@@ -610,7 +644,9 @@ log comes back in the turn through its relay, as untrusted text of at most 64 Ki
 note is sent (#6412). The builder and the tester refuse one of another task. The text is
 in `skills/`, compiled into the program: no home is read or written, and
 v2's skill is not needed. Where the branch has changed one unit since
-`main`, the prompt has the whole command with that unit and its platform.
+`main`, or changes only the kit or contracts, the prompt gives a command
+with the target and without `--platform`. It states the default platform
+separately and explains how to pin an OS.
 Where it has changed only what `repository` covers, the prompt names that.
 The prompts of a review and a sign-off have none of this.
 
@@ -1053,12 +1089,12 @@ is the event's kind and ID.
 | The event's link | Where the run writes |
 | --- | --- |
 | a thread of the console (`/t/ID`) | there alone |
-| anything else | in a thread that a search of the run returned, and that names the event's subject as a word of its own. The role looks in the answer of the search, and else in the thread's record, which has its issue, question and context too. A reply elsewhere is refused. Where there is none it writes nothing: unit owner takes no message to a thread that is not there |
+| anything else | in a thread that a search of the run returned, and that names the event's subject as a word of its own. The role looks in the answer of the search, and else in the thread's record, which has its issue, question and context too. A reply elsewhere is refused. Where there is none: in the thread that the note names (`env.about.ask`, #5249), which unit owner opens with that message (#5138). A note that names none leaves nothing to write in |
 
 One message goes out for a wake, and a second is refused. The subject is
 the unit of a roll-back, else the task or the repository, read from the beginning that the
 notifier gives the event's title, as the note has no field for it (#5138). With no subject
-there the run writes nothing. A unit's name can be a common word, such as `owner`, so whether
+there the run writes in the thread that the note names, or nothing. A unit's name can be a common word, such as `owner`, so whether
 a thread that has it is of the unit is the run's to judge.
 
 A run that writes nothing is `clean`, and the role says nothing in its place: the event goes
@@ -1092,11 +1128,57 @@ result's `layers`.
 
 | A session that goes on | It is told |
 | --- | --- |
-| the text on `main` is that of its version | nothing. Where the commit is the same too, nothing is fetched |
+| the text on `main` is that of its version | nothing. Where the commit is the same too, only a skill index needs a fetch |
 | the text differs | the change, or the new text where that is shorter or the old one is not to be had |
 | it has no version of a layer, as that could not be read before | the whole text |
 | its version is from another place, or it is not known from which | the whole text |
-| the request has no `layers` at all, as until #5109 | nothing: what it has is not known. The result has no `layers` either |
+| the request has no `layers` at all, as until #5109 | the configured skill index only. The prompt omits layer text and the result omits `layers` |
+
+After the layers comes a skill index from the tip of each source's `main`, even
+when the request pins a layer. To configure it, add `skills` to the existing
+`context` section of `doc.rules`. Write the whole section, preserving its
+other fields. For example, the new field alone looks like this
+
+```json
+{
+  "skills": {
+    "all": ["wrapper"],
+    "workers": ["{task}"],
+    "control": ["tooling"]
+  }
+}
+```
+
+Roles visits `all`, then `workers` or `control`, then the turn role (such as
+`reviewer`), in list order, once per repository. `{task}` expands to the turn's
+repository. Replace `wrapper` and `tooling` with your repository names and
+include both in `record_repos`.
+Sources outside the turn's record permissions and absent rows contribute nothing.
+
+In `.agents/skills/NAME/SKILL.md`, start with YAML between lines of `---`
+within the first 16 KiB. For example
+
+```yaml
+---
+name: check-changes
+description: Check a change against the release criteria.
+metadata:
+  roles: [reviewer, implementor]
+---
+```
+
+The index lists matching files in Git tree order, omitting lines that would
+exceed `skill_bytes`. Roles reads only the YAML header for the index.
+Use `hgl-ai record` to open the body from `main`.
+
+The seat commands leave native skill discovery enabled. Codex and agy can discover `.agents/skills` in the checkout. Claude Code looks in the skills directory under its own project settings folder.
+Thus a branch-only skill can reach a reviewer through the CLI independently of
+this index. See the seat adapters' `command.rs` files and the vendor guides
+*Build skills*, *Agent skills* and *Extend Claude with skills*.
+
+Instruction files have separate controls. Codex suppresses `AGENTS.md`, Claude
+suppresses `AGENTS.md` and `CLAUDE.md`, and agy 1.6.4 reads `AGENTS.md`,
+`GEMINI.md` and `.agents/rules/*.md`.
 
 A layer without a place in the rules is left out. Rules or a layer that cannot be read stop
 no turn: the prompt has the reason, and the result leaves the layer out, so the next turn
@@ -1288,8 +1370,8 @@ The v3 binding, request and result conversion, two-part handoff, and
 Ready on a tester pass are new. Roles reads the summary in the adaptor's
 optional `capture` file under the binding's `captures` directory (#2501).
 It also accepts inline `handoff` or `summary`. On failure or missing text
-it omits the model part. Usage fingerprints the binding account because
-the run result gives no vendor account identifier (#2566).
+it omits the model part. Usage goes to the bridge without `account`: the bridge writes the
+fingerprint of the vendor account there (#2566), and one from before #5247 refuses the event.
 
 For #2654 the review cases come from v2 at
 `564092aba6cbcb1e934fbae7079941e4eb86914e`. The review checkout, launch,
@@ -1327,7 +1409,7 @@ cursors, the hub tree registry and the host report. `service.rs` and
 For #2666 the clean and pushed checks stay as moved for #2487. Matched
 replies and the envelope IDs of the handoff have no v2 source at
 `564092aba6cbcb1e934fbae7079941e4eb86914e`, so no v2 test was moved or left
-out. The cases are the matched and refused examples of `cmd.roles.turn.v2`.
+out. The cases are the matched and refused examples of `cmd.roles.turn.v3`.
 
 For #2676 the platform names come from `Target::from_str` and
 `RunArgs.platform` in `crates/hgl-ai/src/cmd/build.rs` at the same commit.

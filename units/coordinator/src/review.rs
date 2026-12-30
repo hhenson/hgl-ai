@@ -46,7 +46,40 @@ pub(crate) struct History {
     #[serde(default)]
     pub issue_state: IssueState,
     pub writers: Writers,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_aside: Option<WriterAside>,
     pub step: Option<ReviewDecision>,
+}
+
+/// An operator's decision for one PR head and one detached writer line.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct WriterAside {
+    pub pr: u64,
+    pub head: String,
+    pub commit: String,
+    pub asked: crate::events::AskedBy,
+    #[serde(default)]
+    pub published: bool,
+}
+
+impl WriterAside {
+    pub fn decision(&self, task: &Task) -> Draft {
+        let mut body = json!({"trigger":0,"action":"superseded","state":"applied","to":null,
+            "candidates":[],"detached_writer_head":self.commit,
+            "reason":format!("set aside detached writer line at {}; the operator: {}",
+                self.commit, self.asked.reason)});
+        self.asked.mark(&mut body);
+        Draft::new("evt.coordinator.decision", body)
+            .v(2)
+            .id(format!("writers-{}", self.asked.key()))
+            .about(About {
+                repo: Some(task.repo.clone()),
+                issue: Some(task.issue),
+                pr: Some(self.pr),
+                head: Some(self.head.clone()),
+                ..Default::default()
+            })
+    }
 }
 
 /// The EVT places of the issue's newest opening and closure. The later one
@@ -177,6 +210,9 @@ struct Ready {
     /// The EVT that `at` is of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origin: Option<Origin>,
+    /// The preceding place of this claim, even if routing was held for both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<At>,
     pr: Option<u64>,
     topic: Option<(String, String)>,
 }
@@ -401,7 +437,7 @@ impl History {
             return None;
         }
         let mut step = self.step.clone()?;
-        step.choice = self.plan_item(task, rules, settings).map_err(str::to_owned);
+        step.choice = self.plan_item(task, rules, settings);
         Some(step)
     }
 
@@ -450,6 +486,12 @@ impl History {
     pub fn open_pull(&self) -> Option<u64> {
         let mut open = self.pulls().filter(|p| p.merged.is_none() && !p.gone());
         open.next().map(|p| p.number)
+    }
+
+    /// The same with the paths that it changes, where they are known whole.
+    pub fn open_files(&self) -> Option<(u64, Option<&[String]>)> {
+        let mut open = self.pulls().filter(|p| p.merged.is_none() && !p.gone());
+        open.next().map(|p| (p.number, p.compared()))
     }
 
     /// The PRs of this lifetime that merged. While the task goes on, the lander
@@ -736,14 +778,19 @@ impl History {
             .iter_mut()
             .find(|r| r.pr == about.pr && r.topic == topic)
         {
-            if new.newer(&claim.place()) {
+            let last = claim.place();
+            if new.newer(&last) {
+                claim.previous = Some(last);
                 (claim.at, claim.origin) = (new.seq, new.origin);
+            } else if last.newer(&new) && claim.previous.is_none_or(|at| new.newer(&at)) {
+                claim.previous = Some(new);
             }
         } else {
             claims.push(Ready {
                 pr: about.pr,
                 at: new.seq,
                 origin: new.origin,
+                previous: None,
                 topic,
             });
         }
@@ -753,6 +800,20 @@ impl History {
             (Some(pull), Some(n)) if n != pull.number => Err("Ready names another PR"),
             _ => Ok(true),
         }
+    }
+
+    /// Either Ready can omit the PR. Check each place against its own cutoff,
+    /// since a late push or reopening can put it outside this visit.
+    pub fn repeated_ready(&self, head: &str, ready: At) -> bool {
+        let claims = self.ready.get(head).into_iter().flatten();
+        let Some(current) = claims.clone().find(|r| r.place().same_place(&ready)) else {
+            return false;
+        };
+        claims.filter(|r| r.topic == current.topic).any(|r| {
+            std::iter::once(r.place())
+                .chain(r.previous)
+                .any(|at| ready.newer(&at) && self.counts(r.pr, at))
+        })
     }
 
     /// The followed PR, as it is now, and the newest Ready that counts for it.
@@ -823,21 +884,26 @@ impl History {
         task: &Task,
         rules: &Rules,
         settings: &LandingSettings,
-    ) -> Result<Candidate, &'static str> {
+    ) -> Result<Candidate, String> {
         let (pull, current, ready) = self.claimed(task, rules)?;
         let head = current.head.ok_or("unknown PR head")?;
         let files = pull
             .paths(&current)
             .ok_or("missing complete head comparison")?;
         if current.draft().ok_or("unknown draft at current head")? {
-            return Err("draft PR");
+            return Err("draft PR".into());
         }
         let labels = self.issue_labels.as_ref().ok_or("missing issue labels")?;
         let class = Requirement::parse(labels).ok_or("missing or ambiguous complexity and risk")?;
         let pr_labels = pull.labels(&current).ok_or("missing PR labels")?;
         let assessment = settings.for_routing(&task.repo, files, labels, &pr_labels, class)?;
         let area = settings.area(&task.repo, files);
-        let writers = self.writers.chain(task, head, rules)?;
+        let aside = self
+            .writer_aside
+            .as_ref()
+            .filter(|a| a.pr == pull.number && a.head == *head)
+            .map(|a| a.commit.as_str());
+        let writers = self.writers.chain_with(task, head, rules, aside)?;
         Ok(Candidate {
             pr: pull.number,
             head: head.clone(),
@@ -873,7 +939,7 @@ impl History {
         else {
             return;
         };
-        let choice = self.plan_item(task, rules, settings).map_err(str::to_owned);
+        let choice = self.plan_item(task, rules, settings);
         let pr = self.pull.as_ref().map(|p| p.number);
         if self
             .step

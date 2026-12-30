@@ -18,13 +18,29 @@ type Names = BTreeSet<String>;
 type Files = BTreeMap<String, (String, String)>;
 const BOTH: [&str; 2] = ["linux-x86_64", "macos-arm64"];
 
+pub(super) struct RepositoryGate {
+    pub platforms: Names,
+    pub recipes_changed: bool,
+    pub root: plan::Root,
+}
+
 #[derive(Deserialize)]
-pub(super) struct Gate {
+pub(in crate::receiver) struct Gate {
     #[serde(default)]
     verdicts: Vec<String>,
+    #[serde(default)]
     units: BTreeMap<String, Row>,
     #[serde(default)]
+    owner_bar: bool,
+    #[serde(default)]
+    bar: Option<String>,
+    #[serde(default)]
+    signoff_paths: Vec<String>,
+    #[serde(default)]
+    read_paths: Vec<String>,
+    #[serde(default)]
     followed: bool,
+    pub(in crate::receiver) owner_question_labels: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -81,7 +97,7 @@ fn checked(text: &str, schema: &str) -> Result<Value> {
     Ok(value)
 }
 
-pub(super) fn destination(dir: &Path) -> Result<&str> {
+pub(in crate::receiver) fn destination(dir: &Path) -> Result<&str> {
     // facts::bind checks this canonical directory against the destination
     // repository ID under lock. Forge stores its name in lower case.
     dir.file_name()
@@ -92,6 +108,19 @@ pub(super) fn destination(dir: &Path) -> Result<&str> {
 
 impl Gate {
     pub(super) fn read(dir: &Path, file: &Path, digest: &str) -> Result<(String, Self)> {
+        let (repo, gate) = Self::settings(dir, file, digest)?;
+        ensure!(
+            gate.units.keys().any(|u| u != "repository"),
+            "expected a served repository with units"
+        );
+        Ok((repo, gate))
+    }
+
+    pub(in crate::receiver) fn settings(
+        dir: &Path,
+        file: &Path,
+        digest: &str,
+    ) -> Result<(String, Self)> {
         let name = destination(dir)?;
         let bytes = super::super::checked_settings(digest, file)?;
         let settings = checked(std::str::from_utf8(&bytes)?, "file.lander.landing.v1")?;
@@ -105,11 +134,135 @@ impl Gate {
         let gate: Gate = serde_json::from_value(row.clone())
             .ok()
             .context("invalid destination gate")?;
-        ensure!(
-            !gate.followed && gate.units.keys().any(|u| u != "repository"),
-            "expected a served repository with units"
-        );
+        ensure!(!gate.followed, "cannot land in a followed repository");
         Ok((repo.clone(), gate))
+    }
+
+    /// Check settings and each merge independently. A later member can
+    /// undo a path change without undoing its review dependencies.
+    pub(super) fn scoped(
+        dir: &Path,
+        cfg: &crate::receiver::Config,
+        main: &crate::receiver::Update,
+        land: &super::Landing,
+        tasks: &crate::receiver::hub::Tasks,
+    ) -> Result<Option<RepositoryGate>> {
+        let (digest, bounds) = land.evidence().context("missing scoped evidence")?;
+        let file = cfg
+            .landing_settings
+            .as_deref()
+            .context("scoped landing requires local settings")?;
+        let (_, gate) = Self::settings(dir, file, digest)?;
+        let units = gate.units.keys().any(|u| u != "repository");
+        ensure!(
+            !tasks.tested() || units == matches!(land, super::Landing::Units(..)),
+            "wrong gate for protected settings"
+        );
+        let mut required = if units || !tasks.tested() {
+            None
+        } else {
+            let text = Objects(cfg).file(&main.new, "tests.toml")?;
+            let stacked = matches!(land, super::Landing::Train(t) if t.members.len() > 1);
+            let mut root = plan::Root::repository(&text, stacked)?;
+            root.observe(&Objects(cfg).paths(&main.old, &main.new)?.paths)?;
+            Some(RepositoryGate {
+                platforms: gate.repository_platforms()?,
+                recipes_changed: false,
+                root,
+            })
+        };
+        let architect = gate.owner_bar && gate.bar.as_deref() != Some("owner");
+
+        let mut check =
+            |parent: &str, head: &str, merge: &str, member: Option<&Value>| -> Result<()> {
+                let bound =
+                    |need, subject| crate::receiver::flow::bound(member, need, bounds, subject);
+                let due = |name| member.is_none_or(|m| crate::receiver::flow::needs(m, name));
+                if required.is_none() && !due("reviewed") && !due("signed") {
+                    return Ok(());
+                }
+                let change = Objects(cfg).paths(parent, merge)?;
+                if let Some(repository) = &mut required {
+                    let fork = Objects(cfg).fork(parent, head)?;
+                    let branch = Objects(cfg).paths(&fork, head)?;
+                    for paths in [&branch.paths, &change.paths] {
+                        gate.repository_paths(paths)?;
+                        if matches!(land, super::Landing::Train(_)) {
+                            repository.root.observe(paths)?;
+                        }
+                        repository.recipes_changed |=
+                            paths.contains("recipe.toml") || paths.contains("tests.toml");
+                    }
+                }
+                let touches = |prefixes: &[String]| {
+                    change
+                        .paths
+                        .iter()
+                        .any(|p| prefixes.iter().any(|prefix| p.starts_with(prefix)))
+                };
+                let designer = due("reviewed")
+                    && (touches(&gate.read_paths)
+                        || (units && change.paths.iter().any(|p| p.starts_with("contracts/"))));
+                if designer {
+                    ensure!(
+                        bound("reviewed", "evt.roles.done")
+                            && bound("reviewed", "evt.coordinator.decision"),
+                        "missing designer evidence"
+                    );
+                    ensure!(
+                        bound("reviewed", "evt.roles.blocked"),
+                        "missing objection bound"
+                    );
+                }
+                if due("signed")
+                    && architect
+                    && (gate.signoff_paths.is_empty() || touches(&gate.signoff_paths))
+                {
+                    ensure!(
+                        bound("signed", "evt.roles.blocked"),
+                        "missing objection bound"
+                    );
+                }
+                Ok(())
+            };
+        match land {
+            super::Landing::Single(single) => check(&main.old, &single.head, &main.new, None)?,
+            super::Landing::Train(t) | super::Landing::Units(t, _) => {
+                let mut parent = main.old.as_str();
+                for (i, m) in t.members.iter().enumerate() {
+                    check(
+                        parent,
+                        &m.head,
+                        &m.merge,
+                        tasks.flow.as_ref().map(|l| &l["members"][i]),
+                    )?;
+                    parent = &m.merge;
+                }
+            }
+        }
+        Ok(required)
+    }
+
+    fn repository_platforms(&self) -> Result<Names> {
+        ensure!(self.units.len() == 1, "expected one repository gate");
+        self.row("repository")
+    }
+
+    fn repository_paths(&self, paths: &Names) -> Result<()> {
+        let row = self
+            .units
+            .get("repository")
+            .context("missing repository gate")?;
+        ensure!(
+            !paths.is_empty()
+                && paths
+                    .iter()
+                    .all(|path| row.paths.as_ref().is_none_or(|prefixes| prefixes
+                        .iter()
+                        .any(|p| !p.is_empty() && path.starts_with(p)))),
+            "empty or uncovered repository change"
+        );
+        Ok(())
     }
 
     /// A dependency refresh may also update the lock files of the units.

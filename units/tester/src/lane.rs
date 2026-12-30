@@ -27,12 +27,22 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg_attr(windows, path = "lane/windows_cleanup.rs")]
 pub(crate) mod cleanup;
 mod followed;
+mod programs;
+pub(crate) use programs::MissingPack;
 #[cfg(unix)]
 mod local;
 #[cfg(any(target_os = "macos", all(unix, test)))]
 mod memory_disk;
+#[cfg(unix)]
+pub(crate) mod resource;
+#[cfg(unix)]
+pub(crate) mod reuse;
 pub(crate) mod scratch;
 use followed::{Followed, InForce};
+
+fn reuse_seconds() -> u64 {
+    7 * 24 * 3600
+}
 
 fn queue_stall_seconds() -> u32 {
     180
@@ -45,6 +55,8 @@ pub struct Settings {
     /// Alert when a queued test has free capacity but no step starts.
     #[serde(default = "queue_stall_seconds")]
     pub queue_stall_seconds: u32,
+    #[serde(default = "reuse_seconds")]
+    pub reuse_seconds: u64,
     /// The local builder's service root, set independently of any file offer.
     pub builder_root: Option<PathBuf>,
     #[serde(flatten)]
@@ -117,6 +129,8 @@ pub struct Lane {
     pub launcher: Launcher,
     /// Held while a run's directory is made, and while a task's empty one is removed.
     task_dirs: Mutex<()>,
+    #[cfg(unix)]
+    resources: resource::Copies,
     pub live: Arc<Live>,
     /// What this host runs.
     pub(crate) here: Peer,
@@ -124,11 +138,16 @@ pub struct Lane {
     step_times: Arc<Mutex<driver::times::StepTimes>>,
     // Those that this program was built with.
     contracts: Mutex<Contracts>,
+    packs: programs::Packs,
     followed: Arc<Followed>,
     /// Looked up at the start, for every run.
     #[cfg(unix)]
     apple: Arc<crate::exec::apple::Host>,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("unknown build")]
+pub(crate) struct UnknownBuild;
 
 pub const BUILDS: &str = "doc.builder.build.";
 const TESTS: &str = "artifacts/pack/tests.toml";
@@ -399,6 +418,7 @@ impl<'a> Pieces<'a> {
                 true => ask().await?,
                 false => crate::service::retry_unreachable(h, id, ask).await?,
             };
+            let mut missing = false;
             let why = match answer {
                 Answer::Reply(m) => {
                     let (asked, reply) = Reply::of(&m.body).context("invalid artifact reply")?;
@@ -410,6 +430,12 @@ impl<'a> Pieces<'a> {
                         }
                         State::Refused => {
                             let reason = reply.with_reason().reason.unwrap_or_default();
+                            missing = matches!(
+                                reason.as_str(),
+                                "no such artifact"
+                                    | "no artifacts"
+                                    | "No such file or directory (os error 2)"
+                            );
                             let reason = crate::redact::single_line(&reason, 240);
                             format!("artifact unavailable: {reason}")
                         }
@@ -423,6 +449,11 @@ impl<'a> Pieces<'a> {
                 true => 1,
                 false => self.lane.figures().artifact_tries,
             };
+            if missing && tries >= most {
+                return Err(anyhow::Error::new(MissingPack).context(format!(
+                    "{why} (asked {tries} times, tester.artifact_tries)"
+                )));
+            }
             ensure!(
                 tries < most,
                 "{why} (asked {tries} times, tester.artifact_tries)"
@@ -492,36 +523,62 @@ impl Progress {
     }
 }
 
+fn inventory(build: &Value) -> Result<Vec<&str>> {
+    build["steps"]
+        .as_array()
+        .context("missing inventory")?
+        .iter()
+        .filter(|row| row["status"] == "pass")
+        .flat_map(|row| row["artifacts"].as_array().into_iter().flatten())
+        // Reserved resource archives never enter the writable test pack.
+        .filter(|item| {
+            !item
+                .as_str()
+                .is_some_and(|p| p.starts_with("artifacts/@resource/"))
+        })
+        .map(|item| item.as_str().context("invalid artifact"))
+        .collect()
+}
+
 async fn fetch(
     mut pieces: Pieces<'_>,
     dest: &Path,
     inputs: &mut BTreeMap<PathBuf, [u8; 32]>,
     cancel: &Cancel,
     send: &tokio::sync::watch::Sender<Value>,
-) -> Result<()> {
-    let (lane, b) = (pieces.lane, pieces.build);
-    ensure!(lane.here.runs(b), "no tester on this platform");
+) -> Result<u64> {
+    let build = pieces.build;
+    let items = inventory(build)?;
+    let most = u64::from(pieces.lane.figures().build_artifacts_gib) << 30;
+    fetch_paths(&mut pieces, dest, inputs, cancel, send, &items, most).await
+}
+
+async fn fetch_paths(
+    pieces: &mut Pieces<'_>,
+    dest: &Path,
+    inputs: &mut BTreeMap<PathBuf, [u8; 32]>,
+    cancel: &Cancel,
+    send: &tokio::sync::watch::Sender<Value>,
+    items: &[&str],
+    most: u64,
+) -> Result<u64> {
+    ensure!(
+        pieces.lane.here.runs(pieces.build),
+        "no tester on this platform"
+    );
     let initial_files = inputs.len();
-    let most = u64::from(lane.figures().build_artifacts_gib) << 30;
     let mut bytes_left = most;
     let stop = Arc::new(tokio::sync::Notify::new());
     let wake = stop.clone();
     let _hook = cancel.hook(move || wake.notify_one());
-    let items = b["steps"]
-        .as_array()
-        .context("missing inventory")?
-        .iter()
-        .filter(|row| row["status"] == "pass")
-        .flat_map(|row| row["artifacts"].as_array().into_iter().flatten());
-    let files = items.clone().count();
-    for (index, item) in items.enumerate() {
+    let files = items.len();
+    for (index, &path) in items.iter().enumerate() {
         let progress = Progress {
             send: send.clone(),
             file: index + 1,
             files,
         };
         send.send_replace(json!({"file":index+1,"files":files}));
-        let path = item.as_str().context("invalid artifact")?;
         ensure!(
             path.starts_with("artifacts/")
                 && !path.contains(['\\', '\0'])
@@ -605,7 +662,7 @@ async fn fetch(
         inputs.insert(target, digest);
     }
     ensure!(inputs.len() > initial_files, "empty artifact");
-    Ok(())
+    Ok(bytes_left)
 }
 
 impl Lane {
@@ -696,6 +753,8 @@ impl Lane {
             here: Peer::here(),
             launcher,
             task_dirs: Mutex::default(),
+            #[cfg(unix)]
+            resources: Default::default(),
             followed,
             #[cfg(unix)]
             apple,
@@ -707,6 +766,7 @@ impl Lane {
             admission,
             step_times: Arc::new(Mutex::new(driver::times::StepTimes::default())),
             contracts: Mutex::new(build_contracts()?),
+            packs: Default::default(),
         })
     }
     /// Only after takeover. Even the write probe makes a temporary file.
@@ -732,6 +792,13 @@ impl Lane {
     /// Remove the scratch outside `root` of the run `id`, or of every run. After a cap
     /// that ended without its result a command may still use it, so it stays.
     pub(crate) fn clear_scratch(&self, id: Option<&str>) {
+        if id.is_none() && !self.launcher.fenced() {
+            let _ = fs::remove_dir_all(self.cfg.root.join("programs"));
+        }
+        #[cfg(unix)]
+        if id.is_none() && !self.launcher.fenced() {
+            let _ = fs::remove_dir_all(self.cfg.root.join(resource::STORE));
+        }
         if let Some(scratch) = &self.scratch
             && !self.launcher.fenced()
         {
@@ -887,9 +954,26 @@ impl Lane {
     pub(crate) fn artifact_wait(&self) -> chrono::Duration {
         chrono::Duration::seconds(self.figures().artifact_wait_seconds.into())
     }
+    pub(crate) fn check_compiled_event(&self, m: &hgl_ai_kit::Message) -> Result<()> {
+        let errors = self
+            .contracts
+            .lock()
+            .unwrap()
+            .check("evt.builder.built.v3", &m.to_json());
+        ensure!(errors.is_empty(), "{}", errors.join(", "));
+        Ok(())
+    }
     /// What the builder's contract has against `record`.
     fn build_errors(&self, record: &Value) -> Vec<String> {
-        self.contracts.lock().unwrap().check(BUILD_CONTRACT, record)
+        let schema = if record.get("reservation_ended").is_some()
+            || record["gate"].is_object()
+            || record["compile_only"].get("keep").is_some()
+        {
+            "doc.builder.build.v4"
+        } else {
+            BUILD_CONTRACT
+        };
+        self.contracts.lock().unwrap().check(schema, record)
     }
     /// Another unit wrote this document. Nothing in it selects, names or
     /// judges a run until the whole of it fits the builder's contract. The
@@ -1006,7 +1090,7 @@ impl Lane {
         let doc = h
             .doc_get(&format!("{BUILDS}{id}"))
             .await?
-            .context("unknown build")?;
+            .context(UnknownBuild)?;
         self.check_build(&doc.name, &doc.value)?;
         ensure!(doc.value["status"] == "pass", "build did not pass");
         Ok(doc.value)
@@ -1021,6 +1105,15 @@ impl Lane {
             return Ok(());
         };
         let maker = self.build(h, from).await?;
+        if b["gate"].is_object() {
+            ensure!(
+                maker["tree"] == b["tree"]
+                    && maker["host"] == b["reused"]["host"]
+                    && maker["reused"].is_null()
+                    && inventory(&maker)? == inventory(b)?,
+                "different kept pack producer"
+            );
+        }
         if b["ready_placement"].is_string() {
             ensure!(
                 maker["host"] == b["host"] && artifact_host(&maker)? == field(b, "host")?,
@@ -1246,7 +1339,6 @@ impl Lane {
         cancel: &Cancel,
         progress: tokio::sync::watch::Sender<Value>,
     ) -> Result<Prepared> {
-        let id = field(r, "id")?;
         let b = self.build(h, field(r, "build")?).await?;
         ensure!(
             b["unit"] == r["unit"]
@@ -1264,7 +1356,25 @@ impl Lane {
         crate::plan::same_plan(r, &b)?;
         crate::plan::check_plan(r, &b)?;
         self.in_force(h, &b).await?;
-        let under_test = self.under_test(h, r).await?;
+        self.prepare_pack(h, r, &b, dir, cancel, progress).await
+    }
+
+    pub(crate) async fn prepare_pack(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        b: &Value,
+        dir: PathBuf,
+        cancel: &Cancel,
+        progress: tokio::sync::watch::Sender<Value>,
+    ) -> Result<Prepared> {
+        let id = field(r, "id")?;
+        let diagnostic = r["kind"] == "programs";
+        let under_test = if diagnostic {
+            None
+        } else {
+            self.under_test(h, r).await?
+        };
         let place = self.place(id)?;
         let base = place.as_ref().map_or(&dir, |place| &place.dir);
         #[cfg(windows)]
@@ -1274,15 +1384,23 @@ impl Lane {
         let out = base.join("output");
         let mut inputs = BTreeMap::new();
         let pieces = Pieces {
-            local_only: crate::plan::placed_ready(r, &b),
-            ..Pieces::of(h, self, &b)
+            local_only: crate::plan::placed_ready(r, b),
+            ..Pieces::of(h, self, b)
         };
-        fetch(pieces, &root, &mut inputs, cancel, &progress).await?;
+        let pack_left = if diagnostic {
+            self.program_pack(pieces, &root, &mut inputs, cancel, &progress)
+                .await?
+        } else {
+            fetch(pieces, &root, &mut inputs, cancel, &progress).await?
+        };
         let pack = root.join("artifacts/pack");
-        // Keep the actual pack path for notes published after scratch cleanup or restart.
+        // Keep the step's pack path for notes published after scratch cleanup or restart.
         if place.is_some()
-            && let Some(checkout) = pack.to_str()
-            && let Err(e) = fs::write(dir.join(crate::log::CHECKOUT_FILE), checkout)
+            && pack.to_str().is_some()
+            && let Err(e) = fs::write(
+                dir.join(crate::log::CHECKOUT_FILE),
+                crate::exec::step_path(&pack),
+            )
         {
             tracing::warn!(%id, kind = ?e.kind(), "could not save test pack path");
         }
@@ -1292,11 +1410,11 @@ impl Lane {
             ("HGL_AI_BUILD_ID".into(), field(r, "build")?.to_owned()),
             ("HGL_AI_RUN_ID".into(), id.into()),
         ];
-        if let Some(source) = under_test {
+        let remaining = if let Some(source) = &under_test {
             let under = pack.join("under-test");
             fs::create_dir(&under)?;
-            fetch(
-                Pieces::of(h, self, &source),
+            let left = fetch(
+                Pieces::of(h, self, source),
                 &under,
                 &mut inputs,
                 cancel,
@@ -1307,7 +1425,12 @@ impl Lane {
                 "HGL_AI_UNDER_TEST".into(),
                 crate::exec::step_path(&under.join("artifacts")),
             ));
-        }
+            left
+        } else {
+            pack_left
+        };
+        #[cfg(windows)]
+        let _ = remaining;
         // Packed entry points run from the unpacked unit. Preserve the
         // declared paths of additional outputs alongside tests/ and bin/.
         let artifacts = pack.join("artifacts");
@@ -1332,9 +1455,20 @@ impl Lane {
         }
         #[cfg(windows)]
         let _recipe = pack_pin.read("tests.toml")?;
-        let text =
-            crate::recipe::read(&pack.join("tests.toml")).context("unusable packed tests.toml")?;
-        let mut recipe = Recipe::parse(&text)?;
+        // Some compile-only packs contain just tests/ entry points.
+        // An advertised recipe must always parse and own this build.
+        let manifest = pack.join("tests.toml");
+        let (text, mut recipe) =
+            if diagnostic && !inputs.contains_key(&manifest) && !manifest.try_exists()? {
+                (
+                    String::new(),
+                    serde_json::from_value(json!({"repo":b["repo"],"unit":b["unit"],"step":[]}))?,
+                )
+            } else {
+                let text = crate::recipe::read(&manifest).context("unusable packed tests.toml")?;
+                let recipe = Recipe::parse(&text)?;
+                (text, recipe)
+            };
         check_owner(&recipe, r)?;
         #[cfg(windows)]
         for step in &recipe.steps {
@@ -1342,8 +1476,22 @@ impl Lane {
             hgl_ai_kit::windows::validate(Path::new(&step.name))?;
             hgl_ai_kit::windows::validate(Path::new(&step.cwd))?;
         }
+        let mut program_ids = BTreeMap::new();
+        let only = if diagnostic {
+            let names: Vec<String> = serde_json::from_value(r["programs"].clone())?;
+            Some(programs::select(
+                &mut recipe,
+                &pack,
+                &names,
+                &mut program_ids,
+            )?)
+        } else {
+            crate::plan::selectors(r)?
+        };
+        if diagnostic && let Some(selected) = &only {
+            recipe.steps.retain(|s| selected.contains(&s.name));
+        }
         self.check_jobs(&recipe)?;
-        let only = crate::plan::selectors(r)?;
         let mut build_only = BTreeSet::new();
         if let Some(names) = &only {
             for name in names {
@@ -1399,6 +1547,7 @@ impl Lane {
         let after_failure = Some(self.after_failure(r));
         let step_usual_ms = self.step_usual_ms(r, &recipe, &build_only, times);
         let opts = driver::Options {
+            program_ids: diagnostic.then_some(program_ids),
             admission: self
                 .admission
                 .as_ref()
@@ -1410,7 +1559,7 @@ impl Lane {
             train: r["purpose"] == "gate",
             times,
             only,
-            plan: crate::plan::test_plan(r, &b)
+            plan: crate::plan::test_plan(r, b)
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()?,
@@ -1424,13 +1573,35 @@ impl Lane {
                 || r["asked"]["request"]["body"]["keep_going"] == true,
             after_failure,
             step_usual_ms,
-            step_times: Some(self.step_times.clone()),
+            step_times: (!diagnostic).then(|| self.step_times.clone()),
             time_scope: driver::times::scope(r),
             env,
             artifact_limit: figures.step_artifacts(),
             failed: figures.failed,
             log_dir: dir,
             ..Default::default()
+        };
+        crate::plan::check_pack(r, b, &recipe, digest(text.as_bytes()), &opts)?;
+        #[cfg(unix)]
+        let opts = {
+            let mut opts = opts;
+            opts.reuse = Some(reuse::Store::new(
+                &self.cfg.root,
+                self.cfg.reuse_seconds,
+                &recipe.repo,
+                r,
+                b,
+            ));
+            let tested = under_test.as_ref().unwrap_or(b);
+            let mut resources = Pieces {
+                once: true,
+                local_only: crate::plan::placed_ready(r, tested),
+                ..Pieces::of(h, self, tested)
+            };
+            resources
+                .supply(&recipe, &mut opts, cancel, &progress, remaining)
+                .await;
+            opts
         };
         let inputs = inputs
             .into_iter()
@@ -1906,6 +2077,9 @@ mod piece_tests {
     use futures::StreamExt;
     use hgl_ai_kit::hub::memory::{MemoryClient, MemoryHub};
 
+    #[cfg(unix)]
+    mod resources;
+
     const BUILD: &str = "20261219-110000-abcdef";
     const PATH: &str = "artifacts/build/tests.tar";
 
@@ -2059,7 +2233,7 @@ mod piece_tests {
             };
             let cancel = Cancel::default();
             tokio::select! {
-                result = fetch(Pieces::of(&h, &lane, &build), &dest, &mut inputs, &cancel, &send) => result.unwrap(),
+                result = fetch(Pieces::of(&h, &lane, &build), &dest, &mut inputs, &cancel, &send) => { result.unwrap(); },
                 () = serve => panic!("unexpected piece request for {key}"),
             }
             let target = dest.join(PATH);
@@ -2095,6 +2269,17 @@ mod piece_tests {
         assert_eq!(cfg.local_builder(), None);
     }
 
+    async fn serve_piece(asks: &mut hgl_ai_kit::Deliveries, builder: &MemoryClient, bytes: &[u8]) {
+        let d = asks.next().await.unwrap().unwrap();
+        let m = d.message.clone().unwrap();
+        let value = json!({"size":bytes.len(),"mode":0o644,"data":STANDARD.encode(bytes)});
+        builder
+            .answer(&m, Reply::value(value).body(&m.env.id))
+            .await
+            .unwrap();
+        d.ack().await.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn nightly_inspection_can_skip_an_oversized_daytime_test() {
         let (memory, _) = MemoryHub::scripted();
@@ -2108,17 +2293,11 @@ mod piece_tests {
             Lane::with_processors(serde_json::from_value(cfg).unwrap(), Method::Rlimit, 2).unwrap();
         let build = json!({"id":BUILD,"host":"test-a","repo":"demo"});
         let mut asks = builder.requests("builder").await.unwrap();
-        let serve = async {
-            let d = asks.next().await.unwrap().unwrap();
-            let m = d.message.clone().unwrap();
-            let text = "repo='demo'\n[[step]]\nname='day'\nrun='test'\njobs=3";
-            let value = json!({"size":text.len(),"mode":0o644,"data":STANDARD.encode(text)});
-            builder
-                .answer(&m, Reply::value(value).body(&m.env.id))
-                .await
-                .unwrap();
-            d.ack().await.unwrap();
-        };
+        let serve = serve_piece(
+            &mut asks,
+            &builder,
+            b"repo='demo'\n[[step]]\nname='day'\nrun='test'\njobs=3",
+        );
         let (read, ()) = tokio::join!(lane.recipe(&h, &build), serve);
         let recipe = read.unwrap();
         assert!(!driver::has_night_tests(
@@ -2178,6 +2357,112 @@ mod piece_tests {
                 dir,
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_program_inventory_means_the_pack_is_gone() {
+        let Scripted {
+            h,
+            lane,
+            mut build,
+            dir,
+            ..
+        } = Scripted::new().await;
+        build["steps"] = json!([{"status":"pass","artifacts":[]}]);
+        let (send, _) = tokio::sync::watch::channel(Value::Null);
+        let result = lane
+            .program_pack(
+                Pieces::of(&h, &lane, &build),
+                dir.path(),
+                &mut BTreeMap::new(),
+                &Cancel::default(),
+                &send,
+            )
+            .await;
+        assert!(result.is_err_and(|e| e.is::<MissingPack>()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_during_transfer_does_not_populate_the_cache() {
+        let Scripted {
+            builder,
+            h,
+            lane,
+            mut build,
+            mut asks,
+            dir,
+            ..
+        } = Scripted::new().await;
+        build["compile_only"] = json!({"keep":{"until":"20261219T164000Z","stack":"stack-42"}});
+        let key = format!("{BUILDS}{}", field(&build, "id").unwrap());
+        let revision = builder.doc_create(&key, build.clone()).await.unwrap();
+        let mut ended = build.clone();
+        ended["reservation_ended"] = json!({"reason":"release"});
+        let (send, _) = tokio::sync::watch::channel(Value::Null);
+        let mut inputs = BTreeMap::new();
+        let cancel = Cancel::default();
+        let copy = lane.program_pack(
+            Pieces::of(&h, &lane, &build),
+            dir.path(),
+            &mut inputs,
+            &cancel,
+            &send,
+        );
+        tokio::pin!(copy);
+        assert!(futures::poll!(&mut copy).is_pending());
+        builder.doc_update(&key, ended, revision).await.unwrap();
+        let (result, ()) = tokio::join!(copy, serve_piece(&mut asks, &builder, b"pack"));
+        assert!(result.unwrap_err().is::<MissingPack>());
+        assert!(!dir.path().join(PATH).exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kept_pack_is_transferred_once_and_each_workspace_is_private() {
+        let Scripted {
+            builder,
+            h,
+            lane,
+            mut build,
+            mut asks,
+            dir,
+            ..
+        } = Scripted::new().await;
+        build["compile_only"] = json!({"keep":{"until":"20261219T164000Z","stack":"stack-42"}});
+        let serve = async {
+            serve_piece(&mut asks, &builder, b"pack").await;
+            assert!(asks.next().await.is_none(), "second transfer");
+        };
+        let read = async {
+            let (send, _) = tokio::sync::watch::channel(Value::Null);
+            for name in ["first", "second"] {
+                if name == "second" {
+                    build["id"] = "20261219-100000-a00102".into();
+                    build["compile_only"]["keep"]["stack"] = "stack-43".into();
+                }
+                builder
+                    .doc_create(
+                        &format!("{BUILDS}{}", field(&build, "id").unwrap()),
+                        build.clone(),
+                    )
+                    .await
+                    .unwrap();
+                let dest = dir.path().join(name);
+                let mut inputs = BTreeMap::new();
+                lane.program_pack(
+                    Pieces::of(&h, &lane, &build),
+                    &dest,
+                    &mut inputs,
+                    &Cancel::default(),
+                    &send,
+                )
+                .await
+                .unwrap();
+                let file = dest.join(PATH);
+                assert_eq!(fs::read(&file).unwrap(), b"pack");
+                fs::write(file, b"modified").unwrap();
+            }
+        };
+        tokio::select! { () = read => {}, () = serve => panic!("builder stopped") }
     }
 
     /// hgl-ai#3940
@@ -2313,7 +2598,7 @@ mod piece_tests {
             () = serve => panic!("a request too many"),
         };
         let target = dest.join(PATH);
-        let whole = fetched.map(|()| (fs::read(&target).unwrap(), inputs[&target]));
+        let whole = fetched.map(|_| (fs::read(&target).unwrap(), inputs[&target]));
         (whole, asked)
     }
 

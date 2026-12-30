@@ -193,8 +193,8 @@ fn a_followup_names_the_unit_and_only_the_built_processor_makes_ready() {
     let text = prompt();
     assert!(
         text.contains("Your branch changes the unit `coordinator`")
-            && text.contains("--unit coordinator --platform linux --body-file -")
-            && text.contains("on linux-x86_64"),
+            && text.contains("--unit coordinator --body-file -")
+            && text.contains("The default is linux-x86_64"),
         "{text}"
     );
 }
@@ -211,6 +211,21 @@ fn a_refused_push_sends_no_build() {
     assert_eq!(r["outcome"], "failed", "{r}");
     assert_eq!(r["round_end"]["pushed"], false);
     assert!(find(&r, "req.builder.run").is_none());
+    assert!(r["failure"].get("ready_refused").is_none(), "{r}");
+}
+
+/// hgl-ai#6699: the choice was good when the command took it, and is not at the pushed head.
+#[test]
+fn a_choice_that_the_pushed_head_does_not_allow_is_stated_as_a_refused_ready() {
+    let f = agent(&format!(
+        "{}\nhgl-ai note send --kind ready --headline Sooner. --unit {UNIT} --platform linux --body done --json >ack\n{}",
+        unit(r#""linux-x86_64""#),
+        unit(r#""windows-x86_64""#)
+    ));
+    let r = f.turn(&assign());
+    assert_eq!(read(f.root.join("ack"))["deferred"], true);
+    f.pushed(&r);
+    refused_ready(&f, &r, "it has no linux platform, only: windows-x86_64");
 }
 
 impl Fixture {
@@ -296,9 +311,9 @@ fn a_change_outside_the_units_is_offered_the_build_of_the_repository() {
 /// hgl-ai#2690: the kit with the locks that its dependencies refresh, and the contracts.
 #[test]
 fn a_change_of_the_kit_or_the_contracts_asks_for_that_target() {
-    let here = match local() {
-        ("macos", "aarch64") => ("macos", "aarch64"),
-        _ => ("linux", "x86_64"),
+    let (here, default) = match local() {
+        ("macos", "aarch64") => (("macos", "aarch64"), "macos-arm64"),
+        _ => (("linux", "x86_64"), "linux-x86_64"),
     };
     let refresh = [
         "kit/Cargo.lock",
@@ -359,8 +374,7 @@ fn a_change_of_the_kit_or_the_contracts_asks_for_that_target() {
             said("other")
         );
         let offer = format!(
-            "Your branch changes `{area}/`. Ask with `hgl-ai note send --kind ready --headline \"TEXT\" --unit {area} --platform {} --body-file -`",
-            here.0
+            "Your branch changes `{area}/`. Ask with `hgl-ai note send --kind ready --headline \"TEXT\" --unit {area} --body-file -`, the body on stdin. The default is {default}."
         );
         assert_eq!(said("prompt").contains(&offer), offered, "{files:?}");
         let builds = r["messages"].as_array().unwrap().iter();

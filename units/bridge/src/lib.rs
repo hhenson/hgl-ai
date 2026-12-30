@@ -14,6 +14,9 @@ mod dispatch_hold;
 mod ending;
 mod events;
 mod feed;
+mod flow;
+mod follow;
+mod formatter;
 mod gather;
 mod held;
 mod host;
@@ -31,12 +34,14 @@ mod recovery;
 mod replies;
 mod repositories;
 mod requests;
+mod resume;
 mod role_service;
 mod routing;
 mod seat;
 mod service;
 mod standby;
 mod status;
+mod timeline;
 mod topics;
 mod tuning;
 mod unreported;
@@ -170,6 +175,33 @@ struct Bus {
 }
 
 impl Bus {
+    #[cfg(test)]
+    fn test_bus() -> Bus {
+        Self::test_with_state().0
+    }
+
+    #[cfg(test)]
+    fn test_with_state() -> (Bus, Arc<dyn Hub>) {
+        let (bus, state, _) = Self::test_hub();
+        (bus, state)
+    }
+
+    #[cfg(test)]
+    fn test_hub() -> (Bus, Arc<dyn Hub>, kit::hub::memory::MemoryHub) {
+        let paths = [PathBuf::from("../../contracts")];
+        let p = kit::testing::player::Player::new(&paths).unwrap();
+        let state = p.connect(&p.identity("state"));
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        (bus, state, p.hub)
+    }
+
     fn host(&self) -> Result<&str> {
         self.hub
             .identity()
@@ -536,6 +568,7 @@ struct RunState {
     logins: accounts::Shown,
     /// The repositories of the context layers in the rules, for health.
     repositories: repositories::Named,
+    flow: flow::Shown,
     unavailable: Vec<SeatConfig>,
     retiring_docs: Vec<String>,
     /// The documents of seats that are not served here and left sessions here ([`deputy`]).
@@ -695,6 +728,7 @@ impl Bridge {
         };
         let mut beat = clock.now() + chrono::Duration::seconds(30);
         let mut workers = None;
+        let mut follows = follow::Watch::default();
         // Each call of a control seat below waits a short outage out, up to
         // `expiry`. A worker's fail alone, and are made again at a beat.
         let bus = self.bus.waiting();
@@ -718,6 +752,7 @@ impl Bridge {
                         self.refresh_logins();
                         self.beat_seats(&bus).await?;
                         self.beat_bound().await;
+                        follows.beat();
                         self.discover(&mut workers).await;
                         self.tell_unreported().await;
                         self.retry_binds().await;
@@ -757,6 +792,7 @@ impl Bridge {
                             self.state.retiring_docs.push(key);
                         }
                     }
+                    () = follows.next(&self.bus) => {}
                     next = forwarded.next() => self.forwarded(next.context("mailbox closed")??).await?,
                     r = requests.recv() => {
                         let Some(r) = r else {return Ok(Flow::Over)};
@@ -798,6 +834,7 @@ impl Bridge {
                         }
                     }
                 }
+                follows.dispatch(&mut self).await;
                 self.bus.bound.kin.pass();
                 self.reconcile().await?;
                 Ok::<_, anyhow::Error>(Flow::On)

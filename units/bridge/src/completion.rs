@@ -254,18 +254,19 @@ fn start_body(seat: &Value, turn: &Value, msg: Option<&Message>) -> Value {
     event
 }
 
+/// Whether `start` names the notes of `turn`: all of them, in their order.
+pub(super) fn same_notes(turn: &Value, start: &Value) -> bool {
+    let notes = list(turn, "notes").iter();
+    notes.eq(list(start, "notes").iter().map(|note| &note["id"]))
+}
+
 /// The id of a turn that keeps its own start.
 fn own_start(turn: &Value) -> Result<&str> {
     let id = turn["id"].as_str().context("missing turn id")?;
     let start = &turn["start"];
-    let others = |of: &Value| -> Vec<Value> {
-        let notes = list(of, "notes").iter().skip(1);
-        notes.map(|n| n.get("id").unwrap_or(n).clone()).collect()
-    };
     ensure!(
         start["id"] == id
-            && others(turn) == others(start)
-            && start["notes"][0]["id"] == turn["notes"][0]
+            && same_notes(turn, start)
             && start["phase"] == "started"
             && start.get("binding") == turn.get("binding")
             && (turn["binding"].is_u64() || start["can_write"] == false),
@@ -633,6 +634,7 @@ pub(super) fn displaced(turn: &Value, now: Time) -> Result<Value> {
         ending: None,
         model_ran: false,
         diagnostics: Default::default(),
+        last_message: None,
         result: Value::Null,
         said: Default::default(),
     };

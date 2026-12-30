@@ -467,6 +467,8 @@ pub enum Need {
     Source(String),
     /// `git:NAME`: a pinned `[[git]]` dependency.
     Git(String),
+    /// A builder directory, optionally restricted to one mode.
+    Resource(String, Option<String>),
 }
 
 impl Need {
@@ -477,6 +479,16 @@ impl Need {
                     .all(|c| c.is_ascii_alphanumeric() || "_.+-".contains(c))
         };
         let (kind, name) = s.split_once(':').unwrap_or(("step", s));
+        if kind == "resource" {
+            let (name, mode) = match name.split_once('/') {
+                Some((name, mode)) => (name, Some(mode)),
+                None => (name, None),
+            };
+            if !name_ok(name) || name.contains(['.', '-']) || mode.is_some_and(|m| !name_ok(m)) {
+                return Err(RecipeError::Invalid(format!("need {s:?}")));
+            }
+            return Ok(Need::Resource(name.into(), mode.map(String::from)));
+        }
         if !ok(name) {
             return Err(RecipeError::Invalid(format!("need {s:?}")));
         }
@@ -487,7 +499,7 @@ impl Need {
             "source" => Ok(Need::Source(name.into())),
             "git" => Ok(Need::Git(name.into())),
             _ => Err(RecipeError::Invalid(format!(
-                "need {s:?}: use sdk:, tool:, step:, source: or git:"
+                "need {s:?}: use sdk:, tool:, step:, source:, git: or resource:"
             ))),
         }
     }
@@ -501,6 +513,8 @@ impl std::fmt::Display for Need {
             Need::Step(n) => write!(f, "step:{n}"),
             Need::Source(n) => write!(f, "source:{n}"),
             Need::Git(n) => write!(f, "git:{n}"),
+            Need::Resource(n, None) => write!(f, "resource:{n}"),
+            Need::Resource(n, Some(m)) => write!(f, "resource:{n}/{m}"),
         }
     }
 }
@@ -892,8 +906,16 @@ impl Recipe {
             {
                 return Err(at(&format!("time {t:?}: use 90s, 40m, 2h")));
             }
+            let mut resources = BTreeMap::new();
             for n in &s.needs {
                 match Need::parse(n)? {
+                    Need::Resource(name, mode) => {
+                        if let Some(old) = resources.insert(name.clone(), mode.clone())
+                            && old != mode
+                        {
+                            return Err(at(&format!("conflicting modes for resource:{name}")));
+                        }
+                    }
                     Need::Step(dep) if !seen.contains(&dep) => {
                         return Err(at(&format!("needs step {dep}, which is not before it")));
                     }
@@ -1041,6 +1063,24 @@ time = "40m"
             .plan(Platform::Linux, Some(&["new-step".into()]))
             .unwrap_err();
         assert_eq!(err, RecipeError::MissingStep("new-step".into()));
+    }
+
+    #[test]
+    fn resource_modes_must_be_unambiguous_within_a_step() {
+        for invalid in [
+            "resource:x/",
+            "resource:X",
+            "resource:x-y",
+            "resource:x/a/b",
+        ] {
+            assert!(Need::parse(invalid).is_err());
+        }
+        let recipe = "repo='demo'
+            [[step]]
+            name='test'
+            run='tests/check'
+            needs=['resource:x/plain', 'resource:x/debug']";
+        assert!(Recipe::parse(recipe).is_err());
     }
 
     #[test]

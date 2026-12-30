@@ -100,7 +100,7 @@ two hosts serving it. Details: [worktrees](protocol.md#5-worktrees),
 
 | Role | Does | Does not |
 | --- | --- | --- |
-| Owner (you) | Priorities, specification questions, release tags, budget. | |
+| Owner (you) | Priorities, specification questions, budget, releases that need a yes ([release approval](user-guide.md#release-approval)), tags made outside the release service. | |
 | Controller | Judges, approves, merges, updates configured submodule pins, reports to you. | Review in place of an independent family. |
 | Triage | Labels and slices issues, sets the task class, orders the queue. | Write code. |
 | Architect | Designs with you; splits an agreed design into tasks. | Approve or merge. |

@@ -2,6 +2,7 @@
 //! push. The prefix is pinned alongside it, including each saved review.
 use super::*;
 
+mod flow;
 #[cfg(test)]
 mod replay;
 mod units;
@@ -40,7 +41,32 @@ pub(super) struct Reviewed {
 impl SavedTrain {
     pub(super) fn validate(&self, record: &Record) -> Result<()> {
         let train = &self.attempt;
-        attempt::Train::read(json!(train))?;
+        ensure!(
+            attempt::Train::read(json!(train))? == *train,
+            "inconsistent train version"
+        );
+        train.check_repo(&record.ask.repo)?;
+        if train.v == 5 {
+            ensure!(
+                self.remaining && !self.stack && record.review.revision == train.land.rules_rev,
+                "invalid saved flow revision or suffix"
+            );
+            let reviews = self
+                .prefix
+                .iter()
+                .map(|m| &m.review)
+                .chain([&record.review]);
+            for (review, member) in reviews.zip(&train.land.members) {
+                ensure!(
+                    review.judged == member.audit()?,
+                    "saved flow decision differs from mark"
+                );
+            }
+        }
+        ensure!(
+            train.v != 7 || self.remaining && !self.stack,
+            "invalid saved scoped train"
+        );
         self.validate_units(record)?;
         ensure!(
             self.aside.as_ref().is_none_or(
@@ -78,6 +104,7 @@ impl SavedTrain {
         for (i, ((ask, staged), (base, member))) in steps.zip(train.steps()).enumerate() {
             ensure!(
                 requests.insert(&ask.request)
+                    && member.issue.is_none_or(|task| task == ask.task())
                     && ask.pr == member.pr
                     && ask.head == member.head
                     && staged.main == base
@@ -264,8 +291,11 @@ impl Journal {
     pub(crate) async fn needs_drain(hub: &dyn Hub, repo: &str) -> Result<bool> {
         let name = format!("{DISPATCH}{}", queue::token(repo)?);
         let doc = hub.doc_get(&name).await?;
-        Ok(doc
-            .is_some_and(|d| reserves(&d.value) || part::<bool>(&d.value, "train_place").is_err()))
+        Ok(doc.is_some_and(|d| {
+            reserves(&d.value)
+                || d.value.get("compile_ahead").is_some()
+                || part::<bool>(&d.value, "train_place").is_err()
+        }))
     }
 
     /// Restore a train that only a part of the dispatch document still has. A followed
@@ -312,6 +342,37 @@ impl Journal {
             tracing::warn!(repo, %why, "lease not released");
         }
         done
+    }
+
+    /// Read the gate and its count together, without acquiring the lease.
+    pub async fn train_status(hub: &dyn Hub, repo: Option<&str>) -> Result<Vec<TrainStatus>> {
+        let keys = match repo {
+            Some(repo) => vec![format!("{DISPATCH}{}", queue::token(repo)?)],
+            None => hub.doc_keys(DISPATCH).await?,
+        };
+        let mut rows = Vec::new();
+        for key in keys {
+            let token = key.strip_prefix(DISPATCH).context("wrong dispatch key")?;
+            let repo = hub::read_key_token(token).map_err(anyhow::Error::msg)?;
+            let Some(doc) = hub.doc_get(&key).await? else {
+                continue;
+            };
+            if let Some(gate) = TrainGate::read(&doc.value)? {
+                let members: Vec<_> = gate.members.iter().map(|m| m.staged.pr).collect();
+                let mut seen = BTreeSet::new();
+                ensure!(
+                    members.iter().all(|&pr| pr > 0 && seen.insert(pr)),
+                    "invalid train members in {key}"
+                );
+                rows.push(TrainStatus {
+                    repo,
+                    members,
+                    refused_attempts: part(&doc.value, "train_refusals")?.unwrap_or_default(),
+                });
+            }
+        }
+        rows.sort_by(|a, b| a.repo.cmp(&b.repo));
+        Ok(rows)
     }
 
     /// The repositories whose dispatch document says that they can own a place in the roster:
@@ -491,7 +552,7 @@ impl Record {
         }
         let (saved, gate) = match (&self.train, gate) {
             (None, None) => return Ok(()),
-            (Some(saved), None) if saved.stack => return Ok(()),
+            (Some(saved), None) if saved.stack || !saved.attempt.needs_gate() => return Ok(()),
             (None, Some(gate))
                 if !gate.unit_train()
                     && gate.search.is_none()
@@ -614,6 +675,11 @@ impl Record {
                     "missing accepted train mark"
                 );
             }
+        } else if let Some(mark) = &self.scoped {
+            ensure!(
+                remote.accepted_single(&self.mark, &current, mark).await?,
+                "missing accepted mark"
+            );
         }
         ensure!(
             self.on_primary(remote).await?,
@@ -623,18 +689,21 @@ impl Record {
     }
 
     pub(super) async fn resolve(&self, remote: &Remotes) -> Result<bool> {
-        let Some(saved) = &self.train else {
-            return Ok(remote
-                .resume(&self.staged, &self.mark, &self.primary)
-                .await?
-                .1);
-        };
         // The same tip could have reached main independently. The mark
         // immediately after ours must agree with the entire saved attempt.
-        let accepted = remote.fence_train(&self.mark, &saved.attempt).await?;
+        let accepted = match (&self.train, &self.scoped) {
+            (Some(saved), _) => remote.fence_train(&self.mark, &saved.attempt).await?,
+            (None, Some(mark)) => remote.fence_single(&self.mark, mark).await?,
+            (None, None) => {
+                return Ok(remote
+                    .resume(&self.staged, &self.mark, &self.primary)
+                    .await?
+                    .1);
+            }
+        };
         ensure!(
             self.on_primary(remote).await? == accepted,
-            "train mark and primary main disagree"
+            "the accepted mark and primary main disagree"
         );
         Ok(accepted)
     }
@@ -649,10 +718,25 @@ pub(crate) struct TrainWork {
 }
 
 pub(crate) struct MemberCheck<'a> {
+    pub planned: Option<&'a crate::flow::Flow>,
     pub ask: &'a LandAsk,
     pub gate: Gate<'a>,
     pub proof: Proof,
     pub through: u64,
+}
+
+/// Only the interval immediately following the common first read was checked.
+fn bind_turns(bounds: &mut [attempt::Bound], read: u64, through: u64) -> Result<()> {
+    let mut turns = bounds
+        .iter_mut()
+        .filter(|b| b.stream == hub::EVENTS && b.subject == "evt.bridge.turn");
+    let bound = turns.next().context("missing train turn bound")?;
+    ensure!(
+        turns.next().is_none() && bound.after == read && through > read,
+        "turn interval does not follow the train decision"
+    );
+    bound.after = through;
+    Ok(())
 }
 
 /// One set of bounds for the receiver. Keep the earliest observation of a
@@ -676,6 +760,17 @@ fn combined(evidence: Vec<attempt::Evidence>) -> Result<attempt::Bounds> {
         settings,
         hub: hub.into_values().collect(),
     })
+}
+
+impl Kept {
+    fn narrow(&mut self, gate: &TrainGate, next: TrainGate) {
+        self.replace_gate((self.refusal.is_none() || next.members.len() > 1).then_some(next));
+        // From here on each build is extra, also those of what a refusal leaves.
+        let back = self.refusal.as_ref().map(|r| r.ask.request.clone());
+        let red = self.red(gate);
+        red.charged = true;
+        red.back = back;
+    }
 }
 
 impl Journal {
@@ -715,12 +810,7 @@ impl Journal {
                 next.search = None;
             }
         }
-        kept.replace_gate((kept.refusal.is_none() || next.members.len() > 1).then_some(next));
-        // From here on each build is extra, also those of what a refusal leaves.
-        let back = kept.refusal.as_ref().map(|r| r.ask.request.clone());
-        let red = kept.red(gate);
-        red.charged = true;
-        red.back = back;
+        kept.narrow(gate, next);
         self.save(kept).await?;
         self.state_refusal().await
     }
@@ -746,7 +836,7 @@ impl Journal {
         mark: String,
         work: TrainWork,
         checks: &[MemberCheck<'_>],
-        tail: impl AsyncFn() -> Result<u64>,
+        tail: impl AsyncFn() -> Result<(u64, bool)>,
         allowed: impl Fn() -> Result<()>,
     ) -> Result<()> {
         self.sent = Sent::No;
@@ -762,6 +852,8 @@ impl Journal {
         );
         let current = if work.stack {
             self.train_gate().is_none() && members.len() >= 2 && work.gate.unit_train()
+        } else if work.passes.is_empty() {
+            self.train_gate().is_none() && self.train().starts_with(members)
         } else {
             self.train_gate() == Some(&work.gate) && self.train().starts_with(members)
         };
@@ -769,7 +861,11 @@ impl Journal {
             work.gate.search.is_none() && checks.len() == members.len() && current,
             "train changed before dispatch"
         );
-        let proofs = work.proofs()?;
+        let proofs = if work.passes.is_empty() {
+            Vec::new()
+        } else {
+            work.proofs()?
+        };
         self.unspent(tip, &mark, &primary)?;
         let mut kept = self.kept.clone();
         let active = kept.queue.begin(last.ask)?;
@@ -782,9 +878,27 @@ impl Journal {
             let staged = &member.staged;
             let asked = check.gate.asked.map_err(|why| anyhow::anyhow!("{why}"))?;
             ensure!(asked.receiver == primary, OTHER_PRIMARY);
+            let (after, timed) = if asked.moved.is_some() {
+                let target = crate::evidence::Target {
+                    repo: &check.ask.repo,
+                    issue: check.ask.task(),
+                    pr: check.ask.pr,
+                    head: &check.ask.head,
+                    main: &staged.main,
+                };
+                let originals =
+                    crate::evidence::complete_originals(check.gate.events, check.gate.passed)
+                        .map_err(anyhow::Error::msg)?;
+                let push = crate::tier::bound(target, &originals)?.0.after;
+                let cutoff = Asked::cutoff(Some(asked), push);
+                (cutoff.request_after(&originals), cutoff.timed_bound())
+            } else {
+                (asked.after, None)
+            };
             ensure!(
                 asked.visit == member.visit
-                    && asked.after <= member.after
+                    && after <= member.after
+                    && timed == member.moved
                     && self.to_dispatch(staged)? == *check.ask
                     && check.ask.request == member.request,
                 "train member changed"
@@ -802,11 +916,19 @@ impl Journal {
                     async || Ok(check.through),
                 )
                 .await?;
+            ensure!(
+                decision.flow.mark.as_ref() == check.planned.and_then(|f| f.mark.as_ref()),
+                "landing row or waiver changed during train formation"
+            );
             observations.push(decision.before(hub.as_ref()).await?);
             reviewed.push(Reviewed {
-                unit: match work.gate.unit_train() {
-                    true => Some(decision.changed()?.clone()),
-                    false => None,
+                unit: if work.passes.is_empty() {
+                    let deployed = decision.changed()?;
+                    crate::plan::is_unit(&deployed.unit).then(|| deployed.clone())
+                } else if work.gate.unit_train() {
+                    Some(decision.changed()?.clone())
+                } else {
+                    None
                 },
                 ask: check.ask.clone(),
                 staged: staged.clone(),
@@ -814,6 +936,8 @@ impl Journal {
                 read: decision.read.clone(),
             });
             entries.push(attempt::Member {
+                issue: None,
+                judged: None,
                 pr: staged.pr,
                 head: staged.head.clone(),
                 visit: asked.visit.clone(),
@@ -823,7 +947,7 @@ impl Journal {
             });
             decisions.push(decision);
         }
-        let read = tail().await?;
+        let (read, _) = tail().await?;
         let mut evidence = Vec::new();
         for ((decision, before), check) in decisions.iter().zip(observations).zip(checks) {
             evidence.push(decision.evidence(
@@ -833,14 +957,21 @@ impl Journal {
             ));
         }
         let nonce = hub::new_id();
-        let final_review = reviewed.pop().context("missing final review")?;
+        let v5 = decisions.iter().any(|d| d.flow.mark.is_some());
+        ensure!(v5 || !proofs.is_empty(), "cannot skip a legacy gate");
+        ensure!(!v5 || !work.stack, "flow landing needs a fresh train");
         // Individual gate repositories use the v2 atomic push. The v4 receiver
         // requires jobs requested for the batch commit itself.
-        let gate = (work.gate.unit_train() && !work.stack).then(|| units::mark_rows(&proofs));
-        let (train, message) = if reviewed.is_empty() && gate.is_none() {
+        let gate = (work.gate.unit_train() && !work.stack && !proofs.is_empty())
+            .then(|| units::mark_rows(&proofs));
+        let mode = work.scope().filter(|_| !v5 && last.gate.write_scoped);
+        let (train, single) = if !v5 && reviewed.len() == 1 && gate.is_none() {
             // One member of a repository-only train uses the single-landing contract.
+            // Its gate ran on the merge. v6 proves work on the head of the PR only.
             let entry = entries.pop().context("missing member")?;
             let land = Land {
+                repo: None,
+                issue: None,
                 pr: tip.pr,
                 base: base.clone(),
                 head: tip.head.clone(),
@@ -848,13 +979,30 @@ impl Journal {
                 by: By::Rules,
                 evidence: evidence.pop(),
             };
-            (None, Attempt::new(&primary, &nonce, Some(land)).message()?)
+            (None, Some(land))
         } else {
-            let attempt = attempt::Train {
-                v: if gate.is_some() { 4 } else { 2 },
+            if mode.is_some() {
+                for (entry, member) in entries.iter_mut().zip(&reviewed) {
+                    entry.issue = Some(member.ask.task());
+                }
+            }
+            let mut attempt = attempt::Train {
+                v: if v5 {
+                    5
+                } else if mode.is_some() {
+                    7
+                } else if gate.is_some() {
+                    4
+                } else {
+                    2
+                },
                 receiver: primary.clone(),
                 nonce: nonce.clone(),
                 land: attempt::Batch {
+                    mode,
+                    repo: mode.map(|_| self.repo.clone()),
+                    rules_rev: None,
+                    hold_labels: None,
                     by: By::Rules,
                     base: base.clone(),
                     tip: tip.merge.clone(),
@@ -864,18 +1012,21 @@ impl Journal {
                     evidence: combined(evidence)?,
                 },
             };
-            let message = attempt.message()?;
+            if v5 {
+                flow::fill(&mut attempt, &self.repo, &decisions, &mut reviewed, &proofs)?;
+            }
             let saved = SavedTrain {
                 stack: work.stack,
                 attempt,
-                prefix: reviewed,
+                prefix: reviewed.drain(..reviewed.len() - 1).collect(),
                 overlaps: work.gate.overlaps(),
                 remaining: true,
                 aside: None,
             };
-            (Some(Box::new(saved)), message)
+            (Some(Box::new(saved)), None)
         };
-        let record = Record {
+        let final_review = reviewed.pop().context("missing final review")?;
+        let mut record = Record {
             ask: active,
             staged: tip.clone(),
             primary,
@@ -884,16 +1035,29 @@ impl Journal {
             review: final_review.review,
             read: final_review.read,
             train,
+            scoped: None,
             unit: decisions.last().context("missing pass")?.changed()?.clone(),
             proofs,
             over: None,
             state: State::Dispatched,
         };
         record.validate(&self.repo)?;
+        if record.gate_free()
+            && !kept
+                .attempt
+                .as_ref()
+                .is_some_and(|old| record.repeats_free_decision(old))
+        {
+            kept.train_refusals = 0;
+        }
         kept.attempt = Some(record.clone());
         allowed()?;
         self.save(kept).await?;
         self.refresh().await?;
+        if v5 && record.proofs.is_empty() {
+            // Pinning a prefix without a gate can revise its queue entries.
+            record = self.record().context("missing saved train")?.clone();
+        }
         // Recheck every member after saving. All observations predate this
         // second collect, including the bounds on sets of documents.
         let mut policies = Vec::new();
@@ -919,11 +1083,35 @@ impl Journal {
                     .await?,
             );
         }
-        let next = remote.mark_message(&record.mark, &message).await?;
         self.refresh().await?;
-        tail().await?;
+        // All members have now been judged again. The tail reader checked
+        // every intervening place against every member. Bind that common
+        // read for turns only, leaving the other observations untouched.
+        let (through, turns) = tail().await?;
+        let message = if let Some(mut land) = single {
+            if turns {
+                let evidence = land.evidence.as_mut().context("missing single evidence")?;
+                bind_turns(&mut evidence.hub, read, through)?;
+            }
+            Attempt::new(&record.primary, &record.nonce, Some(land)).message()?
+        } else {
+            let saved = record.train.as_mut().context("missing train")?;
+            if turns {
+                bind_turns(&mut saved.attempt.land.evidence.hub, read, through)?;
+            }
+            let message = saved.attempt.message()?;
+            if turns {
+                allowed()?;
+                self.save_mark(&record).await?;
+            }
+            message
+        };
+        let next = remote.mark_message(&record.mark, &message).await?;
         for decision in &decisions {
             decision.unchanged(hub.as_ref()).await?;
+        }
+        if v5 {
+            gate::same_revision(hub.as_ref(), record.review.revision).await?;
         }
         for ((check, decision), rules) in checks.iter().zip(&decisions).zip(&policies) {
             let gate = &check.gate;
@@ -937,6 +1125,9 @@ impl Journal {
             ensure!(!(gate.news)(), "news of the train during the last checks");
         }
         allowed()?;
+        if v5 {
+            flow::live(&decisions, hub.clock().now())?;
+        }
         self.push(remote, &record, &next).await
     }
 }
@@ -957,6 +1148,35 @@ mod tests {
         raw["train_sent"]["train_jobs"]["id"]["platform"] = json!("macos-arm64");
         let err = repair_ownership(&raw).unwrap_err();
         assert!(err.to_string().contains("conflicting train job"), "{err:#}");
+    }
+
+    #[test]
+    fn only_a_contiguous_read_can_extend_the_turn_proof() -> Result<()> {
+        let bound = |subject: &str| attempt::Bound {
+            stream: hub::EVENTS.into(),
+            subject: subject.into(),
+            created: Time::UNIX_EPOCH,
+            after: 17,
+        };
+        let turns = bound("evt.bridge.turn");
+        let receipt = bound("evt.roles.receipt");
+        let mut proof = [turns.clone(), receipt.clone()];
+        assert!(bind_turns(&mut proof, 18, 217).is_err());
+        assert!(bind_turns(&mut proof, 17, 16).is_err());
+        assert!(bind_turns(&mut proof[1..], 17, 217).is_err());
+        assert!(bind_turns(&mut [turns.clone(), turns.clone()], 17, 217).is_err());
+        bind_turns(&mut proof, 17, 217)?;
+        assert_eq!(
+            proof,
+            [
+                attempt::Bound {
+                    after: 217,
+                    ..turns
+                },
+                receipt
+            ]
+        );
+        Ok(())
     }
 
     #[test]

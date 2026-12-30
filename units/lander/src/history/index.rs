@@ -12,12 +12,12 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-const NODES: &str = "doc.lander.evidence.index.";
+pub(super) const NODES: &str = "doc.lander.evidence.index.";
 
 /// What to set, or with `None` to take out.
 pub(super) type Changes = BTreeMap<String, Option<Value>>;
-/// Documents that a new root no longer needs.
-pub(super) type Old = Vec<(String, Revision)>;
+/// Index documents and the revisions at which they can be removed.
+pub(super) type Nodes = Vec<(String, Revision)>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Ref {
@@ -134,33 +134,41 @@ impl Index {
         Ok(read)
     }
 
-    async fn write(&mut self, first: String, node: Node) -> Result<Ref> {
+    async fn write(&mut self, first: String, node: Node, created: &mut Nodes) -> Result<Ref> {
         let id = hub::new_id();
         let value = serde_json::to_value(&node)?;
         let sum = sum(&value);
         let name = format!("{NODES}{id}");
         let revision = self.hub.doc_create(&name, value).await?;
+        created.push((id.clone(), revision));
         self.read.put(&id, (Arc::new(node), revision));
         Ok(Ref { first, id, sum })
     }
 
-    async fn rows(&mut self, rows: BTreeMap<String, Value>) -> Result<Vec<Ref>> {
+    async fn rows(
+        &mut self,
+        rows: BTreeMap<String, Value>,
+        created: &mut Nodes,
+    ) -> Result<Vec<Ref>> {
         let size = part(rows.len(), self.wide);
         let rows: Vec<_> = rows.into_iter().collect();
         let mut refs = Vec::new();
         for part in rows.chunks(size) {
             let first = part[0].0.clone();
             let node = Node::Rows(part.iter().cloned().collect());
-            refs.push(self.write(first, node).await?);
+            refs.push(self.write(first, node, created).await?);
         }
         Ok(refs)
     }
 
-    async fn parts(&mut self, parts: Vec<Ref>) -> Result<Vec<Ref>> {
+    async fn parts(&mut self, parts: Vec<Ref>, created: &mut Nodes) -> Result<Vec<Ref>> {
         let mut refs = Vec::new();
         for part in parts.chunks(part(parts.len(), self.wide)) {
             let first = part[0].first.clone();
-            refs.push(self.write(first, Node::Parts(part.to_vec())).await?);
+            refs.push(
+                self.write(first, Node::Parts(part.to_vec()), created)
+                    .await?,
+            );
         }
         Ok(refs)
     }
@@ -169,7 +177,8 @@ impl Index {
         &'a mut self,
         at: Ref,
         changes: Changes,
-        old: &'a mut Old,
+        old: &'a mut Nodes,
+        created: &'a mut Nodes,
     ) -> BoxFuture<'a, Result<Vec<Ref>>> {
         async move {
             let (node, revision) = self.node(&at).await?;
@@ -178,7 +187,7 @@ impl Index {
                 Node::Rows(rows) => {
                     let mut rows = rows.clone();
                     change(&mut rows, changes);
-                    return self.rows(rows).await;
+                    return self.rows(rows, created).await;
                 }
                 Node::Parts(parts) => parts,
             };
@@ -192,10 +201,10 @@ impl Index {
                 if changes.is_empty() {
                     next.push(part.clone());
                 } else {
-                    next.extend(self.merge(part.clone(), changes, old).await?);
+                    next.extend(self.merge(part.clone(), changes, old, created).await?);
                 }
             }
-            self.parts(next).await
+            self.parts(next, created).await
         }
         .boxed()
     }
@@ -205,24 +214,35 @@ impl Index {
         &mut self,
         root: Option<&Ref>,
         changes: Changes,
-    ) -> Result<(Option<Ref>, Old)> {
-        let mut old = Old::new();
+    ) -> Result<(Option<Ref>, Nodes)> {
+        self.stage(root, changes, &mut Nodes::new()).await
+    }
+
+    /// Track only fresh nodes. A losing writer must leave shared subtrees
+    /// and the winning root's nodes intact, even after a partial merge.
+    pub async fn stage(
+        &mut self,
+        root: Option<&Ref>,
+        changes: Changes,
+        created: &mut Nodes,
+    ) -> Result<(Option<Ref>, Nodes)> {
+        let mut old = Nodes::new();
         let mut refs = match root {
-            Some(root) => self.merge(root.clone(), changes, &mut old).await?,
+            Some(root) => self.merge(root.clone(), changes, &mut old, created).await?,
             None => {
                 let mut rows = BTreeMap::new();
                 change(&mut rows, changes);
-                self.rows(rows).await?
+                self.rows(rows, created).await?
             }
         };
         while refs.len() > 1 {
-            refs = self.parts(refs).await?;
+            refs = self.parts(refs, created).await?;
         }
         Ok((refs.pop(), old))
     }
 
     /// Take away what no root needs. One that stays takes room and nothing else.
-    pub async fn forget(&self, old: Old) {
+    pub async fn forget(&self, old: Nodes) {
         for (id, revision) in old {
             let name = format!("{NODES}{id}");
             if let Err(e) = self.hub.doc_delete(&name, revision).await {

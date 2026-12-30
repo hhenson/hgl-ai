@@ -118,6 +118,27 @@ impl Gate<'_> {
 }
 
 impl TrainFailure {
+    pub(crate) fn kept(
+        job: &crate::ahead::Job,
+        build: &hgl_ai_kit::Doc,
+        run: Option<&hgl_ai_kit::Doc>,
+        units: bool,
+    ) -> Self {
+        Self {
+            unit: units.then(|| job.body["unit"].as_str().unwrap_or_default().to_owned()),
+            platform: crate::builds::platform(&job.body),
+            request: job.id.clone(),
+            build: job.build().into(),
+            build_revision: build.revision.0,
+            run: run.map(|r| {
+                (
+                    r.value["id"].as_str().unwrap_or_default().to_owned(),
+                    r.revision.0,
+                )
+            }),
+        }
+    }
+
     /// The target that failed.
     pub(crate) fn unit(&self) -> &str {
         self.unit.as_deref().unwrap_or(REPOSITORY)

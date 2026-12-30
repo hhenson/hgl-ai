@@ -3,8 +3,8 @@
 use crate::{
     Trees,
     endpoint::{self, ENDPOINT_ENV, TOKEN_ENV},
-    job::{Job, build_id},
-    redact::redact,
+    job::{Item, Job, build_id},
+    redact::{redact, single_line},
     review::Kind,
     target::Choice,
     utc_now_stamp,
@@ -20,6 +20,7 @@ use hgl_ai_kit::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::{cell::RefCell, collections::BTreeMap, ffi::OsStr, io::BufRead, sync::Arc};
 
 #[derive(Deserialize, Serialize)]
@@ -176,6 +177,8 @@ pub async fn send_in_turn(
     let text = if sent["note"]["env"]["kind"] == "note.report" && sent["deferred"] == true {
         "Report deferred to the round end: it goes to the seat that asked, after the push."
             .to_owned()
+    } else if sent["deferred"] == true && sent["build"].is_null() {
+        "Ready deferred to the round end, after the push.".to_owned()
     } else if sent["deferred"] == true {
         let part = |key: &str| sent["build"][key].as_str().unwrap_or("any");
         format!(
@@ -377,7 +380,7 @@ pub struct Outbox {
     pub messages: Vec<Value>,
     /// Each command of `hgl-ai act` that was taken.
     pub acts: Vec<crate::act::Taken>,
-    /// The build to ask for, and what the author says with it.
+    /// The Ready request's build choice, when needed, and the author's words.
     pub ready: Option<(Choice, Said)>,
     /// How a test writer's turn ends.
     pub tests: Option<crate::test_writer::End>,
@@ -465,15 +468,19 @@ impl TurnHandler<'_> {
         sent.map_err(|e| e.to_string())
     }
 
-    /// The Ready that `d` asks for, and its build as the checkout is now.
+    /// The Ready that `d` asks for, and any build as the checkout is now.
     fn ready(&self, d: &Draft) -> Result<((Choice, Said), Value)> {
         let out = self.out.borrow();
         let waiting = crate::ask::waiting(self.job, &out, self.kept);
         ensure!(waiting.is_empty(), crate::ask::refusal(&waiting));
-        ensure!(out.ready.is_none(), "already requested a Ready build");
+        ensure!(out.ready.is_none(), "already requested Ready");
         let headline = headline(d.headline.as_deref())?;
         let choice = Choice::new(d.unit.clone(), d.platform.clone())?;
-        let build = choice.check(self.trees)?;
+        let build = if self.job.ready_on_push() {
+            Value::Null
+        } else {
+            choice.check(self.trees)?
+        };
         let text = redact(&d.body);
         Ok(((choice, Said { headline, text }), build))
     }
@@ -581,8 +588,13 @@ pub(crate) fn new_build_id() -> String {
 }
 
 /// `build` names the unit and its platform at `head`.
-pub fn ready_build(job: &Job, head: &str, build: Value, format_warnings: Option<&str>) -> Value {
-    let id = new_build_id();
+pub fn ready_build(
+    job: &Job,
+    head: &str,
+    id: &str,
+    build: Value,
+    format_warnings: Option<&str>,
+) -> Value {
     let mut about = job.task();
     about["head"] = json!(head);
     let mut body = about.clone();
@@ -600,10 +612,112 @@ pub fn ready_build(job: &Job, head: &str, build: Value, format_warnings: Option<
 
 /// Why a Ready goes out.
 pub enum Cause<'a> {
+    /// The turn's rule allows Ready at the pushed head.
+    Pushed(Option<u64>),
     /// The note of the tester's matched release pass.
-    Pass(&'a Value),
+    Pass(&'a Item),
     /// The request of an override, which set the pass aside, and the task's pull request.
     Override(&'a str, Option<u64>),
+}
+
+fn stated(value: &Value) -> &str {
+    value
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+}
+
+fn result_line(text: &mut String, label: &str, reply: &Value, record: &Value) {
+    let field = |key: &str| {
+        reply[key]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| stated(&record[key]))
+    };
+    let arch = reply["arch"]
+        .as_str()
+        .filter(|arch| !arch.is_empty())
+        .or_else(|| record["arch"].as_str())
+        .map_or_else(String::new, |arch| format!("/{}", single_line(arch, 64)));
+    let _ = writeln!(
+        text,
+        "{label} {} ({}) on {}{arch}, host {}.",
+        single_line(field("id"), 160),
+        single_line(field("status"), 64),
+        single_line(field("platform"), 64),
+        single_line(field("host"), 64),
+    );
+    let steps = reply["steps"]
+        .as_array()
+        .filter(|steps| !steps.is_empty())
+        .or_else(|| record["steps"].as_array());
+    match steps {
+        Some(steps) if !steps.is_empty() => {
+            for step in steps {
+                let name = single_line(stated(&step["name"]), 80);
+                let status = single_line(stated(&step["status"]), 64);
+                let detail = match (status.as_str(), &step["left_for"], &step["selection"]) {
+                    ("skipped", left, _) if left == "train" => "left to the landing group",
+                    ("skipped", _, selection) if selection == "unrelated" => {
+                        "unrelated to the change"
+                    }
+                    ("skipped" | "not-run", _, _) => ["reason", "trigger_skip", "selection"]
+                        .into_iter()
+                        .filter_map(|key| step[key].as_str())
+                        .find(|reason| !reason.trim().is_empty())
+                        .unwrap_or("reason unknown"),
+                    _ => "",
+                };
+                let detail = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", single_line(detail, 240))
+                };
+                let _ = writeln!(text, "- {name} {status}{detail}");
+            }
+        }
+        Some(_) => text.push_str("No steps recorded.\n"),
+        _ => text.push_str("Steps unknown.\n"),
+    }
+}
+
+/// The admitted build or test result as it is shown to the author and the reviewer.
+pub(crate) fn work_result(item: &Item) -> String {
+    let body = &item.note["body"];
+    let test = item.note["env"]["kind"] == "note.test";
+    let result = item.matched.as_ref().map_or(&Value::Null, |m| &m["result"]);
+    let subject = if test && body["kind"] == "release" {
+        "Release tests"
+    } else if test {
+        "Tests"
+    } else {
+        "Build"
+    };
+    let status = match body["status"].as_str() {
+        Some("pass") => "passed",
+        Some("fail") => "failed",
+        _ => "have unknown status",
+    };
+    let work = &result[if test { "test" } else { "build" }];
+    let head = body["head"]
+        .as_str()
+        .or_else(|| item.note["env"]["about"]["head"].as_str())
+        .or_else(|| work["head"].as_str())
+        .unwrap_or("unknown");
+    let mut text = format!(
+        "{subject} {status} at this head ({}).\n\n",
+        single_line(head, 64)
+    );
+    if test {
+        let build_reply = json!({"id":body["build"]});
+        result_line(&mut text, "Build", &build_reply, &result["build"]);
+        text.push('\n');
+        result_line(&mut text, "Test run", body, &result["test"]);
+    } else {
+        result_line(&mut text, "Build", body, &result["build"]);
+    }
+    text.truncate(text.trim_end().len());
+    text
 }
 
 /// `branch` is the remote branch that has `head`. A first Ready has no pull request. The
@@ -620,15 +734,34 @@ pub fn stamp_ready(
     let mut about = job.task();
     about["head"] = json!(head);
     let (pr, tests) = match cause {
-        Cause::Pass(note) => {
-            let build = note["body"]["build"].as_str().unwrap();
-            let pr = note["env"]["about"]["pr"].as_u64().filter(|n| *n > 0);
-            (pr, format!("Release tests passed on build {build}."))
+        Cause::Pushed(pr) => (*pr, String::new()),
+        Cause::Pass(item) => {
+            let pr = item.note["env"]["about"]["pr"].as_u64().filter(|n| *n > 0);
+            (pr, String::new())
         }
         Cause::Override(request, pr) => {
             let text = "The operator set the release tests aside with override";
             (*pr, format!("{text} {request}: no pass is stated."))
         }
+    };
+    let tests = if job.ready_on_push() {
+        let rule = job.flow.as_ref().unwrap();
+        let rule = format!(
+            "rule {} (revision {})",
+            rule["id"].as_str().unwrap(),
+            rule["rev"]
+        );
+        match cause {
+            Cause::Pass(_) => format!(
+                "This completed the original standalone test wait. The current turn carries {rule}, which supplies no test pass."
+            ),
+            Cause::Override(..) => format!("{tests} The current turn carries {rule}."),
+            Cause::Pushed(_) => format!(
+                "By {rule}, Ready does not wait for standalone release tests. No test pass is stated."
+            ),
+        }
+    } else {
+        tests
     };
     if let Some(pr) = pr {
         about["pr"] = json!(pr);
@@ -639,7 +772,7 @@ pub fn stamp_ready(
         None => ("Ready for task", job.issue()),
     };
     let first = headline.map(|h| format!("{h}\n\n")).unwrap_or_default();
-    let text = format!(
+    let mut text = format!(
         "[{}] {ready} {}#{} at {head}\n\n{first}Family {}, model {}. {tests}\n\n{}",
         b.runtime,
         job.repo(),
@@ -648,9 +781,20 @@ pub fn stamp_ready(
         b.model,
         said.unwrap_or("The author's text for this head is not at hand.")
     );
+    if let Cause::Pass(item) = cause {
+        if said.is_some() {
+            text.push_str("\n\nThe bridge added this result after the author's text above.\n\n");
+        } else {
+            text.push_str("\n\nThe bridge added this result.\n\n");
+        }
+        text.push_str(&work_result(item));
+    }
     let mut body = json!({"text":text,"branch":branch});
     if let Some(headline) = headline {
         body["headline"] = json!(headline);
+    }
+    if let Some(rule) = &job.flow {
+        body["rule"] = rule.clone();
     }
     if let Cause::Override(request, _) = cause {
         body["override"] = json!(request);
@@ -678,6 +822,46 @@ pub fn pin_ready(job: &Job, branch: &str, head: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_failure_with_an_older_match_reports_missing_evidence() {
+        let item = Item {
+            seq: 1,
+            delivery: 1,
+            note: json!({"env":{"kind":"note.test"},"body":{
+                "id":"run-1","build":"build-1","head":"a".repeat(40),"kind":"release","status":"fail",
+                "platform":"linux","host":"tester-a","steps":[{"name":"unit","status":"fail"}]
+            }}),
+            matched: Some(json!({"id":"ask-1","kind":"build"})),
+        };
+        let result = work_result(&item);
+        assert!(result.contains(&format!(
+            "Release tests failed at this head ({}).",
+            "a".repeat(40)
+        )));
+        assert!(result.contains("Build build-1 (unknown) on unknown, host unknown."));
+        assert!(result.contains("Steps unknown."));
+        assert!(result.contains("Test run run-1 (fail) on linux, host tester-a."));
+        assert!(result.contains("- unit fail"));
+    }
+
+    #[test]
+    fn a_build_reply_supplies_its_own_platform_host_and_steps() {
+        let item = Item {
+            seq: 1,
+            delivery: 1,
+            note: json!({"env":{"kind":"note.build"},"body":{
+                "id":"build-1","status":"fail","platform":"macos","host":"builder-a",
+                "steps":[{"name":"compile","status":"fail"}]
+            }}),
+            matched: Some(json!({"id":"ask-1","kind":"build"})),
+        };
+        let result = work_result(&item);
+        assert!(result.contains("Build build-1 (fail) on macos, host builder-a."));
+        assert!(result.contains("- compile fail"));
+        assert!(!result.contains("Test run"));
+    }
+
     #[test]
     fn stdin_body_is_bounded_utf8() {
         let args = ["--kind", "blocked", "--body-file", "-"].map(String::from);

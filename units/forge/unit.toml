@@ -11,13 +11,15 @@ provides = [
   "req.forge.read.v1", "forge-read-result.v1",
   "req.forge.write.v1", "req.forge.write.v2", "forge-write-result.v1",
   "req.forge.write.v3", "forge-write-result.v2",
-  "receiver-answer.v1", "receiver-refusal.v1"
+  "receiver-answer.v1", "receiver-refusal.v1", "receiver-refusal.v2"
 ]
+# The receiver reads bridge turns by EVT sequence under contracts/receiver/hub.toml.
 consumes = [
   "evt.roles.blocked.v1", "evt.roles.done.v2",
   "evt.roles.ready.v1", "evt.roles.receipt.v2", "doc.bridge.seat.v3", "evt.coordinator.decision.v2",
   "evt.lander.landed.v1", "file.lander.landing.v1", "landing-attempt.v1", "landing-attempt.v2",
-  "landing-attempt.v4", "file.unit.v1", "file.release.release.v1",
+  "landing-attempt.v4", "landing-attempt.v5", "landing-attempt.v6", "landing-attempt.v7",
+  "file.unit.v1", "file.release.release.v1",
   "receiver-question.v1",
   "evt.owner.decided.v1", "evt.owner.answer.v1", "doc.owner.thread.v1", "doc.rules.v2"
 ]

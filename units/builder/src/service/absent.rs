@@ -10,7 +10,10 @@ use std::time::Duration;
 
 /// What to keep of a build that starts anew elsewhere, besides what was asked. The rest is
 /// of the former attempt.
-pub(super) const KEPT: [&str; 10] = [
+pub(super) const KEPT: [&str; 13] = [
+    "reservation_parent",
+    "reservation_ended",
+    "ready_main",
     "started_at",
     "admitted",
     "openings",
@@ -33,6 +36,32 @@ pub(super) fn resolved(r: &Value) -> Value {
     }
 }
 
+pub(super) fn sdk_mismatch(r: &Value, host: &str) -> bool {
+    r["moved"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|m| m["from"] == host && m["sdk_mismatch"] == true)
+}
+
+fn carry_attempt(h: &dyn Hub, row: &Value, r: &mut Value, resolved: Value, mismatch: bool) {
+    for k in KEPT {
+        if !row[k].is_null() {
+            r[k] = row[k].clone();
+        }
+    }
+    if !resolved.is_null() {
+        r["resolved"] = resolved;
+    }
+    let mut moved = row["moved"].as_array().cloned().unwrap_or_default();
+    let mut movement = json!({"from":row["host"],"at":utc_stamp(h.clock().now())});
+    if mismatch || row["compile_return"].is_string() {
+        movement["sdk_mismatch"] = true.into();
+    }
+    moved.push(movement);
+    r["moved"] = moved.into();
+}
+
 /// Why a build ends whose task ended while it moved.
 pub(super) const TASK_OVER: &str = "its task has ended";
 
@@ -52,6 +81,108 @@ pub(super) struct Absent {
 }
 
 impl Worker {
+    /// Placement had no comparison. Give the actual compile to a capable
+    /// peer before claiming work or executing any steps on this checkout.
+    pub(super) async fn queue_compile_on(
+        &self,
+        h: &dyn Hub,
+        d: &mut Doc,
+        host: &str,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        let id = field(&d.value, "id")?.to_owned();
+        if had(&d.value, host) {
+            return self.offer_compile_return(h, d, host, cancel).await;
+        }
+        let guard = self.pack_changes.lock().await;
+        loop {
+            self.check_owner(&d.value)?;
+            ensure!(!self.fenced.is_cancelled(), "successor took over");
+            let mut next = self.initial(h, &id, d.value["asked"].clone());
+            next["host"] = host.into();
+            carry_attempt(h, &d.value, &mut next, resolved(&d.value), true);
+            match h.doc_update(&d.name, next, d.revision).await {
+                Ok(_) => break,
+                Err(HubError::Conflict { .. }) if self.merge_end(h, d).await? => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        drop(guard);
+        // The pack sweep also finds this queue entry after a lost wake.
+        owner::replace(h, &owner::late_doc(host), json!({})).await?;
+        Ok(())
+    }
+
+    // Keep ownership until the former host has stopped its earlier attempt.
+    // Changing host back immediately could let that attempt recover this job
+    // as its own. The receiver alone changes ownership, by revision.
+    async fn offer_compile_return(
+        &self,
+        h: &dyn Hub,
+        d: &mut Doc,
+        host: &str,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        let mut changes = h.doc_watch(&d.name).await?;
+        {
+            let _guard = self.pack_changes.lock().await;
+            d.value["compile_return"] = host.into();
+            d.value.as_object_mut().unwrap().remove("taking_tree");
+            self.save_sure(h, d).await?;
+        }
+        let clock = h.clock();
+        loop {
+            owner::replace(h, &owner::late_doc(host), json!({})).await?;
+            let current = h.doc_get(&d.name).await?.context("lost compile")?;
+            if current.value["host"] != self.lane.cfg.host {
+                return Ok(());
+            }
+            self.check_owner(&current.value)?;
+            ensure!(
+                current.value["compile_return"] == host && pending(&current.value),
+                "compile return superseded"
+            );
+            let now = alive::hub_now(h, &self.lane.cfg.host).await?;
+            ensure!(
+                alive::seen(h, host, now).await?.runs,
+                "return destination went away"
+            );
+            tokio::select! {
+                change = changes.next() => { change.context("lost compile watch")??; }
+                () = cancelled(cancel) => bail!("ended"),
+                () = self.lane.cfg.waits.pause(clock.as_ref(), |w| w.look_retry) => {}
+            }
+        }
+    }
+
+    pub(super) async fn accept_compile_return(&self, h: &dyn Hub, offer: &Doc) -> Result<bool> {
+        let row = &offer.value;
+        let here = &self.lane.cfg.host;
+        let id = field(row, "id")?;
+        if row["compile_return"] != *here
+            || row["host"] == *here
+            || !pending(row)
+            || !crate::lane::compile::kept_repository(asked_body(&row["asked"]))
+            || !had(row, here)
+            || sdk_mismatch(row, here)
+            || self.slots.awaits_look()
+            || !self.leads(h).await?
+        {
+            return Ok(false);
+        }
+        let _guard = self.pack_changes.lock().await;
+        if !self.clear_returning_attempt(h, id, offer).await? {
+            return Ok(false);
+        }
+        let mut next = self.initial(h, id, row["asked"].clone());
+        carry_attempt(h, row, &mut next, resolved(row), true);
+        match h.doc_update(&offer.name, next, offer.revision).await {
+            Ok(_) => Ok(true),
+            Err(HubError::Conflict { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Look again and again for work to take over. Never returns.
     pub(super) async fn follow_absent(&self, h: &Bus) {
         if h.host().is_none() {
@@ -210,6 +341,9 @@ impl Worker {
             return Ok(());
         }
         let over = self.task_over(hub, &row).await?;
+        if !over && sdk_mismatch(&row, here) {
+            return Ok(());
+        }
         let resolved = resolved(&row);
         let mut r = self.initial(hub, id, row["asked"].clone());
         if !over && row["ready_placement"].is_string() {
@@ -236,24 +370,28 @@ impl Worker {
                 return Ok(());
             }
         }
-        for k in KEPT {
-            if !row[k].is_null() {
-                r[k] = row[k].clone();
-            }
-        }
-        if !resolved.is_null() {
-            r["resolved"] = resolved;
-        }
-        let mut moved = row["moved"].as_array().cloned().unwrap_or_default();
-        moved.push(json!({"from":host,"at":utc_stamp(h.clock().now())}));
-        r["moved"] = moved.into();
+        carry_attempt(hub, &row, &mut r, resolved, false);
         if over {
             if row["ready_placement"].is_string() {
                 r["ready_placement"] = row["ready_placement"].clone();
             }
             not_run(hub, &mut r, TASK_OVER, Some("ended"));
         }
-        self.forget_attempt(id)?;
+        // On a first visit there is no old attempt here. Any files may
+        // already belong to a direct transfer that won during placement.
+        crate::build::check_build_id(id)?;
+        let returning = if had(&row, here) {
+            let Some(previous) = &saved else {
+                return Ok(());
+            };
+            let guard = self.pack_changes.lock().await;
+            if !self.clear_returning_attempt(hub, id, previous).await? {
+                return Ok(());
+            }
+            Some(guard)
+        } else {
+            None
+        };
         // The last look, right before the write. A builder whose sign is there by now keeps its
         // build. From here on only a write of the record itself comes before this one: a
         // sign is another document, so one that comes in between is too late, and the
@@ -267,6 +405,7 @@ impl Worker {
             Some(d) => h.doc_update(&d.name, r, d.revision).await,
             None => h.doc_create(&key(id), r).await,
         };
+        drop(returning);
         match wrote {
             Ok(_) => {}
             Err(HubError::Conflict { .. }) => {
@@ -302,8 +441,25 @@ impl Worker {
         Ok(())
     }
 
+    // Callers hold pack_changes from this recheck through the ownership
+    // write. Either the queue watch or an absence scan may claim a return.
+    async fn clear_returning_attempt(&self, h: &dyn Hub, id: &str, previous: &Doc) -> Result<bool> {
+        if get(h, id).await?.revision != previous.revision
+            || self.active.lock().unwrap().contains_key(id)
+            || self.held_beside(id)
+            || self.kept.has(id)
+            || self.lane.holds(id)
+            || self.slots.writing(id)
+        {
+            return Ok(false);
+        }
+        self.forget_attempt(id)?;
+        Ok(true)
+    }
+
     /// Drop what an attempt here made of the build `id`, if a peer has it now.
     pub(super) async fn forget_moved(&self, h: &dyn Hub, id: &str) {
+        let _guard = self.pack_changes.lock().await;
         let here = &self.lane.cfg.host;
         let moved = |d: Doc| d.value["host"] != *here && had(&d.value, here);
         if get(h, id).await.is_ok_and(moved)

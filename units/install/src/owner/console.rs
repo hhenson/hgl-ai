@@ -414,7 +414,7 @@ impl Owner<'_> {
         Ok(before)
     }
 
-    /// Take the public half of the key of `login`, and what the hub's login is told of it.
+    /// Set `login` apart, take the public half of its key, and give what the hub's login is told of it.
     pub(super) fn keep_key(
         &self,
         name: &str,
@@ -435,6 +435,12 @@ impl Owner<'_> {
             home: home.into(),
             key: given.key.clone(),
         })?;
+        // No sign-in under this login begins from here on. The handover sees those before.
+        let apart = Path::new(STATE).join(crate::hub::login_file(name));
+        let line = format!("{login}\n");
+        if self.there(&apart)?.as_deref() != Some(line.as_bytes()) {
+            self.place(&apart, line.as_bytes(), 0o644, RenameFlags::empty())?;
+        }
         if before != Some(wanted.as_bytes()) {
             let kept = Path::new(STATE).join(crate::hub::kept_file(name));
             self.place(&kept, wanted.as_bytes(), 0o644, RenameFlags::empty())?;
@@ -596,7 +602,7 @@ impl Owner<'_> {
             )
         })?;
         report!(
-            "The console runs as {login} on 127.0.0.1:{port}. It sends no request yet. \
+            "The console runs as {login} on 127.0.0.1:{port}. \
              Waits: health_wait {}, step_wait {}, restart_wait {}, reload_seconds {}, \
              reload_check_ms {}",
             plan.health_wait,
@@ -686,6 +692,7 @@ mod tests {
     const UNIT: &str = "base/etc/systemd/system/hgl-v3-console.service";
     const HOME: &str = "base/var/lib/page";
     const KEPT: &str = "base/etc/hgl-v3/console-key.toml";
+    const APART: &str = "base/etc/hgl-v3/console-login";
     const USERS: &str = "[settings.sign_in]\nusers = [{ email = 'o@example.com' }]\n";
 
     impl Host {
@@ -1041,6 +1048,9 @@ mod tests {
             host.refuse.set(Some(step));
             let said = host.run().unwrap_err();
             assert!(said.contains("run the same command again"), "{said}");
+            // Before the handover, so also while there is no service yet.
+            assert_eq!(fs::read_to_string(host.file(APART)).unwrap(), "page\n");
+            assert_eq!(host.file(UNIT).exists(), step == "restart");
             host.refuse.set(None);
             host.run().unwrap();
         }

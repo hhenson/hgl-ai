@@ -112,10 +112,12 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Proposal> {
     let body = redact(&body.context("give one of --body and --body-file")?);
     ensure!(!body.trim().is_empty(), "an empty body");
     let unit = flags.get("--unit");
-    let name = |s: &String| job::matches(s, r"^[A-Za-z0-9_-]+$");
+    // As file.unit.v1 has it: no reader takes a `unit:` label with another name.
+    let name = |s: &String| job::matches(s, r"^[a-z][a-z0-9-]{0,31}$");
     ensure!(
         unit.as_ref().is_none_or(name),
-        "--unit takes the name of one unit, without `unit:`"
+        "--unit takes the name of one unit, without `unit:`: a small letter, then at most 31 small \
+         letters, digits and `-`"
     );
     let layer = flags.get("--layer");
     if let Some(layer) = &layer {
@@ -450,6 +452,10 @@ mod tests {
     #[test]
     fn a_bad_command_line_is_refused_before_anything_is_sent() {
         let whole = ["--title", "A", "--body", "x"];
+        let long = "a".repeat(32);
+        let longest = proposal(&[&whole[..], &["--unit", &long]].concat());
+        assert_eq!(longest.unwrap().unit, Some(long));
+        let long = "a".repeat(33);
         for (args, why) in [
             (&["--body", "x"][..], "missing --title"),
             (&["--title", " ", "--body", "x"], "one line"),
@@ -465,6 +471,16 @@ mod tests {
                 "one unit",
             ),
             (&[&whole[..], &["--unit", ""]].concat()[..], "one unit"),
+            (
+                &[&whole[..], &["--unit", "Tester"]].concat()[..],
+                "one unit",
+            ),
+            (
+                &[&whole[..], &["--unit", "seat_claude"]].concat()[..],
+                "one unit",
+            ),
+            (&[&whole[..], &["--unit", "3d"]].concat()[..], "one unit"),
+            (&[&whole[..], &["--unit", &long]].concat()[..], "one unit"),
             (
                 &[&whole[..], &["--layer", "bad"]].concat()[..],
                 "expected --layer",

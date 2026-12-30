@@ -940,6 +940,7 @@ fn a_loss_made_after_the_ready_was_taken_is_refused_at_the_round_end() {
     for part in ["lost 98 lines", &format!("in merge {merge} ")] {
         assert!(why.contains(part), "{part}: {why}");
     }
+    refused_ready(&f, &r, "lost 98 lines");
 }
 
 /// Install a resolution tree with the same parents a real merge would have.
@@ -1069,6 +1070,8 @@ fn a_pin_with_merge_loss_reports_the_pushed_head_for_an_implementor() {
 
     let result = f.turn(&super::pin::pin());
     assert_eq!(result["outcome"], "blocked", "{result}");
+    let why = result["why"].as_str().unwrap();
+    assert!(why.contains("lost 29 lines"), "{result}");
     assert_eq!(result["round_end"]["pushed"], true, "{result}");
     assert!(find(&result, "evt.roles.ready").is_none(), "{result}");
     let blocked = find(&result, "evt.roles.blocked").unwrap();
@@ -1182,4 +1185,82 @@ fn an_oversized_blob_does_not_hide_loss_in_the_next_file() {
     again["turn_id"] = LATER.into();
     let asked = f.turn(&again);
     assert_ready_remark(&f, &asked, r#"a-large\" skipped: Git output exceeds"#);
+}
+
+#[test]
+fn follow_recovers_on_either_side_of_push_without_a_turn_or_ready() {
+    use std::os::unix::process::ExitStatusExt;
+
+    for crash in [NOT_DONE, DONE] {
+        let f = Fixture::new();
+        f.shared(&[("common", "base\n")]);
+        f.commit_files(&[("ours", "topic\n")]);
+        f.at(&["push", "-q", "origin", "q12-fix"]);
+        let head = f.head();
+        let main = f.land(&[("theirs", "main\n")]);
+        let request = json!({"repo":"demo","issue":12,"pr":15,"head":head,
+            "main":main,"offer_revision":13});
+        let place = f.root.join("work/demo-12");
+        let mut made =
+            contract("tree/cmd.tree.make.v1.examples/ok/implement.json")["result"].clone();
+        made["dir"] = json!(place);
+        made["reused"] = json!(true);
+        made["file"]["start"] = json!(head);
+        fs::write(f.root.join("detached"), made.to_string()).unwrap();
+        let rows = json!([{
+            "host":"host-a", "task":{"repo":"demo","issue":12},
+            "key":made["key"], "kind":"task", "branch":made["file"]["branch"],
+            "path":made["dir"], "created_at":made["file"]["created_at"],
+            "review":false, "life":0, "age_secs":0
+        }]);
+        fs::write(f.root.join("list-answer"), rows.to_string()).unwrap();
+        f.git_at("push", 1, crash);
+        let child = f.root.join("bin/hgl-ai");
+        fs::rename(&child, child.with_extension("player")).unwrap();
+        script(
+            &child,
+            r#"
+[ "$HGL_AI_HOST_FILE" = explicit.toml ] || exit 1
+exec "$0.player" "$@""#,
+        );
+        fs::write(f.root.join("explicit.toml"), "[roles]\n").unwrap();
+        let run = || {
+            f.role_command("follow", &request)
+                .env("HGL_AI_HOST_FILE", "env.toml")
+                .args(["--host-file", "explicit.toml"])
+                .output()
+                .unwrap()
+        };
+        let interrupted = run();
+        assert_eq!(
+            interrupted.status.signal(),
+            Some(libc::SIGKILL),
+            "{interrupted:?}"
+        );
+        // The Git shim inherits the claim and can outlive the killed Roles process.
+        {
+            let path = f.root.join("state/hgl-ai/roles/host-a=demo=12.lock");
+            let claim = fs::File::open(path).unwrap();
+            claim.lock().unwrap();
+        }
+        let remote_before_retry = f.git.run(&f.forge, ["rev-parse", "q12-fix"]).unwrap();
+        assert_eq!(remote_before_retry.trim() == head, crash == NOT_DONE);
+        let output = run();
+        assert!(output.status.success(), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let remote = f.git.run(&f.forge, ["rev-parse", "q12-fix"]).unwrap();
+        assert_eq!(result, json!({"outcome":"pushed","head":remote.trim()}));
+        assert_eq!(
+            fs::read_to_string(f.root.join("hits"))
+                .unwrap()
+                .lines()
+                .count(),
+            if crash == DONE { 1 } else { 2 }
+        );
+        assert!(f.run.runs().is_empty() && f.cap.runs().is_empty());
+        assert_eq!(f.free.runs().len(), 1);
+        assert_eq!(f.at(&["status", "--porcelain"]), "");
+        let work = read(place.join("work.json"));
+        assert!(work["active"].is_null() && work["ready"].is_null() && work["pending"].is_null());
+    }
 }

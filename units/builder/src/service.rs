@@ -26,6 +26,8 @@ mod absent;
 mod accepted;
 mod admin;
 pub(crate) mod alive;
+mod gate;
+mod reservations;
 pub use admin::Admin;
 mod beside;
 mod cancel;
@@ -61,6 +63,12 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::faulty::{Fault, Faulty};
 type Bus = Arc<dyn Hub>;
+
+enum OutputCleanup {
+    Prune,
+    Retain,
+    Salvage,
+}
 pub(crate) const PREFIX: &str = "doc.builder.build.";
 /// What a record says of the plan of a whole repository (hgl-ai#3548).
 const PLAN: [&str; 2] = ["compared", "test_plan"];
@@ -71,6 +79,9 @@ fn judged(r: &Value) -> bool {
     matches!(r["status"].as_str(), Some("pass" | "fail"))
 }
 fn retryable_result(r: &Value) -> bool {
+    if r["reservation_failed"] == true {
+        return true;
+    }
     if r["status"] == "not-run"
         && (r["not_run_cause"] == "ended" || r["reason"] == "executor lost supervision")
     {
@@ -234,11 +245,19 @@ async fn get(h: &dyn Hub, id: &str) -> Result<Doc> {
     crate::build::check_build_id(id)?;
     h.doc_get(&key(id)).await?.context("unknown build")
 }
-pub(crate) async fn saved_host(h: &dyn Hub, id: &str, follow: bool) -> Result<String> {
-    let mut row = get(h, id).await?;
-    if follow && work(&row.value) != id {
-        row = get(h, work(&row.value)).await?;
+pub(crate) async fn saved_work(h: &dyn Hub, id: &str) -> Result<Doc> {
+    let row = get(h, id).await?;
+    match row.value["reused"]["from"].as_str() {
+        Some(source) if source != id => get(h, source).await,
+        _ => Ok(row),
     }
+}
+pub(crate) async fn saved_host(h: &dyn Hub, id: &str, follow: bool) -> Result<String> {
+    let row = if follow {
+        saved_work(h, id).await?
+    } else {
+        get(h, id).await?
+    };
     Ok(field(&row.value, "host")?.to_owned())
 }
 /// A worker reads the logs of its own task alone (hgl-ai#4334). `r` is the record that the
@@ -449,6 +468,7 @@ impl Builder {
     fn check(&self, m: &Message) -> Result<()> {
         let id = match m.env.kind.as_str() {
             "evt.coordinator.decision" => "evt.coordinator.decision.v2".into(),
+            "req.builder.run" if m.env.v == 3 => "req.builder.run.v3".into(),
             "req.builder.run" | "req.builder.again" => format!("{}.v2", m.env.kind),
             "req.builder.override" => format!("override.builder.v{}", m.env.v),
             kind => format!("{kind}.v1"),
@@ -525,7 +545,11 @@ impl Unit for Builder {
         if let Err(e) = self.check(m) {
             return Reply::refused(e.to_string());
         }
-        if m.env.kind == "req.builder.artifact" && m.env.reply.is_some() {
+        if matches!(
+            m.env.kind.as_str(),
+            "req.builder.artifact" | "req.builder.gate"
+        ) && m.env.reply.is_some()
+        {
             // Serve through answer(), where a hub fault can leave the delivery unsettled.
             return Reply::accepted();
         }
@@ -540,18 +564,28 @@ impl Unit for Builder {
         m: &Message,
         reply: Reply,
     ) -> hgl_ai_kit::hub::Result<bool> {
-        let reply =
-            if m.env.kind == "req.builder.artifact" && reply.state == hgl_ai_kit::State::Accepted {
-                match self.jobs.request(ctx.hub.clone(), m).await {
-                    Ok(reply) => reply,
-                    Err(error) if is_away(&error) => return Ok(false),
-                    Err(error) => Reply::refused(error.to_string()),
-                }
-            } else {
-                reply
-            };
+        let reply = if matches!(
+            m.env.kind.as_str(),
+            "req.builder.artifact" | "req.builder.gate"
+        ) && reply.state == hgl_ai_kit::State::Accepted
+        {
+            match self.jobs.request(ctx.hub.clone(), m).await {
+                Ok(reply) => reply,
+                Err(error) if is_away(&error) => return Ok(false),
+                Err(error) => Reply::refused(error.to_string()),
+            }
+        } else {
+            reply
+        };
         match self.jobs.replies.answer(&ctx.hub, m, reply).await {
-            Err(HubError::Unreachable { .. }) if m.env.kind == "req.builder.artifact" => Ok(false),
+            Err(HubError::Unreachable { .. })
+                if matches!(
+                    m.env.kind.as_str(),
+                    "req.builder.artifact" | "req.builder.gate"
+                ) =>
+            {
+                Ok(false)
+            }
             result => result.map(|()| true),
         }
     }
@@ -564,15 +598,30 @@ impl Unit for Builder {
             Err(e) => WayOutcome::Refused(e.to_string()),
         }
     }
+    async fn way_or_later(&self, ctx: &Ctx, m: &Message, ov: &Override) -> Option<WayOutcome> {
+        if !matches!(ov.way.as_str(), "tree-remove" | "recipe") {
+            return Some(self.way(ctx, m, ov).await);
+        }
+        if let Err(error) = self.check(m) {
+            return Some(WayOutcome::Refused(error.to_string()));
+        }
+        self.jobs.tree_override(ctx.hub.clone(), m, ov).await
+    }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         if let Err(e) = self.check(m) {
             return Handled::Refused(e.to_string());
         }
-        match self.jobs.handle(ctx.hub.clone(), m).await {
+        match self.jobs.deliver(ctx.hub.clone(), m).await {
             Ok(()) => Handled::Done,
             Err(e) => Handled::Stuck(e.to_string()),
         }
     }
+}
+
+struct ArtifactPack {
+    summary: Summary,
+    compiled: bool,
+    renew_after: tokio::sync::Mutex<Option<hgl_ai_kit::Time>>,
 }
 
 #[derive(Clone)]
@@ -590,11 +639,17 @@ pub struct Worker {
     reserved: Arc<Mutex<BTreeMap<String, queue::Hold>>>,
     replies: replies::Replies,
     /// The builds whose pieces were asked for last, by the ID that was asked for.
-    packs: Arc<crate::pieces::Recent<Summary>>,
+    packs: Arc<crate::pieces::Recent<ArtifactPack>>,
+    pack_access: Arc<tokio::sync::RwLock<()>>,
+    pack_changes: Arc<tokio::sync::Mutex<()>>,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     /// What the last look at the ages of the claims found.
     claims_seen: Arc<tokio::sync::watch::Sender<Option<hgl_ai_kit::Check>>>,
+    landing_saved: Arc<tokio::sync::Notify>,
+    saved_landings: Arc<Mutex<BTreeSet<String>>>,
     retry_landing: Arc<tokio::sync::Notify>,
+    tree_overrides: Arc<Mutex<HashMap<String, admin::Pending>>>,
+    end_scan: Arc<tokio::sync::Mutex<Option<landing::EndScan>>>,
     /// A build has met a fault of main to tell.
     faults: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
@@ -602,6 +657,7 @@ pub struct Worker {
     /// [`Worker::on_checkout`].
     checkouts: Arc<tokio::sync::RwLock<()>>,
     kept: Arc<owner::Kept>,
+    cleanup_warnings: Arc<Mutex<[Option<String>; 3]>>,
     /// The builds that this process runs, for the others of this host.
     live: Arc<crate::live::Live>,
     beside: Arc<beside::Known>,
@@ -658,6 +714,8 @@ impl Worker {
             admin: lane.clone(),
             history: Default::default(),
             artifact_claims: Default::default(),
+            pack_access: Default::default(),
+            pack_changes: Default::default(),
             lane,
             #[cfg(all(test, feature = "integration"))]
             missing_input: None,
@@ -668,11 +726,16 @@ impl Worker {
             packs: Default::default(),
             unsubmitted: Default::default(),
             claims_seen: Default::default(),
+            landing_saved: Default::default(),
+            saved_landings: Default::default(),
             retry_landing: Default::default(),
+            tree_overrides: Default::default(),
+            end_scan: Default::default(),
             faults: Default::default(),
             cleanup: Default::default(),
             checkouts: Default::default(),
             kept: Default::default(),
+            cleanup_warnings: Default::default(),
             admits: Default::default(),
             signs: Default::default(),
             sharing: Default::default(),
@@ -719,6 +782,9 @@ impl Worker {
                 }
             }
         }
+        if b["compile_only"].is_object() {
+            r["compile_only"] = b["compile_only"].clone();
+        }
         r["asked"] = asked;
         r
     }
@@ -730,26 +796,51 @@ impl Worker {
         r["admitted"] = json!({"evt":evt.created,"seen":evt.last});
         Ok(())
     }
-    async fn submit(&self, h: Bus, r: Value) -> Result<Reply> {
+    async fn submit(&self, h: Bus, mut r: Value) -> Result<Reply> {
+        let creating = if r["reservation_parent"].is_string() {
+            let guard = self.pack_changes.lock().await;
+            self.inherit_end(h.as_ref(), &mut r).await?;
+            Some(guard)
+        } else {
+            None
+        };
         let id = field(&r, "id")?;
         crate::build::check_build_id(id)?;
         let mut reply = Reply {
             value: Some(json!({"id":id})),
             ..Reply::accepted()
         };
-        let written = h.doc_create(&key(id), r.clone()).await;
+        // Placement and stamping may have outlasted the reservation. A retry
+        // of a previously accepted ID must still get its original answer.
+        let existing = if creating.is_none()
+            && let Err(error) = self.check_deadline(h.as_ref(), &r)
+        {
+            Some(h.doc_get(&key(id)).await?.ok_or(error)?)
+        } else {
+            match h.doc_create(&key(id), r.clone()).await {
+                Ok(_) => None,
+                Err(HubError::Conflict { .. }) => Some(get(h.as_ref(), id).await?),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        drop(creating);
+        if existing.is_none() && r["reservation_parent"].is_string() {
+            // Creation committed. A transient outage must not turn the
+            // queued retry into a refusal before we dispatch it.
+            self.insist(h.as_ref(), id, || self.reconcile_retry(h.as_ref(), id))
+                .await?;
+        }
         // Only now: the ID may have been kept meanwhile, for a build that found no record.
         if !ids::keeps(h.as_ref(), &r).await? {
             ids::withdraw(h.as_ref(), &r).await?;
             return Err(IdTaken.into());
         }
-        match written {
-            Ok(_) => match r["status"] == "queued" {
+        match existing {
+            None => match r["status"] == "queued" {
                 true => self.start_queued(h, id).await?,
                 false => publish(h.as_ref(), &r, &self.lane).await?,
             },
-            Err(HubError::Conflict { .. }) => {
-                let old = get(h.as_ref(), id).await?;
+            Some(old) => {
                 if !same_build(&old.value, &r, &self.lane.cfg.host) {
                     return Err(IdTaken.into());
                 }
@@ -762,7 +853,6 @@ impl Worker {
                 }
                 reply.repeated = true;
             }
-            Err(e) => return Err(e.into()),
         }
         Ok(reply)
     }
@@ -892,7 +982,18 @@ impl Worker {
     /// the record has a later revision, so a write under way at the takeover fails.
     async fn save(&self, h: &dyn Hub, d: &mut Doc) -> Result<()> {
         ensure!(!self.fenced.is_cancelled(), "successor took over");
-        d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
+        let write = h.doc_update(&d.name, d.value.clone(), d.revision).await;
+        d.revision = match write {
+            Err(HubError::Conflict { .. })
+                if d.value["compile_only"]["keep"].is_object()
+                    && (d.value["reservation_ended"].is_null()
+                        || d.value["proof"] == "compiled")
+                    && self.merge_end(h, d).await? =>
+            {
+                h.doc_update(&d.name, d.value.clone(), d.revision).await?
+            }
+            other => other?,
+        };
         Ok(())
     }
     /// [`Self::save`], where the write counts also if only its answer was lost: the record
@@ -1180,6 +1281,9 @@ impl Worker {
         if !d.value["openings"].is_null() {
             waiting["openings"] = d.value["openings"].clone();
         }
+        if let Some(end) = d.value.get("reservation_ended") {
+            waiting["reservation_ended"] = end.clone();
+        }
         d.value = waiting;
         self.save(h, d).await?;
         Ok(QueuedAgain.into())
@@ -1262,6 +1366,7 @@ impl Worker {
         }
         if r["purpose"] == "gate"
             && r["replaces"].is_null()
+            && r["compile_only"].is_null()
             && let Some((summary, proof)) = self.ready_gate(h.as_ref(), r).await?
         {
             r["fingerprint"] = proof["fingerprint"].clone();
@@ -1277,7 +1382,14 @@ impl Worker {
         let history = self.history(h.as_ref()).await?;
         let rows = || history.values().map(|doc| &doc.value);
         deadline::usual(progress::median(rows(), r, false));
-        if r["purpose"] == "gate" {
+        let choose_main = r["purpose"] == "ready"
+            && r["ready_main"].is_null()
+            && r["resolved"]["main"].is_null()
+            && self.lane.cfg.waits.get().ready_mode.get(field(r, "repo")?)
+                == Some(&crate::waits::ReadyMode::Merged);
+        // Both kinds of merge can establish a detached primary checkout
+        // on a host where no author works on this task.
+        if r["purpose"] == "gate" || choose_main || r["ready_main"].is_string() {
             r["gate_place"] = rows()
                 .any(|old| {
                     old["host"] == r["host"]
@@ -1287,6 +1399,9 @@ impl Worker {
                         && old["gone"] != true
                 })
                 .into();
+        }
+        if !choose_main && r["purpose"] == "ready" && r["ready_main"].is_null() {
+            r["ready_main"] = false.into();
         }
         // What a successor takes, if this build has to wait past a handover.
         let mut waiting = r.clone();
@@ -1303,6 +1418,23 @@ impl Worker {
         };
         drop(history);
         self.reserve_checkout(id, main_guard);
+        // Pin both the live policy and its input once, after winning a slot.
+        // A follower, a requeued build and a replacement host inherit the choice.
+        if choose_main {
+            let (lane, input, stop) = (self.lane.clone(), r.clone(), cancel.clone());
+            let pin = self
+                .blocking(self.writing(r)?, move || lane.ready_main(&input, &stop))
+                .await??;
+            if !pin.is_string() {
+                // A Batch tip stays on the head-only path.
+                waiting.as_object_mut().unwrap().remove("gate_place");
+                r.as_object_mut().unwrap().remove("gate_place");
+            }
+            waiting["ready_main"] = pin.clone();
+            r["ready_main"] = pin;
+            self.save_sure(h.as_ref(), &mut d).await?;
+        }
+        let r = &d.value;
         let prepared = self.prepare(h.as_ref(), r, &landed, cancel).await;
         self.note_opening(h.as_ref(), &mut d).await;
         let mut job = match prepared {
@@ -1314,6 +1446,24 @@ impl Worker {
         };
         let r = &mut d.value;
         let mut tree_key = job.tree_key.clone();
+        if let Some(whole) = &job.whole
+            && crate::lane::compile::kept_repository(asked_body(&r["asked"]))
+            && let Some(host) = self
+                .checked_compile_host(h.as_ref(), r, &job.recipe, &whole.steps)
+                .await?
+        {
+            r["checked_base"] = job.checked_base.clone().into();
+            r["recipe_rev"] = job.meta.recipe_rev.into();
+            self.phase(h.as_ref(), &mut d, "cleanup").await?;
+            ensure!(
+                self.free_owned(h.as_ref(), id).await?,
+                "checkout still in use"
+            );
+            drop(slot);
+            return self
+                .queue_compile_on(h.as_ref(), &mut d, &host, cancel)
+                .await;
+        }
         if r["unit"] == "release" {
             r["packed"] = job.packed.clone();
         }
@@ -1336,17 +1486,22 @@ impl Worker {
         }
         r["work_key"] = job.work_key.clone().into();
         r["checked_base"] = job.checked_base.clone().into();
-        if r["purpose"] == "gate" {
+        if r["purpose"] == "gate" || r["ready_main"].is_string() {
             r["gate_place"] = (!tree_key.ends_with("=gate")).into();
         }
         if let Some(k) = job.ready_key.as_ref() {
             r["ready_key"] = k.clone().into();
         }
         if let Some(whole) = &job.whole {
-            r["test_plan"] = whole.test_plan.clone();
+            if job.gate_plan.is_none() {
+                r["test_plan"] = whole.test_plan.clone();
+            }
             if let Some(base) = &whole.compared {
                 r["compared"] = base.clone().into();
             }
+        }
+        if let Some(plan) = &job.gate_plan {
+            r["gate_plan"] = plan.clone();
         }
         r["planned"] = json!(job.recipe.steps.iter().map(|s| &s.name).collect::<Vec<_>>());
         let name = job.identity.key();
@@ -1408,6 +1563,9 @@ impl Worker {
                     waiting["gate_place"] = r["gate_place"].clone();
                     if !r["openings"].is_null() {
                         waiting["openings"] = r["openings"].clone();
+                    }
+                    if let Some(end) = d.value.get("reservation_ended") {
+                        waiting["reservation_ended"] = end.clone();
                     }
                     d.value = waiting;
                     return self.save(h.as_ref(), &mut d).await;
@@ -1924,6 +2082,9 @@ impl Worker {
             cut_short(&mut d.value);
             // Checkout can be the first time we see the requested steps.
             if let Some(error) = error {
+                if let Some(conflict) = error.downcast_ref::<crate::lane::ready::Conflict>() {
+                    d.value["conflict"] = conflict.0.clone();
+                }
                 if error.is::<crate::lane::InvalidSteps>() || error.is::<crate::lane::WrongTarget>()
                 {
                     d.value["not_run_cause"] = "invalid-request".into();
@@ -1946,6 +2107,7 @@ impl Worker {
             r["reason"] = crate::build::not_run_reason(reason).into();
             r["ended_at"] = utc_stamp(h.clock().now()).into();
             if stop.is_some() || matches!(reason, "ended" | "builder restarted") {
+                r.as_object_mut().unwrap().remove("conflict");
                 r["not_run_cause"] = "ended".into();
             }
         }
@@ -1960,7 +2122,7 @@ impl Worker {
         }
         // The successor's claim may still be to come, so the revision alone does not do.
         ensure!(!self.fenced.is_cancelled(), "successor took over");
-        h.doc_update(&d.name, d.value.clone(), d.revision).await?;
+        self.store_result(h, &mut d).await?;
         // The row has ended now, whether or not its result can be published.
         self.keep(h, &d.value).await;
         publish(h, &d.value, &self.lane).await
@@ -2251,12 +2413,29 @@ async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
         return Err(IdTaken.into());
     }
     let mut body = r.clone();
+    for k in [
+        "gate_plan",
+        "gate",
+        "pack_digest",
+        "reservation_ended",
+        "reservation_parent",
+        "transfer_until",
+        "pack_bytes",
+        "reservation_failed",
+        "prune_pending",
+    ] {
+        body.as_object_mut().unwrap().remove(k);
+    }
+    if !judged(r) {
+        body.as_object_mut().unwrap().remove("compile_only");
+    }
     let about = change(r);
     for k in [
         "taking_tree",
         "openings",
         "admitted",
         "ready_key",
+        "ready_main",
         "ready_placement",
         "work_key",
         "checked_base",
@@ -2302,7 +2481,11 @@ async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
     };
     // v1 of a result has no parts and no plan. A reader of v1 would take the result for
     // unasked, or a step that the plan left out for one that ran.
-    let v = if judged(r) && (!parts.is_null() || PLAN.iter().any(|k| !r[*k].is_null())) {
+    let v = if judged(r) && r["compile_only"].is_object() {
+        3
+    } else if judged(r) && r["purpose"] == "ready" && r["base_sha"].is_string() {
+        4
+    } else if judged(r) && (!parts.is_null() || PLAN.iter().any(|k| !r[*k].is_null())) {
         2
     } else {
         1
@@ -2520,16 +2703,17 @@ impl Worker {
             && h.host() == Some(self.lane.cfg.host.as_str())
             && m.env.host.as_deref() == h.host()
             && m.env.sender.strip_prefix("tester.") == h.host();
-        self.local_read(h, &m.env.kind, &m.body, local).await
+        self.local_read_until(h, &m.env.kind, &m.body, local, m.env.until)
+            .await
     }
     /// What the build `id` packed here. The artifacts of a passed build never change, so
     /// only the first piece of a build asks the hub (hgl-ai#6604). Once they are removed,
     /// the files say so.
-    async fn pack(&self, h: &dyn Hub, id: &str) -> Result<Arc<Summary>> {
-        if let Some(pack) = self.packs.get(id) {
+    async fn pack(&self, h: &dyn Hub, id: &str) -> Result<Arc<ArtifactPack>> {
+        if let Some(pack) = self.packs.get(id, self.lane.cfg.waits.get().artifact_cache) {
             return Ok(pack);
         }
-        if let Some(reason) = self.owner_away(h, id).await? {
+        if let Some(reason) = self.owner_away(h, id, true).await? {
             bail!(reason);
         }
         let d = get(h, id).await?;
@@ -2542,20 +2726,76 @@ impl Worker {
             d.value["status"] == "pass" && leader.value["removed"] != true,
             "no artifacts"
         );
-        let pack = Arc::new(serde_json::from_value::<Summary>(leader.value)?);
-        self.packs.put(id, pack.clone());
+        let pack = Arc::new(ArtifactPack {
+            compiled: leader.value["proof"] == "compiled",
+            summary: serde_json::from_value(leader.value)?,
+            renew_after: Default::default(),
+        });
+        self.packs
+            .put(id, pack.clone(), self.lane.cfg.waits.get().artifact_cache);
         Ok(pack)
     }
+    #[cfg(test)]
     async fn local_read(&self, h: &dyn Hub, kind: &str, b: &Value, local: bool) -> Result<Reply> {
+        self.local_read_until(h, kind, b, local, None).await
+    }
+    async fn local_read_until(
+        &self,
+        h: &dyn Hub,
+        kind: &str,
+        b: &Value,
+        local: bool,
+        until: Option<hgl_ai_kit::Time>,
+    ) -> Result<Reply> {
         if kind == "req.builder.artifact" {
-            return Ok(Reply::value(crate::log::artifact(
-                &self.lane.cfg.root,
-                self.pack(h, field(b, "id")?).await?.as_ref(),
-                b["step"].as_str().context("no path")?,
-                b["bytes"].as_str(),
-                local,
-                b["large"] == true,
-            )?));
+            let root = self.lane.cfg.root.clone();
+            let reader = self.pack_access.clone().read_owned().await;
+            let pack = self.pack(h, field(b, "id")?).await?;
+            let step = b["step"].as_str().context("no path")?.to_owned();
+            let bytes = b["bytes"].as_str().map(str::to_owned);
+            let large = b["large"] == true;
+            #[cfg(test)]
+            let before_read = self
+                .lane
+                .cfg
+                .script
+                .as_ref()
+                .and_then(|script| script.artifact_read.lock().unwrap().take());
+            let transfer = (pack.compiled && bytes.is_some()).then(|| pack.clone());
+            let (value, _reader) = tokio::task::spawn_blocking(move || {
+                let value = crate::log::artifact(
+                    &root,
+                    &pack.summary,
+                    &step,
+                    bytes.as_deref(),
+                    local,
+                    large,
+                    #[cfg(test)]
+                    before_read,
+                )?;
+                Ok::<_, anyhow::Error>((value, reader))
+            })
+            .await??;
+            // Keep the read guard until the next piece or local open is
+            // protected durably, before returning an offer to the tester.
+            if let Some(pack) = transfer {
+                let clock = h.clock();
+                let deadline =
+                    until.unwrap_or_else(|| clock.now() + self.lane.cfg.waits.get().reply_kept);
+                // Bound even a stalled write or a wait behind another reader.
+                // The tester asks for a refused piece again with a new ID.
+                let held = tokio::select! {
+                    biased;
+                    () = clock.until(deadline) => false,
+                    result = self.hold_transfer(h, &pack, deadline) => result?,
+                };
+                if !held {
+                    return Ok(Reply::refused(
+                        "transfer deadline passed, ask again with a new id",
+                    ));
+                }
+            }
+            return Ok(Reply::value(value));
         }
         let d = get(h, field(b, "id")?).await?;
         let leader = get(h, work(&d.value)).await?;
@@ -2575,17 +2815,30 @@ impl Worker {
             !step.is_some_and(|s| s.starts_with("artifacts/")),
             "request an artifact separately"
         );
-        let dir = match self.lane.log_dir(id) {
+        let lane = self.lane.clone();
+        let log_id = id.to_owned();
+        let dir = match tokio::task::spawn_blocking(move || lane.log_dir(&log_id)).await? {
             Ok(dir) => dir,
             Err(_) if get(h, id).await?.value["gone"] == true => return gone(),
             Err(e) => return Err(e),
         };
-        let data = match crate::log::saved_redacted(&dir, id, &self.lane.cfg.host, step, bytes) {
-            Ok(data) => data,
-            Err(_) if !dir.exists() && task_issue(&leader.value).is_some() => return gone(),
-            Err(e) => bail!("{e}"),
-        };
-        Ok(Reply::value(json!({"data":STANDARD.encode(data)})))
+        let id = id.to_owned();
+        let host = self.lane.cfg.host.clone();
+        let step = step.map(str::to_owned);
+        let bytes = bytes.map(str::to_owned);
+        let has_task = task_issue(&leader.value).is_some();
+        let value = tokio::task::spawn_blocking(move || {
+            match crate::log::saved_redacted(&dir, &id, &host, step.as_deref(), bytes.as_deref()) {
+                Ok(data) => Ok(Some(json!({"data":STANDARD.encode(data)}))),
+                Err(_) if !dir.exists() && has_task => Ok(None),
+                Err(e) => Err(anyhow::anyhow!("{e}")),
+            }
+        })
+        .await??;
+        match value {
+            Some(value) => Ok(Reply::value(value)),
+            None => gone(),
+        }
     }
     async fn again(&self, h: Bus, m: &Message, old: &Value, way: &str) -> Result<Reply> {
         let made = match way {
@@ -2624,13 +2877,20 @@ impl Worker {
             });
         }
         let mut r = self.initial(h.as_ref(), &id, old["asked"].clone());
+        if r["compile_only"]["keep"].is_object() {
+            r["reservation_parent"] = old["id"].clone();
+        }
+        ensure!(
+            way != "without" || r["compile_only"].is_null(),
+            "cannot omit a compile-only step"
+        );
         let leader = match &now {
             Some(d) if work(old) == old["id"] => d.clone(),
             _ => get(h.as_ref(), work(old)).await?,
         };
+        let anew = way == "again" && self.placed_anew(h.as_ref(), old).await?;
         ensure!(
-            leader.value["host"] == self.lane.cfg.host
-                || way == "again" && self.placed_anew(h.as_ref(), old).await?,
+            leader.value["host"] == self.lane.cfg.host || anew,
             "the builder of {} has this work; if it will not come back, ask for a new build",
             field(&leader.value, "host")?
         );
@@ -2663,7 +2923,10 @@ impl Worker {
                 .await?;
             r["ready_placement"] = "fresh build on the original artifact host".into();
         } else {
-            self.validate_local(h.as_ref(), &r["asked"], r["without"].as_str())
+            // Only a new placement elects a host. A pass to the saved host
+            // says nothing about which builders can serve the original ask.
+            let retry = (anew && m.env.kind == "req.builder.again").then_some(m);
+            self.validate_local(h.as_ref(), &r["asked"], r["without"].as_str(), retry)
                 .await?;
         }
         match way {
@@ -2962,6 +3225,21 @@ impl Worker {
         Ok(())
     }
     async fn mark_gone(&self, h: &dyn Hub, id: &str, retained: bool) -> Result<()> {
+        let cleanup = if retained {
+            OutputCleanup::Retain
+        } else {
+            OutputCleanup::Prune
+        };
+        self.clear_outputs(h, id, cleanup).await
+    }
+
+    async fn clear_outputs(&self, h: &dyn Hub, id: &str, cleanup: OutputCleanup) -> Result<()> {
+        crate::build::check_build_id(id)?;
+        let _access = self.pack_access.write().await;
+        let _changes = self.pack_changes.lock().await;
+        let retained = !matches!(cleanup, OutputCleanup::Prune);
+        let deferred = !retained && self.protected(h, id).await?;
+        let retained = retained || deferred;
         if !retained {
             let path = self.lane.cfg.root.join("artifacts").join(id);
             if path.exists() {
@@ -2971,7 +3249,18 @@ impl Worker {
         // Publishing the final result can still advance the same record.
         loop {
             let mut d = get(h, id).await?;
+            // Automatic cleanup may have deferred pruning until a reservation
+            // ends. An older salvage must not change that decision, even on a
+            // retry after a revision conflict.
+            if matches!(cleanup, OutputCleanup::Salvage) && d.value["gone"] == true {
+                break;
+            }
             d.value["gone"] = true.into();
+            if deferred {
+                d.value["prune_pending"] = true.into();
+            } else {
+                d.value.as_object_mut().unwrap().remove("prune_pending");
+            }
             if !retained {
                 d.value["removed"] = true.into();
                 // Thousands of names, which nobody can fetch any more, and each builder
@@ -2998,6 +3287,8 @@ impl Worker {
     async fn request(&self, h: Bus, m: &Message) -> Result<Reply> {
         self.check_identity(h.as_ref())?;
         match m.env.kind.as_str() {
+            "req.builder.gate" => self.gate(h.as_ref(), m).await,
+            "req.builder.release-pack" => self.release_pack(h.as_ref(), m).await,
             "req.builder.cancel" => self.cancel_work(h.as_ref(), m).await,
             "req.builder.run" => {
                 let id = field(&m.body, "id")?;
@@ -3012,6 +3303,7 @@ impl Worker {
                 if h.doc_get(&key(id)).await?.is_some() {
                     return self.submit(h, r).await;
                 }
+                self.check_deadline(h.as_ref(), &r)?;
                 self.stamp(h.as_ref(), &mut r).await?;
                 if h.host().is_some() {
                     self.admit_request(h.as_ref(), m, &mut r).await?;
@@ -3058,7 +3350,9 @@ impl Worker {
             _ => bail!("unknown request"),
         }
     }
-    async fn handle(&self, h: Bus, m: &Message) -> Result<()> {
+    /// Persist the join before acknowledging the event. The owner uses its own
+    /// hub for removal, including after an unskip closes the delivery's hub.
+    async fn deliver(&self, h: Bus, m: &Message) -> Result<()> {
         self.check_identity(h.as_ref())?;
         let b = &m.body;
         if m.env.kind == "evt.lander.landed" {
@@ -3119,21 +3413,18 @@ impl Worker {
                 }
             }
             if let Some(part) = self.landing_part(h.as_ref(), m, builds).await? {
-                self.record_landing(h.as_ref(), repo, issue, part).await?;
+                self.queue_landing(h.as_ref(), repo, issue, part).await?;
                 if change.issue.is_none() {
                     // The end can be on record under the issue, and wait for this.
                     self.retry_landing.notify_one();
                 }
             }
-        } else if m.env.kind == "evt.coordinator.decision"
-            && b["state"] == "applied"
-            && matches!(b["action"].as_str(), Some("landed" | "closed"))
-        {
+        } else if landing::is_end_decision(m) {
             let task = m.env.about.as_ref().context("no task")?;
             let repo = task.repo.as_deref().context("missing repo")?;
             let issue = task.issue.context("no issue")?;
-            let end = self.end_part(h.as_ref(), m, repo, issue).await?;
-            self.record_landing(h.as_ref(), repo, issue, end).await?;
+            let (end, _) = self.end_part(h.as_ref(), m, repo, issue).await?;
+            self.queue_landing(h.as_ref(), repo, issue, end).await?;
         }
         Ok(())
     }
@@ -3142,32 +3433,7 @@ impl Worker {
         let item = &m.body["item"];
         let mut change = Changed::default();
         match ov.way.as_str() {
-            "tree-remove" => {
-                let _lock = self.cleanup.lock().await;
-                let history = self.history(h.as_ref()).await?;
-                let changed = self.remove_override(item).await?;
-                if let [_, repo, number] =
-                    field(item, "id")?.split('=').collect::<Vec<_>>().as_slice()
-                {
-                    let issue = number.parse::<u64>()?;
-                    if self.finish_salvage(h.as_ref(), repo, issue).await? {
-                        return Ok(changed);
-                    }
-                    for doc in history.values() {
-                        let row = &doc.value;
-                        // A build that waits for another's result has freed its
-                        // tree. It still writes its answer at the revision it read.
-                        if !self.of_task_here(row, repo, issue)
-                            || row["gone"] == true
-                            || pending(row)
-                        {
-                            continue;
-                        }
-                        self.mark_gone(h.as_ref(), field(row, "id")?, true).await?;
-                    }
-                }
-                return Ok(changed);
-            }
+            "tree-remove" => return self.remove_override(h.as_ref(), item, &m.env.id).await,
             "settle" => return self.set_aside(h.as_ref(), m, item).await,
             "retire" | "resume" => {
                 let host = field(item, "id")?;

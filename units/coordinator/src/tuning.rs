@@ -64,8 +64,13 @@ pub struct Tuning {
     pub seat_failure_threshold: usize,
     /// Seconds before a failed triage pass is tried once more.
     pub triage_retry_seconds: usize,
+    /// Paths of one task in hand that a request for more work names, at most.
+    pub refill_files: usize,
     /// Seconds from one look at the accounts' state to the next, at least.
     pub accounts_look_seconds: usize,
+    /// Seconds that an implementor's note may still wait for its account. Where the
+    /// stated end is further off, the worker goes to another account.
+    pub account_wait_seconds: usize,
     /// 1 if the forge adaptor states that a head does not merge only once the
     /// forge has checked it. Such a statement then sends work back by itself.
     pub forge_conflicts: usize,
@@ -77,6 +82,8 @@ pub struct Tuning {
     /// Seconds before work that was not run is first asked for again, where
     /// the rules name no wait.
     pub not_run_wait_seconds: usize,
+    /// Seconds from a worker stop escalation to its one reminder.
+    pub worker_stop_reminder_seconds: usize,
     /// Seconds that the command `override` waits for its answer, without
     /// `--wait`.
     pub override_request_seconds: usize,
@@ -119,11 +126,14 @@ impl Default for Tuning {
             failed_turn_tries: 3,
             seat_failure_threshold: 3,
             triage_retry_seconds: 600,
+            refill_files: 200,
             accounts_look_seconds: 5,
+            account_wait_seconds: 1800,
             forge_conflicts: 0,
             seat_repeat_s: 300,
             document_reads: 64,
             not_run_wait_seconds: 60,
+            worker_stop_reminder_seconds: 86_400,
             override_request_seconds: 300,
             again_request_seconds: 70,
             ready_linux_weight: 1,
@@ -138,7 +148,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut usize,
 }
 
-const KEYS: [Key; 30] = [
+const KEYS: [Key; 33] = [
     Key {
         name: "history_reads",
         range: 1..=1024,
@@ -266,6 +276,11 @@ const KEYS: [Key; 30] = [
         slot: |t| &mut t.not_run_wait_seconds,
     },
     Key {
+        name: "worker_stop_reminder_seconds",
+        range: 1..=86_400,
+        slot: |t| &mut t.worker_stop_reminder_seconds,
+    },
+    Key {
         name: "override_request_seconds",
         range: 1..=86_400,
         slot: |t| &mut t.override_request_seconds,
@@ -294,6 +309,17 @@ const KEYS: [Key; 30] = [
         name: "triage_retry_seconds",
         range: 1..=86_400,
         slot: |t| &mut t.triage_retry_seconds,
+    },
+    Key {
+        name: "refill_files",
+        range: 0..=10_000,
+        slot: |t| &mut t.refill_files,
+    },
+    Key {
+        name: "account_wait_seconds",
+        // The longest window of an account is a week.
+        range: 60..=604_800,
+        slot: |t| &mut t.account_wait_seconds,
     },
 ];
 
@@ -411,6 +437,7 @@ pub struct Live {
 
 #[derive(Default)]
 struct InForce {
+    follow: std::collections::BTreeMap<String, crate::Follow>,
     tuning: Tuning,
     bad: Vec<String>,
 }
@@ -429,6 +456,10 @@ impl Live {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(crate) fn follow(&self) -> std::collections::BTreeMap<String, crate::Follow> {
+        self.state().follow.clone()
+    }
+
     pub fn get(&self) -> Tuning {
         self.state().tuning
     }
@@ -440,7 +471,10 @@ impl Live {
         let read = settings::load_from::<Settings>(path, "coordinator");
         let mut state = self.state();
         state.bad = match read {
-            Ok(s) => state.tuning.apply(s.tuning.as_ref()),
+            Ok(s) => {
+                state.follow = s.follow;
+                state.tuning.apply(s.tuning.as_ref())
+            }
             // The parser's error can quote the file, so it is not shown.
             Err(_) => vec!["the host file does not hold valid coordinator settings".into()],
         };
@@ -476,9 +510,11 @@ mod tests {
                     not_run_tries = 1\nfailed_turn_tries = 2\n\
                     accounts_look_seconds = 9\nforge_conflicts = 1\n\
                     seat_repeat_s = 60\ndocument_reads = 16\n\
-                    not_run_wait_seconds = 20\noverride_request_seconds = 40\n\
+                    not_run_wait_seconds = 20\nworker_stop_reminder_seconds = 3600\n\
+                    override_request_seconds = 40\n\
                     again_request_seconds = 50\n\
-                    ready_linux_weight = 3\nready_macos_weight = 2";
+                    ready_linux_weight = 3\nready_macos_weight = 2\n\
+                    account_wait_seconds = 900";
         assert!(t.apply(Some(&table(good))).is_empty());
         let first = Tuning {
             history_reads: 8,
@@ -502,11 +538,14 @@ mod tests {
             failed_turn_tries: 2,
             seat_failure_threshold: 3,
             triage_retry_seconds: 600,
+            refill_files: 200,
             accounts_look_seconds: 9,
+            account_wait_seconds: 900,
             forge_conflicts: 1,
             seat_repeat_s: 60,
             document_reads: 16,
             not_run_wait_seconds: 20,
+            worker_stop_reminder_seconds: 3600,
             override_request_seconds: 40,
             again_request_seconds: 50,
             ready_linux_weight: 3,
@@ -526,9 +565,11 @@ mod tests {
                      not_run_tries = 21\nfailed_turn_tries = 21\n\
                      accounts_look_seconds = 0\nforge_conflicts = 2\n\
                      seat_repeat_s = 86401\ndocument_reads = 0\n\
-                     not_run_wait_seconds = 0\noverride_request_seconds = 0\n\
+                     not_run_wait_seconds = 0\nworker_stop_reminder_seconds = 0\n\
+                     override_request_seconds = 0\n\
                      again_request_seconds = 3601\n\
-                     ready_linux_weight = 0\nready_macos_weight = 4\nother = 1";
+                     ready_linux_weight = 0\nready_macos_weight = 4\n\
+                     account_wait_seconds = 59\nother = 1";
         let bad = t.apply(Some(&table(mixed)));
         assert_eq!(
             t,
@@ -564,9 +605,11 @@ mod tests {
                 "seat_repeat_s is 86401, not an integer from 0 to 86400",
                 "document_reads is 0, not an integer from 1 to 1024",
                 "not_run_wait_seconds is 0, not an integer from 1 to 86400",
+                "worker_stop_reminder_seconds is 0, not an integer from 1 to 86400",
                 "override_request_seconds is 0, not an integer from 1 to 86400",
                 "again_request_seconds is 3601, not an integer from 1 to 3600",
                 "ready_linux_weight is 0, not an integer from 1 to 1000",
+                "account_wait_seconds is 59, not an integer from 60 to 604800",
                 "unknown key other",
             ]
         );

@@ -310,6 +310,7 @@ fn agreed(
     };
     let author: Seat = serde_json::from_value(writer(3).body["seat"].clone()).unwrap();
     let change = Change {
+        labels: None,
         repo: Known("demo".into()),
         authors: Known(vec!["gpt".into()]),
         contributors: Known(vec![author.key().unwrap()]),
@@ -1406,6 +1407,9 @@ use altered::{Altered, counted, during, expire, keeping};
 
 #[path = "routing/recovery.rs"]
 mod recovery;
+
+#[path = "routing/refill.rs"]
+mod refill;
 
 #[path = "routing/seats.rs"]
 mod seats;

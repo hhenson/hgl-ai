@@ -18,7 +18,7 @@ use crate::{
     http::{Method, Request, unwritten},
     sha_at,
 };
-use hgl_ai_kit::{Check, Handled, Hub, Message, Place, Time};
+use hgl_ai_kit::{Check, Handled, Hub, Message, Place, Time, landing::ExceptionStyle};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,6 +92,10 @@ struct Landed {
 }
 
 impl Landed {
+    fn judged(&self) -> Option<&Value> {
+        self.given.as_ref()?.message["body"].get("judged")
+    }
+
     fn key(&self) -> String {
         format!("{PREFIX}{}", digest(&(&self.repo, self.pr, &self.merge)))
     }
@@ -667,7 +671,10 @@ async fn close(
     let head = sha_at(&pull, "/head/sha").ok_or(PULL)?;
     let settlement = ready::closing::accepted(hub, &landed.repo, landed.pr, &landed.head).await;
     // One that the forge shows as merged has the commit already, but no mark of an override.
-    if !pull["merged"].as_bool().ok_or(PULL)? || landed.by_override().is_some() {
+    if !pull["merged"].as_bool().ok_or(PULL)?
+        || landed.by_override().is_some()
+        || landed.judged().is_some()
+    {
         comment(repo, &api, writer, main, landed, head, held.as_deref_mut()).await?;
     }
     if is_open(&pull).ok_or(PULL)? {
@@ -846,6 +853,9 @@ async fn comment(
         let said = set_aside(record);
         text += &format!("\n\n**Landed by an override**, not by the landing rules.\n\n{said}");
     }
+    if let Some(j) = landed.judged() {
+        text += &judgement(j);
+    }
     comment_once(repo, api, writer, landed.pr, &text, &landed.marker(), held).await
 }
 
@@ -984,4 +994,40 @@ impl Landings {
     pub async fn idle(&self, now: hgl_ai_kit::Time) {
         self.due.idle(now).await;
     }
+}
+
+fn judgement(j: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(rule) = j.get("rule") {
+        lines.push(format!(
+            "Landing rule {} at revision {}",
+            rule["id"].as_str().unwrap_or_default(),
+            rule["rev"]
+        ));
+    }
+    for exception in j["exceptions"].as_array().into_iter().flatten() {
+        lines.extend(ExceptionStyle::Comment.line(exception));
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{}", receipts::block(&lines.join("\n")))
+    }
+}
+
+#[test]
+fn reports_both_exceptions_for_a_supporting_waiver() {
+    let j = json!({"rule":{"id":"urgent","rev":40},"exceptions":[
+ {"kind":"omitted","proof":"tested","by":"owner","reason":"restoration"},
+ {"kind":"waived","proof":"tested","by":"operator","reason":"offline","until":"20261230T120000Z"}]});
+    assert_eq!(
+        judgement(&j),
+        concat!(
+            "\n\n```text\n",
+            "Landing rule urgent at revision 40\n",
+            "omitted tested by owner — restoration\n",
+            "waived tested by operator until 20261230T120000Z — offline\n",
+            "```"
+        )
+    );
 }

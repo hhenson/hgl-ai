@@ -13,7 +13,6 @@ use crate::{
     waits::Live,
 };
 use anyhow::{Context, Result, bail, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{Stream, StreamExt, stream};
 use hgl_ai_kit::{
     Answer, Draft, HeldDocs, Hub, HubError, Reply, Running, State, UtcClock,
@@ -158,6 +157,8 @@ run --purpose iterate --repo REPO --issue N --head SHA --unit UNIT --steps A,B
                                        TEST only the named build steps
 again BUILD                            ask again for a build that did not run
 status BUILD                           its record, and the command that gets past its state
+status --salvage ID                    the recorded tree answer for a tree-remove request
+show BUILD                             the same record, including any kept pack
 list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM]
      [--host HOST] [--purpose PURPOSE] [--limit N]
                                        the builds; with --limit the N newest, newest first
@@ -257,6 +258,11 @@ pub(crate) async fn serve(
     mut stops: impl Stream<Item = ()> + Unpin + Send + 'static,
     left: Arc<AtomicBool>,
 ) -> Result<Done> {
+    #[cfg(test)]
+    let before_unlock = cfg
+        .script
+        .as_ref()
+        .and_then(|script| script.before_unlock.lock().unwrap().take());
     let key = format!("doc.builder.control.{}", cfg.host);
     // Its own, so that an old and a new builder on one host each read theirs.
     let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
@@ -407,11 +413,17 @@ pub(crate) async fn serve(
     }
     tracing::info!("no request is taken any more: exiting after the running builds");
     worker.quiesce();
+    worker.finish_tree_overrides().await;
     // After a start that failed the lock stays: it may have left more than its builds.
     if let Some(ownership) = &mut owning
         && local
         && worker.hand_over(h.as_ref(), ownership).await
     {
+        #[cfg(test)]
+        if let Some((reached, release)) = before_unlock {
+            let _ = reached.send(());
+            let _ = release.await;
+        }
         // Last of all: the next builder starts at once.
         drop(lock.take());
         tracing::info!("builder.lock is free: another builder takes work");
@@ -1045,6 +1057,7 @@ async fn way_out(
                 }
             }));
         }
+        "pass" | "fail" | "not-run" if windows_owner => "ask for a new build".into(),
         // The same ask is at fault again.
         "not-run" if row["not_run_cause"] == "invalid-request" => return Ok(None),
         "not-run" => {
@@ -1146,7 +1159,12 @@ async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
     );
     Ok(Some(host))
 }
-async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>) -> Result<Done> {
+pub(crate) async fn client(
+    h: &dyn Hub,
+    cmd: &str,
+    args: &[String],
+    request: Option<Value>,
+) -> Result<Done> {
     let mut asked = Asked::default();
     let (cmd, request) = if cmd == "recipe" {
         const USAGE: &str = "recipe activate UNIT [--repo REPO] [--host HOST]";
@@ -1266,8 +1284,28 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
             let text = render::resources(&rows);
             Ok(Done::new(rows.into(), text))
         }
-        "status" => {
-            let id = args.first().context("status BUILD")?;
+        "status" if args.first().is_some_and(|s| s == "--salvage") => {
+            let [_, id] = args else {
+                bail!("status --salvage ID")
+            };
+            ensure!(hgl_ai_kit::hub::is_id(id), "invalid request id");
+            let doc = h
+                .doc_get(&format!("doc.builder.salvage.{id}"))
+                .await?
+                .with_context(|| format!("no salvage journal for request {id}"))?;
+            let plan = doc.value;
+            let status = if plan.get("answer").is_some() {
+                "removed"
+            } else if plan.get("refused").is_some() {
+                "refused"
+            } else {
+                "no recorded answer from tree"
+            };
+            display(json!({"request":id,"task":plan["key"],"status":status,
+                "answer":plan["answer"],"refused":plan["refused"]}))
+        }
+        "status" | "show" => {
+            let id = args.first().with_context(|| format!("{cmd} BUILD"))?;
             check_build_id(id)?;
             let mut control = None;
             let build = h.doc_get(&format!("doc.builder.build.{id}")).await?;
@@ -1402,6 +1440,24 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                 }
                 draft = draft.host(host);
             }
+            if let Some(key) = log {
+                use hgl_ai_kit::hub::log::{LogContent, request};
+                let log = request(h, draft).await?;
+                if let Some(id) = log.value["id"].as_str() {
+                    return Ok(Done::new(log.value.clone(), id));
+                }
+                if let LogContent::Bytes(bytes) = log.content {
+                    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+                    // The worker relay can allow the log even when the document is private.
+                    if let Ok(Some(row)) = h.doc_get(&key).await
+                        && row.value["purpose"] == "iterate"
+                    {
+                        text.insert_str(0, "TEST\n");
+                    }
+                    return Ok(Done::new(log.value, text));
+                }
+                return display(log.value);
+            }
             let reply = match h
                 .request(draft, h.clock().now() + chrono::Duration::minutes(5))
                 .await?
@@ -1427,28 +1483,15 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
             if let Some(id) = v["id"].as_str() {
                 return Ok(Done::new(v.clone(), id));
             }
-            if let Some(key) = log
-                && let Some(data) = v["data"].as_str()
-            {
-                let bytes = STANDARD.decode(data)?;
-                let mut text = String::from_utf8_lossy(&bytes).into_owned();
-                // A worker relay can allow its own log but deny document reads.
-                // Keep the authorized bytes available in that case.
-                if let Ok(Some(row)) = h.doc_get(&key).await
-                    && row.value["purpose"] == "iterate"
-                {
-                    text.insert_str(0, "TEST\n");
-                }
-                return Ok(Done::new(v, text));
-            }
             display(v)
         }
         _ => bail!("unknown build command"),
     }
 }
 /// The Windows builder that the request `cmd` with this `body` is for. It takes only what
-/// names it (hgl-ai#6400), and no other builder knows it, to pass a request on (hgl-ai#6397).
-/// A worker's relay takes no host, so what a turn asks stays shared. A record that cannot be read leaves the way to the builders.
+/// names it (hgl-ai#6400) or, of the reads, what another builder passes on (hgl-ai#6397).
+/// A worker's relay takes no host, so what a turn asks stays shared. A record that cannot be
+/// read leaves the way to the builders.
 async fn windows_host(h: &dyn Hub, cmd: &str, body: &Value) -> Option<String> {
     let named = |v: &Value| {
         let host = v["host"].as_str().filter(|_| v["platform"] == "windows");
@@ -1458,8 +1501,10 @@ async fn windows_host(h: &dyn Hub, cmd: &str, body: &Value) -> Option<String> {
         _ if in_turn(h) => None,
         "run" => named(body),
         "log" | "artifact" => {
-            let key = format!("doc.builder.build.{}", body["id"].as_str()?);
-            named(&h.doc_get(&key).await.ok()??.value)
+            let owner = crate::service::saved_work(h, body["id"].as_str()?)
+                .await
+                .ok()?;
+            named(&owner.value)
         }
         _ => None,
     }
@@ -1538,7 +1583,65 @@ mod tests {
             .unwrap()
     }
 
+    /// The exit code, stdout and stderr of `cmd` for the command line `args`, in the
+    /// context that `setup` makes of the parsed one.
+    fn captured(
+        cmd: &dyn Command,
+        args: &[String],
+        setup: impl FnOnce(&mut Ctx),
+    ) -> (i32, String, String) {
+        use hgl_ai_kit::command;
+
+        let mut ctx = command::parse(args, &mut std::io::empty()).unwrap();
+        setup(&mut ctx);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = command::run_parsed(
+            cmd,
+            args,
+            Ok(ctx),
+            &mut std::io::empty(),
+            &mut out,
+            &mut err,
+        );
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
     const BUILT: &str = "20261218-160000-7a6b5c";
+
+    #[tokio::test]
+    async fn windows_reads_address_the_builder_that_did_the_work() {
+        let (hub, _) = hub();
+        let builder = hub.connect("builder.host-a");
+        let op = hub.connect("operator");
+        let alias = "20261218-160001-7a6b5d";
+        for (id, row) in [
+            (
+                BUILT,
+                json!({"id":BUILT,"platform":"windows","host":"win-a"}),
+            ),
+            (
+                alias,
+                json!({
+                    "id":alias,"platform":"windows","host":"win-b",
+                    "reused":{"from":BUILT,"host":"win-a","how":"pass"}
+                }),
+            ),
+        ] {
+            builder
+                .doc_create(&format!("doc.builder.build.{id}"), row)
+                .await
+                .unwrap();
+        }
+        for cmd in ["log", "artifact"] {
+            let host = windows_host(&op, cmd, &json!({"id":alias})).await;
+            assert_eq!(host.as_deref(), Some("win-a"));
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn iterate_cli_requires_steps_selects_manual_and_labels_only_log_text() {
@@ -1576,16 +1679,41 @@ mod tests {
             .doc_create(&format!("doc.builder.build.{BUILT}"), run.body)
             .await
             .unwrap();
-        let bytes = json!({"data":STANDARD.encode("line\n")});
+        let bytes = json!({"data":"bGluZQo="});
         let args = [BUILT.into()];
         let (result, _) = tokio::join!(client(&op, "log", &args, None), answer(bytes.clone()));
         let log = result.unwrap();
         assert_eq!(log.text, "TEST\nline\n");
         assert_eq!(log.value, bytes);
 
-        let args = ["20261218-160000-7a6b5d".into()];
-        let (result, _) = tokio::join!(client(&op, "log", &args, None), answer(bytes));
-        assert_eq!(result.unwrap().text, "line\n");
+        let op: Arc<dyn Hub> = Arc::new(op);
+        let relay = crate::service::Faulty::in_turn(&op, |_| false);
+        let (result, _) = tokio::join!(
+            client(relay.as_ref(), "log", &args, None),
+            answer(bytes.clone())
+        );
+        let log = result.unwrap();
+        assert_eq!(log.text, "line\n");
+        assert_eq!(log.value, bytes);
+
+        let normal = "20261218-160000-7a6b5d";
+        builder
+            .doc_create(
+                &format!("doc.builder.build.{normal}"),
+                json!({"purpose":"gate"}),
+            )
+            .await
+            .unwrap();
+        for id in [normal, "20261218-160000-7a6b5e"] {
+            let args = [id.into()];
+            let (result, _) = tokio::join!(
+                client(op.as_ref(), "log", &args, None),
+                answer(bytes.clone())
+            );
+            let log = result.unwrap();
+            assert_eq!(log.text, "line\n");
+            assert_eq!(log.value, bytes);
+        }
     }
 
     /// hgl-ai#5379, hgl-ai#5506
@@ -2889,7 +3017,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn status_directs_active_windows_builds_to_their_owner() {
+    async fn status_offers_guidance_for_windows_builds() {
         let (hub, _) = windows_fleet().await;
         sign(&hub, "host-b").await;
         let unix = hub.connect("builder.host-a");
@@ -2903,18 +3031,22 @@ mod tests {
         let windows = hub.connect("builder.host-b");
         let op = hub.connect("operator");
         let name = format!("doc.builder.build.{WINDOWS_BUILD}");
-        for status in ["queued", "running"] {
+        for (status, guidance) in [
+            ("queued", "contact the Windows builder on host-b"),
+            ("running", "contact the Windows builder on host-b"),
+            ("pass", "ask for a new build"),
+            ("fail", "ask for a new build"),
+            ("not-run", "ask for a new build"),
+        ] {
             let row =
                 json!({"id":WINDOWS_BUILD,"host":"host-b","platform":"windows","status":status});
             crate::service::replace(&windows, &name, row).await.unwrap();
             let shown = client(&op, "status", &[WINDOWS_BUILD.into()], None)
                 .await
                 .unwrap();
-            let guidance = "contact the Windows builder on host-b";
-            assert_eq!(shown.value["way_out"], guidance);
+            assert_eq!(shown.value["way_out"], guidance, "{status}");
             assert!(shown.value.get("way_out_if_builder_gone").is_none());
-            assert!(shown.text.contains(guidance));
-            assert!(!shown.text.contains("override"));
+            assert!(shown.text.contains(&format!("way_out:  {guidance}\n")));
         }
     }
 
@@ -2992,23 +3124,8 @@ mod tests {
         }
 
         let run = |done: &Done, args: &[&str]| {
-            let raw: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-            let ctx = command::parse(&raw, &mut std::io::empty()).unwrap();
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let code = command::run_parsed(
-                &Fixed(done.clone()),
-                &raw,
-                Ok(ctx),
-                &mut std::io::empty(),
-                &mut out,
-                &mut err,
-            );
-            (
-                code,
-                String::from_utf8(out).unwrap(),
-                String::from_utf8(err).unwrap(),
-            )
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            captured(&Fixed(done.clone()), &args, |_| ())
         };
 
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
@@ -3057,7 +3174,7 @@ mod tests {
         assert!(serde_json::from_str::<Value>(&text).is_err(), "{text}");
         assert!(text.starts_with("waits on host-b (owner 42)\n"), "{text}");
         assert!(text.contains("WAIT"), "{text}");
-        assert!(text.contains("DURATION"), "{text}");
+        assert!(text.contains("VALUE"), "{text}");
         assert!(text.contains("fetch_main"), "{text}");
         assert!(text.contains("10m"), "{text}");
         assert!(text.contains("fault_known"), "{text}");

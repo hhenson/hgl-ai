@@ -60,11 +60,12 @@ enum Usual {
 struct Entry {
     id: String,
     gate: bool,
+    repo: String,
     at: At,
     usual: Usual,
 }
 
-/// Those that wait for a place are in the order in which they get one.
+/// Entries keep arrival order within each class.
 #[derive(Default)]
 pub(super) struct Line {
     entries: Vec<Entry>,
@@ -125,8 +126,27 @@ impl Line {
         }
     }
 
-    /// An ordinary place goes to the first that waits. With none free, an extra one
-    /// goes to the first of the short ones, once its time is known.
+    // Builder's Held::order uses the same repository gate policy.
+    // hgl-ai#6952 brings both implementations together.
+    fn running_gates(&self) -> HashMap<&str, usize> {
+        let mut running = HashMap::new();
+        for entry in self.entries.iter().filter(|e| e.gate && e.at != At::Place) {
+            *running.entry(entry.repo.as_str()).or_default() += 1;
+        }
+        running
+    }
+
+    fn priority(entry: &Entry, running: &HashMap<&str, usize>) -> (bool, usize) {
+        let load = if entry.gate {
+            running.get(entry.repo.as_str()).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        (!entry.gate, load)
+    }
+
+    /// Pick the highest-priority eligible run, using line order for ties.
+    /// An extra place can only go to a run once its short duration is known.
     fn take(&mut self, id: &str) -> bool {
         if self.draining {
             return false;
@@ -139,7 +159,14 @@ impl Line {
             return false;
         };
         let may = |e: &Entry| e.at == At::Place && (at == At::Runs || self.may_be_short(e));
-        let Some(next) = self.entries.iter().position(may) else {
+        let running = self.running_gates();
+        let Some((next, _)) = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| may(e))
+            .min_by_key(|(_, e)| Self::priority(e, &running))
+        else {
             return false;
         };
         let next = &mut self.entries[next];
@@ -178,20 +205,26 @@ impl Line {
         self.entries.retain(|e| e.id != id);
     }
 
-    /// The position of a run that waits, from 1, and what it waits for.
+    /// The position of a run that waits for an ordinary place, from 1, and why.
     pub(super) fn of(&self, id: &str, host: &str, places: usize) -> Option<(usize, String)> {
-        let own = self.entries.iter().find(|e| e.id == id)?;
-        let ahead = |at| {
-            let same = self.entries.iter().filter(move |e| e.at == at);
-            same.take_while(|e| e.id != id).count()
-        };
+        let (index, own) = self.entries.iter().enumerate().find(|(_, e)| e.id == id)?;
         match own.at {
             At::Runs | At::Short => None,
             At::Place => {
                 let runs = if places == 1 { "run" } else { "runs" };
                 let why =
                     format!("waits for a free place: {host} has {places} test {runs} at a time");
-                Some((ahead(At::Place) + 1, why))
+                let running = self.running_gates();
+                let own_rank = (Self::priority(own, &running), index);
+                let ahead = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, e)| {
+                        e.at == At::Place && (Self::priority(e, &running), *i) < own_rank
+                    })
+                    .count();
+                Some((ahead + 1, why))
             }
         }
     }
@@ -207,6 +240,14 @@ pub(super) struct Turn {
 }
 
 impl Turn {
+    // A finding has no durable run to return on drain and no short-run estimate.
+    pub(super) fn ordinary_only(&mut self) {
+        self.queued = false;
+        self.line.send_modify(|line| {
+            line.learn(&self.id, Usual::Unknown);
+        });
+    }
+
     // The entry holds its place until Drop, even if the live limit falls below usage.
     pub(super) async fn acquire(&self, cancel: &Cancel) -> Result<()> {
         let mut changes = self.line.subscribe();
@@ -298,14 +339,15 @@ impl Worker {
 
     #[cfg(test)]
     pub(super) fn enter(&self, id: &str) -> Turn {
-        self.enter_run(id, false)
+        self.enter_run(id, "", false)
     }
 
-    pub(super) fn enter_run(&self, id: &str, gate: bool) -> Turn {
+    pub(super) fn enter_run(&self, id: &str, repo: &str, gate: bool) -> Turn {
         let id = id.to_owned();
         let entry = Entry {
             id: id.clone(),
             gate,
+            repo: repo.to_owned(),
             at: At::Place,
             usual: Usual::Pending,
         };
@@ -422,6 +464,7 @@ fn queue_times_with_and_without_the_task_lock() {
             line.insert(Entry {
                 id: id.clone(),
                 gate: false,
+                repo: String::new(),
                 at: At::Place,
                 usual: Usual::Unknown,
             });
@@ -472,6 +515,7 @@ fn each_run_that_waits_has_its_own_position_and_reason() {
         line.insert(Entry {
             id: id.into(),
             gate: false,
+            repo: String::new(),
             at: At::Place,
             usual: Usual::Unknown,
         });
@@ -497,6 +541,7 @@ fn a_promoted_gate_cannot_take_a_place_released_during_drain() {
         line.insert(Entry {
             id: id.into(),
             gate: false,
+            repo: String::new(),
             at: At::Place,
             usual: Usual::Unknown,
         });
@@ -518,6 +563,7 @@ fn gates_and_promoted_leaders_take_free_places_in_order() {
         line.insert(Entry {
             id: id.into(),
             gate: matches!(id, "gate" | "second"),
+            repo: String::new(),
             at: At::Place,
             usual: Usual::Unknown,
         });
@@ -547,6 +593,7 @@ fn promoting_a_running_leader_keeps_its_place() {
         line.insert(Entry {
             id: id.into(),
             gate: id == "gate",
+            repo: String::new(),
             at: At::Place,
             usual: Usual::Unknown,
         });
@@ -574,6 +621,7 @@ fn short_line(short_slots: u32, runs: &[(&str, bool, Option<u64>)]) -> Line {
         line.insert(Entry {
             id: id.into(),
             gate,
+            repo: String::new(),
             at: At::Place,
             usual: usual_ms.map_or(Usual::Unknown, Usual::Known),
         });
@@ -595,6 +643,7 @@ fn a_landing_check_takes_the_extra_place_before_an_older_short_run() {
         line.insert(Entry {
             id: id.into(),
             gate,
+            repo: String::new(),
             at: At::Place,
             usual: usual_ms.map_or(Usual::Unknown, Usual::Known),
         });
@@ -617,6 +666,28 @@ fn a_landing_check_takes_the_extra_place_before_an_older_short_run() {
 }
 
 #[test]
+fn a_gate_in_an_extra_place_counts_toward_its_repository() {
+    let mut line = short_line(1, &[("long", false, None)]);
+    assert!(line.take("long"));
+    for (id, repo) in [("active", "first"), ("older", "first"), ("later", "second")] {
+        line.insert(Entry {
+            id: id.into(),
+            gate: true,
+            repo: repo.into(),
+            at: At::Place,
+            usual: Usual::Known(60_000),
+        });
+        if id == "active" {
+            assert!(line.take(id));
+        }
+    }
+    assert_eq!(line.running_short(), ["active"]);
+    line.leave("long");
+    assert!(!line.take("older"));
+    assert!(line.take("later"));
+}
+
+#[test]
 fn a_free_ordinary_place_is_used_before_an_extra_one() {
     let minute = Some(60_000);
     let mut line = short_line(1, &[("a", false, minute), ("b", false, minute)]);
@@ -630,6 +701,7 @@ fn a_free_ordinary_place_is_used_before_an_extra_one() {
     line.insert(Entry {
         id: "c".into(),
         gate: false,
+        repo: String::new(),
         at: At::Place,
         usual: Usual::Unknown,
     });
@@ -639,6 +711,7 @@ fn a_free_ordinary_place_is_used_before_an_extra_one() {
     line.insert(Entry {
         id: "d".into(),
         gate: false,
+        repo: String::new(),
         at: At::Place,
         usual: Usual::Known(60_000),
     });
@@ -653,6 +726,7 @@ fn no_run_passes_one_whose_usual_time_is_looked_up() {
         line.insert(Entry {
             id: id.into(),
             gate,
+            repo: String::new(),
             at: At::Place,
             usual: Usual::Pending,
         });
@@ -671,6 +745,7 @@ fn no_run_passes_one_whose_usual_time_is_looked_up() {
     line.insert(Entry {
         id: "last".into(),
         gate: true,
+        repo: String::new(),
         at: At::Place,
         usual: Usual::Pending,
     });

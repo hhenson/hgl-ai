@@ -14,6 +14,7 @@ use crate::{
     dispatch::step::{bound_by, noted},
     events::{FAILURE_LOG_OFFSET, Resent, lead_with},
 };
+use anyhow::anyhow;
 use hgl_ai_kit::{Place, hub::NOTES};
 
 /// A review request that its reviewer's turn left without an answer.
@@ -30,12 +31,14 @@ pub(in crate::dispatch) struct Unread {
 /// The implementor's turn that ran out or failed, with what it was asked.
 #[derive(Clone, Serialize, Deserialize)]
 pub(in crate::dispatch) struct Spent {
-    pub(super) request: Resent,
+    pub(in crate::dispatch) request: Resent,
     /// The notes that the turn took in. They are over.
     pub(super) notes: Vec<String>,
     /// The last event that tried an account.
     #[serde(default)]
-    pub(super) tried: u64,
+    pub(in crate::dispatch) tried: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::dispatch) tried_in: Option<Origin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::dispatch) short: Option<Short>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -268,7 +271,7 @@ fn retry_preserves_only_the_attachment_of_the_request_it_repeats() {
 
 /// Whether this turn is a round end that runs alone (#5096). It takes up no
 /// request. An operator's `ready` has no note either, but sends the work on.
-fn round_end_alone(turn: &Value) -> bool {
+pub(super) fn round_end_alone(turn: &Value) -> bool {
     no_note(turn) && turn["override"].is_null()
 }
 
@@ -306,7 +309,9 @@ impl Row {
     /// that left it, and is in hand. Its review is next, and not the older one.
     fn ready_since(&self, request: &Resent) -> bool {
         self.review.newest_ready().is_some_and(|(at, head)| {
-            at.seq > request.at && request.head.as_deref() != Some(head) && self.in_hand(Some(head))
+            at.newer(&request.place())
+                && request.head.as_deref() != Some(head)
+                && self.in_hand(Some(head))
         })
     }
 
@@ -342,9 +347,10 @@ impl Handling<'_> {
         if b["phase"] == "started" {
             // Its session goes on by itself, but not by a round end alone. An
             // operator's `ready` takes up no send-back either.
+            let at = At::read(hub, m).await?;
             let over = |s: &Spent| {
                 let stays = round_end_alone(b) || (s.request.refused && no_note(b));
-                s.request.at < m.place.seq && !stays
+                at.newer(&s.request.place()) && !stays
             };
             if author && row.spent.as_deref().is_some_and(over) {
                 row.spent = None;
@@ -359,7 +365,8 @@ impl Handling<'_> {
             self.keep_review(hub, row, m, &worker).await?;
         } else if author && !row.parked_commit(&b["id"]) {
             // The next turn's prompt has a refusal of this one's commit.
-            self.keep_request(hub, row, m, None).await?;
+            let at = At::read(hub, m).await?;
+            self.keep_request(hub, row, m, at, None).await?;
         }
         Ok(())
     }
@@ -392,6 +399,7 @@ impl Handling<'_> {
         hub: &dyn Hub,
         row: &mut Row,
         m: &Message,
+        at: At,
         again: Option<usize>,
     ) -> Result<bool> {
         // One that is out is the last note.
@@ -429,7 +437,8 @@ impl Handling<'_> {
             .as_ref()
             .is_some_and(|note| notes.contains(&note.env.id));
         let mut request = Resent {
-            at: m.place.seq,
+            at: at.seq,
+            at_in: at.origin,
             kind: "note.assign".into(),
             body: Value::Null,
             pr: None,
@@ -455,9 +464,11 @@ impl Handling<'_> {
                 }
             }
         }
-        let kept = row.spent.as_ref().map(|s| s.request.at);
-        // Its decision is out: this is a replay.
-        if kept == Some(request.at) || hub.fetch(&request.id(&row.task)).await?.is_some() {
+        let kept = row.spent.as_ref().map(|s| s.request.place());
+        // A replay must not replace a later request or repeat a decision.
+        if kept.is_some_and(|old| !at.newer(&old))
+            || request.decided(hub, &row.task, &notes).await?
+        {
             return Ok(true);
         }
         // Roles compares the whole body with the one that it kept a Ready for.
@@ -472,6 +483,7 @@ impl Handling<'_> {
             request,
             notes,
             tried: 0,
+            tried_in: None,
             short: None,
             pause: None,
         }));
@@ -506,9 +518,13 @@ impl Handling<'_> {
             // answered.
             return Ok(());
         }
-        let Some(mut spent) = j.row.spent.clone().filter(|s| s.tried != trigger) else {
+        let Some(mut spent) = j.row.spent.clone() else {
             return Ok(());
         };
+        let from = self.place_of(hub, trigger).await?;
+        if At::of(spent.tried, spent.tried_in).is(&from) {
+            return Ok(());
+        }
         if j.row.overtaken(&spent.request) {
             j.row.spent = None;
             *rev = j.save(hub, Some(*rev)).await?;
@@ -548,20 +564,14 @@ impl Handling<'_> {
         let Some(current) = history.and_then(|h| h.current.clone()) else {
             return Ok(());
         };
-        s.tasks.insert(task.clone(), j.row.work.clone());
         let rules = rules(hub).await?;
-        self.reading
-            .restore(
-                hub,
-                &task,
-                &mut s,
-                Some((&rules, &self.landing, self.tuning.get())),
-            )
-            .await?;
-        let usage = self.reading.usage(hub).await?;
-        let (signed_out, waiting) = allowance::state(hub).await?;
-        s.waiting_offers = waiting;
-        let now = hub.clock().now();
+        let accounts = self.accounts(hub, rules, &j.row, &mut s).await?;
+        let Accounts {
+            rules,
+            usage,
+            signed_out,
+            now,
+        } = &accounts;
         let own = current.account.clone().zip(current.model.clone());
         // A reading for a login that moved cannot revive the old binding.
         let own = own.filter(|(login, _)| {
@@ -577,7 +587,7 @@ impl Handling<'_> {
         if direct
             || own
                 .as_ref()
-                .is_some_and(|o| rules.usable(o, &usage, &signed_out, now))
+                .is_some_and(|o| rules.usable(o, usage, signed_out, *now))
         {
             if !j.fresh() {
                 return self.fail_over_anew(hub, j, rev, trigger).await;
@@ -591,44 +601,23 @@ impl Handling<'_> {
         let Some(class) = j.row.work.class else {
             return Ok(());
         };
-        let pool = Pool {
-            rules: &rules,
-            snapshot: &s,
-            usage: &usage,
-            signed_out: &signed_out,
-            now,
-        };
+        let pool = accounts.pool(&s);
         let first = spent.tried == 0;
         spent.tried = trigger;
+        spent.tried_in = from.origin;
         // Also for a pick: the bridge can refuse its bind.
-        let mut stopped = rules.spent(&usage, &signed_out, now);
+        let mut stopped = rules.spent(usage, signed_out, *now);
         stopped.extend(own);
         spent.short = listed(trigger, stopped, BTreeMap::new());
         match pool.recommend(&worker, class, Request::Failover, None) {
             Ok(_) if !j.fresh() => self.fail_over_anew(hub, j, rev, trigger).await,
             Ok(pick) => {
-                j.reserve(&worker, &pick.binding)?;
-                let from = self.place_of(hub, trigger).await?;
-                j.row.pending = Some(Step {
-                    trigger,
-                    trigger_in: from.origin,
-                    mark: None,
-                    completed: None,
-                    completed_in: None,
-                    incomplete_labels: false,
-                    replay: None,
-                    delivered_in: None,
-                    scope: None,
-                    asked: None,
+                let step = Step {
                     resent: Some(Box::new(spent.request.clone())),
-                    worker,
-                    class,
-                    choice: Ok(pick),
-                    offer_revision: None,
-                });
+                    ..Step::rebind(from, worker, class, pick)
+                };
                 j.row.spent = Some(spent);
-                *rev = j.save(hub, Some(*rev)).await?;
-                self.bind_next(hub, j, rev, trigger, false).await
+                self.bind_elsewhere(hub, j, rev, step).await
             }
             Err(why) => {
                 // The row keeps one refusal, so an older one goes first.
@@ -658,9 +647,26 @@ impl Handling<'_> {
         Box::pin(self.fail_over(hub, j, rev, trigger)).await
     }
 
+    /// Bind the worker as this step has it. The caller has put what the row keeps of
+    /// it in place.
+    pub(super) async fn bind_elsewhere(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        step: Step,
+    ) -> Result<()> {
+        let trigger = step.trigger;
+        let pick = step.choice.as_ref().map_err(|why| anyhow!("{why}"))?;
+        j.reserve(&step.worker, &pick.binding)?;
+        j.row.pending = Some(step);
+        *rev = j.save(hub, Some(*rev)).await?;
+        self.bind_next(hub, j, rev, trigger, false).await
+    }
+
     /// The bind, its decision, then the note. A refusal leaves the request for
     /// the next event, and the task listed for the reset.
-    async fn bind_next(
+    pub(super) async fn bind_next(
         &self,
         hub: &dyn Hub,
         j: &mut Journal,

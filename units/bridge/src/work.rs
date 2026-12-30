@@ -193,8 +193,8 @@ pub(super) struct Order<'a> {
     /// again, with no admission of its own.
     pub again: bool,
     pub rules: u64,
-    /// The owner's ways of working, the section of the rules at that revision.
-    pub ways: &'a Value,
+    /// The rules document at that revision.
+    pub document: &'a Value,
 }
 
 /// The task's text. A long thread is kept in parts, all of one fold. A session
@@ -308,6 +308,39 @@ async fn history(bus: &Bus, value: &Value) -> Result<Vec<Value>> {
     Ok(notes)
 }
 
+/// A later reader or failed preparation on the new host did not transfer
+/// the checkout. Look for the newest confirmed writer in this life.
+fn resume_head<'a>(value: &'a Value, host: &str) -> Option<&'a str> {
+    let life = bindings::life(value);
+    let (writer, head) = list(value, "turns").iter().rev().find_map(|row| {
+        let body = &row["body"];
+        if !bindings::of_life(row, life) || body["can_write"] != true {
+            return None;
+        }
+        let end = &row["owed"]["done"]["body"];
+        [end, body].into_iter().find_map(|proof| {
+            if proof["forge_has"] != true {
+                return None;
+            }
+            Some((body["host"].as_str()?, proof["end_head"].as_str()?))
+        })
+    })?;
+    (writer != host).then_some(head)
+}
+
+/// Use the same selection at request creation, admission and preparation.
+/// An unpaid end must first recover its own checkout and checkpoint.
+pub(super) fn required_head<'a>(value: &'a Value, turn: &Value) -> Option<&'a str> {
+    let start = &turn["start"];
+    if turn.get("ends_task").is_some()
+        || turn.get("owed").is_some()
+        || !matches!(start["role"].as_str(), Some("implementor" | "pin-updater"))
+    {
+        return None;
+    }
+    resume_head(value, start["host"].as_str()?)
+}
+
 impl Order<'_> {
     /// Whether it is a reviewer's first round, or that again: roles starts a new session for
     /// it beside a saved one (`Job::resume`). A note that names no round is of the first.
@@ -382,6 +415,12 @@ impl Order<'_> {
         }
         let mut turn = json!({"id":id,"started_at":at,"notes":[],"end_id":new_id(),"task":task,
             "binding":cfg.binding["number"]});
+        if cfg.role == "implementor"
+            && let Some(rule) = flow::for_task(bus, &self.document["flow"], &task).await?
+        {
+            request["flow"] = rule.clone();
+            turn["flow"] = rule;
+        }
         if let Some((msg, delivered)) = self.note {
             let from = msg.env.from_seat().map_or_else(
                 || json!(bus.senders.written(&msg.env.sender)),
@@ -410,6 +449,10 @@ impl Order<'_> {
         }
         if let Some(owing) = self.owing {
             request["owed"] = json!({"turn":owing["id"]});
+            // The handoff is of the turn that wrote it, and never of its end.
+            if owing["body"]["id"].is_string() {
+                request["owed"]["writer"] = owing["body"]["id"].clone();
+            }
             if let Some(why) = owing["owed"].get("refusal") {
                 request["owed"]["refusal"] = why.clone();
             }
@@ -423,6 +466,11 @@ impl Order<'_> {
             let by = &row["request"];
             start["override"] = by.clone();
             turn["override"] = by.clone();
+            if row.get("waiver").is_some() {
+                // Never queue this as a manual override. A withdrawn admission
+                // must take a fresh look at the grant and the outstanding ask.
+                turn["waived"] = row.clone();
+            }
             request["override"] = json!({"request":by,"way":ways::READY,"repo":task["repo"],
                 "issue":task["issue"],"head":row["head"]});
         }
@@ -461,13 +509,16 @@ impl Order<'_> {
         }
         if models {
             let binding = bindings::in_force(value).filter(|_| !self.first_review());
-            let given = owner_ways::given(self.ways, self.rules, &cfg.role, binding);
+            let given = owner_ways::given(&self.document["ways"], self.rules, &cfg.role, binding);
             if let Some(ways) = given {
                 turn["ways"] = owner_ways::kept(&ways);
                 request["ways"] = ways;
             }
         }
         turn["start"] = start;
+        if let Some(head) = required_head(value, &turn) {
+            request["target"]["resume_head"] = json!(head);
+        }
         let mut job = Job {
             id,
             turn,
@@ -489,6 +540,16 @@ impl Order<'_> {
 }
 
 impl Job {
+    fn set_flow(&mut self, rule: Option<&Value>) {
+        for value in [&mut self.request, &mut self.turn] {
+            let fields = value.as_object_mut().unwrap();
+            match rule {
+                Some(rule) => fields.insert("flow".into(), rule.clone()),
+                None => fields.remove("flow"),
+            };
+        }
+    }
+
     /// Tell the turn which asks are outstanding as it starts, by the seat's document
     /// `value`: its asks, less those `given_up`, with the one that the note answers.
     /// The stored handoff can still list a wait that is over.
@@ -559,8 +620,12 @@ pub(super) async fn begin(
     let host = bus.host()?;
     // The row of a `ready` waits still, at the revision that the start replaces.
     let by = &job.turn["override"];
-    let asked = by.is_null() || ways::readies(&doc.value).is_some_and(|r| r["request"] == *by);
+    let asked = match job.turn.get("waived") {
+        Some(row) => ways::still_waived(&doc.value, row, bus.hub.clock().now()),
+        None => by.is_null() || ways::readies(&doc.value).is_some_and(|r| r["request"] == *by),
+    };
     let ready = asked
+        && required_head(&doc.value, &job.turn) == job.request["target"]["resume_head"].as_str()
         && bindings::in_force(&doc.value)
             .is_some_and(|b| b["host"] == host && b["number"] == job.turn["binding"])
         && doc.value.get("turn").is_none()
@@ -611,7 +676,14 @@ pub(super) async fn begin(
         let Some(reply) = replies::admit(bus, (&doc.name, &doc.value), parent, msg).await? else {
             return Ok(Begun::Not);
         };
-        if job.ready && !replies::makes_ready(msg, reply.as_ref()) {
+        if replies::makes_ready(msg, reply.as_ref()) {
+            // Older waits without a snapshot also complete without a flow row.
+            let rule = reply
+                .as_ref()
+                .and_then(|found| found.ask.get("ready_flow"))
+                .filter(|rule| !rule.is_null());
+            job.set_flow(rule);
+        } else if job.ready {
             return Ok(Begun::Not);
         }
         found = reply;
@@ -627,7 +699,7 @@ pub(super) async fn begin(
         }
         if let Some(found) = &found {
             let at = note.as_ref().and_then(|(_, _, at)| *at);
-            replies::claim(&mut next["turn"], &msg.env.id, at, found);
+            replies::claim(&doc.name, &mut next, &msg.env.id, at, found)?;
         }
     }
     // A wait can have ended since the job was made.
@@ -641,6 +713,7 @@ pub(super) async fn begin(
     if !admission.free_elsewhere(bus).await
         || !dispatch::current(bus, rules).await?
         || accounts::unheard(bus, &job.request["binding"]["account"]).await?
+        || ways::expired(&job.turn, bus.hub.clock().now())
     {
         withdraw(bus, &mut doc, &job.id).await?;
         return Ok(Begun::Not);
@@ -771,7 +844,7 @@ pub(super) fn run(
         warning,
         ending: false,
     };
-    let program = opts.roles.clone();
+    let program = accounts::Program::roles(opts);
     if let Some(link) = &bus.link {
         link.runs(true);
     }
@@ -827,23 +900,31 @@ pub(super) async fn admitted(bus: &Bus, value: &Value) -> Result<bool> {
     }
 }
 
-/// The start of this turn that is on the hub, stated by any bridge.
+/// The start of this turn that is on the hub, stated by any bridge. Another message
+/// under its id, or a start that is not the saved one, is an error: it decides nothing of
+/// the turn, which stays (cmd.bridge.prepared.v1, check 9).
 async fn retained(bus: &Bus, value: &Value) -> Result<Option<Message>> {
     let turn = &value["turn"];
     let id = turn["id"].as_str().context("missing turn id")?;
-    let event = bus.hub.fetch(id).await?.filter(|event| {
-        let from = event.env.sender.strip_prefix("bridge.");
-        let schema = format!("evt.bridge.turn.v{}", event.env.v);
-        from.is_some_and(kit::hub::is_host)
-            && event.env.kind == "evt.bridge.turn"
-            && matches!(event.env.v, 2 | 3)
-            && event.body["phase"] == "started"
-            && event.body["id"] == id
-            && event.body["seat"] == value["seat"]
-            && event.body["binding"] == turn["binding"]
-            && bus.check(&schema, &event.body).is_ok()
-    });
-    Ok(event)
+    let Some(event) = bus.hub.fetch(id).await? else {
+        return Ok(None);
+    };
+    let from = event.env.sender.strip_prefix("bridge.");
+    let schema = format!("evt.bridge.turn.v{}", event.env.v);
+    let ours = from.is_some_and(kit::hub::is_host)
+        && event.env.kind == "evt.bridge.turn"
+        && matches!(event.env.v, 2 | 3)
+        && event.body["phase"] == "started"
+        && event.body["id"] == id
+        && event.body["seat"] == value["seat"]
+        && event.body["binding"] == turn["binding"]
+        && completion::same_notes(turn, &event.body)
+        && (!turn["prepared"].is_object() || event.body == turn["start"])
+        && bus.check(&schema, &event.body).is_ok();
+    if !ours {
+        return Err(seat::Unread::conflict(&value["seat"], id)?);
+    }
+    Ok(Some(event))
 }
 
 /// The start of a turn that prepared nothing and whose document has none.
@@ -911,7 +992,8 @@ pub(super) enum Cut {
 
 /// Settle the document's turn for a bridge that takes it over: the turn's
 /// own after a restart, or another host's. Without `state` its start is not published here:
-/// the turn's end keeps it for the bridge that has the seat.
+/// the turn's end keeps it for the bridge that has the seat. Where the hub has another
+/// message under the turn's id, the error is a [`seat::Unread`], and the turn stays.
 pub(super) async fn cut(
     bus: &Bus,
     value: &Value,
@@ -925,8 +1007,9 @@ pub(super) async fn cut(
         return Ok(Some(Cut::Not));
     }
     let mut turn = turn.clone();
+    let event = retained(bus, value).await?;
     if !turn["prepared"].is_object()
-        && let Some(event) = retained(bus, value).await?
+        && let Some(event) = event
     {
         turn["round"] = json!(round(&event.body));
         if turn.get("about").is_none()
@@ -1025,7 +1108,7 @@ pub(super) async fn first(
     if turn["round"] != true || turn.get("start").is_none() {
         return Ok(None);
     }
-    let owing = json!({"id":turn["end_id"]});
+    let owing = json!({"id":turn["end_id"],"body":{"id":turn["id"]}});
     let order = Order {
         cfg,
         value: &value,
@@ -1035,13 +1118,14 @@ pub(super) async fn first(
         ready: None,
         again: false,
         rules,
-        // It runs no model.
-        ways: &Value::Null,
+        // The interrupted turn already took its rules.
+        document: &Value::Null,
     };
     let Some(mut job) = order.job(bus).await? else {
         tracing::warn!("the run alone of {} waits for its inputs", cfg.name);
         return Ok(None);
     };
+    job.set_flow(turn.get("flow"));
     let id = turn["id"].as_str().context("missing turn id")?.to_owned();
     let mut record = doc.lock().await;
     let host = bus.host()?;
@@ -1101,6 +1185,10 @@ pub(super) async fn finish(
     }
     let key = handoff_doc(seat::name_of(&doc.name));
     let now = bus.hub.clock().now();
+    let turn = finishing_turn(&doc.value);
+    let end_id = turn["end_id"].clone();
+    let recovered = ways::recover_waiver(bus, &doc.value, out).await?;
+    let parts = store_last_message(bus, &doc.value["seat"], turn, out).await;
     loop {
         let handoff = match out.result.get("handoff") {
             Some(record) => match write_handoff(bus, &mut doc, id, record).await? {
@@ -1122,7 +1210,16 @@ pub(super) async fn finish(
                     stale.store(true, std::sync::atomic::Ordering::Relaxed);
                     return Ok(None);
                 }
-                Ok(Some(ended(value, out, handoff, waits, now)?))
+                let mut next = ended_with_ready(value, out, handoff, waits, now, recovered)?;
+                if let Some(parts) = parts
+                    && finishing_turn(value)["end_id"] == end_id
+                {
+                    let ends = next["turns"].as_array_mut().context("invalid turns")?;
+                    let end = ends.last_mut().context("missing decided end")?;
+                    ensure!(end["id"] == end_id, "wrong decided end");
+                    end["body"]["last_message_parts"] = json!(parts);
+                }
+                Ok(Some(next))
             })
             .await?;
         if decided {
@@ -1138,6 +1235,62 @@ pub(super) async fn finish(
     }
     publish_ends(bus, &mut doc).await?;
     Ok(true)
+}
+
+fn finishing_turn(value: &Value) -> &Value {
+    let turn = &value["turn"];
+    turn.get("first").unwrap_or(turn)
+}
+
+fn matching_worker_record(turn: &Value, out: &TurnOut) -> bool {
+    let record = &out.result["record"];
+    let seat = &turn["start"]["seat"];
+    seat["kind"] == "worker" && record["seat"] == *seat && record["id"] == turn["id"]
+}
+
+/// Store the redacted text before the seat write that decides its end. A
+/// partial write leaves unreferenced parts, which an identical retry can use.
+async fn store_last_message(bus: &Bus, seat: &Value, turn: &Value, out: &TurnOut) -> Option<usize> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+
+    if !out.model_ran || *seat != turn["start"]["seat"] || !matching_worker_record(turn, out) {
+        return None;
+    }
+    let end = turn["end_id"].as_str().filter(|id| kit::hub::is_id(id))?;
+    let mut source = out.last_message.as_ref()?.lock().await;
+    source.seek(SeekFrom::Start(0)).await.ok()?;
+    let mut bytes = Vec::with_capacity(65_536);
+    let mut part = 0;
+    loop {
+        let available = 65_536 - bytes.len();
+        let read = (&mut *source)
+            .take(available as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .ok()?;
+        if bytes.is_empty() {
+            return (part > 0).then_some(part);
+        }
+        let chunk = match std::str::from_utf8(&bytes) {
+            Ok(chunk) => chunk,
+            Err(error) if read == available && error.error_len().is_none() => {
+                std::str::from_utf8(&bytes[..error.valid_up_to()]).ok()?
+            }
+            Err(_) => return None,
+        };
+        let split = chunk.len();
+        let key = format!("doc.bridge.turn-message.{end}.{part}");
+        let value = json!({"end":end,"turn":turn["id"],"part":part,"text":chunk});
+        if bus.check("doc.bridge.turn-message.v1", &value).is_err()
+            || (bus.hub.doc_create(&key, value.clone()).await.is_err()
+                && !matches!(bus.hub.doc_get(&key).await, Ok(Some(live)) if live.value == value))
+        {
+            tracing::warn!(end, part, "could not store worker closing message part");
+            return None;
+        }
+        bytes.drain(..split);
+        part += 1;
+    }
 }
 
 /// A record that no end names. Deleting purges the record's history, so only
@@ -1239,6 +1392,12 @@ pub(super) async fn write_handoff(
 /// what the start says: the binding, the head and whether it may write.
 fn end_body(turn: &Value, out: &TurnOut, now: Time) -> Result<Value> {
     let mut body = out.end_event(turn, now)?;
+    if matching_worker_record(turn, out)
+        && body["summary"].is_string()
+        && let Some(truncated) = out.result["record"]["summary_truncated"].as_bool()
+    {
+        body["summary_truncated"] = json!(truncated);
+    }
     // A turn that prepared nothing did nothing, and leaves no debt.
     if !accepted(turn) {
         return Ok(body);
@@ -1538,6 +1697,17 @@ pub(super) fn ended(
     waits: bool,
     now: Time,
 ) -> Result<Value> {
+    ended_with_ready(value, out, handoff, waits, now, false)
+}
+
+fn ended_with_ready(
+    value: &Value,
+    out: &TurnOut,
+    handoff: Option<Revision>,
+    waits: bool,
+    now: Time,
+    recovered: bool,
+) -> Result<Value> {
     let mut next = value.clone();
     let fields = next.as_object_mut().context("invalid seat")?;
     let mut turn = fields.remove("turn").context("no turn")?;
@@ -1589,7 +1759,7 @@ pub(super) fn ended(
             bound["proven_by"] = end_id.clone();
         }
     }
-    ways::decide_ready(&mut next, &turn, out);
+    ways::decide_ready(&mut next, &turn, out, recovered)?;
     if let Some(seq) = turn.get("ends_task") {
         // A close that was busy, or cut short, comes again: the task is not
         // over until a close has run (roles, close). One whose preparation was
@@ -1966,6 +2136,7 @@ mod tests {
             ending: None,
             model_ran: true,
             diagnostics: Default::default(),
+            last_message: None,
             result,
             said: Default::default(),
         }
@@ -2267,18 +2438,145 @@ mod tests {
 
     /// The bridge's bus, and the state unit that writes threads.
     fn bus() -> (Bus, Arc<dyn Hub>) {
-        let contracts = std::path::PathBuf::from("../../contracts");
-        let p = kit::testing::player::Player::new(std::slice::from_ref(&contracts)).unwrap();
-        let state = p.connect(&p.identity("state"));
-        let bus = Bus {
-            hub: p.connect(&p.identity("bridge")),
-            contracts: Arc::new(Mutex::new(p.contracts)),
-            publications: Default::default(),
-            bound: Default::default(),
-            senders: Default::default(),
-            link: None,
+        Bus::test_with_state()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reassignment_uses_the_last_confirmed_writer_of_this_life() {
+        let (bus, state) = bus();
+        let host = bus.host().unwrap();
+        let name = "worker.impl.demo.12";
+        let cfg = SeatConfig {
+            name: name.into(),
+            role: "implementor".into(),
+            binding: json!({"number":2,"host":host,"model":"model-a"}),
+            text: String::new(),
         };
-        (bus, state)
+        state
+            .doc_create(
+                "doc.state.thread.demo.12",
+                json!({"repo":"demo","issue":12}),
+            )
+            .await
+            .unwrap();
+        let msg = note("note.assign", "coordinator", Some(12));
+        let body = json!({"host":"previous","binding":1,"can_write":true,
+            "forge_has":true,"end_head":H1});
+        let mut value = json!({"bindings":[{"number":1,"host":"previous"},cfg.binding],
+            "turns":[{"body":body},{"body":{"can_write":false,"host":host,"end_head":H3}}]});
+        for expected in [None, Some(H1), Some(H2)] {
+            value["turns"][0]["body"]["forge_has"] = json!(expected == Some(H1));
+            if expected == Some(H2) {
+                value["turns"][0]["owed"]["done"]["body"] = json!({"forge_has":true,"end_head":H2});
+            }
+            let order = Order {
+                cfg: &cfg,
+                value: &value,
+                control: None,
+                note: Some((&msg, 1)),
+                owing: None,
+                ready: None,
+                again: false,
+                rules: 1,
+                document: &Value::Null,
+            };
+            let job = order.job(&bus).await.unwrap().unwrap();
+            assert_eq!(job.request["target"]["repo"], "demo");
+            assert_eq!(job.request["target"]["resume_head"].as_str(), expected);
+            assert!(job.request.get("create").is_none());
+            let recovery = Order {
+                owing: Some(&value["turns"][0]),
+                ..order
+            };
+            let job = recovery.job(&bus).await.unwrap().unwrap();
+            assert!(job.request["target"].get("resume_head").is_none());
+        }
+        assert_eq!(resume_head(&value, "previous"), None);
+        value["bindings"][1]["again"] = json!(true);
+        assert_eq!(resume_head(&value, host), None);
+        value["bindings"][1]["again"] = json!(false);
+        value["turns"][0]["owed"] = json!({"committed":H2});
+        assert_eq!(resume_head(&value, host), None);
+        assert_eq!(resume_head(&json!({"turns":[]}), host), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_message_parts_resume_after_an_interrupted_write() {
+        use tokio::io::AsyncWriteExt;
+
+        for conflict in [false, true] {
+            let (bus, _, hub) = Bus::test_hub();
+            let name = "worker.impl.demo.12";
+            let seat = json!(seat::parts(name).unwrap());
+            let host = bus.host().unwrap();
+            let at = "20261218T000000Z";
+            let turn = json!({
+                "id":T1,"end_id":"t1-end","binding":1,"started_at":at,"notes":[],
+                "start":{"id":T1,"phase":"started","host":host,"seat":seat,
+                    "binding":1,"started_at":at,"notes":[],"family":"gpt","can_write":false}
+            });
+            let value = json!({"seat":seat,"repo":"demo","issue":12,
+                "bindings":[{"number":1,"host":host}],"turn":turn});
+            bus.hub
+                .doc_create(&seat::document(name), value)
+                .await
+                .unwrap();
+            let doc = Arc::new(tokio::sync::Mutex::new(Record::unknown(name)));
+            let prefix = "a".repeat(65_535);
+            let text = format!("{prefix}é\nsecond line\n");
+            let mut result = out(json!({
+                "record":{"id":T1,"seat":seat,"summary_truncated":true}
+            }));
+            let mut spool = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+            spool.write_all(text.as_bytes()).await.unwrap();
+            spool.flush().await.unwrap();
+            result.last_message = Some(tokio::sync::Mutex::new(spool));
+            result.outcome = "clean".into();
+            result
+                .diagnostics
+                .insert("summary".into(), json!("preview"));
+
+            let first = "doc.bridge.turn-message.t1-end.0";
+            let second = "doc.bridge.turn-message.t1-end.1";
+            let held = hub.gate(&format!("create:{second}"));
+            // Drop the finish future after the first durable write.
+            tokio::select! {
+                () = held.reached() => {}
+                done = finish(&bus, &doc, T1, &result, false) => {
+                    panic!("finished before the second part: {done:?}");
+                }
+            }
+            assert!(bus.hub.fetch("t1-end").await.unwrap().is_none());
+            assert!(bus.hub.doc_get(second).await.unwrap().is_none());
+            let before = bus.hub.doc_get(first).await.unwrap().unwrap();
+            assert_eq!(
+                before.value,
+                json!({"end":"t1-end","turn":T1,"part":0,"text":prefix})
+            );
+
+            let tail = if conflict {
+                "different"
+            } else {
+                "é\nsecond line\n"
+            };
+            let part = json!({"end":"t1-end","turn":T1,"part":1,"text":tail});
+            if conflict {
+                bus.hub.doc_create(second, part.clone()).await.unwrap();
+            }
+            assert!(finish(&bus, &doc, T1, &result, false).await.unwrap());
+            let end = bus.hub.fetch("t1-end").await.unwrap().unwrap();
+            assert_eq!(end.body["summary"], "preview");
+            assert_eq!(end.body["summary_truncated"], true);
+            if conflict {
+                assert!(end.body.get("last_message_parts").is_none());
+            } else {
+                assert_eq!(end.body["last_message_parts"], 2);
+            }
+            let after = bus.hub.doc_get(first).await.unwrap().unwrap();
+            assert_eq!(after.revision, before.revision);
+            assert_eq!(after.value, before.value);
+            assert_eq!(bus.hub.doc_get(second).await.unwrap().unwrap().value, part);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -2587,7 +2885,7 @@ mod tests {
             ready: None,
             again: false,
             rules: 1,
-            ways: &Value::Null,
+            document: &Value::Null,
         };
         let job = order.job(&bus).await.unwrap().unwrap();
         let expected = kit::About {
@@ -2598,28 +2896,34 @@ mod tests {
         };
         assert_eq!(job.turn["about"], json!(expected));
 
-        let mut clean = out(json!({}));
+        let mut clean = out(json!({"record":{"id":job.id,"seat":seat}}));
         clean.outcome = "clean".into();
+        clean
+            .diagnostics
+            .insert("summary".into(), json!("Review complete."));
         let end_body = end_body(&job.turn, &clean, bus.hub.clock().now()).unwrap();
         let end = row(&job.turn, end_body, true);
         assert_eq!(end["about"], json!(expected));
         assert_eq!(end["began"]["about"], json!(expected));
 
         let mut stored = value.clone();
-        stored["turns"] = json!([end]);
+        stored["turn"] = job.turn.clone();
         let rev = bus.hub.doc_create(&key, stored.clone()).await.unwrap();
-        let mut doc = Record {
+        let doc = Arc::new(tokio::sync::Mutex::new(Record {
             name: key,
             revision: Some(rev),
             value: stored,
             writing: None,
-        };
-        publish_ends(&bus, &mut doc).await.unwrap();
+        }));
+        assert!(finish(&bus, &doc, &job.id, &clean, false).await.unwrap());
         let started = bus.hub.fetch(&job.id).await.unwrap().unwrap();
         assert_eq!(started.env.about.as_ref(), Some(&expected));
         let end_id = job.turn["end_id"].as_str().unwrap();
         let ended = bus.hub.fetch(end_id).await.unwrap().unwrap();
         assert_eq!(ended.env.about.as_ref(), Some(&expected));
+        assert_eq!(ended.body["summary"], "Review complete.");
+        assert!(ended.body.get("summary_truncated").is_none());
+        assert!(ended.body.get("last_message_parts").is_none());
 
         // Idempotent replay accepts the same about and refuses a different PR.
         completion::publish_start(&bus, &job.turn).await.unwrap();
@@ -2628,7 +2932,7 @@ mod tests {
         assert!(completion::publish_start(&bus, &other).await.is_err());
 
         // Malformed stored about fails readable() before publication.
-        let mut bad = doc.value.clone();
+        let mut bad = doc.lock().await.value.clone();
         bad["turns"][0]["published"] = json!(false);
         bad["turns"][0]["about"] = json!({"pr":0});
         assert!(!readable(&bus, &bad));

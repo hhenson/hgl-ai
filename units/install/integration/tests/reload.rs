@@ -2,7 +2,9 @@
 //! taken away only once they are stopped (hgl-ai#4080).
 use super::*;
 use crate::managed::CUT;
+use futures::{FutureExt, channel::oneshot};
 use std::sync::{Arc, atomic::Ordering};
+use tokio::task::JoinHandle;
 
 #[path = "rights.rs"]
 mod rights_given;
@@ -127,21 +129,47 @@ impl Live {
 /// `state`'s health for the key in `file`, asked from a thread with a clock that stands still.
 /// `Plan` computes on the test's own thread, and it waits there for memory while other tests
 /// start processes (a fork holds the allocator's locks). Neither that time nor the pause of
-/// the runtime may end this request: only its reply does (hgl-ai#6721).
-async fn asked_beside(url: String, file: PathBuf) -> Result<hgl_ai_kit::Answer> {
+/// the runtime may end this request (hgl-ai#6721). Dropping the sender cancels it.
+fn asked_beside(
+    url: String,
+    file: PathBuf,
+    clock: Arc<ScriptedClock>,
+) -> (oneshot::Sender<()>, JoinHandle<Result<hgl_ai_kit::Answer>>) {
+    let (cancel, cancelled) = oneshot::channel();
     let ask = move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        runtime.block_on(async {
-            let clock = Arc::new(ScriptedClock::new(hgl_ai_kit::UtcClock.now()));
+        let request = async {
             let hub = NatsHub::connect_with(&url, &key_in(&file)?, clock.clone()).await?;
             let until = clock.now() + std::time::Duration::from_secs(60);
             let ask = Draft::new("req.state.health", serde_json::json!({}));
             Ok(hub.request(ask, until).await?)
+        };
+        runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = cancelled => anyhow::bail!("health request cancelled"),
+                answer = request => answer,
+            }
         })
     };
-    tokio::task::spawn_blocking(ask).await?
+    (cancel, tokio::task::spawn_blocking(ask))
+}
+
+/// Keep cancellation tied to this future and leave any unjoined reader with the caller.
+async fn serve_beside(
+    _cancel: oneshot::Sender<()>,
+    reader: &mut Option<JoinHandle<Result<hgl_ai_kit::Answer>>>,
+    serve: impl Future<Output = Result<()>>,
+) -> Result<hgl_ai_kit::Answer> {
+    let join = async {
+        let result = reader.as_mut().expect("reader has not been joined").await;
+        *reader = None;
+        result?
+    };
+    let (answer, ()) = tokio::try_join!(join, serve)?;
+    Ok(answer)
 }
 
 /// The next request of `asks`, which `state` answers after `meanwhile`.
@@ -179,8 +207,10 @@ async fn what_is_added_reaches_a_running_hub_and_every_connection_stays() -> Res
         live.run(Mode::Apply, &layout).await
     };
     let deploy = live.paths.root.join("credentials/deploy.cred");
-    let ask = asked_beside(live.manager.url(), deploy);
-    let (answer, ()) = tokio::try_join!(ask, served(&state, &mut asks, change))?;
+    let clock = Arc::new(ScriptedClock::new(hgl_ai_kit::UtcClock.now()));
+    let (cancel, reader) = asked_beside(live.manager.url(), deploy, clock);
+    let mut reader = Some(reader);
+    let answer = serve_beside(cancel, &mut reader, served(&state, &mut asks, change)).await?;
     assert!(matches!(answer, hgl_ai_kit::Answer::Reply(_)));
     live.untouched(1).await?;
     // The same connections have it, and the reader that waited goes on.
@@ -230,6 +260,77 @@ async fn what_is_added_reaches_a_running_hub_and_every_connection_stays() -> Res
     live.run(Mode::Verify, &layout).await?;
     live.run(Mode::Apply, &layout).await?;
     live.untouched(7).await?;
+    Ok(())
+}
+
+async fn check_reload_cancellation(
+    change: impl AsyncFnOnce(&Live) -> Result<()>,
+) -> Result<std::thread::Result<Result<hgl_ai_kit::Answer>>> {
+    let live = Live::start(less()?).await?;
+    let state = live.connect("state").await?;
+    let mut asks = state.requests("state").await?;
+    let deploy = live.paths.root.join("credentials/deploy.cred");
+    let clock = Arc::new(ScriptedClock::new(hgl_ai_kit::UtcClock.now()));
+    let (cancel, reader) = asked_beside(live.manager.url(), deploy, clock.clone());
+    let mut reader = Some(reader);
+    let failure = std::panic::AssertUnwindSafe(serve_beside(
+        cancel,
+        &mut reader,
+        served(&state, &mut asks, change(&live)),
+    ))
+    .catch_unwind()
+    .await;
+
+    let Some(mut reader) = reader else {
+        match failure {
+            Ok(result) => {
+                result?;
+                anyhow::bail!("health reader completed before cancellation could be checked");
+            }
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    };
+
+    // test-sleeps: exception: guard a hang if cancellation fails to wake the reader.
+    let joined = tokio::time::timeout(std::time::Duration::from_secs(60), &mut reader).await;
+    let result = match joined {
+        Ok(result) => result?,
+        Err(_) => {
+            // Expire the unanswered request independently before Tokio shuts down.
+            clock.set(clock.now() + std::time::Duration::from_secs(120));
+            reader.await??;
+            anyhow::bail!("dropping the serving future did not cancel the health request");
+        }
+    };
+    assert_eq!(result.unwrap_err().to_string(), "health request cancelled");
+    Ok(failure)
+}
+
+#[tokio::test]
+async fn a_reload_assertion_cancels_the_waiting_health_request() -> Result<()> {
+    let failure = check_reload_cancellation(async |live| {
+        assert!(live.manager.interrupt.get(), "reload assertion failed");
+        Ok(())
+    })
+    .await?;
+    let panic = failure.expect_err("the reload assertion should panic");
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"reload assertion failed")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reload_error_cancels_the_waiting_health_request() -> Result<()> {
+    let full = hub::contracts()?;
+    let failure = check_reload_cancellation(async |live| {
+        live.manager.interrupt.set(true);
+        live.run(Mode::Apply, &full).await
+    })
+    .await?;
+    let error = failure.expect("apply should return an error").unwrap_err();
+    assert_eq!(error.to_string(), "interrupted");
     Ok(())
 }
 

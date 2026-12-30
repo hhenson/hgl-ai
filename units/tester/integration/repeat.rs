@@ -22,6 +22,7 @@ mod replay;
 mod republished;
 mod requests;
 mod reserve;
+mod resources;
 mod scratch;
 mod sdk;
 mod stated;
@@ -285,6 +286,33 @@ fn hold_run(p: &Player, built: &Value) -> hgl_ai_kit::hub::memory::Gate {
     );
     p.hub.gate(&read).open();
     p.hub.gate(&read)
+}
+
+/// Hold the first read of the builder's record of `built` once a run is recorded that `is`
+/// holds for. The reads before that go on, however many there are. It counts from the call.
+fn hold_read_after<F: Fn(&Value) -> bool>(
+    p: &Player,
+    built: &Value,
+    is: F,
+) -> impl Future<Output = hgl_ai_kit::hub::memory::Gate> + use<F> {
+    let read = format!(
+        "get:doc.builder.build.{}",
+        built["body"]["id"].as_str().unwrap()
+    );
+    let (hub, h) = (p.hub.clone(), p.connect("tester"));
+    let mut gate = hub.gate(&read);
+    async move {
+        loop {
+            gate.reached().await;
+            let runs = crate::service::records(h.as_ref()).await.unwrap();
+            if runs.iter().any(&is) {
+                return gate;
+            }
+            let next = hub.gate(&read);
+            gate.open();
+            gate = next;
+        }
+    }
 }
 
 async fn deliver_build(p: &mut Player, service: &mut Running, built: &Value) {

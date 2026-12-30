@@ -1,10 +1,10 @@
 //! Commands read the public document and its archive. All edits go through
 //! req.rules.set with the caller's hub identity.
-use crate::{hold, store, view, ways};
+use crate::{flow, hold, store, view, waiver, ways};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, builder::NonEmptyStringValueParser};
 use hgl_ai_kit::{
-    Answer, Draft, Hub, Reply, State,
+    Answer, Draft, Hub, Reply, State, Time,
     command::{Done, NotReady, Usage},
 };
 use serde_json::{Value, json};
@@ -108,6 +108,8 @@ impl LogFilter {
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum Section {
     Ways,
+    Flow,
+    Waivers,
     Schedules,
     #[value(alias = "screen_rules")]
     Screen,
@@ -191,8 +193,29 @@ async fn load_revision(h: &dyn Hub, revision: Option<u64>) -> Result<(u64, Value
     Ok((revision, document))
 }
 
-fn show_section(section: Section, revision: u64, document: &Value) -> Result<Done> {
+fn show_section(section: Section, revision: u64, document: &Value, now: Time) -> Result<Done> {
     let (key, kept, text) = match section {
+        Section::Flow => {
+            let kept = document.get("flow").cloned().unwrap_or_else(|| json!([]));
+            let mut value = json!({"revision":revision,"flow":kept});
+            let warnings = flow::warnings(&value["flow"]);
+            if !warnings.is_empty() {
+                value["warnings"] = json!(warnings);
+            }
+            return output(value);
+        }
+        Section::Waivers => {
+            let kept = document
+                .get("waivers")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let mut value = json!({"revision":revision,"waivers":kept});
+            let warnings = waiver::warnings(&value["waivers"], now);
+            if !warnings.is_empty() {
+                value["warnings"] = json!(warnings);
+            }
+            return output(value);
+        }
         Section::Ways => {
             let kept = document.get("ways").cloned().unwrap_or_else(|| json!({}));
             let text = ways::lines(&kept);
@@ -265,10 +288,17 @@ pub async fn run(h: &dyn Hub, args: &[String], request: Option<&Value>) -> Resul
         Group::Hold(cmd) => return hold::run(h, cmd).await,
         Group::Rules(Cmd::Show { section, revision }) => {
             let (revision, document) = load_revision(h, revision).await?;
+            let now = h.clock().now();
             if let Some(section) = section {
-                return show_section(section, revision, &document);
+                return show_section(section, revision, &document, now);
             }
-            return output(json!({"revision":revision,"document":document}));
+            let mut value = json!({"revision":revision,"document":document});
+            let mut warnings = flow::warnings(&value["document"]["flow"]);
+            warnings.extend(waiver::warnings(&value["document"]["waivers"], now));
+            if !warnings.is_empty() {
+                value["warnings"] = json!(warnings);
+            }
+            return output(value);
         }
         Group::Rules(Cmd::Diff { from, to }) => {
             let (from_rev, from_doc) = load_revision(h, Some(from)).await?;

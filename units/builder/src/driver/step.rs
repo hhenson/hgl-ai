@@ -664,7 +664,10 @@ impl StepContext<'_> {
         #[cfg(target_os = "linux")]
         let parsed = {
             let mut parsed = parsed;
-            if ws.job.is_some()
+            // An unlaunched step has no guest diagnostics. Finishing a
+            // failed mount trial must not run a second trial.
+            if r.launched.is_some()
+                && ws.job.is_some()
                 && exec.kind() == "local"
                 && exec.platform() == crate::build::Platform::Linux
                 && let Ok(mounts) = crate::exec::mounts::Mounts::for_job(ws, exec)

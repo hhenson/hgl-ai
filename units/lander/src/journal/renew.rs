@@ -148,6 +148,26 @@ struct Known {
 /// By each head that came onto `main`, the merges that joined it.
 type Merges = BTreeMap<String, Vec<String>>;
 
+/// Give the ask the task that the mark says the landing was judged for. An event
+/// that states the landing has to be about the same. `false`: the mark names none.
+fn take_marked_task(land: &Land, ask: &mut LandAsk, event: Option<&Message>) -> Result<bool> {
+    let Some(task) = land.issue else {
+        return Ok(false);
+    };
+    ask.issue = Some(task).filter(|task| *task != land.pr);
+    ensure!(
+        event.is_none_or(|m| {
+            m.env.sender == "lander"
+                && m.env.kind == "evt.lander.landed"
+                && m.env.v == 1
+                && m.env.about == Some(ask.about())
+        }),
+        "conflicting event for the landing of #{}",
+        land.pr
+    );
+    Ok(true)
+}
+
 /// The lost attempt, which landed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Settled {
@@ -823,16 +843,52 @@ fn drop_rows(raw: &Value) -> Vec<(&str, &Value)> {
     named.filter(|(by, _)| hub::is_id(by)).collect()
 }
 
+/// A v5 mark names the task even when all linked issues and queue rows
+/// are gone. The event ID stands in for a lost request only in the plan.
+fn mark_ask(repo: &str, member: &attempt::Member) -> Result<LandAsk> {
+    let id = landed_id(repo, member.pr, &member.merge);
+    let about = json!({"pr":member.pr,"head":member.head,"issue":member.issue});
+    LandAsk::named(repo, &id, &about).context("invalid train member")
+}
+
+fn restore_judgement(member: &attempt::Member, body: &mut Value, existing: bool) -> Result<()> {
+    if let Some(audit) = member.audit()? {
+        if existing {
+            ensure!(
+                body["judged"] == audit,
+                "conflicting flow decision for #{}",
+                member.pr
+            );
+        } else {
+            body["judged"] = audit;
+        }
+    }
+    Ok(())
+}
+
 /// Reviews identify the subject but the mark has no request IDs. A
 /// published suffix is independent proof even after losing an acceptance.
 /// Its identity and bound are checked against the whole mark before use.
 fn saved_entry(
     original: &LandAsk,
+    member: &attempt::Member,
     pinned: Option<&str>,
     published: Option<&Value>,
     read: &Readable,
 ) -> Result<(LandAsk, Option<String>)> {
     let stated = published.and_then(|row| row["request"].as_str());
+    if member.issue.is_some() && pinned.is_none() {
+        ensure!(
+            stated.is_none_or(|id| id == original.request),
+            "conflicting saved train request for #{}",
+            member.pr
+        );
+        // A verified v5 decision binds the task independently of the
+        // optional request. Never put a synthetic ID into the suffix.
+        if stated.is_none() && !read.accepted.contains_key(&original.request) {
+            return Ok((mark_ask(&original.repo, member)?, None));
+        }
+    }
     let id = pinned.or(stated).unwrap_or(&original.request);
     let accepted = read.accepted.get(id);
     let proved = match accepted {
@@ -1428,6 +1484,7 @@ impl Sorter<'_> {
         kept.gates = last_of_each(rows(raw, "gates", sound, dropped), dropped);
         // Without its row a new head cannot stop a build that is not recorded yet.
         kept.sent = rows(raw, "sent", SentGate::is_sound, dropped);
+        kept.ahead = part(raw, "compile_ahead")?.unwrap_or_default();
         kept.train = rows(
             raw,
             "train",
@@ -1471,10 +1528,22 @@ impl Sorter<'_> {
             Ok(None) => {}
             Err(e) => dropped.push(format!("train_answers: {e:#}")),
         }
+        kept.train_refusals = part(raw, "train_refusals")
+            .unwrap_or_else(|e| {
+                dropped.push(format!("train_refusals: {e:#}. The count begins anew"));
+                None
+            })
+            .unwrap_or_default();
         kept.train_red = part(raw, "train_red").unwrap_or_else(|e| {
             dropped.push(format!("train_red: {e:#}. The count begins anew"));
             None
         });
+        kept.review_wait = part(raw, "review_wait")
+            .unwrap_or_else(|e| {
+                dropped.push(format!("review_wait: {e:#}"));
+                None
+            })
+            .unwrap_or_default();
         kept.train_wait = part(raw, "train_wait").unwrap_or_else(|e| {
             dropped.push(format!("train_wait: {e:#}"));
             None
@@ -1831,6 +1900,7 @@ impl Sorter<'_> {
         (primary, train): (&str, &attempt::Train),
     ) -> Result<Option<Landed>> {
         let (repo, r) = (self.repo, self.r);
+        train.check_repo(repo)?;
         let tip = &train.land.tip;
         let exact = attempt["nonce"] == train.nonce || attempt["staged"]["merge"] == *tip;
         let missed = asides.iter().any(|a| {
@@ -1913,20 +1983,18 @@ impl Sorter<'_> {
                     record.train.as_ref()?.aside.as_ref()?;
                     Some(ask.request.as_str())
                 });
-                entries.push(saved_entry(ask, pinned, row, read)?);
+                entries.push(saved_entry(ask, member, pinned, row, read)?);
                 continue;
             }
             let pr = member.pr;
-            let id = landed_id(repo, pr, &member.merge);
-            let mut ask = LandAsk::named(repo, &id, &json!({"pr":pr,"head":member.head}))
-                .context("invalid train member")?;
+            let mut ask = mark_ask(repo, member)?;
             let mut request = None;
             if let Some(row) = row {
                 ask.issue = row["issue"].as_u64();
                 request = row["request"].as_str().map(str::to_owned);
             } else if let Some(event) = &prior[i] {
                 ask.issue = event.env.about.as_ref().and_then(|a| a.issue);
-            } else {
+            } else if member.issue.is_none() {
                 // Never take the current queue's task or request. Even the
                 // same head may have returned in another task lifetime.
                 let bound = train.visit_bound()?;
@@ -1948,6 +2016,12 @@ impl Sorter<'_> {
                     .with_context(|| format!("unproved task for train member #{pr}"))?;
                 ask.issue = (task != pr).then_some(task);
             }
+            ensure!(
+                member
+                    .issue
+                    .is_none_or(|task| ask.issue == (task != pr).then_some(task)),
+                "different task for train member #{pr}"
+            );
             entries.push((ask, request));
         }
 
@@ -1963,6 +2037,11 @@ impl Sorter<'_> {
             let ws = &r.remotes.ws;
             let changed = carry::files(ws, base, merge, false).await?;
             let deployed = landed::changed(train, &changed)?;
+            let ungated = if train.needs_gate() {
+                None
+            } else {
+                Some(landed::deployable(ws, merge, &changed).await?)
+            };
             let (_, mut files) = carry::comparison(ws, base, &member.head).await?;
             files.extend(changed);
             pairs.extend(
@@ -1979,15 +2058,21 @@ impl Sorter<'_> {
             } else if let Some(m) = &prior[i] {
                 m.body.clone()
             } else {
-                let units = match &deployed {
-                    Some(units) => json!(units),
-                    None if merge == tip => {
+                let units = match (&deployed, &ungated) {
+                    (Some(units), _) => json!(units),
+                    (None, Some(names)) => json!(landed::ungated(ws, merge, pr, names).await?),
+                    (None, None) if merge == tip => {
                         json!(follow::touched(ws, r.file, repo, (&train.land.base, tip)).await?)
                     }
-                    None => json!([]),
+                    (None, None) => json!([]),
                 };
                 json!({"merge":moved,"units":units,"mark":"rules"})
             };
+            restore_judgement(member, &mut body, events.is_some() || prior[i].is_some())?;
+            if let Some(names) = &ungated {
+                let units: Vec<GateUnit> = serde_json::from_value(body["units"].clone())?;
+                landed::check_deployment(pr, names, &units)?;
+            }
             if let Some(units) = deployed {
                 ensure!(
                     body["units"] == json!(units),
@@ -2127,6 +2212,7 @@ impl Sorter<'_> {
             return Ok(None);
         }
         let repo = self.repo;
+        ensure!(land.is_of(repo), "wrong landing repository");
         let id = landed_id(repo, land.pr, &merge);
         let event = self.hub.fetch(&id).await?;
         let event = event.filter(|m| m.place.stream == hub::EVENTS);
@@ -2192,7 +2278,8 @@ impl Sorter<'_> {
             }
         };
         let mut ask = ask.context("the mark names no change")?;
-        if !stated {
+        let marked = take_marked_task(&land, &mut ask, event.as_ref())?;
+        if !marked && !stated {
             // The event is for good. So it has the task that Forge names now, and what was
             // saved only where that is not known.
             r.history.lock().await.configure(r.figures);
@@ -2279,6 +2366,154 @@ impl Sorter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_acceptance_leaves_only_the_proved_request_in_the_suffix() -> Result<()> {
+        let train = attempt::Train::read(fixture!(
+            "lander/landing-attempt.v5.examples/ok/train-tested-waiver"
+        ))?;
+        let member = &train.land.members[1];
+        let mut original = mark_ask("demo", member)?;
+        original.request = "land-14".into();
+        let read = Readable::default();
+        let entry = |row| saved_entry(&original, member, None, row, &read);
+        let (ask, id) = entry(None)?;
+        assert_eq!(ask.about(), original.about());
+        assert_eq!(id, None);
+        let suffix = json!({"request":"land-14"});
+        let conflict = json!({"request":"another"});
+        assert_eq!(entry(Some(&suffix))?.1.as_deref(), Some("land-14"));
+        assert!(entry(Some(&conflict)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_scoped_single_keeps_the_task_of_its_mark_beside_any_event() -> Result<()> {
+        let mark = fixture!("lander/landing-attempt.v6.examples/ok/rules");
+        let made = Attempt::of_message(&format!("lander mark\n\n{mark}\n"))?;
+        let mut land = made.land.unwrap();
+        let head = land.head.clone();
+        let event = |about: Value| {
+            let mut event = fixture!("lander/evt.lander.landed.v1.examples/ok/by-rules");
+            event["env"]["about"] = about;
+            Message::decode(&serde_json::to_vec(&event)?, Place::new("EVT", 1))
+                .map_err(anyhow::Error::msg)
+        };
+        let seven = event(json!({"repo":"demo","pr":12,"issue":7,"head":head}))?;
+        let own = event(json!({"repo":"demo","pr":12,"head":head}))?;
+        let mut bare = event(json!({"repo":"demo"}))?;
+        bare.env.about = None;
+        let others = [
+            event(json!({"repo":"demo","pr":12,"issue":99,"head":head}))?,
+            event(json!({"repo":"demo","pr":99,"head":head}))?,
+            event(json!({"repo":"other","pr":12,"head":head}))?,
+            event(json!({"repo":"demo","pr":12,"head":"7".repeat(40)}))?,
+            bare,
+        ];
+        // An ask for the same head that survived under another issue.
+        let about = json!({"pr":12,"head":head,"issue":99});
+        let left = LandAsk::named("demo", "land-12", &about).unwrap();
+        let take = |land: &Land, event: Option<&Message>| {
+            let mut ask = left.clone();
+            take_marked_task(land, &mut ask, event).map(|marked| (marked, ask.issue))
+        };
+        assert_eq!(take(&land, None)?, (true, Some(7)));
+        assert_eq!(take(&land, Some(&seven))?, (true, Some(7)));
+        assert!(take(&land, Some(&own)).is_err());
+        for other in &others {
+            assert!(take(&land, Some(other)).is_err(), "{other:?}");
+        }
+        // The pull request was its own task.
+        land.issue = Some(12);
+        assert_eq!(take(&land, None)?, (true, None));
+        assert_eq!(take(&land, Some(&own))?, (true, None));
+        assert!(take(&land, Some(&seven)).is_err());
+        for other in &others {
+            assert!(take(&land, Some(other)).is_err(), "{other:?}");
+        }
+        // A mark of before says nothing.
+        land.issue = None;
+        assert_eq!(take(&land, Some(&others[0]))?, (false, Some(99)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_flow_mark_can_name_the_pr_itself_despite_linked_issues() -> Result<()> {
+        let mut mark = fixture!("lander/landing-attempt.v5.examples/ok/units-gate");
+        mark["land"]["members"][0]["issue"] = json!(12);
+        let train = attempt::Train::read(mark)?;
+        let member = &train.land.members[0];
+        assert_eq!(member.issues, [7]);
+        let ask = mark_ask("demo", member)?;
+        assert_eq!(ask.task(), 12);
+        assert_eq!(ask.about().issue, None);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_from_a_flow_mark_replays_each_task_and_waiver_once() -> Result<()> {
+        let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = memory.connect("lander");
+        let mut train = attempt::Train::read(serde_json::from_str(include_str!(
+            "../../../../contracts/lander/landing-attempt.v5.examples/ok/train-tested-waiver.json"
+        ))?)?;
+        let evt = hub.stream_state("evt.forge.pr").await?;
+        for b in &mut train.land.evidence.hub {
+            if b.stream == "EVT" {
+                b.created = evt.created;
+                b.after = evt.last;
+            }
+        }
+        let mut entries = Vec::new();
+        for (i, (base, member)) in train.steps().enumerate() {
+            let ask = mark_ask("demo", member)?;
+            let mut body = json!({"units":[],"mark":"rules","merge":{"previous_main":base,
+                "merge_commit":member.merge,"resulting_main":train.land.tip}});
+            if i == 0 {
+                body["train_remaining"] =
+                    landed::remaining(&train, i, [(Some(13), None)].into_iter())?;
+            }
+            restore_judgement(member, &mut body, false)?;
+            entries.push(Settled {
+                ask,
+                merge: member.merge.clone(),
+                event: Some(body),
+            });
+        }
+        let plan = Plan {
+            queue: "q".into(),
+            landed: entries.pop(),
+            prefix: Some(entries),
+            lost: vec![],
+            fences: BTreeMap::new(),
+            ended: vec![],
+            listed: vec![],
+        };
+        let saved = json!(plan);
+        for _ in 0..2 {
+            let replay: Plan = serde_json::from_value(saved.clone())?;
+            replay.publish(&hub, "demo").await?;
+        }
+        assert_eq!(memory.stored().len(), 2);
+        for (m, task) in train.land.members.iter().zip([7, 13]) {
+            let id = landed_id("demo", m.pr, &m.merge);
+            let sent = hub.fetch(&id).await?.unwrap();
+            assert_eq!(sent.env.about.as_ref().unwrap().issue, Some(task));
+            let mut body = sent.body.clone();
+            restore_judgement(m, &mut body, true)?;
+            let exceptions = body["judged"]["exceptions"].as_array_mut().unwrap();
+            let waiver = exceptions.pop().unwrap();
+            assert_eq!(waiver["proof"], "tested");
+            assert_eq!(waiver["by"], "operator");
+            assert_eq!(waiver["until"], "20261230T120000Z");
+            assert_eq!(
+                waiver["reason"],
+                "Gate service is unavailable during restoration"
+            );
+            assert!(restore_judgement(m, &mut body, true).is_err());
+        }
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn renewal_keeps_a_train_of_one_through_publication_and_retry() -> Result<()> {

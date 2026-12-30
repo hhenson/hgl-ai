@@ -1,7 +1,7 @@
 # checks
 
 The repository's own rules, by tool (`design/v3/3-contracts.md`, **checks**). A command
-on the kit's command part: `hgl-ai checks change|contracts|units|literals|layers|health`. It
+on the kit's command part: `hgl-ai checks change|contracts|units|literals|layers|skills|health`. It
 builds no unit and runs in seconds. Its contracts are `contracts/checks/cmd.checks.*.v1`:
 a run reads a checkout (`--root DIR`, `--base REV`) or the trees that a request gives,
 and prints findings, each of which names the rule and the file; exit 0 passes, 3 is a
@@ -21,9 +21,10 @@ exit 2, and with `--request` the option is refused, as `--root` and `--base` are
 | --- | --- |
 | `change` | `one-area`, `unit-name`, `test-sleeps`, `test-time`, `release-workflow` (removal from the base) |
 | `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-in-use` |
-| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow` |
-| `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
+| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow`, `script` |
+| `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` and the repository's list in `ci/v3-literals.tsv` |
 | `layers` | `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`, `layer-cap`, `layer-near-cap` |
+| `skills` | `skill-head`, `skill-size`, `skill-links`, `skill-commands`, `skill-plain`, `skill-keeper`, `skill-mirror` |
 | `health` | `git`, `one-area`, `schemas` (`health.v1` diagnostics; `--json` or plain text) |
 
 `hgl-ai checks health [--json]` (and `hgl-ai-checks health [--json]`) reports local unit
@@ -113,6 +114,23 @@ is on the last line or, after `set -e`, alone on an earlier one. Neither the ste
 sets `env`, which can turn a lint off. Put anything else in a step of its own. `unit-toml`
 refuses such a unit with no platform.
 
+`lock-source` holds a lock file to the root `Cargo.lock` while git tracks one, which is
+v2's. Without it a lock takes any registry's package, a Git source is a finding, and
+`lock-lag` compares the locks of the kit and the units with each other.
+
+`script` refuses a Python, Ruby or Perl file outside `scratch-prototypes/`, a link to that
+directory, and its name in what the farm runs: `.github/`, `.forgejo/`, `.cargo/`, `ci/`,
+`golive/`, `packaging/`, `tooling/` and each `.sh`. There a link to a directory is refused too,
+and a link to a file is judged by that file's text. Links are followed inside the tree alone.
+
+`literals` reads the three v3 directories, where no literal is kept, and what v3 keeps beside
+them: the root's files, `.github/`, `ci/`, `design/`, `docs/`, `golive/`,
+`integration/`, `packaging/` and `tooling/`. What a file there keeps is a row of
+`ci/v3-literals.tsv`: the path, the literal and the reason. A row that nothing needs is
+advisory, one for a file that is not read is refused, and a list that git does not track
+counts for nothing. Test and example files are not read, but a `test-*` or `test_*` file in
+`ci/` is. In `.github/CODEOWNERS` each `@login` is an owner.
+
 `literals` takes the names of repositories in `units/release/release.toml`, the release list,
 and in no other file (hgl-ai#4348). Every other literal there is a finding.
 
@@ -121,9 +139,10 @@ schema can have known that field. That stays open, and the `oneOf` is `stricter`
 is a link under `contracts/`, or where a file without the schema suffix that a schema refers
 to gains a reference that leads to the changed schema.
 
-`one-area.tsv` lists paths that may change together across areas. A change under
-`recipes/` may include its pin tests and builder recipe examples. The `contracts`
-command still checks example compatibility. A change to `kit/Cargo.toml` or
+`one-area.tsv` lists paths that may change together across areas. The table is empty.
+Each tab-separated row requires a change to its first entry and permits only paths
+in that row. A trailing slash names a directory and all its contents.
+A change to `kit/Cargo.toml` or
 `kit/Cargo.lock` may refresh the locks of the units and of the tests in `integration/`: each
 is a regular file before and after, and
 nothing else changes. No other change crosses areas, also not one that adds this unit's
@@ -174,6 +193,34 @@ The builder host needs `tool:hgl-ai` on its `PATH` (the installed `cli` front wi
 variable is set for its own built-in steps only, not for other repositories). Passing
 `--root .` checks the checkout directly without needing `tool:git`; omit `--root` only
 when `"tool:git"` is also listed in `needs`.
+
+## Skills
+
+Run `hgl-ai checks skills` to check each `.agents/skills/NAME/SKILL.md` and any
+entries in `.claude/skills/`. It accepts `--root DIR`, repeatable `--rule RULE`,
+and a JSON request with a `tree` of file texts. In a request, a mirror entry's
+text is its symbolic link target.
+
+| Rule | Requirement |
+| --- | --- |
+| `skill-head` | YAML front matter with the folder's name and a description of at most 1,024 characters |
+| `skill-size` | At most 120 lines by default, including front matter |
+| `skill-links` | Local Markdown destinations and named scripts resolve in the tree |
+| `skill-commands` | Command groups come from the `commands` arrays of unit manifests |
+| `skill-plain` | Deployment hosts, addresses, home paths and accounts use the deployment-literals scanner and its protocol list |
+| `skill-keeper` | A Markdown heading named “Kept true by” |
+| `skill-mirror` | Each Claude entry is a symbolic link to the corresponding agent skill directory |
+
+Markdown destinations are relative to the skill unless they begin with `/`,
+which means the repository root. Bare script names can also resolve from the
+root. To change the line limit or provide command groups in a repository whose
+commands are defined elsewhere, put either or both keys in its root
+`skills.toml`.
+
+```toml
+max_lines = 120
+commands = ["checks", "build"]
+```
 
 ## Waits in tests
 
@@ -246,8 +293,8 @@ fixture. `ci/v3-gate.sh` runs the four commands, and `integration/gate.rs` prove
 gate (hgl-ai#2438) that each compatibility rule and the literals rule rejects its case
 and that a clean control passes.
 
-In gate and Ready builds, the checks unit's compile step runs the same four commands
-with its freshly built binary over the whole checkout before packing it. A candidate
+In gate and Ready builds, the checks unit's compile step runs those four commands
+and `checks skills` with its freshly built binary over the checkout before packing it. A candidate
 rule can therefore fail its own gate on a file already in another unit. The change
 and contract comparisons use the prepared base the builder supplies for the proof.
 

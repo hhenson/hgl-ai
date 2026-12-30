@@ -176,7 +176,7 @@ fn pends(row: &Value) -> bool {
     row["way"] == READY && row.get("outcome").is_none()
 }
 
-/// Why the Ready of an override does not go out.
+/// Why a Ready does not go out.
 #[derive(Debug)]
 pub(super) struct Unfit(String);
 
@@ -210,6 +210,14 @@ impl Made {
     /// override asks for. Roles learns the pull request from its notes alone, so one that
     /// it does not name is named here. None: the turn has no override.
     pub fn fit(seat: &Value, about: &mut About, body: &Value) -> Result<Option<Self>> {
+        let flow = seat["turn"].get("flow");
+        if body.get("rule") != flow {
+            let why = match flow {
+                Some(rule) => format!("Copy this turn's flow into Ready.rule exactly: {rule}"),
+                None => "Omit Ready.rule because this turn has no flow row".into(),
+            };
+            return Err(Unfit(why).into());
+        }
         let by = seat["turn"].get("override");
         if body.get("override") != by {
             return Err(Unfit("its Ready names another override than its turn".into()).into());
@@ -217,7 +225,11 @@ impl Made {
         let Some(request) = by.and_then(Value::as_str) else {
             return Ok(None);
         };
-        let row = row(seat, request).context("the override has no row")?;
+        let row = seat["turn"]
+            .get("waived")
+            .filter(|r| r["request"] == request)
+            .or_else(|| row(seat, request))
+            .context("the override has no row")?;
         let (head, pr) = (row["head"].as_str(), row["pr"].as_u64());
         about.pr = about.pr.or(pr);
         if about.head.as_deref() != head || about.pr != pr {
@@ -276,11 +288,20 @@ impl Made {
         }
     }
 
+    /// Another message under the same id is no evidence of publication.
+    async fn is_out(&self, bus: &Bus) -> Result<bool> {
+        match self.sent(bus).await {
+            Err(error) if error.is::<Unfit>() => Ok(false),
+            sent => sent,
+        }
+    }
+
     /// The pull request and its head are still what the operator read.
     pub async fn stands(&self, bus: &Bus) -> Result<()> {
         let repo = self.seat["repo"].as_str().context("no repository")?;
         let issue = self.seat["issue"].as_u64().context("no issue")?;
         let head = self.row["head"].as_str().context("no head")?;
+        check_grant(bus, &self.row).await?;
         match other_pull(bus, (repo, issue), head, self.row["pr"].as_u64()).await? {
             Some(why) => Err(Unfit(why).into()),
             None => Ok(()),
@@ -288,14 +309,18 @@ impl Made {
     }
 }
 
-/// Why the pull request and the head that an operator read are not the task's now.
-async fn other_pull(
-    bus: &Bus,
-    (repo, issue): (&str, u64),
-    head: &str,
-    named: Option<u64>,
-) -> Result<Option<String>> {
-    let task = format!("{repo}#{issue}");
+pub(super) async fn check_grant(bus: &Bus, row: &Value) -> Result<()> {
+    if let Some(id) = row["waiver"].as_str() {
+        let rules = bus.hub.doc_get(RULES).await?.context("missing rules")?;
+        let waiver = &rules.value["waivers"][id];
+        if waiver != &row["grant"] || !live(waiver, bus.hub.clock().now()) {
+            return Err(Unfit("the waiver is no longer in force".into()).into());
+        }
+    }
+    Ok(())
+}
+
+async fn open_pulls(bus: &Bus, repo: &str, issue: u64) -> Result<Vec<(u64, String)>> {
     let token = kit::hub::key_token(repo).map_err(anyhow::Error::msg)?;
     let mut open = Vec::new();
     for name in bus.hub.doc_keys(&format!("doc.state.pr.{token}.")).await? {
@@ -309,6 +334,18 @@ async fn other_pull(
             open.push((pr["number"].as_u64().context("no number")?, at));
         }
     }
+    Ok(open)
+}
+
+/// Why the pull request and the head that an operator read are not the task's now.
+async fn other_pull(
+    bus: &Bus,
+    (repo, issue): (&str, u64),
+    head: &str,
+    named: Option<u64>,
+) -> Result<Option<String>> {
+    let task = format!("{repo}#{issue}");
+    let open = open_pulls(bus, repo, issue).await?;
     Ok(match (named, open.first()) {
         (None, None) => None,
         (None, Some((n, at))) => Some(format!(
@@ -324,17 +361,139 @@ async fn other_pull(
     })
 }
 
-/// Decide the `ready` that started `turn`, in the write that ends it.
-pub(super) fn decide_ready(seat: &mut Value, turn: &Value, out: &TurnOut) {
-    let Some(request) = turn.get("override") else {
-        return;
+fn live(grant: &Value, now: Time) -> bool {
+    grant["until"]
+        .as_str()
+        .and_then(kit::clock::parse_stamp)
+        .is_some_and(|end| now < end)
+}
+
+/// A waiver can release only the one outstanding Ready build. The task's
+/// other waits, a manual override and a round end retain their priority.
+fn waived(seat: &Value, grants: &Value, now: Time) -> Option<Value> {
+    let grants = grants.as_object()?;
+    let worker = &seat["seat"];
+    if worker["kind"] != "worker"
+        || worker["role"] != "impl"
+        || over(seat)
+        || readies(seat).is_some()
+        || seat.get("turn").is_some()
+        || bindings::owing(seat, bindings::host(seat)?)
+            .next()
+            .is_some()
+    {
+        return None;
+    }
+    let mut waits = list(seat, "asks").iter().filter(|a| dispatch::waiting(a));
+    let ask = waits.next()?;
+    let repo = worker["repo"].as_str()?;
+    let issue = worker["issue"].as_u64()?;
+    let head = ask["head"].as_str()?;
+    if waits.next().is_some()
+        || ask["kind"] != "build"
+        || ask["purpose"] != "ready"
+        || ask.get("request").is_some()
+        || !kit::hub::is_head(head)
+        || ask["task"]["repo"] != repo
+        || ask["task"]["issue"] != issue
+    {
+        return None;
+    }
+    let ask_id = ask["id"].as_str()?;
+    let life = bindings::life(seat);
+    grants.iter().find_map(|(id, grant)| {
+        let set = &grant["set"];
+        if grant["proof"] != "tested-alone"
+            || grant["repo"] != repo
+            || grant["issue"] != issue
+            || grant["head"] != head
+            || !live(grant, now)
+            || set["by"].as_str()?.is_empty()
+            || set["reason"].as_str()?.is_empty()
+        {
+            return None;
+        }
+        let revision = set["rev"].as_u64()?;
+        let key = json!([repo, issue, life, ask_id, id, revision]);
+        let request = format!("waiver-{:x}", Sha256::digest(key.to_string()));
+        row(seat, &request).is_none().then(|| {
+            json!({
+                "request":request,"way":READY,"head":head,"life":life,
+                "ask":ask_id,"waiver":id,"grant":grant
+            })
+        })
+    })
+}
+
+pub(super) async fn waiver(bus: &Bus, seat: &Value, grants: &Value) -> Result<Option<Value>> {
+    let Some(mut row) = waived(seat, grants, bus.hub.clock().now()) else {
+        return Ok(None);
     };
-    let mut sent = list(&out.result, "messages").iter();
-    let made = out.ending.is_none() && sent.any(|m| m["kind"] == MADE);
+    let repo = seat["seat"]["repo"].as_str().context("no repository")?;
+    let issue = seat["seat"]["issue"].as_u64().context("no issue")?;
+    match open_pulls(bus, repo, issue).await?.as_slice() {
+        [] => {}
+        [(pr, head)] if row["head"] == head.as_str() => row["pr"] = json!(pr),
+        _ => return Ok(None),
+    }
+    Ok(Some(row))
+}
+
+/// Recheck the wait under the seat lock. The rules revision is fenced
+/// separately by work::begin.
+pub(super) fn still_waived(seat: &Value, row: &Value, now: Time) -> bool {
+    let Some(id) = row["waiver"].as_str() else {
+        return false;
+    };
+    let grants = json!({(id):row["grant"]});
+    waived(seat, &grants, now).is_some_and(|r| r["request"] == row["request"])
+}
+
+pub(super) fn expired(turn: &Value, now: Time) -> bool {
+    turn.get("waived")
+        .is_some_and(|row| !live(&row["grant"], now))
+}
+
+fn reported(out: &TurnOut) -> bool {
+    out.ending.is_none()
+        && list(&out.result, "messages")
+            .iter()
+            .any(|m| m["kind"] == MADE)
+}
+
+/// An interrupted turn can have published before its result was saved.
+/// Close any in-flight reservation before treating an absent event as final.
+pub(super) async fn recover_waiver(bus: &Bus, seat: &Value, out: &TurnOut) -> Result<bool> {
+    let turn = &seat["turn"];
+    let Some(row) = turn.get("waived").filter(|_| !reported(out)) else {
+        return Ok(false);
+    };
+    bound::close_ready_slot(bus, turn).await?;
+    Made::of(seat, row)?.is_out(bus).await
+}
+
+/// Decide the `ready` that started `turn`, in the write that ends it.
+pub(super) fn decide_ready(
+    seat: &mut Value,
+    turn: &Value,
+    out: &TurnOut,
+    recovered: bool,
+) -> Result<()> {
+    let Some(request) = turn.get("override") else {
+        return Ok(());
+    };
+    let made = recovered || reported(out);
+    if let Some(waived) = turn.get("waived") {
+        // Keep the wait until success so a refusal cannot lose its real reply.
+        push(seat, "overrides", waived.clone())?;
+        if made {
+            dispatch::retire(seat, |ask| ask["id"] == waived["ask"]);
+        }
+    }
     let rows = seat.get_mut("overrides").and_then(Value::as_array_mut);
     let own = |r: &&mut Value| r["request"] == *request;
     let Some(row) = rows.into_iter().flatten().find(own) else {
-        return;
+        return Ok(());
     };
     row["turn"] = turn["id"].clone();
     row["outcome"] = json!(if made { "done" } else { "refused" });
@@ -348,6 +507,7 @@ pub(super) fn decide_ready(seat: &mut Value, turn: &Value, out: &TurnOut) {
         let why = said.into_iter().flatten().find_map(Value::as_str);
         row["why"] = json!(why.unwrap_or(out.outcome.as_str()));
     }
+    Ok(())
 }
 
 /// Refuse each `ready` that waits in the document `seat`. False: none does.
@@ -466,8 +626,31 @@ pub(super) fn played(tree: PlayedTree) -> Arc<dyn Adaptor> {
 pub(super) fn tree(opts: &Options) -> Arc<dyn Adaptor> {
     match &opts.played_tree {
         Some(tree) => played(tree.clone()),
-        None => Arc::new(Program::new("hgl-ai".into(), vec!["tree".into()])),
+        None => Arc::new(Program::tree(opts)),
     }
+}
+
+/// Send a Tree request and validate the command's envelope. Each caller
+/// decides which diagnostics it can expose and checks the returned identity.
+pub(super) async fn tree_request(
+    bus: &Bus,
+    tree: &dyn Adaptor,
+    command: &str,
+    request: &Value,
+    failure: impl FnOnce(Fault) -> anyhow::Error,
+) -> Result<Said> {
+    let file = tempfile::NamedTempFile::new()?;
+    serde_json::to_writer(file.as_file(), request)?;
+    let path = file.path().to_str().context("no path for the request")?;
+    let said = tree
+        .ask(&[command, "--request", path, "--json"])
+        .await
+        .map_err(failure)?;
+    let record = json!({"args":["--request","request.json","--json"],"request":request,
+        "exit":said.exit,"result":said.result});
+    bus.check(&format!("cmd.tree.{command}.v1"), &record)
+        .with_context(|| format!("tree {command} gave an invalid answer"))?;
+    Ok(said)
 }
 
 pub(super) struct Ways {
@@ -1122,7 +1305,7 @@ impl Ways {
                     // has to be is the request's to say.
                     let asked = json!({"request":request,"head":head,"pr":ov.item.pr});
                     let made = Made::of(&json!({ "seat": worker }), &asked)?;
-                    if self.is_out(&made).await? {
+                    if made.is_out(&self.bus).await? {
                         return done(made.changed(&task, ov, &Value::Null));
                     }
                     return refused(format!(
@@ -1198,14 +1381,6 @@ impl Ways {
         Ok((record.value.clone(), writes))
     }
 
-    /// Whether the Ready is on the hub. Another message under its id is none.
-    async fn is_out(&self, made: &Made) -> Result<bool> {
-        match made.sent(&self.bus).await {
-            Err(error) if error.is::<Unfit>() => Ok(false),
-            sent => sent,
-        }
-    }
-
     /// What became of the `ready` whose row is `own` in the document `seat`.
     async fn made(
         &self,
@@ -1217,7 +1392,7 @@ impl Ways {
         let made = Made::of(seat, own)?;
         let decided = own.get("outcome").is_some();
         // A turn that was cut short after it sent the Ready ended as failed.
-        if own["outcome"] == "done" || (decided && self.is_out(&made).await?) {
+        if own["outcome"] == "done" || (decided && made.is_out(&self.bus).await?) {
             return done(made.changed(task, ov, &own["turn"]));
         }
         if decided {
@@ -1785,6 +1960,21 @@ mod tests {
             rules.doc_create(RULES, json!({})).await.unwrap().0
         }
 
+        async fn begin(&self, job: &mut Job, note: Option<&Message>, rules: u64) {
+            let begun = work::begin(
+                &self.ways[0].bus,
+                &self.document(),
+                job,
+                note,
+                rules,
+                None,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(begun, work::Begun::Started));
+        }
+
         /// Every reply was moved: no wait is left, and the handoff is as it was.
         async fn over(&self, handoff: &Value) {
             let doc = self.seat().await.value;
@@ -1979,6 +2169,53 @@ mod tests {
         wrote_one(&m, &first).await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_implementors_request_and_saved_turn_take_the_same_flow() {
+        let m = Moves::new(1).await;
+        m.bind(|_| {}).await;
+        let rules = m.rules().await;
+        let cfg = config(NAME, "implementor");
+        let value = m.seat().await.value;
+        let bus = &m.ways[0].bus;
+        let msg = &m.replies[0];
+        let document = json!({"flow":[
+            {"id":"other","when":{"repo":["other"]},"steps":{"ready":{"needs":[]}}}
+        ]});
+        let order = work::Order {
+            cfg: &cfg,
+            value: &value,
+            control: None,
+            note: Some((msg, 1)),
+            owing: None,
+            ready: None,
+            again: false,
+            rules,
+            document: &document,
+        };
+        let job = order.job(bus).await.unwrap().unwrap();
+        assert!(job.request.get("flow").is_none());
+        assert!(job.turn.get("flow").is_none());
+        assert!(job.request.get("override").is_none());
+        assert!(
+            waiver(bus, &value, &document["waivers"])
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let mut matching = document.clone();
+        matching["flow"][0]["when"]["repo"] = json!(["d*"]);
+        let order = work::Order {
+            document: &matching,
+            ..order
+        };
+        let mut job = order.job(bus).await.unwrap().unwrap();
+        let rule = json!({"id":"other","rev":0,"needs":[]});
+        assert_eq!(job.request["flow"], rule);
+        m.begin(&mut job, Some(msg), rules).await;
+        assert_eq!(m.seat().await.value["turn"]["flow"], rule);
+    }
+
     /// The stored handoff lists each wait that a move ended. A turn is told of those
     /// that the seat's document has as the turn starts.
     #[tokio::test(start_paused = true)]
@@ -1998,7 +2235,7 @@ mod tests {
             ready: None,
             again: false,
             rules,
-            ways: &Value::Null,
+            document: &Value::Null,
         };
         let bus = &m.ways[0].bus;
         let mut job = order.job(bus).await.unwrap().unwrap();
@@ -2102,7 +2339,7 @@ mod tests {
                 ready: None,
                 again: false,
                 rules,
-                ways: &Value::Null,
+                document: &Value::Null,
             };
             let mut job = order.job(bus).await.unwrap().unwrap();
             let begun = work::begin(bus, &doc, &mut job, Some(msg), rules, parent, &free).await;
@@ -2130,6 +2367,153 @@ mod tests {
     }
 
     const HEAD: &str = "1111111111111111111111111111111111111111";
+
+    fn grant(now: Time) -> Value {
+        json!({"repo":"demo","issue":12,"head":HEAD,"proof":"tested-alone",
+            "until":utc_stamp(now + chrono::Duration::minutes(1)),
+            "set":{"rev":7,"by":"operator","reason":"broken runner","at":utc_stamp(now)}})
+    }
+
+    fn waiting_build(seat: &mut Value) {
+        seat["asks"] = json!([{"id":"ask-0","turn":TURN,"ref":build_of(0),
+            "kind":"build","purpose":"ready","expected":"release","head":HEAD,
+            "task":{"repo":"demo","issue":12}}]);
+    }
+
+    #[test]
+    fn only_a_live_grant_for_this_wait_can_start_ready() {
+        let now = kit::clock::parse_stamp("20261230T000000Z").unwrap();
+        let mut seat = json!({"seat":seat::parts(NAME).unwrap(),
+            "bindings":[{"number":1,"host":"host-0"}]});
+        waiting_build(&mut seat);
+        assert!(waived(&seat, &Value::Null, now).is_none());
+        let grants = json!({"restore":grant(now)});
+        let row = waived(&seat, &grants, now).unwrap();
+        assert!(still_waived(&seat, &row, now));
+        for field in ["repo", "issue", "head", "proof", "until"] {
+            let mut wrong = grants.clone();
+            wrong["restore"][field] = match field {
+                "repo" => json!("other"),
+                "issue" => json!(13),
+                "head" => json!("2".repeat(40)),
+                "proof" => json!("tested"),
+                _ => json!(utc_stamp(now)),
+            };
+            assert!(waived(&seat, &wrong, now).is_none(), "{field}");
+        }
+        assert!(!still_waived(
+            &seat,
+            &row,
+            now + chrono::Duration::minutes(2)
+        ));
+        seat["asks"][0]["purpose"] = json!("iterate");
+        assert!(!still_waived(&seat, &row, now));
+        waiting_build(&mut seat);
+        seat["asks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"kind":"test","id":"another"}));
+        assert!(!still_waived(&seat, &row, now));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiver_starts_one_recorded_override_and_only_success_retires_the_wait() {
+        let m = Moves::new(1).await;
+        m.bind(waiting_build).await;
+        let bus = &m.ways[0].bus;
+        let value = m.seat().await.value;
+        let state = m.hub.connect("state");
+        state
+            .doc_create(
+                "doc.state.task.demo.12",
+                json!({"repo":"demo","issue":12,
+            "labels":["complexity:complex","risk:low","urgent"]}),
+            )
+            .await
+            .unwrap();
+        let document = json!({"waivers":{"restore":grant(bus.hub.clock().now())},
+            "flow":[{"id":"urgent","when":{"class":["complex"],"risk":["low"],
+            "labels":["urg*"]},"steps":{"ready":{"needs":["tested-alone"]}}}]});
+        let writer = m.hub.connect("rules");
+        let at = writer.doc_create(RULES, document.clone()).await.unwrap();
+        let ready = waiver(bus, &value, &document["waivers"])
+            .await
+            .unwrap()
+            .unwrap();
+        let cfg = config(NAME, "implementor");
+        let order = work::Order {
+            cfg: &cfg,
+            value: &value,
+            control: None,
+            note: None,
+            owing: None,
+            ready: Some(&ready),
+            again: false,
+            rules: at.0,
+            document: &document,
+        };
+        let mut job = order.job(bus).await.unwrap().unwrap();
+        assert_eq!(job.request["flow"]["id"], "urgent");
+        assert_eq!(job.request["override"]["head"], HEAD);
+        assert!(job.request.get("notes").is_none());
+        m.begin(&mut job, None, at.0).await;
+        let doc = m.seat().await;
+        let mut saved = doc.value;
+        let turn = saved["turn"].clone();
+        let body = json!({"text":"Ready","override":turn["override"],"rule":turn["flow"]});
+        let made = Made::fit(&saved, &mut about(None, HEAD), &body)
+            .unwrap()
+            .unwrap();
+        made.stands(bus).await.unwrap();
+        // Ready reached the hub but its turn never returned a result.
+        let mut interrupted = saved.clone();
+        interrupted["turn"]["prepared"] =
+            json!({"writes":false,"session":"none","start_head":HEAD});
+        interrupted["turn"]["start"]["start_head"] = json!(HEAD);
+        interrupted["turn"]["round"] = json!(false);
+        completion::publish_start(bus, &interrupted["turn"])
+            .await
+            .unwrap();
+        let tail = bus.hub.events_tail().await.unwrap().seq;
+        interrupted["turn"]["ready_tail"] = json!(tail);
+        bus.hub
+            .doc_update(&seat::document(NAME), interrupted, doc.revision)
+            .await
+            .unwrap();
+        let event = Draft::new(MADE, body)
+            .id(&made.id)
+            .from_parts(seat::parts(NAME).unwrap(), "implementor")
+            .about(about(None, HEAD))
+            .expected_events_tail(tail);
+        bus.hub.publish(event).await.unwrap();
+        writer.doc_update(RULES, json!({}), at).await.unwrap();
+        assert!(made.stands(bus).await.is_err());
+        work::recover(bus, &m.document(), &json!({})).await.unwrap();
+        let recovered = m.seat().await.value;
+        assert_eq!(recovered["asks"], json!([]));
+        assert_eq!(recovered["overrides"][0]["outcome"], "done");
+        assert_eq!(recovered["turns"][0]["body"]["ending"]["kind"], "restart");
+
+        // Compare the two ordinary decisions from the same admitted turn.
+        saved.as_object_mut().unwrap().remove("turn");
+        let mut refused = saved.clone();
+        let mut out = TurnOut::failed("restart");
+        decide_ready(&mut refused, &turn, &out, false).unwrap();
+        assert_eq!(refused["asks"], value["asks"]);
+        assert!(waived(&refused, &document["waivers"], bus.hub.clock().now()).is_none());
+        out.ending = None;
+        out.result = json!({"messages":[{"kind":MADE}]});
+        decide_ready(&mut saved, &turn, &out, false).unwrap();
+        assert_eq!(saved["asks"], json!([]));
+        let record = &saved["overrides"][0];
+        assert_eq!(record["outcome"], "done");
+        assert_eq!(
+            record["grant"]["set"],
+            document["waivers"]["restore"]["set"]
+        );
+        assert_eq!(record["turn"], turn["id"]);
+        assert_eq!(recovered["overrides"], saved["overrides"]);
+    }
 
     /// The implementor's document while the turn of the override `r1` runs.
     fn asked(pr: Option<u64>) -> Value {

@@ -145,13 +145,15 @@ fn author(row: &Row, c: &Candidate, pool: &Pool<'_>) -> Result<Author, String> {
 }
 
 /// Bind an implementor for the pin update, by the rules that start any task.
-/// Its open PR is the work being admitted, so it takes no second place there.
+/// Its slot and any open PR are the work being admitted.
 async fn take_over(
     (hub, reading): (&dyn Hub, &Reading),
     row: &Row,
-    c: &Candidate,
+    (head, pr, class): (&str, u64, Complexity),
     pool: &Pool<'_>,
-) -> Result<Result<crate::Recommendation, crate::Refusal>> {
+    fault: &str,
+    tuning: &Tuning,
+) -> Result<Intent> {
     let task = &row.task;
     let worker = task.worker("impl");
     let mut snapshot = pool.snapshot.clone();
@@ -164,14 +166,28 @@ async fn take_over(
     reading.slots(hub, &mut snapshot).await?;
     reading.restore(hub, task, &mut snapshot, None).await?;
     if let Some(open) = snapshot.pulls.get_mut(&task.repo) {
-        open.remove(&c.pr);
+        open.remove(&pr);
     }
     snapshot.slots.remove(task);
     let pool = Pool {
         snapshot: &snapshot,
         ..*pool
     };
-    Ok(pool.recommend(&worker, c.class.complexity, Request::Bind, None))
+    Ok(match pool.recommend(&worker, class, Request::Bind, None) {
+        Ok(pick) => {
+            let reason = format!("{fault} on a pin update: {}", pick.reason);
+            let mut intent = Intent::at_head(head, pr, "sendback", Some(worker.seat()), reason);
+            intent.reviewer = Some((worker, pick.binding));
+            intent
+        }
+        Err(e) => {
+            let reason = format!("{fault} on a pin update: no implementor yet: {e}");
+            let reason = single_line(&reason, tuning.escalation_bytes);
+            let mut intent = Intent::at_head(head, pr, "park", None, reason);
+            intent.waits = e.wait();
+            intent
+        }
+    })
 }
 
 fn bound(order: Option<&Order>) -> Option<&(Worker, Binding)> {
@@ -462,22 +478,17 @@ pub(super) async fn correct(
             let reason = format!("{place}{what}; {} stays bound", seat.written());
             Intent::new(c, "sendback", Some(seat), reason)
         }
-        Ok(Author::Pin) => match take_over(by, row, c, pool).await? {
-            Ok(pick) => {
-                let worker = row.task.worker("impl");
-                let reason = format!("{place}{what} on a pin update: {}", pick.reason);
-                let mut intent = Intent::new(c, "sendback", Some(worker.seat()), reason);
-                intent.reviewer = Some((worker, pick.binding));
-                intent
-            }
-            Err(e) => {
-                let reason = format!("{place}{what} on a pin update: no implementor yet: {e}");
-                let reason = single_line(&reason, tuning.escalation_bytes);
-                let mut intent = Intent::new(c, "park", None, reason);
-                intent.waits = e.wait();
-                intent
-            }
-        },
+        Ok(Author::Pin) => {
+            take_over(
+                by,
+                row,
+                (&c.head, c.pr, c.class.complexity),
+                pool,
+                &format!("{place}{what}"),
+                tuning,
+            )
+            .await?
+        }
     };
     intent.rule = Some((*rule).into());
     if intent.action == "sendback" {
@@ -535,14 +546,17 @@ impl Row {
     /// whichever came first here. The first Ready of a visit only says that the
     /// change can go on.
     fn elsewhere(&self, gates: &[&Refusal], ready: At) -> bool {
+        let newest = gates.iter().map(|r| r.at()).reduce(At::or_newer);
+        if !newest.is_some_and(|at| ready.newer(&at)) {
+            return false;
+        }
         let Some(now) = self.review.visit() else {
             return false;
         };
         let order = self.routing.sendback.as_ref().filter(|o| self.visits(o));
         let mut before = [self.routing.rests_on(&now), order.map(Order::visit)].into_iter();
-        let again = before.any(|at| at.is_some_and(|at| ready.newer(&at)));
-        let newest = gates.iter().map(|r| r.at()).reduce(At::or_newer);
-        again && newest.is_some_and(|at| ready.newer(&at))
+        before.any(|at| at.is_some_and(|at| ready.newer(&at)))
+            || self.review.repeated_ready(&now.head, ready)
     }
 
     /// The same of the failed gates in force, also where `main` has moved on.
@@ -677,14 +691,13 @@ impl Row {
     pub(super) fn or_told(
         &self,
         want: Option<Intent>,
-        c: &Candidate,
         rules: &Rules,
         at: Revision,
         tuning: &Tuning,
     ) -> Option<Intent> {
         let want = want?;
         let refused = self.routing.unbound.as_ref();
-        let told = refused.and_then(|old| old.instead(&want, c, rules, at, tuning));
+        let told = refused.and_then(|old| old.instead(&want, rules, at, tuning));
         Some(told.unwrap_or(want))
     }
 
@@ -700,6 +713,11 @@ impl Row {
 
     /// A decision applies to one visit of one head.
     pub(super) fn visits(&self, order: &Order) -> bool {
+        if order.intent.rule.as_deref() == Some(pin::RULE) {
+            return self
+                .pin_block()
+                .is_some_and(|p| p.at.is(&order.visit()) && p.head == order.intent.head);
+        }
         !self.work.ended
             && self.review.visit().is_some_and(|now| {
                 now.holds(order.visit())
@@ -741,7 +759,6 @@ impl Unbound {
     pub(super) fn instead(
         &self,
         want: &Intent,
-        c: &Candidate,
         rules: &Rules,
         at: Revision,
         tuning: &Tuning,
@@ -754,7 +771,13 @@ impl Unbound {
             "{place}no implementor took over the pin update: {}",
             self.reason
         );
-        let mut told = Intent::escalate(c, rules, why.into(), tuning.escalation_bytes);
+        let mut told = Intent::alert_at(
+            &want.head,
+            want.pr,
+            rules,
+            why.into(),
+            tuning.escalation_bytes,
+        );
         told.rule = want.rule.clone();
         Some(told)
     }
@@ -779,14 +802,14 @@ impl Order {
 }
 
 impl Handling<'_> {
-    /// Send back a Ready that the forge cannot confirm, since its head does not
-    /// merge. Gives also the places that the pick went by, and what usage holds
+    /// Send back a pushed pin blocked before Ready or a Ready whose head
+    /// does not merge. Also return the places used and what usage holds
     /// back while nobody can be picked.
     pub(super) async fn unstick(
         &self,
         hub: &dyn Hub,
         j: &mut Journal,
-        c: &Candidate,
+        c: Option<&Candidate>,
         (rules, at): (&Rules, Revision),
         entry: (Option<(At, &str)>, Option<&str>),
     ) -> Result<(Option<Intent>, Snapshot, BTreeSet<Offered>)> {
@@ -813,9 +836,44 @@ impl Handling<'_> {
             now: hub.clock().now(),
         };
         let tuning = self.tuning.get();
-        let none = Raised::default();
-        let want = correct((hub, &self.reading), &j.row, c, &pool, none, entry, &tuning).await?;
-        let want = j.row.or_told(want, c, rules, at, &tuning);
+        let by = (hub, &self.reading);
+        let want = if let Some(pin) = j.row.pin_block() {
+            let worker = task.worker("impl");
+            let fault = "Ready blocked after push";
+            // PR numbers start at one. Zero stays private to the order and
+            // is omitted from both envelopes until there is a PR.
+            let pr = j.row.review.open_pull().unwrap_or_default();
+            let mut intent = if snapshot
+                .workers
+                .get(&worker)
+                .is_some_and(|h| !h.cleared && h.current.is_some())
+            {
+                Intent::at_head(&pin.head, pr, "sendback", Some(worker.seat()), fault.into())
+            } else if let Some(class) = j.row.work.class {
+                take_over(by, &j.row, (&pin.head, pr, class), &pool, fault, &tuning).await?
+            } else {
+                Intent::at_head(
+                    &pin.head,
+                    pr,
+                    "park",
+                    None,
+                    "pin correction waits for task labels".into(),
+                )
+            };
+            intent.rule = Some(pin::RULE.into());
+            if intent.action == "sendback" {
+                intent.branch = Some(pin.branch.clone());
+                intent.text = Some(format!(
+                    "[coord] Inspect the pushed merge and submit Ready for {}#{} at {}.\n\n{}",
+                    task.repo, task.issue, pin.head, pin.text
+                ));
+            }
+            Some(intent)
+        } else {
+            let c = c.context("missing conflicting candidate")?;
+            correct(by, &j.row, c, &pool, Raised::default(), entry, &tuning).await?
+        };
+        let want = j.row.or_told(want, rules, at, &tuning);
         // By the same readings as the pick, so that none falls between them.
         let spent = match &want {
             Some(i) if i.waits.is_some() => rules.spent(&usage, &signed_out, pool.now),
@@ -865,6 +923,7 @@ impl Handling<'_> {
         let pr = about.and_then(|a| a.pr);
         let Some(order) = row.routing.sendback.as_ref().filter(|o| {
             o.intent.action == "sendback"
+                && o.intent.rule.as_deref() != Some(pin::RULE)
                 && row.visits(o)
                 && !row.withdrawn(&o.intent)
                 && head == Some(&o.intent.head)

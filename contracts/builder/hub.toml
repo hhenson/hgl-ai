@@ -36,3 +36,11 @@ note = "a build's artifacts, fetched by build (the tester, deploy and release ca
 [[request]]
 name = "req.builder.cancel"
 senders = ["lander"]
+
+[[request]]
+name = "req.builder.release-pack"
+senders = ["lander"]
+
+[[request]]
+name = "req.builder.gate"
+senders = ["lander"]

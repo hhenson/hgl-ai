@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use crate::build::{
-    AdmissionWait, BuildStatus, SlotUse, StepSelection, StepStatus, Summary, TriggerSkip,
+    AdmissionWait, BuildStatus, LeftFor, SlotUse, StepSelection, StepStatus, Summary, TriggerSkip,
 };
 
 /// Errors and failing tests shown in the text and kept on the hub.
@@ -39,7 +39,8 @@ fn size(bytes: u64) -> String {
     crate::cap::format_size(bytes)
 }
 
-fn cut(s: &str, width: usize) -> String {
+/// One line of at most `width` bytes: newlines become ` | `.
+pub(crate) fn cut(s: &str, width: usize) -> String {
     let flat: String = s
         .lines()
         .map(str::trim)
@@ -324,7 +325,9 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
             }
             let _ = write!(line, " in {})", ms(first.wall_ms));
         }
-        if let Some(skip) = st.trigger_skip {
+        if st.left_for == Some(LeftFor::Train) {
+            line.push_str(" (left for the train)");
+        } else if let Some(skip) = st.trigger_skip {
             let _ = write!(line, " ({})", skip.reason());
         } else if let Some(selection) = st.selection {
             let _ = write!(line, " ({})", selection.reason());
@@ -444,7 +447,7 @@ const RESOURCE_COLUMNS: [(&str, bool); 9] = [
     ("STATUS", false),
 ];
 
-const WAITS_COLUMNS: [(&str, bool); 2] = [("WAIT", false), ("DURATION", false)];
+const WAITS_COLUMNS: [(&str, bool); 2] = [("WAIT", false), ("VALUE", false)];
 
 /// One group's summary row for the human-readable `build speed` table.
 #[derive(Debug, Clone, PartialEq)]
@@ -868,6 +871,45 @@ fn status_meta(out: &mut String, row: &Value, raw_status: Option<&str>) {
     if !details.is_empty() {
         let _ = writeln!(out, "details:  {}", details.join(", "));
     }
+    if row["proof"] == "compiled" {
+        out.push_str("proof:    compiled (no tests run)\n");
+    }
+    if let Some(stack) = row["compile_only"]["keep"]["stack"].as_str() {
+        let until = opt_str(&row["compile_only"]["keep"], "until").unwrap_or("-");
+        let size = row["pack_bytes"].as_u64().map_or_else(
+            || {
+                if matches!(row["status"].as_str(), Some("queued" | "running"))
+                    && row["reservation_ended"].is_null()
+                {
+                    "pending".to_owned()
+                } else {
+                    "not reserved".to_owned()
+                }
+            },
+            |n| format!("{n} bytes"),
+        );
+        let _ = writeln!(
+            out,
+            "pack:     stack generation {} until {} ({size})",
+            clean(stack, 160),
+            clean(until, 32)
+        );
+        if let Some(reason) = row["reservation_ended"]["reason"].as_str() {
+            let _ = writeln!(out, "ended:    {}", clean(reason, 32));
+        }
+    }
+    if let Some(run) = row["gate"]["run"].as_str() {
+        let request = &row["gate"]["request"];
+        let env = &request["env"];
+        let _ = writeln!(
+            out,
+            "gate:     run {} asked by {} ({})",
+            clean(run, 64),
+            clean(env["sender"].as_str().unwrap_or("-"), 80),
+            clean(env["id"].as_str().unwrap_or("-"), 160)
+        );
+        let _ = writeln!(out, "scope:    {} {}", env["about"], request["body"]);
+    }
     if let Some(reused) = row.get("reused").and_then(Value::as_object) {
         let how = reused
             .get("how")
@@ -1096,7 +1138,9 @@ fn status_step_line(
         }
         out.push(')');
     }
-    if let Some(skip) = st.get("trigger_skip") {
+    if st.get("left_for").and_then(Value::as_str) == Some("train") {
+        out.push_str("  (left for the train)");
+    } else if let Some(skip) = st.get("trigger_skip") {
         let why = serde_json::from_value::<TriggerSkip>(skip.clone())
             .map(|s| s.reason().to_owned())
             .ok()
@@ -1242,6 +1286,22 @@ fn status_warnings(out: &mut String, row: &Value) {
 }
 
 fn status_extras(out: &mut String, row: &Value) {
+    for resource in row
+        .get("resources")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let field = |key| clean(opt_str(resource, key).unwrap_or_default(), 64);
+        let _ = writeln!(
+            out,
+            "resource {}/{} {} {}",
+            field("name"),
+            field("mode"),
+            field("status"),
+            field("key")
+        );
+    }
     if let Some(why) = opt_str(row, "cxx_cache_unsaved") {
         let _ = writeln!(out, "C++ cache not saved: {}", clean(why, 240));
     }
@@ -1335,9 +1395,18 @@ pub fn waits(host: &str, doc: &Value) -> String {
     if let Some(enabled) = in_force.get("ready_placement").and_then(Value::as_bool) {
         let _ = writeln!(out, "ready_placement = {enabled}");
     }
+    if let Some(modes) = in_force.get("ready_mode").and_then(Value::as_object) {
+        let mut repos: Vec<_> = modes.keys().collect();
+        repos.sort_unstable();
+        for repo in repos {
+            if let Some(mode) = modes[repo].as_str() {
+                let _ = writeln!(out, "ready_mode.{} = {}", clean(repo, 100), clean(mode, 16));
+            }
+        }
+    }
     let mut entries: Vec<_> = in_force
         .iter()
-        .filter(|(k, _)| k.as_str() != "ready_placement")
+        .filter(|(k, _)| !matches!(k.as_str(), "ready_placement" | "ready_mode"))
         .collect();
     entries.sort_by_key(|(k, _)| k.as_str());
     let cells: Vec<[String; 2]> = entries
@@ -1351,13 +1420,36 @@ pub fn waits(host: &str, doc: &Value) -> String {
             [key, wait_duration_cell(v)]
         })
         .collect();
-    out.push_str(&format_table(&WAITS_COLUMNS, &cells));
+    if !cells.is_empty() {
+        out.push_str(&format_table(&WAITS_COLUMNS, &cells));
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
     use crate::build::{BuildStatus, Summary};
+
+    #[test]
+    fn a_step_left_for_the_train_is_named_in_both_texts() {
+        let row = serde_json::json!({
+            "v": 1, "id": "20261221-124032-5d415f", "repo": "demo", "host": "lab1",
+            "platform": "linux", "executor": "local", "status": "pass",
+            "started_at": "20261221T124201Z", "log_dir": "",
+            "steps": [{
+                "name": "test-slow", "status": "skipped",
+                "trigger_skip": "trigger-mismatch", "left_for": "train"
+            }]
+        });
+        let summary: Summary = serde_json::from_value(row.clone()).unwrap();
+        for text in [super::render(&summary), super::status(&row)] {
+            let step = text
+                .lines()
+                .find(|line| line.contains("test-slow"))
+                .unwrap();
+            assert!(step.ends_with("(left for the train)"), "{step}");
+        }
+    }
 
     #[test]
     fn a_running_build_names_what_holds_its_next_step() {
@@ -1875,29 +1967,36 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
         let want = "\
 waits on host-a (owner 1734540000000000000)
 ready_placement = false
-WAIT            DURATION
-absent_for      45m
-alive_every     30s
-alive_for       2m
-artifact_copy   1m
-artifact_retry  5s
-build_limit     0s
-cap_grace       25s
-claim_late      1h
-claim_look      2m
-fault_known     7d
-fetch_main      10m
-kept_retry      30s
-look_retry      30s
-owner_retry     30s
-ready_ask       30s
-remote_grace    10s
-reply_kept      30s
-reread          30s
-result_retry    15s
-rules_retry     30s
-standby_return  2s
-step_output     5s
+WAIT               VALUE
+absent_for         45m
+alive_every        30s
+alive_for          2m
+artifact_cache     16
+artifact_copy      1m
+artifact_retry     5s
+build_limit        0s
+cap_grace          25s
+claim_late         1h
+claim_look         2m
+fault_known        7d
+fetch_main         10m
+keep_limit         1d
+keep_sweep         1m
+kept_bytes         68719476736
+kept_retry         30s
+look_retry         30s
+owner_retry        30s
+ready_ask          30s
+remote_grace       10s
+reply_kept         30s
+reply_refusals     5
+reply_sweep_floor  1000
+reread             30s
+result_retry       15s
+rules_retry        30s
+standby_return     2s
+step_output        5s
+transfer_idle      5m
 ";
         assert_eq!(super::waits("host-a", &doc), want);
 
@@ -1913,12 +2012,27 @@ step_output     5s
         let want = "\
 waits on host-b (owner 7)
 refused: waits.kept_retry is not from 1s to 3600s
-WAIT           DURATION
+WAIT           VALUE
 artifact_copy  0s
 fetch_main     1h
 kept_retry     90s
 ";
         assert_eq!(super::waits("host-b", &refused), want);
+    }
+
+    #[test]
+    fn ready_modes_render_by_repository_outside_wait_durations() {
+        let repo = "long-repository-name-".repeat(4);
+        let mut doc = serde_json::json!({"in_force":{"ready_mode":{"demo":"head"}}});
+        doc["in_force"]["ready_mode"][&repo] = "merged".into();
+        let modes =
+            format!("waits on host-a\nready_mode.demo = head\nready_mode.{repo} = merged\n");
+        assert_eq!(super::waits("host-a", &doc), modes);
+        doc["in_force"]["reread"] = "30s".into();
+        let out = super::waits("host-a", &doc);
+        let table = out.strip_prefix(&modes).unwrap();
+        assert!(table.starts_with("WAIT") && table.contains("reread"));
+        assert!(!table.contains("ready_mode"));
     }
 
     #[test]

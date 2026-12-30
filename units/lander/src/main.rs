@@ -1,7 +1,9 @@
-//! The landing service (`serve`), and the land pending and override commands.
+//! The landing service (`serve`), and the land pending, status and override commands.
 use anyhow::{Result, bail};
 use hgl_ai_kit::{Draft, Hub, UtcClock, command, hub, hub::nats::NatsHub, settings};
 use hgl_ai_lander::{
+    history::History,
+    journal::Journal,
     overrides,
     queue::{PendingLandAsk, read_pending},
     service::{Hosts, Lander},
@@ -24,8 +26,10 @@ struct PendingFilter {
 
 enum Action {
     Serve,
+    UpgradeDecisions,
     Override(Box<Draft>),
     Pending(PendingFilter),
+    Status(Option<String>),
 }
 
 fn is_pending_repo(repo: &str) -> bool {
@@ -160,6 +164,9 @@ impl command::Command for Land {
         let serve = args == ["serve"] || (args.is_empty() && !front && ctx.request.is_none());
         let action = match args {
             _ if serve => Action::Serve,
+            [cmd] if cmd == "upgrade-decisions" && ctx.request.is_none() => {
+                Action::UpgradeDecisions
+            }
             [cmd, args @ ..] if cmd == "override" => {
                 if args.is_empty() && ctx.request.is_none() {
                     return Ok(command::Done::new(
@@ -169,6 +176,18 @@ impl command::Command for Land {
                 }
                 Action::Override(Box::new(overrides::draft(args, ctx.request.as_ref())?))
             }
+            [cmd, args @ ..] if cmd == "status" => {
+                let invalid =
+                    |why: &str| command::WithValue::new(usage(why), serde_json::json!({}));
+                if ctx.request.is_some() {
+                    return Err(invalid("status takes no request").into());
+                }
+                match args {
+                    [] => Action::Status(None),
+                    [repo] if is_pending_repo(repo) => Action::Status(Some(repo.clone())),
+                    _ => return Err(invalid("expected land status [REPO]").into()),
+                }
+            }
             [cmd, args @ ..] if cmd == "pending" => {
                 let wrap = |u| command::WithValue::new(u, serde_json::json!({}));
                 if ctx.request.is_some() {
@@ -177,7 +196,7 @@ impl command::Command for Land {
                 let filter = PendingFilter::parse(args).map_err(wrap)?;
                 Action::Pending(filter)
             }
-            _ => bail!("expected land pending, override or serve"),
+            _ => bail!("expected land pending, status, override, upgrade-decisions or serve"),
         };
         let cfg: Settings = settings::load_from(&ctx.host_file()?, self.unit())?;
         let (figures, bad) = Figures::of_command(cfg.figures);
@@ -201,9 +220,28 @@ impl command::Command for Land {
                         lander.run(self.version()).await?;
                         Ok(command::Done::new(serde_json::Value::Null, ""))
                     }
+                    Action::UpgradeDecisions => {
+                        History::upgrade_decisions(Arc::new(hub), &figures).await?;
+                        Ok(command::Done::new(
+                            serde_json::json!({"writer_decisions": true}),
+                            "Writer decisions are up to date.",
+                        ))
+                    }
                     Action::Override(draft) => {
                         let wait = seconds(figures.override_request_seconds);
                         overrides::send(&hub, *draft, wait).await
+                    }
+                    Action::Status(repo) => {
+                        let rows = Journal::train_status(&hub, repo.as_deref()).await?;
+                        let text = if rows.is_empty() {
+                            "No running trains.".into()
+                        } else {
+                            rows.iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        };
+                        Ok(command::Done::new(serde_json::to_value(rows)?, text))
                     }
                     Action::Pending(filter) => {
                         run_pending(&hub, &filter, figures.overdue_seconds).await
@@ -281,10 +319,14 @@ mod tests {
             &["override"][..],
             &["override", "drop"],
             &["override", "merge", "demo#34", "short", "--reason", "test"],
+            &["status", "--host-file", none],
+            &["status", "demo", "--host-file", none],
+            &["status", "one", "two"],
             &["pending", "--all"],
             &["pending", "demo", "--host-file", none],
             &["pending", "--repo", "demo", "--host-file", none],
             &["pending", "--overdue", "--limit=1", "--host-file", none],
+            &["upgrade-decisions", "--host-file", none],
             &["serve", "--host-file", none],
             &["other"],
         ] {
@@ -295,8 +337,36 @@ mod tests {
         for args in [&["land"][..], &["land", "land", "pending"]] {
             let (code, out, err) = answer(args);
             assert_eq!((code, out.as_str()), (1, ""), "{args:?}");
-            assert_eq!(err, "lander: expected land pending, override or serve\n");
+            assert_eq!(
+                err,
+                "lander: expected land pending, status, override, upgrade-decisions or serve\n"
+            );
         }
+    }
+
+    #[test]
+    fn status_rejects_bad_contract_invocations_before_connecting() -> Result<()> {
+        for example in [
+            include_str!(
+                "../../../contracts/lander/cmd.lander.status.v1.examples/bad/bad-repository.json"
+            ),
+            include_str!(
+                "../../../contracts/lander/cmd.lander.status.v1.examples/bad/extra-option.json"
+            ),
+            include_str!(
+                "../../../contracts/lander/cmd.lander.status.v1.examples/bad/request-file.json"
+            ),
+        ] {
+            let run: serde_json::Value = serde_json::from_str(example)?;
+            let args: Vec<String> = serde_json::from_value(run["args"].clone())?;
+            let mut ctx = command::parse(&args, &mut std::io::empty())?;
+            ctx.request = run.get("request").cloned();
+            let err = command::Command::run(&Land, &ctx).unwrap_err();
+            let wrapped = err.downcast_ref::<command::WithValue>().unwrap();
+            assert!(wrapped.error.is::<command::Usage>());
+            assert_eq!(json!(command::exit_code_for(&err)), run["exit"]);
+        }
+        Ok(())
     }
 
     #[test]

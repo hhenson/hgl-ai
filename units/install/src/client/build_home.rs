@@ -94,6 +94,9 @@ impl BuildHome {
 /// Whether a directory has a tool: [`has`], or what a test plays.
 type Has<'a> = &'a dyn Fn(&Path, &str) -> bool;
 
+#[cfg(all(test, feature = "integration"))]
+pub(crate) const FIXTURE_GIT: &str = "/played/bootstrap/git-tools";
+
 /// The bootstrap's audited Git directory, as the workers' launchers take it from the
 /// `PATH` of its own launcher (`mac::environment`).
 fn git_dir(host: &Host, has: Has<'_>) -> Option<String> {
@@ -112,11 +115,16 @@ fn git_dir(host: &Host, has: Has<'_>) -> Option<String> {
     };
     let dir = path.strip_suffix(SYSTEM_PATH)?.strip_suffix(':')?;
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"_./@+-".contains(&b);
-    (dir.starts_with('/')
-        && dir != "/usr/bin"
-        && dir.bytes().all(plain)
-        && has(Path::new(dir), "git"))
-    .then(|| dir.to_owned())
+    if !dir.starts_with('/') || dir == "/usr/bin" || !dir.bytes().all(plain) {
+        return None;
+    }
+    // Only the integration fixture maps an audited launcher name to task-local scratch.
+    #[cfg(all(test, feature = "integration"))]
+    if dir == FIXTURE_GIT {
+        let actual = host.home.parent()?.join("git-tools");
+        return has(&actual, "git").then(|| actual.display().to_string());
+    }
+    has(Path::new(dir), "git").then(|| dir.to_owned())
 }
 
 /// The `PATH` that the workers' launchers make.
@@ -227,14 +235,7 @@ fn in_series(series: &str, release: &str) -> bool {
 }
 
 /// The release of the staged Rust, if it is one that the tree names.
-fn rust(sys: &dyn System, host: &Host) -> Result<String> {
-    mac::toolchain(host)?;
-    let rustc = host.home.join("toolchain/bin/rustc");
-    let cmd = launched(
-        host,
-        rustc.to_str().context("bad toolchain path")?,
-        &host.home,
-    );
+fn rust_release(sys: &dyn System, cmd: Cmd) -> Result<String> {
     let out = sys.run(&cmd.arg("-vV").bounded_output(1 << 16))?;
     ensure!(out.ok(), "rustc in toolchain/bin does not run");
     let release = out.stdout.lines().find_map(|l| l.strip_prefix("release: "));
@@ -247,6 +248,32 @@ fn rust(sys: &dyn System, host: &Host) -> Result<String> {
         "toolchain/bin has Rust {release}, and this release was built with {SERIES}"
     );
     Ok(release.to_owned())
+}
+
+fn rust(sys: &dyn System, host: &Host) -> Result<String> {
+    mac::toolchain(host, &["cargo", "rustc"])?;
+    let rustc = host.home.join("toolchain/bin/rustc");
+    let cmd = launched(
+        host,
+        rustc.to_str().context("bad toolchain path")?,
+        &host.home,
+    );
+    rust_release(sys, cmd)
+}
+
+pub(super) fn seat_formatter(sys: &dyn System, host: &Host) -> Result<()> {
+    mac::toolchain(host, &["rustc", "rustfmt"])?;
+    let command = |tool: &str| -> Result<Cmd> {
+        let path = host.home.join("toolchain/bin").join(tool);
+        Ok(Cmd::new(path.to_str().context("bad toolchain path")?)
+            .cwd(&host.home)
+            .env("HOME", host.home.display().to_string())
+            .env("PATH", host.seat_path()))
+    };
+    rust_release(sys, command("rustc")?)?;
+    let out = sys.run(&command("rustfmt")?.arg("--version").bounded_output(1 << 16))?;
+    ensure!(out.ok(), "rustfmt in toolchain/bin does not run");
+    Ok(())
 }
 
 /// A configuration file with the entries of `git config --show-scope --null --list`, as
@@ -451,6 +478,39 @@ mod tests {
         ] {
             assert_eq!(in_series(series, release), taken, "{series} {release}");
         }
+    }
+
+    #[test]
+    fn seat_needs_pinned_rustc_and_a_working_rustfmt_without_cargo() -> Result<()> {
+        struct SeatTools(String, Output);
+        impl System for SeatTools {
+            fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+                if cmd.program.ends_with("/toolchain/bin/rustc") {
+                    assert_eq!(cmd.args, ["-vV"]);
+                    return Ok(Output::success(format!("release: {}\n", self.0)));
+                }
+                assert!(cmd.program.ends_with("/toolchain/bin/rustfmt"));
+                assert_eq!(cmd.args, ["--version"]);
+                Ok(self.1.clone())
+            }
+        }
+
+        let home = Home::new(&format!("{SEAT_DIRS} toolchain toolchain/bin"))?;
+        let bin = home.path.join("toolchain/bin");
+        fs::remove_file(bin.join("cargo"))?;
+        let host = home.open()?;
+        let good = SeatTools(format!("{SERIES}.1"), Output::success("rustfmt"));
+        let missing = seat_formatter(&good, &host).unwrap_err();
+        assert!(format!("{missing:#}").contains("no rustfmt"));
+        put(&bin.join("rustfmt"), "", 0o755)?;
+        seat_formatter(&good, &host)?;
+
+        let bad = SeatTools(format!("{SERIES}.1-nightly"), good.1.clone());
+        assert!(seat_formatter(&bad, &host).is_err());
+        let broken = SeatTools(good.0, Output::failure(1, ""));
+        let error = seat_formatter(&broken, &host).unwrap_err();
+        assert_eq!(error.to_string(), "rustfmt in toolchain/bin does not run");
+        Ok(())
     }
 
     #[test]

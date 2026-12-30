@@ -175,7 +175,29 @@ impl<'a> Pull<'a> {
         Ok(())
     }
 
-    fn eligible(self, t: Target<'_>) -> Result<()> {
+    fn event(&mut self, m: &'a Message) -> Result<()> {
+        let a = m.env.about.as_ref().context("missing pull request")?;
+        // Only a thread snapshot reports the current head. A delayed review
+        // names the commit it reviewed, even if the PR has since moved.
+        if m.env.kind == "evt.forge.review" && m.body["kind"] == "review-threads" {
+            let head = a
+                .head
+                .as_deref()
+                .filter(|s| super::full_head(s))
+                .context("missing thread snapshot head")?;
+            ensure!(
+                schema::accepts("evt.forge.review.v1", &m.body),
+                "invalid thread snapshot"
+            );
+            self.observe_head(head);
+        }
+        if m.env.kind != "evt.forge.pr" {
+            return Ok(());
+        }
+        self.observe(m)
+    }
+
+    fn draft(self, t: Target<'_>) -> Result<bool> {
         if self.visit == Visit::Closed {
             return Err(standing::gone("BLOCKED", "PR closed"));
         }
@@ -201,8 +223,9 @@ impl<'a> Pull<'a> {
                 && schema::accepts("evt.forge.pr.v1", &read.body),
             "invalid PR read"
         );
-        ensure!(read.body["draft"] == false, "draft PR");
-        Ok(())
+        read.body["draft"]
+            .as_bool()
+            .context("missing PR draft state")
     }
 }
 
@@ -222,6 +245,19 @@ pub(super) fn seen(t: Target<'_>, events: &[Message]) -> Result<Seen> {
 }
 
 pub(crate) fn from_originals(t: Target<'_>, originals: &[&Message]) -> Result<Seen> {
+    let (seen, draft) = bound(t, originals)?;
+    require_ready(draft)?;
+    Ok(seen)
+}
+
+pub(crate) fn require_ready(draft: bool) -> Result<()> {
+    ensure!(!draft, "draft PR");
+    Ok(())
+}
+
+/// Only draft eligibility is optional. Always prove the live head, task,
+/// current comparison and read before consulting the matching flow row.
+pub(crate) fn bound(t: Target<'_>, originals: &[&Message]) -> Result<(Seen, bool)> {
     let mut high = Issues::new();
     let mut note = |repo: &str, number: u64, names: Vec<String>| {
         if super::has_label(&names, "risk-high") {
@@ -248,25 +284,8 @@ pub(crate) fn from_originals(t: Target<'_>, originals: &[&Message]) -> Result<Se
         if a.repo.as_deref() != Some(t.repo) || a.pr != Some(t.pr) {
             continue;
         }
-        // Only a thread snapshot reports the current head. A delayed review
-        // names the commit it reviewed, even if the PR has since moved.
-        if m.env.kind == "evt.forge.review" && m.body["kind"] == "review-threads" {
-            let head = a
-                .head
-                .as_deref()
-                .filter(|s| super::full_head(s))
-                .context("missing thread snapshot head")?;
-            ensure!(
-                schema::accepts("evt.forge.review.v1", &m.body),
-                "invalid thread snapshot"
-            );
-            pull.observe_head(head);
-        }
-        if m.env.kind != "evt.forge.pr" {
-            continue;
-        }
-        pull.observe(m)?;
-        if m.body["kind"] == "pull-request-labelled" {
+        pull.event(m)?;
+        if m.env.kind == "evt.forge.pr" && m.body["kind"] == "pull-request-labelled" {
             note(t.repo, t.pr, names(m, "evt.forge.pr.v1")?);
         }
     }
@@ -275,6 +294,63 @@ pub(crate) fn from_originals(t: Target<'_>, originals: &[&Message]) -> Result<Se
         0 => Stay::Opened,
         push => Stay::Push(push),
     };
-    pull.eligible(t)?;
-    Ok(Seen { high, stay, after })
+    Ok((Seen { high, stay, after }, pull.draft(t)?))
+}
+
+// Reuse the same head observations as the tier check. A read or label can
+// precede the sync for that move. A second push to the same head is a return.
+pub(crate) fn carry_visit(t: Target<'_>, events: &[&Message], path: &[&str]) -> Option<(u64, u64)> {
+    if path.len() < 2 || path[0] != t.head {
+        return None;
+    }
+    let mut pull = Pull::default();
+    let mut moves = Vec::new();
+    for (i, &m) in events.iter().enumerate() {
+        let Some(a) = &m.env.about else { continue };
+        if m.env.sender != "forge"
+            || m.env.v != 1
+            || a.repo.as_deref() != Some(t.repo)
+            || a.pr != Some(t.pr)
+        {
+            continue;
+        }
+        let (head, after) = (pull.head, pull.after);
+        pull.event(m).ok()?;
+        if matches!(pull.visit, Visit::Closed | Visit::UnknownPush) {
+            moves.clear();
+            continue;
+        }
+        if pull.head != head {
+            moves.push((pull.head?, i, false));
+        }
+        if pull.after != after {
+            let Some((_, _, confirmed)) = moves.last_mut() else {
+                moves.push((pull.head?, i, true));
+                continue;
+            };
+            if *confirmed {
+                moves.clear();
+                moves.push((pull.head?, i, true));
+            } else {
+                *confirmed = true;
+            }
+        }
+    }
+    let start = moves.len().checked_sub(path.len())?;
+    let steps = &moves[start..];
+    if !steps.iter().map(|s| s.0).eq(path.iter().rev().copied())
+        || steps[1..].iter().any(|s| !s.2)
+        || moves[..start]
+            .iter()
+            .any(|s| path[..path.len() - 1].contains(&s.0))
+    {
+        return None;
+    }
+    let end = steps[1].1;
+    let old = Target {
+        head: steps[0].0,
+        ..t
+    };
+    let seen = from_originals(old, &events[..end]).ok()?;
+    Some((seen.after, events[end].place.seq))
 }

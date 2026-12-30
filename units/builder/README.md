@@ -3,6 +3,58 @@
 Builds a pushed unit head or a gate merge. A passing build includes the
 programs and release test files. The tester runs them.
 
+The lander can ask for a compile-only gate with `req.builder.run.v3`.
+The builder selects compilation and packing steps, their prerequisites
+and the requested `quick_steps` from the landed recipe. It packs the
+test programs without handing them to the tester. A pass carries
+`proof: compiled` for the merged tree and base. It gives no test verdict.
+
+In the activated recipe, `compile = "build"` selects a producer and
+`compile = "suites"` selects a test program producer. A step marked
+`compile = "check"` runs when requested or needed. These steps can use
+multiline scripts. Quick steps and prerequisites need a `compile` role or
+a recognized command. Steps without the key use the existing command
+rules for Cargo builds, test compilation with `--no-run`, reviewed
+`sh pack.sh` scripts and checks. The Cargo parser collects programs from
+JSON compiler messages. Packing checks the release plan against the compiled
+suites. Reuse checks the original file inventory again.
+
+With `compile_only.keep`, the stack generation and UTC deadline are
+recorded from acceptance. The pass and its charge for the producer's
+pack are saved together. Reuse shares that charge. The lander can end
+a reservation early with `req.builder.release-pack.v1` addressed to the
+recorded host. Cleanup waits for the last reservation and active reads.
+`build show BUILD` displays the generation, deadline and byte count.
+
+For a full kept compile, name the ordinary gate's runnable extra checks
+in `quick_steps`, including the generated checks where applicable.
+The builder saves the ordinary build plan before filtering. A repository
+compile keeps comparison, path selection and trigger skips. It publishes
+no test plan. The lander sends `req.builder.gate.v1` to the owning host
+with the whole test plan and both revisions. The builder checks the
+published proof and the pack's contents, then commits one run in the
+build record. `build show BUILD` shows its scope and requester. Release
+and expiry end the reservation, but that run pins the producer's pack
+until its matching terminal record. Replaying the same scope returns
+the same run even after cleanup.
+
+When placement cannot tell whether a repository change touches a release
+path, it prefers a host that can run both plans. Otherwise it tries the
+pull request plan first. Checkout checks the SDKs for the actual plan
+before execution. If a different host is needed, the build keeps its ID
+and moves to an eligible peer. An explicit host pin prevents a move.
+A host that was away can reclaim the build once its old attempt has
+stopped. A host that already checked the plan and lacked an SDK is
+excluded from further transfers of that build.
+
+Admission checks the deadline once when it acquires the pack lock.
+Release, expiry and pruning wait for that decision, even if verification
+or the write runs past the deadline. Cleanup waits for a recorded end
+on every kept build sharing the pack and for every admitted run to end.
+After a restart, the end write either preserves a committed gate or
+changes the revision so a delayed gate write fails. A redelivery of a
+decided request retrieves its answer even after the request deadline.
+
 A unit is `units/<unit>` of its repository. The unit `repository` is the
 root: a repository without `units/` is that one unit, with `recipe.toml`,
 `tests.toml`, `tests/` and `scripts/` there. Its version is the last commit
@@ -90,8 +142,8 @@ stdout is discarded. Diagnostics go to stderr.
 Each owner holds its file in `ROOT/live` through job cleanup, checkout
 release and the local result write. A successor can use another tree
 while that owner finishes. Killing the service stops its unfinished jobs.
-An admitted ID left without a final result or a live owner reads as
-`stopped`. Completed steps report `pass` or `fail` and their exit code.
+An admitted ID left without a complete final result or a live owner reads
+as `stopped`. Completed steps report `pass` or `fail` and their exit code.
 
 ### Fetch and publish on Windows
 
@@ -113,14 +165,21 @@ Declare artifacts relative to the step directory or under
 `$HGL_AI_SRC/` or `$HGL_AI_BUILD_DIR/`. The last component accepts
 `*` and `?`. Each pattern must match. Each step may keep 100 regular
 files totaling 256 MiB. Reparse points, multiply linked files and
-colliding output names are refused.
+colliding output names are refused. If one path of a step is refused, none
+of that step's artifacts is published. Those of earlier steps stay.
+
+The `env` of the recipe and of a step can refer to these three variables,
+`CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR`, as in
+`CACHE = "$HGL_AI_BUILD_DIR/cache"`. A value set there wins over the
+builder's.
 
 `wait` and `status` return the published result, including the requested
 head and whether it was verified. A single rename exposes
 `ROOT/results/ID/result.json`, `build.log` and `artifacts/STEP/` while
-the owner holds both locks. The combined log is redacted. Logs over
-16 MiB are withheld to avoid redacting partial input. Workspaces remain
-under `ROOT/jobs` after completion.
+the owner holds both locks. The combined log and each step's log are
+redacted, whatever their length. A line of 4 MiB or more is withheld, and a
+byte that is not UTF-8 reads as `?`. Workspaces remain under `ROOT/jobs`
+after completion.
 
 ### Windows artifact builds over the hub
 
@@ -136,15 +195,21 @@ A step named `pack` must
 publish `tests.toml`. That step preserves subdirectories such as `tests/`
 and `bin/`. The tester takes the pack from the successful build event.
 
-Every request must name this `host`, health and reads included. The service
+The service takes only requests addressed to this `host`, health included. It
 never takes shared requests, which stay for the other builders, also during
-standby and handover. With no other builder they get no answer.
+standby and handover. With no other builder they get no answer. The caller of a
+log or artifact request can leave the host out: another builder then passes it
+on to the host in the build's record while this service gives the kit's sign of
+life (`doc.builder.alive.<host>`), and else refuses it with the reason (#6397).
+That sign offers the service no shared builds.
 `build run --platform windows --host HOST` and the operator's `build log` and
 `build artifact` of a Windows build name it. They fail at once if that builder has given
 no sign of life, or if another builder's newer sign shows that its own no longer holds.
 
 The service answers health, step log and artifact requests. It resumes
 pending build records after restart and reuses completed publications.
+A build whose result is over 4 MiB ends as `not-run` with the reason that its
+inventory exceeds the hub limits. One without a result reads as interrupted.
 Start the replacement alongside the old service. Standby answers health
 and published reads. Ctrl+Break to the old service group drains its current
 build and leaves queued IDs for the replacement.
@@ -178,9 +243,13 @@ it, and why its table was refused, or the full JSON document with
 
 | Key | Default | Range | What it is |
 | --- | --- | --- | --- |
+| `keep_limit` | `24h` | 1 s to 24 h | longest reservation from acceptance |
+| `kept_bytes` | 68719476736 | nonnegative bytes | total room for kept packs on this host |
+| `transfer_idle` | `5m` | 1 s to 24 h | durable protection for a named test transfer between requests, renewed in the second half of the interval |
+| `keep_sweep` | `60s` | 1 s to 24 h | between checks for expired reservations and deferred pruning |
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
 | `ready_ask` | `30s` | 1 s to 5 min | for the coordinator's choice of a Ready's host ([Placement](#placement)); the asker's own deadline ends it earlier |
-| `kept_retry` | `30s` | 1 s to 1 h | between two tries to free a checkout that a remote command may still write |
+| `kept_retry` | `30s` | 1 s to 1 h | between checks for missed task ends and retries to free checkouts that remote commands may still write |
 | `owner_retry` | `30s` | 1 s to 1 h | between two tries to take a queued build, or to state what it waits for, after the hub did not answer |
 | `build_limit` | `0s` | 0 s to 7 days | from taking a slot to the result, including preparation, steps, packing and cleanup. Zero uses ten times the usual duration, with a 15 minute minimum. A change counts from the original start. |
 | `fetch_main` | `10m` | 10 s to 1 h | for one fetch of main, which other builds of the repository wait for, and of main of a pinned repository; a running fetch keeps the one it started with |
@@ -192,6 +261,9 @@ it, and why its table was refused, or the full JSON document with
 | `absent_for` | `45m` | 0 s to 7 days | how long another builder may be away, counted from the end of its last sign of life, before this one takes over its builds ([Placement](#placement)); 0: never |
 | `rules_retry` | `30s` | 1 s to 1 h | before the rules document is watched again after its watch ended, and between two tries to show the step figures in force |
 | `result_retry` | `15s` | 1 s to 1 h | between two tries to save the result of an ended build, to free a taken reply, to tell a fault of main and to serve requests again, after the hub did not take a write, as with its storage full |
+| `artifact_cache` | 16 | positive integer | recent build inventories kept for artifact requests |
+| `reply_refusals` | 5 | positive integer | refusals before giving up on freeing a reply, excluding outages |
+| `reply_sweep_floor` | 1000 | positive integer | minimum sweep threshold for taken pieces |
 | `reply_kept` | `30s` | 1 s to 1 h | how long a piece of an artifact that nobody said was taken stays on the hub after its asker's wait ended |
 | `look_retry` | `30s` | 1 s to 1 h | before the landings, the queue and the left checkouts are looked at again after a look that failed |
 | `claim_look` | `2m` | 1 s to 1 h | between two looks through the landed artifacts that another builder claimed for this one, so that a lost wake costs no more than this |
@@ -212,16 +284,16 @@ in memory what it still has to free, so a piece costs no document (hgl-ai#6604).
 recovers nothing: what a builder had not freed when it ended stays for the age of the
 stream. In normal work that is, for all askers together,
 
-- **with `taken`** (the tester): the pieces that each asks for at once, and those taken
+- **with `taken`** (Tester and Deploy): the pieces that each asks for at once, and those taken
   whose short answer is still on its way, so one or two for each fetch that asks for one
   piece after the other. The last pieces of a fetch are named by no request, so they count
   until their wait and `reply_kept` have ended;
-- **without** (deploy): what they asked for within their wait and `reply_kept`, up to the
+- **without `taken`**: what they asked for within their wait and `reply_kept`, up to the
   whole file.
 
 A piece of 512 KiB takes about 700 KiB there, as base64. This is an estimate, no limit:
 pieces whose reply was lost, and short answers that a hub that is away or full does not
-take, add up until they are through. A short answer that the hub refuses 5 times for
+take, add up until they are through. A short answer that the hub refuses `reply_refusals` times for
 another reason is given up, and its piece stays for the age of the stream too.
 
 The asker makes a transfer right, not the builder's memory of its answers. A piece can be
@@ -244,10 +316,11 @@ working copies`, it gives any other request back and takes no event, and its `ex
 check replaces that once startup finishes and it takes work. It does not wait for tree's
 list of the checkouts, which can take minutes: it gives its sign of life and accepts
 requests meanwhile. The accepted builds stay queued until that list has come, the checkouts
-of ended builds are freed, and the saved ends of tasks have been carried out, so that a task
-that was opened again gets no place that its former end still removes (#6569). A place that
-another process of the host still builds in holds up no build: its removal is tried again
-after `look_retry`. No landing removes a place before that list. A list that fails is asked
+of ended builds are freed, and the builder has checked the saved ends of tasks (#6569).
+If an end still needs cleanup, only builds that need that checkout stay queued for it.
+This includes a failed read of the saved end and a place where another process of the host
+still builds. The builder retries both after `look_retry`. No landing removes a place
+before that list. A list that fails is asked
 for again after `look_retry`. Another
 `serve` with that `root` is a standby (#4090): it sends its `up` and answers `health`,
 whose `standby` check says so, and touches nothing of the lane. It gives any other
@@ -350,6 +423,11 @@ its checkout. A tree mutation may have created a checkout whose path the
 builder never received, so it fences all checkouts on that host until
 the command is verified gone and the record settled (see [Past a stall](#past-a-stall))
 or the host restarts.
+
+An interrupted read-only `tree list` record stays until `build override settle` or a host
+restart and blocks no checkout or other cleanup.
+Automatic settlement is left out here because neither the recorded slice nor a walk through
+`/proc` proves that the listing's session is empty.
 
 A restart applies the same rule to the records of the former builder. It
 stops each cap that still runs and, on Linux, all that it finds of the
@@ -600,8 +678,9 @@ The debugger's `roles run-build` keeps its usual host slot with or without
 `--tests`. It needs no TEST slot. No iterate build can supply a gate.
 
 A build gets its checkout and its place on the host together, so a waiting build holds
-neither. The next free place goes to the first waiting build whose checkout is free: a
-gate before any ordinary build, then arrival order within each class.
+neither. Among builds that can start, gates go before ordinary builds. Each free place
+goes to the gate whose repository has the fewest gates running on this host.
+Ties and ordinary builds follow arrival order.
 A gate whose checkout is in use changes the order of no other build.
 Within a step pool gates also pass ordinary requests, even after their
 backfill window expires.
@@ -747,6 +826,51 @@ repository. Only a command that uses the network gets all of it. Any other gets 
 that configuration (`http.<url>.extraHeader`): a credential helper or a key
 file that needs the home does not work. A step gets
 `GIT_CONFIG_GLOBAL=/dev/null` unless its recipe sets another.
+
+### Repository-built resources
+
+A native builder can keep a directory produced by the repository for its tests.
+For example, a root recipe can declare
+
+```toml
+[[resource]]
+name = "support_lib"
+mode = "plain"
+platforms = ["linux", "macos"]
+paths = ["lib/**", "scripts/build-support.sh"]
+run = "sh scripts/build-support.sh plain"
+output = "out/support"
+```
+
+During packing, the producer runs from the recipe directory under the step
+sandbox with the default memory and time limits. Only the tracked files
+matched by the checkout-relative globs are copied to its read-only source
+tree. Include the producer scripts and any generated sources there. The
+producer has private scratch and a fresh `HGL_AI_BUILD_DIR`. Write the
+directory named by `output` beneath it. Links and special files are refused.
+The producer reads the same SDK directories as a build step, including
+verified SDK installations and their dependencies. The builder sets
+`HGL_SDK_<NAME>` before expanding recipe variables. The producer has no
+access to earlier build outputs or the resource store.
+
+The input key covers the resource declaration, repository and recipe
+directory, selected file names, contents and executable bits, recipe
+environment, host, platform, architecture, toolchain, SDK prefixes,
+read grants and the verified commit for each installed SDK tag. Builds
+with the same key wait for one producer. The builder checks the SHA-256 of every
+copy. The private store under `resource-store` keeps up to
+`step_artifacts_mib` of tar data in all, dropping the least recently used
+idle entries first. Zero removes the limit. Each build publishes its own
+copy under `artifacts/@resource/NAME/MODE.tar` with its other artifacts.
+If busy entries prevent eviction, the build still uses its verified copy
+and the store skips saving a new entry.
+
+The build reports the key and `made`, `taken` or `missing` in `resources`.
+A failed producer or an executor without a local sandbox leaves the
+resource missing. A test can ask for `resource:support_lib/plain` in
+`needs`. The tester verifies the digest, grants read-only access and
+sets `HGL_AI_RESOURCE_SUPPORT_LIB` on success. Keep project-specific
+environment mappings and the fallback for a missing library in the tests.
 
 ## The Rust of a checkout
 
@@ -1133,12 +1257,41 @@ and never from the candidate. Their tests run here as the recipe, driver and
 `stamp` cases. Left out: recipe revisions in the service's store, since a plan is a
 file of main.
 
+## Ready builds on current main
+
+Each repository defaults to `head`. To opt in, set the same live host-file
+setting on all builders that serve the repository once its testers accept
+`evt.builder.built.v4` and its coordinator handles Ready conflicts.
+
+```toml
+[builder.waits.ready_mode]
+hgl-compiler = "merged"
+```
+
+Set the value to `"head"` or remove the entry to return to head-only builds.
+The builder reads the choice when a Ready gets its slot. In `merged` mode
+it fetches main in a detached pool checkout and records the commit before
+asking tree for the same merge as a gate. The branch stays untouched.
+A Batch tip keeps its existing checkout policy. A build that changes hosts
+or waits again keeps its choice. Later landings trigger no new work for
+that Ready.
+
+A merged Ready uses the build recipe at the pinned main commit, just
+like a gate. The merged checkout supplies the test list and matching
+dependency revisions under [the pin rules](#the-pins-of-a-build).
+The rules for targets with a reviewed plan still apply. The v4
+result names the author's `head`, the pinned `base_sha` and the merged
+`tree`. Tests use the packed files of that build. A merge conflict ends
+before any step and publishes `evt.builder.not_run.v1` with `conflict.head`,
+`conflict.base_sha` and the first 20 distinct conflicting paths in UTF-8
+byte order. Coordinator handles notification by head.
+
 ## Comparison base
 
 A step with `HGL_AI_REQUIRES_BASE` in its env receives the job's
 prepared base as `HGL_AI_BASE_SHA`, or `none` without one. The recipe
-and caller cannot set that variable. A gate prepares its requested
-base, and Ready prepares the commit it compares against (the merge base
+and caller cannot set that variable. A gate or merged Ready prepares its pinned
+base, and a head-only Ready prepares the commit it compares against (the merge base
 of its head and `main`, recorded in `base`). Without a comparison base,
 a strict step (any value other than `fallback`) is skipped with that
 reason and the build is not red; a `fallback` step still runs its own
@@ -1149,9 +1302,15 @@ recipe adds the base to the work and admission identity. Without a
 base, a fallback may read a ref that moves while it runs, so the job
 shares and replays no result. Its Ready result answers a gate only when
 the Ready job had a prepared base, and only for that exact base
-(#5687). A Ready build of a branch at a Batch tip in this repository
-stores no Ready key. Its gate must prove the chain and routing PR first.
-Keys from before this check (`ready.v5` is current) answer no gate.
+(#5687).
+
+In `hgl-ai`, a Ready build at a Batch tip stores no Ready key. Its gate
+must prove the chain and routing PR first. Other repositories also omit
+the key at a Batch tip when the Ready pass could answer a full gate.
+Those repositories use `ready.v6` for all units except `repository`,
+which uses it only for full plans. Non-full `repository` plans and all
+Ready builds in `hgl-ai` keep `ready.v5`. A gate accepts only keys from
+the policy that applies to it.
 
 ## The steps of a whole repository
 
@@ -1162,10 +1321,10 @@ rules for `on`, `paths` and `needs`. `inert` is read from `recipe.toml`,
 `[release]` from `tests.toml`, and each counts for both files. No other build
 has a plan, and no path leaves out a step of one.
 
-- A gate is compared with its base, Ready with the merge base of its head and
+- A gate or merged Ready is compared with its base, head-only Ready with the merge base of its head and
   the fetched main. The record and the event name that commit in `compared`,
   and `test_plan` has a row for each test step of this platform and processor.
-  Reused work has both too. Such a result goes out as `evt.builder.built.v2`.
+  Reused work has both too. These results use `evt.builder.built.v2` except for merged Ready results, which use v4.
 - No path leaves out a step if the change touches `recipe.toml` or
   `tests.toml`, if `full` is asked, or if any part of the comparison gives no
   answer. In the last case `compared` is absent.
@@ -1191,7 +1350,7 @@ raise a pin together with the cases that need it.
 - **Which entry:** one with the same `name` and `repo` on main and in the commit. Any
   other difference waits for the landing: a new or removed entry, another `repo`,
   `cargo`, `[[source]]`, `env` and the steps.
-- **Which commit:** for a gate the head merged onto main, for Ready the head. A gate of a
+- **Which commit:** for a gate or merged Ready the head merged onto main, for head-only Ready the head. A gate of a
   branch from before a raise has main's new pin.
 - **It has landed:** where the `rev` is not main's, the commit must be in the history of
   `main` of the pinned repository, else the build ends as not run and names both. An
@@ -1258,12 +1417,22 @@ and each installed SDK directory at `/mnt/hgl/HGL_SDK_<NAME>`. The checkout's
 Cargo home stays under the build directory at `/mnt/hgl/build/cargo-home`. Later steps
 see the same names, including in CMake files. The lane needs a non-root
 account, unprivileged user namespaces and an existing `/mnt` directory.
-Keep job and SDK roots outside `/mnt`, which the child covers with a private
-tmpfs. Setup failure stops the step before the recipe runs.
+Keep job and SDK roots and their resolved targets outside `/mnt`, which
+the child covers with a private tmpfs. The builder checks these paths
+before setup. Aliases to supported directories work.
+
+The builder first tries private mounts in a child process. If the host
+refuses them, the builder warns once and remembers the refusal for the
+life of the process. Jobs then use host paths and share less of the C++
+cache. Other trial errors stop the step and leave the next job free to
+try again. After a successful trial, a failure setting up a step's mounts
+stops that step before the recipe runs.
 
 The supervisor keeps the real paths for grants, collection and cleanup.
 It translates the names in logs and parsed failures back to those paths.
-The cache key includes the selected SDK tag and commit on Linux. Precompiled
+On Linux the cache key includes the selected SDK tag and commit. Native
+jobs also key on each installed SDK directory's guest name and resolved
+host path, so changing a target invalidates reuse across jobs. Precompiled
 headers retain their existing bypass. Foreground checkouts and macOS keep
 their host paths.
 
@@ -1414,13 +1583,22 @@ was not saved, finds another opening, or its own id on record (hgl-ai#6654).
 The end is the event that the decision names in `trigger`, the landing or the forge's closure.
 The decision itself can come after the task was opened again. The builder reads that event at
 its place in EVT, so it consumes `evt.forge.issue` and `evt.forge.pr`, and does nothing when
-one comes. The decision does not say of which EVT the place is. A landing is the right one if
-its PR and head are the decision's. A closure counts only if the task's record has an end of
-the same EVT whose decision has a lower place (`ended_told`): the coordinator tells of each end
-before the task can have another, so this one is of that EVT too. The order of delivery shows
-nothing, as a decision that was set aside comes later. So the first closure of a task without a
-landing is the operator's to clear, and does not stop its builds, until the decision names the
-EVT (hgl-ai#6678).
+one comes. When the decision names `trigger_evt_created`, that instant must match the creation
+time of today's EVT. This proves which EVT holds even a first closure. A landing must still
+match the decision's PR and head. Without the stamp a closure needs a previous end of the same
+task in this EVT whose decision has a lower place (`ended_told`). The coordinator tells of each
+end before the task can have another. Delivery order alone proves nothing. An unproven end
+leaves the checkout to the operator and the builds running.
+
+When resuming cleanup, each builder also looks for missed decisions from the oldest outstanding
+opening on its host. One scan covers all tasks, up to the tail seen at the start of the look.
+After 512 steps the owner yields and schedules another look. At the tail it continues to
+check every `kept_retry`, even on a quiet host. If a build saves an opening after the scan
+passed it, the next look goes back to the place that opening recorded. A restart can repeat
+the scan. Only an applied decision with a verified trigger goes through the usual cleanup
+and artifact waits. If both deliveries were missed, an explicit unit list in the verified
+landing can prove that no artifacts were due. Missing unit information leaves the wait in
+place. Neither a closed task in State nor a checkout in tree's list proves an end.
 
 The task's record keeps the event's place, its time and the time at which EVT was made
 (`ended_seq`, `ended_at`, `ended_evt`). They bound each retry, that after an override too:
@@ -1428,9 +1606,10 @@ The task's record keeps the event's place, its time and the time at which EVT wa
 - An opening is from before the end if EVT was not at the event's place yet, or was an earlier
   EVT, when the build recorded it.
 - The end stops and clears the builds that were asked for before it, and none since. Each
-  build's record keeps how far EVT was at the ask (`admitted`), as no clock but the hub's can
-  tell. A build of an earlier builder has none: it counts if its record was last written before
-  the end.
+  build's record keeps how far EVT was at the ask (`admitted`). A later request without
+  `life` can proceed by that stamp alone. A later request that names a life before the end
+  in the same EVT still cannot start. A build of an earlier builder has no stamp and counts
+  if its record was last written before the end.
 - A landing and its decision belong together by the landing's place, in either order, also
   where the landing names only its PR and is kept under that number (`landed_as`). The end
   waits for the artifacts of its own landing, and for those of a landing before it that is not
@@ -1471,6 +1650,21 @@ as they do for a place that is left.
 Only the operator's `tree-remove` override passes `--salvage`. It records
 the path tree returns for saved work and finishes pending cleanup, keeping
 any artifacts still used by a successful build of main.
+
+For a task, the builder keeps new local checkouts of that place waiting while
+it reads the life, records the affected builds and asks tree to remove it.
+It passes the listed life, including zero, and leaves it out when tree cannot
+tell the life. This lets tree keep a damaged place whole.
+
+If someone manually reopens the task in the same life between the builder's
+last look and removal, tree can remove the reopened place. Tree saves the
+work before removal so the operator can restore it from the saved path.
+
+`hgl-ai build status --salvage ID` shows the request ID, task and tree's
+answer in the builder's salvage journal. After an interruption the builder
+uses that answer to finish updating the original builds. If the override
+reports no recorded answer, the builder does not retry removal. The operator
+checks the place and runs `hgl-ai tree remove PLACE --salvage` by hand.
 
 The builder asks `tree list --no-size`: the walk for the sizes takes minutes on a
 host with many checkouts (#6569). A tree from before that option is asked without it.

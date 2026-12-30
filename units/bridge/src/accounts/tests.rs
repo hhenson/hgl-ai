@@ -489,6 +489,44 @@ async fn a_guard_that_takes_only_young_figures_shortens_the_interval() {
 }
 
 #[test]
+fn tree_verification_and_roles_use_the_selected_hosts_origin() {
+    use kit::settings::{HOST_FILE_ENV, host_file_from, load_from};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = |origin: &str| {
+        let path = dir.path().join(format!("{origin}.toml"));
+        std::fs::write(
+            &path,
+            format!(
+                "[bridge]\nhost='{PLAYED_HOST}'\ndata_dir='data'\nroles='roles'\n\
+             [tree]\nclone_url='https://{origin}.invalid/{{repo}}'\n"
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let inherited = config("inherited");
+    let opts = Options::load_host(&config("selected")).unwrap();
+    let verify =
+        Program::tree(&opts).command(&["verify-head", "--request", "request.json", "--json"]);
+    for command in [verify, Program::roles(&opts)] {
+        let path = host_file_from(|key| {
+            command
+                .as_std()
+                .get_envs()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.map(|v| v.to_owned()))
+                .unwrap_or_else(|| {
+                    (key == HOST_FILE_ENV).then(|| inherited.clone().into_os_string())
+                })
+        })
+        .unwrap();
+        let tree: Value = load_from(&path, "tree").unwrap();
+        assert_eq!(tree["clone_url"], "https://selected.invalid/{repo}");
+    }
+}
+
+#[test]
 fn another_users_adaptor_runs_through_installs_helper() {
     let mut opts = Options {
         host: PLAYED_HOST.into(),

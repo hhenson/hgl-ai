@@ -54,10 +54,19 @@ use serde::{Deserialize, Serialize};
 
 /// Expand `$VAR` and `${VAR}` from `env` (others are left as written).
 pub fn expand_vars(s: &str, env: &[(String, String)]) -> String {
+    expand(s, env, |a, b| a == b)
+}
+
+/// As [`expand_vars`], with names that differ only in case as one, as Windows has them.
+pub(crate) fn expand_windows_vars(s: &str, env: &[(String, String)]) -> String {
+    expand(s, env, str::eq_ignore_ascii_case)
+}
+
+fn expand(s: &str, env: &[(String, String)], same: impl Fn(&str, &str) -> bool) -> String {
     let get = |k: &str| {
         env.iter()
             .rev()
-            .find(|(n, _)| n == k)
+            .find(|(n, _)| same(n, k))
             .map(|(_, v)| v.clone())
     };
     let mut out = String::new();
@@ -155,6 +164,8 @@ pub struct Recipe {
     pub inert: Option<Vec<String>>,
     #[serde(rename = "step")]
     pub steps: Vec<Step>,
+    #[serde(default, rename = "resource", skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<Resource>,
     /// Pinned archives the dependency fetch stages for steps that need them.
     #[serde(default, rename = "source", skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Source>,
@@ -167,6 +178,53 @@ pub struct Recipe {
     /// A pull request that cuts a release gates on the nightly's steps (hgl-ai#2441).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<Release>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resource {
+    pub name: String,
+    pub paths: Vec<String>,
+    pub run: Run,
+    pub platforms: Vec<Platform>,
+    pub mode: String,
+    pub output: String,
+}
+
+fn resource_name(name: &str) -> bool {
+    source_name_ok(name) && !name.contains('-')
+}
+
+impl Run {
+    fn validate(&self) -> Result<(), String> {
+        match self {
+            Run::One(r) if r.trim().is_empty() => return Err("empty run".into()),
+            Run::One(_) => {}
+            Run::PerPlatform(m) => {
+                if m.is_empty() {
+                    return Err("empty run table".into());
+                }
+                for (k, v) in m {
+                    if k != "default" && k.parse::<Platform>().is_err() {
+                        return Err(format!(
+                            "run.{k}: use a platform (linux, macos, windows) or default"
+                        ));
+                    }
+                    if v.trim().is_empty() {
+                        return Err(format!("empty run.{k}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn command(&self, p: Platform) -> Option<&str> {
+        match self {
+            Run::One(s) => Some(s),
+            Run::PerPlatform(m) => m.get(p.as_str()).or_else(|| m.get("default")),
+        }
+        .map(String::as_str)
+    }
 }
 
 /// What makes a pull request a release cut, and the steps its passing builds must hold.
@@ -409,6 +467,31 @@ pub struct CxxCache {
     pub direct: bool,
 }
 
+/// The role of an activated step in a compile-only build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompileKind {
+    Check,
+    Build,
+    Suites,
+    /// A value rejected by build recipe validation.
+    #[serde(skip)]
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for CompileKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Defer validation until the reader knows whether compile is relevant.
+        let value = toml::Value::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            Some("check") => Self::Check,
+            Some("build") => Self::Build,
+            Some("suites") => Self::Suites,
+            _ => Self::Invalid,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -419,6 +502,8 @@ pub struct Step {
     pub package: Option<String>,
     pub name: String,
     pub run: Run,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile: Option<CompileKind>,
     #[serde(default = "dot")]
     pub cwd: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -610,11 +695,7 @@ impl Step {
 
     /// The command on `p`, if the step has one there.
     pub fn run_for(&self, p: Platform) -> Option<&str> {
-        match &self.run {
-            Run::One(s) => Some(s),
-            Run::PerPlatform(m) => m.get(p.as_str()).or_else(|| m.get("default")),
-        }
-        .map(String::as_str)
+        self.run.command(p)
     }
 
     /// Runs on `p`: listed (or no list) and a command for it.
@@ -664,10 +745,73 @@ impl Recipe {
         Ok(r)
     }
 
+    #[cfg(unix)]
+    fn without_compile(text: &str) -> Result<Self, RecipeError> {
+        let mut recipe: Self =
+            toml::from_str(text).map_err(|e| RecipeError::Parse(e.to_string()))?;
+        for step in &mut recipe.steps {
+            step.compile = None;
+        }
+        Ok(recipe)
+    }
+
+    /// Compile-ahead only uses roles from the activated recipe.
+    #[cfg(unix)]
+    pub(crate) fn compile_candidate(text: &str) -> Result<Self, RecipeError> {
+        let recipe = Self::without_compile(text)?;
+        recipe.validate()?;
+        Ok(recipe)
+    }
+
+    /// Resource needs are resolved by the tester. They introduce no edges
+    /// in the builder's joint plan and stay intact in the packed file.
+    #[cfg(unix)]
+    pub(crate) fn test_plan(text: &str) -> Result<Self, RecipeError> {
+        let mut plan = Self::without_compile(text)?;
+        for step in &mut plan.steps {
+            let mut names = BTreeSet::new();
+            for need in step
+                .needs
+                .iter()
+                .filter_map(|n| n.strip_prefix("resource:"))
+            {
+                let (name, mode) = need.split_once('/').unwrap_or((need, "plain"));
+                if !resource_name(name) || !name_ok(mode) || !names.insert(name) {
+                    return Err(RecipeError::Invalid(format!(
+                        "invalid or repeated resource need {need}"
+                    )));
+                }
+            }
+            step.needs.retain(|n| !n.starts_with("resource:"));
+        }
+        plan.validate()?;
+        Ok(plan)
+    }
+
     pub fn validate(&self) -> Result<(), RecipeError> {
         let bad = |m: String| Err(RecipeError::Invalid(m));
         if self.unit.as_deref().is_some_and(|s| !unit_ok(s)) {
             return bad("invalid unit".into());
+        }
+        let mut pairs = BTreeSet::new();
+        for r in &self.resources {
+            if !resource_name(&r.name)
+                || !name_ok(&r.mode)
+                || !pairs.insert((&r.name, &r.mode))
+                || r.paths.is_empty()
+                || !r.paths.iter().all(|p| path_pattern_ok(p))
+                || r.platforms.is_empty()
+                || r.output.contains(['\\', ':', '\0'])
+                || r.output.split('/').any(|p| matches!(p, "" | "." | ".."))
+            {
+                return bad(format!(
+                    "invalid or duplicate resource {}/{}",
+                    r.name, r.mode
+                ));
+            }
+            r.run
+                .validate()
+                .map_err(|e| RecipeError::Invalid(format!("resource {}: {e}", r.name)))?;
         }
         for o in &self.left_out {
             let what = o["what"].as_str().unwrap_or_default();
@@ -810,6 +954,9 @@ impl Recipe {
         }
         for s in &self.steps {
             let at = |m: &str| RecipeError::Invalid(format!("step {:?}: {m}", s.name));
+            if s.compile == Some(CompileKind::Invalid) {
+                return Err(at("compile must be check, build or suites"));
+            }
             if s.arch
                 .as_ref()
                 .is_some_and(|a| a.iter().any(|v| !arch_ok(v)))
@@ -837,25 +984,7 @@ impl Recipe {
             {
                 return Err(at("cargo_group must be a portable lowercase group name"));
             }
-            match &s.run {
-                Run::One(r) if r.trim().is_empty() => return Err(at("empty run")),
-                Run::One(_) => {}
-                Run::PerPlatform(m) => {
-                    if m.is_empty() {
-                        return Err(at("empty run table"));
-                    }
-                    for (k, v) in m {
-                        if k != "default" && k.parse::<Platform>().is_err() {
-                            return Err(at(&format!(
-                                "run.{k}: use a platform (linux, macos, windows) or default"
-                            )));
-                        }
-                        if v.trim().is_empty() {
-                            return Err(at(&format!("empty run.{k}")));
-                        }
-                    }
-                }
-            }
+            s.run.validate().map_err(|e| at(&e))?;
             if s.cwd.starts_with('/')
                 || s.cwd.contains(':')
                 || s.cwd.split(['/', '\\']).any(|p| p == "..")
@@ -1052,6 +1181,24 @@ time = "40m"
             .plan(Platform::Linux, Some(&["new-step".into()]))
             .unwrap_err();
         assert_eq!(err, RecipeError::MissingStep("new-step".into()));
+    }
+
+    #[test]
+    fn rejects_invalid_compile_roles() {
+        for compile in [r#""""#, r#"["suites"]"#, r#""unknown""#] {
+            let text =
+                format!("repo='demo'\n[[step]]\nname='build'\nrun='true'\ncompile={compile}\n");
+            let error = Recipe::parse(&text).unwrap_err();
+            assert!(error.to_string().contains("compile"), "{error}");
+            #[cfg(unix)]
+            {
+                assert_eq!(
+                    Recipe::compile_candidate(&text).unwrap().steps[0].compile,
+                    None
+                );
+                assert_eq!(Recipe::test_plan(&text).unwrap().steps[0].compile, None);
+            }
+        }
     }
 
     #[test]

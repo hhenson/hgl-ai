@@ -3,9 +3,9 @@
 //! a restarted service) finishes the same plan before planning its own.
 //! No host-local lock, clock lease, or assumption of consecutive revisions.
 use crate::{
-    ATTEMPTS, RULES, edit,
+    ATTEMPTS, RULES, edit, flow,
     runbook::{key_revision, revision_key},
-    schema, validate,
+    schema, validate, waiver,
 };
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
@@ -27,6 +27,7 @@ pub enum Input<'a> {
     Initialize,
     Request(&'a Message),
     Tick(Time),
+    HeadChanged,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -172,7 +173,12 @@ pub(crate) fn receipt(id: &str) -> String {
 // none of its room, and whoever finishes a plan works out the same ones.
 fn answer(state: &str, rev: Revision, document: &Value, keys: &Value) -> Value {
     let mut result = json!({"state":state,"revision":rev});
-    let warnings = validate::warnings(document, keys);
+    let mut warnings = validate::warnings(document, keys);
+    warnings.extend(
+        validate::rows(keys)
+            .filter_map(Value::as_str)
+            .filter_map(|key| waiver::consequence(document, key)),
+    );
     if !warnings.is_empty() {
         result["warnings"] = json!(warnings);
     }
@@ -316,6 +322,14 @@ fn replay(saved: &Value, fingerprint: &str) -> Result<Reply> {
 }
 
 pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
+    apply_with_waiver_readers(h, input, waiver::READABLE_PROOFS).await
+}
+
+pub(crate) async fn apply_with_waiver_readers(
+    h: &dyn Hub,
+    input: Input<'_>,
+    readable: &[&str],
+) -> Result<Reply> {
     let mut fingerprint = String::new();
     if let Input::Request(m) = input {
         edit::authorize(m)?;
@@ -385,7 +399,8 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                 check_archive(base.0, &old, archive.as_ref())?;
             }
         }
-        let mut stamp = utc_stamp(h.clock().now());
+        let now = h.clock().now();
+        let mut stamp = utc_stamp(now);
         let planned = match input {
             Input::Initialize => {
                 if base.0 != 0 {
@@ -440,6 +455,20 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                     json!({"verb":"ended","keys":[format!("dispatch_hold.{id}")],"by":"rules","reason":reason}),
                 ))
             }
+            Input::HeadChanged => {
+                let mut next = old.clone();
+                if !waiver::prune_superseded(h, &mut next).await? {
+                    return Ok(Reply::done());
+                }
+                ensure!(
+                    !legacy,
+                    "waiver cleanup needs owner repair of legacy review"
+                );
+                Ok((
+                    next,
+                    json!({"verb":"ended","keys":["waivers"],"by":"rules","reason":"pull request head changed"}),
+                ))
+            }
             Input::Request(m) => 'edit: {
                 if legacy && !(edit::owner(m) && m.body["key"] == "review") {
                     break 'edit Err(anyhow::anyhow!(
@@ -454,15 +483,50 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                 };
                 // A failed read says nothing about the edit: record no result.
                 let plan = match plan {
+                    Ok((mut doc, mut event)) => {
+                        if m.body["key"] == "flow" || m.body.get("revert").is_some() {
+                            flow::attribute(&old, &mut doc, &event, base.0, &stamp);
+                            if m.body.get("revert").is_some() && old.get("flow") == doc.get("flow")
+                            {
+                                event["keys"]
+                                    .as_array_mut()
+                                    .unwrap()
+                                    .retain(|key| key != "flow");
+                            }
+                        }
+                        let key = m.body["key"].as_str().unwrap_or_default();
+                        let checked = if key.starts_with("waivers.") {
+                            waiver::attribute(&old, &mut doc, &event, base.0, &stamp, now, readable)
+                        } else {
+                            Ok(())
+                        };
+                        checked.map(|()| (doc, event))
+                    }
                     Err(e) if passing(&e) => return Err(e),
                     plan => plan,
                 };
                 // Check owner fields before recording even a stale result.
                 if let Ok((next, _)) = &plan
-                    && let Err(err) = edit::authorize_change(m, &old, next)
+                    && let Err(err) = edit::authorize_change(m, &old, next, now)
                 {
                     break 'edit Err(err);
                 }
+                let plan = match plan {
+                    Ok((mut doc, mut event)) if event["verb"] == "revert" => {
+                        waiver::prune(&mut doc, now);
+                        waiver::prune_superseded(h, &mut doc).await?;
+                        let checked = waiver::attribute(
+                            &old, &mut doc, &event, base.0, &stamp, now, readable,
+                        );
+                        let keys = event["keys"].as_array_mut().unwrap();
+                        keys.retain(|key| key != "waivers");
+                        if old.get("waivers") != doc.get("waivers") {
+                            keys.push(json!("waivers"));
+                        }
+                        checked.map(|()| (doc, event))
+                    }
+                    plan => plan,
+                };
                 // v2 CapsWrite: a retry which has already converged is
                 // unchanged even when the caller's snapshot is stale. A
                 // revert compares after its holds are normalized.
@@ -490,7 +554,21 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
             }
         };
         let prepared = async {
-            let (document, mut event) = planned?;
+            let (mut document, mut event) = planned?;
+            let expired = waiver::prune(&mut document, now);
+            let superseded = if matches!(input, Input::HeadChanged)
+                || matches!(input, Input::Request(_)) && event["verb"] == "revert"
+            {
+                false // Already normalized before authorization and comparison.
+            } else {
+                waiver::prune_superseded(h, &mut document).await?
+            };
+            if expired || superseded {
+                let keys = event["keys"].as_array_mut().unwrap();
+                if !keys.iter().any(|key| key == "waivers") {
+                    keys.push(json!("waivers"));
+                }
+            }
             if matches!(input, Input::Initialize) && event.get("reverted_to").is_some() {
                 // Restoring committed state neither enrolls accounts nor activates rules.
                 validate::typed(&document)?;
@@ -612,7 +690,7 @@ pub async fn expire(h: &dyn Hub, time: Time) -> Result<()> {
     // Each removal is a revision and an event with that hold's end.
     for _ in 0..=crate::dispatch_hold::MAX_HOLDS {
         if apply(h, Input::Tick(time)).await?.value.is_none() {
-            return Ok(());
+            return apply(h, Input::HeadChanged).await.map(|_| ());
         }
     }
     bail!("more holds to expire")

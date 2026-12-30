@@ -13,6 +13,8 @@ static FILES: LazyLock<Value> = LazyLock::new(|| {
         };
     }
     schemas!(
+        "bridge" / "evt.bridge.turn.v2",
+        "bridge" / "evt.bridge.turn.v3",
         "bridge" / "seat-parts.v1",
         "bridge" / "seat-ref.v1",
         "common" / "binding.v1",
@@ -31,6 +33,10 @@ static FILES: LazyLock<Value> = LazyLock::new(|| {
         "lander" / "file.lander.landing.v1",
         "lander" / "landing-attempt.v2",
         "lander" / "landing-attempt.v4",
+        "lander" / "landing-attempt.v5",
+        "rules" / "doc.rules.v2",
+        "lander" / "landing-attempt.v6",
+        "lander" / "landing-attempt.v7",
         "owner" / "evt.owner.answer.v1",
         "owner" / "evt.owner.decided.v1",
         "release" / "file.release.release.v1",

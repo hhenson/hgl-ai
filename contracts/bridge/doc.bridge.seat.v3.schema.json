@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.bridge.seat.<seat>: what a seat has in hand (bridge card), under the seat's parts (`<seat>` as seat-parts.v1 keys it: `worker.impl.hgl-ai.2734`, `control.designer`, `topic.designer.hgl-ai.2445`). Level: the task's (page 2, the two levels of state); a binding's session is named here, and is the model's, in the vendor's CLI. One document for each seat; a worker's is the worker's on whichever host it is bound, and is there only by the coordinator's word (req.bridge.bind). A control seat's names its topics; each topic has a document of its own, shaped as a worker's. Every write is the kit's put-if-revision at the revision read; the bridge writes here first and the note's end (doc.bridge.note) second. From v2 SeatTurn and EndedRecord (crates/proto/src/records.rs) and TaskFile's seat, repo and issue; the rest is added (card). Replaces doc.bridge.task.<seat>.<repo>.<n>: its releases, barred asks, copies and dropped messages are gone with standing seats and the reviewer's copy. Left out of TaskFile: as before, tree's (cmd.tree.make returns it whole). v3 (hgl-ai#4960): a kept end and its round-end-done body are evt.bridge.turn.v3's, whose closed `ending.kind` gains `refused`, so the document takes the next major number. Nothing else differs from doc.bridge.seat.v2, which stays while a unit.toml names it.",
+  "description": "doc.bridge.seat.<seat>: what a seat has in hand (bridge card), under the seat's parts (`<seat>` as seat-parts.v1 keys it: `worker.impl.hgl-ai.2734`, `control.designer`, `topic.designer.hgl-ai.2445`). Level: the task's (page 2, the two levels of state); a binding's session is named here, and is the model's, in the vendor's CLI. One document for each seat; a worker's is the worker's on whichever host it is bound, and is there only by the coordinator's word (req.bridge.bind). A control seat's names its topics; each topic has a document of its own, shaped as a worker's. Every write is the kit's put-if-revision at the revision read; the bridge writes here first and the note's end (doc.bridge.note) second. From v2 SeatTurn and EndedRecord (crates/proto/src/records.rs) and TaskFile's seat, repo and issue; the rest is added (card). Replaces doc.bridge.task.<seat>.<repo>.<n>: its releases, barred asks, copies and dropped messages are gone with standing seats and the reviewer's copy. Left out of TaskFile: as before, tree's (cmd.tree.make returns it whole). v3 (hgl-ai#4960): a kept end and its round-end-done body are evt.bridge.turn.v3's, whose closed `ending.kind` gains `refused`, so the document takes the next major number. Fields added in v3: `turn.flow` (hgl-ai#6694) and `result` in each `turn.matched` entry (hgl-ai#6957). doc.bridge.seat.v2 stays while a unit.toml names it.",
   "type": "object",
   "properties": {
     "seat": {
@@ -97,7 +97,111 @@
         "matched": {
           "type": "object",
           "additionalProperties": {
-            "$ref": "#/properties/asks/items"
+            "$ref": "#/properties/asks/items",
+            "properties": {
+              "result": {
+                "type": "object",
+                "description": "Optional display snapshot on an admitted build or test match. The bridge copies only the named fields present in the verified build record and, for note.test, the verified test run record. Writers omit logs, paths and private request data, including in step reasons. The snapshot leaves the scope and authority of the match unchanged. Writers and readers refuse a result on any match kind other than build or direct test.",
+                "properties": {
+                  "build": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "$ref": "../builder/summary.v1.schema.json#/properties/id"
+                      },
+                      "head": {
+                        "$ref": "../builder/summary.v1.schema.json#/properties/head"
+                      },
+                      "platform": {
+                        "$ref": "../builder/summary.v1.schema.json#/properties/platform"
+                      },
+                      "arch": {
+                        "$ref": "../builder/summary.v1.schema.json#/properties/arch"
+                      },
+                      "host": {
+                        "$ref": "../builder/summary.v1.schema.json#/properties/host"
+                      },
+                      "status": {
+                        "$ref": "../builder/summary.v1.schema.json#/properties/status"
+                      },
+                      "steps": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/name"
+                            },
+                            "status": {
+                              "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/status"
+                            },
+                            "reason": {
+                              "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/reason"
+                            },
+                            "selection": {
+                              "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/selection"
+                            },
+                            "trigger_skip": {
+                              "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/trigger_skip"
+                            },
+                            "left_for": {
+                              "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/left_for"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "status"
+                          ],
+                          "oneOf": [
+                            {},
+                            {"required": ["log"]},
+                            {"required": ["log_dir"]},
+                            {"required": ["path"]},
+                            {"required": ["log_path"]},
+                            {"required": ["artifacts"]},
+                            {"required": ["first_attempt"]}
+                          ]
+                        }
+                      }
+                    },
+                    "$ref": "#/properties/turn/properties/matched/additionalProperties/properties/result/oneOf/0",
+                    "oneOf": [{}, {"required": ["test"]}]
+                  },
+                  "test": {
+                    "$ref": "#/properties/turn/properties/matched/additionalProperties/properties/result/properties/build"
+                  }
+                },
+                "required": [
+                  "build"
+                ],
+                "oneOf": [
+                  {
+                    "oneOf": [
+                      {},
+                      {"required": ["log"]},
+                      {"required": ["log_dir"]},
+                      {"required": ["failure_logs"]},
+                      {"required": ["path"]},
+                      {"required": ["log_path"]},
+                      {"required": ["reason"]},
+                      {"required": ["asked"]},
+                      {"required": ["request"]},
+                      {"required": ["requester"]},
+                      {"required": ["test_plan"]},
+                      {"required": ["handoff"]},
+                      {"required": ["completion"]},
+                      {"required": ["files"]},
+                      {"required": ["packed"]},
+                      {"required": ["errors"]},
+                      {"required": ["tests"]},
+                      {"required": ["resources"]},
+                      {"required": ["notify"]},
+                      {"required": ["notify_parts"]}
+                    ]
+                  }
+                ]
+              }
+            }
           },
           "description": "Public snapshots keyed by note envelope id. Before reserving the turn read each doc.bridge.note revision, including absence. Reserve turn.notes under the seat revision and durably bind each expected note revision, checked match, source row and recipient privately to this reservation. Fence competing changes to the wait and preserve it and all submission state. Claim doc.bridge.note.end for this turn only at the revision read before reservation. Never refresh a reservation's expected revision or retry a withdrawn turn. On uncertainty, restart or takeover, fence the pending claim at its expected note revision. Create a missing document or rewrite an unended one unchanged. On conflict reread the end. A newer revision with no end also rules out the old claim. A winning fence blocks the delayed claim. Only a proven loss releases that note's reservation with its full wait intact. For a proven claim on the same seat, commit the snapshot here and retire only its wait in one guarded seat write. If a topic admits a parent control's wait, persist the topic snapshot first, then retire the fenced source row under the parent revision. Keep the topic record until both writes finish. Resume either write idempotently before delivery or deciding an end, even after note expiry. Never remove a topic wait in its place. Each key occurs once in turn.notes. Replay uses that snapshot without rematching or consuming twice. Older turns can lack this map."
         },
@@ -590,6 +694,22 @@
   "oneOf": [
     {
       "properties": {
+        "turn": {
+          "properties": {
+            "matched": {
+              "additionalProperties": {
+                "description": "A result can accompany only an admitted build or direct test match.",
+                "oneOf": [
+                  {},
+                  {
+                    "properties": {"kind": {"enum": ["debug", "tests", "question"]}},
+                    "required": ["result"]
+                  }
+                ]
+              }
+            }
+          }
+        },
         "seat": {
           "properties": {
             "kind": {
@@ -608,6 +728,9 @@
     },
     {
       "properties": {
+        "turn": {
+          "$ref": "#/oneOf/0/properties/turn"
+        },
         "seat": {
           "properties": {
             "kind": {

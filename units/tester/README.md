@@ -46,7 +46,16 @@ The kit owns delivery. The hub run document holds the frozen ask and
 result. During `unskip`, the handler queues the run through the kit's
 fenced hub. After a create conflict or lost acknowledgement, event intake
 retries transient reads on the hub clock and checks the saved ask.
-A build event starts one run. `doc.tester.built.*` keeps the run's ID under the
+A compile-only event starts no run. The tester watches build records,
+including existing records at startup and after a gap. A kept build's
+`gate` names the only run that may test it. The tester checks the compiled
+event, claims that ID in the ordinary queue and verifies the packed recipe
+against the admission. For `repository` it freezes the admitted plan in the
+run and checks it again on recovery. The builder can release the pin when
+that run durably ends, including when it ends without a verdict. Neither
+`again` nor `fresh` can repeat it. Another run needs a new kept build.
+
+An ordinary handoff starts one run. `doc.tester.built.*` keeps the run's ID under the
 event's ID and the build, so the event finds its run also when the builder
 publishes it again after the hub's duplicate window (hgl-ai#6295). A run saved
 by an older tester has no such document. Its ID has the time of the first
@@ -222,6 +231,24 @@ setup record proves the test was never authorized, so recovery can
 release the claim once cap exits. Ambiguous records still block startup, and the error
 names them. A record also names the start of the host in which its command ran, so
 `hgl-ai restart HOST` (or a reboot by hand) clears each one from before it.
+
+On Linux and macOS a step's `run` in `tests.toml` is no shell script. It has these forms,
+joined by `&&`, and the last one is a program:
+
+- `cd DIR`
+- `tar -xf artifacts/PATH`, which unpacks the whole archive. Names of members after the
+  path are not accepted: put what a step needs alone into an archive of its own.
+- a program with a slash in its name, such as `tests/check` or `./check`, with its
+  arguments. Quotes work as in a shell, but the word `&&` always joins two parts, also in
+  quotes: no argument can be `&&`. Variables, patterns and pipes do not work.
+
+Each path is relative and has no `..`. Before the first step starts, the tester checks the
+command of every step that is due (hgl-ai#7140). If one cannot start, the run fails at once
+and no step runs. The reason of the step names the part that is not accepted, by its text
+or its number, and these forms. It is the number where the part can have an absolute path.
+That is a result as any other, and the run is not asked for again. In a request for
+[named programs](#named-programs-for-stack-diagnosis) such a program is `not_run` instead.
+On Windows `run` is [PowerShell](#windows-x64), and this check does not apply.
 
 A step whose `run` names a file or directory that the pack does not have fails at
 once, and the reason names it (hgl-ai#4213). The cause is in the change, so the
@@ -476,7 +503,8 @@ does not name is unknown there: that host would end its artifacts as not run.
   copied and size for that file.
 
 A compatible tester watches queued and running tests and unfinished nightly plans
-of configured peers. After three missed beats it waits another `peer_grace_seconds`
+of configured peers. After as many missed beats as the peer states in `silent_after`
+of its sign of life (three if absent) it waits another `peer_grace_seconds`
 (1 to 86400, default 300, in `[tester]`). The hub dates both the sign of life and
 the latest claim write. Grace starts at the later of sign expiry and that write,
 or at the write alone if there is no sign. Checks repeat at most 30 seconds apart
@@ -519,12 +547,13 @@ refusal names it too. For a run that waits for another one that is the other's.
 - Another tester acts for one that will not come back (hgl-ai#4311). Take that one out of
   `[tester.peers]` on the other's host, and send `override end RUN --host HOST`, where HOST
   is that other one. With one identity for the unit there is nothing to take out. The kit's
-  sign of life, `doc.tester.alive.<host>`, must have stopped, for three of its beats by the
-  hub's clock. `again` then places the run at a tester that can run it. `fresh` does the
-  same for a verdict. `end` also ends a run that such a tester's `fresh` promised and never
-  queued. Each attempt to write looks for that tester again. A change that was made stays
-  made: the same request asked again (`--id`) goes where it went first and says so, also
-  once that tester is back.
+  sign of life, `doc.tester.alive.<host>`, must have stopped, for as many of its beats as it
+  states in `silent_after` (three if absent) by the hub's clock. `again` then places
+  the run at a tester that can run it. `fresh` does the same for a verdict. `end` also ends
+  a run that such a tester's `fresh` promised and never queued. Each attempt to
+  write looks for that tester again. A change that was made stays made: the same
+  request asked again (`--id`) goes where it went first and says so, also once that
+  tester is back.
 - After a cap that ended without its result no test starts, and the check `cap recovery`
   of `health` says so. `hgl-ai restart HOST` clears that.
 - A task that is over has its runs ended. Once the coordinator gives it out again, after
@@ -532,6 +561,91 @@ refusal names it too. For a run that waits for another one that is the other's.
   `debug` or `write-tests` that comes after the closure lifts it. A closure from before the
   latest of these changes nothing, also when `unskip` gives it late (hgl-ai#4642).
 - `override skip MESSAGE` sets aside a message that the tester cannot get past.
+
+## Reading a build resource
+
+On Linux and macOS a test step can ask for a directory from the build under test.
+
+```toml
+needs = ["resource:support_lib/plain"]
+env = { SUPPORT_DIR = "${HGL_AI_RESOURCE_SUPPORT_LIB}" }
+```
+
+Omit `/plain` when the build lists only one mode for that name. The tester
+checks the tar's SHA-256 and gives the step read access to the extracted
+directory. Archives may contain directories and regular files. Runs can
+share a directory while their input key and archive digest agree.
+
+If the tester cannot supply the directory, the step still runs. Both variables
+above stay unset. The step log gives the reason. The step's `resources` in the
+run record lists each resource with its key when taken or its reason when missing.
+
+## Reusing test output on one host
+
+On Linux and macOS, opt in by setting a step environment value to
+`$HGL_AI_REUSE_DIR` or `${HGL_AI_REUSE_DIR}` in `tests.toml`.
+
+```toml
+[[step]]
+name = "suite"
+run = "tests/check"
+env = { CACHE = "${HGL_AI_REUSE_DIR}" }
+```
+
+Both variables give the absolute path of a private, writable directory in
+this attempt's scratch. The step gets a fresh copy of the repository's
+eligible entries. Other steps get no access by default. This adds no cap
+grant and is independent of the read-only build resources above.
+
+Choose a key of 64 lowercase hexadecimal characters covering all inputs,
+including the toolchain and target. On a miss, populate a directory such as
+`.making-one` in the same directory and rename it to the key when complete.
+Use ordinary directories and regular files without links, at most 64
+directory levels including the key. Files keep owner execute permission.
+If two names coincide on the destination filesystem, Tester discards
+the whole copy of that key.
+Treat any miss as a cold start.
+
+Every opted-in packed run can read. Tester saves new keys from the final
+attempt of a passing step in a release run of a main artifact or release
+build, including a nightly run of that artifact. The build must have its
+own work, no omission, and equal head and base. Runs testing a different
+build, named runs, Ready and gates cannot publish. Edits to existing keys
+stay private. Tester copies new entries to staging and renames them under
+a lock. The first complete publication wins.
+
+The host keeps entries under `test-reuse` in the tester root, outside
+task and run cleanup. Set `reuse_seconds` in `[tester]` and restart to
+change the maximum age from seven days (604800 seconds). Zero disables
+reuse and saving. Each opted-in step sweeps abandoned staging directories
+and expired entries across repositories. Expired entries miss for new
+readers. Each step lists the repository and keys it holds through retries.
+Cleanup can remove an expired entry on the first sweep after its last
+reader finishes, even while other keys are in use. All steps in one
+process share one lock per store. After a crash the next sweep discards
+the abandoned lists.
+
+## Named programs for stack diagnosis
+
+The lander sends `req.tester.programs.v2` with the build, tree, stack
+generation and unique program names. The tester checks the compiled proof
+and reservation again when a place opens. A released or expired reservation
+or missing pack gives `build_not_kept`. Version 1 still accepts a build
+and program names without the stack fields.
+
+Set `program_slots` in `[tester]` to limit concurrent requests on this host
+(default 2, range 1 to 16, applied at startup). Each uses an ordinary place
+behind waiting gates. Set `program_names` to limit names per request
+(default 32, range 1 to 256).
+
+A request runs each selected program once with its prerequisites. Kept
+packs share a local copy until expiry. Every run gets a private workspace.
+A single runner opting into program selection can also take individual
+identifiers such as `crate:lists`. The answer lists each name as `passed`,
+`failed` or `not_run`. The tester publishes named start and end events.
+The request journal keeps findings through redelivery. After a restart or
+`test override end RUN`, unfinished names get `not_run`. These requests
+write no gate run or verdict.
 
 ## Retrying failed programs in a packed step
 

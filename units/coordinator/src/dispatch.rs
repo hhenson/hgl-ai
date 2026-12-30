@@ -32,10 +32,14 @@ use std::{
 
 mod closing;
 pub mod expected;
+mod follow;
+pub use follow::{Follow, watch_follow};
 mod held;
 mod helper;
+mod join;
 mod landing;
 mod reading;
+mod refill;
 mod routing;
 mod seat_failures;
 mod seats;
@@ -45,10 +49,28 @@ use closing::Lands;
 pub(crate) use held::Questions;
 pub use reading::Kept;
 pub(crate) use reading::{Reading, Text};
+pub use refill::Refiller;
 pub use triage::watch_retries;
 
 pub(crate) const KEY: &str = "doc.coordinator.pool";
 pub(crate) const RULES: &str = "doc.rules.rules";
+
+fn token(part: &str) -> Result<String> {
+    hgl_ai_kit::key_token(part).map_err(anyhow::Error::msg)
+}
+
+async fn save(hub: &dyn Hub, key: &str, old: Option<&Doc>, value: Value) -> Result<()> {
+    match old {
+        Some(d) if d.value == value => (),
+        Some(d) => {
+            hub.doc_update(key, value, d.revision).await?;
+        }
+        None => {
+            hub.doc_create(key, value).await?;
+        }
+    }
+    Ok(())
+}
 
 /// Publish saved transitions under their original IDs, then commit the cleared outbox.
 async fn publish_pending(
@@ -103,6 +125,8 @@ pub struct Settings {
     pub bind_seconds: u32,
     /// Read by [`crate::Live`], which judges each value alone.
     pub tuning: Option<toml::Value>,
+    #[serde(default)]
+    pub follow: BTreeMap<String, Follow>,
 }
 
 #[async_trait]
@@ -389,7 +413,7 @@ struct Unassigned {
 
 impl Step {
     fn admission(&self) -> Option<u64> {
-        (self.asked.is_none() && self.resent.is_none()).then_some(self.trigger)
+        (self.asked.is_none() && !self.in_place()).then_some(self.trigger)
     }
 }
 
@@ -520,6 +544,24 @@ impl Row {
             }
             for report in &mut self.reports {
                 report.date(hub, saved).await?;
+            }
+            // A legacy sequence can predate this EVT even when its creation
+            // time is lost. GONE adds no mark to a saved request's IDs.
+            let mut retries = Vec::new();
+            for last in self.failures.values_mut() {
+                retries.push((last.at, &mut last.at_in));
+            }
+            if let Some(last) = &mut self.refused_commit {
+                retries.push((last.at, &mut last.at_in));
+            }
+            if let Some(spent) = &mut self.spent {
+                retries.push((spent.request.at, &mut spent.request.at_in));
+                retries.push((spent.tried, &mut spent.tried_in));
+            }
+            for (seq, origin) in retries {
+                if seq != 0 && origin.is_none() {
+                    *origin = Origin::left(hub, seq, saved).await?;
+                }
             }
             self.one_more.date(hub, saved).await?;
             if let Some(step) = &mut self.pending {
@@ -1126,6 +1168,26 @@ pub(crate) async fn holding(
     Ok(found)
 }
 
+/// What says which account can take a worker, as one step reads it.
+struct Accounts {
+    rules: Rules,
+    usage: Vec<crate::UsageRecord>,
+    signed_out: BTreeSet<allowance::Login>,
+    now: Time,
+}
+
+impl Accounts {
+    fn pool<'a>(&'a self, snapshot: &'a Snapshot) -> Pool<'a> {
+        Pool {
+            rules: &self.rules,
+            snapshot,
+            usage: &self.usage,
+            signed_out: &self.signed_out,
+            now: self.now,
+        }
+    }
+}
+
 /// A bridge gave no answer to a bind, or to its void. The outcome is not known,
 /// so the task keeps its place, and no other task waits for it (#4239).
 #[derive(Debug)]
@@ -1302,6 +1364,7 @@ impl Dispatch {
                         "evt.bridge.note",
                         "evt.scheduler.tick",
                         "evt.roles.asked",
+                        "evt.roles.refilled",
                     ],
                 ]
                 .concat(),
@@ -1384,7 +1447,7 @@ impl Handling<'_> {
             .flatten()
             .reduce(At::or_newer)
             // The row keeps a repeated request, and no label makes it anew.
-            .filter(|_| step.resent.is_none());
+            .filter(|_| !step.in_place());
         let held_class = journal.row.work.class;
         let refused_before = journal.row.refused_offers.len();
         let mut outcome = Box::pin(self.resolve(hub, journal, &mut revision, retry)).await?;
@@ -1661,8 +1724,18 @@ impl Handling<'_> {
         past: Option<&Task>,
         own: Option<&Task>,
     ) -> Result<()> {
-        for input in self.review_inputs(hub).await? {
-            let task = &input.task;
+        let inputs = self.review_inputs(hub).await?;
+        let mut tasks: Vec<_> = inputs.into_iter().map(|input| input.task).collect();
+        // A pushed pin can wait for the same account before it has any
+        // review inputs. Offer it room before admitting a new task.
+        if let Some((rows, _)) = self.reading.rows(hub).await? {
+            for row in rows {
+                if row.review.step.is_none() && row.has_pin_correction() {
+                    tasks.push(row.task.clone());
+                }
+            }
+        }
+        for task in &tasks {
             if repo.is_some_and(|r| r != task.repo) || past == Some(task) {
                 continue;
             }
@@ -1829,7 +1902,7 @@ impl Handling<'_> {
                         journal
                             .reservations
                             .retain(|(w, b)| w != &step.worker || b != &pick.binding);
-                        if step.incomplete_labels && step.resent.is_none() {
+                        if step.incomplete_labels && !step.in_place() {
                             journal.row.work.class = None;
                         }
                         // Nothing of its own tries this task again. After an
@@ -1839,7 +1912,7 @@ impl Handling<'_> {
                             let limit = self.tuning.get().escalation_bytes;
                             let why = journal.row.bind_refusal(&asked.request, &reason, limit);
                             journal.row.refused_binds.insert(asked.request.clone(), why);
-                        } else if step.resent.is_none() {
+                        } else if !step.in_place() {
                             journal.row.wants_room = journal.row.deferred.is_none();
                             // A fenced request or an active turn says nothing
                             // about whether the bridge takes this mix choice.
@@ -1869,7 +1942,11 @@ impl Handling<'_> {
         journal.row.parked = step.choice.as_ref().err().and_then(Refusal::word);
         journal.row.repo_full =
             step.choice.as_ref().err().and_then(|r| r.cause) == Some(crate::Cause::RepoFull);
-        if step.choice.is_ok() {
+        if let Some(kept) = step.keeps() {
+            // Older rows went by the decision that bound the worker, which is
+            // another now.
+            journal.row.last_note.get_or_insert_with(|| kept.to_owned());
+        } else if step.choice.is_ok() {
             // The note can outlive JetStream's duplicate window.
             let note = step.note();
             let sent = hub.fetch(note.id.as_deref().unwrap()).await?;
@@ -1893,6 +1970,8 @@ impl Handling<'_> {
             } else if !overtaken {
                 self.notes.send(hub, &step.worker.seat(), note).await?;
             }
+        }
+        if step.choice.is_ok() {
             journal.row.wants_room = false;
             journal.row.awaits = None;
             journal.row.short = None;
@@ -1999,6 +2078,29 @@ impl Handling<'_> {
         journal.end_ask(worker, ask);
         journal.save(hub, revision).await?;
         Ok(())
+    }
+
+    /// The accounts as a worker that is bound already is picked for by them, with
+    /// the task's own work and its ends in the snapshot.
+    async fn accounts(
+        &self,
+        hub: &dyn Hub,
+        rules: Rules,
+        row: &Row,
+        s: &mut Snapshot,
+    ) -> Result<Accounts> {
+        s.tasks.insert(row.task.clone(), row.work.clone());
+        let review = Some((&rules, &self.landing, self.tuning.get()));
+        self.reading.restore(hub, &row.task, s, review).await?;
+        let usage = self.reading.usage(hub).await?;
+        let (signed_out, waiting) = allowance::state(hub).await?;
+        s.waiting_offers = waiting;
+        Ok(Accounts {
+            rules,
+            usage,
+            signed_out,
+            now: hub.clock().now(),
+        })
     }
 
     async fn recommend(
@@ -2177,6 +2279,7 @@ impl Handling<'_> {
             delivered_in: None,
             asked: None,
             resent: None,
+            moved: None,
             scope: freed.then(|| crate::review::scope(&row.task)),
             worker,
             class,
@@ -2785,11 +2888,16 @@ impl Handling<'_> {
             Box::pin(self.offer_room(hub, m.place.seq, true, Some(m))).await?;
             return Ok(Handled::Done);
         }
+        if let Fact::Limited(worker) = &fact {
+            Box::pin(self.move_worker(hub, worker, m.place.seq)).await?;
+            return Ok(Handled::Done);
+        }
         if m.env.kind == "evt.scheduler.tick" {
             expected::observe(hub, m).await?;
             Box::pin(self.remind_controller(hub)).await?;
         }
         Box::pin(self.triage(hub, m)).await?;
+        Box::pin(self.refill(hub, m)).await?;
         if let Fact::StepAgain(task) = &fact {
             Box::pin(self.step_again(hub, task, m.place.seq)).await?;
             return Ok(Handled::Done);
@@ -2878,6 +2986,18 @@ impl Handling<'_> {
             } else {
                 None
             };
+            // Only an accepted train can offer its resulting main. MainWrite
+            // has checked the entire remaining suffix and saved the tip.
+            if landed
+                && let Some(repo) = repo.as_deref()
+                && !self.landing.followed(repo)
+                && self.tuning.follow().get(repo).is_some_and(|f| f.enabled)
+                && routing::newest_main(hub, repo)
+                    .await?
+                    .is_some_and(|(_, tip)| m.body["merge"]["resulting_main"] == tip)
+            {
+                follow::record(hub, repo, m).await?;
+            }
             if let Some(task) = &task
                 && (landed || began)
             {
@@ -3216,8 +3336,7 @@ impl Handling<'_> {
                     Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,
                 };
-                row.reports
-                    .retain(|r| !r.awaiting_reminder() || !r.implementor());
+                row.reports.retain(|r| !r.resolved_by_ready(at));
                 if let Some(order) = self.told_before(hub, row, m, at).await? {
                     row.routing.repeat(at, order);
                 }
@@ -3414,6 +3533,7 @@ impl Handling<'_> {
             // Nothing new is known. The route below tries the ask again.
             Fact::Again(_) => false,
             Fact::Rules
+            | Fact::Limited(_)
             | Fact::Allowance
             | Fact::Reading(_)
             | Fact::HelperAsked(_)
@@ -3520,7 +3640,7 @@ impl Unit for Dispatch {
                     "check the rules and hub",
                 ))
             });
-        let check = match rules {
+        let check = match &rules {
             Ok(r)
                 if r.tasks_in_hand.is_some()
                     && r.mix
@@ -3554,8 +3674,16 @@ impl Unit for Dispatch {
             crate::again::check(&crate::again::RUN, ctx.hub.as_ref()).await,
             not_run,
             triage,
+            refill::check(hub, rules.as_ref().ok()).await,
             Check::ok("nightly", "switched off"),
         ];
+        if rules.as_ref().is_ok_and(|r| join::unreadable(&r.flow)) {
+            checks.push(Check::warn(
+                "flow",
+                "unreadable flow row, using default join requirements where reached",
+                "check flow selectors and join needs in the live rules",
+            ));
+        }
         checks.extend(expected);
         checks
     }

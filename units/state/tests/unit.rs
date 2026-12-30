@@ -7325,12 +7325,16 @@ async fn a_soft_limit_warning_never_waits_for_allowance() {
             assert_ne!(task["state"]["for"], "allowance");
         }
     }
-    // A spent allowance still waits, until the same seat is bound again.
+    // An idle seat has no work to block. An assignment to that seat does.
     let (_, c) = context();
     let p = Projector::default();
     apply(&p, &c, seat("limited"), 1).await;
-    assert_eq!(get(&c, key).await["state"]["for"], "allowance");
+    assert_eq!(get(&c, key).await["state"]["name"], "QUEUED");
     apply(&p, &c, seat("bound"), 2).await;
+    assert_eq!(get(&c, key).await["state"]["for"], "turn");
+    apply(&p, &c, seat("limited"), 3).await;
+    assert_eq!(get(&c, key).await["state"]["for"], "allowance");
+    apply(&p, &c, seat("idle"), 4).await;
     assert_eq!(get(&c, key).await["state"]["for"], "turn");
 }
 
@@ -7807,6 +7811,252 @@ fn landing_status(outcome: &str, lines: &[(&str, &str, &str)]) -> Value {
         }
     }
     v
+}
+
+#[tokio::test]
+async fn default_rules_keep_review_and_landing_waits_with_independent_times() {
+    use hgl_ai_kit::Hub;
+
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    bus.connect("rules")
+        .doc_create("doc.rules.rules", json!({}))
+        .await
+        .unwrap();
+    let p = Projector::default();
+    let key = "task.demo.17";
+    let head = "a".repeat(40);
+    let mut pr = forge_pr_at("opened", &head);
+    pr["env"]["about"]["issue"] = json!(17);
+    apply(&p, &c, pr, 1).await;
+    let opened = get(&c, key).await;
+    assert_eq!(opened["open_waits"], json!([]));
+    assert!(opened.get("labels").is_none());
+
+    clock.advance(chrono::Duration::minutes(1));
+    apply(&p, &c, ready(18, &head), 2).await;
+    let review = get(&c, key).await["waits"].clone();
+    assert_eq!(review["on"], "review");
+
+    clock.advance(chrono::Duration::minutes(1));
+    let queued = landing_status("not_ready", &[("gate", "missing", "running")]);
+    apply(&p, &c, queued.clone(), 3).await;
+    let task = get(&c, key).await;
+    let queue = task["open_waits"][1].clone();
+    assert_eq!(task["state"]["for"], "review");
+    assert_eq!(task["waits"], review);
+    assert_eq!(task["open_waits"], json!([review, queue]));
+    assert_eq!(queue["on"], "queue");
+    assert_ne!(review["since"], queue["since"]);
+
+    let mut labels = labelled(&["urgent-fix", "bug"]);
+    labels["body"]["number"] = json!(17);
+    clock.advance(chrono::Duration::minutes(1));
+    apply(&Projector::default(), &c, labels, 4).await;
+    let task = get(&c, key).await;
+    assert_eq!(task["labels"], json!(["urgent-fix", "bug"]));
+    assert_eq!(task["open_waits"], json!([review, queue]));
+    apply(&p, &c, forge_pr_at("labelled", &head), 5).await;
+    assert_eq!(get(&c, key).await["labels"], task["labels"]);
+
+    let mut receipt = example("evt.roles.receipt.v2", "v3-review-final-of-x");
+    receipt["env"]["about"] = queued["env"]["about"].clone();
+    receipt["env"]["about"]["issue"] = json!(17);
+    receipt["body"]["repo"] = json!("demo");
+    receipt["body"]["pr"] = json!(18);
+    receipt["body"]["head"] = json!(head);
+    receipt["body"]["reviewer"] =
+        json!({"kind":"worker","role":"review-final","repo":"demo","issue":17});
+    clock.advance(chrono::Duration::minutes(1));
+    apply(&p, &c, receipt, 6).await;
+    let task = get(&c, key).await;
+    assert_eq!(task["state"]["for"], "queue");
+    assert_eq!(task["waits"]["on"], queue["on"]);
+    assert_eq!(task["waits"]["since"], task["state"]["since"]);
+    assert_ne!(task["waits"]["since"], queue["since"]);
+    assert_eq!(task["open_waits"], json!([queue]));
+
+    let mut removed = labelled(&[]);
+    removed["body"]["number"] = json!(17);
+    apply(&p, &c, removed, 7).await;
+    assert_eq!(get(&c, key).await["labels"], json!([]));
+}
+
+#[tokio::test]
+async fn a_task_keeps_each_gate_platform_wait_at_its_own_start() {
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let p = Projector::default();
+    let mut gate = example("evt.builder.not_run.v1", "no-builder");
+    let mut pr = example("evt.forge.pr.v1", "opened");
+    pr["env"]["about"] = gate["env"]["about"].clone();
+    pr["env"]["about"]["issue"] = json!(17);
+    apply(&p, &c, pr, 1).await;
+    gate["body"]["base_sha"] = json!("b".repeat(40));
+    apply(&p, &c, gate.clone(), 2).await;
+    let key = "task.hgl-ai.17";
+    let first = get(&c, key).await;
+    let linux = first["open_waits"][0].clone();
+    assert_eq!(linux["on"], "build");
+    clock.advance(chrono::Duration::minutes(1));
+    gate["body"]["id"] = json!("20261218-172959-aaaaaa");
+    gate["body"]["platform"] = json!("macos");
+    gate["body"]["reason"] = json!("no macOS builder");
+    apply(&p, &c, gate, 3).await;
+    let task = get(&c, key).await;
+    let macos = task["open_waits"][1].clone();
+    assert_eq!(macos["detail"], "no macOS builder");
+    assert_ne!(macos["since"], linux["since"]);
+    assert_eq!(task["open_waits"], json!([linux, macos]));
+    assert_eq!(task["waits"], first["waits"]);
+}
+
+#[tokio::test]
+async fn a_limited_reviewer_leaves_the_clean_tasks_landing_wait_in_force() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.17";
+    let head = "a".repeat(40);
+    let mut open = forge_pr_at("opened", &head);
+    open["env"]["about"]["issue"] = json!(17);
+    apply(&p, &c, open, 1).await;
+    apply(&p, &c, ready(18, &head), 2).await;
+
+    let mut park = park_for("allowance");
+    park["env"]["about"] = json!({"repo":"demo","issue":17,"pr":18,"head":head});
+    park["body"]["rule"] = json!("ready-review");
+    park["body"]["reason"] = json!("the review account has spent its allowance");
+    let mut family = park.clone();
+    family["body"]["for"] = json!("family");
+    apply(&p, &c, family, 3).await;
+    apply(&p, &c, park, 4).await;
+    assert_waits(&get(&c, key).await, "allowance", "review account");
+
+    let mut receipt = example("evt.roles.receipt.v2", "v3-review-final-of-x");
+    receipt["env"]["about"] = json!({"repo":"demo","issue":17,"pr":18,"head":head});
+    receipt["body"]["repo"] = json!("demo");
+    receipt["body"]["pr"] = json!(18);
+    receipt["body"]["head"] = json!(head);
+    receipt["body"]["reviewer"] =
+        json!({"kind":"worker","role":"review-final","repo":"demo","issue":17});
+    apply(&p, &c, receipt.clone(), 5).await;
+    assert_eq!(get(&c, key).await["state"]["name"], "QUEUED");
+
+    let mut limited = example("evt.bridge.seat.v1", "bound");
+    limited["body"]["task"]["issue"] = json!(17);
+    limited["body"]["seat"] = receipt["body"]["reviewer"].clone();
+    limited["body"]["role"] = json!("reviewer");
+    limited["body"]["state"] = json!("limited");
+    limited["body"]["account"] = json!("claude-a");
+    limited["body"]["binding"]["account"] = json!("claude-a");
+    let queue = landing_status("not_ready", &[("gate", "missing", "running")]);
+    let mut gate = example("evt.builder.not_run.v1", "no-builder");
+    gate["env"]["about"] = queue["env"]["about"].clone();
+    gate["body"]["repo"] = json!("demo");
+    gate["body"]["head"] = json!(head);
+    gate["body"]["base_sha"] = queue["body"]["main"].clone();
+    apply(&p, &c, gate, 6).await;
+    assert_waits(&get(&c, key).await, "build", "");
+    apply(&p, &c, queue, 7).await;
+    apply(&p, &c, limited.clone(), 8).await;
+    assert_waits(&get(&c, key).await, "queue", "");
+
+    let [start, end] = author_allowance_turn(&head);
+    apply(&p, &c, start, 9).await;
+    assert_eq!(get(&c, key).await["state"]["name"], "CODING");
+    apply(&p, &c, ready(18, &head), 10).await;
+    apply(&p, &c, receipt, 11).await;
+    apply(&p, &c, end, 12).await;
+    assert_waits(&get(&c, key).await, "queue", "");
+
+    let reason = "no builder can run the landing gate";
+    let mut outside_queue = landing_status("not_ready", &[("gate", "missing", reason)]);
+    outside_queue["body"]
+        .as_object_mut()
+        .unwrap()
+        .remove("queue");
+    apply(&p, &c, outside_queue, 13).await;
+    assert_waits(&get(&c, key).await, "change", reason);
+    for opts in [&[][..], &["demo#17"]] {
+        let shown = status(&c, opts).await.unwrap();
+        assert!(shown.text.contains(reason), "{}", shown.text);
+    }
+
+    let record = "no build yet: it conflicts with #16, which is to land first";
+    let clash = landing_status("not_ready", &[("gate", "missing", record)]);
+    apply(&p, &c, clash, 14).await;
+    assert_waits(&get(&c, key).await, "change", "conflict #16");
+    for opts in [&["--for", "conflict"][..], &["demo#17"]] {
+        let shown = status(&c, opts).await.unwrap();
+        assert!(shown.text.contains(" conflict #16"), "{}", shown.text);
+    }
+
+    apply(&p, &c, close_at(&head), 15).await;
+    let mut block = park_for("owner");
+    block["env"]["about"]["issue"] = json!(17);
+    apply(&p, &c, block, 16).await;
+    let before = get(&c, key).await;
+    assert!(before.get("pr").is_none());
+    assert_waits(&before, "owner", "dependency");
+    apply(&Projector::default(), &c, limited, 17).await;
+    assert_eq!(get(&c, key).await["state"], before["state"]);
+}
+
+fn author_allowance_turn(head: &str) -> [Value; 2] {
+    let [_, mut start, mut end] = worker_turn("assign", "coordinator").map(in_v3);
+    for turn in [&mut start, &mut end] {
+        turn["env"]["about"] = json!({"repo":"demo","issue":17,"pr":18,"head":head});
+        for field in ["seat", "task", "target"] {
+            turn["body"][field]["issue"] = json!(17);
+        }
+        turn["body"]["start_head"] = json!(head);
+    }
+    end["body"]["trigger"][0]["issue"] = json!(17);
+    end["body"]["end_head"] = json!(head);
+    end["body"]["phase"] = json!("failed");
+    end["body"]["outcome"] = json!("failed");
+    end["body"]["ending"] = json!({"kind":"allowance-spent","why":"account spent"});
+    [start, end]
+}
+
+#[tokio::test]
+async fn a_deferred_ready_does_not_discharge_a_later_author_turn() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.17";
+    let (old, head) = ("a".repeat(40), "b".repeat(40));
+    let mut open = forge_pr_at("opened-with-files", &old);
+    open["env"]["about"]["issue"] = json!(17);
+    apply(&p, &c, open, 1).await;
+    let [first, mut first_end] = author_allowance_turn(&old);
+    first_end["body"]["ending"]["kind"] = json!("crashed");
+    apply(&p, &c, first, 2).await;
+    apply(&p, &c, ready(18, &head), 3).await;
+    assert_eq!(get(&c, key).await["pr"]["head"], old);
+    apply(&p, &c, first_end, 4).await;
+
+    let [mut later, mut later_end] = author_allowance_turn(&head);
+    let id = later["body"]["id"]
+        .as_str()
+        .unwrap()
+        .replace("-1-1", "-1-2");
+    later["body"]["id"] = json!(id);
+    later_end["body"]["id"] = json!(id);
+    later["env"]["about"]["head"] = json!(old);
+    apply(&p, &c, later, 5).await;
+    assert_eq!(get(&c, key).await["state"]["name"], "CODING");
+    let mut push = forge_pr_at("synchronized-with-files", &head);
+    push["env"]["about"]["issue"] = json!(17);
+    apply(&p, &c, push, 6).await;
+    assert_eq!(get(&c, key).await["pr"]["head"], head);
+    apply(&Projector::default(), &c, later_end, 7).await;
+    assert_waits(&get(&c, key).await, "allowance", "");
 }
 
 #[tokio::test]
@@ -9519,6 +9769,45 @@ async fn a_not_run_stall_that_names_its_seat_by_parts_is_a_row_of_the_task() {
     }
 }
 
+#[tokio::test]
+async fn reader_stopped_stalls_are_recorded_and_replayed() {
+    for name in ["reader-stopped", "reader-stopped-minimal"] {
+        let (_, c) = context();
+        let stall = example("evt.watcher.stall.v4", name);
+        apply(&Projector::default(), &c, stall.clone(), 1).await;
+        let entry = get(&c, "event.00000000000000000001").await;
+        assert_eq!(entry["message"]["body"], stall["body"], "{name}");
+        assert_eq!(entry["message"]["env"]["v"], 4, "{name}");
+        assert!(entry.get("pending").is_none(), "{name}");
+
+        // The first projector leaves only the index. Save the cold replay
+        // so we can check its event IDs even though the stall has no task row.
+        apply(&Projector::saving_every(1), &c, stall, 1).await;
+        let head = get(&c, "picture.head").await;
+        let ids = head["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|section| section["name"] == "ids")
+            .unwrap();
+        let part = ids["parts"][0].as_str().unwrap();
+        let saved = get(&c, &format!("picture.{part}")).await;
+        let ids: Value = serde_json::from_str(saved["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ids, json!([[1, entry["message"]["env"]["id"]]]), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_reader_stopped_stall_with_zero_waiting_is_refused() {
+    let (_, c) = context();
+    let stall = serde_json::from_str(
+        &inputs::CONTRACTS["watcher/evt.watcher.stall.v4.examples/bad/reader-stopped-zero-waiting.json"],
+    )
+    .unwrap();
+    refuse(&Projector::default(), &c, stall, 1, "zero waiting").await;
+    assert!(c.hub.doc_keys("doc.state.event.").await.unwrap().is_empty());
+}
+
 /// The coordinator's escalation, its note as the bridge takes it, and the
 /// controller's turn on it (hgl-ai#5125).
 fn escalation(reason: &str) -> [Value; 4] {
@@ -10242,6 +10531,7 @@ fn state_health_checks_settings_credential_and_schemas_offline() {
         "[state.hub]\nurl = \"nats://127.0.0.1:4222\"\n",
         "[state.hub]\nurl = \"nats://127.0.0.1:4222\"\ncredential = \"x\"\nextra = 1\n",
         "[state.hub]\nurl = \"   \"\ncredential = \"x\"\n",
+        "[state]\nusual_durations = 0\n[state.hub]\nurl = \"hub\"\ncredential = \"x\"\n",
     ] {
         fs::write(&host_file, bad_toml).unwrap();
         let (code, out, _) = run(&state_json);
@@ -10255,6 +10545,10 @@ fn state_health_checks_settings_credential_and_schemas_offline() {
         );
         assert_eq!(check_of(&report, "schemas")["level"], "ok", "{bad_toml:?}");
     }
+    // The last of them. The service names it, and does not start.
+    let (code, _, err) = run(&["serve", "--host-file", host_arg]);
+    assert_eq!(code, EXIT_FAIL);
+    assert!(err.contains("usual_durations is 0"), "{err}");
 
     // Configured URL (including password-only userinfo) is never echoed in either format.
     let secret = "pw".repeat(8);

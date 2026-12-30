@@ -1,0 +1,171 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Value of doc.coordinator.follow.<repo> (#6812). New in v3. Level: the task's. Encode the repo key part with key-token.v1. Only an enabled document with a latest landing and a branch reason of offer authorizes an attempt for that PR, issue, head and latest main. The offer revision is the hub document revision, outside this value. The bridge reserves against turn admission and rechecks the live revision and offer, host ownership, activity, train membership, PR and main immediately before work. A changed revision requires reading and checking the live offer again. Deduplicate attempts by repository, PR, head and main independently of the revision. Exclude attempts proved not_pushed by cmd.roles.follow-check.v1 from deduplication. Another attempt requires a live offer. An offer starts no turn, bind, note or build.",
+  "type": "object",
+  "required": [
+    "repo",
+    "enabled",
+    "through",
+    "serial",
+    "scanned",
+    "landings",
+    "branches"
+  ],
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
+    },
+    "enabled": {
+      "type": "boolean"
+    },
+    "through": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "seq",
+        "origin"
+      ],
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "origin": {
+          "type": "object",
+          "required": [],
+          "properties": {
+            "created": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+            },
+            "taken": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+            }
+          },
+          "description": "EVT stream creation and hub acceptance times when known, in RFC 3339 UTC with up to nanosecond precision. Keep the exact instants for stream-origin checks. An empty object records an unknown origin."
+        }
+      },
+      "description": "Last folded landing EVT place and origin. Null until a landing has been folded."
+    },
+    "serial": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Cumulative landing count. Fold a landing train once by merge.resulting_main."
+    },
+    "scanned": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Landing count at the last scan. Must be at most serial."
+    },
+    "landings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "main",
+          "members",
+          "landed",
+          "elapsed_seconds"
+        ],
+        "properties": {
+          "main": {
+            "type": "string",
+            "minLength": 40,
+            "maxLength": 40,
+            "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$"
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "PR numbers of the landing, including all members of a train.",
+            "oneOf": [
+              {
+                "const": [],
+                "description": "An empty list matches both branches and is refused."
+              },
+              {
+                "type": "array"
+              }
+            ]
+          },
+          "landed": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Landing time in Unix seconds."
+          },
+          "elapsed_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Null while waiting. Coalesced landings finish together. Include time waiting on running work and the interval. Conflict and train membership do not hold the measurement open."
+          }
+        }
+      },
+      "description": "The latest 256 landing measurements, oldest first. The last entry is the only possible target."
+    },
+    "branches": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "issue",
+          "head",
+          "behind",
+          "last_push",
+          "reason"
+        ],
+        "properties": {
+          "issue": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "head": {
+            "type": "string",
+            "minLength": 40,
+            "maxLength": 40,
+            "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$"
+          },
+          "behind": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of observed landings outstanding."
+          },
+          "last_push": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Unix seconds of the last successful tool push for this PR, or null if none. Preserve this value across later checks that do not push."
+          },
+          "reason": {
+            "enum": [
+              "offer",
+              "off",
+              "settling",
+              "turn",
+              "build",
+              "test",
+              "train",
+              "interval",
+              "superseded",
+              "current",
+              "conflict"
+            ],
+            "description": "offer permits an attempt. off is disabled. settling waits for the landing burst to settle. turn, build and test identify active work. train identifies current train membership. interval waits for the minimum time between pushes. superseded means a newer input replaced the candidate. current means the branch contains the target. conflict means a conflict was recorded for the target."
+          }
+        }
+      },
+      "description": "Keys are PR numbers in canonical positive decimal form. Check train members again when they leave the train."
+    }
+  }
+}

@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "file.tester.tests.v3: tests.toml read as JSON, with the same test selection, reuse rules and field meanings as file.tester.tests.v2. It takes each file that v2 takes. The file does not name its version. Each step has the fields of step.v2, with resource needs added. **Resource needs.** A step may declare resource:NAME or resource:NAME/MODE in needs. An explicit mode selects the matching resource row of the build. A bare name requires an unambiguous mode for the build platform. The tester verifies the artifact digest and supplies HGL_AI_RESOURCE_<NAME> (uppercase name) with the materialized directory. The step can refer to that variable in its own env to set the variable its command uses. A step cannot request two modes of the same name, since they would share a variable. When the resource is absent, ambiguous, missing or unverifiable, the tester leaves its variable unset, logs which case occurred and runs the step as usual. The resource condition itself does not fail the step. The tester omits any step env entry that refers to the unset resource variable.",
+  "type": "object",
+  "properties": {
+    "repo": {
+      "$ref": "file.tester.tests.v2.schema.json#/properties/repo"
+    },
+    "unit": {
+      "$ref": "file.tester.tests.v2.schema.json#/properties/unit"
+    },
+    "flakes": {
+      "$ref": "file.tester.tests.v2.schema.json#/properties/flakes"
+    },
+    "env": {
+      "$ref": "file.tester.tests.v2.schema.json#/properties/env"
+    },
+    "release": {
+      "$ref": "file.tester.tests.v2.schema.json#/properties/release"
+    },
+    "step": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "$ref": "../builder/step.v2.schema.json#/properties/name"
+          },
+          "run": {
+            "$ref": "../builder/step.v2.schema.json#/properties/run"
+          },
+          "cwd": {
+            "$ref": "../builder/step.v2.schema.json#/properties/cwd"
+          },
+          "env": {
+            "$ref": "../builder/step.v2.schema.json#/properties/env"
+          },
+          "platforms": {
+            "$ref": "../builder/step.v2.schema.json#/properties/platforms"
+          },
+          "arch": {
+            "$ref": "../builder/step.v2.schema.json#/properties/arch"
+          },
+          "on": {
+            "$ref": "../builder/step.v2.schema.json#/properties/on"
+          },
+          "paths": {
+            "$ref": "../builder/step.v2.schema.json#/properties/paths"
+          },
+          "memcap_gb": {
+            "$ref": "../builder/step.v2.schema.json#/properties/memcap_gb"
+          },
+          "parallel_safe": {
+            "$ref": "../builder/step.v2.schema.json#/properties/parallel_safe"
+          },
+          "memory_per_job_mib": {
+            "$ref": "../builder/step.v2.schema.json#/properties/memory_per_job_mib"
+          },
+          "job_budget_mib": {
+            "$ref": "../builder/step.v2.schema.json#/properties/job_budget_mib"
+          },
+          "jobs": {
+            "$ref": "../builder/step.v2.schema.json#/properties/jobs"
+          },
+          "min_jobs": {
+            "$ref": "../builder/step.v2.schema.json#/properties/min_jobs"
+          },
+          "cargo_group": {
+            "$ref": "../builder/step.v2.schema.json#/properties/cargo_group"
+          },
+          "cxx_cache": {
+            "$ref": "../builder/step.v2.schema.json#/properties/cxx_cache"
+          },
+          "address_limit": {
+            "$ref": "../builder/step.v2.schema.json#/properties/address_limit"
+          },
+          "sockets": {
+            "$ref": "../builder/step.v2.schema.json#/properties/sockets"
+          },
+          "terminal": {
+            "$ref": "../builder/step.v2.schema.json#/properties/terminal"
+          },
+          "macos_debug": {
+            "$ref": "../builder/step.v2.schema.json#/properties/macos_debug"
+          },
+          "time": {
+            "$ref": "../builder/step.v2.schema.json#/properties/time"
+          },
+          "parser": {
+            "$ref": "../builder/step.v2.schema.json#/properties/parser"
+          },
+          "needs": {
+            "description": "Standard step needs and repository-built resources for this test step.",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^(((sdk|tool|step|source|git):)?[A-Za-z0-9_.+-]+|resource:[a-z0-9][a-z0-9_]{0,39}(/[a-z0-9][a-z0-9_.-]{0,39})?)$"
+            }
+          },
+          "artifacts": {
+            "$ref": "../builder/step.v2.schema.json#/properties/artifacts"
+          },
+          "patterns": {
+            "$ref": "../builder/step.v2.schema.json#/properties/patterns"
+          },
+          "target": {
+            "$ref": "../builder/step.v2.schema.json#/properties/target"
+          },
+          "package": {
+            "$ref": "../builder/step.v2.schema.json#/properties/package"
+          }
+        },
+        "required": [
+          "name",
+          "run"
+        ]
+      }
+    }
+  },
+  "required": [
+    "repo",
+    "step"
+  ]
+}

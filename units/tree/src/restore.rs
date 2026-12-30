@@ -266,29 +266,12 @@ impl Trees {
             return Err(stuck("HEAD has unpushed work"));
         }
         let local_ref = format!("refs/heads/{local}");
-        let old = if self
-            .has_ref(&src, &local_ref)
-            .map_err(|_| blocked("cannot read the local branch"))?
+        let old = self.direct_branch_tip(&src, &local_ref)?;
+        if let Some(oid) = &old
+            && !self.is_pushed(&src, oid, &tips)?
         {
-            match self
-                .git
-                .output(&src, ["symbolic-ref", "-q", &local_ref])?
-                .code
-            {
-                Some(1) => {}
-                Some(0) => return Err(stuck("local branch is not a direct ref")),
-                _ => return Err(blocked("cannot read the local branch")),
-            }
-            let oid = self
-                .rev(&src, &local_ref)
-                .map_err(|_| blocked("cannot read the local branch tip"))?;
-            if !self.is_pushed(&src, &oid, &tips)? {
-                return Err(stuck("local branch has unpushed work"));
-            }
-            Some(oid)
-        } else {
-            None
-        };
+            return Err(stuck("local branch has unpushed work"));
+        }
         if let Err(e) = self.checkout_is_clean(&src, &head) {
             let unread = |why: String| blocked(&crate::refresh_label(&why));
             let why = match e {
@@ -315,7 +298,32 @@ impl Trees {
         Ok(())
     }
 
-    fn restore_tip(
+    pub(super) fn direct_branch_tip(&self, src: &Path, local_ref: &str) -> Result<Option<String>> {
+        Ok(
+            if self
+                .has_ref(src, local_ref)
+                .map_err(|_| blocked("cannot read the local branch"))?
+            {
+                match self
+                    .git
+                    .output(src, ["symbolic-ref", "-q", local_ref])?
+                    .code
+                {
+                    Some(1) => {}
+                    Some(0) => return Err(stuck("local branch is not a direct ref")),
+                    _ => return Err(blocked("cannot read the local branch")),
+                }
+                let oid = self
+                    .rev(src, local_ref)
+                    .map_err(|_| blocked("cannot read the local branch tip"))?;
+                Some(oid)
+            } else {
+                None
+            },
+        )
+    }
+
+    pub(super) fn restore_tip(
         &self,
         src: &Path,
         local_ref: &str,
@@ -323,8 +331,8 @@ impl Trees {
         head: &str,
         target: &str,
     ) -> Result<()> {
-        // Keep HEAD detached until both the checkout and the compare-and-swap succeed.
-        // A two-tree read refuses to overwrite local changes. Undo it on a ref failure.
+        // Keep HEAD on its original ref (or detached) until the two-tree read succeeds.
+        // The read refuses to overwrite local changes. Undo it on a ref failure.
         let checkout = |from: &str, to: &str| {
             self.git.run(
                 src,

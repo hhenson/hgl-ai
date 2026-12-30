@@ -1066,14 +1066,15 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
             "folded": { "place": 3, "id": "e3" }
         }),
     ];
-    let ready = check_ready_stalled(&prs, &limits, now);
-    assert_eq!(ready.len(), 2);
+    let ready = check_ready_stalled(&prs, &[], &rules, &limits, now, &mut FirstSeen::new());
+    assert_eq!(ready.len(), 3);
     assert!(
         ready
             .iter()
             .all(|s| schema::accepts("evt.watcher.stall.v2", &s.body))
     );
     assert!(ready.iter().any(|s| s.body["on"] == "landing"));
+    assert!(ready.iter().any(|s| s.summary.contains("the landing gate")));
     assert!(ready.iter().any(|s| s.body.get("on").is_none()));
 
     // 2. not_run_wait: build, run (v2 seat + v3 parts), and gate (ignores gate_held)
@@ -1246,7 +1247,7 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
         rules_val["stall_limits"][k] = json!("10d");
     }
     let raised = Rules::from_value(&rules_val).unwrap().limits();
-    assert!(check_ready_stalled(&prs, &raised, now).is_empty());
+    assert!(check_ready_stalled(&prs, &[], &rules, &raised, now, &mut FirstSeen::new()).is_empty());
     assert!(check_not_run_wait(&seats, &prs, &raised, now).is_empty());
     assert!(check_scheduler_stale(Some(&stale_hb), &raised, now, &mut fs).is_none());
     assert!(check_schedules_missed(&rules, &raised, &BTreeMap::new(), now).is_empty());
@@ -1254,6 +1255,171 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     assert!(check_forge_aside(Some(&forge), &raised, now, &mut fs).is_empty());
     assert!(check_unread_inbox(&seats, &[], &rules, &raised, now).is_empty());
     assert!(check_v3_workers(&tasks, &seats, &rules, &raised, now, &mut fs).is_empty());
+}
+
+#[test]
+fn landing_limit_uses_the_larger_live_value_only_for_active_waits() {
+    let now = t("20261220T120020Z");
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let pr = json!({
+        "repo": "demo", "number": 5, "head": head,
+        "waits": { "on": "landing", "since": "20261220T120000Z" }
+    });
+    let mut task = json!({
+        "repo": "demo", "issue": 42, "pr": { "number": 5, "head": head },
+        "open_waits": [{ "on": "turn", "detail": "debug", "since": "20261220T120000Z" }]
+    });
+    let mut rules = Rules::from_value(&json!({
+        "stall_limits": { "operator_silent": "20s" },
+        "lander": { "review_wait": { "demo": 1 } }
+    }))
+    .unwrap();
+    let check = |task: &Value, rules: &Rules, now| {
+        check_ready_stalled(
+            std::slice::from_ref(&pr),
+            std::slice::from_ref(task),
+            rules,
+            &rules.limits(),
+            now,
+            &mut FirstSeen::new(),
+        )
+    };
+    assert_eq!(
+        check(&task, &rules, now)[0].body["limit"]["name"],
+        "operator_silent"
+    );
+
+    task["open_waits"][0]["detail"] = json!("sendback");
+    assert!(check(&task, &rules, now).is_empty());
+    let stall = &check(&task, &rules, t("20261220T120100Z"))[0];
+    assert_eq!(
+        stall.body["limit"],
+        json!({ "name": "review_wait", "seconds": 60 })
+    );
+    assert!(stall.summary.contains("the author's turn"));
+
+    task["open_waits"][0]["on"] = json!("queue");
+    assert!(
+        check(&task, &rules, t("20261220T120100Z"))[0]
+            .summary
+            .contains("the landing queue")
+    );
+
+    rules.lander.review_wait.clear();
+    assert_eq!(
+        check(&task, &rules, now)[0].body["limit"]["name"],
+        "operator_silent"
+    );
+}
+
+#[test]
+fn review_stall_uses_its_own_wait_and_waits_for_the_gate() {
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let pr = json!({
+        "repo": "demo", "number": 5, "head": head,
+        "waits": { "on": "review", "since": "20261220T110000Z", "queue": { "place": 1 } },
+        "unread_ready": { "head": head, "at": "20261220T105000Z" }
+    });
+    let mut task = json!({
+        "repo": "demo", "issue": 42, "pr": { "number": 5, "head": head },
+        "open_waits": [
+            { "on": "review", "since": "20261220T120000Z" },
+            { "on": "gate", "since": "20261220T115900Z" }
+        ]
+    });
+    let rules = Rules::from_value(&json!({
+        "stall_limits": { "ready_stalled": "15m", "operator_silent": "20m" },
+        "lander": { "review_wait": { "demo": 30 } }
+    }))
+    .unwrap();
+    let mut first_seen = FirstSeen::new();
+    let mut check = |task: &Value, at| {
+        check_ready_stalled(
+            std::slice::from_ref(&pr),
+            std::slice::from_ref(task),
+            &rules,
+            &rules.limits(),
+            t(at),
+            &mut first_seen,
+        )
+    };
+    let gate = check(&task, "20261220T124459Z");
+    assert_eq!(gate.len(), 1);
+    assert_eq!(gate[0].body["on"], "landing");
+    assert_eq!(gate[0].body["since"], "20261220T115900Z");
+    assert!(gate[0].summary.contains("the landing gate"));
+    task["open_waits"].as_array_mut().unwrap().pop();
+    assert!(check(&task, "20261220T124500Z").is_empty());
+    assert!(check(&task, "20261220T131459Z").is_empty());
+    let stalls = check(&task, "20261220T131500Z");
+    assert_eq!(stalls.len(), 1);
+    assert_eq!(stalls[0].body["since"], "20261220T120000Z");
+    assert_eq!(
+        stalls[0].body["limit"],
+        json!({ "name": "review_wait", "seconds": 1800 })
+    );
+    assert!(schema::accepts("evt.watcher.stall.v2", &stalls[0].body));
+
+    task.as_object_mut().unwrap().remove("open_waits");
+    let legacy = check(&task, "20261220T113000Z");
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(legacy[0].body["since"], "20261220T110000Z");
+    assert_eq!(legacy[0].body["limit"], stalls[0].body["limit"]);
+}
+
+#[tokio::test]
+async fn landing_wait_is_reported_at_the_live_limit() {
+    let clock = ScriptedClock::new(t("20261220T120000Z"));
+    let mem = MemoryHub::new(Arc::new(clock.clone()));
+    let rules = mem.connect("rules");
+    let state = mem.connect("state");
+    let watcher = mem.connect("watcher");
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let since = utc_stamp(clock.now());
+    rules
+        .doc_create(
+            "doc.rules.rules",
+            json!({
+                "stall_limits": { "operator_silent": "20m" },
+                "lander": { "review_wait": { "demo": 45 } }
+            }),
+        )
+        .await
+        .unwrap();
+    state
+        .doc_create(
+            "doc.state.pr.demo.5",
+            json!({
+                "repo": "demo", "number": 5, "head": head,
+                "task": { "repo": "demo", "issue": 42 },
+                "waits": { "on": "landing", "since": since },
+                "folded": { "place": 1, "id": "p5" }
+            }),
+        )
+        .await
+        .unwrap();
+    state
+        .doc_create(
+            "doc.state.task.demo.42",
+            json!({
+                "repo": "demo", "issue": 42, "pr": { "number": 5, "head": head },
+                "state": { "name": "FIXING", "since": since, "place": 2 },
+                "folded": { "place": 2, "id": "t42" }
+            }),
+        )
+        .await
+        .unwrap();
+
+    clock.advance(TimeDelta::minutes(44));
+    assert!(service::check_once(&watcher).await.unwrap().0.is_empty());
+    clock.advance(TimeDelta::minutes(1));
+    let (stalls, _) = service::check_once(&watcher).await.unwrap();
+    assert_eq!(stalls.len(), 1);
+    assert_eq!(stalls[0].body["limit"]["seconds"], 2700);
+    assert!(stalls[0].summary.contains("the author's turn"));
+
+    assert_eq!(stalls[0].body["on"], "landing");
+    assert!(schema::accepts("evt.watcher.stall.v2", &stalls[0].body));
 }
 
 /// The stalls of a pull request whose gate waits for the build work `ids`.
@@ -1405,6 +1571,23 @@ async fn multipart_forge_unit_document_is_assembled_and_withdrawn_ignored() {
     assert_eq!(merged["aside"][0]["message"]["env"]["id"], "m-part2");
 }
 
+async fn write_heartbeat(scheduler: &dyn Hub, at: &str) -> hgl_ai_kit::Revision {
+    scheduler
+        .doc_create(
+            "doc.scheduler.heartbeat",
+            json!({
+                "instance": "host-1:42",
+                "lease": 1,
+                "at": at,
+                "schedules": 1,
+                "armed": 1,
+                "overdue": 0
+            }),
+        )
+        .await
+        .unwrap()
+}
+
 /// Service proof on MemoryHub: tick publishes one stall per condition, second tick stays
 /// silent, raised limits clear, `scheduler_stale` comes and goes with no tick and no write
 /// of another unit, and `watcher check` is read-only.
@@ -1427,20 +1610,7 @@ async fn service_tick_heartbeat_deadline_raised_limits_and_check_command() {
         .doc_create("doc.rules.rules", rules)
         .await
         .unwrap();
-    let hb_rev = sched_hub
-        .doc_create(
-            "doc.scheduler.heartbeat",
-            json!({
-                "instance": "host-1:42",
-                "lease": 1,
-                "at": "20261220T115900Z",
-                "schedules": 1,
-                "armed": 1,
-                "overdue": 0
-            }),
-        )
-        .await
-        .unwrap();
+    let hb_rev = write_heartbeat(&sched_hub, "20261220T115900Z").await;
     state_hub
         .doc_create(
             "doc.state.pr.demo.5",
@@ -2055,6 +2225,52 @@ async fn an_invalid_stall_is_never_owed() {
 
 /// The service's own checks. The way back to an older program (README) rests on the count
 /// of owed events, and on none where the ledger cannot be read.
+#[tokio::test]
+async fn incomplete_reader_check_preserves_other_stalls() {
+    use hgl_ai_watcher::readers::Placements;
+
+    let (mem, clock) = MemoryHub::scripted();
+    clock.set(t("20261220T120000Z"));
+    let hub = mem.connect("watcher");
+    mem.connect("rules")
+        .doc_create(
+            "doc.rules.rules",
+            json!({"stall_limits": {"reader_stopped": "3m", "scheduler_stale": "2m"}}),
+        )
+        .await
+        .unwrap();
+
+    let checks = service::health_checks(&hub).await;
+    assert!(
+        checks
+            .iter()
+            .any(|c| c.name == "reader-placements" && c.level == hgl_ai_kit::Level::Fail)
+    );
+    let checks = service::health_checks_with_placements(&hub, None).await;
+    assert!(checks.iter().any(|c| c.name == "reader-placements"
+        && c.level == hgl_ai_kit::Level::Warn
+        && c.detail.contains("inventory is unavailable")));
+    let err = cmd::run_check(&hub).await.unwrap_err();
+    let result = err.downcast_ref::<command::WithValue>().unwrap();
+    assert_eq!(result.value["stalls"], json!([]));
+    assert!(result.error.to_string().contains("watcher.placements"));
+    assert!(!result.text.contains("fleet healthy"));
+
+    write_heartbeat(&mem.connect("scheduler"), "20261220T115500Z").await;
+    let placements = Placements::from([(
+        "host-a".into(),
+        BTreeMap::from([("state".into(), "state".into())]),
+    )]);
+    let err = cmd::run_check_with_placements(&hub, &placements)
+        .await
+        .unwrap_err();
+    let result = err.downcast_ref::<command::WithValue>().unwrap();
+    assert!(result.error.to_string().contains("state~state"));
+    assert_eq!(result.value["stalls"][0]["kind"], "scheduler_stale");
+    assert!(result.text.contains("scheduler heartbeat stale"));
+    assert!(hub.doc_get(LEDGER_KEY).await.unwrap().is_none());
+}
+
 #[tokio::test]
 async fn health_checks_are_of_the_rules_and_the_ledger() {
     let (mem, clock) = MemoryHub::scripted();

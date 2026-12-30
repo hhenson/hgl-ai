@@ -1,0 +1,16 @@
+{
+  "env": {
+    "id": "release-pack-42",
+    "kind": "req.builder.release-pack",
+    "v": 1,
+    "time": "20261218T171000Z",
+    "sender": "lander",
+    "host": "lab1",
+    "until": "20261218T172000Z",
+    "reply": "_INBOX.lander.releasepack42"
+  },
+  "body": {
+    "build": "20261218-164114-a70105",
+    "stack": "stack-42"
+  }
+}

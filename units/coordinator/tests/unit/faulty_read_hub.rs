@@ -63,6 +63,10 @@ impl Hub for FaultyReadHub {
         self.inner.fetch(id).await
     }
 
+    async fn read_at(&self, place: &Place) -> hub::Result<Option<Message>> {
+        self.inner.read_at(place).await
+    }
+
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> hub::Result<bool> {
         self.inner.settled(identity, durable, place).await
     }

@@ -452,6 +452,29 @@ fn draft_and_binding_are_independent_current_observations() {
     assert!(check(&events).is_ok());
     next(&mut events, 3).body["draft"] = json!(true);
     assert!(check(&events).is_err());
+    let originals = crate::evidence::complete_originals(&events, &[]).unwrap();
+    let (_, draft) = facts::bound(t, &originals).unwrap();
+    assert!(draft);
+    assert!(
+        facts::bound(
+            Target {
+                issue: t.issue + 1,
+                ..t
+            },
+            &originals
+        )
+        .is_err()
+    );
+    assert!(
+        facts::bound(
+            Target {
+                head: &"c".repeat(40),
+                ..t
+            },
+            &originals
+        )
+        .is_err()
+    );
     // Replaying the earlier non-draft read cannot reopen the gate.
     let mut old = events[3].clone();
     old.place.seq = 8;
@@ -671,6 +694,34 @@ mod visits {
         snapshot.env.id = format!("threads-{seq}");
         snapshot.env.about.as_mut().unwrap().head = Some(head.into());
         events.push(snapshot);
+    }
+
+    #[test]
+    fn carry_tracks_the_first_observation_and_every_intervening_head() {
+        let (t, mut events) = initial();
+        let b = "b".repeat(40);
+        let c = "c".repeat(40);
+        let x = "d".repeat(40);
+        count(&mut events, &b);
+        push(&mut events, &b, 72);
+        for gap in ["none", "label", "threads", "unknown"] {
+            let mut rows = events.clone();
+            match gap {
+                "label" => next(&mut rows, 1).env.about.as_mut().unwrap().head = Some(x.clone()),
+                "threads" => count(&mut rows, &x),
+                "unknown" => {
+                    push(&mut rows, &x, 73);
+                    rows.last_mut().unwrap().env.about.as_mut().unwrap().head = None;
+                }
+                _ => {}
+            }
+            push(&mut rows, &c, 74);
+            next(&mut rows, 3).env.about.as_mut().unwrap().head = Some(c.clone());
+            let path = [c.as_str(), b.as_str(), t.head];
+            let originals: Vec<_> = rows.iter().collect();
+            let visit = carry_visit(Target { head: &c, ..t }, &originals, &path);
+            assert_eq!(visit, (gap == "none").then_some((3, 5)), "{gap}");
+        }
     }
 
     fn counted() -> (Target<'static>, Vec<Message>) {
@@ -946,6 +997,8 @@ mod visits {
             facts: "f".repeat(64),
             issues: vec![],
             after,
+            trail: Vec::new(),
+            moved: None,
             began: if first { 0 } else { after + 1 },
         }
     }
@@ -1131,7 +1184,9 @@ fn question_label_defaults_and_replacements_apply_to_every_subject() {
                 value["owner_question_labels"] = serde_json::from_str(config).unwrap();
             }
             let gate: Gate = serde_json::from_value(value).unwrap();
-            gate.assess(&paths(["docs/a"]), &names)
+            let tier = gate.assess(&paths(["docs/a"]), &names)?;
+            assert_eq!(tier.tier, 2);
+            gate.check_questions(&names)
         };
         assert!(
             assess(None, "Needs-Owner")

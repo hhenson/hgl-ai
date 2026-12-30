@@ -209,6 +209,13 @@ pub const RECORD_BYTES: Count = Count {
     least: 1 << 10,
     most: 1 << 20,
 };
+/// The whole skill index in the prompt, including its heading.
+pub const SKILL_BYTES: Count = Count {
+    name: "skill_bytes",
+    default: 4096,
+    least: 0,
+    most: 65536,
+};
 /// The words that a question to the owner (`hgl-ai ask`) has at most (hgl-ai#5351).
 pub const ASK_WORDS: Count = Count {
     name: "ask_words",
@@ -223,7 +230,7 @@ pub const MERGE_LOST_LINES: Count = Count {
     least: 0,
     most: i64::MAX as u64,
 };
-const COUNTS: [&Count; 13] = [
+const COUNTS: [&Count; 14] = [
     &BUNDLE_LEAST,
     &BUNDLE_MOST,
     &COMMENT_BYTES,
@@ -235,6 +242,7 @@ const COUNTS: [&Count; 13] = [
     &CARGO_BUILD_JOBS,
     &RUST_TEST_THREADS,
     &RECORD_BYTES,
+    &SKILL_BYTES,
     &ASK_WORDS,
     &MERGE_LOST_LINES,
 ];
@@ -323,6 +331,23 @@ impl Limits {
 
     pub fn count(&self, count: &Count) -> u64 {
         count.of(&self.set)
+    }
+
+    /// The count on `host`: that of `figures`, the rules' `roles`, else the host file's.
+    pub fn count_on(&self, count: &Count, figures: &Value, host: &str) -> u64 {
+        let own = self.count(count);
+        let figure = &figures[count.name][host];
+        if figure.is_null() {
+            return own;
+        }
+        let (name, least, most) = (count.name, count.least, count.most);
+        let figure = figure.as_u64().filter(|n| (least..=most).contains(n));
+        figure.unwrap_or_else(|| {
+            tracing::warn!(
+                "roles.{name}.{host} of the rules is no number from {least} to {most}: {own} holds"
+            );
+            own
+        })
     }
 
     /// The address of `repo` on the forge, or why there is none.
@@ -929,6 +954,7 @@ mod tests {
             (&DIAGNOSTIC_BYTES, 300, 1000, 4096),
             (&TURN_GIB, 16, 96, 1),
             (&RECORD_BYTES, 24576, 2048, 1023),
+            (&SKILL_BYTES, 4096, 0, 65537),
             (&ASK_WORDS, 150, 80, 9),
         ] {
             let name = count.name;

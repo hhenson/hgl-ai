@@ -16,7 +16,6 @@ use serde_json::json;
 use crate::schema::{self, Kind};
 use crate::{change, literals, options};
 
-const ONE_AREA_TSV: &str = include_str!("../one-area.tsv");
 const PROTOCOL_TSV: &str = include_str!("../protocol.tsv");
 
 const HEALTH_USAGE: &str = "usage: hgl-ai checks health [--json]";
@@ -80,7 +79,7 @@ fn probe_git(ctx: &Ctx) -> Result<String, String> {
     Ok(version.to_owned())
 }
 
-/// Parse and validate `one-area.tsv`, returning the number of exception rows.
+/// Parse and validate `one-area.tsv`. An empty table has zero exception rows.
 pub(crate) fn parse_one_area(text: &str) -> Result<usize, String> {
     let mut rows = 0usize;
     for (i, row) in text.lines().enumerate() {
@@ -177,7 +176,7 @@ pub(crate) fn evaluate(
 
 /// Collect health checks using a supplied `git` probe outcome.
 pub(crate) fn checks_with_git(git: Result<String, String>) -> Vec<Check> {
-    let one_area = parse_one_area(ONE_AREA_TSV);
+    let one_area = parse_one_area(change::ONE_AREA_TSV);
     let schemas = probe_schemas(PROTOCOL_TSV);
     evaluate(git, one_area, schemas)
 }

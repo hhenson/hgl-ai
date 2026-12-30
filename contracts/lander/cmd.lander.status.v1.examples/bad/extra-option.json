@@ -1,0 +1,8 @@
+{
+  "args": [
+    "status",
+    "alpha",
+    "--all"
+  ],
+  "exit": 1
+}

@@ -20,11 +20,13 @@ use std::{
 
 mod attempt;
 mod facts;
+mod flow;
 mod hold;
 pub mod hub;
 mod record;
 mod report;
 mod train;
+mod unique;
 
 use report::What;
 use train::Mark;
@@ -212,7 +214,7 @@ pub struct Place {
     /// The Git process that runs the hook and waits for it.
     push: u32,
     /// The nonce of the attempt that this push states, once it has been read.
-    nonce: Arc<OnceLock<String>>,
+    nonce: Arc<OnceLock<(String, bool)>>,
 }
 
 impl Place {
@@ -449,8 +451,8 @@ fn attempt(place: &Place, mark: &str) -> Result<Mark> {
         mark,
         "--",
     ])?;
-    Mark::read(&text, |nonce| {
-        let _ = place.nonce.set(nonce.into());
+    Mark::read(&text, |nonce, scoped| {
+        let _ = place.nonce.set((nonce.into(), scoped));
     })
 }
 
@@ -518,7 +520,7 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
         all.len() == 1 + usize::from(to_main.is_some()) && !none(&mark.new),
         "the lander moves main and its mark, and nothing else"
     );
-    let stated = stated?;
+    let mut stated = stated?;
     let previous = parents(&mark.new)?;
     ensure!(
         if none(&mark.old) {
@@ -544,13 +546,18 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
             "the attempt binds no events"
         );
     }
-    land.verify(main, &dir, cfg)?;
+    if let Some(tasks) = &mut stated.tasks {
+        tasks.history = place.state.join("forge-history-v2.sqlite");
+        tasks.destination(&dir, cfg, main, &land)?;
+    }
+    land.verify_for(main, &dir, cfg, stated.tasks.as_ref())?;
     let cfg = cfg.clone();
     Ok(Some(hold::Request {
         cfg,
         dir,
         repo,
         receiver: stated.receiver,
+        tasks: stated.tasks,
         land,
         all: all.to_vec(),
     }))
@@ -723,7 +730,7 @@ fn pre_receive(place: &Place, all: &[Update]) -> Result<()> {
                 let runtime = hub::runtime()?;
                 hub::within(&runtime, wait(&cfg.hub_wait)?, async {
                     let reader = hub::Reader::open(&cfg).await?;
-                    reader.unchanged(hub).await
+                    reader.finish(hub, ask.tasks.as_ref(), &ask.dir).await
                 })?;
             }
         }
@@ -732,14 +739,20 @@ fn pre_receive(place: &Place, all: &[Update]) -> Result<()> {
 }
 
 /// A refused push that states an attempt gives its reason as a
-/// `receiver-refusal.v1` too. The early check's reaches the lander. The one in
+/// `receiver-refusal.v1` or v2 too. The early check's reaches the lander. The one in
 /// the transaction is certain only in the forge's log.
 fn state_refusal(place: &Place, all: &[Update], result: Result<()>) -> Result<()> {
     if let Err(err) = &result
         && all.iter().any(|u| u.name == MARK)
     {
-        let refusal = Refusal::of(err).stated(place.nonce.get());
-        eprintln!("hgl-refused {}", serde_json::to_string(&refusal)?);
+        let named = place.nonce.get();
+        let refusal = Refusal::of(err).stated(named.map(|(nonce, _)| nonce));
+        let prefix = if named.is_some_and(|(_, scoped)| *scoped) {
+            "hgl-refused-v2"
+        } else {
+            "hgl-refused"
+        };
+        eprintln!("{prefix} {}", serde_json::to_string(&refusal)?);
     }
     result
 }

@@ -1,6 +1,6 @@
 //! Portable results shared by requesters and builders.
 use crate::build::{BuildStatus, Summary, Tests};
-use crate::render::SHOWN;
+use crate::render::{SHOWN, cut};
 use crate::utc_now_stamp;
 
 /// Bound on one message in the hub's copy.
@@ -33,24 +33,6 @@ pub fn bounded(s: &Summary) -> Summary {
     b
 }
 
-/// One line of at most `width` bytes: newlines become ` | `.
-fn cut(s: &str, width: usize) -> String {
-    let flat: String = s
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" | ");
-    if flat.len() <= width {
-        return flat;
-    }
-    let mut end = width.saturating_sub(3);
-    while !flat.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &flat[..end])
-}
-
 /// A finished summary of a build that did not run.
 pub fn not_run(mut s: Summary, reason: impl Into<String>) -> Summary {
     s.status = BuildStatus::NotRun;
@@ -75,6 +57,7 @@ pub fn cancelled(mut s: Summary, reason: &str) -> Summary {
         s.slot_reason = None;
         s.log_dir.clear();
         s.steps.clear();
+        s.resources.clear();
         s.total_steps = None;
         s.errors.clear();
         s.errors_total = 0;
@@ -106,6 +89,19 @@ pub fn cancelled(mut s: Summary, reason: &str) -> Summary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_message_becomes_one_line_cut_at_a_character() {
+        // The cut at 297 bytes falls inside the second two-byte character.
+        let long = format!(
+            "first\n\n  {}\u{e9}\u{e9}{}",
+            "x".repeat(286),
+            "y".repeat(9)
+        );
+        let want = format!("first | {}\u{e9}...", "x".repeat(286));
+        assert_eq!(cut(&long, HUB_MESSAGE), want);
+        assert_eq!(cut(" a\n\n b ", HUB_MESSAGE), "a | b");
+    }
 
     /// r5 on #2914: a checkpoint saved while a step waited at the pool, then
     /// cancelled or written final, reports no wait.

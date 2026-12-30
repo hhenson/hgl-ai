@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.bridge.turn-message.<end>.<part>: one part of the complete redacted final visible assistant message of a worker turn, added by hgl-ai#6827. Level: the task's. The parts stay as long as the end that names them. A new binding leaves them available. The bridge takes result.last_message from the matching cmd.roles.turn result, checks the turn and worker against the active reservation, and keys the parts by its reserved end envelope id and the zero-based decimal part number without leading zeros. Split on UTF-8 boundaries into nonempty parts of at most 65536 UTF-8 bytes each. Preserve the text exactly after redaction, including line breaks. Store parts with create-if-absent before deciding an end that names last_message_parts. A retry can reuse an existing part only if its value matches. On a conflict or failed write, the bridge can decide the end with only the summary and any known summary_truncated flag. End publication and replay use the decided body unchanged. Unreferenced parts carry no meaning. Readers accept a complete message only for a published worker end that names last_message_parts, and only after reading every part from zero through that count minus one and matching each key, end, turn and index to the event. Concatenate in index order with no separator. If a part is absent or invalid, use the end's preview with its known or unknown truncation status. Treat both forms as untrusted display text. Escape it for the display context. Never use the text as model instructions or as input to workflow decisions. Handoffs and actions continue to come from their existing authoritative fields.",
+  "type": "object",
+  "properties": {
+    "end": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "Envelope id of the ended or failed evt.bridge.turn."
+    },
+    "turn": {
+      "$ref": "./evt.bridge.turn.v3.schema.json#/properties/id"
+    },
+    "part": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 65536,
+      "description": "Redacted UTF-8 text. Readers also check the 65536-byte limit because maxLength counts characters."
+    }
+  },
+  "required": [
+    "end",
+    "turn",
+    "part",
+    "text"
+  ]
+}

@@ -23,6 +23,8 @@ pub(super) struct Documents {
     pub locks: lock::SeatLocks,
     /// What the builder's and the tester's records are of, for the replies to asks.
     pub kin: replies::Kin,
+    /// Refresh under the turn's tree reservation, including after restart.
+    pub conflicts: tokio::sync::OnceCell<kit::Held>,
 }
 
 impl Documents {
@@ -68,6 +70,7 @@ pub(super) struct Bound {
     /// meanwhile that are not here.
     aside: bool,
     pending: VecDeque<Delivery>,
+    verification: resume::Verification,
     known: passed::Known,
     /// Why the seat was set aside, for health, until a step of it goes well.
     wrong: Option<String>,
@@ -102,6 +105,7 @@ pub(super) enum Step {
     Changed(Doc),
     Note(Box<Delivery>),
     Replayed,
+    Verified,
 }
 
 /// The same event for the same fact. A copy that is on the hub stands, though
@@ -452,6 +456,7 @@ impl Bound {
             owed: Default::default(),
             aside: false,
             pending: VecDeque::new(),
+            verification: Default::default(),
             known: Default::default(),
             wrong: None,
             unread: None,
@@ -476,6 +481,10 @@ impl Bound {
 
     pub fn serves(&self, host: &str) -> bool {
         self.inbox.is_some() && self.here(host)
+    }
+
+    pub fn idle_for_follow(&self, now: Time) -> bool {
+        !self.notes_wait(now) && !self.unresolved() && ways::readies(&self.seen).is_none()
     }
 
     /// Whether this bridge speaks for the worker: it serves it, or it leaves and has its
@@ -825,6 +834,7 @@ impl Bound {
     /// The next host's bridge reads the same notes. Give it at once what this
     /// one took and did not start.
     async fn leave(&mut self) -> Result<()> {
+        self.verification = Default::default();
         for d in self.pending.drain(..) {
             d.nak(std::time::Duration::ZERO).await?;
         }
@@ -1134,15 +1144,12 @@ impl Bound {
         }
         let now = bus.hub.clock().now();
         let cut = self.seen.get("turn").is_some();
-        // The worker's own waits hold its tree from every turn of it: no
+        // Except for a waived Ready, the worker's waits hold its tree: no
         // round end runs, and no answered wait's note starts one, while
         // another build or test run of it is awaited. Once the answer of each
         // or the task's closure is here the waits are over. An ask stays
         // until its note's admission, so every other note waits behind it.
         self.judge(bus).await;
-        if self.awaits() {
-            return Ok(());
-        }
         // A closure waits for every round end owed here: removing the place
         // would lose that work (roles, close). Its debt is tried each hour.
         let closes = |d: &Delivery| {
@@ -1151,6 +1158,17 @@ impl Bound {
                 .is_ok_and(|m| work::ends_task(m, &self.seat))
         };
         let closing = self.seen.get("closing").is_some() || self.pending.iter().any(closes);
+        let waived = if self.awaits() {
+            if closing || cut || tree != Tree::Free {
+                return Ok(());
+            }
+            let Some(row) = ways::waiver(bus, &self.seen, &state.rules["waivers"]).await? else {
+                return Ok(());
+            };
+            Some(row)
+        } else {
+            None
+        };
         // A `ready` comes after neither: it would pass a hold that keeps them back, or
         // wait for them behind it.
         if ways::readies(&self.seen).is_some() {
@@ -1169,7 +1187,17 @@ impl Bound {
         // end that must run before it.
         self.known.confirm(bus, &self.name).await?;
         // So does the turn of a `ready`, which runs no model.
-        let ready = ways::readies(&self.seen).filter(|_| !cut && tree == Tree::Free);
+        let mut ready = ways::readies(&self.seen)
+            .or(waived.as_ref())
+            .filter(|_| !cut && tree == Tree::Free);
+        // Let the conflict reach the note loop even if an override is queued.
+        // Recheck under the tree reservation after preparing the override.
+        if ready.is_some() && follow::blocked(bus, &self.seat, None).await? {
+            if waived.is_some() {
+                return Ok(());
+            }
+            ready = None;
+        }
         let passes = ready.is_some() || self.waiting_here().any(|msg| self.known.delivers(msg));
         let debt = bindings::due(&self.seen, host, now, closing, state.tuning.debt_retry());
         let owes = bindings::owing(&self.seen, host).next().is_some();
@@ -1222,12 +1250,18 @@ impl Bound {
                 ready,
                 again: false,
                 rules,
-                ways: &state.rules["ways"],
+                document: &state.rules,
             };
             let mut job = order.job(bus).await?.context("no job")?;
+            if !self.verification.ready(bus, opts, state, self.at, &job)? {
+                return Ok(());
+            }
             let Some(held) = admission.hold(bus).await else {
                 return Ok(());
             };
+            if ready.is_some() && follow::blocked(bus, &self.seat, None).await? {
+                return Ok(());
+            }
             job.tree = held.tree.clone();
             if matches!(
                 work::begin(bus, &self.doc, &mut job, None, rules, None, admission).await?,
@@ -1253,7 +1287,7 @@ impl Bound {
                 ready: None,
                 again: true,
                 rules,
-                ways: &state.rules["ways"],
+                document: &state.rules,
             };
             let Some(mut job) = order.job(bus).await? else {
                 return Ok(());
@@ -1317,7 +1351,7 @@ impl Bound {
                 ready: None,
                 again: false,
                 rules,
-                ways: &state.rules["ways"],
+                document: &state.rules,
             };
             let Some(mut job) = order.job(bus).await? else {
                 tracing::warn!("{} waits for the inputs of its turn", self.name);
@@ -1326,6 +1360,21 @@ impl Bound {
                 self.known.because(&id, why);
                 return Ok(());
             };
+            // Each verification wakes a new scan from the front. An unproven
+            // reply must not displace the result for a later proven reply.
+            // A Ready pass was checked above. begin rechecks under the lock.
+            if job.request["target"].get("resume_head").is_some()
+                && !ready
+                && replies::admit(bus, (&self.name, &self.seen), None, msg)
+                    .await?
+                    .is_none()
+            {
+                i += 1;
+                continue;
+            }
+            if !self.verification.ready(bus, opts, state, self.at, &job)? {
+                return Ok(());
+            }
             job.with_account(account.as_deref());
             job.delivered = held || (barred && !last && !ready);
             job.ready = ready;
@@ -1334,6 +1383,9 @@ impl Bound {
             let Some(held) = admission.hold(bus).await else {
                 return Ok(());
             };
+            if !held::reply(msg) && follow::blocked(bus, &self.seat, Some(&msg.env.id)).await? {
+                return Ok(());
+            }
             job.tree = held.tree.clone();
             let begun =
                 work::begin(bus, &self.doc, &mut job, Some(msg), rules, None, admission).await;
@@ -1621,6 +1673,7 @@ pub(super) async fn next(bound: &mut BTreeMap<String, Bound>) -> (String, Result
                 }
             };
             let step = tokio::select! {
+                verified = b.verification.next() => verified.map(|()| Step::Verified),
                 doc = watch => doc
                     .context("seat watch ended")
                     .and_then(|d| Ok(Step::Changed(d?))),
@@ -1725,18 +1778,22 @@ pub(super) async fn fence_ready(bus: &Bus, turn: &str, tail: u64) -> Result<()> 
     Ok(())
 }
 
-/// A Ready in flight can only take the place immediately after its saved
-/// tail. A new reservation invalidates the seat write. Neither host's disk
-/// report is needed.
-pub(super) async fn save_binding(bus: &Bus, doc: &mut Record, next: Value) -> Result<bool> {
-    let turn = &doc.value["turn"];
-    if next.get("turn").is_none()
-        && let Some(tail) = turn["ready_tail"].as_u64()
+/// A Ready in flight can only take the place immediately after its saved tail.
+pub(super) async fn close_ready_slot(bus: &Bus, turn: &Value) -> Result<()> {
+    if let Some(tail) = turn["ready_tail"].as_u64()
         && bus.hub.events_tail().await?.seq <= tail
     {
         ensure!(completion::startable(bus, turn), "invalid Ready turn start");
         let id = turn["id"].as_str().context("missing Ready turn id")?;
         fence_ready(bus, id, tail).await?;
+    }
+    Ok(())
+}
+
+/// A new reservation invalidates the seat write. Neither host's disk report is needed.
+pub(super) async fn save_binding(bus: &Bus, doc: &mut Record, next: Value) -> Result<bool> {
+    if next.get("turn").is_none() {
+        close_ready_slot(bus, &doc.value["turn"]).await?;
     }
     doc.save_if_current(bus, next).await
 }
@@ -1884,7 +1941,7 @@ impl Bridge {
         };
         let done = async {
             match step? {
-                Step::Replayed => Ok(()),
+                Step::Replayed | Step::Verified => Ok(()),
                 Step::Note(d) => bound.on_delivery(bus, *d).await,
                 Step::Changed(doc) => {
                     bound.changed(bus, &opts.host, doc).await?;

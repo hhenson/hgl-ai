@@ -34,7 +34,7 @@ fn binding_keys(names: Vec<String>, host: &str) -> BTreeMap<String, Option<Revis
 #[error("late: request expired")]
 struct Late;
 
-async fn before_deadline<T>(
+pub(super) async fn before_deadline<T>(
     h: &dyn Hub,
     m: &Message,
     read: impl Future<Output = Result<T>>,

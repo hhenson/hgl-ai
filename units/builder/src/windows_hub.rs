@@ -45,6 +45,7 @@ struct Intake {
     queue: mpsc::UnboundedSender<String>,
     replies: replies::Replies,
     packs: crate::pieces::Recent<Value>,
+    waits: crate::waits::Live,
     // Cleanup follows the lifetime of published reads, including drain.
     _serving: watch::Sender<()>,
 }
@@ -106,6 +107,7 @@ pub async fn start(
         _serving: serving,
         replies,
         packs: Default::default(),
+        waits: waits.clone(),
     };
     let running = Service::new("builder", env!("CARGO_PKG_VERSION"), hub.clone())
         .boot(boot, Some(host))
@@ -272,14 +274,19 @@ impl Intake {
             if artifact && let Some(gone) = self.replies.taken(h.as_ref(), m) {
                 return Ok(gone);
             }
-            let row = match self.packs.get(id).filter(|_| artifact) {
+            let row = match self
+                .packs
+                .get(id, self.waits.get().artifact_cache)
+                .filter(|_| artifact)
+            {
                 Some(row) => row,
                 None => {
                     let doc = h.doc_get(&key).await?.context("unknown build")?;
                     self.site.verify(&key, &doc.value)?;
                     let row = Arc::new(doc.value);
                     if artifact && row["status"] == "pass" {
-                        self.packs.put(id, row.clone());
+                        self.packs
+                            .put(id, row.clone(), self.waits.get().artifact_cache);
                     }
                     row
                 }
@@ -355,6 +362,13 @@ impl Intake {
             ..Reply::accepted()
         })
     }
+}
+
+/// What the backend left of a build.
+enum Completed {
+    Result(Value),
+    /// The build ended, but its result is too large to read for the hub.
+    TooLarge,
 }
 
 fn event(row: &Value) -> Draft {
@@ -565,7 +579,7 @@ impl Worker {
         Ok(())
     }
 
-    async fn finish(&self, key: &str, completed: &mut Option<Value>) -> Result<()> {
+    async fn finish(&self, key: &str, completed: &mut Option<Completed>) -> Result<()> {
         let h = &self.hub;
         let Some(doc) = h.doc_get(key).await? else {
             return Ok(());
@@ -593,15 +607,21 @@ impl Worker {
                     field(&row, "id")?.to_owned(),
                     field(&row, "head")?.to_owned(),
                 );
-                *completed = Some(
-                    tokio::task::spawn_blocking(move || {
-                        site.backend.build(&id, &head, &site.repo, &site.unit)
-                    })
-                    .await?
-                    .unwrap_or(Value::Null),
-                );
+                let built = tokio::task::spawn_blocking(move || {
+                    site.backend.build(&id, &head, &site.repo, &site.unit)
+                })
+                .await?;
+                *completed = Some(match built {
+                    Ok(local) => Completed::Result(local),
+                    Err(e) if e.is::<crate::pieces::ManifestTooLarge>() => Completed::TooLarge,
+                    // The error can name local paths, so the hub is not told it.
+                    Err(_) => Completed::Result(Value::Null),
+                });
             }
-            row = result(h.as_ref(), &row, completed.as_ref().unwrap())?;
+            match completed.as_ref().unwrap() {
+                Completed::Result(local) => row = result(h.as_ref(), &row, local)?,
+                Completed::TooLarge => bound_inventory(h.as_ref(), &mut row)?,
+            }
             rev = h.doc_update(key, row.clone(), rev).await?;
         } else if !fits(h.as_ref(), &row)? {
             // Older owners could commit the document yet fail the smaller event limit.
@@ -1076,6 +1096,54 @@ pub(crate) mod tests {
         );
         service.stop().await.unwrap();
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_oversized_result_is_told_apart_from_a_missing_one() {
+        const MISSING: &str = "20261218-171920-5d1a09";
+        struct Unreadable;
+        impl Backend for Unreadable {
+            fn build(&self, id: &str, _: &str, _: &str, _: &str) -> Result<Value> {
+                if id == ID {
+                    return Err(crate::pieces::ManifestTooLarge.into());
+                }
+                anyhow::bail!("backend detail")
+            }
+            fn read(&self, _: &Value, _: &str) -> Result<fs::File> {
+                anyhow::bail!("backend detail")
+            }
+        }
+        let (bus, _, h) = hub();
+        let waits = crate::waits::Live::default();
+        let now = h.clock().now();
+        let (service, worker) = start(h.clone(), HOST, "demo", "sample", Unreadable, now, waits)
+            .await
+            .unwrap();
+        worker.site.activate();
+        let operator = bus.connect("operator");
+        for id in [ID, MISSING] {
+            let reply = ask(&operator, "run", request(id)).await;
+            assert_eq!(reply.state, State::Accepted, "{reply:?}");
+        }
+        let task = tokio::spawn(worker.run());
+        bus.until(|m| {
+            m.stored()
+                .iter()
+                .filter(|s| s.subject == "evt.builder.not_run")
+                .count()
+                == 2
+        })
+        .await;
+        service.stop().await.unwrap();
+        task.await.unwrap().unwrap();
+        for (id, reason) in [
+            (ID, "Windows build inventory exceeds hub limits"),
+            (MISSING, "Windows build interrupted or unavailable"),
+        ] {
+            let doc = h.doc_get(&format!("{PREFIX}{id}")).await.unwrap().unwrap();
+            assert_eq!(doc.value["status"], "not-run");
+            assert_eq!(doc.value["reason"], reason);
+        }
     }
 
     #[tokio::test(start_paused = true)]

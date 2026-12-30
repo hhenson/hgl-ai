@@ -11,10 +11,14 @@ use hgl_ai_kit::{
 };
 use serde_json::Value;
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::BTreeMap,
     num::NonZeroUsize,
 };
+
+mod kept;
+mod repository;
+pub(super) mod scoped;
 
 #[cfg(test)]
 mod tests;
@@ -50,32 +54,51 @@ async fn verify_all(
     parallelism: NonZeroUsize,
     plans: &Plans,
 ) -> Result<()> {
-    let proof = Proof {
+    let proof = Proof::new(
         source,
-        plans,
-        schemas: RefCell::new(Contracts::built().ok().context("missing gate contracts")?),
-        task: Cell::new(None),
-        triggers: RefCell::default(),
-        revisions: RefCell::default(),
         repo,
-        train,
-        pr: train.members.last().context("no routing PR")?.pr,
-    };
+        Target::train(train)?,
+        Some(plans),
+        train.members.last().and_then(|m| m.issue),
+        Contracts::built().ok().context("missing gate contracts")?,
+    );
     stream::iter(gate.iter().map(Ok))
         .try_for_each_concurrent(parallelism.get(), |pass| proof.pair(pass))
         .await
 }
 
+struct Target<'a> {
+    head: &'a str,
+    base: &'a str,
+    tree: &'a str,
+    bounds: &'a [hub::Bound],
+    pr: u64,
+    train: bool,
+}
+
+impl<'a> Target<'a> {
+    fn train(train: &'a Train) -> Result<Self> {
+        Ok(Self {
+            head: &train.tip,
+            base: &train.base,
+            tree: &train.tree,
+            bounds: &train.evidence.hub,
+            pr: train.members.last().context("no routing PR")?.pr,
+            train: true,
+        })
+    }
+}
+
 struct Proof<'a, S> {
     source: &'a S,
-    plans: &'a Plans,
+    plans: Option<&'a Plans>,
     repo: &'a str,
-    train: &'a Train,
-    pr: u64,
+    target: Target<'a>,
     schemas: RefCell<Contracts>,
     task: Cell<Option<u64>>,
     triggers: RefCell<BTreeMap<String, String>>,
     revisions: RefCell<BTreeMap<String, u64>>,
+    stack: OnceCell<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -145,7 +168,28 @@ fn step(kind: Kind, repository: bool, row: &Value) -> bool {
     }
 }
 
-impl<S: Source> Proof<'_, S> {
+impl<'a, S: Source> Proof<'a, S> {
+    fn new(
+        source: &'a S,
+        repo: &'a str,
+        target: Target<'a>,
+        plans: Option<&'a Plans>,
+        task: Option<u64>,
+        schemas: Contracts,
+    ) -> Self {
+        Self {
+            source,
+            repo,
+            target,
+            plans,
+            task: Cell::new(task),
+            schemas: RefCell::new(schemas),
+            triggers: RefCell::default(),
+            revisions: RefCell::default(),
+            stack: OnceCell::new(),
+        }
+    }
+
     fn schema(&self, name: &str, body: &Value) -> Result<()> {
         ensure!(
             self.schemas.borrow_mut().check_value(name, body).is_empty(),
@@ -155,6 +199,23 @@ impl<S: Source> Proof<'_, S> {
     }
 
     fn summary(&self, pass: &Pass, kind: Kind, row: &Value) -> Result<()> {
+        // A single is judged on the merge tree. The builder can create
+        // its own merge commit. A train checks out the staged tip itself.
+        ensure!(
+            row["head"] == self.target.head
+                && row["base_sha"] == self.target.base
+                && row["purpose"] == "gate"
+                && no_seat(row)
+                && (!self.target.train
+                    || row
+                        .get("checkout_sha")
+                        .is_none_or(|sha| *sha == self.target.head)),
+            "incomplete or different gate work"
+        );
+        self.complete(pass, kind, row)
+    }
+
+    fn complete(&self, pass: &Pass, kind: Kind, row: &Value) -> Result<()> {
         let arch = match row["arch"].as_str().context("missing architecture")? {
             "aarch64" => "arm64",
             arch => arch,
@@ -163,16 +224,9 @@ impl<S: Source> Proof<'_, S> {
         ensure!(
             row["v"] == 1
                 && row["repo"] == self.repo
-                && row["head"] == self.train.tip
-                && row["base_sha"] == self.train.base
-                && row["tree"] == self.train.tree
-                && row
-                    .get("checkout_sha")
-                    .is_none_or(|sha| *sha == self.train.tip)
+                && row["tree"] == self.target.tree
                 && row["unit"] == pass.unit
                 && pass.platform == format!("{os}-{arch}")
-                && row["purpose"] == "gate"
-                && no_seat(row)
                 && row["status"] == "pass"
                 && row["dirty"] != true
                 && row["worktree"] != true
@@ -197,8 +251,9 @@ impl<S: Source> Proof<'_, S> {
         );
         match kind {
             Build => ensure!(
-                row["test"]["release"] == true
-                    && absent(&row["test"], &["steps", "times"])
+                (kept::compile(row)
+                    || (row["test"]["release"] == true
+                        && absent(&row["test"], &["steps", "times"])))
                     && row["packed"].as_array().is_none_or(Vec::is_empty),
                 "wrong gate build"
             ),
@@ -215,6 +270,7 @@ impl<S: Source> Proof<'_, S> {
     async fn event(&self, pass: &Pass, kind: Kind, seq: u64) -> Result<Message> {
         let (service, subject) = kind.event();
         let data = self.source.read(EVENTS, subject, seq).await?;
+        crate::receiver::unique::check(&data)?;
         let m = Message::decode(&data, Place::new(EVENTS, seq))
             .ok()
             .context("invalid gate event")?;
@@ -230,30 +286,36 @@ impl<S: Source> Proof<'_, S> {
                 && (env.sender == service
                     || host.is_some_and(|h| is_host(h) && m.body["host"] == h))
                 && about.repo.as_deref() == Some(self.repo)
-                && about.pr == Some(self.pr)
-                && about.head.as_deref() == Some(&self.train.tip),
+                && about.pr == Some(self.target.pr)
+                && about.head.as_deref() == Some(self.target.head),
             "wrong gate sender or address"
         );
         let schema = match (kind, env.v) {
             (Build, 1) => "evt.builder.built.v1",
             (Build, 2) => "evt.builder.built.v2",
+            (Build, 3) => "evt.builder.built.v3",
             (Run, 1) => "evt.tester.verdict.v1",
             _ => anyhow::bail!("unknown gate event version"),
         };
         self.schema(schema, &m.body)?;
+        if kind == Build && kept::compile(&m.body) {
+            ensure!(
+                env.v == 3 && m.body["proof"] == "compiled",
+                "wrong kept build event"
+            );
+        }
         self.summary(pass, kind, &m.body)?;
         Ok(m)
     }
 
     /// A wildcard or the bucket tail cannot identify the revision of a key.
-    async fn record(&self, pass: &Pass, kind: Kind, key: &Value) -> Result<Value> {
+    async fn document(&self, kind: Kind, key: &Value) -> Result<Value> {
         let (stream, prefix, schema) = kind.record();
-        // The event or producing record has already validated this ID.
+        // Require the record at this exact revision to repeat its key.
         let subject = format!("{prefix}{}", key.as_str().context("missing work ID")?);
         let mut bounds = self
-            .train
-            .evidence
-            .hub
+            .target
+            .bounds
             .iter()
             .filter(|b| b.stream == stream && b.subject == subject);
         let bound = bounds.next().context("unbound gate record")?;
@@ -262,16 +324,47 @@ impl<S: Source> Proof<'_, S> {
             "ambiguous gate record revision"
         );
         let data = self.source.read(stream, &subject, bound.after).await?;
+        crate::receiver::unique::check(&data)?;
         let doc: Value = serde_json::from_slice(&data)
             .ok()
             .context("invalid gate record")?;
-        self.schema(schema, &doc)?;
+        if kind == Build && kept::compile(&doc) {
+            self.schema("doc.builder.build.v4", &doc)?;
+            kept::request(&doc)?;
+        } else {
+            self.schema(schema, &doc)?;
+            if kind == Build {
+                ensure!(
+                    absent(&doc, &["gate", "proof"])
+                        && doc["asked"]["request"]["body"]
+                            .get("compile_only")
+                            .is_none(),
+                    "unexpected compile proof"
+                );
+            }
+        }
         if kind == Build {
             self.schema("build-proof.v1", &doc)?;
         }
-        self.summary(pass, kind, &doc)?;
         ensure!(doc["id"] == *key, "different gate record");
+        Ok(doc)
+    }
+
+    async fn record(&self, pass: &Pass, kind: Kind, key: &Value) -> Result<Value> {
+        let doc = self.document(kind, key).await?;
+        self.statement(pass, kind, &doc)?;
+        Ok(doc)
+    }
+
+    fn statement(&self, pass: &Pass, kind: Kind, doc: &Value) -> Result<()> {
+        self.summary(pass, kind, doc)?;
+        self.scope(pass, kind, doc, false)
+    }
+
+    fn scope(&self, pass: &Pass, kind: Kind, doc: &Value, producer: bool) -> Result<()> {
+        let ready = producer && doc["purpose"] == "ready";
         match kind {
+            Build if ready => repository::ready_request(doc)?,
             Build => {
                 let request = &doc["asked"]["request"];
                 let env = &request["env"];
@@ -284,42 +377,45 @@ impl<S: Source> Proof<'_, S> {
                     stamped.check().is_ok()
                         && env["sender"] == "lander"
                         && env["kind"] == "req.builder.run"
-                        && env["v"] == 2
+                        && env["v"] == (if kept::compile(doc) { 3 } else { 2 })
                         && absent(env, &["seat", "seat_parts"])
                         && about.get("ask").is_none()
-                        && about["pr"] == self.pr
+                        && (producer || about["pr"] == self.target.pr)
                         && about["repo"] == self.repo
-                        && about["head"] == self.train.tip
-                        && job["issue"] == self.pr
-                        && job["base"] == self.train.base
+                        && about["head"] == doc["head"]
+                        && job["issue"] == about["pr"]
+                        && about["pr"].is_u64()
+                        && job["base"] == doc["base_sha"]
                         && job["requester"] == "lander"
                         && job.get("host").is_none_or(|host| *host == doc["host"])
                         && no_seat(job)
                         && same(
                             job,
-                            &doc,
+                            doc,
                             &["purpose", "unit", "repo", "head", "platform", "arch"]
                         )
                         && job.get("steps").is_none()
                         && (job["full"] == true || pass.unit == "repository"),
                     "wrong gate request"
                 );
-                let task = about["issue"].as_u64().unwrap_or(self.pr);
-                ensure!(
-                    self.task
-                        .replace(Some(task))
-                        .is_none_or(|prior| prior == task),
-                    "different tasks in one train gate"
-                );
+                if !producer {
+                    let task = about["issue"].as_u64().unwrap_or(self.target.pr);
+                    ensure!(
+                        self.task
+                            .replace(Some(task))
+                            .is_none_or(|prior| prior == task),
+                        "different tasks in one train gate"
+                    );
+                }
             }
             Run => {
                 let event = &doc["asked"]["event"];
                 ensure!(
                     event["kind"] == "evt.builder.built"
                         && event["worktree_trigger"] == "full"
-                        && no_seat(event)
+                        && (ready || no_seat(event))
                         && absent(event, &["steps", "times", "for", "set"])
-                        && same(event, &doc, &["build", "unit", "purpose"]),
+                        && same(event, doc, &["build", "unit", "purpose"]),
                     "wrong release trigger"
                 );
                 // Each run, also the original behind reuse, must point at
@@ -348,8 +444,10 @@ impl<S: Source> Proof<'_, S> {
                 "different build revisions for one unit"
             );
         }
-        self.plans.check(pass, kind, &doc, &self.train.base)?;
-        Ok(doc)
+        if let Some(plans) = self.plans {
+            plans.check(pass, kind, doc, self.target.base)?;
+        }
+        Ok(())
     }
 
     async fn work(&self, pass: &Pass, kind: Kind, key: &Value) -> Result<Work> {
@@ -371,10 +469,10 @@ impl<S: Source> Proof<'_, S> {
                             "full",
                             "packed",
                             "compared",
-                            "test_plan",
                             "tests"
                         ]
                     )
+                    && same_reuse_plan(kind, pass, &row, &original)
                     && steps(&row).eq(steps(&original)),
                 "different work under reuse"
             );
@@ -394,13 +492,33 @@ impl<S: Source> Proof<'_, S> {
             self.work(pass, Build, &built.body["id"]),
             self.work(pass, Run, &tested.body["id"])
         )?;
-        let request = &build.row["asked"]["request"]["env"];
-        for (event, record) in [(&built, &build.row), (&tested, &run.row)] {
+        self.agree(&built, &tested, &build.row, &run.row)?;
+        self.check_artifact(pass, &build, &run).await
+    }
+
+    fn agree(&self, built: &Message, tested: &Message, build: &Value, run: &Value) -> Result<()> {
+        if kept::compile(build) || kept::compile(&built.body) {
+            ensure!(
+                built.env.v == 3
+                    && same(&built.body, build, &["compile_only", "proof"])
+                    && build["gate"]["event"] == built.env.id,
+                "different kept build event"
+            );
+            let stack = build["compile_only"]["keep"]["stack"]
+                .as_str()
+                .context("missing stack generation")?;
+            ensure!(
+                self.stack.get_or_init(|| stack.to_owned()) == stack,
+                "different stack generations in one gate"
+            );
+        }
+        let request = &build["asked"]["request"]["env"];
+        for (event, record) in [(built, build), (tested, run)] {
             let about = event.env.about.as_ref().context("missing gate address")?;
             ensure!(
                 about.ask.as_ref().is_none_or(|ask| request["id"] == *ask)
-                    && about.issue.unwrap_or(self.pr)
-                        == request["about"]["issue"].as_u64().unwrap_or(self.pr)
+                    && about.issue.unwrap_or(self.target.pr)
+                        == request["about"]["issue"].as_u64().unwrap_or(self.target.pr)
                     && same(
                         &event.body,
                         record,
@@ -428,15 +546,19 @@ impl<S: Source> Proof<'_, S> {
         ensure!(
             tested.body["word"] == "pass"
                 && tested.body.get("test_plan").is_none()
-                && built.body["test_plan"] == build.row["test_plan"]
-                && run.row["asked"]["event"]["id"] == built.env.id,
+                && built.body["test_plan"] == build["test_plan"]
+                && run["asked"]["event"]["id"] == built.env.id,
             "different build or verdict"
         );
+        Ok(())
+    }
+
+    async fn check_artifact(&self, pass: &Pass, build: &Work, run: &Work) -> Result<()> {
         tested_build(&run.row, &build.row)?;
         if let Some(original) = &run.maker {
             if original["build"] == build.row["id"] {
                 ensure!(
-                    original["asked"]["event"]["id"] == built.env.id,
+                    original["asked"]["event"]["id"] == run.row["asked"]["event"]["id"],
                     "wrong original build event"
                 );
                 tested_build(original, &build.row)?;
@@ -464,7 +586,19 @@ impl Work {
     }
 }
 
+fn same_reuse_plan(kind: Kind, pass: &Pass, row: &Value, producer: &Value) -> bool {
+    if kind == Build && pass.unit == "repository" {
+        // A compile without its own gate proves only the build steps.
+        return (kept::compile(producer) && producer.get("gate").is_none())
+            || repository::test_plan(row) == repository::test_plan(producer);
+    }
+    row["test_plan"] == producer["test_plan"]
+}
+
 fn tested_build(run: &Value, build: &Value) -> Result<()> {
+    if kept::compile(build) {
+        return kept::admission(build, run);
+    }
     ensure!(
         run["build"] == build["id"]
             && run["builder"] == build["host"]

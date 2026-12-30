@@ -811,11 +811,16 @@ fn public(ask: &Value) -> Value {
             row[key] = value.clone();
         }
     }
+    if matches!(ask["kind"].as_str(), Some("build" | "test"))
+        && let Some(result) = ask.get("result")
+    {
+        row["result"] = result.clone();
+    }
     row
 }
 
-/// The match of a reply: the public snapshot of the wait that it ends. None:
-/// the reply is not proven and the wait stays.
+/// The match of a reply: the wait's public fields and its private Ready flow.
+/// None: the reply is not proven and the wait stays.
 pub(super) async fn prove(
     bus: &Bus,
     value: &Value,
@@ -835,7 +840,13 @@ pub(super) async fn prove(
         }
         _ => None,
     };
-    Ok(row.as_ref().map(public))
+    Ok(row.map(|row| {
+        let mut matched = public(&row);
+        if let Some(flow) = row.get("ready_flow") {
+            matched["ready_flow"] = flow.clone();
+        }
+        matched
+    }))
 }
 
 /// Whether `from` is the seat of `value`.
@@ -1669,6 +1680,41 @@ pub(super) async fn ready_recorded(bus: &Bus, seat: &Value, ask: &Value) -> Resu
         && targets(&build, seat))
 }
 
+/// The display fields of a verified build or test record.
+fn result_fields(record: &Value) -> Value {
+    let mut fields = accounts::picked(
+        record,
+        &["id", "head", "platform", "arch", "host", "status"],
+    );
+    if let Some(steps) = record["steps"].as_array() {
+        let rows = steps
+            .iter()
+            .map(|step| {
+                let mut row = accounts::picked(
+                    step,
+                    &["name", "status", "selection", "trigger_skip", "left_for"],
+                );
+                // Free-form diagnostics can contain artifact names and private data.
+                if matches!(
+                    step["reason"].as_str(),
+                    Some(
+                        "left out by the landed recipe"
+                            | "left out by the override (without)"
+                            | "stopped before it started"
+                            | "iteration build has no comparison base"
+                            | "build has no comparison base"
+                    )
+                ) {
+                    row["reason"] = step["reason"].clone();
+                }
+                row
+            })
+            .collect::<Vec<_>>();
+        fields["steps"] = Value::Array(rows);
+    }
+    fields
+}
+
 /// The builder's or the tester's reply against the records of the work: the
 /// row as verified, with the work that is in force. None: not proven.
 async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<Option<Value>> {
@@ -1890,6 +1936,10 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
         plan(&mut row, ask["kind"].as_str().unwrap_or_default(), &request);
     }
     row["ref"] = json!(work);
+    row["result"] = json!({"build":result_fields(&build)});
+    if let Some(run) = &run {
+        row["result"]["test"] = result_fields(run);
+    }
     Ok(candidate(&bus.senders, value, &row, msg).then_some(row))
 }
 
@@ -1980,9 +2030,31 @@ pub(super) fn ends(name: &str, value: &Value, msg: &Message, found: Option<&Matc
 }
 
 /// The private reservation of a match by the turn that admits `note`.
-pub(super) fn claim(turn: &mut Value, note: &str, at: Option<Revision>, found: &Match) {
-    turn["claim"] = json!({"note":note,"at":at.map(|r| r.0),"match":found.ask,
+pub(super) fn claim(
+    name: &str,
+    value: &mut Value,
+    note: &str,
+    at: Option<Revision>,
+    found: &Match,
+) -> Result<()> {
+    value["turn"]["claim"] = json!({"note":note,"at":at.map(|r| r.0),"match":found.ask,
         "source":found.source});
+    if found.ask.get("result").is_some() {
+        let limit = Revision(u64::MAX);
+        let fits = recovery::seat_write_fits(value, limit)?;
+        // A topic temporarily keeps both its claim and its committed match.
+        let fits = if fits && found.source != name {
+            let mut settled = value.clone();
+            commit(name, &mut settled);
+            recovery::seat_write_fits(&settled, limit)?
+        } else {
+            fits
+        };
+        if !fits && let Some(matched) = value["turn"]["claim"]["match"].as_object_mut() {
+            matched.remove("result");
+        }
+    }
+    Ok(())
 }
 
 /// The claim is proven: keep its snapshot, and retire the waits of this
@@ -1994,7 +2066,7 @@ pub(super) fn commit(name: &str, value: &mut Value) {
         if claim["match"]["kind"] != "question"
             && let Some(note) = claim["note"].as_str()
         {
-            value["turn"]["matched"][note] = claim["match"].clone();
+            value["turn"]["matched"][note] = public(&claim["match"]);
         }
         if claim["source"] == name
             && let Some(turn) = value["turn"].as_object_mut()
@@ -2628,6 +2700,56 @@ mod tests {
         )
     }
 
+    struct WorkerAdmission<'a> {
+        bus: &'a Bus,
+        doc: Document,
+        rules: u64,
+    }
+
+    impl<'a> WorkerAdmission<'a> {
+        async fn new(rig: &Rig, bus: &'a Bus, name: &str) -> Self {
+            let rules = rig
+                .memory
+                .connect("rules")
+                .doc_create(RULES, json!({}))
+                .await
+                .unwrap()
+                .0;
+            let doc = Arc::new(tokio::sync::Mutex::new(Record::unknown(name)));
+            Self { bus, doc, rules }
+        }
+
+        async fn begin(&self, msg: &Message, flow: Option<&Value>) -> (work::Begun, Job) {
+            let id = "20261218T000000Z-one-impl-demo-12-1-2";
+            let mut job = Job {
+                id: id.into(),
+                turn: json!({"id":id,"binding":1,"started_at":"20261218T000000Z",
+                    "notes":[msg.env.id],"end_id":"end-result"}),
+                request: json!({"notes":[{"note":msg.to_json()}]}),
+                delivered: false,
+                ready: false,
+                read: None,
+                tree: None,
+            };
+            if let Some(flow) = flow {
+                job.turn["flow"] = flow.clone();
+                job.request["flow"] = flow.clone();
+            }
+            let begun = work::begin(
+                self.bus,
+                &self.doc,
+                &mut job,
+                Some(msg),
+                self.rules,
+                None,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+            (begun, job)
+        }
+    }
+
     async fn worker_handoff(prefix: &str, kind: &str, unit: &str, mut result: Value) {
         let rig = Rig::new();
         if prefix == RUNS {
@@ -2669,12 +2791,6 @@ mod tests {
         rig.put(prefix, &result).await;
         let current = note(&result, "current-result");
 
-        let rules = rig
-            .memory
-            .connect("rules")
-            .doc_create(RULES, json!({}))
-            .await
-            .unwrap();
         // Restart with an empty seat record and empty bridge indexes on the same hub.
         let bus = Bus {
             bound: Default::default(),
@@ -2682,32 +2798,8 @@ mod tests {
             senders: layout(true),
             ..rig.bus.clone()
         };
-        let doc = Arc::new(tokio::sync::Mutex::new(Record::unknown(name)));
-        let begin = async |msg: &Message| {
-            let turn = "20261218T000000Z-one-impl-demo-12-1-2";
-            let mut job = Job {
-                id: turn.into(),
-                turn: json!({"id":turn,"binding":1,"started_at":"20261218T000000Z",
-                    "notes":[msg.env.id],"end_id":"end-result"}),
-                request: json!({"notes":[{"note":msg.to_json()}]}),
-                delivered: false,
-                ready: false,
-                read: None,
-                tree: None,
-            };
-            let begun = work::begin(
-                &bus,
-                &doc,
-                &mut job,
-                Some(msg),
-                rules.0,
-                None,
-                &Default::default(),
-            )
-            .await
-            .unwrap();
-            (begun, job)
-        };
+        let admission = WorkerAdmission::new(&rig, &bus, name).await;
+        let begin = async |msg: &Message| admission.begin(msg, None).await;
         assert!(matches!(begin(&late).await.0, work::Begun::Not));
         assert_eq!(bus.hub.doc_get(&key).await.unwrap().unwrap().value, card);
         assert!(
@@ -2726,6 +2818,12 @@ mod tests {
         let matched = &job.request["notes"][0]["matched"];
         assert_eq!(matched["id"], "ask-a");
         assert_eq!(matched["ref"], id);
+        assert_eq!(matched["result"]["build"]["steps"][0]["name"], "compile");
+        if kind == "test" {
+            assert_eq!(matched["result"]["test"]["steps"][0]["name"], "unit");
+        } else {
+            assert!(matched["result"].get("test").is_none());
+        }
         assert_eq!(
             &admitted.value["turn"]["matched"]["current-result"],
             matched
@@ -2755,6 +2853,59 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_original_test_wait_accepts_the_current_host_after_handoff() {
         worker_handoff(RUNS, "test", "tester", direct(LATER, LATER)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_release_uses_the_originating_flow_in_its_request_and_saved_turn() {
+        let rule = json!({"id":"demo","rev":17,"needs":["tested-alone"]});
+        for (snapshot, current, expected) in [
+            (Some(&rule), None, Some(&rule)),
+            (Some(&Value::Null), Some(&rule), None),
+            (None, Some(&rule), None),
+        ] {
+            let rig = Rig::new();
+            let name = "worker.impl.demo.12";
+            let key = seat::document(name);
+            let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+            let target = |record: &mut Value| {
+                record.as_object_mut().unwrap().remove("notify");
+                record["notify_parts"] = worker.clone();
+            };
+            let mut build = ready_build();
+            target(&mut build);
+            let request = &mut build["asked"]["request"]["env"];
+            request.as_object_mut().unwrap().remove("seat");
+            request["seat_parts"] = worker.clone();
+            request["role"] = json!("implementor");
+            rig.put(BUILDS, &build).await;
+            let mut run = release(LATER);
+            target(&mut run);
+            target(&mut run["asked"]["event"]);
+            rig.put(RUNS, &run).await;
+            let msg = sent(&of(&run), |m| {
+                m["env"].as_object_mut().unwrap().remove("to");
+                m["env"]["to_parts"] = worker.clone();
+            });
+            let mut ask = json!({"id":"ask-a","kind":"build","ref":FIRST,"purpose":"ready",
+                "expected":"release","head":H1,"role":"implementor"});
+            if let Some(snapshot) = snapshot {
+                ask["ready_flow"] = snapshot.clone();
+            }
+            let card = json!({"seat":worker,"repo":"demo","issue":12,"asks":[ask],
+                "bindings":[{"number":1,"host":"one","account":"login","model":"model-a"}]});
+            let bus = &rig.bus;
+            bus.hub.doc_create(&key, card).await.unwrap();
+            let admission = WorkerAdmission::new(&rig, bus, name).await;
+            let (begun, job) = admission.begin(&msg, current).await;
+            assert!(matches!(begun, work::Begun::Started));
+            let saved = bus.hub.doc_get(&key).await.unwrap().unwrap().value;
+            assert_eq!(saved["turn"].get("flow"), expected);
+            assert_eq!(job.turn.get("flow"), expected);
+            assert_eq!(job.request.get("flow"), expected);
+            let matched = &job.request["notes"][0]["matched"];
+            assert_eq!(matched["id"], "ask-a");
+            assert!(matched.get("ready_flow").is_none());
+        }
     }
 
     /// The tester's retry keeps the request, with the id of the first run in it. A wait
@@ -3027,7 +3178,9 @@ mod tests {
         let rig = Rig::new();
         let mut made = ready_build();
         made["ready_placement"] = json!("build and test here");
-        let ask = json!({"id":"ask-a","kind":"build","ref":FIRST,"purpose":"ready","expected":"release","head":H1});
+        let rule = json!({"id":"demo","rev":17,"needs":["tested-alone"]});
+        let ask = json!({"id":"ask-a","kind":"build","ref":FIRST,"purpose":"ready",
+            "expected":"release","head":H1,"ready_flow":rule});
         let mut old = release(LATER);
         old["host"] = made["host"].clone();
         let late = of(&old);
@@ -3054,7 +3207,9 @@ mod tests {
         let msg = of(&result);
         assert!(rig.proves(&ask, &msg).await.is_none());
         rig.put(BUILDS, &next).await;
-        assert_eq!(rig.proves(&ask, &msg).await, Some(json!(STRAY)));
+        let matched = prove(&rig.bus, &desk(), &ask, &msg).await.unwrap().unwrap();
+        assert_eq!(matched["ref"], STRAY);
+        assert_eq!(matched["ready_flow"], rule);
         assert!(rig.proves(&ask, &late).await.is_none());
         let advanced = changed(&ask, |a| a["ref"] = json!(STRAY));
         assert_eq!(rig.proves(&advanced, &msg).await, Some(json!(STRAY)));
@@ -3247,6 +3402,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn result_rows_keep_public_reasons_and_omit_private_diagnostics() {
+        let record = json!({"steps":[
+            {"name":"compile","status":"fail",
+                "reason":"artifact left out: report.xml exceeds the limit","log_path":"build.log"},
+            {"name":"check","status":"fail","reason":"token=private-value"},
+            {"name":"slow","status":"skipped","reason":"left out by the landed recipe",
+                "trigger_skip":"trigger-mismatch","left_for":"train"}
+        ]});
+        assert_eq!(
+            result_fields(&record)["steps"],
+            json!([
+                {"name":"compile","status":"fail"},
+                {"name":"check","status":"fail"},
+                {"name":"slow","status":"skipped","reason":"left out by the landed recipe",
+                    "trigger_skip":"trigger-mismatch","left_for":"train"}
+            ])
+        );
+    }
+
+    #[test]
+    fn oversized_result_does_not_prevent_claiming_and_retiring_the_wait() {
+        let limit = kit::hub::nats::MAX_DOC_BYTES;
+        let ask = json!({"id":"ask-a","kind":"build","ref":FIRST});
+        let result = json!({"build":{"steps":[{"name":"compile","status":"pass"}]},
+            "test":{"steps":[{"name":"suite".repeat(limit / 8),"status":"pass"}]}});
+        let found = Match {
+            ask: changed(&ask, |ask| ask["result"] = result.clone()),
+            source: "source".into(),
+        };
+        for (destination, existing, keep) in [
+            ("source", 0, true),
+            ("source", limit / 2, false),
+            ("topic", 0, false),
+        ] {
+            let mut seat = json!({
+                "asks":[ask],"existing":"x".repeat(existing),
+                "turn":{"id":"turn-a","answers":[]}
+            });
+            if destination == found.source {
+                seat["turn"]["answers"] = json!(["ask-a"]);
+            }
+            claim(destination, &mut seat, "note-a", None, &found).unwrap();
+            assert_eq!(seat["turn"]["claim"]["match"]["ref"], FIRST);
+            assert_eq!(seat["turn"]["claim"]["match"].get("result").is_some(), keep);
+            assert!(recovery::seat_write_fits(&seat, Revision(u64::MAX)).unwrap());
+            commit(destination, &mut seat);
+            let matched = &seat["turn"]["matched"]["note-a"];
+            assert_eq!(matched["id"], "ask-a");
+            assert_eq!(matched.get("result").is_some(), keep);
+            assert!(recovery::seat_write_fits(&seat, Revision(u64::MAX)).unwrap());
+            if destination == found.source {
+                assert_eq!(seat["asks"], json!([]));
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_release_pass_agrees_with_its_run_and_its_build() {
         let rig = Rig::new();
@@ -3256,6 +3468,27 @@ mod tests {
         rig.put(BUILDS, &made).await;
         rig.put(RUNS, &good).await;
         assert_eq!(rig.proves(&ask, &of(&good)).await, Some(json!(FIRST)));
+        let matched = prove(&rig.bus, &desk(), &ask, &of(&good))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            matched["result"]["build"],
+            json!({"id":FIRST,"head":H1,"host":"build-a","platform":"linux","arch":"x86_64",
+                "status":"pass","steps":[{"name":"compile","status":"pass"}]})
+        );
+        assert_eq!(
+            matched["result"]["test"],
+            json!({"id":LATER,"head":H1,"host":"tester-a","platform":"linux","arch":"x86_64",
+                "status":"pass","steps":[{"name":"unit","status":"pass"}]})
+        );
+        for steps in [
+            json!([]),
+            json!([{"name":"other","status":"pass","exit":0}]),
+        ] {
+            let said = changed(&good, |r| r["steps"] = steps);
+            assert_eq!(rig.proves(&ask, &of(&said)).await, None);
+        }
         for (key, other) in [
             ("builder", json!("build-b")),
             ("notify", json!("other")),

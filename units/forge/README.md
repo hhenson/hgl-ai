@@ -938,7 +938,7 @@ writes nothing there but its own reports.
 The lander's push stays an ordinary `git push --atomic` of `main` and
 `refs/lander/mark`, so branch protection and writer rights are unchanged.
 
-Single landings and mark-only fences use `landing-attempt.v1`. The mark states
+Legacy single landings and mark-only fences use `landing-attempt.v1`. The mark states
 the receiver's identity and, for a landing, the PR, base, head and visit. A landing
 by the rules adds Forge facts, hub places and the settings digest. An override has
 none. Rules without evidence, an override with it and a version that the receiver
@@ -953,6 +953,113 @@ tree must equal the gated tree. The lander judges each member's receipts.
 The receiver requires the receipt subject, checks every bound including earlier
 reads of the same subject, and refuses receiver reports and unknown streams.
 Keep v2 writes off until the receiver and every recovery reader have rolled.
+
+### Flow landing attempts
+
+A rules push needs `landing-attempt.v5` whenever a flow row with a
+`land` step can apply to the destination repository. Fences and overrides
+keep their existing checks. A v5 train can have just one member.
+
+Under the landing locks the receiver reads the stated rules revision and
+checks each selected row, omission and waiver. The lander selects the row
+and judges review sufficiency. The receiver checks the evidence for each
+remaining need. Only `tested` requires a gate. Waiving that gate requires a
+live waiver for every member, including any whose row omits it. The exact
+tasks, heads, visits, Forge facts and clean merge chain always have to match.
+
+For blocking reviews the receiver indexes event positions, IDs and content
+digests in `forge-history-v2.sqlite` in its private state directory. It
+checks stream identity and coverage before committing each interval and
+rereads retained originals for each affected PR under lock. A cold index
+can require several attempts on a large stream. After retention removes
+the start of the stream, the receiver requires a retained opening or push
+matching the bound risk visit before the snapshot. It also checks the adaptor's
+create-only `doc.forge.seen` receipts for original delivery positions.
+A copy cannot replace an expired original, even on a cold index. Missing
+or inconsistent receipts refuse the landing.
+
+The final hub read checks the current rules revision. A failed read, a
+changed revision or an expired waiver refuses the push. The adaptor copies
+the landed event's row and exceptions into the PR comment, including any
+recorded setter, reason and deadline.
+
+### Scoped attempts
+
+Version 6 adds a repository and task to a rules single. Version 7 adds
+them to repository and unit trains. Each PR has its own task. Versions
+5, 6 and 7 can pass a [later event of other work](#later-events). Other versions keep the strict
+subject check even with extra fields. The protected landing settings
+must be available locally. The destination, gate mode, settings digest,
+review dependencies and each member's source and merge must still agree.
+
+Under the database and source locks, read each PR's exact risk revision.
+Match its head, full repository and named task. Only an explicitly unbound
+task permits the PR number as fallback. A repository gate needs a single
+repository row covering every branch and merge. For every required platform
+check the exact test run and build, including reused producers and the build
+tested by the original run. Missing or conflicting revisions refuse the push.
+Only gate statements count toward platform coverage. A producer may be
+Ready work from another head if its request, tree, steps and tested
+artifact agree. Test results must account for every planned step and
+its skip reason. Every train build and every build behind a path omission
+must compare against published main. Recipe edits forbid path omissions.
+Read release paths and required steps from the merged `tests.toml`.
+On ordinary changes with release paths, a trigger mismatch requires
+that build to have compared against published main. On a release cut
+every applicable release step must appear in the plan and pass, including
+in reused work. A single may test an independent merge commit with the
+same tree. Its gate still names the PR head and base.
+
+Check for later document changes and confirm stream identity before
+reporting a blocking place. Take one
+EVT tail and read each sequence after the earliest event bound through
+that tail. Apply each subject's own bound. Only an event of other work
+can pass a later match. Recheck stream identity and coverage even for an empty
+interval. A later arrival follows this decision. Refusal leaves both
+refs unchanged. For a readable scoped nonce look for `hgl-refused-v2 `
+and the first blocking event. A gap or unreadable place has no hub row.
+
+#### Later events
+
+A later event of a bound subject refuses the push unless the receiver can
+prove that it is of other work (#7131). So traffic on other issues does not
+hold a landing.
+
+- A bridge turn passes if it is a valid v2 or v3 turn whose names agree and
+  miss every member's task and PR.
+- An event of the forge, a role, the coordinator, the builder or the tester
+  passes if its own unit sent it, in a version that the receiver has. It names
+  one repository throughout and at least one issue or PR there. None of them is
+  a member's PR or task, an issue that the Forge facts cover or one that a
+  member's bound risk record names, in any repository and under both names of
+  a moved issue. That includes an issue that only the record's memory of seen
+  labels names. The receiver and the adaptor share this list.
+- No field of the event that states a commit or a piece of work has a head, a
+  merge or the tree of the train, or a build or run that the attempt binds. The
+  text of a comment, a title or a label is no such field.
+- A build or a test run without an issue or a PR passes only if its body states
+  another repository than the train's, its own ID, a head or a build, and the
+  purpose `release`, `artifact` or `nightly`. The rule on commits and work above
+  applies to it too.
+- If a risk record does not know what a PR closes, only turns can pass. A seen
+  label that did not fit in it holds no other event: it only matters for the
+  labels of the issues and PRs that the record covers, and they still refuse.
+- Documents get no exception: rules and freezes, risk, owner questions, builds
+  and test runs. Nor do the locked PR, its labels, reviews and visit.
+
+Any other event without an issue or a PR still refuses, such as that of a
+release build of the train's own repository. Attempts of versions 1, 2 and 4
+refuse every later event.
+
+Deploy lander and log readers for both refusal prefixes (#6917) before
+this receiver emits v2. Deploy this receiver (#6845), the install access
+window reader (#6909) and all recovery readers before enabling scoped
+writes (#6850). Disable writes first on rollback
+and keep readers while reachable marks or saved attempts use them.
+Leave waiver writes off. The receiver lacks access to waiver documents
+and refuses that mode until it can verify the decision and residual proof.
+
+### Unit trains
 
 `landing-attempt.v4` names one or more PRs and the build and verdict places
 for each unit and platform. The reader checks distinct targets, ordered and
@@ -986,8 +1093,9 @@ members need different triggers or a root recipe changes in a stack.
 Target and package omissions still need a separate proof.
 
 `[receiver].unit_train_repositories` lists the repositories that require
-v4 on a rules landing. Match names without regard to ASCII case. Elsewhere
-refuse v4. Keep fences and individual overrides available. Leave the list
+v4 or v7 unit evidence on a legacy rules landing and the same unit gate
+for a v5 proof of `tested`. Match names without regard to
+ASCII case. Elsewhere refuse unit mode. Keep fences and individual overrides available. Leave the list
 empty until all readers and the writer are deployed. Drain before changing
 it together with the lander's `train_repositories`. Set `landing_settings`
 and `[receiver.hub]` for the proof. With a nonempty list, set
@@ -1022,9 +1130,9 @@ comes first and refuses both refs, or follows both.
   the issues does not count, nor does a repeat.
 - **Hub places:** stream, its creation time, subject and sequence for each
   document, set of documents and event subject that the lander read. The receiver
-  reads the hub last, under the locks, and refuses if anything is stored there
-  later. It also refuses if the stream was made again, or no longer holds the
-  message after the place (events are kept 14 days). It parses nothing. A
+  reads the hub last, under the locks. A later match refuses the push except
+  for the scoped turn check above. Recreation or lost coverage also refuses
+  the push (events are kept 14 days). A
   write that the hub stores after this read follows the landing. A hub that is
   absent or late refuses.
 - **Settings:** SHA-256 of the landing settings file, compared only where
@@ -1100,9 +1208,9 @@ comes first and refuses both refs, or follows both.
   answer waits until the second of the branch's newest move is over. If the branch
   still moves after `check_limit`, or its newest move is later than the clock, there
   is no answer and the reason says so.
-- **Refusal:** a refused push that moves the mark gets an `hgl-refused` line
-  (`receiver-refusal.v1`) with the attempt's nonce and the reason and, if the hub
-  has gone past a bound place, that place. Without readable settings, or if someone
+- A refusal of a scoped attempt with a readable nonce uses `hgl-refused-v2`
+  (`receiver-refusal.v2`). Other refusals of a mark use `hgl-refused`
+  (`receiver-refusal.v1`). Both report the reason and any blocking place. Without readable settings, or if someone
   other than the lander pushes, the attempt is not read and the line has no nonce.
 
 Set-up for repository ID `N`, as the forge's user. `STATE` is a private (0700)

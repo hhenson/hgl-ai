@@ -165,6 +165,7 @@ async fn an_unsent_controller_note_is_recovered_after_a_rules_edit() {
     assert_eq!(dispatch.handle(&ctx, &no).await, Handled::Done);
     let decision = decisions(&p, "escalate").pop().unwrap();
     assert!(all(&p, "note.escalate").is_empty());
+    legacy_alert(&p).await;
 
     let revised = longer_wait(&p, 49).await;
     for _ in 0..2 {
@@ -188,6 +189,7 @@ async fn an_unpublished_alert_goes_to_the_new_controller() {
     assert!(matches!(lands().handle(&ctx, &no).await, Handled::Stuck(_)));
     assert!(told(&p).is_empty());
     assert!(all(&p, "note.escalate").is_empty());
+    legacy_alert(&p).await;
 
     revise(&p, "rules", "doc.rules.rules", |r| {
         change_controllers(r, "renamed");
@@ -627,6 +629,57 @@ async fn a_failed_gate_that_was_never_sent_back_is_asked_for_again() {
     keeps_contracts(&mut p, &unit);
 }
 
+/// An operator's gate can fail before the first Land step. Only a second Ready
+/// answers it, even when neither event could cause an order at the time.
+#[tokio::test]
+async fn a_second_ready_answers_an_external_gate_before_the_first_land_step() {
+    held_gate(Some(again(10)), Some(40)).await;
+    held_gate(Some(ready(10, HEAD, None)), Some(40)).await;
+    held_gate(Some(again(10)), None).await;
+    held_gate(Some(ready(10, HEAD, None)), None).await;
+    held_gate(None, Some(40)).await;
+    held_gate(None, None).await;
+}
+
+async fn held_gate(first: Option<Message>, pr_at_50: Option<u64>) {
+    use crate::question::{answer, ask};
+    let second = first.is_some();
+    for early in [false, true] {
+        let (mut p, unit, ctx, _) = setup_route(14, true, false).await;
+        let _a = p.answer_requests(&unit).await;
+        if let Some(m) = &first {
+            give(&ctx, m).await;
+        }
+        ask(&p, "q-0123abcd", Some("demo#12")).await;
+        if second {
+            give(&ctx, &receipt(&asks(&p)[0], 15, NEON, "clean")).await;
+        }
+        let failed = refusal(20, "build_failed", "BLOCKED", false);
+        let mut events = [names(failed, "console-ask"), ready(50, HEAD, pr_at_50)];
+        if early {
+            events.reverse();
+        }
+        for m in &events {
+            give(&ctx, m).await;
+        }
+        let row = standing(&ctx).await;
+        assert!(row["routing"]["land"].is_null());
+        assert!(row["routing"]["sendback"].is_null());
+        assert!(asked(&p).is_empty() && all(&p, "note.sendback").is_empty());
+
+        answer(&p, "q-0123abcd", "answered").await;
+        for seq in [60, 61] {
+            give(&ctx, &changed(seq)).await;
+        }
+        assert_eq!(asked(&p).len(), usize::from(second), "{second} {early}");
+        assert_eq!(all(&p, "note.sendback").len(), usize::from(!second));
+        if !second {
+            assert_eq!(decisions(&p, "sendback")[0].body["rule"], "gate-failed");
+        }
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
 /// The operator's step does not speak of a failed gate (#6651). It is refused, and the
 /// send-back stands as it was until the author's Ready.
 #[tokio::test]
@@ -820,4 +873,38 @@ async fn an_open_takeover_of_a_failed_pin_is_settled_before_the_next_ask() {
         assert!(!kept, "{at} {}", pool["reservations"]);
         keeps_contracts(&mut p, &unit);
     }
+}
+
+#[tokio::test]
+async fn operator_landing_uses_live_join_proofs_and_records_the_unwaived_list() {
+    let (mut p, unit, ctx, m) = setup_route(14, true, false).await;
+    let _answering = p.answer_requests(&unit).await;
+    upgrade(&p, 20);
+    crate::question::ask(&p, "q-0123abcd", Some("demo#12")).await;
+    give(&ctx, &m).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["flow"] = json!([{"id":"one","steps":{"join":{"needs":["reviewed"]}}}]);
+    })
+    .await;
+    let set = ctx.hub.clock().now();
+    let waive = |duration| {
+        let at = hgl_ai_kit::clock::utc_stamp(set);
+        let until = hgl_ai_kit::clock::utc_stamp(set + seconds(duration));
+        json!({"one":{"repo":"demo","issue":12,"head":HEAD,
+            "proof":"reviewed","until":until,
+            "set":{"rev":42,"at":at,"by":"operator","reason":"urgent"}}})
+    };
+    revise(&p, "rules", "doc.rules.rules", |r| r["waivers"] = waive(10)).await;
+    p.clock.advance(seconds(10));
+    assert!(aside(&ctx, &wants("ov-1", 40, HEAD)).await.is_err());
+    assert!(asked(&p).is_empty());
+    revise(&p, "rules", "doc.rules.rules", |r| r["waivers"] = waive(60)).await;
+    let named = aside(&ctx, &wants("ov-2", 40, HEAD)).await.unwrap();
+    assert!(named[0].contains("q-0123abcd"));
+    assert_eq!(asked(&p).len(), 1);
+    assert_eq!(
+        asked(&p)[0].body["rule"],
+        json!({"id":"one","rev":0,"needs":["reviewed"]})
+    );
+    keeps_contracts(&mut p, &unit);
 }

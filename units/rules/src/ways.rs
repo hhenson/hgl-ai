@@ -21,8 +21,9 @@ static EVENTS: LazyLock<BTreeMap<String, BTreeSet<String>>> = LazyLock::new(|| {
     serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/events.json"))).unwrap()
 });
 
-/// A line's id as `cmd.roles.turn.v2` takes it: `^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$`.
-fn is_id(s: &str) -> bool {
+/// A line's id as `cmd.roles.turn.v2` takes it, and the name of a row of the deputy's
+/// menu: `^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$`.
+pub(crate) fn is_id(s: &str) -> bool {
     s.len() <= 100
         && !s.is_empty()
         && !s.starts_with(['.', '='])

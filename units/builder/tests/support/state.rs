@@ -16,6 +16,22 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::{fs, path::Path};
 
+pub async fn stack(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
+    let (asks, _) = c.examples("req.builder.release-pack.v1").unwrap();
+    let host = asks[0].value["env"]["host"].as_str().unwrap();
+    let cfg = serde_json::from_value(json!({
+        "host":host,"root":root,"tree":"unused","checks":"unused","toolchain":"fixture"
+    }))
+    .unwrap();
+    hub.doc_create(
+        &format!("doc.builder.control.{host}"),
+        json!({"state":"draining"}),
+    )
+    .await
+    .unwrap();
+    Worker::new(Lane::for_shell(cfg).await.unwrap())
+}
+
 pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
     let cfg=serde_json::from_value(json!({"host":"host-a","root":root,"tree":"unused","checks":"unused","toolchain":"fixture"})).unwrap();
     // A drained contract worker needs no child launcher or Linux cap probe.
@@ -154,7 +170,7 @@ impl Played {
     }
 }
 impl Admin for Played {
-    fn remove_place(&self, place: &str) -> Result<Value> {
+    fn remove_place(&self, place: &str, _: &str, _: Option<u64>) -> Result<Value> {
         let mut idle = self.0.lock().unwrap();
         ensure!(idle.remove(place), "unknown place");
         Ok(

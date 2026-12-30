@@ -108,6 +108,11 @@ impl Asking {
     pub fn kill(&self) {
         self.role.kill().unwrap();
     }
+
+    /// Its process, which the files that it writes are named by.
+    pub fn id(&self) -> u32 {
+        self.role.0.lock().unwrap().as_ref().unwrap().id()
+    }
 }
 
 pub fn accept(p: &Value) -> Option<String> {

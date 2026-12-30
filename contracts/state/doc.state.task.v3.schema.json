@@ -279,6 +279,16 @@
       },
       "description": "Keep the NOTE sequences of assignments that ended before both decision and admission were folded. Closing retires outstanding assignments and preserves these sequences. A late counterpart removes its sequence without reopening the assignment or taking a slot."
     },
+    "labels": {
+      "type": "array",
+      "description": "Issue label names from the latest evt.forge.issue issue-labelled, in names order. Exclude pull request labels. Empty means all removed. Absent means unknown.",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "open_waits": {
+      "type": "array",
+      "description": "Every current wait, including concurrent waits while work runs. Keep each wait's own since. When waits is present it describes the first entry. Empty means none. Absent means only the legacy summary is available.",
+      "items": {"$ref": "#/properties/waits"}
+    },
     "waits": {
       "type": "object",
       "description": "Added (the card: each waiting item says what it waits for).",

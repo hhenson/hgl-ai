@@ -1,10 +1,12 @@
 //! v2 RoleService::turn at the roles command boundary.
+mod output;
+
 use super::*;
 use crate::note_send::{ENDPOINT_ENV, Endpoint, Handler, TOKEN_ENV};
 use sha2::{Digest, Sha256};
 use std::process::Stdio;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncWriteExt, BufReader},
     process::Command,
     sync::watch,
 };
@@ -44,7 +46,8 @@ pub(super) struct TurnOut {
     pub ending: Option<Value>,
     pub model_ran: bool,
     pub diagnostics: serde_json::Map<String, Value>,
-    /// The command's result, whole. Null where it gave none.
+    pub(super) last_message: Option<tokio::sync::Mutex<tokio::fs::File>>,
+    /// The command result, with display text kept separately. Null where it gave none.
     pub result: Value,
     pub said: note_send::Said,
 }
@@ -57,6 +60,7 @@ impl TurnOut {
             model_ran: false,
             diagnostics: Default::default(),
             result: Value::Null,
+            last_message: None,
             said: Default::default(),
         }
     }
@@ -129,7 +133,7 @@ impl std::fmt::Display for NotStarted {
 impl std::error::Error for NotStarted {}
 
 pub(super) async fn turn(
-    program: PathBuf,
+    program: Command,
     job: Job,
     handler: Handler,
     rx: mpsc::Receiver<Value>,
@@ -144,8 +148,10 @@ pub(super) async fn turn(
         result
     };
     let (result, ()) = tokio::join!(run, endpoint.serve(stopped, &handler));
-    let result = result?;
-    finish_result(&job, &handler, result).await
+    let (result, last_message) = result?;
+    let mut out = finish_result(&job, &handler, result).await?;
+    out.last_message = last_message.map(tokio::sync::Mutex::new);
+    Ok(out)
 }
 
 /// Apply the command's result and deliver its messages through `handler`.
@@ -180,6 +186,12 @@ pub(super) async fn finish_result(job: &Job, handler: &Handler, result: Value) -
             failed.model_ran = out.model_ran;
             // The round end and the session stand, whatever became of the message.
             failed.result = std::mem::take(&mut out.result);
+            // So does a refused Ready: its work is pushed, and no build was asked for.
+            for key in ["summary", "ready_refused"] {
+                if let Some(value) = out.diagnostics.remove(key) {
+                    failed.diagnostics.insert(key.into(), value);
+                }
+            }
             // A close whose notes did not all go runs again; the task is
             // not over meanwhile.
             if closing.is_some() {
@@ -271,7 +283,9 @@ impl Job {
                 diagnostics.insert(key.into(), value.clone());
             }
         }
-        for key in ["progress", "note"] {
+        // `ready_refused` goes on as roles states it: whether it fits the end is for the
+        // reader to check (evt.bridge.turn.v3).
+        for key in ["progress", "note", "ready_refused"] {
             if let Some(value) = result["failure"].get(key) {
                 diagnostics.insert(key.into(), value.clone());
             }
@@ -299,6 +313,7 @@ impl Job {
                 .into(),
             model_ran: result.get("run").is_some(),
             result: result.clone(),
+            last_message: None,
             said: Default::default(),
             ending: result.get("failure").map(|f| f["ending"].clone()),
         };
@@ -338,12 +353,12 @@ async fn write_control(
 }
 
 async fn run_command(
-    program: PathBuf,
+    mut program: Command,
     job: &Job,
     endpoint: &Endpoint,
     handler: &Handler,
     mut control: mpsc::Receiver<Value>,
-) -> Result<Value> {
+) -> Result<(Value, Option<tokio::fs::File>)> {
     // An older roles refuses a flag it does not know, and so cannot run a
     // bound turn that it would not prepare.
     let flags: &[&str] = if job.turn["binding"].is_u64() {
@@ -354,7 +369,7 @@ async fn run_command(
     let file = tempfile::NamedTempFile::new().map_err(|e| NotStarted::new("request file", e))?;
     serde_json::to_writer(file.as_file(), &job.request)
         .map_err(|e| NotStarted::new("write request", e.into()))?;
-    let mut child = Command::new(program)
+    let mut child = program
         .args(["turn", "--request"])
         .arg(file.path())
         .args(flags)
@@ -367,37 +382,41 @@ async fn run_command(
         .spawn()
         .map_err(|e| NotStarted::new("spawn", e))?;
     let mut input = child.stdin.take().unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap().take(4 * 1024 * 1024 + 1));
-    let mut line = Vec::new();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut decoder = output::Output::default();
     let mut result = None;
     loop {
-        tokio::select! {
-            Some(reply)=control.recv() => {
-                write_control(&mut input, &reply).await?;
+        let frame = {
+            // Sending control replies must not cancel a pending spool write.
+            let read = decoder.read(&mut output, result.is_some());
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    Some(reply) = control.recv() => {
+                        write_control(&mut input, &reply).await?;
+                    }
+                    frame = &mut read => break frame?,
+                }
             }
-            read=output.read_until(b'\n',&mut line) => {
-                if read?==0 {break}
-                ensure!(result.is_none(),"output after result");
-                let value:Value=serde_json::from_slice(&line)?;
-                line.clear();
-                if let Some(warning)=value.get("warning") {
-                    handler.warning(warning).await?;
-                } else {result=Some(value);}
-            }
+        };
+        let Some((value, last_message)) = frame else {
+            break;
+        };
+        if let Some(warning) = value.get("warning") {
+            handler.warning(warning).await?;
+        } else {
+            result = Some((value, last_message));
         }
     }
     drop(input);
-    ensure!(
-        output.get_ref().limit() > 0 && child.wait().await?.success(),
-        "roles turn failed"
-    );
-    let result = result.context("no result")?;
+    ensure!(child.wait().await?.success(), "roles turn failed");
+    let (result, last_message) = result.context("no result")?;
     let args = [&["--request", "turn.json"], flags].concat();
     handler.bus.check(
         "cmd.roles.turn.v3",
         &json!({"args":args,"request":job.request,"exit":0,"result":result}),
     )?;
-    Ok(result)
+    Ok((result, last_message))
 }
 
 #[cfg(test)]
@@ -406,16 +425,7 @@ mod tests {
 
     #[test]
     fn a_command_failure_requires_its_own_turn_and_a_valid_ending() {
-        let paths = [PathBuf::from("../../contracts")];
-        let p = kit::testing::player::Player::new(&paths).unwrap();
-        let bus = Bus {
-            hub: p.connect(&p.identity("bridge")),
-            contracts: Arc::new(Mutex::new(p.contracts)),
-            publications: Default::default(),
-            bound: Default::default(),
-            senders: Default::default(),
-            link: None,
-        };
+        let bus = Bus::test_bus();
         let cfg = SeatConfig {
             name: "desk".into(),
             role: "designer".into(),
@@ -489,16 +499,7 @@ mod tests {
 
     #[test]
     fn a_refused_ending_is_checked_and_carries_its_message() {
-        let paths = [PathBuf::from("../../contracts")];
-        let p = kit::testing::player::Player::new(&paths).unwrap();
-        let bus = Bus {
-            hub: p.connect(&p.identity("bridge")),
-            contracts: Arc::new(Mutex::new(p.contracts)),
-            publications: Default::default(),
-            bound: Default::default(),
-            senders: Default::default(),
-            link: None,
-        };
+        let bus = Bus::test_bus();
         let cfg = SeatConfig {
             name: "desk".into(),
             role: "designer".into(),

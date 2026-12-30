@@ -59,6 +59,29 @@ impl Lane {
         Ok(versions)
     }
 
+    // Compare the same candidate tests and release paths as the checkout.
+    // Missing evidence leaves both triggers possible for placement.
+    fn release_cut(&self, dir: &str, base: &str, tree: &str) -> Option<bool> {
+        use crate::build::StepSelection;
+        let text = self
+            .git(dir, &["show", &format!("{tree}:tests.toml")])
+            .ok()?;
+        let tests = Recipe::test_plan(&text).ok()?;
+        let Some(release) = tests.release else {
+            return Some(false);
+        };
+        match crate::selection::compare(
+            self.exec.as_ref(),
+            dir,
+            Some((base, tree)),
+            &release.globs(),
+        ) {
+            StepSelection::Matched => Some(true),
+            StepSelection::Unrelated => Some(false),
+            _ => None,
+        }
+    }
+
     // Use the same fast-forward policy as tree. For a divergent gate,
     // read the merged files from an isolated, index-free object directory.
     pub(crate) fn gate_metadata(
@@ -67,7 +90,9 @@ impl Lane {
         base: &str,
         head: &str,
         unit: &str,
-    ) -> Result<(Recipe, Value)> {
+        kept_repository: bool,
+        compiling: bool,
+    ) -> Result<(Recipe, Value, Option<bool>)> {
         crate::check_head(base)?;
         crate::check_head(head)?;
         let read = |dir: &str, tree: &str, first: &str| -> Result<_> {
@@ -79,7 +104,17 @@ impl Lane {
             } else {
                 Value::Null
             };
-            Ok((Recipe::parse(&text)?, packages))
+            let cut = if kept_repository {
+                self.release_cut(dir, base, tree)
+            } else {
+                None
+            };
+            let candidate = if compiling {
+                Recipe::compile_candidate(&text)?
+            } else {
+                Recipe::parse(&text)?
+            };
+            Ok((candidate, packages, cut))
         };
         let ancestor = self.git(src, &["merge-base", base, head])?;
         if ancestor == base {

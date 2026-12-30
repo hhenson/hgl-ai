@@ -441,6 +441,7 @@ without its group is one of these.
 | A tree outlived its task, or stands at the wrong branch | `hgl-ai tree list` | `tree remove` (its work is saved first), `tree set-branch`. Neither goes under a turn |
 | A reader's chain of a task's turns has a gap | the lander's status | `turns` |
 | A seat's document cannot be read | `seat-documents`, with its revision and the command | `seat renew` |
+| The hub has another message under the id of a seat's turn | `seat-documents`, with the turn | None ends the turn while the hub has that message |
 | The drain record cannot be read | the check `drains` | None is needed: the start writes it again |
 | A message cannot be taken | the kit's check `messages` | `skip`, then `unskip` |
 | The hub cannot be reached | exit 10, `health` | None here: each way needs the hub |
@@ -513,6 +514,68 @@ without its group is one of these.
   - It is refused where a turn of the seat runs here, and for a control seat that another host
     may have written within the lease's two minutes.
 
+## Following main on an idle branch
+
+The author host watches `doc.coordinator.follow.<repo>`. A watch change or
+the next beat gives an idle worker another look. Its bridge reserves the
+task tree exclusively against turn admission and checks the binding, task,
+PR head, outstanding work and public landing queue. It reads the offer last.
+Only `offer` for the same input and latest main passes, so a transition to
+`train` withdraws permission. The bridge gives that live revision to
+`roles follow`, which checks both remote refs under the checkout lock and
+proves ancestry on recovery. Before invocation the bridge saves the input,
+revision, host and Ready in `doc.bridge.following.<repo>.<pr>`. Only a
+successful revision check arms this record for launch. After arming, the
+bridge rechecks the offer immediately before launch. A pre-launch refusal
+retires the exact armed revision. A prepared record can also be retired
+by revision, as can a first call that failed to spawn. A matching settled
+journal lets the new host finish delivery even if the old host stopped
+before removing its attempt.
+An armed attempt always goes to `roles follow-check` first, even if the
+offer still stands. A failed or inconclusive check keeps the attempt and
+shows the PR in live health. A closed or landed PR retires its attempt.
+A negative check releases the PR. A new attempt requires a live offer
+and fresh checks. A separate record under the attempt key keeps both
+pinned commits, the observed remote head, the original Ready, and the PR
+head and revision from before the check. This preserves a push that
+arrives while the checker replies. If PR state was missing, the first
+head that differs from the observed remote head triggers a recheck.
+An unchanged lagging head or a metadata update alone does not. Under the work lock the
+original host selects a pair whose branch moved without another author
+turn and checks once more for a delayed push. Only the merge commit
+proved by the check can receive the Ready, even when the branch has
+advanced beyond that merge.
+
+`doc.bridge.follow.<repo>.<pr>` records the outcome before delivery.
+Both fresh and recovered results save the previous input under
+`doc.bridge.followed` before replacing it. The new journal keeps the IDs
+of outstanding conflict notes so they retain priority across restarts.
+A stale reply spends its input there without reporting a merge. A new
+revision alone never spends another attempt. Only a push advances `last_push`.
+
+The bridge watches the outcome documents too. A conflict without `sent`
+still owes the author its saved paths and causing commits. Its note ID
+depends on repository, PR and main, even if the input head changes.
+The worker takes these conflicts before fresh work, in stream order among
+themselves. Under the turn reservation, admission checks the journal even
+after publication until the note ends or moves. Pin conflicts wait for
+an implementor binding. Holds and outstanding work, including paused builds
+and tests, still apply.
+
+For a push, `pending` keeps the original Ready body and attribution until
+publication at the new head, even across a change of seat. The bridge
+reads the checked task timeline and later Ready events before reserving
+the tree. It reads pages of up to 4096 places, then returns to the seat
+loop to recheck local tree users, holds and idle eligibility. Under the
+reservation it checks up to 64 later places for relevant Ready events.
+Unrelated traffic leaves the snapshot valid. Missing places block use of
+older Ready records until the task timeline covers them or a later verified
+Ready supersedes them. A saved projection covers its own expired event.
+Only the latest Ready for the input head and author qualifies. The
+bridge starts no turn, build or test to make it.
+The coordinator applies review policy and the lander proves carry. The
+bridge states no review equivalence and transfers no gate.
+
 ## Notes that wait
 
 A worker's inbox, and a control seat's with its topics', gives later notes
@@ -547,6 +610,32 @@ so a reply or a closure passes the notes that wait (#2538).
 `doc.bridge.seat.<key>` of a worker or a topic has its bindings. The last one
 that is not void is in force. Every rule on them is a function of the document
 read, and every write is guarded by its revision.
+
+At the start of an implementor's turn the bridge takes the first `flow` row
+whose conditions all match. A missing `when` matches every change. Repository
+and issue label globs match whole names. The bridge reads issue labels from
+`doc.state.task` and derives class and risk from `complexity:` and `risk:`
+as the lander does. Missing, invalid or conflicting grades match only an
+explicit `unknown`. A missing label list leaves label conditions undecided.
+An empty list matches no label. If a row remains undecided, the turn uses
+today's needs. The bridge still skips rows that require authors.
+
+The request and the seat's `turn.flow` carry the row's id, its own revision
+and the Ready needs. An omitted `ready` step means `tested-alone`. A Ready
+must copy that whole value into `rule`, even after a rules change. With no
+matching row the turn uses today's needs and omits both fields. Pin updaters
+always omit them.
+
+While the implementor waits for a Ready build, a live `tested-alone`
+waiver for that repository, issue and head can start the same read-only
+turn as the Ready override. Other builds and tests still hold the tree.
+The bridge checks the grant again after each publication reservation.
+After a restart it checks for the matching Ready on the hub before
+deciding whether to retire the wait. The seat keeps the
+waiver id, the grant including its setter and reason, and the ask id in
+`turn.waived`, then in `overrides` with the outcome. A successful Ready
+retires that ask. A refusal leaves the wait intact and the same grant
+does not start another turn for that ask.
 
 Before publishing Ready, a worker saves the current EVT tail in
 `turn.ready_tail` under that revision. Ready can take only the next place.
@@ -597,8 +686,11 @@ reports a send failure after eight unsuccessful attempts.
   listing of the trees names the claims that no document does.
   A run can outlive its role, so a claim is freed only once nobody holds the locks that
   roles keeps for the task, no process group that roles recorded of a run is there (macOS),
-  and on Linux no process has the run's name in its environment. The claim lock of roles
-  is held while tree is asked.
+  and on Linux the run’s slice is empty or its launch never started a command. For runs
+  without a slice record the bridge looks for the run ID in process environments. An
+  unreadable environment keeps the claim unless the process ended, predates the run
+  (by its matching boot and start snapshot), or access was denied for another account.
+  The claim lock of roles is held while tree is asked.
   Nothing starts in the tree until then. Each beat tries again, also after a failure of
   tree, and health (`claims`) names the tree and why. Where tree names another user the
   turn owes no free, and nothing is held for it.
@@ -792,7 +884,9 @@ took up, where that recovery can pay it. A command sends nothing before its
 preparation is saved and confirmed, and one that acts before is a crash too: it
 proves no binding, and the start and checkpoint that were saved are what the
 recovery goes by. A result of a model that the turn prepared not to run is a crash that
-proves no binding. A turn whose
+proves no binding. The end of a failed turn hands on the `ready_refused` that roles
+states, unchanged and whole, also where `error` is cut or a message of the turn could not
+be sent (hgl-ai#6700). A turn whose
 private fields are lost is recovered from its published start. A writer's end claims that the forge has an unmoved head only where a
 round end, a done or the carried head shows it; else it owes that head, also
 when a bind displaced it. An owing end states the head committed for it, and
@@ -912,6 +1006,12 @@ published, and `cleared_by.drained`; a topic's `life`
 and `before`; `ways` in a running turn and in a binding. The deputy's: `waits`, `sessions`, `again`, `undecided`, in a turn `spoke` and
 `again`, and in a decided one `died` and `untold`.
 
+A message on the hub under the id of a worker's or a topic's turn is its start only where a
+bridge sent it, it is valid, and it has the turn's seat, binding and notes in their order;
+beside a saved preparation it equals the saved start. Any other is a conflict (hgl-ai#2977):
+no bridge states an end of the turn or takes it out of the document, and `seat-documents`
+names it. The seat alone is held, and is looked at again at each beat.
+
 Not here yet: `full` and `replay`.
 
 ## Source and changes
@@ -995,9 +1095,10 @@ uncertain outcome leaves the draft for recovery.
   refused, such as a private repository. A forge adaptor from before #4550 does not
   know v2, so it no longer answers these roles.
 - A worker's `req.forge.write` is a new issue only (`create_issue`), in its task's
-  repository and with `unit:*` labels alone. The bridge puts a first line in its
-  text that names the role, task and seat (#4455). A control seat's writes go as they
-  are, and the forge unit checks them.
+  repository and with `unit:*` labels alone, each with a unit's name as
+  `file.unit.v1` has it (`^[a-z][a-z0-9-]{0,31}$`, #5223). The bridge puts a first
+  line in its text that names the role, task and seat (#4455). A control seat's
+  writes go as they are, and the forge unit checks them.
 - The role `triage` sends `req.forge.write` at v3; every other role that may send it
   sends v1 (#4554). Only v3 has `close_issue`, so only triage closes an issue.
 - A refusal gives the bridge's own reason in one line, masked and cut. An error of

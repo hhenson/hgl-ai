@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 pub(crate) fn planning(b: &Value, purpose: &str) -> Result<Options> {
     Ok(Options {
         gate: purpose == "gate",
+        compile_only: b["compile_only"].is_object(),
         ready: purpose == "ready",
         only: serde_json::from_value(b["steps"].clone())?,
         trigger: request::trigger(b),

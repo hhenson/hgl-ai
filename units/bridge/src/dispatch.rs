@@ -1032,7 +1032,7 @@ impl SeatRt {
         next["turn"] = job.turn.clone();
         next["turn"]["answers"] = replies::ends(&doc.name, &scoped, msg, found.as_ref());
         if let Some(found) = &found {
-            replies::claim(&mut next["turn"], &msg.env.id, old, found);
+            replies::claim(&doc.name, &mut next, &msg.env.id, old, found)?;
         }
         if bus.stopping() {
             gather::requeue(&mut self.pending, d, more);
@@ -1111,7 +1111,7 @@ impl SeatRt {
             self.desk.started(&cfg.binding);
         }
         let name = self.cfg.name.clone();
-        let program = opts.roles.clone();
+        let program = accounts::Program::roles(opts);
         if let Some(link) = &bus.link {
             link.runs(true);
         }

@@ -43,6 +43,21 @@ a search of the threads, which changes nothing.
     states it, which is `doctor`'s. The machine also shows load and the builder and tester
     queues, with slots in use, total slots, work waiting and CPUs per step from
     `doc.builder.resources` and `doc.tester.resources`.
+- **Themes**, `#themes`: what is in work, in the queue, open and not started, and landed, by
+  repository and theme. An issue's theme is its label `theme:<id>`, from `labels` of
+  `doc.state.task`, and the page shows the id as words. Of two such labels the first by name counts.
+  - At the top a line for each repository: how much is in work, and how many themes have nobody on
+    them. The repositories are in the order of "Landed", then by name. One that
+    `repos` of `doc.rules.rules` names is there also with nothing to show.
+  - "Nobody on it" marks a theme with open issues of which none is in work or in the queue, and
+    nothing of which landed in 7 days. These stand first, then those with the most in work.
+  - A row opens: what is in work, what landed (by its `headline`, else its title), the queue, and what
+    is not started, the oldest first, with "blocked" where labelled. At most 20 of each.
+  - "No theme yet" is the last row, and never has the mark. A record without `labels` says nothing
+    about its issue, so it counts there only if it is in work, in the queue or landed in the 7 days.
+  - A closed issue that did not land counts nowhere. With `landed_hours` below 168 the page is
+    not told of older landings: it then counts, and names, that shorter time, marks no theme with
+    "Nobody on it", and says why. Below 24 it leaves out the count of the last 24 hours.
 - **The chat**, on the first screen and at the end of each thread (below).
 - **Questions**, from `doc.owner.thread`: a card for each, with the options, what follows
   from each, which is recommended and why. Those that hold up a task come first, then the
@@ -80,13 +95,14 @@ a search of the threads, which changes nothing.
   of its host and the reason. Below them, a line for each repository: how many first tests
   failed (below). Then each service on each host: whether it runs, by its own
   sign of life (`doc.<unit>.alive`), else as it was last stated. One whose sign is older
-  than three times its `every_s` is silent. The units are those with an identity in the
-  contracts that the console was built with. That a service runs does not say that its work
+  than `silent_after` times its `every_s` (3 where it does not say) is silent.
+  The units are those with an identity in the contracts that the console was built with. That a service runs does not say that its work
   goes on. Then
   each machine: all figures of its last sample, and CPU, memory and disk use over the time
   that its document holds: of each named volume what is in use and how busy it was, else how
   busy the work root's was. A gap in a line is a time without a row. A machine whose last
-  sample is older than three times its `every_s` is silent: the page says since when, and
+  sample is older than `silent_after` times its `every_s` (3 where it does not say) is silent:
+  the page says since when, and
   shows none of its figures of then as those of now. Of the hub's machine the last state of
   the hub's store stays, with its time and marked as old: a hub that is full refuses the
   record that would say so. A machine that states no `hub_store` has none shown.
@@ -136,7 +152,7 @@ without, and `state.detail` stands beside it. `for: owner` with the detail `bloc
 "Reported as blocked": state writes that word for each `evt.roles.blocked`, without its text, so
 nobody can tell here whether other work or a person ends it. It is not counted for a person.
 With an open question about the task it waits for the answer. Open issues that are not labelled
-ready are counted, not listed. A state, a reason or an event that this version does not know is
+ready are counted on the first screen, and listed only on "Themes". A state, a reason or an event that this version does not know is
 shown as it is stated. A document that is not as its contract has it is named on the page and
 not shown. Known secrets and home paths are masked.
 
@@ -186,9 +202,10 @@ Missing in the documents, asked for on hgl-ai#3825:
   other, and a search sends at most 20. Where the sentence does not stand in its message, or that did
   not come or was not asked for, the page says that the text is not shown. Unit owner searches the text as it is: a search for a part
   of a secret still finds its thread.
-- **The right to send it** is withheld with that for an answer (`ASK_NOTHING`, hgl-ai#3931). Until then
-  the page says that the console may not search yet. Threads that are linked from elsewhere open, with
-  the messages that their documents have.
+- **The right to search** comes from the contracts. The key held by the console's own login
+  can send `req.owner.find.v1`. The hub login's console key has no request permissions, so the
+  page says that the console may not search. Links to threads still open with the messages
+  in their documents.
 
 ## The chat
 
@@ -233,8 +250,9 @@ hgl-ai#3963; `design/v3/9-chat.md`, "The deputy" and "When something fails". The
 - **An answer** has its model, its links, code as code, and "I don't know" or "Asks you back" as a mark.
 - **"Ask the chat"** stands first in the search where the text is a question or nothing was found. A tap
   starts a thread with that text.
-- **The right to send** is withheld with that for an answer (`ASK_NOTHING`, hgl-ai#3931). Until then each
-  message stays on the page as "not sent".
+- **The right to send a message** comes from the contracts. The key held by the console's own
+  login can send `req.owner.answer.v2`. The hub login's console key has no request permissions,
+  so each message stays on the page as "not sent".
 
 ## Live
 
@@ -403,9 +421,10 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   it, and so does the page once another user is signed in, also after a reload. A browser that
   keeps no site data has it until the page is left. An answer that the hub's largest message
   (1 MiB) does not hold is not sent, and the card says that.
-- **The right to send it** is in the contracts, but a session speaks for the owner. So
-  `units/install` withholds it from the console's key (`ASK_NOTHING`) until a security read
-  has found that all of these hold (hgl-ai#3931):
+- **The right to send an answer** comes from the contracts. The key held by the console's own
+  login can send the requests named for it there, including `req.owner.answer.v2`. The hub
+  login's console key has no request permissions. A session speaks for the owner, so these
+  seven security conditions apply (hgl-ai#3931):
   1. The console has a login of its own, under which no agent runs, and which alone holds its
      key and `dir`.
   2. A lost device can be taken off, and its sign-ins end, without a restart.
@@ -418,7 +437,7 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
      and no login with agents may change the proxy.
 
   `hgl-ai install console` sets up 1 and 5, the console itself does 2 to 4 and 6 ("Sign-in"),
-  and the operator sees to 7. Until then each answer fails as "not sent".
+  and the operator sees to 7.
 
 ## How you work
 
@@ -435,7 +454,7 @@ takes one out, each with one tap.
   key in the rules spoils nothing. Then the same tap can be tried again.
 - **"Taken" is only unit owner's `done`.** Unit owner takes a plain `act` for `way` where
   `powers.way` lets it (`asked`), and where it refuses, the page says that the change was not
-  taken. The right to send is the same as for an answer, and is withheld in the same way.
+  taken. The same request permissions apply as for an answer.
 - **Taking a change back** is a change like any other: an earlier version is put back as it
   was. `GET api/ways` has the versions, from `doc.rules.archive.r<N>`, each with the time from
   which it held. No contract describes the archive; units/rules/README.md does. What was read
@@ -466,7 +485,8 @@ takes one out, each with one tap.
   for events (`wake`) and for all else, with what is known of the cost. The name is written as the
   kit writes a seat in a key: `aide_1` is `aide_5f1`. "At least" stands where a turn has no full
   figure or no price.
-- **What wakes it:** each row of `wakes` in words, with the times as notifier caps them (a day).
+- **What wakes it:** each row of `wakes` in words, with the times as notifier caps them:
+  at `most_minutes` of `doc.notifier.wakes`, 1440 where it does not say.
 - **How often each row counted,** by day in UTC, from `days` of `doc.notifier.wakes`: the row, its
   stage, and the wakes, events and notes (units/notifier/README.md, "What wakes the deputy"). It is
   what was counted, so a row that the rules no longer have is there too, and one at another stage is

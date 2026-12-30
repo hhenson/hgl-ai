@@ -136,6 +136,10 @@ pub enum Refresh {
 
 enum ImplementBranch<'a> {
     Named(&'a str),
+    Exact {
+        branch: &'a str,
+        head: &'a str,
+    },
     #[cfg(all(test, feature = "integration"))]
     Fixture(Naming<'a>),
     PullRequest {
@@ -264,8 +268,24 @@ impl Trees {
                 return Err(TreeError::Exists(dir));
             }
             let mut file = read_task(&dir)?;
-            // A git killed in an earlier turn may have left its lock behind.
-            clear_stale_index_lock(&dir.join("src"));
+            if let ImplementBranch::Exact { head, .. } = source {
+                self.verify_checkout(&dir, &task.repo)?;
+                clear_stale_index_lock(&dir.join("src"));
+                let clone = self.ensure_clone(&task.repo)?;
+                self.take_exact_head(&clone, &dir, &task.repo, head)?;
+                let (current, old) = self.exact_move_source(&clone, &dir, &file)?;
+                let local = file
+                    .local()
+                    .ok_or_else(|| place::invalid("missing writable branch"))?;
+                let local_ref = format!("refs/heads/{local}");
+                let src = dir.join("src");
+                if current != head || self.head_ref(&src)?.as_deref() != Some(local_ref.as_str()) {
+                    self.restore_tip(&src, &local_ref, old.as_deref(), &current, head)?;
+                }
+            } else {
+                // A git killed in an earlier turn may have left its lock behind.
+                clear_stale_index_lock(&dir.join("src"));
+            }
             if let Some((clone, branch, tracking, pushed)) = &pr {
                 self.refresh_supplied_branch(clone, &dir, &mut file, branch, tracking, pushed)?;
             }
@@ -283,8 +303,12 @@ impl Trees {
             None => self.ensure_clone(&task.repo)?,
         };
         if let Some(file) = &converting {
-            let (_, tips) = self.pushed_heads(&clone, &task.repo, "")?;
-            self.safe_to_move(&dir, file, &tips)?;
+            if matches!(source, ImplementBranch::Exact { .. }) {
+                self.exact_move_source(&clone, &dir, file)?;
+            } else {
+                let (_, tips) = self.pushed_heads(&clone, &task.repo, "")?;
+                self.safe_to_move(&dir, file, &tips)?;
+            }
         } else {
             if dir.join(REMOVING_FILE).is_file() {
                 // A removal that stopped part way (hgl-ai#89): the directory is no tree, and its
@@ -387,12 +411,18 @@ impl Trees {
                 name.to_string(),
                 self.remote_heads(clone)?.iter().any(|b| b == name),
             ),
+            ImplementBranch::Exact { branch, .. } => (branch.to_string(), false),
             #[cfg(all(test, feature = "integration"))]
             ImplementBranch::Fixture(naming) => self.fixture_branch(clone, task, naming)?,
             ImplementBranch::PullRequest { branch, .. } => (branch.to_string(), true),
         };
         let src = dir.join("src");
-        let base_ref = self.resolve_base(clone, base)?;
+        let base_ref = if let ImplementBranch::Exact { head, .. } = source {
+            self.take_exact_head(clone, dir, &task.repo, head)?;
+            head.to_owned()
+        } else {
+            self.resolve_base(clone, base)?
+        };
         // TREE-START (hgl-ai#89): the tree starts at the task head fetched now, else at the
         // base. Local state names its ref only: `<branch>`, or `<branch>@<seat>` while a live
         // tree of this host has that (hgl-ai#55), so neither moves the other's HEAD.
@@ -403,15 +433,7 @@ impl Trees {
             pushed
         } else if on_remote {
             // A fetch that fails fails the create: the note is held (hgl-ai#89).
-            self.git.run(
-                clone,
-                [
-                    "fetch",
-                    "--quiet",
-                    "origin",
-                    &format!("+refs/heads/{branch}:{tracking}"),
-                ],
-            )?;
+            self.fetch_origin(clone, Some(&format!("+refs/heads/{branch}:{tracking}")))?;
             tracking.as_str()
         } else {
             base_ref.as_str()
@@ -484,7 +506,10 @@ impl Trees {
                 .run(&src, ["branch", &format!("--set-upstream-to={tracking}")])?;
         }
         let local_branch = (own != branch).then_some(own);
-        let start = self.rev(&src, "HEAD")?;
+        let start = match source {
+            ImplementBranch::Exact { head, .. } => head.to_owned(),
+            _ => self.rev(&src, "HEAD")?,
+        };
         let main = self.rev(clone, &base_ref).ok();
         Ok(TaskFile {
             seat: seat.clone(),
@@ -546,16 +571,7 @@ impl Trees {
 
     fn fetch_pr_tip(&self, clone: &Path, branch: &str) -> Result<(String, String)> {
         let tracking = format!("refs/remotes/origin/{branch}");
-        self.git
-            .run(
-                clone,
-                [
-                    "fetch",
-                    "--quiet",
-                    "origin",
-                    &format!("+refs/heads/{branch}:{tracking}"),
-                ],
-            )
+        self.fetch_origin(clone, Some(&format!("+refs/heads/{branch}:{tracking}")))
             .map_err(|_| {
                 TreeError::Invalid("could not fetch the PR head branch from origin".into())
             })?;
@@ -642,22 +658,24 @@ impl Trees {
         } = review;
         crate::check_head(head).map_err(|e| TreeError::Invalid(e.to_string()))?;
         let src = dir.join("src");
-        if !self.has_commit(clone, head)? {
-            let pr_ref = format!(
-                "+refs/pull/{}/head:refs/remotes/origin/pr/{}",
-                task.issue, task.issue
-            );
-            let _ = self
-                .git
-                .output(clone, ["fetch", "--quiet", "origin", &pr_ref])?;
-            if !self.has_commit(clone, head)? {
-                let _ = self
-                    .git
-                    .output(clone, ["fetch", "--quiet", "origin", head])?;
+        let pr_ref = format!(
+            "+refs/pull/{}/head:refs/remotes/origin/pr/{}",
+            task.issue, task.issue
+        );
+        let mut present = self.has_commit(clone, head)?;
+        for spec in [pr_ref.as_str(), head] {
+            if present {
+                break;
             }
-            if !self.has_commit(clone, head)? {
-                return Err(TreeError::MissingCommit(head.to_string()));
+            // A missing PR ref can still leave the commit available by id.
+            match self.fetch_origin(clone, Some(spec)) {
+                Ok(()) | Err(TreeError::Git { .. }) => {}
+                Err(error) => return Err(error),
             }
+            present = self.has_commit(clone, head)?;
+        }
+        if !present {
+            return Err(TreeError::MissingCommit(head.to_string()));
         }
         let earlier_fetched = stamp
             .and_then(|stamp| stamp.earlier.as_deref())
@@ -790,9 +808,7 @@ impl Trees {
             return false;
         }
         if !self.has_commit(clone, earlier).unwrap_or(false) {
-            let _ = self
-                .git
-                .output(clone, ["fetch", "--quiet", "origin", earlier]);
+            let _ = self.fetch_origin(clone, Some(earlier));
         }
         self.has_commit(clone, earlier).unwrap_or(false)
     }
@@ -1714,15 +1730,7 @@ impl Trees {
         {
             return Ok(Refresh::Current);
         }
-        self.git.run(
-            &clone,
-            [
-                "fetch",
-                "--quiet",
-                "origin",
-                &format!("+{heads}:{tracking}"),
-            ],
-        )?;
+        self.fetch_origin(&clone, Some(&format!("+{heads}:{tracking}")))?;
         self.refresh_to(&src, local, branch, &self.rev(&src, &tracking)?)
     }
 
@@ -1929,8 +1937,32 @@ impl Trees {
         }
         // No `--prune`: a merged branch deleted upstream keeps its tracking ref, so its
         // pushed commits do not look unpushed at removal.
-        self.git.run(&clone, ["fetch", "--quiet", "origin"])?;
+        self.fetch_origin(&clone, None)?;
         Ok(clone)
+    }
+
+    /// A worktree can fetch outside the clone lock. Git runs with LC_ALL=C and
+    /// reports a ref moved or locked by the other fetch on stderr.
+    fn fetch_origin(&self, clone: &Path, refspec: Option<&str>) -> Result<()> {
+        let mut retries = 3;
+        loop {
+            let args = ["fetch", "--quiet", "origin"].into_iter().chain(refspec);
+            match self.git.run(clone, args) {
+                Ok(_) => return Ok(()),
+                Err(TreeError::Git { stderr, .. })
+                    if retries > 0
+                        && stderr.lines().any(|line| {
+                            line.starts_with("error: cannot lock ref ")
+                                || line.starts_with("fatal: cannot lock ref ")
+                        }) =>
+                {
+                    retries -= 1;
+                    #[cfg(not(test))]
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     fn remote_heads(&self, clone: &Path) -> Result<Vec<String>> {

@@ -1,0 +1,34 @@
+{
+  "env": {
+    "id": "merged-82f1400662196450c2fb685d",
+    "kind": "evt.lander.landed",
+    "v": 1,
+    "time": "20261229T121000Z",
+    "sender": "lander",
+    "about": {
+      "repo": "demo",
+      "issue": 693,
+      "pr": 694,
+      "head": "bdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbd"
+    }
+  },
+  "body": {
+    "merge": {
+      "previous_main": "9999999999999999999999999999999999999999",
+      "merge_commit": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "resulting_main": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+    },
+    "units": [],
+    "mark": "rules",
+    "judged": {
+      "exceptions": [
+        {
+          "proof": "reviewed",
+          "kind": "waived",
+          "by": "operator",
+          "reason": "Restore service while the reviewer is offline"
+        }
+      ]
+    }
+  }
+}

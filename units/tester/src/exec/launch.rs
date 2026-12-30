@@ -126,7 +126,7 @@ pub struct Launcher {
     /// Directories outside the workspace where a test's script marks its attempts.
     #[cfg(all(test, feature = "integration"))]
     pub(crate) marks: Vec<PathBuf>,
-    fenced: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) fenced: Arc<std::sync::atomic::AtomicBool>,
     recorder: Option<Arc<Recorder>>,
     /// What the packed steps start by.
     own: Option<Arc<super::own::Own>>,
@@ -274,6 +274,7 @@ pub struct Launch {
     roots: Vec<PathBuf>,
     /// Directories that the command may read and not write.
     pub(super) readable: Vec<PathBuf>,
+    pub(super) resource_notes: Vec<String>,
     /// The one directory below which the command may have named Unix sockets.
     pub(super) sockets: Option<PathBuf>,
     /// The command may open a pseudo-terminal.
@@ -406,6 +407,7 @@ impl Launcher {
             recorded,
             roots: writable.collect(),
             readable: Vec::new(),
+            resource_notes: Vec::new(),
             sockets: None,
             terminal: false,
             diagnostics: None,
@@ -573,7 +575,13 @@ impl Launch {
     /// copies at most 64 MiB of it into `log`. The child never has a descriptor of the
     /// log file, which it could seek, truncate or keep after the build. The copier has
     /// ended and released `log` before this returns, even if a descendant holds the pipe.
-    pub fn run_piped(self, cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
+    pub fn run_piped(
+        mut self,
+        cmd: &Command,
+        spec: CapSpec,
+        log: &Path,
+        cancel: &Cancel,
+    ) -> StepRun {
         let mut r = StepRun {
             cap: Some(spec.mem_bytes),
             ..StepRun::default()
@@ -592,7 +600,13 @@ impl Launch {
             incomplete: false,
             last_byte: None,
         };
+        let notes = std::mem::take(&mut self.resource_notes);
         let mut r = self.capped(cmd, spec, &mut output, cancel, r);
+        // Supervisor messages cannot count as tests or match a failure pattern.
+        for line in notes {
+            r.parsed_bytes = Some(output.written);
+            output.append_line(&line);
+        }
         record_stop_reason(&mut r, &spec, &mut output);
         r.output_incomplete = output.incomplete;
         r
@@ -799,6 +813,8 @@ impl Launch {
             }
             evidence.rewind()?;
             let reply = cap_output(evidence, output)?;
+            r.packed_final_missing =
+                self.packed && !matches!(&reply, CapReply::Result(out) if out.packed_final_started);
             let missing_launch = self.packed
                 && matches!(&reply, CapReply::Result(out)
                 if !out.stopped && !out.memory_limit && !out.time_limit && out.packed_exit != Some(out.command_status));
@@ -987,6 +1003,8 @@ struct Outcome {
     #[serde(skip)]
     packed_exit: Option<i32>,
     #[serde(skip)]
+    packed_final_started: bool,
+    #[serde(skip)]
     packed_refused: Option<Refused>,
     started: Option<bool>,
     method: Option<String>,
@@ -1058,6 +1076,7 @@ fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result
     let mut line = Vec::new();
     let mut result: Option<Outcome> = None;
     let mut packed_exit = None;
+    let mut packed_final_started = false;
     let mut packed_refused = None;
     let mut invalid = false;
     let mut diagnostic = None;
@@ -1072,7 +1091,10 @@ fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result
                 invalid = true;
             }
             if b == b'\n' {
-                if !long_line && let Some(code) = line.strip_prefix(packed::EXIT.as_bytes()) {
+                if !long_line && line == packed::FINAL_STARTED.as_bytes() {
+                    packed_final_started = true;
+                } else if !long_line && let Some(code) = line.strip_prefix(packed::EXIT.as_bytes())
+                {
                     packed_exit = std::str::from_utf8(code).ok().and_then(|s| s.parse().ok());
                 } else if !long_line
                     && let Some((why, mark)) = [packed::REFUSED, packed::ABSENT, packed::BLOCKED]
@@ -1088,6 +1110,7 @@ fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result
                     result = serde_json::from_value(value).ok();
                     if let Some(out) = &mut result {
                         out.packed_exit = packed_exit;
+                        out.packed_final_started = packed_final_started;
                         out.packed_refused = packed_refused.take();
                     }
                     invalid |= result.is_none();
@@ -1273,6 +1296,27 @@ mod tests {
     }
 
     // Installed boundary probe. The ordinary gate plays cap from the unit fixture.
+
+    #[test]
+    fn a_packed_exit_alone_does_not_prove_the_final_command_started() {
+        let result = serde_json::json!({"cap":"result","status":1,"command_status":1,
+            "memory_limit":false,"time_limit":false,"stopped":false});
+        for started in [false, true] {
+            let marker = if started {
+                format!("{}\n", packed::FINAL_STARTED)
+            } else {
+                String::new()
+            };
+            let evidence = format!("{marker}{}1\n{result}\n", packed::EXIT);
+            let mut log = Vec::new();
+            let CapReply::Result(out) = cap_output(evidence.as_bytes(), &mut log).unwrap() else {
+                panic!("missing cap result")
+            };
+            assert_eq!(out.packed_exit, Some(1));
+            assert_eq!(out.packed_final_started, started);
+            assert!(log.is_empty());
+        }
+    }
 
     #[test]
     fn launch_failures_and_host_oom_are_not_build_failures() {

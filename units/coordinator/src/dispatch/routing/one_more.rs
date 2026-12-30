@@ -498,9 +498,10 @@ impl Handling<'_> {
             conflict: None,
             failed: j.row.failed_lead().filter(|_| worker.role == "impl"),
             over: false,
+            keeps: None,
         };
         let (decision, step) = if let Some((pr, head)) = change {
-            let again = self.again(hub, &j.row, &s, (pr, head.as_str()), asked.clone());
+            let again = self.again(hub, &mut j.row, &s, (pr, head.as_str()), asked.clone());
             let order = match Box::pin(again).await? {
                 Ok(order) => order,
                 Err(why) => return refused(why),
@@ -509,8 +510,15 @@ impl Handling<'_> {
             let id = order.id.clone();
             (id, Stepped::turn(asked, None, aside, Some(order)))
         } else {
-            if let Err(why) = at_rest(hub, &j.row, worker, false).await? {
-                return refused(why);
+            let doc = match at_rest(hub, &j.row, worker, false).await? {
+                Ok(doc) => doc,
+                Err(why) => return refused(why),
+            };
+            // The worker can finish another turn while at_rest checks its note.
+            if let Some(turn) = &stall.turn
+                && took_notes_after(&doc, &json!(turn))
+            {
+                return refused(GONE.into());
             }
             let aside = held(hub, worker, &binding).await?.into_iter().collect();
             let id = format!("route-{}", asked.key());

@@ -35,12 +35,7 @@ pub(super) async fn pair(site: &Site, arch: &str) -> Worker {
     Worker::new(lane)
 }
 
-#[tokio::test(start_paused = true)]
-async fn worker_affinity_requires_a_builder_that_can_serve_the_recipe() {
-    let (memory, _) = fleet();
-    let linux = Site::new(&memory, LINUX).await;
-    let mac = Site::new(&memory, MAC).await;
-    let h = linux.h.as_ref();
+fn mac_iterate() -> Message {
     let mut ask = role_request(FIRST);
     ask.env.sender = format!("bridge.{MAC}");
     ask.body["purpose"] = "iterate".into();
@@ -48,6 +43,181 @@ async fn worker_affinity_requires_a_builder_that_can_serve_the_recipe() {
     for key in ["platform", "arch"] {
         ask.body.as_object_mut().unwrap().remove(key);
     }
+    ask
+}
+
+fn linux_recipe(site: &Site) {
+    let root = &site.worker.lane.cfg.root;
+    let dir = root.join("placement").join("a".repeat(40));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("demo"), format!("{RECIPE}platforms=['linux']\n")).unwrap();
+}
+
+async fn pass_to_linux(mac: &Site, linux: &Site, ask: &Message) -> Message {
+    let chosen = mac.worker.route(mac.h.as_ref(), ask).await.unwrap();
+    assert_eq!(chosen.as_deref(), Some(LINUX));
+    let mut deliveries = linux.h.addressed_requests("builder").await.unwrap();
+    mac.h.pass(ask, LINUX).await.unwrap();
+    deliveries
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .message
+        .clone()
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_recorded_pass_overrides_affinity_without_a_local_recipe() {
+    for with_reply in [true, false] {
+        check_passed_iterate(with_reply).await;
+    }
+}
+
+async fn check_passed_iterate(with_reply: bool) {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let mac = Site::new(&memory, MAC).await;
+    linux_recipe(&mac);
+    let mut ask = mac_iterate();
+    if !with_reply {
+        ask.env.reply = None;
+    }
+    let passed = pass_to_linux(&mac, &linux, &ask).await;
+    ask.env.host = Some(LINUX.into());
+    let h = linux.h.as_ref();
+    let route = format!("doc.builder.request-host.{}.{}", ask.env.kind, ask.env.id);
+    let asked = json!({"request":ask.to_json()});
+    for record in [
+        Value::Null,
+        json!({"host":LINUX,"passed":false}),
+        json!({"host":MAC,"passed":true}),
+    ] {
+        if !record.is_null() {
+            owner::replace(h, &route, record).await.unwrap();
+        }
+        let mut row = linux.worker.initial(h, FIRST, asked.clone());
+        assert!(
+            linux
+                .worker
+                .admit_request(h, &passed, &mut row)
+                .await
+                .is_err()
+        );
+    }
+    owner::replace(h, &route, json!({"host":LINUX,"passed":true}))
+        .await
+        .unwrap();
+    let mut row = linux.worker.initial(h, FIRST, asked.clone());
+    let error = linux
+        .worker
+        .admit_request(h, &ask, &mut row)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no longer eligible"), "{error}");
+    linux
+        .worker
+        .admit_request(h, &passed, &mut row)
+        .await
+        .unwrap();
+    assert_eq!(row["status"], "queued");
+    linux
+        .worker
+        .validate_local(h, &asked, None, None)
+        .await
+        .unwrap();
+
+    // Once the destination knows both qualify, sibling preference applies again.
+    let snapshot = format!("doc.builder.placement.{}.demo", "a".repeat(40));
+    owner::replace(h, &snapshot, json!({"recipe":RECIPE}))
+        .await
+        .unwrap();
+    assert!(
+        linux
+            .worker
+            .admit_request(h, &passed, &mut row)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pass_on_again_counts_only_when_the_retry_elects_a_builder() {
+    for anew in [true, false] {
+        let (memory, _) = fleet();
+        let linux = Site::new(&memory, LINUX).await;
+        let mac = Site::new(&memory, MAC).await;
+        linux_recipe(&mac);
+        let h = linux.h.as_ref();
+        let ask = mac_iterate();
+        if anew {
+            linux.control("handover").await;
+            mac.worker.request(mac.h.clone(), &ask).await.unwrap();
+            assert_eq!(get(h, FIRST).await.unwrap().value["away"], LINUX);
+        } else {
+            let asked = json!({"request":ask.to_json()});
+            let mut old = linux.worker.initial(h, FIRST, asked);
+            old["status"] = "not-run".into();
+            h.doc_create(&key(FIRST), old).await.unwrap();
+        }
+        linux.control("draining").await;
+        let retry = pass_to_linux(&mac, &linux, &away::again(FIRST)).await;
+        let route = format!(
+            "doc.builder.request-host.{}.{}",
+            retry.env.kind, retry.env.id
+        );
+        h.doc_create(&route, json!({"host":LINUX,"passed":true}))
+            .await
+            .unwrap();
+        let result = linux.worker.request(linux.h.clone(), &retry).await;
+        let id = next_id(&retry, "again");
+        if anew {
+            result.unwrap();
+            let row = get(h, &id).await.unwrap().value;
+            assert_eq!(row["status"], "queued");
+            assert_eq!(row["host"], LINUX);
+            assert_eq!(row["asked"]["request"], ask.to_json());
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("no longer eligible"), "{error}");
+            assert!(h.doc_get(&key(&id)).await.unwrap().is_none());
+        }
+        away::stop(&linux.worker).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_but_ineligible_peer_does_not_hide_handover_on_retry() {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let mac = Site::new(&memory, MAC).await;
+    linux_recipe(&linux);
+    linux_recipe(&mac);
+    linux.control("handover").await;
+    let mut ask = mac_iterate();
+    for sender in [format!("bridge.{MAC}"), "operator".into()] {
+        ask.env.sender = sender;
+        let asked = json!({"request":ask.to_json()});
+        let err = linux
+            .worker
+            .validate_local(linux.h.as_ref(), &asked, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("builder {LINUX} is away: it hands over to its successor")
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn worker_affinity_requires_a_builder_that_can_serve_the_recipe() {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let mac = Site::new(&memory, MAC).await;
+    let h = linux.h.as_ref();
+    let mut ask = mac_iterate();
     let snapshot = format!("doc.builder.placement.{}.demo", "a".repeat(40));
     for (suffix, expected) in [
         ("platforms=['linux']\n", Some(LINUX)),
@@ -76,7 +246,11 @@ async fn worker_affinity_requires_a_builder_that_can_serve_the_recipe() {
     .await
     .unwrap();
     let asked = json!({"request":ask.to_json()});
-    linux.worker.validate_local(h, &asked, None).await.unwrap();
+    linux
+        .worker
+        .validate_local(h, &asked, None, None)
+        .await
+        .unwrap();
     let row = json!({"asked":asked,"host":MAC,"platform":"macos","arch":"aarch64"});
     assert_eq!(
         linux
@@ -219,8 +393,9 @@ async fn unsupported_manual(repo: &str, recipe: &str) {
                 .unwrap()
                 .is_none()
         );
+        let asked = json!({"request":pinned.to_json()});
         assert!(
-            x86.validate_local(a.h.as_ref(), &json!({"request":pinned.to_json()}), None)
+            x86.validate_local(a.h.as_ref(), &asked, None, None)
                 .await
                 .is_err()
         );
@@ -360,9 +535,10 @@ async fn a_shared_request_prefers_the_cpu_without_a_reserved_check_conflict() {
     stale.env.host = Some(LINUX.into());
     assert!(worker.request(site.h.clone(), &stale).await.is_err());
     assert!(site.h.doc_get(&key(FIRST)).await.unwrap().is_none());
+    let asked = json!({"request":ask.to_json()});
     assert!(
         worker
-            .validate_local(site.h.as_ref(), &json!({"request":ask.to_json()}), None)
+            .validate_local(site.h.as_ref(), &asked, None, None)
             .await
             .is_err()
     );
@@ -467,6 +643,260 @@ async fn explicit_names_include_generated_checks_and_require_every_cpu_match() {
         worker.select(h, &b, None, None).await.unwrap().as_deref(),
         Some(MAC)
     );
+}
+
+const SPLIT: &str = r#"
+repo="demo"
+unit="repository"
+[[step]]
+name="compile"
+run="cargo test --no-run --message-format=json"
+parser="cargo"
+[[step]]
+name="pr"
+run="cargo build"
+parser="cargo"
+on=["pull-request"]
+needs=["sdk:pr"]
+[[step]]
+name="cut"
+run="cargo build"
+parser="cargo"
+on=["nightly"]
+needs=["sdk:night"]
+"#;
+
+pub(super) async fn split_worker(site: &Site, here: &str, there: &str, comparison: bool) -> Worker {
+    let mut cfg = site.worker.lane.cfg.clone();
+    let peer = cfg.peers.values_mut().next().unwrap();
+    peer.platform = Platform::Linux;
+    peer.arch = "x86_64".into();
+    peer.sdks.insert(there.into());
+    let dir = cfg.root.join("placement").join("b".repeat(40));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("repository"), SPLIT).unwrap();
+    if comparison {
+        cfg.placement_sources.insert("demo".into(), "source".into());
+    }
+    let mut lane = Lane::for_shell(cfg).await.unwrap();
+    lane.exec = Arc::new(crate::selection::tests::FakeExec {
+        sdks: vec![here.into()],
+        placement: comparison.then_some((
+            SPLIT,
+            r#"repo="demo"
+unit="repository"
+[[step]]
+name="suite"
+run="true"
+on=["nightly","release"]
+[release]
+paths=["releases"]
+steps=["suite"]
+"#,
+        )),
+        tree: Some(vec!["releases/new"]),
+        ..Default::default()
+    });
+    lane.arch = "x86_64".into();
+    Worker::new(lane)
+}
+
+pub(super) fn split_ask(h: &dyn Hub) -> Message {
+    let base = "b".repeat(40);
+    let mut ask = gate();
+    ask.env.v = 3;
+    ask.body = json!({"id":FIRST,"purpose":"gate","repo":"demo","unit":"repository",
+        "base":base,"head":ask.env.about.as_ref().unwrap().head,"issue":34,"requester":"lander",
+        "platform":"linux","arch":"x86_64","full":true,
+        "compile_only":{"keep":{"stack":FIRST,"until":utc_stamp(h.clock().now() + chrono::Duration::minutes(5))},"quick_steps":[]}});
+    ask
+}
+
+fn split_steps(
+    recipe: &crate::Recipe,
+    trigger: &crate::build::Trigger,
+) -> BTreeMap<String, crate::selection::StepPlan> {
+    crate::selection::plan_for(
+        recipe.steps.iter().collect(),
+        trigger,
+        crate::selection::Purpose::Gate,
+        |_| crate::build::StepSelection::Matched,
+    )
+    .into_iter()
+    .map(|(step, plan)| (step.name.clone(), plan))
+    .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn provisional_delivery_can_learn_of_a_release_cut() {
+    let (memory, _) = fleet();
+    let mut a = Site::new(&memory, LINUX).await;
+    let mut b = Site::new(&memory, MAC).await;
+    a.worker = split_worker(&a, "pr", "night", true).await;
+    b.worker = split_worker(&b, "night", "pr", false).await;
+    let h = a.h.as_ref();
+    let ask = split_ask(h);
+    let passed = pass_to_linux(&b, &a, &ask).await;
+    assert_eq!(a.worker.route(h, &ask).await.unwrap().as_deref(), Some(MAC));
+    let route = format!("doc.builder.request-host.{}.{}", ask.env.kind, ask.env.id);
+    owner::replace(h, &route, json!({"host":LINUX,"passed":true}))
+        .await
+        .unwrap();
+    let mut row = a
+        .worker
+        .initial(h, FIRST, json!({"request":passed.to_json()}));
+    a.worker.admit_request(h, &passed, &mut row).await.unwrap();
+    let recipe = crate::Recipe::parse(SPLIT).unwrap();
+    let steps = split_steps(&recipe, &crate::build::Trigger::Nightly);
+    assert_eq!(
+        a.worker
+            .checked_compile_host(h, &row, &recipe, &steps)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(MAC)
+    );
+    assert_eq!(row["status"], "queued");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovered_host_can_take_a_compile_back_after_its_old_attempt_stops() {
+    let (memory, _) = fleet();
+    let a = Site::new(&memory, LINUX).await;
+    let b = Site::new(&memory, MAC).await;
+    let original = split_worker(&a, "pr", "night", false).await;
+    let peer = split_worker(&b, "night", "pr", false).await;
+    let h = b.h.as_ref();
+    let ask = split_ask(h);
+    let mut row = peer.initial(h, FIRST, json!({"request":ask.to_json()}));
+    row["status"] = "running".into();
+    row["moved"] = json!([{"from":LINUX,"at":utc_stamp(h.clock().now())}]);
+    h.doc_create(&key(FIRST), row.clone()).await.unwrap();
+    let recipe = crate::Recipe::parse(SPLIT).unwrap();
+    let steps = split_steps(&recipe, &request::trigger(&ask.body));
+    let host = peer
+        .checked_compile_host(h, &row, &recipe, &steps)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(host, LINUX);
+    let mut d = get(h, FIRST).await.unwrap();
+    let mut wake = a.h.doc_watch(&owner::late_doc(LINUX)).await.unwrap();
+    let receive = async {
+        wake.next().await.unwrap().unwrap();
+        let offer = get(h, FIRST).await.unwrap();
+        assert_eq!(offer.value["host"], MAC);
+        original
+            .active
+            .lock()
+            .unwrap()
+            .insert(FIRST.into(), Cancel::default());
+        assert!(
+            !original
+                .accept_compile_return(a.h.as_ref(), &offer)
+                .await
+                .unwrap()
+        );
+        original.active.lock().unwrap().remove(FIRST);
+        peer.end_pack(h, FIRST, Some(FIRST)).await.unwrap();
+        assert!(
+            !original
+                .accept_compile_return(a.h.as_ref(), &offer)
+                .await
+                .unwrap()
+        );
+        let offer = get(h, FIRST).await.unwrap();
+        assert!(
+            original
+                .accept_compile_return(a.h.as_ref(), &offer)
+                .await
+                .unwrap()
+        );
+    };
+    let cancel = Cancel::default();
+    let (sent, ()) = tokio::join!(peer.queue_compile_on(h, &mut d, &host, &cancel), receive);
+    sent.unwrap();
+    let returned = get(h, FIRST).await.unwrap().value;
+    assert_eq!(returned["host"], LINUX);
+    assert_eq!(returned["status"], "queued");
+    assert_eq!(returned["asked"], row["asked"]);
+    assert_eq!(returned["reservation_ended"]["reason"], "release");
+    assert!(returned["compile_return"].is_null());
+    assert_eq!(returned["moved"][1]["sdk_mismatch"], true);
+    // Even if a peer advertises stale inventory, a confirmed mismatch
+    // for this build cannot lead to another round trip.
+    row["moved"][0]["sdk_mismatch"] = true.into();
+    assert!(
+        peer.checked_compile_host(h, &row, &recipe, &steps)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn split_gate_sdks_follow_the_plan_even_when_the_other_host_is_idle() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    up(&memory, MAC).await;
+    let worker = split_worker(&site, "pr", "night", false).await;
+    let h = site.h.as_ref();
+    let ask = split_ask(h);
+    let base = "b".repeat(40);
+    let busy = worker.slots.acquire().await.unwrap();
+    assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
+    drop(busy);
+
+    // Checkout alone sees the candidate tests.toml. The filtered recipe
+    // still includes skipped rows for the gate receipt.
+    let mut r = worker.initial(h, FIRST, json!({"request":ask.to_json()}));
+    let recipe = crate::Recipe::parse(SPLIT).unwrap();
+    for (trigger, expected) in [
+        (request::trigger(&ask.body), None),
+        (crate::build::Trigger::Nightly, Some(MAC)),
+    ] {
+        let steps = split_steps(&recipe, &trigger);
+        let host = worker
+            .checked_compile_host(h, &r, &recipe, &steps)
+            .await
+            .unwrap();
+        assert_eq!(host.as_deref(), expected);
+        if let Some(host) = host {
+            let mut pinned = r.clone();
+            pinned["asked"]["request"]["body"]["host"] = LINUX.into();
+            assert!(
+                worker
+                    .checked_compile_host(h, &pinned, &recipe, &steps)
+                    .await
+                    .is_err()
+            );
+            let mut addressed = r.clone();
+            addressed["asked"]["request"]["env"]["host"] = LINUX.into();
+            assert!(
+                worker
+                    .checked_compile_host(h, &addressed, &recipe, &steps)
+                    .await
+                    .is_err()
+            );
+            r["status"] = "running".into();
+            r["checked_base"] = base.clone().into();
+            r["recipe_rev"] = 42.into();
+            h.doc_create(&key(FIRST), r.clone()).await.unwrap();
+            let mut d = get(h, FIRST).await.unwrap();
+            worker.end_pack(h, FIRST, Some(FIRST)).await.unwrap();
+            worker
+                .queue_compile_on(h, &mut d, &host, &Cancel::default())
+                .await
+                .unwrap();
+            let moved = get(h, FIRST).await.unwrap().value;
+            assert_eq!(moved["host"], MAC);
+            assert_eq!(moved["status"], "queued");
+            assert_eq!(moved["asked"], r["asked"]);
+            assert_eq!(moved["resolved"], json!({"main":base,"recipe_rev":42}));
+            assert_eq!(moved["reservation_ended"]["reason"], "release");
+            assert!(had(&moved, LINUX));
+            assert!(h.doc_get(&owner::late_doc(MAC)).await.unwrap().is_some());
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

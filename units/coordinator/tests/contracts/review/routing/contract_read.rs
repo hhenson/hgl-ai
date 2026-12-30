@@ -1274,3 +1274,20 @@ async fn a_note_that_is_out_when_the_task_ends_gets_its_decision() {
     assert_eq!((requests(&p).len(), decisions(&p, "forward").len()), (1, 1));
     assert!(answering.findings().is_empty());
 }
+
+#[tokio::test]
+async fn the_designer_read_still_precedes_final_review_after_early_join() {
+    let (mut p, unit, ctx, m) = contract(14).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["flow"] = json!([{"id":"quick","steps":{"join":{"needs":[]}}}]);
+    })
+    .await;
+    let _a = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let note = requests(&p).remove(0);
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 0));
+    give(&ctx, &word(&note, 41, false)).await;
+    give(&ctx, &ended(&note, 42)).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
+    keeps_contracts(&mut p, &unit);
+}

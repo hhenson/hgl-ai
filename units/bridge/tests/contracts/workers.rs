@@ -68,6 +68,9 @@ const SCRIPT: &str = r#"#!/usr/bin/env bash
 cd "DIR" || exit 1
 # A failed test prints it: the bridge drops the stderr of its commands.
 exec 2>> stderr
+if [ "$1" = follow-check ]; then
+  echo check >> recovery
+fi
 IFS= read -r -d '' request < "$3"
 # Each run takes its own slot, created exclusively (O_EXCL) with its input:
 # a directory made at once by two runs can be given to both. Only a slot that is
@@ -89,6 +92,12 @@ turn=$(of "$request" '"turn_id":"([^"]*)"')
 owed=$(of "$request" '"owed":\{[^}]*"turn":"([^"]*)"')
 number=$(of "$request" '"binding":\{[^}]*"number":([0-9]+)')
 start=$(cat "HEAD" 2>/dev/null || echo "H0")
+# A fresh host has only main until Roles takes the requested commit.
+if [ -f main ] && [ ! -f "HEAD" ]; then
+  start=$(of "$request" '"target":\{[^}]*"resume_head":"([0-9a-f]+)"')
+  if [ -z "$start" ]; then start=$(cat main); fi
+  echo "$start" > "HEAD"
+fi
 forge=$(cat "HEAD.forge" 2>/dev/null || echo "H0")
 last=$(cat "HEAD.last" 2>/dev/null)
 from=answer
@@ -96,6 +105,10 @@ if [ -f "answer.$n" ]; then from="answer.$n"; fi
 # A turn of the desk can have an answer of its own: a worker's messages are not its to send.
 if [ -f answer.desk ] && [[ $request == *'"role":"designer"'* ]]; then from=answer.desk; fi
 answer=$(cat "$from")
+if [ "$1" = follow-check ] && [[ $answer == *'"error":'* ]]; then
+  echo "$answer"
+  exit 1
+fi
 owed_end=$(of "$answer" '"owed_end":\{([^}]*)\}')
 committed=$(of "$owed_end" '"committed":"([0-9a-f]*)"')
 fill() {
@@ -285,6 +298,10 @@ impl Script {
     }
     async fn release(&self, hub: &MemoryHub, run: usize) {
         use tokio::io::AsyncWriteExt;
+        let mut stream = self.at_gate(hub, run).await;
+        let _ = stream.write_all(b"\n").await;
+    }
+    async fn at_gate(&self, hub: &MemoryHub, run: usize) -> tokio::net::TcpStream {
         let listener = self
             .1
             .lock()
@@ -294,10 +311,7 @@ impl Script {
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         tokio::select! {
             biased;
-            accepted = listener.accept() => {
-                let (mut stream, _) = accepted.unwrap();
-                let _ = stream.write_all(b"\n").await;
-            }
+            accepted = listener.accept() => accepted.unwrap().0,
             () = hub.until(|h| turn_crashed(h).is_some()) => {
                 panic!("{}", turn_crashed(hub).unwrap());
             }
@@ -500,9 +514,13 @@ impl W {
 
     /// The bridge of the other host, with a `roles` of its own.
     async fn second(&self) -> (Running, Script) {
+        self.second_with_head(self.h.opts.data_dir.join("head"))
+            .await
+    }
+
+    async fn second_with_head(&self, head: PathBuf) -> (Running, Script) {
         let mut opts = on(&self.h.opts, "second");
         opts.data_dir.push("second");
-        let head = self.h.opts.data_dir.join("head");
         let roles = Script::new(opts.data_dir.join("roles"), head, wrote(H2));
         opts.roles = roles.program();
         (self.start_as(opts).await, roles)

@@ -333,6 +333,27 @@ pub(crate) mod tests {
         // Evidence, and no directory of the tester.
         assert_eq!(b.errors[1].file.as_deref(), Some("/usr/include/x.h"));
         assert!(!serde_json::to_string(&b).unwrap().contains("/srv/"));
+
+        let windows_root = std::path::Path::new(r"D:\jobs");
+        for (printed, masked) in [
+            (r"D:\jobs\scratch\s0\x", r"[path]\scratch\s0\x"),
+            (r"\\?\D:\jobs\scratch\s0\x", r"[path]\scratch\s0\x"),
+            (r"D:\jobs/scratch\s0/x", r"[path]/scratch\s0/x"),
+            (r"D:\jobs-old\scratch\s0\x", r"D:\jobs-old\scratch\s0\x"),
+        ] {
+            s.tests.failures[0].message = printed.into();
+            let b = shared(&s, &[windows_root]);
+            assert_eq!(b.tests.failures[0].message, masked);
+        }
+        for root in [r"D:\", r"\\?\D:\"] {
+            s.tests.failures[0].message =
+                r"d: 1; D:relative; D:\scratch\x; \\?\D:/scratch/x".into();
+            let b = shared(&s, &[std::path::Path::new(root)]);
+            assert_eq!(
+                b.tests.failures[0].message,
+                r"d: 1; D:relative; [path]\scratch\x; [path]/scratch/x"
+            );
+        }
     }
 
     #[test]

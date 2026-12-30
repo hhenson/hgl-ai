@@ -18,7 +18,7 @@ mod tree;
 
 use super::launch::Launcher;
 use super::{
-    Cancel, CargoPaths, Checkout, Executor, HostError, HostOps, Out, Prep, Probe, StepRun,
+    Cancel, CargoPaths, Checkout, Executor, FetchInputs, HostError, Out, Prep, Probe, StepRun,
     StepSpec, Takeover, Unremoved, Workspace, checkout, expand_vars, remove_job, wildcard,
 };
 
@@ -802,15 +802,27 @@ impl Local {
             Some(CargoPaths::Task { home }) => grant(home, true)?,
             None => {}
         }
+        self.grant_sdks(|path| grant(path, false))?;
+        Ok(())
+    }
+
+    // Return the same inventory that selected the grants. The parent
+    // directory can contain incomplete installations and private locks.
+    fn grant_sdks(
+        &self,
+        mut grant: impl FnMut(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<Option<BTreeMap<String, String>>> {
+        let mut commits = None;
         if let Some(cache) = hgraph_sdk::Cache::configured(self)
             && let Some(inventory) = cache.inventory()
         {
             if !inventory.is_empty() || cache.deps_ready() {
-                grant(&cache.deps, false)?;
+                grant(&cache.deps)?;
             }
             for tag in inventory.keys() {
-                grant(&cache.sdk(tag), false)?;
+                grant(&cache.sdk(tag))?;
             }
+            commits = Some(inventory);
         }
         for sdk in self
             .sdk
@@ -822,10 +834,10 @@ impl Local {
             .filter_map(|k| self.sdk(k))
         {
             if Path::new(&sdk).try_exists()? {
-                grant(Path::new(&sdk), false)?;
+                grant(Path::new(&sdk))?;
             }
         }
-        Ok(())
+        Ok(commits)
     }
 
     fn cargo_cache_dir(&self) -> PathBuf {
@@ -848,7 +860,7 @@ impl Local {
         ws: &Workspace,
         dir: &str,
         cargo: Option<&CargoPaths>,
-        sources: &[crate::recipe::Source],
+        inputs: FetchInputs<'_>,
         log_dir: &Path,
         cancel: &Cancel,
     ) -> Result<Vec<(String, String)>, String> {
@@ -895,29 +907,27 @@ impl Local {
         // (hgl-ai#611), where a Cargo fetch is planned; a rustup proxy without a default
         // stops here, named. Every fetch launch grants this one rustup home and its
         // children name it (hgl-ai#617).
-        let cargo_fetch = std::fs::symlink_metadata(src.join("Cargo.lock")).is_ok();
-        let rust = match tools.cargo.as_ref().filter(|_| cargo_fetch) {
-            Some(cargo) => crate::cache::fetch_env::resolve_rust(
-                &home,
-                rustup_home,
-                cargo,
-                &std::env::var_os("PATH").unwrap_or_default(),
-                &layout.root,
-                crate::cache::fetch_env::RESOLVE_LIMIT,
-            )
-            .map_err(|e| format!("cargo: {e}"))?,
-            None => crate::cache::fetch_env::Rust {
+        let mut paths = super::fetch::Paths {
+            checkout: checkout.clone(),
+            src,
+            layout: layout.clone(),
+            rust: crate::cache::fetch_env::Rust {
                 rustup_home,
                 toolchain: None,
             },
         };
-        let paths = super::fetch::Paths {
-            checkout: checkout.clone(),
-            src: src.clone(),
-            layout: layout.clone(),
-            rust,
-        };
-        let fetches = super::fetch::plan(&paths, &tools)?;
+        let fetches = super::fetch::plan(&paths, &tools, inputs.steps, log_dir)?;
+        if let Some(super::fetch::Tool::Cargo(cargo, _)) = fetches.first().map(|f| &f.tool) {
+            paths.rust = crate::cache::fetch_env::resolve_rust(
+                &home,
+                paths.rust.rustup_home.take(),
+                cargo,
+                &path,
+                &layout.root,
+                crate::cache::fetch_env::RESOLVE_LIMIT,
+            )
+            .map_err(|e| format!("cargo: {e}"))?;
+        }
         // A fresh fetch profile for every child, scoped to its run directory; its
         // scratch is kept and goes with the run directory (A3).
         let mut runner = |cmd: &Command, log: &Path, run: &Path| {
@@ -942,7 +952,7 @@ impl Local {
         super::fetch::prepare_shared(&paths, &mut runs, log_dir, &mut runner)?;
         let step_home = step_cargo_home(&roots.cache, cargo);
         super::fetch::link_step_cargo_home(&step_home, &layout.cargo)?;
-        self.profiled_sources(&layout, sources, log_dir, cancel)
+        self.profiled_sources(&layout, inputs.sources, log_dir, cancel)
     }
 
     fn profiled_sources(
@@ -1167,6 +1177,26 @@ fn step_environment(
     nonce: Option<&str>,
     apple: Option<&crate::cache::apple::Tools>,
 ) -> std::io::Result<()> {
+    shell_environment(
+        cmd,
+        &step.script,
+        &step.env,
+        paths,
+        nonce,
+        apple,
+        task_environment(step),
+    )
+}
+
+pub(super) fn shell_environment(
+    cmd: &mut Command,
+    script: &str,
+    env: &[(String, String)],
+    paths: &[(std::ffi::OsString, std::ffi::OsString)],
+    nonce: Option<&str>,
+    apple: Option<&crate::cache::apple::Tools>,
+    task: Vec<(String, String)>,
+) -> std::io::Result<()> {
     cmd.arg("-i");
     // The recorded command's nonce reaches the step's processes (BUILD-19).
     if let Some(nonce) = nonce {
@@ -1192,7 +1222,7 @@ fn step_environment(
     // The account's file is in its home, which a step cannot read, and Git stops at
     // one it cannot read. It can also hold credentials. A recipe can name its own.
     cmd.arg(NO_GIT_CONFIG);
-    for (key, value) in &step.env {
+    for (key, value) in env {
         if key.is_empty() || key.starts_with('-') || key.contains('=') {
             return Err(std::io::Error::other("invalid recipe environment name"));
         }
@@ -1205,10 +1235,10 @@ fn step_environment(
         cmd.arg(pair);
     }
     // Task paths were selected by the supervisor and are shared across step modes.
-    for (key, value) in task_environment(step) {
+    for (key, value) in task {
         cmd.arg(format!("{key}={value}"));
     }
-    cmd.args(["/bin/sh", "-c", &step.script]);
+    cmd.args(["/bin/sh", "-c", script]);
     Ok(())
 }
 
@@ -1365,44 +1395,35 @@ fn artifact_directory(ws: &Workspace, dir: &Path) -> std::io::Result<std::os::fd
     Ok(fd)
 }
 
-impl HostOps for Local {
-    fn clones_dir(&self, _root: &str) -> String {
-        Local::clones_dir(self).display().to_string()
-    }
-
-    fn jobs_dir(&self, _root: &str) -> String {
-        Local::jobs_dir(self).display().to_string()
-    }
-
-    fn lock_clone(&self, clone: &str) -> Result<super::CloneGuard, HostError> {
+/// File operations and clone locks for [`checkout`] and [`remove_job`].
+impl Local {
+    /// Exclusive use of the shared clone `clone` (its config, refs and worktrees) for a
+    /// checkout or a removal, until the lock is dropped.
+    pub(super) fn lock_clone(&self, clone: &str) -> Result<crate::lock::FileLock, HostError> {
         // A file beside the clone: across processes (a builder and `build shell`).
-        let l = crate::lock::FileLock::lock(Path::new(&format!("{clone}.lock")))
-            .map_err(|e| HostError::Failed(format!("locking {clone}: {e}")))?;
-        Ok(Box::new(l))
+        crate::lock::FileLock::lock(Path::new(&format!("{clone}.lock")))
+            .map_err(|e| HostError::Failed(format!("locking {clone}: {e}")))
     }
-    fn try_lock_clone(&self, clone: &str) -> Result<Option<super::CloneGuard>, HostError> {
-        let l = crate::lock::FileLock::try_lock(Path::new(&format!("{clone}.lock")))
-            .map_err(|e| HostError::Failed(format!("locking {clone}: {e}")))?;
-        Ok(l.map(|l| Box::new(l) as super::CloneGuard))
+    /// [`Self::lock_clone`] without waiting: `None` while another holds it.
+    fn try_lock_clone(&self, clone: &str) -> Result<Option<crate::lock::FileLock>, HostError> {
+        crate::lock::FileLock::try_lock(Path::new(&format!("{clone}.lock")))
+            .map_err(|e| HostError::Failed(format!("locking {clone}: {e}")))
     }
 
-    fn exists(&self, path: &str) -> Result<bool, HostError> {
+    pub(super) fn exists(&self, path: &str) -> Result<bool, HostError> {
         Ok(std::fs::symlink_metadata(path).is_ok())
     }
-    fn is_dir(&self, path: &str) -> Result<bool, HostError> {
-        // Match the SSH executor by checking the directory itself.
+    /// `path` is a directory itself, not a link to one.
+    pub(super) fn is_dir(&self, path: &str) -> Result<bool, HostError> {
         Ok(
             std::fs::symlink_metadata(path)
                 .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()),
         )
     }
-    fn mkdirs(&self, path: &str) -> Result<(), HostError> {
+    pub(super) fn mkdirs(&self, path: &str) -> Result<(), HostError> {
         std::fs::create_dir_all(path).map_err(|e| HostError::Failed(format!("{path}: {e}")))
     }
-    fn worktree_source(&self, source: &str) -> Result<String, HostError> {
-        worktree_source(source).map_err(HostError::Failed)
-    }
-    fn remove(&self, path: &str) -> Result<(), HostError> {
+    pub(super) fn remove(&self, path: &str) -> Result<(), HostError> {
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(HostError::Failed(format!("reading {path}: {e}"))),
@@ -1692,6 +1713,26 @@ impl Executor for Local {
         self.sdk.keys().cloned().collect()
     }
 
+    fn resource_sdks(&self) -> std::io::Result<super::ResourceSdks> {
+        let prefixes = self
+            .sdk_names()
+            .into_iter()
+            .filter_map(|name| self.sdk(&name).map(|path| (name, path)))
+            .collect();
+        let mut readable = Vec::new();
+        let commits = self.grant_sdks(|path| {
+            readable.push(path.canonicalize()?);
+            Ok(())
+        })?;
+        readable.sort();
+        readable.dedup();
+        Ok(super::ResourceSdks {
+            prefixes,
+            commits,
+            readable,
+        })
+    }
+
     fn hgraph_sdks(&self) -> Option<super::HgraphInventory> {
         hgraph_sdk::Cache::configured(self)?.inspect()
     }
@@ -1755,6 +1796,18 @@ impl Executor for Local {
         })
         .map(Out::from)
         .map_err(|e| HostError::Failed(e.to_string()))
+    }
+
+    fn conflict_paths(
+        &self,
+        src: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Out, HostError> {
+        self.proof_tree(Path::new(src), repo, &super::conflict_args(base, head))
+            .map(Out::from)
+            .map_err(|e| HostError::Failed(e.to_string()))
     }
 
     fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<(), HostError> {
@@ -1824,8 +1877,15 @@ impl Executor for Local {
         let mut dependency = ws.clone();
         dependency.src = src.to_string_lossy().into_owned();
         std::fs::create_dir_all(log_dir).map_err(|e| format!("Cargo fetch logs: {e}"))?;
-        self.profiled_fetch(&dependency, ".", cargo, &[], log_dir, cancel)
-            .map(|_| ())
+        self.profiled_fetch(
+            &dependency,
+            ".",
+            cargo,
+            FetchInputs::default(),
+            log_dir,
+            cancel,
+        )
+        .map(|_| ())
     }
 
     fn gate_preflight(
@@ -1880,7 +1940,7 @@ cargo fetch --offline --locked --target "$host""#;
         ws: &Workspace,
         dir: &str,
         cargo: Option<&CargoPaths>,
-        sources: &[crate::recipe::Source],
+        inputs: FetchInputs<'_>,
         log_dir: &Path,
         cancel: &Cancel,
     ) -> Result<Vec<(String, String)>, String> {
@@ -1890,13 +1950,13 @@ cargo fetch --offline --locked --target "$host""#;
                 .map_err(|why| format!("{why}. Repair: {}", crate::cache::apple::REPAIR))?;
             match self.mac_mode(ws) {
                 Ok(MacStepMode::MultiUser) => {
-                    return self.profiled_fetch(ws, dir, cargo, sources, log_dir, cancel);
+                    return self.profiled_fetch(ws, dir, cargo, inputs, log_dir, cancel);
                 }
                 Ok(_) => {}
                 Err(e) => return Err(format!("Seatbelt builder-step: {e}")),
             }
         }
-        self.plain_sources(ws, sources, log_dir, cancel)
+        self.plain_sources(ws, inputs.sources, log_dir, cancel)
     }
 
     fn cxx_store(
@@ -1956,9 +2016,7 @@ cargo fetch --offline --locked --target "$host""#;
                 let mapped = {
                     let mounts = super::mounts::Mounts::for_job(ws, self)?;
                     let mut mapped = step.clone();
-                    for (_, value) in &mut mapped.env {
-                        *value = mounts.translate(value);
-                    }
+                    mounts.map_environment(&mut mapped.env);
                     // task_environment appends the supervisor's Cargo home
                     // after all recipe variables. Keep the host grant above.
                     if let Some(CargoPaths::Task { home }) = &mut mapped.cargo {
@@ -2153,8 +2211,16 @@ cargo fetch --offline --locked --target "$host""#;
     }
 
     fn settle(&self, dir: Option<&str>) -> Result<(), HostError> {
+        match dir {
+            Some(dir) => self.launcher.settle(Some(dir)),
+            None => self.launcher.settle_outside(&[]),
+        }
+        .map_err(|e| HostError::Failed(e.to_string()))
+    }
+
+    fn sweep_commands(&self) -> Result<(), HostError> {
         self.launcher
-            .settle(dir)
+            .settle(None)
             .map_err(|e| HostError::Failed(e.to_string()))
     }
 

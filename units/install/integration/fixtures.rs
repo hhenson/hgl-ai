@@ -132,7 +132,7 @@ async fn isolated_jetstream() -> Result<()> {
         )
         .await;
     assert!(matches!(denied,Err(HubError::Denied{ref subject,..}) if subject=="req.lander.land"));
-    // The console's key reads, and asks for nothing that the contracts let it ask.
+    // The key held by the hub's login can read and cannot send requests.
     let key = Credential::load("console", &paths.root.join("credentials/console.cred"))?;
     let console = NatsHub::connect_with(hub.url(), &key, clock.clone()).await?;
     assert!(console.doc_get("doc.state.check").await?.is_none());
@@ -360,10 +360,10 @@ fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
     assert!(!settings.contains(".cred"));
     let path = paths.unit("bridge");
     let stopped = format!(
-        "Id=hgl-v3-bridge.service\nLoadState=loaded\nFragmentPath={}\nDropInPaths=\nActiveState=inactive\nUnitFileState=disabled\nMainPID=0",
+        "Id=hgl-v3-bridge.service\nLoadState=loaded\nFragmentPath={}\nDropInPaths=\nNeedDaemonReload=no\nActiveState=inactive\nUnitFileState=disabled\nMainPID=0",
         path.display()
     );
-    let state = |text: &str| crate::linux::manager(text, &path, false, true);
+    let state = |text: &str| crate::linux::manager(text, &path, &paths.managed, false, true);
     assert_eq!(state(&stopped)?, (None, false));
     assert_eq!(
         state(&stopped.replace("disabled", "enabled"))?,
@@ -420,6 +420,42 @@ fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
     fs::remove_dir(base.join("tools"))?;
     symlink(&paths.root, base.join("tools"))?;
     assert!(Plan::build(&p, &paths, &server, &layout).is_err());
+    Ok(())
+}
+
+#[test]
+fn planning_rechecks_the_weight_directory_seen_by_the_manager() -> Result<()> {
+    let (dir, p, paths, server) = setup()?;
+    let layout = hub::contracts()?;
+    Plan::build(&p, &paths, &server, &layout)?.install(&paths, &server, None)?;
+    let unit = paths.unit(HUB);
+    let own = unit.with_extension("service.d");
+    let file = own.join("weight.conf");
+    let weight = || -> Result<()> {
+        fs::create_dir(&own)?;
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o755))?;
+        fs::write(&file, crate::weight::tests::WEIGHT)?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
+        Ok(())
+    };
+    weight()?;
+    let show = format!(
+        "Id=hgl-v3-nats.service\nLoadState=loaded\nFragmentPath={}\nDropInPaths={}\n\
+         NeedDaemonReload=no\nActiveState=inactive\nUnitFileState=enabled\nMainPID=0",
+        unit.display(),
+        file.display()
+    );
+    // Each walk starts with inspection so planning cannot pin the directory for the next case.
+    let unchanged = Paths::open(&p)?;
+    crate::linux::manager(&show, &unit, &unchanged.managed, true, true)?;
+    Plan::build(&p, &unchanged, &server, &layout)?;
+    crate::linux::manager(&show, &unit, &paths.managed, true, true)?;
+    fs::rename(&own, dir.path().join("before"))?;
+    weight()?;
+    let error = Plan::build(&p, &paths, &server, &layout)
+        .err()
+        .context("accepted a replacement weight directory")?;
+    assert!(format!("{error:#}").contains("directory replaced"));
     Ok(())
 }
 
@@ -1419,9 +1455,9 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
 }
 
 /// hgl-ai#3931: the console's key moves to a login of its own while the services run. It
-/// asks nothing there either, until `ASK_NOTHING` lets it.
+/// may send the requests granted by the contracts once it moves.
 #[tokio::test]
-async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Result<()> {
+async fn the_consoles_key_can_ask_from_its_own_login() -> Result<()> {
     use crate::console::{self, Files, Handover};
     let (dir, p, paths, server) = setup()?;
     let manager = FixtureManager::new(&dir, server, &p);
@@ -1525,6 +1561,24 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
             assert!(said.contains("only root can change"), "{said}");
             fs::set_permissions(path, before)?;
         }
+        // A sign-in under the console's login that is still pending.
+        let pending = crate::logins::signing_in(&host, "page", None)?;
+        let said = console::hand_over(&host, "console", &handover(&key), control);
+        let said = said.unwrap_err().to_string();
+        assert!(
+            said.contains("a sign-in under page is in progress"),
+            "{said}"
+        );
+        assert!(runs.get() && creds.join("console.cred").exists());
+        drop(pending);
+        // Root sets the login apart before this, so none begins until there is a service.
+        console::no_agent(&p.home, "page")?;
+        let apart = by_root.join(hub::login_file("console"));
+        fs::write(&apart, "page\n")?;
+        fs::set_permissions(&apart, fs::Permissions::from_mode(0o644))?;
+        let said = console::no_agent(&p.home, "page").unwrap_err().to_string();
+        assert!(said.contains("the own login of console"), "{said}");
+        console::no_agent(&p.home, "svc")?;
         console::hand_over(&host, "console", &handover(&key), control)?;
         console::hand_over(&host, "console", &handover(&key), control)?;
     }
@@ -1541,7 +1595,7 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
     let connects = &raw.statistics().connects;
     assert_eq!(connects.load(std::sync::atomic::Ordering::Relaxed), 1);
 
-    // The earlier key is nobody's now. The new one reads, and asks nothing.
+    // The earlier key is retired. The new one can send the contracted requests.
     assert!(connect(&earlier).await.is_err());
     let layout = hub::contracts()?;
     let console = "console".to_owned();
@@ -1550,10 +1604,12 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
     assert!(asks.iter().any(|r| r.name == "req.owner.answer"));
     for request in asks {
         let answer = ask(&given, &request.name.replace('*', "rules")).await?;
-        assert!(denied(&answer), "{}: {answer:?}", request.name);
+        assert!(answer.is_ok(), "{}: {answer:?}", request.name);
     }
 
-    // No other line of the hub's file is another one, but its name.
+    assert!(denied(&ask(&given, "req.lander.land").await?));
+
+    // Only the console line and the generated server name change.
     let now = conf()?;
     let others = |conf: &str| -> Vec<String> {
         let lines = conf.lines().skip(1).filter(|l| !l.ends_with("  # console"));

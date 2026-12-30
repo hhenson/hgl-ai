@@ -838,7 +838,7 @@ impl Proofs {
     }
 
     /// The EVT place that triggered this request NOTE.
-    fn request_place(&self, note: u64) -> Option<At> {
+    pub(crate) fn request_place(&self, note: u64) -> Option<At> {
         let seq = *self.request_at.get(&note)?;
         Some(At::of(seq, self.request_in.get(&note).copied()))
     }
@@ -983,6 +983,29 @@ impl Proofs {
         newest
             .find(|(_, r)| r.worker == *worker && r.head == head && r.visit == visit)
             .map(|(seq, _)| *seq)
+    }
+
+    pub(crate) fn request_for(
+        &self,
+        visit: &crate::review::Visit,
+    ) -> Option<(u64, At, &Worker, &Binding)> {
+        self.requests
+            .iter()
+            .rev()
+            .find(|(_, r)| r.head == visit.head && visit.holds(r.visit()))
+            .map(|(&seq, r)| (seq, r.visit(), &r.worker, &r.binding))
+    }
+
+    /// A controller repeat keeps its predecessor's worker, binding, head
+    /// and visit. Its decision supersedes the stall, so use the sent proofs
+    /// to find the preceding request even after the stall is retired.
+    pub(crate) fn before_repeat(&self, note: u64) -> Option<u64> {
+        let repeat = self.requests.get(&note)?;
+        self.requests
+            .range(..note)
+            .rev()
+            .find(|(_, request)| *request == repeat)
+            .map(|(&seq, _)| seq)
     }
 
     /// How many receipts of this reviewer answer the request NOTEs at these
@@ -1361,6 +1384,7 @@ impl Proofs {
         let signoff_refused = withheld.is_some_and(|o| last_signoff.newer(&o.at()));
         let signed = signed_at.seq > 0 && withheld.is_none();
         let change = Change {
+            labels: snapshot.labels.get(task).cloned(),
             repo: Fact::Known(task.repo.clone()),
             authors: Fact::Known(c.writers.iter().cloned().collect()),
             contributors: Fact::Known(contributors.into_iter().collect()),

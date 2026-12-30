@@ -2,6 +2,7 @@
 //! read. The raw document is kept whole first. Then each part of it that reads is written
 //! again as it was, and the rest is dropped and named in the document's `renewed`.
 use super::*;
+use crate::timeline::Line;
 use kit::hub::{
     is_host, is_id, key_token,
     nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES},
@@ -158,77 +159,6 @@ fn hidden(gaps: &[(u64, u64)], place: u64) -> u64 {
     after
         .map(|(first, last)| last - (*first).max(place + 1) + 1)
         .fold(0, u64::saturating_add)
-}
-
-/// What state's timeline of the task says there was, also where the hub shows it no more.
-struct Line {
-    /// Each event on the task.
-    rows: Vec<Row>,
-}
-
-struct Row {
-    place: u64,
-    id: String,
-    kind: String,
-    /// When the hub took it.
-    at: Time,
-}
-
-impl Line {
-    /// The part `n` of the timeline at `key`, where it is by its contract and of the task.
-    async fn part(bus: &Bus, task: &Value, key: &str, n: u64) -> Result<Option<Value>> {
-        let doc = match n {
-            1 => bus.hub.doc_get(key).await,
-            _ => bus.hub.doc_get(&format!("{key}.{n}")).await,
-        };
-        let doc = match doc {
-            Err(HubError::Invalid(_)) => None,
-            doc => doc?,
-        };
-        let ours = |value: &Value| {
-            bus.check("doc.state.timeline.v1", value).is_ok()
-                && value["repo"] == task["repo"]
-                && value["issue"] == task["issue"]
-                && value["part"].as_u64().unwrap_or(1) == n
-        };
-        Ok(doc.map(|doc| doc.value).filter(ours))
-    }
-
-    /// None: state has none of the task, or not a whole one now.
-    async fn read(bus: &Bus, task: &Value) -> Result<Option<Self>> {
-        let (Some(repo), Some(issue)) = (task["repo"].as_str(), task["issue"].as_u64()) else {
-            return Ok(None);
-        };
-        let repo = key_token(repo).map_err(anyhow::Error::msg)?;
-        let key = format!("doc.state.timeline.{repo}.{issue}");
-        let Some(first) = Self::part(bus, task, &key, 1).await? else {
-            return Ok(None);
-        };
-        let mut parts = vec![first.clone()];
-        for n in 2..=first["parts"].as_u64().unwrap_or(1) {
-            let Some(next) = Self::part(bus, task, &key, n).await? else {
-                return Ok(None);
-            };
-            parts.push(next);
-        }
-        // The first part is written last.
-        if Self::part(bus, task, &key, 1).await?.as_ref() != Some(&first) {
-            return Ok(None);
-        }
-        let rows = parts.iter().flat_map(|part| list(part, "rows"));
-        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-        let rows = rows.filter_map(|row| {
-            Some(Row {
-                place: row["place"].as_u64()?,
-                id: text(&row["id"]),
-                kind: text(&row["kind"]),
-                at: kit::clock::parse_stamp(row["at"].as_str()?)?,
-            })
-        });
-        Ok(Some(Self {
-            rows: rows.collect(),
-        }))
-    }
 }
 
 /// `what` and these parts, on as many lines as they need, but at most `room`. How many
@@ -869,6 +799,10 @@ impl<'a> Draw<'a> {
             let rules = rules.map_or(Value::Null, |rules| rules.value);
             match work::cut(self.bus, &with, &rules, true).await {
                 Err(error) if outage::away(&error) => return Err(error),
+                // The turn stays, so the document does too.
+                Err(error) if seat::Unread::of(&error).is_some_and(|u| u.conflicts()) => {
+                    return Err(error);
+                }
                 // It never ran, and its note starts another.
                 Ok(Some(work::Cut::Not)) => {
                     self.lose("turn".into());
@@ -1144,7 +1078,12 @@ impl Ways {
             // A try before this can have kept it: it had the same revision, so one value.
             self.keep(&copy, doc.value.clone()).await?;
             let draw = Draw::new(&self.bus, &seat, &doc.value)?;
-            let next = draw.finish(at, request).await?;
+            let next = match draw.finish(at, request).await {
+                Err(error) if seat::Unread::of(&error).is_some() => {
+                    return refused(format!("{error}, so nothing is renewed"));
+                }
+                next => next?,
+            };
             self.bus.check("doc.bridge.seat.v3", &next)?;
             match self.bus.put(&key, next, Some(at)).await {
                 Ok(revision) => wrote = Some(revision),
@@ -1676,6 +1615,35 @@ mod tests {
             assert_eq!(doc["turns"][0]["published"], true);
             assert_eq!(doc["renewed"][0]["turns_whole"], false);
         }
+    }
+
+    /// Every binding would be void, so the way would end the turn: not where the hub has
+    /// another start under its id.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_with_a_conflicting_start_is_not_renewed_away() {
+        let r = R::new();
+        let mut start = began(T2);
+        start["binding"] = json!(2);
+        r.state(T2, start).await;
+        let end = json!({"kind":"turn","turn":T2,"at":"20261219T120000Z"});
+        let note = json!({"seat":worker(),"note":"gone","end":end});
+        let hub = &r.ways.bus.hub;
+        hub.doc_create(&dispatch::note_key("gone"), note)
+            .await
+            .unwrap();
+        let mut raw = bad();
+        raw["asks"] = json!([]);
+        raw["voided"] = json!("2");
+        raw["turn"] = json!({"id":T2,"end_id":"end-2","notes":["gone"],"binding":1,
+            "started_at":"20261219T120000Z"});
+        let at = r.write(&raw).await;
+        let outcome = r.go(at).await;
+        let Some(WayOutcome::Refused(why)) = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert!(why.contains(T2), "{why}");
+        assert_eq!(r.doc().await, raw);
+        assert!(r.ends(T2).is_empty());
     }
 
     /// The document is older than the end of its turn, which went out.

@@ -34,6 +34,13 @@ const MAX_ASKS: usize = 64;
 /// A pull request: the repository's bare name and the number.
 type Target = (String, u64);
 
+/// Every issue and pull request that a risk document watches, by the full names
+/// of their repositories. The receiver reads the same ones (#7131).
+pub(crate) fn watched(doc: &Value) -> impl Iterator<Item = Target> {
+    let known = memory::known(doc).into_iter();
+    known.map(|issue| (issue.full_repo, issue.number))
+}
+
 /// Which of the documents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {

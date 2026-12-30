@@ -98,7 +98,7 @@ fn whole(there: &BTreeMap<String, BTreeSet<String>>, rows: &Value) -> Result<()>
 }
 
 /// The platforms that a manifest names.
-fn manifest(unit: &str, text: Option<&str>) -> Result<Vec<String>> {
+pub(crate) fn manifest(unit: &str, text: Option<&str>) -> Result<Vec<String>> {
     let manifest: Option<Value> = text.and_then(|text| toml::from_str(text).ok());
     let platforms = manifest
         .filter(|m| m["name"] == unit)

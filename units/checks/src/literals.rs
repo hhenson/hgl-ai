@@ -1,9 +1,11 @@
-//! The deployment-literals rule for the three v3 directories, with no baseline: no host
-//! name, home path or owner login. v2's `crates/ci/src/deployment.rs`, moved (`Rule`,
+//! The deployment-literals rule: no host name, home path or owner login in the three v3
+//! directories, with no baseline, and in the rest of the repository but what
+//! `ci/v3-literals.tsv` lists there with a reason. v2's `crates/ci/src/deployment.rs`, moved (`Rule`,
 //! `Finder`, `findings`, `synthetic`, `selected`, `AUDITED_VALUES`). What changed, as the
 //! "Source in v2" table of hgl-ai#2389 states it:
 //!
-//! - `selected` narrows to `contracts/`, `kit/` and `units/` (v2 left those out);
+//! - `selected` narrows to `contracts/`, `kit/` and `units/` (v2 left those out), and to the
+//!   paths of the unit `repository` ([`REPOSITORY`]), which were v2's until it was retired;
 //! - a contract's examples (`<id>.examples`) are left out as v2 left out `examples`;
 //! - `parse_baseline` and the count comparison in `scan` go: a literal is a finding;
 //! - what a protocol needs is `protocol.tsv`, the list of its own, seeded from the rows
@@ -11,10 +13,10 @@
 //!   audited values that name another tool's own files; a literal on it is no finding.
 //!
 //! Dropped with the paths that only v2 has: the generated web assets and their
-//! provenance rows, the `CODEOWNERS`, `HglAiConfig` and `GuidanceGithub` rules. This file
+//! provenance rows, the `HglAiConfig` and `GuidanceGithub` rules. This file
 //! is the rule's own text and is not scanned, as v2's was.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
 use hgl_ai_kit::command::{Ctx, Done};
@@ -29,6 +31,22 @@ use crate::{
 
 const RULE: &str = "deployment-literal";
 const V3_DIRS: &[&str] = &["contracts/", "kit/", "units/"];
+/// The directories outside those three that v3 keeps. A file at the root is read as well.
+const REPOSITORY: &[&str] = &[
+    ".github/",
+    "ci/",
+    "design/",
+    "docs/",
+    "golive/",
+    "integration/",
+    "packaging/",
+    "tooling/",
+];
+/// Its logins are written `@login`, which is an owner in no other file.
+const CODEOWNERS: &str = ".github/CODEOWNERS";
+/// The literals that the files of [`REPOSITORY`] keep, each with its reason. The list lands
+/// with the change that needs it: it is in the same area. The three v3 directories have none.
+const LISTED: &str = "ci/v3-literals.tsv";
 /// The rule's own text: it names what it looks for.
 const OWN: &str = "units/checks/src/literals.rs";
 /// What a protocol needs (the format is in the file's header).
@@ -115,8 +133,7 @@ const NON_OWNERS: &[&str] = &[
     "v2",
     "www",
 ];
-const AUDITED_VALUES: &[&str] = &[
-    "@codex review",
+const AUDITED_ACCOUNTS: &[&str] = &[
     "bridge@hgl-ai.invalid",
     "builder@hgl-ai.invalid",
     "chatgpt-codex-connector",
@@ -124,6 +141,10 @@ const AUDITED_VALUES: &[&str] = &[
     "_hgl-bot",
     "_hgl-build",
     "_hgl-ai",
+];
+
+const AUDITED_VALUES: &[&str] = &[
+    "@codex review",
     "io.github.hhenson.hgl-ai",
     "hgl-compiler",
     "hgl_core",
@@ -356,6 +377,7 @@ impl Finder<'_> {
             let literal = literal.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
             let audited = AUDITED_VALUES
                 .iter()
+                .chain(AUDITED_ACCOUNTS)
                 .copied()
                 .find(|word| word.eq_ignore_ascii_case(literal));
             let canonical = if let Some(audited) = audited {
@@ -404,6 +426,7 @@ enum Rule {
     RepoField,
     SshAuthority,
     Localhost,
+    Codeowner,
     Ip,
     Home,
     KnownOwner,
@@ -530,6 +553,13 @@ impl Rule {
                 "a-z0-9_-",
                 false,
             ),
+            Codeowner => (
+                re!(r###"(?i)@([a-z0-9][a-z0-9-]{0,100})"###),
+                "owner",
+                "a-z0-9_-",
+                "a-z0-9_-",
+                false,
+            ),
             Ip => (
                 re!(r###"((?:[0-9]{1,3}\.){3}[0-9]{1,3}(?::[1-9][0-9]{0,4})?)"###),
                 "address",
@@ -591,7 +621,7 @@ impl Rule {
 
 fn audited_pattern() -> &'static Regex {
     static PATTERN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        let mut values = AUDITED_VALUES.to_vec();
+        let mut values = [AUDITED_VALUES, AUDITED_ACCOUNTS].concat();
         values.sort_by_key(|value| std::cmp::Reverse(value.len()));
         let alternatives = values
             .into_iter()
@@ -627,6 +657,7 @@ pub fn protocol_list(text: &str) -> Result<BTreeSet<String>> {
 }
 
 fn findings(
+    path: &str,
     text: &str,
     protocol: &BTreeSet<String>,
     lines: &[(usize, usize)],
@@ -666,13 +697,21 @@ fn findings(
     ] {
         scan.apply(rule);
     }
+    if path == CODEOWNERS {
+        scan.apply(Codeowner);
+    }
     scan.findings
 }
 
-/// Whether the rule reads a file: one of the three v3 directories, as text, outside test
-/// and example trees (v2's `selected`, narrowed).
+/// Whether a path is outside the three v3 directories and v3 keeps it.
+fn in_repository(path: &str) -> bool {
+    !path.contains('/') || REPOSITORY.iter().any(|dir| path.starts_with(dir))
+}
+
+/// Whether the rule reads a file: one of the three v3 directories or of the rest that v3
+/// keeps, as text, outside test and example trees (v2's `selected`, narrowed).
 pub fn selected(path: &str) -> bool {
-    if !V3_DIRS.iter().any(|dir| path.starts_with(dir)) || path == OWN {
+    if !(in_repository(path) || V3_DIRS.iter().any(|dir| path.starts_with(dir))) || path == OWN {
         return false;
     }
     // A contract's examples are `<id>.examples`: v2 left out a directory named `examples`.
@@ -693,8 +732,8 @@ pub fn selected(path: &str) -> bool {
     if matches!(name, "tests.rs" | "test.rs" | "live_tests.rs")
         || name.contains(".test.")
         || name.ends_with("_test.rs")
-        || name.starts_with("test_")
-        || name.starts_with("test-")
+        // In `ci/` such a name is a program of the repository's own, as v2 had it.
+        || (name.starts_with("test_") || name.starts_with("test-")) && !path.starts_with("ci/")
     {
         return false;
     }
@@ -703,6 +742,39 @@ pub fn selected(path: &str) -> bool {
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| TEXT_SUFFIXES.contains(&ext))
         || name.starts_with("Containerfile")
+        // Programs without a suffix, as v2 read them.
+        || path.starts_with("packaging/")
+        || path == CODEOWNERS
+}
+
+/// The rows of [`LISTED`], a path, a literal and its reason with a tab between them: each
+/// `(path, literal in lower case)` with its line. A row that cannot be read is a finding.
+fn listed(text: &str, report: &mut Report) -> BTreeMap<(String, String), usize> {
+    let mut rows = BTreeMap::new();
+    for (i, row) in text.lines().enumerate() {
+        if row.trim().is_empty() || row.starts_with('#') {
+            continue;
+        }
+        let refuse = |why: &str| Finding::new(RULE, LISTED, why).at(i + 1);
+        let fields: Vec<_> = row.split('\t').collect();
+        match fields[..] {
+            [path, literal, reason]
+                if !path.is_empty() && !literal.is_empty() && !reason.trim().is_empty() =>
+            {
+                if !in_repository(path) || !selected(path) {
+                    let why = "only a file that is read outside the v3 directories has a row";
+                    report.push(refuse(why));
+                } else if rows
+                    .insert((path.to_owned(), literal.to_ascii_lowercase()), i + 1)
+                    .is_some()
+                {
+                    report.push(refuse("the row is there twice"));
+                }
+            }
+            _ => report.push(refuse("expected a path, a literal and a reason")),
+        }
+    }
+    rows
 }
 
 /// Append text whose physical line breaks still correspond to source line breaks.
@@ -795,7 +867,7 @@ fn file_findings(path: &str, text: &str, protocol: &BTreeSet<String>) -> Vec<Hit
             .collect();
         (text, lines, Vec::new())
     };
-    let mut hits = findings(&text, protocol, &lines, &strings, !rust);
+    let mut hits = findings(path, &text, protocol, &lines, &strings, !rust);
     // The `repo` of a recipe.toml and a tests.toml is this repository's name
     // (file.builder.recipe.v1 requires it). So is the top-level `repo` of a unit's own
     // integration.toml, and no other field there. It is the first hit on its line.
@@ -822,6 +894,30 @@ fn file_findings(path: &str, text: &str, protocol: &BTreeSet<String>) -> Vec<Hit
     hits
 }
 
+pub(crate) fn skill_findings(path: &str, text: &str, protocol: &BTreeSet<String>) -> Vec<Finding> {
+    file_findings(path, text, protocol)
+        .into_iter()
+        .filter(|hit| {
+            matches!(
+                hit.category,
+                "authority" | "host" | "address" | "home" | "owner" | "seat" | "port"
+            ) || (hit.category == "audited" && AUDITED_ACCOUNTS.contains(&hit.literal.as_str()))
+        })
+        .map(|hit| {
+            Finding::new(
+                "skill-plain",
+                path,
+                format!("{} {}", hit.category, hit.literal),
+            )
+            .at(hit.line)
+        })
+        .collect()
+}
+
+pub(crate) fn skill_protocol() -> Result<BTreeSet<String>> {
+    protocol_list(PROTOCOL).context("the protocol list")
+}
+
 pub fn run(ctx: &Ctx) -> Result<Done> {
     let options = Options::parse(ctx, false)?;
     check(&Input::read(ctx, &options, false)?)?
@@ -829,12 +925,21 @@ pub fn run(ctx: &Ctx) -> Result<Done> {
         .finish()
 }
 
-/// The deployment literals in the head's files of the three v3 directories.
+/// The deployment literals in the head's files. A row of [`LISTED`] that nothing needs is
+/// reported and does not fail the run: the file's own change need not touch the list.
 pub fn check(input: &Input) -> Result<Report> {
     let protocol = protocol_list(PROTOCOL).context("the protocol list")?;
     let mut report = Report::new("literals");
     let mut checked = 0;
-    for path in input.head.paths()? {
+    let paths = input.head.paths()?;
+    // A list that git does not track is not in the change, and exempts nothing.
+    let rows = match paths.iter().any(|path| path == LISTED) {
+        true => input.head.read(LISTED)?.unwrap_or_default(),
+        false => String::new(),
+    };
+    let rows = listed(&rows, &mut report);
+    let mut used = BTreeSet::new();
+    for path in paths {
         if !selected(&path) {
             continue;
         }
@@ -843,10 +948,19 @@ pub fn check(input: &Input) -> Result<Report> {
         };
         checked += 1;
         for hit in file_findings(&path, &text, &protocol) {
+            let key = (path.clone(), hit.literal.to_ascii_lowercase());
+            if rows.contains_key(&key) {
+                used.insert(key);
+                continue;
+            }
             report.push(
                 Finding::new(RULE, &path, format!("{} {}", hit.category, hit.literal)).at(hit.line),
             );
         }
+    }
+    for ((path, literal), line) in rows.iter().filter(|(key, _)| !used.contains(key)) {
+        let message = format!("{path} no longer holds {literal}: remove the row");
+        report.push(Finding::new(RULE, LISTED, message).at(*line).advisory());
     }
     report.set("checked", checked.into());
     Ok(report)
@@ -1084,9 +1198,8 @@ const URL: &str = "nats://\
         );
     }
 
-    /// v2 left the three v3 directories to this rule; now they are all it reads.
     #[test]
-    fn reads_the_three_v3_directories_and_nothing_else() {
+    fn reads_the_v3_directories_and_what_v3_keeps_beside_them() {
         let source = "const HUB: &str = \"nats://runtime.corp.net\";\n";
         let files: Vec<(&str, &str)> = [
             "units/demo/src/main.rs",
@@ -1094,22 +1207,91 @@ const URL: &str = "nats://\
             "contracts/demo/README.md",
             "crates/demo/src/lib.rs",
             "unitsx/src/lib.rs",
+            "scratch-prototypes/a.md",
             "docs/design.md",
+            "README.md",
+            "packaging/tool",
+            ".github/CODEOWNERS",
+            "docs/examples/a.md",
+            "examples/a.toml",
+            "ci/test-run.sh",
+            "ci/test_run.sh",
+            "tooling/test-run.sh",
         ]
         .into_iter()
         .map(|path| (path, source))
         .collect();
         let found = found(&files);
-        assert_eq!(found.len(), 3, "{found:#?}");
-        for v3 in ["units/", "kit/", "contracts/"] {
-            assert!(found.iter().any(|f| f.starts_with(v3)), "{v3}: {found:#?}");
-        }
-        assert!(
-            !found.iter().any(|f| f.starts_with("crates/")
-                || f.starts_with("unitsx/")
-                || f.starts_with("docs/")),
-            "{found:#?}"
+        let files: BTreeSet<_> = found.iter().filter_map(|f| f.split_once(':')).collect();
+        let files: Vec<_> = files.into_iter().map(|(file, _)| file).collect();
+        assert_eq!(
+            files,
+            [
+                ".github/CODEOWNERS",
+                "README.md",
+                "ci/test-run.sh",
+                "ci/test_run.sh",
+                "contracts/demo/README.md",
+                "docs/design.md",
+                "kit/src/lib.rs",
+                "packaging/tool",
+                "units/demo/src/main.rs",
+            ]
         );
+    }
+
+    #[test]
+    fn each_login_of_the_code_owners_is_read() {
+        let text = "# a list\n* @octocat\n/ci/ @new-owner/team ops@demo.example.net\n";
+        assert_eq!(
+            found(&[(".github/CODEOWNERS", text), ("docs/a.md", text)]),
+            [
+                ".github/CODEOWNERS:2 owner octocat",
+                ".github/CODEOWNERS:3 owner new-owner",
+            ]
+        );
+    }
+
+    /// v2's baseline, for the files outside the v3 directories alone.
+    #[test]
+    fn a_listed_literal_outside_the_v3_directories_is_no_finding() {
+        let doc = ("docs/a.md", "See nats://Runtime.corp.net and `~/state`.\n");
+        let read = |rows: &str, files: &[(&str, &str)]| {
+            let files = [files, &[(LISTED, rows)]].concat();
+            let report = check(&input(&files)).unwrap();
+            let found = report.findings().iter();
+            found
+                .map(|f| format!("{}:{} {}", f.file, f.line.unwrap(), f.advisory))
+                .collect::<BTreeSet<_>>()
+        };
+        let row = "docs/a.md\truntime.CORP.net\tan example\n";
+        let home = "docs/a.md:1 false".to_owned();
+        assert_eq!(read(row, &[doc]), BTreeSet::from([home.clone()]));
+        let both = format!("# rows\n\n{row}docs/a.md\t~/state\tan example\n");
+        assert!(read(&both, &[doc]).is_empty());
+        // Another file has no use of the row, and the row is told.
+        let moved = ("docs/b.md", doc.1);
+        let unused = format!("{LISTED}:1 true");
+        assert_eq!(
+            read(row, &[moved]),
+            BTreeSet::from(["docs/b.md:1 false".into(), unused])
+        );
+        for bad in [
+            "docs/a.md\tx\n",
+            "docs/a.md\tx\t \n",
+            "docs/a.md\t\treason\n",
+            "units/demo/a.md\tx\treason\n",
+            "\tx\treason\n",
+            "examples/a.toml\tx\treason\n",
+            "a\tb\tc\td\n",
+        ] {
+            assert_eq!(
+                read(bad, &[]),
+                BTreeSet::from([format!("{LISTED}:1 false")])
+            );
+        }
+        let twice = read(&format!("{row}{row}"), &[doc]);
+        assert_eq!(twice, BTreeSet::from([home, format!("{LISTED}:2 false")]));
     }
 
     #[test]
@@ -1326,7 +1508,7 @@ repo = "hgl-ai"
         let report = check(&input(&[
             ("units/demo/src/lib.rs", ""),
             ("units/demo/Cargo.lock", ""),
-            ("README.md", ""),
+            ("crates/a.md", ""),
         ]))
         .unwrap();
         let done = report.finish().unwrap();

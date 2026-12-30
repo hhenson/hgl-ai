@@ -1,5 +1,5 @@
 # How the checks unit is built (file.builder.recipe.v1). Proof builds also run
-# the built program's four file checks over the checkout. No platform is left out.
+# the built program's repository checks over the checkout. No platform is left out.
 repo = "hgl-ai"
 unit = "checks"
 

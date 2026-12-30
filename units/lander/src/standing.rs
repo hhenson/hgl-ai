@@ -228,6 +228,8 @@ struct Row {
 
 #[derive(Default)]
 pub struct Standing {
+    pub(crate) flow: Option<crate::flow::Flow>,
+    join_failed: bool,
     rows: BTreeMap<usize, Row>,
     /// In the order judged, for a caller that needs every item to hold.
     pub(crate) first: Option<anyhow::Error>,
@@ -243,6 +245,11 @@ impl Standing {
     /// Where the judge stops before an item, item 1 is unmet too: a reader then
     /// takes the item for not judged, and not for missing evidence.
     pub(crate) fn take<T>(&mut self, item: usize, checked: anyhow::Result<T>) -> Option<T> {
+        self.join_failed |= item != 5 && item <= 7 && checked.is_err();
+        self.record(item, checked)
+    }
+
+    fn record<T>(&mut self, item: usize, checked: anyhow::Result<T>) -> Option<T> {
         let e = match checked {
             Ok(v) => {
                 self.rows.entry(item).or_insert(Row {
@@ -279,8 +286,94 @@ impl Standing {
         if old.is_none_or(|old| old.status < row.status) {
             self.rows.insert(item, row);
         }
-        self.first.get_or_insert(e);
+        if item <= 7 {
+            self.first.get_or_insert(e);
+        }
         None
+    }
+
+    pub(crate) fn apply(&mut self, flow: crate::flow::Flow) {
+        if let Some(proof) = flow.unknown(false) {
+            self.record::<()>(1, Err(on(1, format!("missing land proof {proof}"))));
+        }
+        if let Some(proof) = flow.unknown(true) {
+            self.record::<()>(9, Err(on(9, format!("missing join proof {proof}"))));
+        }
+        self.flow = Some(flow);
+    }
+
+    /// A missing proof may block either step, both or neither. Structural
+    /// errors (e.g. a moved head) always use take directly.
+    pub(crate) fn proof<T>(&mut self, item: usize, result: anyhow::Result<T>) -> Option<T> {
+        let land = self.needs(item);
+        let join = self.flow.as_ref().is_none_or(|f| f.join(item));
+        if let Err(e) = &result {
+            // An actual finding or hold invalidates a member even when the
+            // line is required only for landing.
+            let veto = land
+                && matches!(item, 4 | 7)
+                && e.downcast_ref::<Unmet>()
+                    .is_some_and(|u| u.status == Status::Fails);
+            self.join_failed |= join || veto;
+            if join && !land {
+                self.record::<()>(9, Err(on(9, format!("cannot join: {e}"))));
+            }
+        }
+        if land {
+            return self.record(item, result);
+        }
+        self.record(item, Ok(()));
+        self.says(item, "not required to land under current rules");
+        None
+    }
+
+    /// When both steps require a ready PR, leave the draft pending before
+    /// judging anything that could end the ask, including unresolved threads.
+    pub(crate) fn wait_for_draft(
+        &mut self,
+        draft: bool,
+        threads: impl FnOnce() -> anyhow::Result<()>,
+    ) -> bool {
+        self.proof(1, crate::tier::require_ready(draft));
+        if draft && self.needs(1) && self.flow.as_ref().is_none_or(|f| f.join(1)) {
+            return true;
+        }
+        self.proof(4, threads());
+        false
+    }
+
+    /// The receiver must have been asked about every issue in the refreshed
+    /// evidence, even when the row omits merges.
+    pub(crate) fn receiver_coverage(&mut self, risk: &crate::risk::At, asked: &[u64]) {
+        self.take(6, risk.covered(asked));
+    }
+
+    /// A stale-main answer leaves the finding open without ending the ask.
+    pub(crate) fn open_finding(&mut self, why: anyhow::Error) {
+        self.join_failed |= self.needs(4);
+        self.proof::<()>(4, Err(why));
+    }
+
+    pub(crate) fn needs(&self, item: usize) -> bool {
+        self.flow.as_ref().is_none_or(|f| f.land(item))
+    }
+
+    pub(crate) fn can_join(&self) -> bool {
+        !self.join_failed
+            && (1..=7).all(|i| self.rows.contains_key(&i))
+            && self.flow.as_ref().is_none_or(|f| {
+                f.unknown(true).is_none() && (!f.join(5) || self.row(5).status == Status::Holds)
+            })
+    }
+
+    pub(crate) fn join_gate(&self) -> bool {
+        self.can_join() && (self.row(5).status != Status::Holds || !self.needs(5))
+    }
+
+    pub(crate) fn train_passed(&mut self) {
+        self.rows.remove(&5);
+        self.take(5, Ok(()));
+        self.says(5, "train gate passed");
     }
 
     /// Say why an item holds, if it does.
@@ -389,7 +482,19 @@ impl Standing {
                     end: None,
                     lacked: None,
                 },
-                n => self.row(n),
+                n => {
+                    let mut row = self.row(n);
+                    if n <= 7
+                        && let Some(why) = self.flow.as_ref().and_then(|f| f.exception(n))
+                    {
+                        row.record = line(&if row.status == Status::Holds {
+                            why
+                        } else {
+                            format!("{why}. {}", row.record)
+                        });
+                    }
+                    row
+                }
             })
             .collect();
         let named = |status| {
@@ -406,10 +511,14 @@ impl Standing {
             (true, false) => ("not_ready", format!("missing: {missing}")),
             (true, true) => ("ready", "all hold; land singly".into()),
         };
-        // Its name alone hides why the ask waits.
-        let said = match &rows[0] {
-            first if first.status == Status::Holds => said,
-            first => format!("{said} ({})", first.record),
+        // Include the result of the review check in the summary once the
+        // pull request is known and the review has actually been judged.
+        let said = match (&rows[0], self.rows.get(&2)) {
+            (first, _) if first.status != Status::Holds => format!("{said} ({})", first.record),
+            (_, Some(review)) if review.status != Status::Holds => {
+                format!("{said} ({})", review.record)
+            }
+            _ => said,
         };
         let lines: Vec<_> = rows
             .iter()

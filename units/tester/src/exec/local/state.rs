@@ -76,6 +76,10 @@ impl States {
         let home = home(&root);
         cleanup::task(&home)?;
         fs::create_dir(scratch)?;
+        #[cfg(unix)]
+        if let Some(view) = &step.reuse {
+            view.seed(cancel)?;
+        }
         let tree = self
             .fill(ws, step, &root, cancel)
             .inspect_err(|_| discard(&root))?;
@@ -528,6 +532,10 @@ mod tests {
             cancel: &Cancel,
         ) -> Result<Workspace> {
             let step = StepSpec {
+                #[cfg(unix)]
+                final_output_only: false,
+                #[cfg(unix)]
+                reuse: None,
                 log_budget: 0,
                 limit_slice: false,
                 track_profile: false,
@@ -546,6 +554,7 @@ mod tests {
                 sockets: false,
                 terminal: false,
                 sdks: vec![],
+                resources: vec![],
                 macos_debug: false,
             };
             self.states.attempt(&self.ws, &step, cancel)

@@ -71,6 +71,7 @@ fn command_examples() {
         "free.v1",
         "reopen.v1",
         "override.v1",
+        "verify-head.v1",
     ] {
         assert!(
             report

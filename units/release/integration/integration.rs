@@ -242,6 +242,11 @@ async fn live_service_and_commands() {
     let decided = &doc.unwrap().value["decided"][0]["refused"];
     let why = decided.as_str().unwrap();
     assert!(refused.contains(why), "{refused}: {why}");
+    // No landing is known here, so there is no row to replace.
+    let renew = "release override review-renew hgraph 4 --at 1 --reason test --wait 2m";
+    let renew = run(&renew.split(' ').collect::<Vec<_>>(), &called);
+    let refused = String::from_utf8(renew.stderr).unwrap();
+    assert!(refused.contains("has no row 4"), "{refused}");
 }
 
 /// The unit's copy of a repository, by real Git from a server that wants the token.

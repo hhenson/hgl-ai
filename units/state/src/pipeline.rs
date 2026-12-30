@@ -494,6 +494,16 @@ impl Table {
             .max_by_key(|(place, _)| *place)
             .map(|(_, doc)| doc)
     }
+    pub fn gate_waits(&self, repo: &str, pr: u64) -> impl Iterator<Item = &Value> {
+        self.rows
+            .get(&(repo.to_owned(), pr))
+            .into_iter()
+            .flat_map(|row| {
+                row.items
+                    .iter()
+                    .filter(|item| Some(&item["main"]) == row.active.as_ref())
+            })
+    }
     pub fn confirms_head(&self, t: &Task, pr: &Value, head: &str) -> bool {
         pr["head"] == head
             && pr["number"].as_u64().is_some_and(|n| {
@@ -552,7 +562,6 @@ impl Table {
             return;
         };
         let pr = e.pr();
-        let numbered = pr.is_some();
         let Some(key) = pr.or_else(|| self.ready_target(&task, h)) else {
             return;
         };
@@ -574,11 +583,7 @@ impl Table {
             .or_default()
             .entry(h.into())
             .or_default()
-            .record(PendingReady {
-                task,
-                place: e.msg.place.seq,
-                numbered,
-            });
+            .record(PendingReady::from_event(task, e));
     }
     pub fn fold(&mut self, e: &mut Event, out: &mut BTreeMap<String, Value>) -> Option<Task> {
         let b = e.b;
@@ -1016,7 +1021,12 @@ impl Row {
             .find(|v| v["main"] == *main)
             .map(|v| text(&v["since"]))
             .unwrap_or(&e.stamp);
-        let mut item = json!({"id":id,"work":work,"main":main,"platform":platform,"reason":b["reason"],"since":since});
+        let opened = self
+            .items
+            .iter()
+            .find(|item| same(item))
+            .map_or(e.at.as_str(), |item| text(&item["opened"]));
+        let mut item = json!({"id":id,"work":work,"main":main,"platform":platform,"reason":b["reason"],"since":since,"opened":opened});
         if test {
             item["build"] = b["build"].clone();
         }
@@ -1047,11 +1057,14 @@ impl Row {
         {
             self.active = self.items.first().map(|i| i["main"].clone());
         }
-        let (current, held): (Vec<_>, Vec<_>) = self
+        let (current, mut held): (Vec<_>, Vec<_>) = self
             .items
             .iter()
             .cloned()
             .partition(|i| Some(&i["main"]) == self.active.as_ref());
+        for item in &mut held {
+            remove(item, &["opened"]);
+        }
         list(d, "gate_held", held);
         list(d, "gate_replaced", replaced.to_vec());
         remove(d, &["waits"]);

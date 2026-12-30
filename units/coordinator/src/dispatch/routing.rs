@@ -28,7 +28,9 @@ mod contract_read;
 mod dispute;
 pub(super) mod failed;
 mod landed;
+mod moved;
 mod one_more;
+mod pin;
 mod quota;
 mod report;
 mod rerun;
@@ -63,10 +65,18 @@ const LATE: &str = "late: received after its until";
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Routing {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin: Option<Box<pin::Block>>,
     review: Option<Order>,
+    // A landing problem can need attention while a reviewer is still due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alert: Option<Box<Order>>,
+    // The last sent review displaced from the routing slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_review: Option<Box<Order>>,
     signoff: Option<Order>,
     // What this visit's author has to correct, or why nobody was told yet.
-    // While it stands no review or landing goes out for the same head.
+    // A finding still goes back when join did not require a review.
     #[serde(default)]
     sendback: Option<Order>,
     // Each Ready folded after its head was sent back, with that order, until
@@ -158,6 +168,7 @@ enum Basis {
 /// Routed in this order. A send-back goes before the reviews it retires.
 #[derive(Clone, Copy, PartialEq)]
 enum Slot {
+    Alert,
     Signoff,
     Sendback,
     Review,
@@ -275,7 +286,14 @@ impl Routing {
         // The review of a landed change rests on no Ready.
         let review = self.review.as_mut().filter(|_| self.landed.is_none());
         let read = self.read.as_mut().map(|r| r.order_mut());
-        let orders = [review, self.signoff.as_mut(), self.sendback.as_mut(), read];
+        let orders = [
+            review,
+            self.last_review.as_deref_mut(),
+            self.signoff.as_mut(),
+            self.alert.as_deref_mut(),
+            self.sendback.as_mut(),
+            read,
+        ];
         for order in orders.into_iter().flatten() {
             order.date(hub, task, history, proofs).await?;
         }
@@ -304,11 +322,21 @@ impl Routing {
         orders.map(|o| o.intent.waits).any(|w| w == Some(For::Room))
     }
 
-    fn slot(&mut self, slot: Slot) -> &mut Option<Order> {
+    fn slot(&mut self, slot: Slot) -> Option<&mut Order> {
         match slot {
-            Slot::Signoff => &mut self.signoff,
-            Slot::Sendback => &mut self.sendback,
-            Slot::Review => &mut self.review,
+            Slot::Alert => self.alert.as_deref_mut(),
+            Slot::Signoff => self.signoff.as_mut(),
+            Slot::Sendback => self.sendback.as_mut(),
+            Slot::Review => self.review.as_mut(),
+        }
+    }
+
+    fn set_slot(&mut self, slot: Slot, order: Option<Order>) {
+        match slot {
+            Slot::Alert => self.alert = order.map(Box::new),
+            Slot::Signoff => self.signoff = order,
+            Slot::Sendback => self.sendback = order,
+            Slot::Review => self.review = order,
         }
     }
 
@@ -346,6 +374,8 @@ impl Routing {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Intent {
     head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
     pr: u64,
     action: String,
     recipient: Option<Seat>,
@@ -472,9 +502,14 @@ impl From<&str> for Why {
 
 impl Intent {
     fn new(c: &Candidate, action: &str, recipient: Option<Seat>, reason: String) -> Self {
+        Self::at_head(&c.head, c.pr, action, recipient, reason)
+    }
+
+    fn at_head(head: &str, pr: u64, action: &str, recipient: Option<Seat>, reason: String) -> Self {
         Self {
-            head: c.head.clone(),
-            pr: c.pr,
+            head: head.into(),
+            branch: None,
+            pr,
             action: action.into(),
             recipient,
             reason,
@@ -499,6 +534,24 @@ impl Intent {
             base: None,
         }
     }
+    /// A send-back still goes out when the corresponding proof is waived.
+    fn allows_join(&self, join: &join::Join) -> bool {
+        if (join.pull && self.edits.is_some()) || (join.merges && self.conflict.is_some()) {
+            return false;
+        }
+        match self.rule.as_deref() {
+            Some(sendback::FINDINGS) => {
+                !join.findings
+                    || (!join.sign
+                        && self.objection.is_some()
+                        && self.told_findings.as_ref().is_some_and(Vec::is_empty))
+            }
+            Some(contract_read::RULE) => !join.pull,
+            Some("merge-conflict") => !join.merges,
+            _ => false,
+        }
+    }
+
     /// Whether its note starts a turn. A refusal and a park start none.
     fn starts(&self) -> bool {
         !matches!(self.action.as_str(), "escalate" | "park")
@@ -533,10 +586,15 @@ impl Intent {
         }
     }
     fn escalate(c: &Candidate, rules: &Rules, why: Why, max_bytes: usize) -> Self {
+        Self::alert_at(&c.head, c.pr, rules, why, max_bytes)
+    }
+
+    fn alert_at(head: &str, pr: u64, rules: &Rules, why: Why, max_bytes: usize) -> Self {
         Self {
             whole: format!("{:x}", Sha256::digest(&why.whole)),
-            ..Self::new(
-                c,
+            ..Self::at_head(
+                head,
+                pr,
                 "escalate",
                 control(rules, "controller"),
                 single_line(&why.text, max_bytes),
@@ -568,7 +626,7 @@ impl Order {
         proofs: &Proofs,
     ) -> Result<()> {
         let (pr, head) = (self.intent.pr, &self.intent.head);
-        if self.visit_origin.is_none() {
+        if self.visit_origin.is_none() && self.intent.rule.as_deref() != Some(pin::RULE) {
             self.visit_origin = history.ready_origin(hub, head, self.visit).await?;
         }
         if self.trigger_origin.is_none() {
@@ -649,7 +707,7 @@ impl Order {
         About {
             repo: Some(t.repo.clone()),
             issue: Some(t.issue),
-            pr: Some(self.intent.pr),
+            pr: (self.intent.pr != 0).then_some(self.intent.pr),
             head: Some(self.intent.head.clone()),
             ..Default::default()
         }
@@ -697,6 +755,9 @@ impl Order {
         }
         if i.action == "sendback" {
             let mut body = json!({"text":i.text});
+            if let Some(branch) = &i.branch {
+                body["branch"] = json!(branch);
+            }
             if let Some(base) = &i.conflict {
                 body["conflict"] = json!({"base":base});
             }
@@ -712,7 +773,7 @@ impl Order {
         let text = format!(
             "[coord] {title} {}#{} at {}. {}{}",
             t.repo,
-            i.pr,
+            if i.pr == 0 { t.issue } else { i.pr },
             i.head,
             i.reason,
             again.unwrap_or_default()
@@ -1361,6 +1422,17 @@ impl Handling<'_> {
         let (mut j, rev) =
             Journal::load(hub, &self.reading, task, None, tuning.history_reads).await?;
         let mut rev = rev.context("missing task pool")?;
+        if let Some(aside) = &mut j.row.review.writer_aside
+            && !aside.published
+        {
+            let decision = aside.decision(task);
+            if published(hub, &decision, None).await?.is_none() {
+                hub.publish(decision).await?;
+            }
+            aside.published = true;
+            Self::publish_review(hub, &j.row).await?;
+            rev = j.save(hub, Some(rev)).await?;
+        }
         j.row.forge_conflicts = tuning.forge_conflicts == 1;
         self.judge_kept(hub, &mut j, &mut rev).await?;
         // A repeated request takes its place before anything is judged by it.
@@ -1403,6 +1475,10 @@ impl Handling<'_> {
         // The recovered request bounds the history its answer needs. Read it
         // before parking, since EVT can expire those places before the wake.
         if self.prove(hub, task, &mut j).await? {
+            rev = j.save(hub, Some(rev)).await?;
+        }
+        let pin_check = j.row.recheck_pin(hub, &tuning).await?;
+        if matches!(pin_check, pin::Recheck::Removed) {
             rev = j.save(hub, Some(rev)).await?;
         }
         self.settle(hub, &mut j, &mut rev).await?;
@@ -1460,7 +1536,10 @@ impl Handling<'_> {
             return Ok(ControlFlow::Break(None));
         }
         // A parked row makes no new order until the wake.
-        if wait.is_some() || j.row.review.step.is_none() {
+        if wait.is_some()
+            || matches!(pin_check, pin::Recheck::WaitForEnd)
+            || (j.row.review.step.is_none() && j.row.pin_block().is_none())
+        {
             return Ok(ControlFlow::Break(None));
         }
         // Nothing new goes out while a question to the owner is open, but for
@@ -1472,11 +1551,23 @@ impl Handling<'_> {
         if !passes && j.row.routing.pass.take().is_some() {
             rev = j.save(hub, Some(rev)).await?;
         }
-        if held && !passes {
-            return Ok(ControlFlow::Break(None));
-        }
         let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
         let rules: Rules = serde_json::from_value(rules_doc.value.clone())?;
+        if held && !passes && rules.flow.is_null() && rules.waivers.is_null() {
+            return Ok(ControlFlow::Break(None));
+        }
+        if rules.uses_labels() {
+            let at = j.row.label_place(hub).await?;
+            if !self.reading.task_docs(hub).await?.caught_up(task, at) {
+                let due = at.seq.max(j.row.awaits.unwrap_or_default());
+                // This wait schedules routing, not an offer of room to an
+                // already staffed task. Such an offer would clear the wait.
+                j.row.awaits = Some(due);
+                j.save(hub, Some(rev)).await?;
+                crate::wake::set(hub, task, On::Task, Some(due)).await?;
+                return Ok(ControlFlow::Break(None));
+            }
+        }
         let mut candidate = j
             .row
             .review
@@ -1486,8 +1577,12 @@ impl Handling<'_> {
         let stuck = (candidate.is_none() && !j.row.work.ended && j.row.forge_conflicts)
             .then(|| j.row.review.stuck(task, &rules))
             .flatten();
+        let blocked = j.row.pin_block().map(|p| p.at);
+        if blocked.is_some() {
+            candidate = None;
+        }
         let ready = candidate.as_ref().or(stuck.as_ref());
-        let ready_at = ready.map(|c| j.row.review.ready_place(task, &rules, c));
+        let ready_at = blocked.or_else(|| ready.map(|c| j.row.review.ready_place(task, &rules, c)));
         let visit = j.row.review.visit();
         let reads = candidate.is_none() && j.row.review.awaits_read();
         let mut signoff = None;
@@ -1540,11 +1635,10 @@ impl Handling<'_> {
         {
             sendback = None;
         }
-        if sendback.is_none()
-            && let Some(c) = &stuck
-        {
+        if sendback.is_none() && (blocked.is_some() || stuck.is_some()) {
             let by = (&rules, rules_doc.revision);
-            let back = Box::pin(self.unstick(hub, &mut j, c, by, (known, newer))).await?;
+            let back =
+                Box::pin(self.unstick(hub, &mut j, stuck.as_ref(), by, (known, newer))).await?;
             (sendback, snapshot, spent) = back;
         }
         if let Some(c) = &mut candidate {
@@ -1707,7 +1801,7 @@ impl Handling<'_> {
                     sendback = sendback.filter(|back| !back.untold);
                 }
                 let at = rules_doc.revision;
-                sendback = j.row.or_told(sendback, c, &rules, at, &tuning);
+                sendback = j.row.or_told(sendback, &rules, at, &tuning);
             }
             let objected = withheld.is_some();
             contested = withheld.and_then(|o| {
@@ -1759,21 +1853,50 @@ impl Handling<'_> {
                 None
             };
             // Ask the lander before another review of what may still carry.
-            let reviewed = checks
-                .carries()
-                .into_iter()
-                .filter(|_| sendback.is_none() && dispute.is_none())
-                .filter_map(|carry| checks.check(base, carry).ok())
-                .find(|facts| {
-                    let held = contract_read::held(read, facts);
-                    landing::reviewed(doc.as_ref(), facts, &tuning, &held)
-                });
+            let proof = |require_clear| {
+                checks
+                    .carries()
+                    .into_iter()
+                    .filter_map(|carry| checks.check(base, carry).ok())
+                    .find(|facts| {
+                        landing::reviewed(
+                            doc.as_ref(),
+                            facts,
+                            &tuning,
+                            &contract_read::held(read, facts),
+                            require_clear,
+                        )
+                    })
+                    .map(|facts| facts.newest)
+            };
+            let reviewed = if sendback.is_none() && dispute.is_none() {
+                proof(true)
+            } else {
+                None
+            };
             let holds = reviewed.is_some();
             let mut last = false;
             let mut kept = None;
-            evidence = reviewed
-                .filter(|_| signed && read.is_none_or(|r| r.open()))
-                .map(|facts| facts.newest);
+            // Admission is independent of the work still owed to the reviewer
+            // and architect. The operator's land step comes here too.
+            if let Ok(facts) = &checked
+                && let Some(join) =
+                    join::Join::read(&rules, task, &c.head, &facts.change, &tuning, now)
+                && (!join.sign || signed)
+                && (!join.pull || read.is_none_or(|r| r.open()))
+                && !facts.conflict
+                && sendback.as_ref().is_none_or(|back| back.allows_join(&join))
+                && (!join.findings || (facts.open_finding.is_none() && dispute.is_none()) || holds)
+            {
+                let newest = if !join.review {
+                    Some(facts.newest)
+                } else if holds || (sendback.is_none() && dispute.is_none() && join.findings) {
+                    reviewed
+                } else {
+                    proof(join.findings)
+                };
+                evidence = newest.map(|at| (at, join));
+            }
             if !holds
                 && dispute.is_none()
                 && checked
@@ -1884,10 +2007,11 @@ impl Handling<'_> {
             }
             allowance::set(hub, task, j.row.waits_for_usage()).await?;
         }
-        let ask = candidate.as_ref().zip(evidence).map(|(c, newest)| {
+        let ask = candidate.as_ref().zip(evidence).map(|(c, (newest, join))| {
             let ready = ready_at.unwrap_or_default();
             Ask {
                 change: c,
+                join,
                 ready,
                 newest: newest.or_newer(ready),
                 rules: rules_doc.revision,
@@ -1897,22 +2021,35 @@ impl Handling<'_> {
                 now: hub.clock().now(),
             }
         });
+        let mut alert = None;
         let mut unrun_alert = false;
         if !held
             && let (Some(ask), Some(now)) = (&ask, &visit)
             && let dropped = !j.row.refusals.drops(now, task.issue).is_empty()
             && let Some(why) = j.row.routing.attention(task, ask, Some(now), dropped)
+            && let intent = Intent::escalate(ask.change, &rules, why.into(), tuning.escalation_bytes)
+            // Review already owns a shared alert, such as a broken chain.
+            // Leave its saved order in place even during migration.
+            && review.as_ref() != Some(&intent)
         {
-            let intent = Intent::escalate(ask.change, &rules, why.into(), tuning.escalation_bytes);
             let told = j.row.routing.unrun_told(now);
-            let saved = j.row.routing.review.as_ref().filter(|order| {
+            let matches_alert = |order: &Order| {
                 if !now.holds(order.visit()) {
                     return false;
                 }
                 let mut want = intent.clone();
                 want.recipient = order.intent.recipient.clone();
                 order.matches(&want, None)
-            });
+            };
+            // Older rows kept landing alerts in the review slot. The
+            // decision may already be out while its note is still due.
+            if j.row.routing.alert.is_none()
+                && j.row.routing.review.as_ref().is_some_and(matches_alert)
+            {
+                j.row.routing.alert = j.row.routing.review.take().map(Box::new);
+                rev = j.save(hub, Some(rev)).await?;
+            }
+            let saved = j.row.routing.alert.as_deref().filter(|o| matches_alert(o));
             let due = match saved {
                 _ if told != Some(true) => true,
                 Some(order) if order.intent.recipient == intent.recipient => true,
@@ -1925,12 +2062,13 @@ impl Handling<'_> {
             };
             if due {
                 unrun_alert = told.is_some();
-                review = Some(intent);
+                alert = Some(intent);
             }
         }
         for (slot, want) in [
             (Slot::Signoff, signoff),
             (Slot::Sendback, sendback),
+            (Slot::Alert, alert),
             (Slot::Review, review),
         ] {
             let reviewing = slot == Slot::Review;
@@ -1953,7 +2091,7 @@ impl Handling<'_> {
                 let open = j.row.routing.review.as_ref().filter(|o| !o.sent);
                 by = by.or_else(|| open.and_then(|o| o.by.clone()));
             }
-            let old = j.row.routing.slot(slot).clone();
+            let old = j.row.routing.slot(slot).as_deref().cloned();
             if reviewing && keep_review && want.is_none() {
                 continue;
             }
@@ -1967,11 +2105,14 @@ impl Handling<'_> {
             }
             // Its turn is over with no answer, so the same request is due again.
             let unread = reviewing && j.row.routing.unread(old.as_ref());
-            let unrun_alert = reviewing && unrun_alert;
+            let unrun_alert = slot == Slot::Alert && unrun_alert;
             let same = match (&old, &want) {
                 (Some(o), Some(i)) => {
-                    visit.as_ref().is_some_and(|v| v.holds(o.visit()))
-                        && (unrun_alert || !(unread || reviewing && early))
+                    (if blocked.is_some() {
+                        j.row.visits(o)
+                    } else {
+                        visit.as_ref().is_some_and(|v| v.holds(o.visit()))
+                    }) && (unrun_alert || !(unread || reviewing && early))
                         && o.matches(i, (!unrun_alert).then_some(rules_doc.revision))
                 }
                 (None, None) => true,
@@ -2026,7 +2167,7 @@ impl Handling<'_> {
                 {
                     order.revision = rules_doc.revision;
                     order.by = by.or(order.by);
-                    *j.row.routing.slot(slot) = Some(order.clone());
+                    j.row.routing.set_slot(slot, Some(order.clone()));
                 }
                 order
             } else {
@@ -2056,7 +2197,7 @@ impl Handling<'_> {
                             .get(step.worker)
                             .is_none_or(|h| h.last_number < step.binding.number)
                     {
-                        *j.row.routing.slot(slot) = None;
+                        j.row.routing.set_slot(slot, None);
                         if let (Some(by), Some(i)) = (by, &want) {
                             j.row.routing.pass = Some(Pass::review(*by, i));
                         }
@@ -2119,7 +2260,12 @@ impl Handling<'_> {
                         by,
                     }
                 });
-                *j.row.routing.slot(slot) = next.clone();
+                if reviewing
+                    && let Some(previous) = old.filter(|o| o.sent && o.intent.action == "review")
+                {
+                    j.row.routing.last_review = Some(Box::new(previous));
+                }
+                j.row.routing.set_slot(slot, next.clone());
                 let Some(order) = next else {
                     rev = j.save(hub, Some(rev)).await?;
                     continue;
@@ -2145,7 +2291,7 @@ impl Handling<'_> {
                 Box::pin(self.deliver(hub, &mut j, &order, &mut rev, revision, same)).await?;
             match done {
                 Delivery::Sent => {
-                    j.row.routing.slot(slot).as_mut().unwrap().sent = true;
+                    j.row.routing.slot(slot).unwrap().sent = true;
                     j.row.sent_back(&order);
                     if reviewing && order.intent.action == "review" {
                         j.row.routing.retire_review_retry();
@@ -2164,7 +2310,7 @@ impl Handling<'_> {
                 // The order stays, so that the next pick supersedes it.
                 Delivery::Superseded => return Ok(ControlFlow::Continue(())),
                 Delivery::Refused(why) => {
-                    *j.row.routing.slot(slot) = None;
+                    j.row.routing.set_slot(slot, None);
                     // The bridge judged no bind, so the operator's step stands.
                     if (why == LATE || why.is_empty())
                         && let Some(by) = &order.by
@@ -2190,7 +2336,7 @@ impl Handling<'_> {
             }
             rev = j.save(hub, Some(rev)).await?;
         }
-        if let Some(ask) = ask.as_ref().filter(|_| !held || lands) {
+        if let Some(ask) = ask.as_ref().filter(|ask| !held || lands || !ask.join.hold) {
             // A request that the lander refuses at once has no later event.
             return match Box::pin(self.land(hub, &mut j, rev, trigger, ask)).await? {
                 Asked::Changed => Ok(ControlFlow::Continue(())),

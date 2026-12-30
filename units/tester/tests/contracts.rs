@@ -20,9 +20,10 @@ fn lane(root: &Path) -> Lane {
     Lane::with_method(cfg, hgl_ai_tester::cap::Method::Rlimit).unwrap()
 }
 fn builds_by_id() -> Fixtures {
-    Fixtures::new().key_of("doc.builder.build.v2", |v| {
-        v["id"].as_str().unwrap_or("bad").into()
-    })
+    let key = |v: &Value| v["id"].as_str().unwrap_or("bad").to_owned();
+    Fixtures::new()
+        .key_of("doc.builder.build.v2", key)
+        .key_of("doc.builder.build.v4", key)
 }
 /// The builder's records, with one for each event that answers a role. The
 /// builder writes a build's record first, and the event only restates it.
@@ -73,7 +74,38 @@ fn asked_builds(c: &mut Contracts) -> Fixtures {
             all = all.doc(build, body["id"].as_str().unwrap(), doc);
         }
     }
-    all
+    // The two requests for programs see a real packed recipe whose
+    // only suite is unrelated. No process starts in contract playback.
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let kept = "doc.builder.build.v4";
+    let mut doc = c
+        .examples(kept)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|e| e.file.ends_with("compiled-kept.json"))
+        .unwrap()
+        .value;
+    doc["steps"][1]["artifacts"] = json!(["artifacts/pack/tests.toml"]);
+    for (k, v) in [
+        ("platform", std::env::consts::OS),
+        ("arch", std::env::consts::ARCH),
+    ] {
+        doc[k] = v.into();
+        doc["asked"]["request"]["body"][k] = v.into();
+    }
+    for id in ["20261218-164110-a70101", "20261218-164114-a70105"] {
+        doc["id"] = id.into();
+        doc["asked"]["request"]["body"]["id"] = id.into();
+        all = all.doc(kept, id, doc.clone());
+    }
+    let recipe = "repo='demo'\n[[step]]\nname='other'\nrun='tests/other'\n";
+    all.reply(
+        "req.builder.artifact.v1",
+        hgl_ai_kit::Reply::value(json!({
+            "size":recipe.len(),"mode":420,"data":STANDARD.encode(recipe)
+        })),
+    )
 }
 async fn seed(h: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
     let lane = lane(root);
@@ -202,7 +234,11 @@ async fn build_documents() {
 fn recipe() {
     let e = examples::Examples::new();
     let mut c = Contracts::open(&e.roots()).unwrap();
-    for id in ["file.tester.tests.v1", "file.tester.tests.v2"] {
+    for id in [
+        "file.tester.tests.v1",
+        "file.tester.tests.v2",
+        "file.tester.tests.v3",
+    ] {
         let (ok, bad) = c.examples(id).unwrap();
         for (examples, good) in [(ok, true), (bad, false)] {
             for ex in examples {

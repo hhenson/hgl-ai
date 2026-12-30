@@ -52,6 +52,33 @@ fn probe(program: impl AsRef<std::ffi::OsStr>) -> Command {
     cap
 }
 
+/// The probe changes only its own namespace and exits before exec. It has
+/// no writable executor roots or descendants to record (BUILD-19).
+///
+/// # Safety
+/// The caller must ensure `trial` is safe to run after fork in a multithreaded
+/// process. It must use only async-signal-safe operations, without allocation,
+/// locking or unwinding.
+#[cfg(target_os = "linux")]
+pub(super) unsafe fn trial_mounts(
+    mut trial: impl FnMut() -> io::Result<i32> + Send + Sync + 'static,
+) -> io::Result<std::process::ExitStatus> {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = Command::new("/");
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: the caller guarantees the callback is safe here. _exit is
+    // async-signal-safe and prevents the child from executing a program.
+    unsafe {
+        // Return unexpected setup errors through the command errno pipe.
+        command.pre_exec(move || libc::_exit(trial()?));
+    }
+    command.status()
+}
+
 /// Tells cap that the pool holds the memory of this step (units/cap, `POOLED_ENV`).
 const POOLED_ENV: &str = "HGL_AI_STEP_POOLED";
 /// How long a recorded command's leftovers have between TERM and KILL.
@@ -626,13 +653,23 @@ impl Recorder {
         let mut found = r.kept().clone();
         found.retain(|dead| pick(dead));
         let mut unproven = None;
+        let mut failed = None;
         for dead in &found {
             if r.cgroups.is_some() && !dead.past() {
                 container::kill_carriers(dead.nonce());
             }
-            if !r.settled(dead)? {
-                unproven.get_or_insert(dead);
+            match r.settled(dead) {
+                Ok(true) => {}
+                Ok(false) => {
+                    unproven.get_or_insert(dead);
+                }
+                Err(error) => {
+                    failed.get_or_insert(error);
+                }
             }
+        }
+        if let Some(error) = failed {
+            return Err(error);
         }
         match unproven {
             None => Ok(()),
@@ -663,20 +700,28 @@ impl Recorder {
         if !self.kept().iter().any(|k| k.nonce() == dead.nonce()) {
             return Ok(true);
         }
-        let finished = || {
+        let past = dead.past();
+        let proof = if past {
+            Ok(true)
+        } else {
             dead.finished(self.cgroups.as_deref())
-                .unwrap_or_else(|error| {
-                    tracing::warn!(%error, "cannot see whether a former command has ended");
-                    false
-                })
         };
-        let carried =
-            || self.cgroups.is_some() && !container::nonce_carriers(dead.nonce()).is_empty();
-        let gone = dead.past() || finished() && !carried();
+        let gone = past
+            || matches!(proof, Ok(true))
+                && (self.cgroups.is_none() || container::nonce_carriers(dead.nonce()).is_empty());
         if gone {
             self.remove(dead)?;
         } else {
-            tracing::warn!(record = %dead.path().display(), "a command whose cap is gone may still run");
+            let mut previous = dead.last_warning.lock().unwrap_or_else(|e| e.into_inner());
+            let outcome = proof.map(|_| ()).map_err(|error| error.to_string());
+            if previous.as_ref() != Some(&outcome) {
+                tracing::warn!(
+                    record = %dead.path().display(),
+                    error = ?outcome.as_ref().err(),
+                    "a command whose cap is gone may still run"
+                );
+                *previous = Some(outcome);
+            }
         }
         Ok(gone)
     }
@@ -1948,8 +1993,9 @@ mod tests {
     /// a child started, or a process signalled, other than through this launcher and its
     /// records' containers (BUILD-19). Code under
     /// `#[cfg(test)]` is not read.
-    const MODULES: [(&str, &str); 11] = [
+    const MODULES: [(&str, &str); 12] = [
         ("exec/mod.rs", include_str!("mod.rs")),
+        ("exec/mounts.rs", include_str!("mounts.rs")),
         ("exec/local.rs", include_str!("local.rs")),
         (
             "exec/local/hgraph_sdk.rs",

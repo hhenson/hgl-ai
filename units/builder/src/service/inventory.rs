@@ -7,6 +7,7 @@ pub(super) struct PlacementData {
     pub recipe: Option<crate::Recipe>,
     pub packages: Value,
     pub pending_omissions: bool,
+    pub release_cut: Option<bool>,
 }
 
 fn name(head: &str, unit: &str) -> String {
@@ -370,8 +371,11 @@ impl Worker {
         let check_omissions = recipe.as_ref().is_some_and(|r| !r.left_out.is_empty());
         let mut packages = Value::Null;
         let mut merged = None;
+        let compiling = b["compile_only"].is_object();
+        let kept = crate::lane::compile::kept_repository(b);
+        let mut release_cut = (kept && base == Some(head)).then_some(false);
         if let Some(base) = base.filter(|base| *base != head)
-            && (unit == "release" || check_omissions)
+            && (unit == "release" || check_omissions || kept)
             && let Some(src) = source
         {
             let lane = self.lane.clone();
@@ -383,13 +387,16 @@ impl Worker {
             );
             // A conflict, a bad candidate or a missing object belongs to
             // checkout. Keep routing by the known base and platform.
-            match tokio::task::spawn_blocking(move || lane.gate_metadata(&src, &base, &head, &name))
-                .await?
+            match tokio::task::spawn_blocking(move || {
+                lane.gate_metadata(&src, &base, &head, &name, kept, compiling)
+            })
+            .await?
             {
-                Ok((candidate, versions)) => {
+                Ok((candidate, versions, cut)) => {
                     if candidate.unit.as_deref() == Some(unit) && candidate.repo == repo {
                         merged = Some(candidate);
                         packages = versions;
+                        release_cut = cut;
                     }
                 }
                 Err(error) => tracing::debug!(%error, "deferring gate comparison to checkout"),
@@ -441,6 +448,7 @@ impl Worker {
             recipe,
             packages,
             pending_omissions,
+            release_cut,
         })
     }
 }

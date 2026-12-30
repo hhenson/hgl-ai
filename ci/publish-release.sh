@@ -6,6 +6,7 @@
 set -euo pipefail
 
 fail() { echo "::error::$*"; exit 1; }
+. "$(dirname "$0")/sha256.sh"
 cd "$RUNNER_TEMP/dist"
 read -ra targets <<< "$RELEASE_TARGETS"
 files=()
@@ -15,7 +16,7 @@ for target in "${targets[@]}"; do
   [[ -s $archive.sigstore.json ]] || fail "Missing or empty attestation bundle for $target."
   files+=("$archive" "$archive.sha256" "$archive.sigstore.json")
 done
-manifest=$(sha256sum "${files[@]}")
+manifest=$(sha256 "${files[@]}")
 [[ $manifest == "${VERIFIED_MANIFEST:-}" ]] || fail 'Release files differ from the verified build.'
 tag=$VERSION
 api="repos/$GITHUB_REPOSITORY"
@@ -55,7 +56,7 @@ classify() {
     asset=$(jq -c --arg name "$file" '.[] | select(.name == $name)' <<< "$assets")
     if [[ -z $asset ]]; then
       echo "missing $file"
-    elif jq -e --arg digest "sha256:$(sha256sum "$file" | cut -d' ' -f1)" \
+    elif jq -e --arg digest "sha256:$(sha256 "$file" | cut -d' ' -f1)" \
       '.state == "uploaded" and .digest == $digest' <<< "$asset" >/dev/null; then
       echo "match $file"
     elif [[ $draft == true ]] && jq -e '.state == "starter" and (.id | type == "number")' <<< "$asset" >/dev/null; then

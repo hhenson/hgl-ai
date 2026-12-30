@@ -39,7 +39,39 @@ fn automatic(b: &Value) -> bool {
         }
 }
 
-async fn interrupt(h: &dyn Hub, unit: &str, r: &Value, reason: &str, until: Time) -> Result<()> {
+/// Coordinator repeats preserve the request. Manual replacements can copy it too.
+pub(super) fn train_retry<'a>(
+    b: &'a Value,
+    repo: &str,
+    gate: &TrainGate,
+    jobs: &TrainJobs,
+) -> Option<&'a str> {
+    if b["automatic_retry"] != true || !automatic(b) {
+        return None;
+    }
+    let id = b["asked"]["request"]["env"]["id"].as_str()?;
+    let job = jobs.get(id)?;
+    let base = &gate.members[0].staged.main;
+    (b["id"] != job.build
+        && plan::owns_gate(
+            b,
+            repo,
+            &gate.tip().merge,
+            base,
+            job.target(),
+            &job.build,
+            id,
+        ))
+    .then_some(id)
+}
+
+pub(super) async fn interrupt(
+    h: &dyn Hub,
+    unit: &str,
+    r: &Value,
+    reason: &str,
+    until: Time,
+) -> Result<()> {
     let id = r["id"].as_str().context("missing work id")?;
     let host = r["host"].as_str().context("missing work host")?;
     let kind = format!("req.{unit}.cancel");
@@ -68,7 +100,7 @@ pub(super) async fn is_stopped(h: &dyn Hub, id: &str) -> Result<bool> {
     Ok(stop.is_some())
 }
 
-async fn mark(h: &dyn Hub, id: &str, reason: &str) -> Result<String> {
+pub(super) async fn mark(h: &dyn Hub, id: &str, reason: &str) -> Result<String> {
     let key = format!("doc.lander.cancel.{id}");
     let body = json!({"id":id,"reason":reason});
     ensure!(
@@ -92,7 +124,7 @@ async fn mark(h: &dyn Hub, id: &str, reason: &str) -> Result<String> {
 
 impl Work {
     /// Every build that the hub has. After the first call only what was written since is read.
-    async fn builds(&self, h: &dyn Hub) -> Result<hub::HeldDocs> {
+    pub(super) async fn builds(&self, h: &dyn Hub) -> Result<hub::HeldDocs> {
         let hold = || h.doc_hold("doc.builder.build.");
         Ok(self.builds.get_or_try_init(hold).await?.newest().await?)
     }
@@ -115,7 +147,8 @@ impl Work {
         for doc in builds.values() {
             let b = &doc.value;
             let req = &b["asked"]["request"];
-            if req["env"]["sender"] != "lander"
+            if req["body"]["compile_only"]["keep"].is_object()
+                || req["env"]["sender"] != "lander"
                 || req["env"]["kind"] != "req.builder.run"
                 || req["body"]["repo"] != repo
                 || req["body"]["purpose"] != "gate"
@@ -211,7 +244,20 @@ impl Work {
             }) else {
                 // IdTaken leaves a foreign record. Never stop that build. The record says
                 // the same as the refusal, where that was lost (#6588).
-                let taken = || doc.is_some_and(|d| foreign(&d.value, &job.build, jobs));
+                let taken = || {
+                    doc.is_some_and(|d| {
+                        let owner = d.value["asked"]["request"]["env"]["id"].as_str();
+                        foreign(&d.value, &job.build, jobs)
+                            || (d.value["id"] == job.build
+                                && owner.filter(|owner| *owner != id.as_str()).is_some_and(
+                                    |owner| {
+                                        jobs.get(owner)
+                                            .is_some_and(|other| other.build == job.build)
+                                            && owns(&d.value)
+                                    },
+                                ))
+                    })
+                };
                 if matches!(reply, Some(Told::Late { .. } | Told::Refused { .. }))
                     || reply.is_none() && taken()
                 {
@@ -243,7 +289,7 @@ impl Work {
         // original request. Manual reruns and shared producers are separate.
         for (name, doc) in builds.iter() {
             let b = &doc.value;
-            if b["automatic_retry"] == true && automatic(b) && owns(b) {
+            if train_retry(b, repo, gate, jobs).is_some() {
                 ensure!(
                     name.strip_prefix("doc.builder.build.") == b["id"].as_str(),
                     "wrong train retry ID"
@@ -416,6 +462,7 @@ impl Work {
             return Ok(false);
         }
         let ask = gate.ask;
+        let visit = gate.request_visit();
         // Also those asked for before the ask named this life of the task.
         let sibling = |b: &Value| {
             let request = &b["asked"]["request"];
@@ -423,13 +470,13 @@ impl Work {
                 && b["repo"] == ask.repo
                 && b["head"] == ask.head
                 && request["env"]["about"]["pr"] == ask.pr
-                && plan::of_entry(request, ask, gate.after)
+                && plan::of_entry(request, ask, &visit)
                 && (!stacked || request["body"]["base"] == gate.staged.main)
         };
         let unrecorded = |row: &SentGate| {
             row.pr == ask.pr
                 && row.head == ask.head
-                && plan::is_id_of(&row.request, ask, gate.after, row.life)
+                && plan::is_id_of(&row.request, ask, &visit, row.life)
                 && (!stacked || row.base == gate.staged.main)
         };
         let reason = format!("ended: the gate failed on {platform}");

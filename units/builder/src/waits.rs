@@ -9,11 +9,35 @@ use tokio::sync::watch;
 /// The longest that a sign of life may hold.
 pub(crate) const MOST_ALIVE_FOR: Duration = Duration::from_secs(3600);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReadyMode {
+    Head,
+    Merged,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Waits {
+    /// Recent artifact inventories to retain.
+    pub artifact_cache: usize,
+    /// Total room for unique reserved packs on this host. Zero disables new charges.
+    pub kept_bytes: u64,
+    #[serde(with = "text")]
+    pub keep_limit: Duration,
+    #[serde(with = "text")]
+    pub keep_sweep: Duration,
+    /// Grace for an interrupted transfer with no run record.
+    #[serde(with = "text")]
+    pub transfer_idle: Duration,
+    /// Non-transient refusals allowed while replacing a piece.
+    pub reply_refusals: usize,
+    /// Minimum number of taken entries before sweeping expired entries.
+    pub reply_sweep_floor: usize,
     /// Ask the coordinator to place new Ready builds with their tests.
     pub ready_placement: bool,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub ready_mode: std::collections::BTreeMap<String, ReadyMode>,
     /// How long the coordinator has to choose the host of a Ready. The asker's own deadline
     /// ends it earlier.
     #[serde(with = "text")]
@@ -96,6 +120,7 @@ impl Default for Waits {
     fn default() -> Self {
         Self {
             ready_placement: false,
+            ready_mode: Default::default(),
             ready_ask: Duration::from_secs(30),
             reread: Duration::from_secs(30),
             kept_retry: Duration::from_secs(30),
@@ -113,6 +138,13 @@ impl Default for Waits {
             // As v2's `sleep_grace`: a laptop that is closed for a while keeps its builds.
             absent_for: Duration::from_secs(45 * 60),
             rules_retry: Duration::from_secs(30),
+            artifact_cache: 16,
+            kept_bytes: 64 << 30,
+            keep_limit: Duration::from_secs(86400),
+            keep_sweep: Duration::from_secs(60),
+            transfer_idle: Duration::from_secs(300),
+            reply_refusals: 5,
+            reply_sweep_floor: 1000,
             result_retry: Duration::from_secs(15),
             reply_kept: Duration::from_secs(30),
             look_retry: Duration::from_secs(30),
@@ -133,13 +165,43 @@ impl Waits {
     fn of(table: &toml::Table) -> Result<Self, String> {
         let mut waits = Self::default();
         for (key, value) in table {
+            if key == "ready_mode" {
+                waits.ready_mode = value
+                    .clone()
+                    .try_into()
+                    .map_err(|_| "waits.ready_mode must map repositories to head or merged")?;
+                continue;
+            }
             if key == "ready_placement" {
                 waits.ready_placement = value
                     .as_bool()
                     .ok_or("waits.ready_placement must be a boolean")?;
                 continue;
             }
+            if key == "kept_bytes" {
+                waits.kept_bytes = value
+                    .as_integer()
+                    .and_then(|n| u64::try_from(n).ok())
+                    .ok_or("waits.kept_bytes must be a nonnegative integer")?;
+                continue;
+            }
+            let count = match key.as_str() {
+                "artifact_cache" => Some(&mut waits.artifact_cache),
+                "reply_refusals" => Some(&mut waits.reply_refusals),
+                "reply_sweep_floor" => Some(&mut waits.reply_sweep_floor),
+                _ => None,
+            };
+            if let Some(count) = count {
+                *count = value
+                    .as_integer()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| format!("waits.{key} must be a positive integer"))?;
+                continue;
+            }
             let field = match key.as_str() {
+                "keep_limit" => &mut waits.keep_limit,
+                "keep_sweep" => &mut waits.keep_sweep,
+                "transfer_idle" => &mut waits.transfer_idle,
                 "ready_ask" => &mut waits.ready_ask,
                 "reread" => &mut waits.reread,
                 "kept_retry" => &mut waits.kept_retry,
@@ -173,6 +235,22 @@ impl Waits {
     }
 
     fn check(&self) -> Result<(), String> {
+        if self
+            .ready_mode
+            .keys()
+            .any(|repo| !hgl_ai_kit::hub::is_repo(repo))
+        {
+            return Err("invalid repository in waits.ready_mode".into());
+        }
+        for (name, count) in [
+            ("artifact_cache", self.artifact_cache),
+            ("reply_refusals", self.reply_refusals),
+            ("reply_sweep_floor", self.reply_sweep_floor),
+        ] {
+            if count == 0 {
+                return Err(format!("waits.{name} must be a positive integer"));
+            }
+        }
         let within = |name: &str, value: Duration, least: u64, most: u64| {
             if (least..=most).contains(&value.as_secs()) {
                 Ok(())
@@ -200,6 +278,9 @@ impl Waits {
         within("result_retry", self.result_retry, 1, 3600)?;
         within("reply_kept", self.reply_kept, 1, 3600)?;
         within("look_retry", self.look_retry, 1, 3600)?;
+        within("keep_limit", self.keep_limit, 1, 86400)?;
+        within("keep_sweep", self.keep_sweep, 1, 86400)?;
+        within("transfer_idle", self.transfer_idle, 1, 86400)?;
         within("claim_look", self.claim_look, 1, 3600)?;
         within("claim_late", self.claim_late, 60, 7 * 86400)?;
         within("artifact_copy", self.artifact_copy, 0, 600)?;
@@ -361,6 +442,47 @@ mod tests {
         let text = format!("[builder]\nhost = 'host-a'\n{waits}");
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    #[test]
+    fn pack_settings_bound_the_lifetime_and_allow_zero_room() {
+        let table = "keep_limit='1h'\nkeep_sweep='15s'\ntransfer_idle='3m'\nkept_bytes=0"
+            .parse()
+            .unwrap();
+        let waits = Waits::of(&table).unwrap();
+        assert_eq!(waits.keep_limit, Duration::from_secs(3600));
+        assert_eq!(waits.keep_sweep, Duration::from_secs(15));
+        assert_eq!(waits.transfer_idle, Duration::from_secs(180));
+        assert_eq!(waits.kept_bytes, 0);
+        for bad in [
+            "keep_limit='25h'",
+            "keep_sweep='0s'",
+            "transfer_idle='0s'",
+            "kept_bytes=-1",
+        ] {
+            assert!(Waits::of(&bad.parse().unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn ready_mode_is_live_and_per_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = Live::of(file(&dir, ""));
+        assert!(live.get().ready_mode.is_empty());
+        for (value, mode, bad) in [
+            ("merged", ReadyMode::Merged, false),
+            ("other", ReadyMode::Merged, true),
+            ("head", ReadyMode::Head, false),
+        ] {
+            file(
+                &dir,
+                &format!("[builder.waits.ready_mode]\ndemo = '{value}'"),
+            );
+            live.reread();
+            assert_eq!(live.get().ready_mode["demo"], mode);
+            assert!(!live.get().ready_mode.contains_key("another"));
+            assert_eq!(live.shown().refused.is_some(), bad);
+        }
     }
 
     #[test]

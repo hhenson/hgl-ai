@@ -127,6 +127,12 @@ impl Unit for Late {
             None => WayOutcome::Refused(self.no_work().into()),
         }
     }
+    async fn way_or_later(&self, ctx: &Ctx, m: &Message, ov: &Override) -> Option<WayOutcome> {
+        match self.builder.get() {
+            Some(builder) => builder.way_or_later(ctx, m, ov).await,
+            None => Some(WayOutcome::Refused(self.no_work().into())),
+        }
+    }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         match self.builder.get() {
             Some(builder) => builder.handle(ctx, m).await,
@@ -240,6 +246,14 @@ impl Hub for Standby {
     }
     async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
         self.hub.read_at(place).await
+    }
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> Result<hgl_ai_kit::EventStep> {
+        self.hub.event_next(filters, after, through).await
     }
     async fn stream_state(&self, of: &str) -> Result<hgl_ai_kit::StreamState> {
         self.hub.stream_state(of).await

@@ -177,13 +177,24 @@ impl Hub for Faulty {
         self.hub.consume(durable, filters).await
     }
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
-        self.hub.fetch(id).await
+        self.call("fetch", id, &Value::Null, self.hub.fetch(id))
+            .await
     }
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.hub.settled(identity, durable, place).await
     }
     async fn read_at(&self, place: &hgl_ai_kit::Place) -> Result<Option<Message>> {
         self.call("at", &place.stream, &Value::Null, self.hub.read_at(place))
+            .await
+    }
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &hgl_ai_kit::Place,
+        through: &hgl_ai_kit::Place,
+    ) -> Result<hgl_ai_kit::EventStep> {
+        let step = self.hub.event_next(filters, after, through);
+        self.call("next", &after.stream, &json!(after.seq), step)
             .await
     }
     async fn stream_state(&self, of: &str) -> Result<hgl_ai_kit::StreamState> {

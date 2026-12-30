@@ -19,15 +19,15 @@ pub(crate) const PREFIX: &str = "doc.tester.run.";
 // The run includes the original ask and about, which publication strips.
 const RUN_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
 
-/// What a row keeps in a result that is too large: the outcome, and the word
-/// of the build's plan, which readers compare with it.
-const KEPT: [&str; 6] = [
+/// Keep the outcome, the build's plan and the resources supplied or missing.
+const KEPT: [&str; 7] = [
     "name",
     "status",
     "flaky",
     "selection",
     "trigger_skip",
     "left_for",
+    "resources",
 ];
 /// What a row keeps beside it while there is room: a restart reserves by these.
 const MEASURED: [&str; 3] = ["jobs", "peak_bytes", "reserved_bytes"];
@@ -128,7 +128,7 @@ pub(crate) fn way_out(r: &Value) -> Option<String> {
             format!("{over} end {id} --reason TEXT")
         }
         "running" => format!("{over} end {id} --reason TEXT"),
-        _ if r["kind"] == "rehearsal" => return None,
+        _ if r["kind"] == "rehearsal" || r["kept_gate"].is_string() => return None,
         "not-run" if r["ready_rebuild"] == true => return None,
         "not-run" => format!("hgl-ai test again {id}"),
         _ if r["replaced"].is_object() => format!("hgl-ai test again {id}"),
@@ -138,6 +138,9 @@ pub(crate) fn way_out(r: &Value) -> Option<String> {
 }
 /// The same, as the end of a refusal.
 fn past(r: &Value) -> String {
+    if r["kept_gate"].is_string() {
+        return format!(": {}", kept::ONCE);
+    }
     let way = match judged(r) && r["kind"] == "release" && r["replaced"].is_null() {
         true => r["id"]
             .as_str()
@@ -164,10 +167,20 @@ async fn get(h: &dyn Hub, id: &str) -> Result<Doc> {
 async fn amend(
     h: &dyn Hub,
     id: &str,
+    change: impl FnMut(&mut Value) -> Result<bool>,
+) -> Result<Doc> {
+    crate::build::check_build_id(id)?;
+    amend_document(h, &key(id), "unknown run", change).await
+}
+
+async fn amend_document(
+    h: &dyn Hub,
+    name: &str,
+    missing: &'static str,
     mut change: impl FnMut(&mut Value) -> Result<bool>,
 ) -> Result<Doc> {
     loop {
-        let mut d = get(h, id).await?;
+        let mut d = h.doc_get(name).await?.context(missing)?;
         if !change(&mut d.value)? {
             return Ok(d);
         }
@@ -273,6 +286,9 @@ impl Tester {
                 "evt.coordinator.decision",
                 "evt.scheduler.tick",
             ])
+            // Findings use their own durable replay record. Keep the serial
+            // service free for gate arrivals and end overrides.
+            .read_only(&["programs"])
             .override_versions(&[2])
             .ways(Self::WAYS)
     }
@@ -280,9 +296,17 @@ impl Tester {
         let id = match m.env.kind.as_str() {
             "evt.coordinator.decision" => "evt.coordinator.decision.v2".into(),
             "req.tester.override" => "override.tester.v2".into(),
-            "evt.builder.built" => {
-                // Failing v2 never falls back to v1, which ignores `notify_parts`.
+            "req.tester.programs" => {
+                ensure!(
+                    m.env.sender == "lander",
+                    "only the lander may ask for programs"
+                );
                 ensure!(matches!(m.env.v, 1 | 2), "unsupported version");
+                format!("req.tester.programs.v{}", m.env.v)
+            }
+            "evt.builder.built" => {
+                // Validate the declared version without falling back to an older reader.
+                ensure!(matches!(m.env.v, 1..=3), "unsupported version");
                 format!("evt.builder.built.v{}", m.env.v)
             }
             kind => format!("{kind}.v1"),
@@ -363,11 +387,77 @@ impl Unit for Tester {
         if let Err(e) = self.check(m) {
             return Reply::refused(self.jobs.told(m, &e));
         }
-        self.jobs
-            .request(ctx.hub.as_ref(), m)
-            .await
-            .unwrap_or_else(|e| Reply::refused(self.jobs.told(m, &e)))
+        let result = if m.env.kind == "req.tester.programs" {
+            let jobs = self.jobs.clone();
+            let hub = ctx.hub.clone();
+            let message = m.clone();
+            self.jobs
+                .track_programs(programs::key(m), move |cancel| async move {
+                    let h = hub.as_ref();
+                    let m = &message;
+                    jobs.diagnose(h, m, cancel, |build, id, cancel, progress| {
+                        jobs.run_programs(h, m, build, id, cancel, progress)
+                    })
+                    .await
+                })
+                .await
+        } else {
+            self.jobs.request(ctx.hub.as_ref(), m).await
+        };
+        result.unwrap_or_else(|e| Reply::refused(self.jobs.told(m, &e)))
     }
+    async fn answer_or_later(
+        &self,
+        ctx: &Ctx,
+        m: &Message,
+        reply: Reply,
+    ) -> hgl_ai_kit::hub::Result<bool> {
+        if m.env.kind == "req.tester.programs" && reply.state == hgl_ai_kit::State::Refused {
+            // During drain a journal write may have been interrupted. Give
+            // the delivery back even if replay itself is waiting on the hub.
+            tokio::select! {
+                biased;
+                _ = self.jobs.quieted() => Ok(false),
+                result = self.answer(ctx,m,reply) => result.map(|()|true),
+            }
+        } else {
+            self.answer(ctx, m, reply).await.map(|()| true)
+        }
+    }
+
+    async fn answer(
+        &self,
+        ctx: &Ctx,
+        m: &Message,
+        mut reply: Reply,
+    ) -> hgl_ai_kit::hub::Result<()> {
+        // A refusal (including a late redelivery) must not settle a
+        // claimed request with an unfinished event pair.
+        if m.env.kind == "req.tester.programs"
+            && reply.state == hgl_ai_kit::State::Refused
+            && self.check(m).is_ok()
+        {
+            let key = programs::key(m);
+            let _lock = self
+                .jobs
+                .queues
+                .get(key.clone())
+                .acquire_owned()
+                .await
+                .expect("open request lock");
+            if let Some(d) = ctx.hub.doc_get(&key).await? {
+                reply = match self.jobs.replay_programs(ctx.hub.as_ref(), m, d).await {
+                    Ok(saved) => saved,
+                    Err(e) => match e.downcast::<HubError>() {
+                        Ok(hub) => return Err(hub),
+                        Err(e) => Reply::refused(self.jobs.told(m, &e)),
+                    },
+                };
+            }
+        }
+        ctx.hub.answer(m, reply.body(&m.env.id)).await
+    }
+
     async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
         if let Err(e) = self.check(m) {
             return WayOutcome::Refused(self.jobs.told(m, &e));
@@ -431,8 +521,10 @@ mod hosts;
 #[cfg(test)]
 mod hosts_tests;
 mod in_force;
+mod kept;
 mod line;
 mod nightly;
+mod programs;
 mod progress;
 mod publish;
 mod ready;
@@ -641,6 +733,8 @@ pub struct Worker {
     rescue: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) lane: Arc<Lane>,
     active: Active,
+    findings: Arc<Mutex<HashMap<String, Cancel>>>,
+    program_slots: Arc<tokio::sync::Semaphore>,
     line: Arc<tokio::sync::watch::Sender<line::Line>>,
     queues: KeyLocks,
     ending: KeyLocks,
@@ -694,6 +788,10 @@ impl Worker {
             generation: 0,
             return_generations: Default::default(),
             rescue: Default::default(),
+            program_slots: Arc::new(tokio::sync::Semaphore::new(
+                lane.cfg.figures.program_slots as usize,
+            )),
+            findings: Default::default(),
             lane: Arc::new(lane),
             active: Default::default(),
             queues: Default::default(),
@@ -836,13 +934,16 @@ impl Worker {
             .dispatch(id);
         }
 
-        if h.host().is_some() {
-            let worker = self.clone();
-            let bus = h.clone();
-            *self.rescue.lock().unwrap() = Some(tokio::spawn(async move {
-                worker.watch_claims(&bus).await;
-            }));
-        }
+        let watcher = self.clone();
+        let bus = h.clone();
+        *self.rescue.lock().unwrap() = Some(tokio::spawn(async move {
+            let peers = async {
+                if bus.host().is_some() {
+                    watcher.watch_claims(&bus).await;
+                }
+            };
+            tokio::join!(peers, watcher.watch_kept(&bus));
+        }));
         // A blocked queue write must not delay unrelated runs or startup.
         for (id, worker) in returns {
             drop(worker.follow_return(h.clone(), id, ReturnCheck::Restore));
@@ -866,12 +967,22 @@ impl Worker {
             return Ok(());
         }
         if pending(&r) {
+            let kept = kept::handed(h, &r).await?;
             let lane = self.lane.clone();
-            let result = tokio::task::spawn_blocking(move || lane.saved_result(&r))
-                .await??
-                .context("tester restarted");
+            let saved = tokio::task::spawn_blocking(move || lane.saved_result(&r)).await?;
+            let result = match saved {
+                Err(e) if kept => Err(e),
+                other => other?.context("tester restarted"),
+            };
             self.finish(h, id, &result).await
         } else {
+            if judged(&r)
+                && r["published"] != true
+                && r["sent_verdict"] != true
+                && kept::handed(h, &r).await?
+            {
+                self.recover_kept(h, &r).await?;
+            }
             self.complete(h, id).await
         }
     }
@@ -976,6 +1087,9 @@ impl Worker {
     /// tester's launch records and scratch before releasing the root.
     pub async fn shutdown(&self) {
         self.stop.send_replace(true);
+        for cancel in self.findings.lock().unwrap().values() {
+            cancel.cancel();
+        }
         *self.serving.lock().unwrap() = None;
         for (cancel, _) in self.active.lock().unwrap().values() {
             cancel.cancel()
@@ -1280,6 +1394,15 @@ impl Worker {
         {
             return Ok(());
         }
+        // A peer's claim transfer fences its writes. Never execute a kept
+        // handoff again if any previous owner could have started it.
+        if d.value["claims"]
+            .as_array()
+            .is_some_and(|claims| claims.iter().any(|c| c["state"] == "running"))
+            && kept::handed(h.as_ref(), &d.value).await?
+        {
+            bail!("tester restarted");
+        }
         // Retire the previous attempt before this one can become running.
         self.retire_return(id)?;
         if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
@@ -1335,7 +1458,8 @@ impl Worker {
             }
         }
         let r = &d.value;
-        let mut turn = self.enter_run(id, crate::lane::landing(r));
+        let repo = r["repo"].as_str().unwrap_or_default();
+        let mut turn = self.enter_run(id, repo, crate::lane::landing(r));
         let follow = admission::follow_gate(self, h.as_ref(), id, r);
         line::beside(
             async {
@@ -1713,9 +1837,12 @@ impl Worker {
         let replaced = match result {
             Ok(s) if matches!(s.status, BuildStatus::Pass | BuildStatus::Fail) => {
                 let from = json!(s.reused.as_ref().map(|reused| &reused.from));
-                let other = match self.placement(h, &r).await? {
-                    Some(_) => self.claim_ready(h, &r).await?,
-                    None => None,
+                let other = if kept::handed(h, &r).await? {
+                    self.kept_error(h, &r, s).await?
+                } else if self.placement(h, &r).await?.is_some() {
+                    self.claim_ready(h, &r).await?
+                } else {
+                    None
                 };
                 match other {
                     None => in_force::why(h, &r, &from).await?,
@@ -2081,8 +2208,20 @@ impl Worker {
     async fn way(&self, h: Bus, m: &Message, ov: &Override) -> Result<Changed> {
         let id = field(&m.body["item"], "id")?;
         let way = ov.way.as_str();
+        if way == "end"
+            && let Some(cancel) = self.findings.lock().unwrap().get(id)
+        {
+            cancel.cancel();
+            return Ok(Changed {
+                after: Some(json!({"id":id,"ended":true})),
+                ..Default::default()
+            });
+        }
         let (d, done, gone) = retry_unreachable(h.as_ref(), id, || async {
             let d = self.named(h.as_ref(), id, way).await?;
+            if way == "fresh" {
+                kept::allow_repeat(h.as_ref(), &d.value).await?;
+            }
             // Its own tester can be back since, and the kit may have no record of it.
             if gone::committed(h.as_ref(), &d.value, &m.env.id, way).await? {
                 return Ok((d, true, false));
@@ -2161,7 +2300,11 @@ impl Worker {
     async fn handle(&self, h: &dyn Hub, m: &Message) -> Result<()> {
         let b = &m.body;
         match m.env.kind.as_str() {
-            "evt.builder.built" if b["status"] == "pass" && b["test"].is_object() => {
+            "evt.builder.built"
+                if b["compile_only"].is_null()
+                    && b["status"] == "pass"
+                    && b["test"].is_object() =>
+            {
                 // Even a peer on another platform must be able to record a
                 // placed Ready if the chosen tester never saw the event.
                 let claims = self.claims(h, b);
@@ -2638,6 +2781,23 @@ mod tests {
         let many = of(RUN_LIMIT / 70);
         assert_eq!(many["steps"][7], json!({"name":"suite-7","status":"pass"}));
         assert_eq!(many["status"], "pass");
+    }
+
+    #[test]
+    fn compact_run_keeps_taken_keys_and_missing_reasons() {
+        let resources = json!([
+            {"name":"support","mode":"plain","status":"taken","key":"1".repeat(64)},
+            {"name":"other","status":"missing","reason":"ambiguous"}
+        ]);
+        let mut run = json!({"status":"pass","steps":[{
+            "name":"suite","status":"pass","resources":resources,
+            "artifacts":["x".repeat(RUN_LIMIT)]
+        }]});
+        assert!(serde_json::to_vec(&run).unwrap().len() > RUN_LIMIT);
+        fit_result(&mut run).unwrap();
+        assert_eq!(run["status"], "pass");
+        assert_eq!(run["steps"][0]["resources"], resources);
+        assert!(run["steps"][0].get("artifacts").is_none());
     }
 
     #[test]

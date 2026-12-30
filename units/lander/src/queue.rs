@@ -365,7 +365,6 @@ fn entries(repo: &str, value: &Value) -> Result<Vec<LandAsk>> {
     );
     let mut prs = BTreeSet::new();
     let mut ids = BTreeSet::new();
-    let mut active = false;
     value["asks"]
         .as_array()
         .context("missing queue entries")?
@@ -384,11 +383,9 @@ fn entries(repo: &str, value: &Value) -> Result<Vec<LandAsk>> {
                     && full_head(&a.head)
                     && hub::is_id(&a.request)
                     && ids.insert(a.request.clone())
-                    && a.revision > 0
-                    && !(active && a.under_way),
+                    && a.revision > 0,
                 "invalid queue entry"
             );
-            active |= a.under_way;
             Ok(a)
         })
         .collect()
@@ -399,8 +396,7 @@ pub(crate) fn in_part<T>(name: &str, read: Result<T>) -> Result<T> {
     read.with_context(|| format!("part `{name}`"))
 }
 
-/// Read a public queue for display. The active ask can sort after another
-/// entry when both arrived in one second.
+/// Read a public queue for display. A train can have several active asks.
 pub fn read_document(repo: &str, value: &Value) -> Result<Vec<LandAsk>> {
     ensure!(
         crate::schema::accepts("doc.lander.queue.v1", value),
@@ -576,6 +572,18 @@ impl Queue {
         }
     }
 
+    pub(crate) fn revise_member(&mut self, id: &str) -> Result<Option<&LandAsk>> {
+        let Some(ask) = self
+            .asks
+            .iter_mut()
+            .find(|a| a.request == id && !a.under_way)
+        else {
+            return Ok(None);
+        };
+        ask.bump()?;
+        Ok(Some(ask))
+    }
+
     pub fn asks(&self) -> &[LandAsk] {
         &self.asks
     }
@@ -636,6 +644,10 @@ impl Queue {
     }
 
     fn check_asks(asks: &[LandAsk], accepted: &BTreeMap<String, Accepted>) -> Result<()> {
+        ensure!(
+            asks.iter().filter(|a| a.under_way).count() <= 1,
+            "multiple active pushes"
+        );
         ensure!(
             asks.iter()
                 .all(|a| accepted.get(&a.request).is_some_and(|r| {

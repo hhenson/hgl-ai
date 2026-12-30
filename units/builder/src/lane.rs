@@ -2,11 +2,13 @@
 //! publication. A tree is taken through its command, never a second clone.
 mod checks;
 pub(crate) mod compare;
+pub(crate) mod compile;
 mod faults;
 mod files;
 pub(crate) mod gates;
 pub(crate) mod pins;
 mod placement;
+pub(crate) mod ready;
 mod releases;
 mod reviewed;
 #[cfg(test)]
@@ -44,8 +46,11 @@ use std::{
     sync::Arc,
 };
 
-/// The Ready reuse policy a stored `ready_key` was written under.
-const READY_POLICY: &str = "ready.v5";
+/// Older Ready passes screened batch tips only at home. A non-full repository
+/// plan already has a separate key and cannot answer a full unit train.
+fn ready_can_answer_full_gate(b: &Value) -> bool {
+    b["unit"] != crate::unit::REPOSITORY || b["full"] == true
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
@@ -135,6 +140,10 @@ impl Drop for Lane {
 #[error("{0}")]
 pub(crate) struct NotOnForge(String);
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct RemovalRefused(String);
+
 /// What became of an opening that was to be removed.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Removal {
@@ -152,16 +161,22 @@ fn task_of(place: &str) -> String {
     parts.join("=")
 }
 
-struct Fence<'a> {
-    lane: &'a Lane,
+#[derive(Default)]
+struct Fences {
+    held: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    released: std::sync::Condvar,
+}
+
+pub(crate) struct Fence {
+    fences: Arc<Fences>,
     task: String,
 }
 
-impl Drop for Fence<'_> {
+impl Drop for Fence {
     fn drop(&mut self) {
-        let mut fenced = self.lane.fenced.lock().unwrap();
+        let mut fenced = self.fences.held.lock().unwrap();
         fenced.remove(&self.task);
-        self.lane.unfenced.notify_all();
+        self.fences.released.notify_all();
     }
 }
 
@@ -185,8 +200,7 @@ pub struct Lane {
     /// has it.
     openings: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     /// The tasks for whose places tree works here now. See [`Lane::fence`].
-    fenced: std::sync::Mutex<std::collections::BTreeSet<String>>,
-    unfenced: std::sync::Condvar,
+    fences: Arc<Fences>,
     /// See [`Lane::free_at`].
     releases: releases::Releases,
     gates: gates::Gates,
@@ -326,6 +340,10 @@ pub(crate) struct InvalidSteps(crate::recipe::RecipeError);
 pub(crate) struct Unsupervised(pub Box<Summary>);
 
 pub struct Prepared {
+    /// Expected evidence from the full planner before compile-only filtering.
+    pub gate_plan: Option<Value>,
+    /// Compile-only plan, with the suites verified inside its archive, if any.
+    pub compile_archived: Option<&'static [&'static str]>,
     pub checked_base: String,
     pub work_key: String,
     pub ready_key: Option<String>,
@@ -497,8 +515,7 @@ impl Lane {
             workspaces: Default::default(),
             taking: Default::default(),
             openings: Default::default(),
-            fenced: Default::default(),
-            unfenced: Default::default(),
+            fences: Default::default(),
             releases: Default::default(),
             gates: Default::default(),
             returned: Default::default(),
@@ -582,17 +599,22 @@ impl Lane {
                 })
             });
         }
+        let mut result = Ok(());
         for user in users {
-            let path = self.shell_marker(&user)?;
-            // Another sweep can have removed the file, and its user made it again.
-            if let Some(held) = crate::lock::FileLock::try_lock_existing(&path)?
-                && held.is_at(&path)
-                && self.free_owned(&user)?
-            {
-                fs::remove_file(path)?;
-            }
+            let reclaim = || -> Result<()> {
+                let path = self.shell_marker(&user)?;
+                // Another sweep can have removed the file, and its user made it again.
+                if let Some(held) = crate::lock::FileLock::try_lock_existing(&path)?
+                    && held.is_at(&path)
+                    && self.free_owned(&user)?
+                {
+                    fs::remove_file(path)?;
+                }
+                Ok(())
+            };
+            result = result.and(reclaim());
         }
-        Ok(())
+        result
     }
     pub fn platform(&self) -> String {
         format!(
@@ -607,32 +629,38 @@ impl Lane {
     }
     pub fn tree(&self, cmd: &str, args: &[&str], input: Option<Value>) -> Result<Value> {
         let (exit, result) = self.tree_command(cmd, args, input)?;
-        if exit != Some(0) && cmd == "remove" {
-            bail!("{}", field(&result, "error")?);
+        if exit == Some(1) && result["code"] == "merge-conflict" {
+            return Err(ready::Refused(format!("tree {cmd}: {}", field(&result, "error")?)).into());
+        }
+        if exit == Some(1) && cmd == "remove" {
+            return Err(RemovalRefused(field(&result, "error")?.into()).into());
         }
         ensure!(exit == Some(0), "tree {cmd}: {}", field(&result, "error")?);
         Ok(result)
     }
     /// Tree's list, without the sizes: their walk of every checkout takes minutes on a host
     /// with many, and nothing here reads them (hgl-ai#6569).
-    fn listed(&self) -> Result<Value> {
+    pub(crate) fn listed(&self) -> Result<Value> {
         self.tree("list", &[NO_SIZE], None)
     }
     /// Keep every other make, copy and removal of this process off the task of `place` until
     /// this goes. Those of other tasks go on.
-    fn fence(&self, place: &str) -> Fence<'_> {
+    pub(crate) fn fence(&self, place: &str) -> Fence {
         let task = task_of(place);
-        let mut fenced = self.fenced.lock().unwrap();
+        let mut fenced = self.fences.held.lock().unwrap();
         while !fenced.insert(task.clone()) {
-            fenced = self.unfenced.wait(fenced).unwrap();
+            fenced = self.fences.released.wait(fenced).unwrap();
         }
-        Fence { lane: self, task }
+        Fence {
+            fences: self.fences.clone(),
+            task,
+        }
     }
 
     /// Whether [`Self::fence`] would wait.
     #[cfg(test)]
     pub(crate) fn is_fenced(&self, place: &str) -> bool {
-        self.fenced.lock().unwrap().contains(&task_of(place))
+        self.fences.held.lock().unwrap().contains(&task_of(place))
     }
 
     /// Remove `place` in the opening `opening`, at the end known by `id`. Tree judges both
@@ -787,7 +815,15 @@ impl Lane {
         )?;
         // On replay another user may have taken the tree already.
         // Our build owes no further release in that case.
-        if exit != Some(1) || result["code"] != "in-use" {
+        if exit == Some(1) && result["code"] == "in-use" {
+            // Without that user named, such as while another command has the place's lock,
+            // our claim can still stand.
+            if !other_user(&result["holder"], &owner) {
+                tracing::warn!(%id, %key, "tree names no other user: the release stays pending");
+                cleanup.map_err(|e| anyhow::anyhow!("cleaning workspace: {e:?}"))?;
+                return Ok(Outcome::Kept);
+            }
+        } else {
             if exit != Some(0) {
                 bail!("{}", field(&result, "error")?);
             }
@@ -1107,8 +1143,12 @@ impl Lane {
                     &expected,
                     of_life(json!({"task":task,"user":user,"purpose":"test","at":head})),
                 )?
-            } else if purpose != "ready"
-                && let Some(base) = record["base"].as_str()
+            } else if let Some(base) = record[if purpose == "ready" {
+                "ready_main"
+            } else {
+                "base"
+            }]
+            .as_str()
             {
                 crate::check_head(base)?;
                 base_sha = Some(base.to_owned());
@@ -1214,7 +1254,12 @@ impl Lane {
     // (hgl-ai#2688), from answering a gate. The base pins a reviewed plan.
     // `checks`: see `checks_choice`.
     pub(crate) fn ready_key(&self, b: &Value, base: &str, checks: &Value) -> Option<String> {
-        let mut input = json!([READY_POLICY, self.ready_input(b, base, checks)?]);
+        let policy = if b["repo"] != crate::unit::HOME && ready_can_answer_full_gate(b) {
+            "ready.v6"
+        } else {
+            "ready.v5"
+        };
+        let mut input = json!([policy, self.ready_input(b, base, checks)?]);
         // A pass from before hgl-ai#3595 has no plan of the tests, and `full` decides it.
         if b["unit"] == crate::unit::REPOSITORY {
             let full = b["full"] == true;
@@ -1277,15 +1322,20 @@ impl Lane {
         .map_err(anyhow::Error::msg)
     }
 
-    fn read_recipe(&self, ws: &Workspace, unit: &str, rev: &str) -> Result<Recipe> {
+    fn read_recipe(&self, ws: &Workspace, unit: &str, compiling: bool) -> Result<Recipe> {
         let text = self.git(
             &ws.src,
             &[
                 "show",
-                &format!("{rev}:{}", crate::unit::path(unit, "recipe.toml")),
+                &format!("HEAD:{}", crate::unit::path(unit, "recipe.toml")),
             ],
         )?;
-        let recipe = Recipe::parse(&text).map_err(crate::recipe::RecipeError::told)?;
+        let recipe = if compiling {
+            Recipe::compile_candidate(&text)
+        } else {
+            Recipe::parse(&text)
+        }
+        .map_err(crate::recipe::RecipeError::told)?;
         ensure!(
             recipe.unit.as_deref() == Some(unit),
             "recipe names another unit"
@@ -1322,7 +1372,14 @@ impl Lane {
         let (mut ws, tree_key, slot, slot_reason) = if reader {
             self.read_gate(record)?
         } else {
-            self.take_slot(record, cancel)?
+            match self.take_slot(record, cancel) {
+                Err(e) if e.is::<ready::Refused>() && purpose == "ready" => {
+                    return Err(self
+                        .conflict(record, field(record, "ready_main")?, cancel)?
+                        .into());
+                }
+                taken => taken?,
+            }
         };
         let mut meta = Meta {
             slot: Some(slot),
@@ -1331,10 +1388,11 @@ impl Lane {
             id: id.into(),
             repo: repo.into(),
             head: Some(head.into()),
-            base: record["base"]
-                .as_str()
-                .filter(|_| purpose != "ready")
-                .map(String::from),
+            base: if purpose == "ready" {
+                ws.base_sha.clone()
+            } else {
+                record["base"].as_str().map(String::from)
+            },
             base_sha: ws.base_sha.clone(),
             host: self.cfg.host.clone(),
             issue: b["issue"].as_u64().filter(|&i| i > 0),
@@ -1399,11 +1457,12 @@ impl Lane {
         } else {
             None
         };
+        let compiling = b["compile_only"].is_object();
         let (landed, candidate) = match &reviewed {
             Some(plan) => (plan.recipe.clone(), plan.recipe.clone()),
             None => (
                 self.landed_recipe(&ws.src, repo, unit, main, false)?,
-                self.read_recipe(&ws, unit, "HEAD")?,
+                self.read_recipe(&ws, unit, compiling)?,
             ),
         };
         ensure!(candidate.repo == repo, "wrong candidate recipe repository");
@@ -1413,11 +1472,11 @@ impl Lane {
             self.keeps_stamp(&ws.src, unit, [&candidate, &landed])?;
         }
         let omissions = candidate.left_out.clone();
-        // Ready prepares the merge base of its head and `main` as its comparison base,
+        // A head-only Ready prepares the merge base as its comparison base,
         // independent of whether whole-repository path selection later succeeds (a failed
         // diff drops `compared` and runs all steps, which must still receive the resolved
         // base so strict guards run). Record it in `base`, leaving `base_sha` absent
-        // because Ready does not merge onto `main` (hgl-ai#5687).
+        // because this checkout is the original head (hgl-ai#5687).
         if purpose == "ready"
             && ws.base_sha.is_none()
             && let Some(base) = self.merge_base(&ws, main)?
@@ -1425,7 +1484,8 @@ impl Lane {
             ws.base_sha = Some(base.clone());
             meta.base = Some(base);
         }
-        let whole = whole::planned(unit, purpose)
+        let kept_full = compile::kept_full(b);
+        let whole = ((!compiling || kept_full) && whole::planned(unit, purpose))
             .then(|| {
                 self.plan_whole(
                     &ws,
@@ -1440,7 +1500,8 @@ impl Lane {
         let mut recipe = if matches!(purpose, "iterate" | "custom") {
             candidate
         } else {
-            // Before its revision is taken, which then names the recipe that runs.
+            // Both gate and Ready take only matching dependency revisions
+            // from the checkout before computing the recipe revision.
             let mut recipe = landed.clone();
             pins::take(&mut recipe, &pins);
             recipe
@@ -1488,6 +1549,33 @@ impl Lane {
             .filter(|s| omitted(&decisions, s, platform, Some(&self.arch)))
             .map(|s| s.name.clone())
             .collect();
+        let gate_plan = kept_full.then(|| {
+            compile::evidence(
+                &recipe,
+                whole.as_ref(),
+                judge.is_some(),
+                b,
+                &tree,
+                recipe_rev,
+            )
+        });
+        let mut compile_archived = None;
+        if compiling {
+            compile::select_for(&mut recipe, b, platform, whole.as_ref())?;
+            compile_archived = Some(compile::pin_packers(
+                self,
+                &ws.src,
+                package,
+                &mut recipe,
+                platform,
+                whole.as_ref(),
+                b,
+            )?);
+            ensure!(
+                recipe.steps.iter().all(|s| !left_out.contains(&s.name)),
+                "compile step omitted"
+            );
+        }
         let without = record["without"].as_str();
         let custom = purpose == "custom";
         for step in &mut recipe.steps {
@@ -1511,6 +1599,9 @@ impl Lane {
             "checks":judge.as_ref().map(|j| &j.identity),
             "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
         // checks change judges the merge chain, even a member undone at the tip.
+        if compiling {
+            inputs["compile_only"] = json!({"planner":if kept_full {4} else {3},"base_sha":meta.base_sha,"quick_steps":b["compile_only"]["quick_steps"]});
+        }
         if train {
             inputs["train"] = json!({"base":main, "tip":head});
         }
@@ -1522,7 +1613,10 @@ impl Lane {
         }
         // A marked step's result follows its exact comparison inputs, never
         // the tree alone. The driver decides the skip from the same options.
-        let planning = compare::planning(b, purpose)?;
+        let mut planning = compare::planning(b, purpose)?;
+        if kept_full {
+            planning.compile_only = false;
+        }
         if let Some(base) = driver::checks_proof_base(&recipe, &ws, &planning, meta.builder_job)
             .map_err(anyhow::Error::msg)?
         {
@@ -1563,9 +1657,24 @@ impl Lane {
             // it had no effect on step selection. Artifact reuse uses the work key above.
             whole.bind_proof(&mut inputs, meta.base_sha.as_deref(), id);
         }
+        // The original producer must itself be a gate for this task and tip.
+        // Outside HOME there is no local target check, so use the batch marker
+        // to isolate admission without changing the artifact work key.
+        if purpose == "gate"
+            && b["full"] == true
+            && !compiling
+            && (train || (repo != crate::unit::HOME && self.batch_tip(&ws.src, head)?))
+        {
+            inputs["train_gate"] = json!({
+                "base":main, "tip":head, "checkout":sha,
+                "pr":meta.issue, "issue":task_issue(record),
+                "requester":b["requester"]
+            });
+        }
+        let screen_batch = repo == crate::unit::HOME || ready_can_answer_full_gate(b);
         let ready_key = if purpose == "ready"
             && !left_for_train
-            && (repo != crate::unit::HOME || !self.batch_tip(&ws.src, head)?)
+            && (!screen_batch || !self.batch_tip(&ws.src, head)?)
             && compare::ready_reusable(&recipe, &ws)
             && whole.as_ref().is_none_or(|w| w.compared.is_some())
             && self
@@ -1606,9 +1715,16 @@ impl Lane {
             env.push(("HGL_AI_ARTIFACTS".into(), path));
         }
         let mut known = None;
-        if let Some(judge) = judge {
+        if let Some(judge) = judge.filter(|_| {
+            !compiling
+                || generated_checks("gate").any(|c| compile::requested(b, &format!("checks-{c}")))
+        }) {
             env.push((driver::known::CHECKS_ENV.into(), judge.path.clone()));
-            add_checks(&mut recipe, purpose, main)?;
+            if compiling {
+                compile::add_quick_checks(&mut recipe, b, main)?;
+            } else {
+                add_checks(&mut recipe, purpose, main)?;
+            }
             known = self.known_main(&ws, main, &tree, judge)?.map(Arc::new);
         }
         let mut only = planning.only.clone();
@@ -1673,6 +1789,8 @@ impl Lane {
             ..planning
         };
         Ok(Prepared {
+            gate_plan,
+            compile_archived,
             checked_base: main.to_owned(),
             work_key,
             ready_key,
@@ -1998,9 +2116,79 @@ pub(crate) fn cxx_active(
         && only.is_none()
 }
 
+/// Whether tree's `holder` is a valid user other than the build `owner`
+/// (cmd.tree.free.v1). Tree's `error` is for a person and proves nothing.
+fn other_user(holder: &Value, owner: &str) -> bool {
+    let id = |kind: &str| holder[kind].as_str().unwrap_or_default();
+    let only = |parts: &[&str]| {
+        ["seat", "turn", "build", "run"]
+            .iter()
+            .all(|part| parts.contains(part) || holder.get(*part).is_none())
+    };
+    let is_build = |id| crate::build::check_build_id(id).is_ok();
+    match holder["kind"].as_str() {
+        Some("build") => only(&["build"]) && is_build(id("build")) && id("build") != owner,
+        // A test run's id has the form of a build's.
+        Some("run") => only(&["run"]) && is_build(id("run")),
+        Some("turn") => {
+            only(&["seat", "turn"])
+                && is_turn_id(id("turn"))
+                && serde_json::from_value::<hgl_ai_kit::hub::Seat>(holder["seat"].clone()).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// `YYYYMMDDTHHMMSSZ-` and 1 to 143 letters, digits, `_` or `-`.
+fn is_turn_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    (18..=160).contains(&b.len())
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 => *c == b'T',
+            15 => *c == b'Z',
+            16 => *c == b'-',
+            0..=14 => c.is_ascii_digit(),
+            _ => c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'),
+        })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::cxx_active;
+    use super::{cxx_active, other_user};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn only_a_valid_other_holder_proves_that_a_build_has_no_tree() {
+        const OWNER: &str = "20261219-090500-ab12cd";
+        const OTHER: &str = "20261219-085000-4c2a19";
+        const TURN: &str = "20261219T090000Z-host-a-impl-demo-12-1-1";
+        let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+        for holder in [
+            json!({"kind":"build","build":OTHER}),
+            json!({"kind":"run","run":OTHER}),
+            json!({"kind":"turn","seat":seat,"turn":TURN}),
+        ] {
+            assert!(other_user(&holder, OWNER), "{holder}");
+        }
+        for holder in [
+            Value::Null,
+            json!("build"),
+            json!({}),
+            json!({"kind":"build"}),
+            json!({"kind":"build","build":OWNER}),
+            json!({"kind":"build","build":"x"}),
+            json!({"kind":"build","build":OTHER,"run":OTHER}),
+            json!({"kind":"build","build":OTHER,"run":null}),
+            json!({"kind":"run","build":OTHER}),
+            json!({"kind":"turn","turn":TURN}),
+            json!({"kind":"turn","seat":{"kind":"worker"},"turn":TURN}),
+            json!({"kind":"turn","seat":seat,"turn":OTHER}),
+            json!({"kind":"turn","seat":seat,"turn":"20261219T090000Z-"}),
+            json!({"kind":"person","build":OTHER}),
+        ] {
+            assert!(!other_user(&holder, OWNER), "{holder}");
+        }
+    }
 
     #[test]
     fn only_unmodified_active_recipe_builds_can_publish_cxx_candidates() {

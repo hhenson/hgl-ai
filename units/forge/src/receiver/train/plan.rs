@@ -3,6 +3,7 @@
 //! can select only one trigger for the whole repository on a given tip.
 use super::{Pass, Train, scope::Source, work::Kind};
 use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::kept_gate::{trigger_selected, trigger_skip};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -16,7 +17,7 @@ const BUILD: &str = "file.builder.recipe.v2";
 const TESTS: &str = "file.tester.tests.v2";
 const REPOSITORY: &str = "repository";
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Recipe {
     repo: String,
     unit: Option<String>,
@@ -24,13 +25,13 @@ struct Recipe {
     release: Option<Release>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Release {
     paths: Vec<String>,
     steps: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Step {
     name: String,
     run: Value,
@@ -59,25 +60,11 @@ impl Step {
     }
 
     fn selected(&self, trigger: &str) -> bool {
-        self.on
-            .as_ref()
-            .is_none_or(|on| on.iter().any(|s| s == trigger))
+        trigger_selected(self.on.as_deref(), trigger)
     }
 
     fn skip(&self, trigger: &str) -> Option<&'static str> {
-        if self.selected(trigger) || (trigger == "pull-request" && self.selected("train")) {
-            return None;
-        }
-        let on = self.on.as_ref()?;
-        Some(if on.iter().all(|s| s == "main") {
-            "main-only"
-        } else if on.iter().all(|s| s == "release") {
-            "release-only"
-        } else if on.iter().all(|s| s == "main" || s == "release") {
-            "main-release-only"
-        } else {
-            "trigger-mismatch"
-        })
+        trigger_skip(self.on.as_deref(), trigger)
     }
 }
 
@@ -153,15 +140,95 @@ pub(super) struct Root {
     stacked: bool,
 }
 
+pub(super) enum ReleaseGate<'a> {
+    None,
+    Ordinary,
+    Cut(Vec<&'a str>),
+}
+
+fn validate_repository(repo: &str, build: &Recipe, tests: &Recipe, candidate: &str) -> Result<()> {
+    let candidate = Recipe::parse(candidate, BUILD)?;
+    ensure!(
+        candidate.repo == repo && candidate.unit.as_deref() == Some(REPOSITORY),
+        "wrong candidate recipe owner"
+    );
+    let names: BTreeSet<_> = tests.step.iter().map(|s| &s.name).collect();
+    ensure!(
+        [build, &candidate]
+            .iter()
+            .all(|r| r.step.iter().all(|s| !names.contains(&s.name))),
+        "repository build and test steps share a name"
+    );
+    Ok(())
+}
+
 impl Root {
     pub(super) fn read(src: &impl Source, train: &Train, gate: &[Pass]) -> Result<Self> {
-        let mut root = Self::default();
         if gate.iter().any(|p| p.unit == REPOSITORY) {
             let text = src.file(&train.tip, "tests.toml")?;
-            root.tests = Some((Recipe::parse(&text, TESTS)?, revision(&text)));
-            root.stacked = train.members.len() > 1;
+            return Self::repository(&text, train.members.len() > 1);
         }
-        Ok(root)
+        Ok(Self::default())
+    }
+
+    pub(super) fn repository(text: &str, stacked: bool) -> Result<Self> {
+        Ok(Self {
+            tests: Some((Recipe::parse(text, TESTS)?, revision(text))),
+            nightly: None,
+            stacked,
+        })
+    }
+
+    // Repository-only landings normally rely on the persisted plan. A
+    // kept gate needs the same independent reconstruction as a unit train.
+    pub(super) fn full_repository(
+        &self,
+        repo: &str,
+        text: &str,
+        candidate: &str,
+        judged: bool,
+    ) -> Result<Plans> {
+        let (tests, test_rev) = self.tests.as_ref().context("missing repository tests")?;
+        let build = Recipe::parse(text, BUILD)?;
+        validate_repository(repo, &build, tests, candidate)?;
+        ensure!(
+            [&build, tests]
+                .iter()
+                .all(|r| r.repo == repo && r.unit.as_deref() == Some(REPOSITORY)),
+            "wrong gate recipe owner"
+        );
+        let unit = Unit {
+            build,
+            tests: tests.clone(),
+            test_rev: *test_rev,
+            nightly: self.nightly.context("missing release comparison")?,
+            judged,
+        };
+        Ok(Plans(BTreeMap::from([(REPOSITORY.into(), unit)])))
+    }
+
+    // No release rule, an ordinary change under a release rule, or a
+    // release cut with the steps required on this platform.
+    pub(super) fn release_for(&self, platform: &str) -> Result<ReleaseGate<'_>> {
+        let Some((recipe, _)) = &self.tests else {
+            anyhow::bail!("missing merged tests.toml");
+        };
+        let Some(rule) = &recipe.release else {
+            return Ok(ReleaseGate::None);
+        };
+        if !self.nightly.context("missing release comparison")? {
+            return Ok(ReleaseGate::Ordinary);
+        }
+        let (os, arch) = platform.split_once('-').context("invalid gate platform")?;
+        let cpu = if arch == "arm64" { "aarch64" } else { arch };
+        let names: Vec<_> = recipe
+            .step
+            .iter()
+            .filter(|s| rule.steps.contains(&s.name) && s.here(os, cpu))
+            .map(|s| s.name.as_str())
+            .collect();
+        ensure!(!names.is_empty(), "no release step on this platform");
+        Ok(ReleaseGate::Cut(names))
     }
 
     /// Consume each branch and each first-parent diff before discarding
@@ -234,18 +301,7 @@ impl Plans {
             };
             let build = Recipe::parse(&build, BUILD)?;
             if whole {
-                let candidate = Recipe::parse(&src.file(&train.tip, "recipe.toml")?, BUILD)?;
-                ensure!(
-                    candidate.repo == repo && candidate.unit.as_deref() == Some(unit),
-                    "wrong candidate recipe owner"
-                );
-                let names: BTreeSet<_> = tests.step.iter().map(|s| &s.name).collect();
-                ensure!(
-                    [&build, &candidate]
-                        .iter()
-                        .all(|r| r.step.iter().all(|s| !names.contains(&s.name))),
-                    "repository build and test steps share a name"
-                );
+                validate_repository(repo, &build, &tests, &src.file(&train.tip, "recipe.toml")?)?;
             }
             for (recipe, optional_unit) in [(&build, false), (&tests, !whole && !reviewed)] {
                 ensure!(
@@ -283,6 +339,19 @@ impl Plans {
         Ok(Self(plans))
     }
 
+    pub(super) fn check_kept_build(
+        &self,
+        pass: &Pass,
+        build: &Value,
+        maker: &Value,
+        base: &str,
+    ) -> Result<()> {
+        self.0
+            .get(&pass.unit)
+            .context("missing unit plan")?
+            .check_with_pack(pass, Kind::Build, build, base, Some(maker))
+    }
+
     pub(super) fn check(&self, pass: &Pass, kind: Kind, doc: &Value, base: &str) -> Result<()> {
         self.0
             .get(&pass.unit)
@@ -302,6 +371,18 @@ type Rows<'a> = BTreeMap<&'a str, Expected>;
 
 impl Unit {
     fn check(&self, pass: &Pass, kind: Kind, doc: &Value, base: &str) -> Result<()> {
+        let maker = doc.get("reused").is_none().then_some(doc);
+        self.check_with_pack(pass, kind, doc, base, maker)
+    }
+
+    fn check_with_pack(
+        &self,
+        pass: &Pass,
+        kind: Kind,
+        doc: &Value,
+        base: &str,
+        maker: Option<&Value>,
+    ) -> Result<()> {
         let (os, arch) = pass
             .platform
             .split_once('-')
@@ -342,7 +423,34 @@ impl Unit {
                 "no release step on this platform"
             );
         }
-        if whole {
+        let kept = kind == Kind::Build && doc.get("compile_only").is_some();
+        if kept {
+            ensure!(
+                whole || doc.get("compared").is_none(),
+                "unexpected repository plan"
+            );
+            // A producer behind reuse may supply the pack without having
+            // its own run. Check its build rows below in either case.
+            if let Some(gate) = doc.get("gate") {
+                let scope = &gate["request"]["body"];
+                compare(&tests, &scope["plan"], true)?;
+                let expected = self
+                    .tests
+                    .step
+                    .iter()
+                    .filter(|s| tests.contains_key(s.name.as_str()))
+                    .map(|s| s.name.as_str());
+                let actual = scope["plan"]
+                    .as_array()
+                    .context("missing gate plan")?
+                    .iter()
+                    .filter_map(|s| s["name"].as_str());
+                ensure!(
+                    scope["test_rev"] == self.test_rev && expected.eq(actual),
+                    "wrong admitted test recipe or order"
+                );
+            }
+        } else if whole {
             compare(&tests, &doc["test_plan"], true)?;
         } else {
             ensure!(
@@ -400,8 +508,11 @@ impl Unit {
         ensure!(builds.len() > offset, "empty gate build");
         builds.entry("pack").or_insert(Run);
         compare(&builds, &doc["steps"], false)?;
-        if doc.get("reused").is_none() {
-            let pack = doc["steps"]
+        if kept {
+            quick_steps(&builds, &doc["compile_only"])?;
+        }
+        if let Some(maker) = maker {
+            let pack = maker["steps"]
                 .as_array()
                 .and_then(|steps| steps.iter().find(|s| s["name"] == "pack"))
                 .context("missing packing result")?;
@@ -415,6 +526,23 @@ impl Unit {
         }
         Ok(())
     }
+}
+
+fn quick_steps(builds: &Rows<'_>, options: &Value) -> Result<()> {
+    let mut extras: BTreeSet<_> = builds
+        .iter()
+        .filter_map(|(&name, expected)| {
+            (!matches!(name, "compile" | "pack") && !matches!(expected, Skip(_))).then_some(name)
+        })
+        .collect();
+    for name in options["quick_steps"].as_array().into_iter().flatten() {
+        ensure!(
+            extras.remove(name.as_str().context("invalid quick step")?),
+            "invalid quick step"
+        );
+    }
+    ensure!(extras.is_empty(), "missing quick step");
+    Ok(())
 }
 
 fn compare(expected: &Rows<'_>, rows: &Value, plan: bool) -> Result<()> {

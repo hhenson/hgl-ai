@@ -22,6 +22,8 @@ pub struct Rules {
     #[serde(default)]
     pub stall_limits: StallLimitsRaw,
     #[serde(default)]
+    pub lander: LanderRules,
+    #[serde(default)]
     pub fleet: FleetRules,
     #[serde(default)]
     pub dispatch_hold: Holds,
@@ -69,6 +71,7 @@ impl Rules {
             "restart_hold",
             "reboot_pending",
             "not_run_wait",
+            "reader_stopped",
             "forge_aside",
             "handover",
             "unbound_work",
@@ -111,6 +114,7 @@ impl Rules {
             restart_hold: dur(&s.restart_hold),
             reboot_pending: dur(&s.reboot_pending),
             not_run_wait: dur(&s.not_run_wait),
+            reader_stopped: dur(&s.reader_stopped),
             forge_aside: dur(&s.forge_aside),
             handover: dur(&s.handover),
             unbound_work: dur(&s.unbound_work),
@@ -138,6 +142,20 @@ impl Rules {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct LanderRules {
+    #[serde(default)]
+    pub review_wait: BTreeMap<String, u64>,
+}
+
+impl LanderRules {
+    pub fn review_wait(&self, repo: &str) -> Option<TimeDelta> {
+        let minutes = *self.review_wait.get(repo)?;
+        let minutes = i64::try_from(minutes).unwrap_or(i64::MAX);
+        Some(TimeDelta::try_minutes(minutes).unwrap_or(TimeDelta::MAX))
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct StallLimitsRaw {
     pub stale_bridge: Option<String>,
     pub stuck_bridge: Option<String>,
@@ -159,6 +177,7 @@ pub struct StallLimitsRaw {
     pub restart_hold: Option<String>,
     pub reboot_pending: Option<String>,
     pub not_run_wait: Option<String>,
+    pub reader_stopped: Option<String>,
     pub forge_aside: Option<String>,
     pub handover: Option<String>,
     pub unbound_work: Option<String>,
@@ -189,6 +208,7 @@ pub struct Limits {
     pub restart_hold: Option<TimeDelta>,
     pub reboot_pending: Option<TimeDelta>,
     pub not_run_wait: Option<TimeDelta>,
+    pub reader_stopped: Option<TimeDelta>,
     pub forge_aside: Option<TimeDelta>,
     pub handover: Option<TimeDelta>,
     pub unbound_work: Option<TimeDelta>,

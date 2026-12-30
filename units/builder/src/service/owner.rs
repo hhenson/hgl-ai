@@ -311,9 +311,16 @@ impl Worker {
         }
         // Only the job itself takes its record. Another write to it here would make the
         // job's next one fail.
-        let d = self.claim_record(h, d).await?;
+        let mut d = self.claim_record(h, d).await?;
         if !queued(&d) {
             return Ok(None);
+        }
+        // A peer can assign a kept compile after resolving the trigger.
+        // Only this host knows its executor.
+        if d.value["moved"].is_array()
+            && crate::lane::compile::kept_repository(asked_body(&d.value["asked"]))
+        {
+            d.value["executor"] = self.lane.exec.kind().into();
         }
         let end_asked = self.end_asked(h, id).await?;
         Ok(Some((d, end_asked)))
@@ -330,9 +337,11 @@ impl Worker {
             let id = field(r, "id")?;
             // The same request may come here meanwhile. The job that starts first takes
             // the record.
-            if r["host"] == self.lane.cfg.host
-                && r["status"] == "queued"
-                && !accepted::is_unplaced(r)
+            if r["compile_return"] == self.lane.cfg.host
+                && self.accept_compile_return(h.as_ref(), doc).await?
+                || r["host"] == self.lane.cfg.host
+                    && r["status"] == "queued"
+                    && !accepted::is_unplaced(r)
             {
                 self.dispatch(h.clone(), id.into());
             }
@@ -412,20 +421,42 @@ impl Worker {
                 .releasing("shells")
                 .await
                 .context("shell cleanup busy")?;
-            self.blocking(writing, move || -> Result<()> {
-                let shells = lane.reclaim_shells(main.as_deref());
-                // A command of no kept checkout must end too.
-                if all {
-                    let ended = lane.exec.settle(None);
-                    lane.look_new();
-                    ended.map_err(|e| anyhow::anyhow!("a command may still run: {e:?}"))?;
-                }
-                shells
-            })
-            .await?
+            Ok(self
+                .blocking(writing, move || {
+                    let shells = lane.reclaim_shells(main.as_deref());
+                    let commands = if all {
+                        let ended = lane.exec.sweep_commands();
+                        lane.look_new();
+                        ended.err().map(|error| format!("{error:?}"))
+                    } else {
+                        None
+                    };
+                    [None, shells.err().map(|error| error.to_string()), commands]
+                })
+                .await?)
         });
-        if let Err(error) = rest.await {
-            tracing::warn!(%error, "cannot free all that ended");
+        let observed = match rest.await {
+            Ok(warnings) => warnings.map(Some),
+            // A failed attempt did not tell us whether the shell or command errors cleared.
+            Err(error) => [Some(Some(error.to_string())), None, None],
+        };
+        let mut previous = self.cleanup_warnings.lock().unwrap();
+        for (index, (activity, error)) in ["cleanup", "shells", "commands"]
+            .into_iter()
+            .zip(observed)
+            .enumerate()
+        {
+            let Some(error) = error else {
+                continue;
+            };
+            if !all || previous[index] != error {
+                if let Some(error) = &error {
+                    tracing::warn!(activity, %error, "cannot free all that ended");
+                }
+                if all {
+                    previous[index] = error;
+                }
+            }
         }
     }
 
@@ -746,10 +777,19 @@ impl Worker {
                     worker.look_at_landings(h.as_ref()).await;
                 }
             };
+            let landings = async {
+                loop {
+                    worker.landing_saved.notified().await;
+                    worker.remove_saved(h.as_ref()).await;
+                }
+            };
             let kept = async {
                 loop {
                     worker.kept_pause(h.as_ref()).await;
                     worker.free_kept(h.as_ref(), None).await;
+                    // A missed decision need not cause any queue or artifact write here.
+                    // Search even if the opening itself appeared after the first look.
+                    worker.looked("task ends", worker.discover_ends(h.as_ref()).await);
                 }
             };
             let waits = async {
@@ -760,12 +800,14 @@ impl Worker {
             tokio::select! {
                 result = fence => result,
                 result = joins => result,
+                () = landings => unreachable!("the owner follows new landings for ever"),
                 result = worker.follow_beside(&h, beside) => result,
                 () = waits => unreachable!("the waits are read for ever"),
                 () = worker.look_at_claims(&h) => unreachable!("the claims are looked at for ever"),
                 () = worker.watch_claims(&h) => unreachable!("their ages are watched for ever"),
                 () = kept => unreachable!("the kept checkouts are retried for ever"),
                 () = worker.tell_faults(h.as_ref()) => unreachable!("faults are told for ever"),
+                () = worker.follow_packs(h.as_ref())=>unreachable!("reservations are checked for ever"),
                 () = worker.follow_kept() => unreachable!("the kept commands are followed for ever"),
                 () = worker.beats(h.as_ref()) => unreachable!("the beats go on for ever"),
                 () = worker.follow_absent(&h) => unreachable!("the others are watched for ever"),

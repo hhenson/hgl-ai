@@ -741,6 +741,15 @@ async fn an_entry_for_another_task_is_a_conflict_not_our_place() {
     }
 }
 
+async fn legacy_alert(p: &Player) {
+    revise(p, "coordinator", "doc.coordinator.pool", |d| {
+        let routing = &mut d["row"]["routing"];
+        let order = routing.as_object_mut().unwrap().remove("alert").unwrap();
+        routing["review"] = order;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_request_the_lander_refuses_at_once_goes_to_the_controller() {
     let (mut p, unit, ctx, m) = issue_12().await;
@@ -755,8 +764,13 @@ async fn a_request_the_lander_refuses_at_once_goes_to_the_controller() {
     assert_eq!((asked(&p).len(), said.len()), (1, 1));
     let why = said[0].body["reason"].as_str().unwrap();
     assert!(why.contains("settle the push first"), "{why}");
+    legacy_alert(&p).await;
     give(&ctx, &m).await;
     assert_eq!((asked(&p).len(), decisions(&p, "escalate").len()), (1, 1));
+    assert_eq!(
+        standing(&ctx).await["routing"]["alert"]["id"],
+        said[0].env.id
+    );
     assert!(answering.findings().is_empty());
     keeps_contracts(&mut p, &unit);
 }
@@ -797,7 +811,13 @@ async fn a_broken_chain_of_turns_goes_to_the_controller_not_to_a_reviewer() {
     let mut no = re(&p, stands(42, MAIN, "missing"));
     no.body["review"] = json!({"breaks_at":NEXT});
     give(&ctx, &no).await;
-    give(&ctx, &changed(43)).await;
+    let first = decisions(&p, "escalate").pop().unwrap();
+    for event in [&changed(43), &no] {
+        give(&ctx, event).await;
+        let row = standing(&ctx).await;
+        assert_eq!(row["routing"]["review"]["id"], first.env.id);
+        assert!(row["routing"]["alert"].is_null());
+    }
     let said = decisions(&p, "escalate");
     assert_eq!((asks(&p).len(), said.len()), (1, 1));
     assert!(said[0].body["reason"].as_str().unwrap().contains(NEXT));
@@ -1092,6 +1112,183 @@ async fn a_move_of_main_alone_needs_no_new_ask_or_review() {
         assert_eq!(standing(&ctx).await["routing"]["land"]["state"], "Queued");
     }
     keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn an_operator_can_repeat_a_cleared_review_after_the_lander_disagrees() {
+    use super::{ask_again, report::seated};
+    use crate::step::{over, refusal, set_aside};
+
+    let (mut p, unit, ctx, answering) = queued(|_| ()).await;
+    let first = asks(&p).pop().unwrap();
+    seated(&p, &first).await;
+    assert!(standing(&ctx).await["routing"]["review"].is_null());
+
+    let take = async |m: &Message| ask_again::take(&lands(), &ctx, m).await;
+    let unrelated = ask_again::step("unrelated-missing-order", |_| ());
+    assert!(refusal(take(&unrelated).await).contains("no review request stands"));
+
+    let failed = legacy_rejection(&p, &ctx, "fails").await;
+    assert!(decisions(&p, "escalate").iter().any(|m| {
+        m.body["reason"]
+            .as_str()
+            .is_some_and(|why| why.contains("but the review holds here"))
+    }));
+    let busy = ask_again::step("reviewer-still-busy", |_| ());
+    assert!(refusal(take(&busy).await).contains(&first.env.id));
+    over(&p, &first).await;
+    let mut unjudged = re(&p, stands(failed.place.seq + 1, MAIN, "missing"));
+    unjudged.body["lines"][0]["status"] = json!("missing");
+    give(&ctx, &unjudged).await;
+
+    let wrong = ask_again::step("wrong-head", |b| b["item"]["head"] = json!(NEXT));
+    assert!(refusal(take(&wrong).await).contains(HEAD));
+    let first_decision = decisions(&p, "review").pop().unwrap();
+    p.hub.remove(&first.place);
+    p.hub.remove(&first_decision.place);
+    let ask = ask_again::step("fresh-review", |_| ());
+    for _ in 0..2 {
+        assert!(set_aside(take(&ask).await).is_empty());
+    }
+    let notes = asks(&p);
+    assert_eq!(notes.len(), 1);
+    assert_eq!(on(&notes[0]).1, Some(40));
+    assert_eq!(on(&notes[0]).2.as_deref(), Some(HEAD));
+    assert_eq!(notes[0].env.recipient(), first.env.recipient());
+    assert_eq!(notes[0].body["review"], first.body["review"]);
+    let recorded = decisions(&p, "review").pop().unwrap();
+    assert_eq!(recorded.body["override"], json!({"request":"fresh-review"}));
+    assert_eq!(recorded.body["note"]["id"], notes[0].env.id);
+    assert_eq!(recorded.body["supersedes"], first_decision.env.id);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_legacy_row_with_a_cleared_review_backfills_the_order() {
+    use super::{ask_again, report::seated};
+    use crate::step::{over, set_aside};
+
+    let (p, _unit, ctx, answering) = queued(|_| ()).await;
+    let first = asks(&p).pop().unwrap();
+    seated(&p, &first).await;
+    over(&p, &first).await;
+    revise(&p, "coordinator", "doc.coordinator.pool", |d| {
+        let routing = d["row"]["routing"].as_object_mut().unwrap();
+        assert!(routing["review"].is_null());
+        assert!(routing.remove("last_review").is_some());
+    })
+    .await;
+    give(&ctx, &re(&p, stands(43, MAIN, "fails"))).await;
+
+    let ask = ask_again::step("fresh-review", |_| ());
+    assert!(set_aside(ask_again::take(&lands(), &ctx, &ask).await).is_empty());
+    let notes = asks(&p);
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[1].body["review"], first.body["review"]);
+    assert_eq!(
+        standing(&ctx).await["routing"]["last_review"]["id"],
+        first.env.about.unwrap().step.unwrap()
+    );
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_late_receipt_stops_recovery_of_a_legacy_controller_repeat() {
+    use super::{
+        ask_again,
+        report::{one_more, quota, reviewer_idle},
+    };
+    use crate::step::{CutNote, over, refusal};
+
+    let (p, unit, ctx, first) = quota::reviewing(false).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &reviewer_idle(&p, "stop-1", &first)).await;
+    over(&p, &first).await;
+    let stall = decisions(&p, "escalate").pop().unwrap();
+    let repeat = one_more::again("controller-repeat", &stall.env.id);
+    assert_eq!(
+        lands().request(&ctx, &repeat).await.state,
+        hgl_ai_kit::State::Accepted
+    );
+    let second = asks(&p).pop().unwrap();
+    assert_ne!(second.env.id, first.env.id);
+    over(&p, &second).await;
+    give(&ctx, &receipt(&second, 41, NEON, "clean")).await;
+    queue(&p, asked(&p).first()).await;
+
+    revise(&p, "coordinator", "doc.coordinator.pool", |d| {
+        let row = &mut d["row"];
+        assert!(row["routing"]["review"].is_null());
+        row["routing"]
+            .as_object_mut()
+            .unwrap()
+            .remove("last_review");
+        // The controller's stall can be retired before an operator needs it.
+        row["one_more"]["stalls"] = json!([]);
+    })
+    .await;
+    give(&ctx, &re(&p, stands(43, MAIN, "fails"))).await;
+
+    let once = HostFile::new("legacy-controller-repeat");
+    once.set("step_tries = 1");
+    let d = Dispatch {
+        notes: Arc::new(CutNote(false)),
+        ..once.start(lands())
+    };
+    let ask = ask_again::step("fresh-review", |_| ());
+    let why = refusal(ask_again::take(&d, &ctx, &ask).await);
+    assert!(why.contains("no outcome after 1 tries"), "{why}");
+    let mut late = receipt(&first, 45, NEON, "clean");
+    late.env.id = "late-original-review".into();
+    give(&ctx, &late).await;
+
+    assert_eq!(asks(&p).len(), 2);
+    assert!(decisions(&p, "park").iter().any(|m| {
+        m.body["reason"]
+            .as_str()
+            .is_some_and(|why| why.contains("has answered the request that it repeats"))
+    }));
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_cut_recovery_refuses_a_reviewer_rebound_before_publication() {
+    use super::{ask_again, report::seated};
+    use crate::step::{CutNote, over, refusal};
+
+    let (p, _unit, ctx, answering) = queued(|_| ()).await;
+    let first = asks(&p).pop().unwrap();
+    seated(&p, &first).await;
+    over(&p, &first).await;
+    give(&ctx, &re(&p, stands(43, MAIN, "fails"))).await;
+
+    let once = HostFile::new("recovered-review");
+    once.set("step_tries = 1");
+    let d = Dispatch {
+        notes: Arc::new(CutNote(false)),
+        ..once.start(lands())
+    };
+    let ask = ask_again::step("fresh-review", |_| ());
+    let why = refusal(ask_again::take(&d, &ctx, &ask).await);
+    assert!(why.contains("no outcome after 1 tries"), "{why}");
+
+    let seat = first.env.recipient().unwrap().key().unwrap();
+    revise(
+        &p,
+        "bridge.host-b",
+        &format!("doc.bridge.seat.{seat}"),
+        |d| {
+            let mut binding = d["bindings"][0].clone();
+            binding["number"] = json!(2);
+            d["bindings"].as_array_mut().unwrap().push(binding);
+        },
+    )
+    .await;
+    let why = refusal(ask_again::take(&lands(), &ctx, &ask).await);
+    assert!(why.contains("in the binding that was asked"), "{why}");
+    assert_eq!(asks(&p).len(), 1);
+    assert!(answering.findings().is_empty());
 }
 
 #[tokio::test]
@@ -1441,3 +1638,222 @@ pub(super) mod silence;
 mod train;
 #[path = "landing_unrun.rs"]
 mod unrun;
+
+#[tokio::test]
+async fn join_at_ready_keeps_the_review_and_sends_late_findings_back_once() {
+    let (mut p, unit, ctx, m) = setup_route(14, true, false).await;
+    revise(&p, "state", "doc.state.task.ready", |s| {
+        s["labels"] = json!(["urgent"])
+    })
+    .await;
+    let needs = json!(["pull-request", "merges", "no-hold"]);
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["review"]["rule"][0]["when"]["labels"] = json!(["urg?nt"]);
+        r["flow"] = json!([{"id":"quick","when":{"labels":["urg*"]},
+            "set":{"rev":12,"at":"20261220T090000Z","by":"operator","reason":"urgent"},
+            "steps":{"join":{"needs":needs}}}]);
+    })
+    .await;
+    let answering = p.answer_requests(&unit).await;
+    upgrade(&p, 20);
+    give(&ctx, &m).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
+    assert_eq!(
+        asked(&p)[0].body["rule"],
+        json!({"id":"quick","rev":12,"needs":needs})
+    );
+    queue(&p, asked(&p).first()).await;
+    give(&ctx, &re(&p, stands(41, MAIN, "missing"))).await;
+    let row = standing(&ctx).await;
+    assert_eq!(row["routing"]["land"]["denied_at"], 0);
+    assert!(row["routing"]["land"]["confirmed_rejection"].is_null());
+    assert!(decisions(&p, "escalate").is_empty());
+    upgrade(&p, 45);
+    let mut finding = receipt(&asks(&p)[0], 46, NEON, "findings");
+    finding.body["evidence"] = json!("P1 wrong result");
+    inject(&p, &mut finding);
+    give(&ctx, &finding).await;
+    give(&ctx, &finding).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    assert_eq!(
+        decisions(&p, "sendback")[0].body["rule"],
+        "receipt-findings"
+    );
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn without_flow_or_waivers_join_waits_for_clean_review_and_omits_rule() {
+    let (p, _, _, _answering) = queued(|r| {
+        r.as_object_mut().unwrap().remove("flow");
+        r.as_object_mut().unwrap().remove("waivers");
+    })
+    .await;
+    assert_eq!(asked(&p)[0].body, json!({}));
+}
+
+#[tokio::test]
+async fn a_staffed_task_waits_for_state_to_fold_the_removal_of_urgent() {
+    let (mut p, unit, ctx, ready) = setup_route(14, true, false).await;
+    let state = p.connect("state");
+    let key = "doc.state.task.demo.12";
+    let mut old = state
+        .doc_get("doc.state.task.ready")
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    old["labels"] = json!(["urgent"]);
+    revise(&p, "state", "doc.state.task.ready", |d| {
+        d["issue"] = json!(1)
+    })
+    .await;
+    state.doc_create(key, old).await.unwrap();
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["flow"] =
+            json!([{"id":"urgent","when":{"labels":["urgent"]},"steps":{"join":{"needs":[]}}}]);
+    })
+    .await;
+    let _a = p.answer_requests(&unit).await;
+    upgrade(&p, 30);
+    let mut removed = event("forge/evt.forge.issue.v1.examples/ok/labelled", 8);
+    removed.env.id = "urgent-removed".into();
+    removed.env.about.as_mut().unwrap().repo = Some("demo".into());
+    removed.body["number"] = json!(12);
+    removed.body["names"][2] = json!("risk:sensitive");
+    give(&ctx, &removed).await;
+    give(&ctx, &ready).await;
+    assert!(asks(&p).is_empty() && asked(&p).is_empty());
+    revise(&p, "state", key, |s| {
+        s["folded"] = json!({"place":8,"id":removed.env.id});
+        s["labels"] = json!([]);
+    })
+    .await;
+    let wake = crate::late_state::woken(&p, &ctx).await;
+    give(&ctx, &wake).await;
+    assert_eq!((asks(&p).len(), asked(&p).len()), (1, 0));
+    keeps_contracts(&mut p, &unit);
+}
+
+// Retain the actual receipt in EVT, but save both forms as Missing as the
+// older reader did when the lander gave no writer details.
+async fn legacy_rejection(p: &Player, ctx: &Ctx, receipt: &str) -> Message {
+    upgrade(p, 41);
+    let mut status = re(p, stands(0, MAIN, receipt));
+    status.env.id = format!("legacy-{receipt}");
+    inject(p, &mut status);
+    let seq = status.place.seq;
+    give(ctx, &status).await;
+    let request = status.body["request"].as_str().unwrap();
+    revise(p, "coordinator", "doc.coordinator.pool", |d| {
+        let land = &mut d["row"]["routing"]["land"];
+        assert_eq!(land["missing"], seq);
+        assert_eq!(land["denied_at"], seq);
+        assert_eq!(land["confirmed_rejection"].is_null(), receipt == "missing");
+        land.as_object_mut().unwrap().remove("confirmed_rejection");
+        land["review_rejection"] = json!({"seq":seq,"origin":land["origins"]["missing"]});
+        let heard = &mut d["row"]["refusals"]["heard"][request];
+        assert_eq!(heard["seq"], seq);
+        heard["what"]["Status"][0] = json!("Missing");
+    })
+    .await;
+    status
+}
+
+#[tokio::test]
+async fn a_plain_missing_receipt_cannot_authorize_an_operator_repeat() {
+    let (p, _, ctx, _a) = queued(|_| ()).await;
+    let missing = legacy_rejection(&p, &ctx, "missing").await;
+    give(&ctx, &missing).await;
+    let step = super::ask_again::step("missing-only", |_| ());
+    let why = crate::step::refusal(super::ask_again::take(&lands(), &ctx, &step).await);
+    assert!(why.contains("no review request stands"), "{why}");
+}
+
+#[tokio::test]
+async fn a_waiver_after_a_console_refusal_starts_one_first_ask() {
+    for (failure, kind, need) in [
+        ("review", "BLOCKED", "reviewed"),
+        ("blocked", "CONFLICT", "merges"),
+    ] {
+        let (mut p, unit, ctx, m) = setup_route(14, true, false).await;
+        let _a = p.answer_requests(&unit).await;
+        give(&ctx, &m).await;
+        let no = names(refusal(42, failure, kind, false), "console-ask");
+        give(&ctx, &no).await;
+        assert!(standing(&ctx).await["routing"]["land"].is_null());
+        assert!(asked(&p).is_empty());
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["flow"] = json!([{"id":"quick","steps":{"join":{"needs":[need]}}}]);
+            waive_join(r, need);
+        })
+        .await;
+        let edit = changed(43);
+        for event in [&edit, &no, &edit] {
+            give(&ctx, event).await;
+            assert_eq!(asked(&p).len(), 1, "{need}");
+            let row = standing(&ctx).await;
+            assert_eq!(row["routing"]["land"]["prior"], "console-ask");
+        }
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+fn waive_join(r: &mut Value, need: &str) {
+    r["waivers"] = json!({"once":{"repo":"demo","issue":12,"head":HEAD,
+        "proof":need,"until":"20991230T120000Z",
+        "set":{"rev":42,"at":"20261220T090000Z","by":"operator","reason":"urgent"}}});
+}
+
+#[tokio::test]
+async fn removing_the_blocking_proof_renews_a_refused_ask_only_once() {
+    for (failure, kind, need) in [
+        ("review", "BLOCKED", "reviewed"),
+        ("blocked", "CONFLICT", "merges"),
+    ] {
+        let (mut p, unit, ctx, _a) = queued(|_| ()).await;
+        queue(&p, None).await;
+        give(&ctx, &re(&p, refusal(42, failure, kind, false))).await;
+        assert_eq!(asked(&p).len(), 1);
+        revise(&p, "rules", "doc.rules.rules", |r| waive_join(r, need)).await;
+        give(&ctx, &changed(43)).await;
+        assert_eq!(asked(&p).len(), 2, "{need}");
+        give(&ctx, &re(&p, refusal(44, failure, kind, false))).await;
+        give(&ctx, &changed(45)).await;
+        assert_eq!(asked(&p).len(), 2, "{need}");
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn an_unpublished_ask_reselects_its_row_at_the_same_rules_revision() {
+    let (mut p, unit, ctx, m) = issue_12().await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["flow"] = json!([
+            {"id":"first","when":{"labels":["urgent"]},"steps":{"join":{"needs":[]}}},
+            {"id":"second","steps":{}}
+        ]);
+    })
+    .await;
+    revise(&p, "state", "doc.state.task.ready", |d| {
+        d["labels"] = json!(["urgent"])
+    })
+    .await;
+    let _a = p.answer_requests(&unit).await;
+    // Let the candidate decision through, then stop before the land decision.
+    p.hub.cut("evt.coordinator.decision", 1);
+    assert!(matches!(lands().handle(&ctx, &m).await, Handled::Stuck(_)));
+    assert_eq!(
+        standing(&ctx).await["routing"]["land"]["rule"]["id"],
+        "first"
+    );
+    revise(&p, "state", "doc.state.task.ready", |d| {
+        d["labels"] = json!([])
+    })
+    .await;
+    give(&ctx, &m).await;
+    assert_eq!(asked(&p)[0].body["rule"]["id"], "second");
+    keeps_contracts(&mut p, &unit);
+}

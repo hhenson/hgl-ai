@@ -10,6 +10,7 @@
 //! is v2's, with its checks, and `Step::applies` is carried (private) for them;
 //! a step takes an exact `jobs` count or the older `min_jobs` spelling with an estimate.
 //! Both readers accept the `train` step trigger from `step.v2`.
+//! Both readers accept the optional `compile` role from `step.v1`.
 //! `tests.toml` is read as `file.tester.tests.v2`: the same, with `unit` and none of
 //! `inert`, `source`, `git`, `generated`, `release` and `left_out`. Not carried: what
 //! plans or runs a build (`plan`, `time_limit`, `budget`, `memcap_bytes`,
@@ -488,11 +489,37 @@ pub struct CxxCache {
     pub direct: bool,
 }
 
+/// The compile-ahead role declared by a recipe step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompileKind {
+    Check,
+    Build,
+    Suites,
+}
+
+impl<'de> Deserialize<'de> for CompileKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let role = String::deserialize(deserializer)?;
+        match role.as_str() {
+            "check" => Ok(Self::Check),
+            "build" => Ok(Self::Build),
+            "suites" => Ok(Self::Suites),
+            _ => Err(serde::de::Error::unknown_variant(
+                &role,
+                &["check", "build", "suites"],
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
     pub name: String,
     pub run: Run,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile: Option<CompileKind>,
     #[serde(default = "dot")]
     pub cwd: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1028,6 +1055,42 @@ impl Recipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const COMPILE_RECIPE: &str = "repo = 'demo'\n[[step]]\nname = 'build'\nrun = 'make'\n";
+
+    #[test]
+    fn parse_optional_compile_role() {
+        let recipe = Recipe::parse(COMPILE_RECIPE).unwrap();
+        assert_eq!(recipe.steps[0].compile, None);
+
+        for (role, kind) in [
+            ("check", CompileKind::Check),
+            ("build", CompileKind::Build),
+            ("suites", CompileKind::Suites),
+        ] {
+            let recipe = Recipe::parse(&format!("{COMPILE_RECIPE}compile = '{role}'")).unwrap();
+            assert_eq!(recipe.steps[0].compile, Some(kind));
+        }
+    }
+
+    #[test]
+    fn refuse_invalid_compile_roles_and_unknown_step_fields() {
+        for field in [
+            "compile = ''",
+            "compile = 'unknown'",
+            "compile = ['check']",
+            "compile = { check = {} }",
+            "unknown = 'check'",
+        ] {
+            assert!(
+                matches!(
+                    Recipe::parse(&format!("{COMPILE_RECIPE}{field}")),
+                    Err(RecipeError::Parse(_))
+                ),
+                "{field}"
+            );
+        }
+    }
 
     #[test]
     fn integration_recipe_expands_the_same_targets_for_pack_and_run() {

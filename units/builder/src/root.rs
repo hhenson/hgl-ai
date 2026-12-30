@@ -23,6 +23,9 @@ pub mod recipe;
 pub mod request;
 #[cfg(any(windows, feature = "integration"))]
 pub mod revision;
+#[cfg(any(windows, test))]
+mod settled;
+mod step_width;
 #[cfg(windows)]
 mod unit;
 #[cfg(windows)]

@@ -270,6 +270,14 @@ impl Fleet {
         Ok(())
     }
 
+    /// Have the lander write the marks that name each task.
+    pub fn scoped(&self) -> Result<()> {
+        let file = self.dir.path().join("host.toml");
+        let text = std::fs::read_to_string(&file)?;
+        let text = text.replacen("[lander]\n", "[lander]\nwrite_scoped=true\n", 1);
+        Ok(std::fs::write(&file, text)?)
+    }
+
     pub fn wide(&self, wide: &str) -> Result<()> {
         let file = self.dir.path().join("host.toml");
         let text = std::fs::read_to_string(&file)?;
@@ -719,6 +727,22 @@ async fn answer_gate(
     answer_gate_from(builder, tester, work, m, id, tree, None).await
 }
 
+/// A build stated by the scripted builder, based on the gate event contract.
+fn gate_build_body(m: &Message, host: Option<&str>) -> Result<Value> {
+    let example: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"
+    ))?;
+    let mut built = example["body"].clone();
+    for k in ["id", "repo", "head", "unit", "platform", "arch"] {
+        built[k] = m.body[k].clone();
+    }
+    if let Some(host) = host {
+        built["host"] = json!(host);
+    }
+    built["base_sha"] = m.body["base"].clone();
+    Ok(built)
+}
+
 /// `from`: the build that this one restates. Its tests are its own.
 async fn answer_gate_from(
     builder: &dyn Hub,
@@ -744,23 +768,13 @@ async fn answer_gate_from(
             .await?;
         return Ok(());
     }
-    let example: Value = serde_json::from_str(include_str!(
-        "../../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"
-    ))?;
-    let mut built = example["body"].clone();
-    for k in ["id", "repo", "head", "unit", "platform", "arch"] {
-        built[k] = m.body[k].clone();
-    }
-    if let Some(host) = builder.host() {
-        built["host"] = json!(host);
-    }
+    let mut built = gate_build_body(m, builder.host())?;
     if let Some(from) = from {
         built["reused"] = json!({"from":from,"host":built["host"],"how":"pass"});
     }
     if work == Work::LinuxAsX86 {
         built["arch"] = json!("x86_64");
     }
-    built["base_sha"] = m.body["base"].clone();
     built["tree"] = json!(tree);
     // As the builder states it for a release list without packed units.
     if built["unit"] == "release" {
@@ -945,7 +959,10 @@ async fn lands_through_its_gate(per_host: bool) -> Result<()> {
     assert_eq!(first.body["outcome"], "not_ready", "{}", first.body);
     assert_eq!(
         first.body["summary"],
-        format!("demo#34 at {}: missing: gate", &s.head[..12])
+        format!(
+            "demo#34 at {}: missing: gate. New trains: figures.batch 16 (host)",
+            &s.head[..12]
+        )
     );
     assert_eq!(first.body["queue"], json!({"place":1,"of":1}));
     let last = statuses.last().unwrap();
@@ -1097,7 +1114,9 @@ impl Clock for Watched {
         self.0.now()
     }
     async fn until(&self, time: Time) {
-        if time - self.now() == self.1 {
+        let wait = time - self.now();
+        // Service fixtures that advance on errors also cover refused pushes.
+        if wait == self.1 || (self.1 == seconds(RETRY) && wait == seconds(3)) {
             self.2.notify_one();
         }
         self.0.until(time).await;
@@ -3378,6 +3397,50 @@ async fn health(fleet: &Fleet) -> Result<String> {
 
 const REMADE: &str = "EVT was made again at";
 const EVIDENCE: &str = "doc.lander.evidence";
+
+#[tokio::test]
+async fn standby_serves_health_then_finishes_the_upgrade_and_lands() -> Result<()> {
+    use hgl_ai_lander::history::History;
+
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    fleet.figures("decision_recovery_tries=1")?;
+    let active = fleet.hub("lander");
+    History::open(active.clone(), &Default::default()).await?;
+    let doc = active.doc_get(EVIDENCE).await?.unwrap();
+    let mut legacy = doc.value;
+    legacy.as_object_mut().unwrap().remove("writer_decisions");
+    let revision = active
+        .doc_update(EVIDENCE, legacy.clone(), doc.revision)
+        .await?;
+    let gate = hub.gate(&format!("put:{EVIDENCE}"));
+    let writer = async {
+        gate.reached().await;
+        fleet.clock.advance(chrono::Duration::milliseconds(3));
+        active.doc_update(EVIDENCE, legacy, revision).await?;
+        gate.open();
+        Ok::<_, anyhow::Error>(())
+    };
+    let ((lander, running), ()) = tokio::try_join!(fleet.start(fleet.site()), writer)?;
+    assert!(
+        health(&fleet)
+            .await?
+            .contains("writer decision recovery deferred")
+    );
+    fleet.publish(&fleet.facts().await?).await?;
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    assert_eq!(reply.state, Said::Accepted);
+    until(&lander, &hub, landed).await;
+    let saved = active.doc_get(EVIDENCE).await?.unwrap();
+    assert_eq!(saved.value["writer_decisions"], true);
+    assert!(
+        !health(&fleet)
+            .await?
+            .contains("writer decision recovery deferred")
+    );
+    assert_eq!(stated(&hub, LANDED).len(), 1);
+    running.stop().await?;
+    Ok(())
+}
 
 /// The ask lacks one fact. The EVT made again gives it at the very next
 /// place, so by the places alone the evidence would be complete. This run

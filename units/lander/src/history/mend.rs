@@ -246,14 +246,15 @@ fn within(all: &[(u64, u64)], seq: u64) -> bool {
     all.get(next).is_some_and(|(a, _)| *a <= seq)
 }
 
-/// Write these facts of the EVT made at `made` into new pages. Returns the id and the
-/// places of each.
-async fn write_pages(
+/// Record each new page as soon as it is saved. A retry can then reuse the
+/// successful prefix even if a later create failed.
+pub(super) async fn write_pages(
     hub: &dyn Hub,
     made: Time,
     facts: Vec<&Message>,
     page_bytes: usize,
-) -> Result<Vec<(String, BTreeSet<u64>)>> {
+    written: &mut Vec<(String, BTreeSet<u64>)>,
+) -> Result<()> {
     let base = serde_json::to_vec(&page_of(made, &[]))?.len();
     let mut parts: Vec<Vec<Value>> = Vec::new();
     let mut size = 0;
@@ -271,14 +272,14 @@ async fn write_pages(
             }
         }
     }
-    let mut written = Vec::new();
     for rows in parts {
         let id = hub::new_id();
         let name = format!("{PAGES}{id}");
+        let places = rows.iter().map(place).collect::<Result<_>>()?;
         hub.doc_create(&name, page_of(made, &rows)).await?;
-        written.push((id, rows.iter().map(place).collect::<Result<_>>()?));
+        written.push((id, places));
     }
-    Ok(written)
+    Ok(())
 }
 
 /// Keep the names of pages that the new copy does not rest on and that do not say their EVT,
@@ -503,7 +504,7 @@ pub(super) async fn mend(
     let named = all.len();
     let rest = found.iter().filter(|(seq, _)| !covered.contains(seq));
     let rest = rest.map(|(_, m)| m).collect();
-    all.extend(write_pages(hub.as_ref(), now, rest, figures.page_bytes).await?);
+    write_pages(hub.as_ref(), now, rest, figures.page_bytes, &mut all).await?;
     name_pages(hub, &mut head, &all, &found, figures).await?;
 
     let revision = saved.map(|doc| doc.revision);

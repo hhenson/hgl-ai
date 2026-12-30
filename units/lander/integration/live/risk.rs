@@ -487,7 +487,7 @@ fn readies(hub: &MemoryHub) -> usize {
     all.iter().filter(|m| m.body["outcome"] == "ready").count()
 }
 
-fn labelled(id: &str, repo: &str, number: u64, names: &[&str]) -> Message {
+pub(crate) fn labelled(id: &str, repo: &str, number: u64, names: &[&str]) -> Message {
     let bytes =
         include_bytes!("../../../../contracts/forge/evt.forge.issue.v1.examples/ok/labelled.json");
     let mut m = Message::decode(bytes, Place::new("EVT", 1)).unwrap();

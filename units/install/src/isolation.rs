@@ -315,8 +315,39 @@ pub fn worker_checks(host: &Host, s: &Settings) -> Vec<Check> {
         .collect()
 }
 
+/// `s` has the logins of the host file. Those with a file of their own count too.
 pub fn checks(host: &Host, s: &Settings) -> Vec<Check> {
     let mut out = vec![];
+    let mut s = s.clone();
+    match crate::logins::read(host, &s.logins) {
+        Ok(found) => {
+            s.logins = found.logins;
+            out.extend(found.faults.into_iter().map(|(name, why)| {
+                Check::fail(
+                    name,
+                    why,
+                    "mend the file, or run install login ACCOUNT --remove and sign in again",
+                )
+            }));
+            out.extend(found.loose.into_iter().map(|(name, why)| {
+                Check::warn(
+                    name,
+                    format!("in use, but {why}"),
+                    "let the service login alone own it: a file 0600, the directory 0700",
+                )
+            }));
+        }
+        Err(e) => {
+            // The bridge starts with none then.
+            s.logins.clear();
+            out.push(Check::fail(
+                "bridge/logins",
+                format!("{e:#}"),
+                "make it a directory of the service login that no other can write",
+            ));
+        }
+    }
+    let s = &s;
     for (account, login) in &s.logins {
         let name = format!("{account} usage");
         out.push(match usage_check(host, s, account) {

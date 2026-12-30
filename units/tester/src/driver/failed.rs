@@ -9,6 +9,21 @@ use super::{Options, read_log};
 use crate::config::Failed;
 use crate::parse::{self, Outcome, TestCase};
 
+/// The one failure of a step that names no failed test, under the step's own name. `output`
+/// is its part of the step's log.
+pub(super) fn of_step(step: &str, message: String, output: Range<u64>) -> TestCase {
+    TestCase {
+        xml_id: None,
+        name: step.to_owned(),
+        outcome: Outcome::Fail,
+        message,
+        start: output.start,
+        end: output.end,
+        source: None,
+        group: None,
+    }
+}
+
 /// Name the failed tests of a failed step, whatever its recipe says of its output. One that
 /// names none counts as one failure under the step's own name: 0 would say that none failed.
 pub(super) fn tell(opts: &Options, log: &Path, done: &mut Completion) {
@@ -36,19 +51,12 @@ fn tell_with(opts: &Options, log: &Path, done: &mut Completion, read: impl Fn(&P
             (None, Some(exit)) => format!("exit {exit}"),
             (None, None) => "failed".into(),
         };
-        parsed.tests.push(TestCase {
-            xml_id: None,
-            name: row.name.clone(),
-            outcome: Outcome::Fail,
-            message: match row.log {
-                Some(_) => format!("{why}; its output names no failed test"),
-                None => format!("{why}; its output was not saved"),
-            },
-            start: 0,
-            end: text().len() as u64,
-            source: None,
-            group: None,
-        });
+        let message = match row.log {
+            Some(_) => format!("{why}; its output names no failed test"),
+            None => format!("{why}; its output was not saved"),
+        };
+        let output = 0..text().len() as u64;
+        parsed.tests.push(of_step(&row.name, message, output));
         // One of those that a tool only counted is this one.
         parsed.unnamed.1 = parsed.unnamed.1.saturating_sub(1);
     }

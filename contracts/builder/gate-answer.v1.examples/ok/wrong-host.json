@@ -1,0 +1,9 @@
+{
+  "id": "gate-wrong_host",
+  "state": "refused",
+  "reason": "Target the builder that owns this build.",
+  "value": {
+    "build": "20261218-164114-a70105",
+    "kind": "wrong_host"
+  }
+}

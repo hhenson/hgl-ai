@@ -1,0 +1,9 @@
+{
+  "id": "gate-wrong_platform",
+  "state": "refused",
+  "reason": "The processor differs from the compiled target.",
+  "value": {
+    "build": "20261218-164114-a70105",
+    "kind": "wrong_platform"
+  }
+}

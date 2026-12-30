@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.coordinator.refill, one document for the watcher and console (hgl-ai#6833). New in v3. The watcher measures places_empty from since across requests and rounds. Level: the task's.",
+  "type": "object",
+  "properties": {
+    "free": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Total free task places across the fleet."
+    },
+    "by_class": {
+      "type": "object",
+      "properties": {
+        "simple": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "standard": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "complex": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "simple",
+        "standard",
+        "complex"
+      ],
+      "description": "Free places available to each class. Shared places can count towards several classes."
+    },
+    "since": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "Start of continuous demand for work while enough places are free and a preferred account is behind. Absent when no work is wanted."
+    },
+    "accounts": {
+      "type": "object",
+      "description": "By preferred login, only accounts behind the target pace. Percentages are for the configured window.",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "used_pct": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "even_pct": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100,
+            "description": "Percent that would have been used by now at an even pace towards target_pct."
+          }
+        },
+        "required": [
+          "used_pct",
+          "even_pct"
+        ]
+      }
+    },
+    "request": {
+      "type": "object",
+      "properties": {
+        "note": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}$"
+        },
+        "tasks": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Start time of the request."
+        }
+      },
+      "required": [
+        "note",
+        "repo",
+        "tasks",
+        "at"
+      ],
+      "description": "The outstanding note.triage request. Absent if none is out."
+    },
+    "answers": {
+      "type": "object",
+      "description": "By repository, the evt.roles.refilled bodies received in the current round. Each key equals the repo in its answer.",
+      "additionalProperties": {
+        "$ref": "../roles/evt.roles.refilled.v1.schema.json"
+      }
+    }
+  },
+  "required": [
+    "free",
+    "by_class",
+    "accounts",
+    "answers"
+  ]
+}

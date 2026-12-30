@@ -2,11 +2,16 @@
 //! `route list` and `route show`: a task's decisions as they were published.
 //! It reads and never writes. Rules, tasks and seats are not read, so nothing
 //! here can judge a decision again.
-use crate::{Task, Tuning, redact::line, timeline};
+use crate::{
+    Task, Tuning,
+    evt::{step_at, steps_since},
+    redact::line,
+    timeline,
+};
 use anyhow::{Context, Result, bail, ensure};
 use futures::StreamExt;
 use hgl_ai_kit::{
-    EventStep, Hub, Message, Place, Seat,
+    EventStep, Hub, HubError, Message, Place, Seat,
     clock::utc_stamp,
     command::{self, Done},
     hub::{EVENTS, is_repo},
@@ -29,6 +34,139 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Task>> {
         [] | ["serve"] => Ok(None),
         _ => bail!(USAGE),
     }
+}
+
+const MESSAGE_USAGE: &str = "usage: hgl-ai coordinator turn-message EVT";
+
+/// The EVT place is the trigger displayed by why for a stopped worker.
+pub fn message_asked(ctx: &command::Ctx) -> Result<Option<u64>> {
+    let args: Vec<&str> = ctx.args.iter().map(String::as_str).collect();
+    let args = args.strip_prefix(&["coordinator"]).unwrap_or(&args);
+    match args {
+        ["turn-message", place] => {
+            ensure!(ctx.request.is_none(), "{MESSAGE_USAGE}");
+            Ok(Some(
+                place
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .context(MESSAGE_USAGE)?,
+            ))
+        }
+        ["turn-message", ..] => bail!(MESSAGE_USAGE),
+        _ => Ok(None),
+    }
+}
+
+const TURN_MESSAGE: &str = "doc.bridge.turn-message";
+/// The contract's bound of a part. Its schema counts characters, not bytes.
+const PART_BYTES: usize = 65_536;
+
+/// What the hub has of the complete message that a worker's end names.
+enum Shared {
+    /// The end names none, as each older one.
+    Unnamed,
+    Whole(String),
+    /// Why it cannot be shown.
+    Broken(String),
+}
+
+/// Whether the hub gave the document and its value is no JSON. The kit has
+/// [`HubError::Invalid`] for that and for a request that failed, and only its
+/// text tells them apart. Any other text is a failed read.
+fn not_json(error: &HubError, key: &str) -> bool {
+    let HubError::Invalid(why) = error else {
+        return false;
+    };
+    why.split_once(&format!("{key} at "))
+        .and_then(|(_, rest)| rest.split_once(' '))
+        .is_some_and(|(revision, rest)| {
+            revision.parse::<u64>().is_ok() && rest.starts_with("is not JSON: ")
+        })
+}
+
+/// Join the parts that the bridge stored before it published the end. One
+/// that is absent or is not this end's gives up the whole. A read that fails
+/// is an error, as it says nothing of the part.
+async fn shared_message(hub: &dyn Hub, event: &Message) -> Result<Shared> {
+    let count = match event.body.get("last_message_parts") {
+        Some(count) if event.env.v == 3 => count,
+        _ => return Ok(Shared::Unnamed),
+    };
+    let Some(count) = count.as_u64().filter(|n| *n > 0) else {
+        return Ok(Shared::Broken(
+            "the count of the complete message's parts is invalid".into(),
+        ));
+    };
+    let mut whole = String::new();
+    for part in 0..count {
+        let broken = |what: &str| {
+            Shared::Broken(format!(
+                "part {} of {count} of the complete message {what}",
+                part + 1
+            ))
+        };
+        let key = format!("{TURN_MESSAGE}.{}.{part}", event.env.id);
+        let value = match hub.doc_get(&key).await {
+            Ok(Some(doc)) => doc.value,
+            Ok(None) => return Ok(broken("is missing")),
+            Err(error) if not_json(&error, &key) => return Ok(broken("is invalid")),
+            Err(error) => return Err(error.into()),
+        };
+        let text = value["text"].as_str().unwrap_or_default();
+        if !crate::schema::accepts("doc.bridge.turn-message.v1", &value)
+            || value["end"] != event.env.id
+            || value["turn"] != event.body["id"]
+            || value["part"] != part
+            || text.len() > PART_BYTES
+        {
+            return Ok(broken("is invalid"));
+        }
+        whole.push_str(text);
+    }
+    Ok(Shared::Whole(whole))
+}
+
+/// Read a worker's report, or the message that ended its turn, from the shared
+/// hub: the complete one where the end names it, else the recorded summary.
+pub async fn turn_message(hub: &dyn Hub, place: u64) -> Result<Done> {
+    let event = hub
+        .read_at(&Place::new(EVENTS, place))
+        .await?
+        .with_context(|| format!("EVT {place} is no longer available"))?;
+    let message = match event.env.kind.as_str() {
+        "evt.roles.blocked"
+            if matches!(
+                event.env.seat_parts.as_ref().map(|parts| &parts.seat),
+                Some(Seat::Worker { .. })
+            ) =>
+        {
+            event.body["text"].as_str().map(str::to_owned)
+        }
+        "evt.bridge.turn"
+            if event.body["seat"]["kind"] == "worker"
+                && matches!(event.body["phase"].as_str(), Some("ended" | "failed")) =>
+        {
+            let summary = crate::redact::turn_summary(&event.body);
+            match shared_message(hub, &event).await? {
+                Shared::Unnamed => summary,
+                Shared::Whole(text) => Some(text),
+                Shared::Broken(why) => {
+                    let summary = summary.with_context(|| {
+                        format!("EVT {place}: {why}, and the turn record has no summary")
+                    })?;
+                    Some(format!(
+                        "{summary}\n… ({why}; this is the summary in the turn record)"
+                    ))
+                }
+            }
+        }
+        _ => None,
+    }
+    .filter(|text| !text.trim().is_empty())
+    .with_context(|| format!("EVT {place} has no worker message"))?;
+    let message = crate::redact::multiline(&message);
+    Ok(Done::new(json!({"place":place,"message":message}), message))
 }
 
 pub(crate) fn named(text: &str) -> Result<Task> {
@@ -80,14 +218,6 @@ impl Record {
     }
 }
 
-/// One step of EVT: what is at the place `seq`.
-async fn at(hub: &dyn Hub, seq: u64) -> hgl_ai_kit::hub::Result<EventStep> {
-    let after = Place::new(EVENTS, seq.saturating_sub(1));
-    let through = Place::new(EVENTS, seq);
-    hub.event_next(&[DECISION.to_owned()], &after, &through)
-        .await
-}
-
 /// State's timeline says where the decisions of a task are. It can be behind,
 /// and says only which event of the task came last, not how far state has read.
 /// So read every EVT place after that one. A record that cannot be read hides
@@ -104,7 +234,7 @@ async fn record(hub: &dyn Hub, task: &Task, reads: usize) -> Result<Record> {
     let folded = folded.context("the timeline moved while it was read; ask again")?;
     let mut record = Record::default();
     let mut known = futures::stream::iter(rows)
-        .map(|(id, seq)| async move { (id, seq, at(hub, seq).await) })
+        .map(|(id, seq)| async move { (id, seq, step_at(hub, DECISION, seq).await) })
         .buffered(reads);
     while let Some((id, seq, step)) = known.next().await {
         let why = match step? {
@@ -119,32 +249,18 @@ async fn record(hub: &dyn Hub, task: &Task, reads: usize) -> Result<Record> {
         record.beside.push(what);
     }
 
-    let tail = hub.events_tail().await?;
-    // What has aged out since the fold is one gap, however long.
-    let after = Place::new(EVENTS, folded);
-    let first = hub
-        .event_next(&[DECISION.to_owned()], &after, &tail)
-        .await?;
-    let from = match first {
-        EventStep::Gap { last, .. } => last.seq,
-        _ => folded,
-    };
-    let mut steps = futures::stream::iter(from..tail.seq)
-        .map(|before| at(hub, before + 1))
-        .buffered(reads);
-    while let Some(step) = steps.next().await {
-        match step? {
-            EventStep::Event(m) => record.add(task, *m),
-            EventStep::Unread(m) => {
-                let what = format!(
-                    "a decision at {} cannot be read, of this task or another",
-                    m.place
-                );
-                record.beside.push(what);
-            }
-            _ => {}
+    steps_since(hub, DECISION, folded, reads, |step| match step {
+        EventStep::Event(m) => record.add(task, *m),
+        EventStep::Unread(m) => {
+            let what = format!(
+                "a decision at {} cannot be read, of this task or another",
+                m.place
+            );
+            record.beside.push(what);
         }
-    }
+        _ => {}
+    })
+    .await?;
     Ok(record)
 }
 
@@ -202,7 +318,17 @@ fn describe(out: &mut String, m: &Message) -> std::fmt::Result {
         field("rule"),
         b["trigger"]
     )?;
-    writeln!(out, "  reason: {}", field("reason"))?;
+    let reason = text(&b["reason"]);
+    let reason = if reason.contains('\n') {
+        crate::redact::multiline(reason)
+    } else {
+        field("reason")
+    };
+    let mut lines = reason.lines();
+    writeln!(out, "  reason: {}", lines.next().unwrap_or_default())?;
+    for line in lines {
+        writeln!(out, "    {line}")?;
+    }
     let candidates: Vec<&str> = b["candidates"]
         .as_array()
         .into_iter()

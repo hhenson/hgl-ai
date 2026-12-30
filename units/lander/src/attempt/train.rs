@@ -18,6 +18,15 @@ pub(crate) struct Train {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Batch {
+    /// Of v7 alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<scoped::Mode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_rev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_labels: Option<Vec<String>>,
     pub by: By,
     pub base: String,
     pub tip: String,
@@ -38,6 +47,10 @@ pub(crate) struct GatePass {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Member {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judged: Option<Value>,
     pub pr: u64,
     pub head: String,
     pub visit: String,
@@ -53,6 +66,13 @@ pub(crate) struct Bounds {
 }
 
 impl Mark {
+    pub(crate) fn nonce(&self) -> &str {
+        match self {
+            Self::Single(attempt) => &attempt.nonce,
+            Self::Train(train) => &train.nonce,
+        }
+    }
+
     pub(crate) fn read(text: &str) -> Result<Self> {
         let body = text
             .strip_prefix("lander mark\n\n")
@@ -64,9 +84,27 @@ impl Mark {
                     schema::accepts("landing-attempt.v1", &value),
                     "invalid v1 mark"
                 );
+                let mut value = value;
+                if let Some(land) = value.get_mut("land").and_then(Value::as_object_mut) {
+                    // An extension of v1 with one of these names says nothing of a scope.
+                    land.remove("repo");
+                    land.remove("issue");
+                }
                 Ok(Self::Single(serde_json::from_value(value)?))
             }
-            Some(2 | 4) => Ok(Self::Train(Train::read(value)?)),
+            Some(scoped::SINGLE) => {
+                ensure!(
+                    schema::accepts("landing-attempt.v6", &value)
+                        && ["mode", "gate", "waiver", "members"]
+                            .iter()
+                            .all(|key| value["land"].get(key).is_none()),
+                    "invalid v6 mark"
+                );
+                let attempt: Attempt = serde_json::from_value(value)?;
+                attempt.check_scope()?;
+                Ok(Self::Single(attempt))
+            }
+            Some(2 | 4 | 5 | scoped::TRAIN) => Ok(Self::Train(Train::read(value)?)),
             _ => anyhow::bail!("unknown landing attempt version"),
         }
     }
@@ -83,6 +121,9 @@ impl Train {
         let (schema, minimum) = match value["v"].as_u64() {
             Some(2) => ("landing-attempt.v2", 2),
             Some(4) => ("landing-attempt.v4", 1),
+            Some(5) => ("landing-attempt.v5", 1),
+            // Its mode says whether one member is enough.
+            Some(scoped::TRAIN) => ("landing-attempt.v7", 1),
             _ => anyhow::bail!("unknown train version"),
         };
         ensure!(schema::accepts(schema, &value), "invalid train mark");
@@ -92,6 +133,37 @@ impl Train {
                 .as_object_mut()
                 .context("missing train")?
                 .remove("gate");
+        }
+        // Other marks may use these names for unrelated extensions.
+        let v = value["v"].as_u64();
+        let scoped = v == Some(scoped::TRAIN);
+        if scoped {
+            scoped::check_names(&value["land"])?;
+        } else {
+            value["land"]
+                .as_object_mut()
+                .context("missing train")?
+                .remove("mode");
+        }
+        if v != Some(5) {
+            let land = value["land"].as_object_mut().context("missing train")?;
+            for key in ["rules_rev", "hold_labels"] {
+                land.remove(key);
+            }
+            if !scoped {
+                land.remove("repo");
+            }
+            for member in land
+                .get_mut("members")
+                .and_then(Value::as_array_mut)
+                .context("missing members")?
+            {
+                let fields = member.as_object_mut().context("missing member")?;
+                if !scoped {
+                    fields.remove("issue");
+                }
+                fields.remove("judged");
+            }
         }
         let train: Self = serde_json::from_value(value)?;
         let land = &train.land;
@@ -109,13 +181,19 @@ impl Train {
             land.members.last().is_some_and(|m| m.merge == land.tip),
             "wrong train tip"
         );
-        ensure!(
-            land.evidence
-                .hub
-                .iter()
-                .any(|b| b.stream == "EVT" && b.subject == "evt.roles.receipt"),
-            "the train binds no receipt events"
-        );
+        if train.v == 5 {
+            train.check_flow()?;
+        } else if scoped {
+            train.check_scope()?;
+        } else {
+            ensure!(
+                land.evidence
+                    .hub
+                    .iter()
+                    .any(|b| b.stream == "EVT" && b.subject == "evt.roles.receipt"),
+                "the train binds no receipt events"
+            );
+        }
         if let Some(gate) = &land.gate {
             train.check_gate(gate)?;
         }

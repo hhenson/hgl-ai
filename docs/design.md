@@ -587,7 +587,7 @@ to inspect the selected release and active revision. With explicit version
 sources, the preview reads every file at the same main commit, checks the
 versions agree, and calculates a candidate from the current version and
 remote tags. Semver supports `--part major|minor|patch` (default `patch`).
-See the [workspace, lockfile and TOML key configuration](../release.toml).
+See the workspace, lockfile and TOML key configuration (`release.toml`, gone with v2).
 
 Execution takes a per-repository hub lease and records the version, base,
 configuration revision, PR head and publication progress under
@@ -1806,7 +1806,7 @@ Unit, on scripted time:
 - the runner with scripted GitHub: a fire gives one pass; a pass past `max_run` gives
   `timeout` and an early re-arm; a pass is never signalled.
 
-Live NATS JetStream (the path-gated integration tier):
+Live NATS JetStream (the periodic integration tier):
 - the grants on role accounts: a seat cannot publish `hgl.timer.fire.>` or
   `hgl.notes.timer.>`, nor write `st`; `viewer`, `slack`, `screen`, `screen-rules`,
   `precheck` and `precheck-rules` cannot publish a request; the `viewer` reads nothing
@@ -3041,8 +3041,8 @@ All three are answered; the records are comments on hgl-ai#755. None is open.
 ### 11.10 Tests
 
 Unit tests use the scripted `Gh` executor and scripted time; grants and restart use
-live NATS JetStream; real `gh`, Podman and Seatbelt runs sit in the path-gated
-integration tier (hgl-ai#305).
+live NATS JetStream; real `gh`, Podman and Seatbelt runs sit in the periodic
+integration tier (hgl-ai#1942).
 
 | Rule | Test |
 | --- | --- |
@@ -3888,8 +3888,8 @@ No state has both a GitHub writer and a forge writer admitted.
 ### 12.9 Tests
 
 Unit tests use a scripted provider and scripted time; Git cases run against local
-bare repositories; a real Forgejo and a real GitHub push sit in the path-gated
-integration tier (hgl-ai#305).
+bare repositories; a real Forgejo and a real GitHub push sit in the periodic
+integration tier (hgl-ai#1942).
 
 | Rule | Test |
 | --- | --- |

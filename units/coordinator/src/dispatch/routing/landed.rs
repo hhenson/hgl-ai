@@ -782,6 +782,7 @@ impl Handling<'_> {
             writers: landed.writers.clone(),
         };
         let facts = Change {
+            labels: snapshot.labels.get(&task).cloned(),
             repo: KnownFact::Known(task.repo.clone()),
             authors: KnownFact::Known(landed.writers.iter().cloned().collect()),
             contributors: KnownFact::Known(landed.contributors.iter().cloned().collect()),

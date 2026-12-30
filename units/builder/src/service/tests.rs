@@ -6,7 +6,9 @@ pub(super) mod faulty;
 mod finishing;
 mod full_hub;
 mod hosts;
+mod reservations;
 mod serving;
+mod train;
 use futures::FutureExt;
 use hgl_ai_kit::hub::memory::MemoryHub;
 
@@ -14,6 +16,15 @@ pub(super) const FIRST: &str = "20261218-163500-4c2a19";
 const SECOND: &str = "20261218-163500-4c2a20";
 const THIRD: &str = "20261218-163500-4c2a21";
 const CLAIM: &str = "doc.builder.admit.inputs";
+
+impl Worker {
+    /// Drive both delivery and the owner's cleanup step in worker fixtures.
+    async fn handle(&self, h: Bus, m: &Message) -> Result<()> {
+        self.deliver(h.clone(), m).await?;
+        self.remove_saved(h.as_ref()).await;
+        Ok(())
+    }
+}
 
 fn record(id: &str, status: &str) -> Value {
     json!({"v":1,"id":id,"repo":"demo","unit":"demo","purpose":"ready","host":"host-a",
@@ -124,7 +135,7 @@ async fn decided(
     let place = hgl_ai_kit::Place::new("EVT", seq + 1);
     Message::decode(event.to_string().as_bytes(), place).unwrap()
 }
-fn hub() -> (MemoryHub, Bus) {
+pub(super) fn hub() -> (MemoryHub, Bus) {
     on(MemoryHub::scripted().0)
 }
 pub(super) fn on(hub: MemoryHub) -> (MemoryHub, Bus) {
@@ -654,7 +665,7 @@ async fn a_build_that_is_being_ended_is_not_dispatched() {
 
 struct Activation;
 impl Admin for Activation {
-    fn remove_place(&self, key: &str) -> Result<Value> {
+    fn remove_place(&self, key: &str, _: &str, _: Option<u64>) -> Result<Value> {
         Ok(json!({"key":key,"marked":true}))
     }
     fn refresh(&self, repo: &str, unit: &str) -> Result<()> {
@@ -1356,7 +1367,7 @@ async fn checkout_wait_precedes_a_capped_test_in_the_queue() {
     gate["asked"] = json!({"request":{"env":{"about":{"issue":13}}}});
     let _busy = worker
         .slots
-        .beside_build(Some(queue::tree(&gate)), THIRD, None);
+        .beside_build(Some(queue::tree(&gate)), THIRD, &Value::Null);
     h.doc_create(&key(FIRST), test).await.unwrap();
     h.doc_create(&key(SECOND), gate).await.unwrap();
     let mut test = get(h.as_ref(), FIRST).await.unwrap();
@@ -2017,6 +2028,11 @@ async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool,
     let place = tempfile::tempdir().unwrap();
     let root = place.path().canonicalize().unwrap();
     let tree = root.join("tree");
+    std::fs::write(
+        root.join("list.json"),
+        r#"[{"key":"host-a=demo=12","life":0}]"#,
+    )
+    .unwrap();
     std::os::unix::fs::symlink(
         Path::new("tests/support/tree").canonicalize().unwrap(),
         &tree,
@@ -2078,6 +2094,7 @@ async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool,
     for message in &events {
         assert_eq!(builder.handle(&ctx, message).await, Handled::Done);
         assert_eq!(builder.handle(&ctx, message).await, Handled::Done);
+        builder.jobs.remove_saved(h.as_ref()).await;
     }
     let landing = "doc.builder.landing.demo.12";
     assert_eq!(
@@ -2278,6 +2295,7 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
     // From before a build had the pins of its commit (hgl-ai#4140).
     let old_pins = key_of(json!(["ready.v3", input]));
     let before_batch_check = key_of(json!(["ready.v4", input]));
+    let before_external_batch_check = key_of(json!(["ready.v5", input]));
     let current = w.lane.ready_key(&ready, &main, &Value::Null).unwrap();
     assert!(old != current && old_pins != current);
     let mut gate = record(SECOND, "running");
@@ -2293,6 +2311,7 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
         (old, false),
         (old_pins, false),
         (before_batch_check, false),
+        (before_external_batch_check, false),
         (current.clone(), true),
     ] {
         let mut proof = record(FIRST, "pass");
@@ -2344,7 +2363,8 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let first = json!({"reread":"30s","kept_retry":"3600s","owner_retry":"30s","build_limit":"0s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","ready_placement":false,"ready_ask":"30s","absent_for":"2700s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","artifact_copy":"60s",
-        "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s"});
+        "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s",
+        "keep_limit":"86400s","keep_sweep":"60s","transfer_idle":"300s","kept_bytes":68_719_476_736u64,"artifact_cache":16,"reply_refusals":5,"reply_sweep_floor":1000});
     assert_eq!(shown, json!({ "in_force": first }));
 
     // A wait that runs takes up the change, without a restart.
@@ -2361,7 +2381,8 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let good = json!({"reread":"30s","kept_retry":"30s","owner_retry":"30s","build_limit":"2400s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","ready_placement":false,"ready_ask":"30s","absent_for":"2700s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","artifact_copy":"60s",
-        "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s"});
+        "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s",
+        "keep_limit":"86400s","keep_sweep":"60s","transfer_idle":"300s","kept_bytes":68_719_476_736u64,"artifact_cache":16,"reply_refusals":5,"reply_sweep_floor":1000});
     assert_eq!(shown, json!({ "in_force": good }));
     kept.await.unwrap();
 

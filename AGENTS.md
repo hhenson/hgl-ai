@@ -14,18 +14,18 @@
 - The tooling stays generic. Repositories, hosts, forges, publish targets and labels come from configuration, never from code. [WRK-30, docs/design.md]
 - Code that runs on the farm is Rust, unless there is a good reason. [WRK-42, hgl-ai#1444]
 - A prototype in Python, Ruby or Perl goes into `scratch-prototypes/`, and nothing of the farm uses that directory. [hgl-ai#1444]
-- The recipe step `structure` refuses such a file anywhere else, and a link to that directory. It searches v2's code and recipes and all shell scripts for a use of it, but not the rest of `units/` and `kit/`, nor the root `recipe.toml`: there only a review finds one. [units/README.md, crates/ci/src/scripts.rs]
+- Python, Ruby and Perl files live in `scratch-prototypes/` alone, and nothing links to that directory: the rule `script` of `checks units`. What the farm runs may not name it nor hold a link to a directory: `.github/`, `.forgejo/`, `.cargo/`, `ci/`, `golive/`, `packaging/`, `tooling/` and each `.sh`. Review covers root `recipe.toml` and extensionless helpers elsewhere. [units/README.md, units/checks/src/scripts.rs]
 - A Python script that needs tests before it can be trusted is a code smell. If it cannot be validated at once, it is probably too large. [WRK-42]
 - An example of a published contract is never changed. A version that proves wrong gets the next number. [contracts/README.md, design/v3/3-contracts.md]
 
 ## Tests
 
 - A unit test asserts nothing on the wall clock. A deadline of the application, such as a retry interval, an ack wait, a barrier's expiry, a lease's refresh or a grace period, runs on paused Tokio time (`start_paused`, `advance`) or on an injected clock. [hgl-ai#305]
-- The unit tier gains no sleep, wall-clock read or process start. In v2 the step `test-time` holds the count: a new one needs an entry in the baseline, and a count never rises. In v3 `test-time` and `test-sleeps` compare with the base of the change, and an approved exception is marked `// test-time: exception: <why>`. [hgl-ai#1072, hgl-ai#5409, units/checks/README.md]
+- The unit tier gains no sleep, wall-clock read or process start. `test-time` and `test-sleeps` compare with the base of the change, and an approved `test-time` exception is marked `// test-time: exception: <why>`. [hgl-ai#1072, hgl-ai#5409, units/checks/README.md]
 - A test waits for an event. No tier gains a sleep or a polling loop, and no time-out is the tested condition. A fixed time-out only guards a hang around the wait for an event, and it is generous, never tight. [hgl-ai#1941, docs/roles.md]
-- `test-sleeps` counts sleeps, polling loops and time-outs, the guards against a hang included. In v2 it is a recipe step, in v3 a rule of `units/checks`. A count rises only by an `exception:` with its reason. [hgl-ai#3250, units/checks/README.md]
+- `test-sleeps` counts sleeps, polling loops and time-outs, including hang guards. Mark an approved exception with `// test-sleeps: exception: <why>`. [hgl-ai#3250, units/checks/README.md]
 - A test that needs real time or a real process goes into the periodic integration tier, outside the merge gate. It runs nightly, for a release and when somebody asks for it. Here this replaces the path-gated tier of the core layer. [docs/testing-plan.md, hgl-ai#1942, hgl-ai#5807]
-- In v3 that tier is a unit's `integration/` with its `integration.toml`. The kit has no such recipe: its tests are behind its `integration` feature. In v2 the tier is the `integration-tests` feature. [units/README.md, hgl-ai#6372]
+- That tier is a unit's `integration/` with its `integration.toml`. The kit has no such recipe: its tests are behind its `integration` feature. [units/README.md, hgl-ai#6372]
 - In v3 `checks units` refuses a process, a server or a connection in a unit's unit tests. An exception is a row in `ci/v3-tier-exceptions.tsv`, added before the unit changes. [units/README.md]
 
 ## Slots and the stack

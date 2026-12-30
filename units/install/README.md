@@ -177,6 +177,7 @@ the command line.
    adaptors even when they have no command groups. On Mac the launchers
    retain the bootstrap Git directory before system tools. Private vendor
    programs in the login's `.local/bin` and `.cargo/bin` follow system tools.
+   A Mac bridge and its roles also use the seat login's `toolchain/bin`.
 
    On a Mac seat, the build and test wrappers offer status and log, and the
    seat has no builder or tester service credentials, so direct starts are
@@ -205,8 +206,21 @@ the command line.
    `install login ACCOUNT --runtime RUNTIME --user USER` before adding a
    rules row. Claude uses a paste, others a device code unless given
    `--pasted`. A successful sign-in records the runtime, user and
-   `login_dir` capability under `[install.logins.<account>]`. Each host
-   file write also generates `[bridge.logins.<account>]` for discovery.
+   `login_dir` capability in a file of its own, `bridge/logins/<account>.toml`.
+   `bridge` is beside `bin` and the `logins` directory of the CLIs. The host
+   file is not written, and a bridge with hgl-ai#5684 takes the login up
+   without a restart. An older bridge does not see it. Logins that the host file has from before, under
+   `[install.logins.<account>]` and `[bridge.logins.<account>]`, stay in force
+   until a file of the same account replaces them.
+   Sign-ins of several accounts can run at once, and a stage beside them. A
+   second one of the same account is refused meanwhile, and so is one of
+   another account where the CLI keeps one login per user. A stage that
+   replaces the adaptor of a pending sign-in is refused, and so is a handover
+   of its user to the console or the release.
+   `install login ACCOUNT --remove` takes the registration away: it removes the
+   file, or for a login of the host file writes one with `removed = true`. The
+   CLI keeps its own sign-in in `logins/<account>`. Take the account out of the
+   rules first.
    A failed sign-in shows the adaptor's reason. It shows only "login refused"
    where the reason has a code, an address, a credential or control characters.
    A retry verifies the registered sign-in with usage. Use `--reauth`
@@ -265,6 +279,31 @@ the command line.
    also in the file of `install landing`, and a restart. Check remote login, hook and Git rights through their health
    reports. Enable each reviewed service separately. Automatic rolls need
    the protected helper and compatible service manager (#2667, #2681, #2682).
+
+## From a release package
+
+Unpack the release. From its root, print the tables for this host's programs.
+
+```sh
+bin/hgl-ai install programs cli install bridge.one > programs.toml
+```
+
+Use the assigned host label in place of `one`. Without roles the command
+lists every unit under its plain name. Both `deploy-agent` and
+`deploy-agent.<host>` use the `deploy` unit. The running installer finds the root
+above `units/`. To read another package, pass `--root DIR`. The paths point
+to the resolved files. Add `--contracts` for the build home's contract tree
+and `--replace` to mark each program for replacement.
+
+Put the host's `machine`, `user`, `host` and `endpoint` before the first
+table. Add the settings and other tables from step 3 and supply the host's
+credentials separately. Keep the package in place through staging.
+
+```sh
+bin/hgl-ai install stage < programs.toml
+```
+
+The package does not contain the hub server program.
 
 ## One scheduler for the fleet
 
@@ -367,7 +406,7 @@ bootstrap or the bridge migration below.
 |---|---|
 | `build.toml`, `deploy.toml` | Private 0600 `install stage` files for the same host, endpoint and `uname -n`, under different role names |
 | `build.tar` | Native toolchain, private Cargo and Git settings, read-only forge include, worker keys, contracts, tools (including nats, nats-server and node), programs and stage sources |
-| `deploy.tar` | Host deploy-agent key, contracts, archived manifests and stage sources. Only a seat host also takes the bridge key, roles, adaptors and all three Codex executables |
+| `deploy.tar` | Host deploy-agent key, contracts, archived manifests and stage sources. Only a seat host also takes the bridge key, roles, adaptors, all three Codex executables and the native Rust distribution of the series in `rust-toolchain.toml` under `toolchain/` (including `rustfmt`) |
 | `install`, `helper`, `reboot` | Reviewed native hgl-ai-install, hgl-ai-deploy-mac and hgl-ai-reboot-mac |
 
 Use reviewed archives relative to each new home. Include only inputs,
@@ -574,6 +613,7 @@ session. No Mac has run this yet: its tests play launchd, the account records an
 | `install prepare` | Makes the private directories. What is there stays |
 | `install stage < FILE` | As step 3, for `bridge.<host>`, `builder.<host>`, `tester.<host>`, roles, seat adaptors and commands. Put `credentials/<role>.<host>.cred` there first, 0600. For `scheduler` see "One scheduler for the fleet". The workers also need `toolchain`, `[tree]`, `[contracts]` and their tools, as in "The build home of a Mac". `[landing]`, `[manifests]`, the workers' forge login, shared places and every other service are refused |
 | `install login ACCOUNT --runtime RUNTIME [--pasted] [--reauth]` | Signs an account in. A runtime whose CLI has no login directory of its own on macOS (Claude, AGY) is refused: it could replace your own sign-in |
+| `install login ACCOUNT --remove` | Takes the registration away, see step 5. The CLI keeps its own sign-in |
 | `install apply [--bridge-exit-seconds N]` | Writes and loads a LaunchAgent for each staged service, now and for each login. One that runs with the same definition is left alone, one that ended is started again, and one that was disabled is enabled. `N` is how long the bridge may end its running turns before launchd kills it: 86400, or what an earlier run set |
 | `install stop [SERVICE...]` | Ends all or these, and removes their definitions. The stack stays. Do it before a stage that replaces a program, for all services before one that replaces `cap`, then `apply` |
 | `doctor` | Also has rows for the directories, for each LaunchAgent and for each profile's confinement. After `prepare` alone it has the first two |
@@ -697,6 +737,15 @@ The agent's report on the hub outlives this, and the agent halts at a roll from 
 than its report has. So the script lets a unit in again only as the release that it had last, which
 the newest `UNITS.back-N` says, and with the program that is there: stage that one, print the script
 for it, and let deploy roll on from there.
+
+To add the pinned formatter to a seat set up with this procedure, unpack the
+distribution into `toolchain/` as the seat login. If the services are paired,
+drain them and use the original script's `back` before changing definitions.
+Empty `queue-bridge` in the seat home. Stop the bootstrap bridge and verify
+that `launchctl print system/org.hgl-ai.v3.bridge` says `not running`. Use the
+updated installer to restage the bridge and roles launchers with the releases
+last recorded by deploy. Print and check a new `install mac-pairs` script,
+then apply it as root to install the updated launchd definitions.
 
 A later stage may name another `reboot`, but sudo then refuses it and a planned restart fails.
 The proof of an automatic roll is #2636. The script has
@@ -953,15 +1002,20 @@ proxy are yours to check before the command, which cannot see them (#4030):
   only for that home: another v3 home of this host keeps its own console. The host has one
   `hgl-v3-console.service`, so the command refuses to take it over for another hub. The hub's
   login gives up its earlier key. The hub takes the change by a reload, so no v3 service stops.
-- **To move it to another hub:** `systemctl disable --now hgl-v3-console`, remove that file, and
-  run the command for the other hub. The next `install apply` of the hub that it leaves gives
+- **Its login is set apart first**, in `/etc/hgl-v3/console-login`, before the handover. From
+  then on no agent signs in under it, also while a run was cut off before the service. To give
+  up on that login run the command with another one. Without another one, first stop the service
+  with `systemctl disable --now hgl-v3-console`: while it runs, no agent may have its login. Then
+  remove the file, and `/etc/systemd/system/hgl-v3-console.service` where its `User=` names the
+  login: a stopped service still sets its login apart.
+- **To move it to another hub:** `systemctl disable --now hgl-v3-console`, remove the key's
+  file, and run the command for the other hub. The next `install apply` of the hub that it leaves gives
   the console a new key in that hub's login, by a reload. That key asks nothing, as at the
   first start, and the earlier one ends. Do not remove the file for less: a console that still
   runs loses its hub with that apply, until `install console FILE` runs again.
-- **The console sends no request yet**, whatever the contracts say (`ASK_NOTHING` in
-  `src/hub.rs`), until the corrections to its sign-in are read again (#3931). After that only
-  a key under its own login may, and the command puts none there without a user in
-  `sign_in`. One that the hub's login holds only reads.
+- **The console's own key** can send the requests named for it in the contracts (#3931).
+  The command puts a key under the console's own login only with a user in `sign_in`.
+  A console key held by the hub's login has no request permissions.
 - **The port is below 1024**, so no agent can take this one and stand in for the page while
   the console is stopped. That is all it holds. The session's cookie also goes to every other
   HTTPS port of the same name, and an agent behind one of those gets it. The cookie alone is
@@ -1108,7 +1162,9 @@ key is this App's: the unit's own proof is #4349.
   1. As root: `systemctl disable --now hgl-v3-release`. Delete the user `v3-release` on the
      forge, and the App's key on GitHub. The tag rules may stay.
   2. As root, remove `/etc/hgl-v3/release-key.toml`. While it is there, doctor has a failed row
-     `release service` and the hub keeps the key.
+     `release service` and the hub keeps the key. Only where an agent is to have the login
+     later, remove `/etc/hgl-v3/release-login` and
+     `/etc/systemd/system/hgl-v3-release.service` too: each sets the login apart.
   3. Stop and disable the v3 services, since a key goes. Then apply the hub's own profile
      again (`install profile`, `install apply`), which restarts the hub, and start them.
   4. Remove the unit's login with its home, or `release.cred`, `forge.token` and the App's key
@@ -1450,6 +1506,8 @@ answer_mib = 4                      # the largest answer of the forge or its dat
 
 [snapshot]                          # made if missing, better on another disk
 dir = "/var/backups/hgl-v3"         # the default
+# accept = "<generation>"           # use an earlier after-snapshot on runs without a hub upgrade
+#                                   # at least 12 hexadecimal digits
 
 [forge]
 adaptor = "v3-forge"                # the default: the adaptor's user

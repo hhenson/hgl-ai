@@ -100,12 +100,33 @@ impl Checkout {
     }
 }
 
+/// What the fetch service sets for each step, for the recipe's variables to refer to.
+const STEP_ENV: [&str; 5] = [
+    "HGL_AI_BUILD_ID",
+    "HGL_AI_SRC",
+    "HGL_AI_BUILD_DIR",
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_BUILD_DIR",
+];
+
 /// The supervisor owns the checkout and has assigned this process to the job.
-pub fn run_in_job(tree: &Path, name: &str) -> anyhow::Result<ExitStatus> {
+pub fn run_in_job(
+    tree: &Path,
+    name: &str,
+    jobs: Option<std::num::NonZeroUsize>,
+) -> anyhow::Result<ExitStatus> {
     let tree = Directory::open(tree, false)?;
     let mut text = String::new();
     tree.read("recipe.toml")?.read_to_string(&mut text)?;
-    let mut cmd = crate::powershell::plan(tree.path(), &text, name)?;
+    let jobs = jobs.map_or_else(
+        || prepared::hub::LiveStepWidth::new().reread(),
+        std::num::NonZeroUsize::get,
+    );
+    let known = STEP_ENV
+        .iter()
+        .filter_map(|key| Some(((*key).to_owned(), std::env::var(key).ok()?)))
+        .collect();
+    let mut cmd = crate::powershell::plan_with_jobs(tree.path(), &text, name, jobs, known)?;
     let cwd = cmd.get_current_dir().expect("PowerShell plan sets cwd");
     anyhow::ensure!(cwd.starts_with(tree.path()), "cwd outside checkout");
     let _cwd = Directory::open(cwd, false)?;

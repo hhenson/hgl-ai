@@ -12,7 +12,7 @@ use hgl_ai_lander::journal::{Record, UnreadDrop};
 use serde::Deserialize;
 use std::pin::Pin;
 
-mod owed;
+pub(super) mod owed;
 
 const COPY: &str = "doc.lander.renewal.demo.renew-1";
 const PLAN: &str = "doc.lander.renewal.demo.renew-1.plan";
@@ -233,6 +233,43 @@ async fn a_lost_attempt_is_stated_once_if_it_landed_and_else_its_ask_lands_later
         let merge = &landed[0].body["merge"]["merge_commit"];
         assert_eq!(fleet.on(MAIN).await?, *merge);
         assert!(refused(&hub).is_empty());
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The landing was stated before its attempt was lost. The mark says for which task.
+#[tokio::test]
+async fn a_stated_scoped_landing_is_settled_only_for_the_task_of_its_mark() -> Result<()> {
+    use super::repository::{ONLY, change, set_up};
+    for task in [12, 99] {
+        let rig = change("", None, &["src/b"]).await?;
+        let (fleet, hub) = set_up(rig, ONLY, Work::Pass).await?;
+        fleet.scoped()?;
+        left_open(&fleet, &hub, true).await?;
+        let mut open = attempt_of(&hub);
+        assert_eq!(open["scoped"]["land"]["issue"], 12);
+        open["state"] = json!("Landed");
+        let mut event = Record::deserialize(&open)?.landed()?;
+        event.about.as_mut().unwrap().issue = Some(task);
+        fleet.hub("lander").publish(event).await?;
+        let (at, _) = edit(&fleet, |value| {
+            value["attempt"]["staged"]["tree"] = json!(7);
+        })
+        .await?;
+        let (_lander, mut running) = fleet.start(fleet.site()).await?;
+        if task == 12 {
+            done(renewal(&fleet, at).await?);
+            assert_eq!(attempt_of(&hub), Value::Null);
+            assert_eq!(fleet.asks().await?, json!([]));
+        } else {
+            tokio::select! {
+                reply = renewal(&fleet, at) => panic!("another task was accepted: {reply:?}"),
+                _ = running.wait(|s| s.deferred.iter().any(|id| id == "renew-1")) => {}
+            }
+            assert!(fleet.hub("lander").doc_get(PLAN).await?.is_none());
+        }
+        assert_eq!(stated(&hub, LANDED).len(), 1);
         running.stop().await?;
     }
     Ok(())

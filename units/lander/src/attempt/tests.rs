@@ -57,6 +57,8 @@ fn a_refusal_belongs_to_its_attempt() {
 fn the_message_keeps_the_nanoseconds_and_a_fence_states_no_landing() -> Result<()> {
     let created = "2026-12-20T04:15:30.123456789Z";
     let land = Land {
+        repo: None,
+        issue: None,
         pr: 12,
         base: "a".repeat(40),
         head: "b".repeat(40),
@@ -101,6 +103,269 @@ macro_rules! example {
         )))
         .unwrap()
     };
+}
+
+#[test]
+fn flow_marks_keep_the_exact_decision_including_supporting_waivers() -> Result<()> {
+    for good in [
+        example!("lander/landing-attempt.v5.examples/ok/flow-with-waiver"),
+        example!("lander/landing-attempt.v5.examples/ok/units-gate"),
+        example!("lander/landing-attempt.v5.examples/ok/train-tested-waiver"),
+    ] {
+        let Mark::Train(train) = Mark::read(&format!("lander mark\n\n{good}\n"))? else {
+            panic!("expected a flow train");
+        };
+        assert_eq!(serde_json::to_value(&train)?, good);
+        for member in &train.land.members {
+            let audit = member.audit()?.unwrap();
+            let event = serde_json::json!({"mark":"rules","units":[],"judged":audit,
+                "merge":{"previous_main":train.land.base,"merge_commit":member.merge,
+                    "resulting_main":train.land.tip}});
+            assert!(schema::accepts("evt.lander.landed.v1", &event));
+            if train.nonce == "flow-waived-train" {
+                let tests: Vec<_> = audit["exceptions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|x| x["proof"] == "tested")
+                    .collect();
+                assert_eq!(tests.len(), if member.pr == 14 { 2 } else { 1 });
+                if member.pr == 14 {
+                    assert_eq!(tests[0]["kind"], "omitted");
+                }
+                let waived = tests.last().unwrap();
+                assert_eq!(waived["kind"], "waived");
+                assert_eq!(waived["by"], "operator");
+                assert!(waived["until"].is_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn earlier_marks_ignore_flow_extensions_and_keep_the_original_gate() -> Result<()> {
+    for old in [
+        example!("lander/landing-attempt.v2.examples/ok/train"),
+        example!("lander/landing-attempt.v4.examples/ok/one-member"),
+    ] {
+        let mut extended = old.clone();
+        extended["land"]["rules_rev"] = "unrelated".into();
+        extended["land"]["repo"] = "other".into();
+        extended["land"]["mode"] = 7.into();
+        extended["land"]["hold_labels"] = serde_json::json!([]);
+        extended["land"]["members"][0]["issue"] = 123.into();
+        extended["land"]["members"][0]["judged"] = serde_json::json!({"needs":[]});
+        let train = Train::read(extended)?;
+        assert!(train.needs_gate());
+        assert_eq!(serde_json::to_value(train)?, old);
+    }
+    let mut single = example!("lander/landing-attempt.v1.examples/ok/rules");
+    single["land"]["repo"] = 5.into();
+    single["land"]["issue"] = "unrelated".into();
+    let land = Attempt::of_message(&format!("lander mark\n\n{single}\n"))?
+        .land
+        .unwrap();
+    assert_eq!((land.repo, land.issue), (None, None));
+    Ok(())
+}
+
+#[test]
+fn scoped_marks_are_read_whole_with_the_task_of_each_member() -> Result<()> {
+    let read = |v: &Value| Mark::read(&format!("lander mark\n\n{v}\n"));
+    let good = example!("lander/landing-attempt.v6.examples/ok/rules");
+    let Mark::Single(single) = read(&good)? else {
+        panic!("expected a single landing");
+    };
+    assert_eq!(serde_json::to_value(&single)?, good);
+    assert_eq!(Attempt::of_message(&single.message()?)?, single);
+    let land = single.land.clone().unwrap();
+    assert!(land.is_of("Demo") && !land.is_of("other"));
+    let again = Attempt::scoped(&single.receiver, &single.nonce, land, "demo", 7);
+    assert_eq!(again, single);
+
+    for (good, tasks) in [
+        (
+            example!("lander/landing-attempt.v7.examples/ok/units"),
+            &[7, 13][..],
+        ),
+        (
+            example!("lander/landing-attempt.v7.examples/ok/train"),
+            &[7, 13],
+        ),
+        (
+            example!("lander/landing-attempt.v7.examples/ok/one-member"),
+            &[7],
+        ),
+    ] {
+        let Mark::Train(train) = read(&good)? else {
+            panic!("expected a train");
+        };
+        assert_eq!(serde_json::to_value(&train)?, good);
+        assert_eq!(Train::read(serde_json::to_value(&train)?)?, train);
+        assert!(train.message().is_ok() && train.needs_gate());
+        let named: Vec<_> = train
+            .land
+            .members
+            .iter()
+            .map(|m| m.issue.unwrap())
+            .collect();
+        assert_eq!(named, tasks);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scoped_mark_without_its_scope_or_a_bound_is_refused() {
+    let refused = |v: &Value| Mark::read(&format!("lander mark\n\n{v}\n")).is_err();
+    let single = example!("lander/landing-attempt.v6.examples/ok/rules");
+    let units = example!("lander/landing-attempt.v7.examples/ok/units");
+    for bad in [
+        example!("lander/landing-attempt.v6.examples/reader-bad/no-turn-bound"),
+        example!("lander/landing-attempt.v7.examples/reader-bad/mixed-evt-creation"),
+        example!("lander/landing-attempt.v7.examples/reader-bad/repeated-pr"),
+        // The receiver refuses this mode, so no landing has it.
+        example!("lander/landing-attempt.v7.examples/ok/waive-gate"),
+    ] {
+        assert!(refused(&bad), "{bad}");
+    }
+    for good in [&single, &units] {
+        assert!(!refused(good));
+        let count = good["land"]["evidence"]["hub"].as_array().unwrap().len();
+        for i in 0..count {
+            let mut bad = good.clone();
+            let rows = bad["land"]["evidence"]["hub"].as_array_mut().unwrap();
+            let gone = rows.remove(i);
+            let subject = gone["subject"].as_str().unwrap();
+            // One work record of several can go: the saved proofs name them all.
+            let work = subject.contains("doc_builder") || subject.contains("doc_tester");
+            if !work {
+                assert!(refused(&bad), "{subject}");
+            }
+        }
+    }
+    // The evidence counts only on its own stream, and work only by its exact key.
+    for good in [&single, &units] {
+        for (subject, field, value) in [
+            ("evt.bridge.turn", "stream", "OTHER"),
+            ("evt.bridge.turn", "stream", "KV_doc_rules"),
+            ("$KV.doc_rules.rules", "stream", "EVT"),
+            ("$KV.doc_rules.rules", "stream", "KV_doc_lander"),
+            ("$KV.doc_owner.thread.", "stream", "KV_doc_forge"),
+            ("$KV.doc_forge.risk.", "stream", "KV_doc_owner"),
+            ("$KV.doc_builder.build.", "stream", "KV_doc_tester"),
+            ("$KV.doc_tester.run.", "stream", "KV_doc_builder"),
+            (
+                "$KV.doc_builder.build.",
+                "subject",
+                "$KV.doc_builder.build.>",
+            ),
+            (
+                "$KV.doc_builder.build.",
+                "subject",
+                "$KV.doc_builder.build.*",
+            ),
+            (
+                "$KV.doc_builder.build.",
+                "subject",
+                "$KV.doc_builder.build.other",
+            ),
+            ("$KV.doc_tester.run.", "subject", "$KV.doc_tester.run.>"),
+        ] {
+            let mut bad = good.clone();
+            let rows = bad["land"]["evidence"]["hub"].as_array_mut().unwrap();
+            let row = rows
+                .iter_mut()
+                .find(|b| b["subject"].as_str().unwrap().starts_with(subject))
+                .unwrap();
+            row[field] = value.into();
+            assert!(refused(&bad), "{subject} {value}");
+        }
+    }
+    // The architect's bar adds the objection without the designer's read.
+    for good in [&single, &units] {
+        let mut barred = good.clone();
+        let rows = barred["land"]["evidence"]["hub"].as_array_mut().unwrap();
+        let mut objection = rows[0].clone();
+        assert_eq!(objection["stream"], "EVT");
+        objection["subject"] = "evt.roles.blocked".into();
+        rows.push(objection);
+        assert!(!refused(&barred));
+        let rows = barred["land"]["evidence"]["hub"].as_array_mut().unwrap();
+        rows.last_mut().unwrap()["stream"] = "OTHER".into();
+        assert!(refused(&barred));
+    }
+    // A scope that the typed mark would drop.
+    for (field, value) in [("pr", 12), ("issue", 7)] {
+        let mut bad = units.clone();
+        bad["land"][field] = value.into();
+        assert!(refused(&bad), "{field}");
+    }
+    let mut member = units.clone();
+    member["land"]["members"][1]["repo"] = "Demo".into();
+    assert!(!refused(&member));
+    member["land"]["members"][1]["repo"] = "other".into();
+    assert!(refused(&member));
+    let mut mixed = single;
+    mixed["land"]["members"] = serde_json::json!([]);
+    assert!(refused(&mixed));
+    let mut one = example!("lander/landing-attempt.v7.examples/ok/one-member");
+    one["land"]["mode"] = "repository".into();
+    one["land"].as_object_mut().unwrap().remove("gate");
+    assert!(refused(&one));
+    // The designer's read rests on three subjects.
+    let mut half = units;
+    let mut read = half["land"]["evidence"]["hub"][0].clone();
+    read["subject"] = "evt.roles.done".into();
+    let rows = half["land"]["evidence"]["hub"].as_array_mut().unwrap();
+    rows.push(read);
+    assert!(refused(&half));
+}
+
+#[test]
+fn flow_risk_uses_the_key_token_but_waivers_name_the_repository() -> Result<()> {
+    let mut mark = example!("lander/landing-attempt.v5.examples/ok/flow-with-waiver");
+    let land = &mut mark["land"];
+    land["repo"] = "demo.one_two".into();
+    land["members"][0]["judged"]["needs"][1]["waiver"]["value"]["repo"] = "demo.one_two".into();
+    land["evidence"]["hub"][3]["subject"] = "$KV.doc_forge.risk.demo_2eone_5ftwo.12".into();
+    let train = Train::read(mark.clone())?;
+    train.check_repo("demo.one_two")?;
+    mark["land"]["evidence"]["hub"][3]["subject"] = "$KV.doc_forge.risk.demo.one_two.12".into();
+    assert!(Train::read(mark).is_err());
+    Ok(())
+}
+
+#[test]
+fn flow_recovery_rejects_mixed_revisions_tasks_and_missing_support() {
+    assert!(
+        Train::read(example!(
+            "lander/landing-attempt.v5.examples/reader-bad/row-revision-mismatch"
+        ))
+        .is_err()
+    );
+    let mut holds = example!("lander/landing-attempt.v5.examples/ok/units-gate");
+    holds["land"]["hold_labels"] = serde_json::json!([]);
+    assert!(Train::read(holds).is_err());
+    let mut omitted = example!("lander/landing-attempt.v5.examples/ok/flow-with-waiver");
+    omitted["land"]["hold_labels"] = serde_json::json!([]);
+    assert!(Train::read(omitted).is_ok_and(|train| !train.needs_gate()));
+    let good = example!("lander/landing-attempt.v5.examples/ok/train-tested-waiver");
+    for path in [
+        "/land/rules_rev",
+        "/land/members/0/issue",
+        "/land/members/1/judged/omitted/0/set/rev",
+    ] {
+        let mut bad = good.clone();
+        *bad.pointer_mut(path).unwrap() = 99.into();
+        assert!(Train::read(bad).is_err(), "{path}");
+    }
+    let mut bad = good;
+    bad["land"]["members"][1]["judged"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tested_waiver");
+    assert!(Train::read(bad).is_err());
 }
 
 #[test]
@@ -255,6 +520,30 @@ fn answers_and_refusals_are_read_as_their_contracts_have_them() -> Result<()> {
 }
 
 #[test]
+fn a_v2_refusal_reports_the_blocking_place() -> Result<()> {
+    let blocked =
+        example!("forge/receiver-refusal.v2.examples/ok/member-turn-after-unrelated-turns");
+    let unreadable = example!("forge/receiver-refusal.v2.examples/ok/unreadable-place");
+    let line = |prefix: &str, body: &Value| format!("remote: {prefix}{body}\n");
+    let refusal = line(REFUSED_V2, &blocked);
+    let read = Refusal::read(&refusal, "scoped-units").unwrap();
+    assert_eq!(read.action(false, true), "judge again");
+    assert_eq!(serde_json::to_value(read.hub)?, blocked["hub"]);
+    assert!(Refusal::read(&refusal, "another-attempt").is_none());
+    let other = Refusal::read(&line(REFUSED_V2, &unreadable), "scoped-units").unwrap();
+    assert_eq!(Value::from(other.reason), unreadable["reason"]);
+    assert!(other.hub.is_none());
+    assert!(Refusal::read(&line("hgl-refused-v3 ", &blocked), "scoped-units").is_none());
+    for bad in [
+        example!("forge/receiver-refusal.v2.examples/bad/hub-without-found"),
+        example!("forge/receiver-refusal.v2.examples/bad/no-nonce"),
+    ] {
+        assert!(Refusal::read(&line(REFUSED_V2, &bad), "scoped-units").is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_missing_repository_needs_a_single_receiver_diagnostic() {
     let missing = "remote: Error: the forge has no repository 7";
     let refusal = NoAnswer(format!("{missing}    \nerror: failed to push\n"));
@@ -383,5 +672,43 @@ fn a_unit_train_refuses_incomplete_or_ambiguous_evidence() {
         let mut value = good.clone();
         *value.pointer_mut(path).unwrap() = bad;
         assert!(Train::read(value).is_err(), "{path}");
+    }
+}
+
+#[test]
+fn flow_refusals_preserve_the_member_and_reason_and_explain_what_follows() {
+    for (reason, changed, action) in [
+        ("rules_rev expected 44, received 43", true, "judge again"),
+        ("PR 12 reviewed waiver expired", true, "judge again"),
+        (
+            "PR 12 no-hold repository frozen",
+            false,
+            "wait, then judge again",
+        ),
+        (
+            "PR 12 no-finding blocking review",
+            false,
+            "wait, then judge again",
+        ),
+        (
+            "PR 12 tested missing evt.builder.built",
+            false,
+            "wait, then judge again",
+        ),
+        (
+            "PR 12 row revision expected 40, received 41",
+            false,
+            "wait, then judge again",
+        ),
+        ("unreadable EVT place 4200", false, "wait, then judge again"),
+    ] {
+        let output = format!(
+            "remote: {REFUSED_V2}{}",
+            serde_json::json!({"nonce":"mine","reason":reason})
+        );
+        let refusal = Refusal::read(&output, "mine").unwrap();
+        assert_eq!(refusal.reason, reason);
+        assert_eq!(refusal.action(changed, false), action);
+        assert_eq!(refusal.action(false, true), "ask the operator");
     }
 }

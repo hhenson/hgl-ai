@@ -446,10 +446,10 @@ async fn a_pass_that_fresh_replaces_as_it_is_told_gives_no_verdict() {
     let (w, mut service) = start_gated(&p, &e, dir.path(), &[&gate]).await;
     deliver_build(&mut p, &mut service, &built).await;
     gate.reached(w.drained()).await;
-    // The build is read as the pass is saved, and again before the verdict.
-    let read = hold_run(&p, &built);
+    // The build is read again between the saved pass and its verdict.
+    let read = hold_read_after(&p, &built, |r| r["id"] == GATE_RUN && r["status"] == "pass");
     gate.open();
-    read.reached().await;
+    let read = read.await;
     fresh(&mut p, &mut service).await;
     read.open();
     gate.open();

@@ -82,13 +82,15 @@ impl Site {
     }
 
     async fn serve(&self) -> Running {
+        let late = standby::Late::new(true);
+        late.begin(Builder::new(
+            Contracts::built().unwrap(),
+            self.worker.clone(),
+        ));
         Builder::service(self.h.clone())
             .boot(self.h.clock().now(), Some("Display-Name"))
             .started(self.h.clock().now())
-            .start(Builder::new(
-                Contracts::built().unwrap(),
-                self.worker.clone(),
-            ))
+            .start(late)
             .await
             .unwrap()
     }
@@ -688,7 +690,7 @@ async fn without_and_again_check_only_the_remaining_sdk_needs() {
     h.doc_create(&key(FIRST), old.clone()).await.unwrap();
     assert!(
         site.worker
-            .validate_local(h, &old["asked"], None)
+            .validate_local(h, &old["asked"], None, None)
             .await
             .is_err()
     );

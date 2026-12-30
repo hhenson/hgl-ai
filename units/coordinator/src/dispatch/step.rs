@@ -114,6 +114,7 @@ struct Ask {
     land: Option<(u64, String)>,
     /// The change whose reviewer is asked again: its PR and head.
     review: Option<(u64, String)>,
+    writer_aside: Option<String>,
     /// The task is to end.
     closes: bool,
     /// The bridge of the worker's host does not answer.
@@ -162,6 +163,19 @@ fn read(req: &Message) -> Result<Ask, String> {
         }
         _ => (None, None),
     };
+    let writer_aside = match value.get("set_aside") {
+        Some(v) if step == "review" => Some(
+            v.as_str()
+                .filter(|s| hgl_ai_kit::hub::is_head(s))
+                .ok_or("set-aside commit must be a full commit")?
+                .to_owned(),
+        ),
+        Some(_) => return Err("a writer line can only be set aside for review".into()),
+        None => None,
+    };
+    if writer_aside.is_some() && b["reason"].as_str().is_none_or(|s| s.trim().is_empty()) {
+        return Err("setting aside a writer line needs a reason".into());
+    }
     let over = value["over"] == true;
     if over && value.get("account").is_none() {
         return Err("--over needs --account: one on a host whose bridge answers".into());
@@ -174,6 +188,7 @@ fn read(req: &Message) -> Result<Ask, String> {
         reason: text(&b["reason"]).unwrap_or_default(),
         land,
         review,
+        writer_aside,
         closes: step == "closed",
         over,
     })
@@ -189,6 +204,7 @@ fn asked_by(request: &str, ask: &Ask, max_bytes: usize) -> AskedBy {
         conflict: None,
         failed: None,
         over: ask.over,
+        keeps: None,
     }
 }
 
@@ -291,6 +307,11 @@ pub(super) async fn at_rest(
     if let Some(id) = row.open_note(hub, &doc).await? {
         return Ok(Err(format!("its worker's last note is not over: {id}")));
     }
+    no_turn(hub, worker, over).await
+}
+
+/// The same, whatever note waits.
+async fn no_turn(hub: &dyn Hub, worker: &Worker, over: bool) -> Result<Result<Value, String>> {
     let doc = closing::worker_doc(hub, worker).await?;
     let doc = doc.context("the worker's document moved")?;
     if doc["cleared"] == true || doc.get("ended").is_some() {
@@ -495,7 +516,7 @@ impl Handling<'_> {
         if j.row.routing.unwanted(request, now.as_ref()) {
             j.save(hub, rev).await?;
             return refused(
-                "its review or its sign-off no longer holds at this head, or an answer to its \
+                "a required join proof no longer holds at this head, or an answer to its \
                  review stands in the way: see hgl-ai coordinator why"
                     .into(),
             );
@@ -648,6 +669,9 @@ impl Handling<'_> {
             return refused(landed.what());
         }
         let tasks = self.reading.slots(hub, &mut s).await?;
+        if let Some(labels) = tasks.labels(task, j.row.labelled()) {
+            s.labels.insert(task.clone(), labels);
+        }
         let docs = tasks.of(task);
         let Some(state) = docs.first().map(|doc| &doc.value) else {
             return refused("state has no such task".into());
@@ -658,6 +682,9 @@ impl Handling<'_> {
         let mut asked = asked_by(request, ask, tuning.step_reason_bytes);
         if let Some((pr, head)) = &ask.review {
             let change = (*pr, head.as_str());
+            if let Some(commit) = &ask.writer_aside {
+                return Box::pin(self.set_aside_writers(hub, j, rev, change, commit, asked)).await;
+            }
             let waits = crate::question::aside(&j.row.asks_owner(hub, &self.reading).await?);
             if Self::first_review(&j.row, request, waits.is_some()) {
                 if let Some(waits) = &waits {
@@ -666,7 +693,7 @@ impl Handling<'_> {
                 let asked = (asked, waits.into_iter().collect());
                 return Box::pin(self.review_past(hub, j, rev, change, asked)).await;
             }
-            let order = Box::pin(self.again(hub, &j.row, &s, change, asked.clone())).await?;
+            let order = Box::pin(self.again(hub, &mut j.row, &s, change, asked.clone())).await?;
             let order = match order {
                 Ok(order) => order,
                 Err(why) => return refused(why),
@@ -697,8 +724,23 @@ impl Handling<'_> {
         }
         let history = history.filter(|h| !h.cleared);
         let bound = history.is_some_and(|h| h.current.is_some());
+        let mut unsent = None;
         if bound {
-            let doc = match at_rest(hub, &j.row, &worker, ask.over).await? {
+            let found = if ask.account.is_some() {
+                // What waits for the worker goes with it, and is the turn that the
+                // step gives. As in `at_rest`, it is read before the turn.
+                let doc = closing::worker_doc(hub, &worker).await?;
+                let doc = doc.context("the worker's document moved")?;
+                asked.keeps = j.row.waiting_note(hub, &doc, tuning.history_reads).await?;
+                no_turn(hub, &worker, ask.over).await?
+            } else {
+                at_rest(hub, &j.row, &worker, ask.over).await?
+            };
+            if asked.keeps.is_some() {
+                // These are for a note of the step's own. The decision has the first.
+                (unsent, asked.failed) = (asked.conflict.take(), None);
+            }
+            let doc = match found {
                 Ok(doc) => doc,
                 Err(why) => return refused(why),
             };
@@ -739,20 +781,8 @@ impl Handling<'_> {
                     set_aside.push("start_labels has none of its labels alone".into());
                 }
             }
-            s.tasks.insert(task.clone(), j.row.work.clone());
-            self.reading
-                .restore(hub, task, &mut s, Some((&rules, &self.landing, tuning)))
-                .await?;
-            let usage = self.reading.usage(hub).await?;
-            let (signed_out, waiting) = allowance::state(hub).await?;
-            s.waiting_offers = waiting;
-            let pool = Pool {
-                rules: &rules,
-                snapshot: &s,
-                usage: &usage,
-                signed_out: &signed_out,
-                now: hub.clock().now(),
-            };
+            let accounts = self.accounts(hub, rules, &j.row, &mut s).await?;
+            let pool = accounts.pool(&s);
             let named = Named {
                 account: ask.account.as_deref(),
                 model: ask.model.as_deref(),
@@ -769,6 +799,15 @@ impl Handling<'_> {
             if !set_aside.is_empty() {
                 pick.reason += &format!("; set aside: {}", set_aside.join("; "));
             }
+            if let Some(note) = &asked.keeps {
+                pick.reason += &format!("; {note} waits, and goes with the worker");
+            }
+            if let Some(c) = &unsent {
+                pick.reason += &format!(
+                    "; not sent back: the merge conflict of {} with {}",
+                    c.head, c.base
+                );
+            }
             pick.reason += &format!("; the operator: {}", asked.reason);
             j.reserve(&worker, &pick.binding)?;
             j.row.pending = Some(Step {
@@ -783,6 +822,7 @@ impl Handling<'_> {
                 scope: None,
                 asked: Some(asked.clone()),
                 resent: None,
+                moved: None,
                 worker,
                 class,
                 choice: Ok(pick),
@@ -797,6 +837,53 @@ impl Handling<'_> {
             done: false,
         };
         Box::pin(self.take_up(hub, j, rev, step)).await
+    }
+
+    async fn set_aside_writers(
+        &self,
+        hub: &dyn Hub,
+        mut j: Journal,
+        rev: Revision,
+        (pr, head): (u64, &str),
+        commit: &str,
+        asked: AskedBy,
+    ) -> Result<Result<Vec<String>, String>> {
+        let task = j.row.task.clone();
+        let review = &mut j.row.review;
+        let already_saved = review
+            .writer_aside
+            .as_ref()
+            .is_some_and(|aside| aside.asked.request == asked.request);
+        if !already_saved {
+            let Some(now) = review.visit() else {
+                return Ok(Err(
+                    "the task has no open pull request with a known head".into()
+                ));
+            };
+            if (now.pr, now.head.as_str()) != (pr, head) || review.awaits_push() {
+                return Ok(Err("the pull request or head is no longer current".into()));
+            }
+            let rules = rules(hub).await?;
+            if review.writers.chain(&task, head, &rules).is_ok() {
+                return Ok(Err("no detached writer line to set aside".into()));
+            }
+            if let Err(why) = review.writers.chain_with(&task, head, &rules, Some(commit)) {
+                return Ok(Err(why));
+            }
+            review.writer_aside = Some(crate::review::WriterAside {
+                pr,
+                head: head.into(),
+                commit: commit.into(),
+                asked,
+                published: false,
+            });
+            let trigger = hub.events_tail().await?.seq;
+            review.refresh(&task, trigger, None, &rules, &self.landing);
+            j.save(hub, Some(rev)).await?;
+        }
+        let trigger = hub.events_tail().await?.seq;
+        Box::pin(self.route(hub, &task, trigger)).await?;
+        Ok(Ok(vec![format!("detached writer line at {commit}")]))
     }
 
     /// `--over`, where a bind of the worker is open on a host whose bridge does
@@ -852,14 +939,14 @@ impl Handling<'_> {
             binding.number, binding.host
         );
         *voided = Some(what.clone());
-        let (asked, resent) = (step.asked.is_some(), step.resent.is_some());
-        let incomplete = step.incomplete_labels && !resent;
+        let (asked, in_place) = (step.asked.is_some(), step.in_place());
+        let incomplete = step.incomplete_labels && !in_place;
         j.reservations
             .retain(|(w, b)| *w != worker || *b != binding);
         if incomplete {
             j.row.work.class = None;
         }
-        if !asked && !resent {
+        if !asked && !in_place {
             // If this step is refused, the task waits on for a place.
             j.row.wants_room = true;
         }

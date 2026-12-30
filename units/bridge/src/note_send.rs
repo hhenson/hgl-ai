@@ -175,6 +175,12 @@ pub(super) fn is_thread(id: &str, words: &Value) -> bool {
     token.is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// A unit's name, as `file.unit.v1` has it: `^[a-z][a-z0-9-]{0,31}$`. State
+/// ignores a `unit:` label with any other.
+fn is_unit(s: &str) -> bool {
+    kit::hub::is_host(s) && s.starts_with(|c: char| c.is_ascii_lowercase())
+}
+
 /// Of the forge's writes a worker may ask for one: a new issue in its task's
 /// repository, which it labels with units alone. The first line of the text
 /// says who proposed it, where nothing that the worker wrote can hide it.
@@ -191,13 +197,12 @@ fn check_proposal(name: &str, role: &str, task: (&str, u64), body: &mut Value) -
     );
     for label in body["labels"].as_array().into_iter().flatten() {
         let label = label.as_str().context("a label is no text")?;
-        let unit = label.strip_prefix("unit:").unwrap_or_default();
+        let Some(unit) = label.strip_prefix("unit:") else {
+            anyhow::bail!("a worker may give a new issue unit:* labels only, not {label}");
+        };
         ensure!(
-            !unit.is_empty()
-                && unit
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
-            "a worker may give a new issue unit:* labels only, not {label}"
+            is_unit(unit),
+            "a unit: label takes a unit's name (^[a-z][a-z0-9-]{{0,31}}$), not {label}"
         );
     }
     // A body without a text is left for the contract to refuse.
@@ -406,6 +411,8 @@ impl Handler {
                 continue;
             }
             let ready = draft.clone().expected_events_tail(tail);
+            // Each reservation can follow a conflict or a long PR scan.
+            ways::check_grant(&self.bus, &doc.value["turn"]["waived"]).await?;
             match self.bus.hub.publish(ready).await {
                 // Another event took the place. Check ownership again before
                 // reserving another, keeping the original message id.
@@ -906,9 +913,13 @@ impl Handler {
             return event.send(&self.bus, &self.doc, &self.cfg.name, row).await;
         }
         let journaled = row.is_some();
-        if let Some(row) = row {
+        if let Some(mut row) = row {
             let mut doc = self.bus.record(&self.doc).await?;
             ensure!(doc.value["turn"]["id"] == self.turn, "turn ended");
+            if row["kind"] == "build" && row["purpose"] == "ready" {
+                // Keep the turn's rule with the wait after its draft is cleared.
+                row["ready_flow"] = doc.value["turn"]["flow"].clone();
+            }
             let mut next = doc.value.clone();
             Self::insert_ask(&mut next, row)?;
             if let Err(error) = doc.save(&self.bus, next).await {
@@ -1477,6 +1488,48 @@ mod relay_tests {
         (p, handler, ready)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn ready_must_repeat_the_saved_rule_even_after_the_rules_change() {
+        let (p, handler, _) = ready_relay().await;
+        let mut message = json!({"kind":"evt.roles.ready","body":{"text":"Release passed"},
+            "about":{"repo":"demo","issue":12,"pr":40,"head":"a".repeat(40)}});
+        let rule = json!({"id":"first","rev":17,"needs":["tested-alone"]});
+        message["body"]["rule"] = rule.clone();
+        let error = handler.send(&message).await.unwrap_err();
+        assert!(error.to_string().contains("Omit Ready.rule"));
+        assert!(p.hub.stored().is_empty());
+        {
+            let mut doc = handler.bus.record(&handler.doc).await.unwrap();
+            let mut next = doc.value.clone();
+            next["turn"]["flow"] = rule.clone();
+            doc.save(&handler.bus, next).await.unwrap();
+        }
+        p.hub
+            .connect("rules")
+            .doc_create(RULES, json!({"flow":[]}))
+            .await
+            .unwrap();
+        for wrong in [
+            json!({"id":"other","rev":17,"needs":["tested-alone"]}),
+            json!({"id":"first","rev":18,"needs":["tested-alone"]}),
+            json!({"id":"first","rev":17,"needs":[]}),
+            Value::Null,
+        ] {
+            message["body"]["rule"] = wrong;
+            let error = handler.send(&message).await.unwrap_err();
+            assert!(error.to_string().contains("Copy this turn's flow"));
+        }
+        message["body"].as_object_mut().unwrap().remove("rule");
+        let error = handler.send(&message).await.unwrap_err();
+        assert!(error.to_string().contains("Copy this turn's flow"));
+        assert!(p.hub.stored().is_empty());
+        message["body"]["rule"] = rule.clone();
+        handler.send(&message).await.unwrap();
+        assert_eq!(p.hub.stored().len(), 1);
+        let event = p.hub.stored()[0].decode().unwrap();
+        assert_eq!(event.body["rule"], rule);
+    }
+
     fn deferred_ready() -> Value {
         let head = "a".repeat(40);
         json!({"kind":"req.builder.run","about":{"repo":"demo","issue":12,"head":head},
@@ -1492,6 +1545,7 @@ mod relay_tests {
         assert_eq!(asks[0]["ref"], request.body["id"]);
         assert_eq!(asks[0]["head"], request.body["head"]);
         assert_eq!(asks[0]["expected"], "release");
+        assert_eq!(asks[0].get("ready_flow"), Some(&doc.value["turn"]["flow"]));
         assert!(asks[0].get("request").is_none());
     }
 
@@ -1512,6 +1566,12 @@ mod relay_tests {
 
     async fn recorded_ready_after_timeout(retry: bool, cut_cleanup: bool) {
         let (p, handler, _) = ready_relay().await;
+        if cut_cleanup {
+            let mut doc = handler.bus.record(&handler.doc).await.unwrap();
+            let mut next = doc.value.clone();
+            next["turn"]["flow"] = json!({"id":"demo","rev":17,"needs":["tested-alone"]});
+            doc.save(&handler.bus, next).await.unwrap();
+        }
         let ask = deferred_ready();
         let send = handler.send_result(&ask, None);
         tokio::pin!(send);
@@ -1815,6 +1875,56 @@ mod relay_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_waiver_revoked_between_reservations_stops_the_retry() {
+        let (p, handler, mut ready) = ready_relay().await;
+        let writer = p.hub.connect("rules");
+        let now = handler.bus.hub.clock().now();
+        let grant = json!({"repo":"demo","issue":12,"head":"a".repeat(40),
+            "proof":"tested-alone","until":utc_stamp(now + chrono::Duration::minutes(1)),
+            "set":{"by":"operator","reason":"runner offline","rev":1,"at":utc_stamp(now)}});
+        let at = writer
+            .doc_create(RULES, json!({"waivers":{"restore":grant}}))
+            .await
+            .unwrap();
+        {
+            let mut doc = handler.bus.record(&handler.doc).await.unwrap();
+            let mut next = doc.value.clone();
+            let turn = &mut next["turn"];
+            turn["notes"] = json!([]);
+            turn["start"]["notes"] = json!([]);
+            turn["override"] = json!("waiver-1");
+            turn["start"]["override"] = json!("waiver-1");
+            turn["waived"] = json!({"request":"waiver-1","waiver":"restore","grant":grant});
+            doc.save(&handler.bus, next).await.unwrap();
+        }
+        ready.body["override"] = json!("waiver-1");
+        let publish = p.hub.gate("publish:evt.roles.ready");
+        let send = handler.publish(ready, None);
+        tokio::pin!(send);
+        tokio::select! {
+            result = &mut send => panic!("missed first attempt: {result:?}"),
+            () = publish.reached() => {}
+        }
+        let host = handler.bus.host().unwrap();
+        let body = json!({"host":host,"trees":[],"work_root_free_gb":1});
+        handler
+            .bus
+            .hub
+            .publish(Draft::new("evt.bridge.host", body))
+            .await
+            .unwrap();
+        writer.doc_update(RULES, json!({}), at).await.unwrap();
+        publish.open();
+        assert!(
+            send.await
+                .unwrap_err()
+                .to_string()
+                .contains("no longer in force")
+        );
+        assert_eq!(p.hub.stored().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn continuous_event_traffic_exhausts_ready_attempts_without_speaking() {
         let (p, handler, _) = ready_relay().await;
         let message = json!({"kind":"evt.roles.ready","body":{"text":"Release passed"},
@@ -1863,6 +1973,37 @@ mod relay_tests {
         body["repo"] = json!("demo");
         body["labels"] = json!(["unit:bridge"]);
         body
+    }
+
+    #[test]
+    fn a_proposed_unit_label_has_a_units_name() {
+        let check = |label: &str| {
+            let mut body = json!({"op":"create_issue","repo":"demo","labels":[label]});
+            check_proposal("worker.debug.demo.12", "debugger", ("demo", 12), &mut body)
+        };
+        let longest = format!("unit:{}", "a".repeat(32));
+        for label in ["unit:a", "unit:bridge", "unit:a-2", &longest] {
+            check(label).unwrap();
+        }
+        let long = format!("{longest}a");
+        for label in [
+            "unit:",
+            "unit:Big_Name",
+            "unit:Bridge",
+            "unit:big_name",
+            "unit:2a",
+            "unit:-a",
+            "unit:a,ready",
+            "unit:a\n",
+            &long,
+        ] {
+            let why = check(label).unwrap_err().to_string();
+            assert!(
+                why.starts_with("a unit: label takes a unit's name"),
+                "{why}"
+            );
+            assert!(why.ends_with(label), "{why}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

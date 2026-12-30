@@ -5,7 +5,7 @@ Pieces R1 (hgl-ai#4348), R4 (hgl-ai#4351), R2 (hgl-ai#4349), R3 (hgl-ai#4350), R
 hgl-ai#4341: the release list, `status`, `plan`, `prepare`, which takes a release through its
 proofs, reviews, blockers, rehearsal, recheck, and where needed the question to the owner, the
 request for a review (hgl-ai#4639), the client of GitHub, the sync, the intake of what the public
-opens there, and the ways past a stop (hgl-ai#4783, hgl-ai#4985). The service tags and publishes
+opens there, and the ways past a stop (hgl-ai#4783, hgl-ai#4985, hgl-ai#5029). The service tags and publishes
 nothing yet. What it writes is its own documents, issues, `evt.release.question`, `main` by the
 sync, and on GitHub the branch of a rehearsal, whose workflows it starts.
 
@@ -15,7 +15,7 @@ sync, and on GitHub the branch of a rehearsal, whose workflows it starts.
   `run-REPO` (an open run that `serves` does not name, or one there that cannot be read),
   `sync-REPO` (how its sync stands) and `intake-REPO` (how its intake stands),
   `evt.release.stopped.v1` (hgl-ai#4564), `evt.release.question.v1` (hgl-ai#4354), and
-  `override` v3 with `base`, `skip` and `unskip`.
+  `override` v4 with `base`, `review-renew`, `skip` and `unskip`.
 - Consumes `evt.scheduler.tick.v1` (the schedules `release-prepare` and `github-sync`),
   `evt.lander.landed.v1`, `evt.release.published.v1`, `evt.roles.receipt.v2`,
   `evt.coordinator.decision.v2` (a review that it asked for, and the end of a task),
@@ -28,17 +28,20 @@ sync, and on GitHub the branch of a rehearsal, whose workflows it starts.
   `prepare REPO [VERSION]`, `sync REPO`, `again REPO`, `withdraw REPO`,
   `abandon REPO VERSION`, `override`, `github-proof SCRATCH_REPO`.
 
-**Requests.** `req.release.run.v1` is served whole. `override.release.v3` is served in part:
+**Requests.** `req.release.run.v1` is served whole. `override.release.v4` is served in part:
 `publish` and `settle` come with hgl-ai#4357. Neither is in `provides` yet: a unit's contract
 test plays every example of what stands there, on a hub with no run and with no forge.
-`skip` and `unskip` are read by `override.release.v2` too: one that the version before left half
-done is finished under its own number.
+`skip` and `unskip` are read by `override.release.v2` and `v3` too, and `base` by `v3`: one that
+an earlier version left half done is finished under its own number.
 
 ## The list
 
 `release.toml` says what is released, what is only synced, and nothing else. A repository
 that is not in it is never pushed. It is part of the program: a change to it lands, and is
 installed, as any other change to the unit.
+
+The version of hgl-ai is `package.version` in `units/cli/Cargo.toml`. The entry for
+`hgl-ai-cli` in `units/cli/Cargo.lock` must give the same version.
 
 The reader takes a list that matches the contract and refuses one that contradicts itself:
 a repository that stands in it twice; a need that the list does not release or sync to
@@ -109,10 +112,10 @@ cut that names no release, stops it at once with `hgl-ai release withdraw REPO`.
   held, it is a stop of its own, `waits`. The next run takes that document away when it starts.
 - **A need that never comes** is mended by another cut. With a version file that takes a new
   version too, since the cut is where the version landed: the same one gives the same cut.
-- **No way yet:** a row of a landing (`doc.release.landing.REPO.ROW`) that cannot be read is
-  refused whole: the landing does not pass, in this run or a later one. The run tries until its
-  limit and stops with `again`, and its reason names the row (hgl-ai#5029). A landing that no
-  receipt can name waits for `override publish` (hgl-ai#4357).
+- **A row of a landing that cannot be read** (`doc.release.landing.REPO.ROW`) is refused whole:
+  the landing does not pass, in this run or a later one. That does not mend by waiting, so the run
+  stops at `reviews` at once. Its reason names each such row and the commands past it, below.
+- **No way yet:** a landing that no receipt can name waits for `override publish` (hgl-ai#4357).
 
 #### Which landing a tag stands for
 
@@ -136,6 +139,41 @@ names it. In doubt an earlier one is safe: what counts as released is never revi
 - **The record,** `evt.release.override`, has the repository, the commit and the tag in `item`.
 - **`status`** shows the command from the first look that met the stall, by `prepare` or a tick, until
   one finds the landing. A restart forgets it until the next such look.
+
+#### A row of a landing that cannot be read
+
+`hgl-ai release override review-renew REPO ROW --at REVISION --reason REASON` (hgl-ai#5029), after
+`withdraw` and before the next `prepare`. The stop gives all three as they are typed. ROW is the
+last part of the document's name: the number of the pull request, or the commit. REVISION is the
+one that the operator read.
+
+No part of such a row is evidence, however sound it looks. So the landing gets a new review issue,
+and only a receipt for that one can pass it. The forge gives no number twice, so no receipt from
+before names it.
+
+- **It is refused** where the row can be read, is at another revision or is not there, and where the
+  repository has an open run, which is ended first. The id of the request has at most 100
+  characters, since the key of the new issue has it.
+- **What it does,** in this order: the row is copied as it is to
+  `doc.release.aside.REPO.ROW.REVISION`, for a person; each `doc.release.asked.REPO.ISSUE` that
+  names it is taken away, so the events of an old issue change nothing; and the row is replaced by
+  one that has only `renewed`, the id of the request. A request that is cut off is finished, and one
+  that comes twice acts once, by `doc.release.renewed.ID`.
+- **The old issues** are named in the answer and in the record, in `set_aside`. The operator can
+  close them. The next `prepare` files the new one.
+- **The lander's word does not pass such a landing,** also where its event comes again. A receipt
+  that came while the row could not be read was passed by, and is for an old issue.
+
+Two limits:
+
+- With the row the lander's word is lost. The head then comes from the merge's second parent. If the
+  merge has none, no receipt can name it, and only `override publish` passes it (hgl-ai#4357).
+- That this landing had mended what a review of another one found is forgotten too. The way of that
+  other issue still works: close it with the reason, and open it again once `status` says so. That
+  asks for one more review.
+
+A row that is no JSON at all is not reached: the hub's client gives no such document. The run then
+waits and tries again, the log says why, and `review-renew` is refused with that reason.
 
 ### Proofs, reviews and blockers
 
@@ -253,7 +291,7 @@ The hub keeps events for 14 days, so the unit keeps what it needs of them in doc
 own, which no other unit reads: `doc.release.landing.REPO.PR`, what a pull request landed as,
 its receipts, the issue that asks for its review, from before it is filed, the closing of that
 issue and the last request; `doc.release.asked.REPO.ISSUE`, the row of such an issue; and `doc.release.waits.REPO`, the causes of the run with their issues, and its rehearsal. The
-start of a run takes away the rows of what is out.
+start of a run takes away the rows of what is out. One that cannot be read stays, and is logged.
 
 ### Settings
 
@@ -522,6 +560,7 @@ has a run.
 | A needed release is not out | `hgl-ai release prepare` for that repository; `withdraw` where it never will be, once another is named and, with a version file, a new version has landed |
 | What the run waits for cannot be read | `hgl-ai release withdraw REPO` |
 | A pin or a needed commit is not on GitHub | `hgl-ai release sync` for that repository; `withdraw` where the list does not send it there |
+| What is known of a landing cannot be read | `hgl-ai release withdraw REPO`; the reason has the two that follow it, `override review-renew REPO ROW --at REVISION` for each row and `prepare REPO` |
 | A proof was not run | `hgl-ai build again`, `hgl-ai test again` |
 | A proof failed or its commit status is missing, a landing has no review, a blocker is open, the rehearsal failed; each with its issue | `hgl-ai release override publish REPO COMMIT` |
 | Every check held at the recheck (or the owner approved waived items), and the run is in `publishing` before the tag, which is as far as this version goes | Release by hand (hgl-ai#4340), then `hgl-ai release withdraw REPO` |

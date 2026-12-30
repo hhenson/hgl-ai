@@ -390,7 +390,7 @@ fn a_target_whose_check_cannot_be_named_is_refused() {
         ),
         ("doc.release.run.v1", "/properties/stop/properties/step"),
         (
-            "override.release.v3",
+            "override.release.v4",
             "/oneOf/2/properties/item/properties/step",
         ),
         (
@@ -421,6 +421,20 @@ fn a_target_whose_check_cannot_be_named_is_refused() {
         assert!(got.contains("is named `pypi`"), "{got}");
         list(&form("assets", pypi));
     }
+}
+
+#[test]
+fn hgl_ai_uses_the_cli_version_in_the_manifest_and_lock() {
+    let list = List::own().unwrap();
+    let how = &list.release("hgl-ai").unwrap().how;
+    assert_eq!(
+        how.files(),
+        ["units/cli/Cargo.toml", "units/cli/Cargo.lock"]
+    );
+
+    let manifest = how.read(0, include_str!("../../cli/Cargo.toml")).unwrap();
+    let lock = how.read(1, include_str!("../../cli/Cargo.lock")).unwrap();
+    assert_eq!(manifest, lock);
 }
 
 /// The steps of each repository, in their order, by their names in `doc.release.run.v1`.

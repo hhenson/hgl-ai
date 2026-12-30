@@ -163,6 +163,133 @@ fn event(kind: &str, n: u64) -> Draft {
     Draft::new(kind, json!({ "n": n }))
 }
 
+/// On a fresh EVT stream, observe State while idle, working, absent and replaced.
+pub async fn observes_a_reader(f: &dyn Fixture, remove: impl AsyncFnOnce()) {
+    let state = f.connect("state").await;
+    let watcher = f.connect("watcher").await;
+    let observe = async || {
+        watcher
+            .reader_state("state", "state", crate::hub::EVENTS)
+            .await
+            .unwrap()
+    };
+    let filters = ["evt.state.work".into()];
+    assert_eq!(observe().await, None);
+    let mut deliveries = state.consume("state", &filters).await.unwrap();
+    let publish = async |n| state.publish(event("evt.state.work", n)).await.unwrap();
+    for n in 1..=20 {
+        assert_eq!(publish(n).await.place.seq, n);
+        next(&mut deliveries).await.ack().await.unwrap();
+    }
+    let start = observe().await.unwrap();
+    assert_eq!((start.settled, start.waiting), (20, 0));
+    for n in 21..=32 {
+        publish(n).await;
+    }
+    // A later record on a different subject must not enter the waiting count.
+    state.publish(event("evt.state.other", 1)).await.unwrap();
+    let idle = crate::ReaderState {
+        waiting: 12,
+        ..start
+    };
+    assert_eq!(observe().await, Some(idle));
+    assert_eq!(observe().await, Some(idle));
+    let last = publish(33).await.place;
+    state.publish(event("evt.state.other", 2)).await.unwrap();
+    let more = crate::ReaderState {
+        waiting: 13,
+        ..start
+    };
+    assert_eq!(observe().await, Some(more));
+    let one = next(&mut deliveries).await;
+    assert_eq!((one.place().seq, one.delivered), (21, 1));
+    assert_eq!(observe().await, Some(more));
+    one.ack().await.unwrap();
+    assert_eq!(
+        observe().await,
+        Some(crate::ReaderState {
+            settled: 21,
+            ..idle
+        })
+    );
+    for _ in 0..12 {
+        next(&mut deliveries).await.ack().await.unwrap();
+    }
+    assert_eq!(
+        observe().await,
+        Some(crate::ReaderState {
+            settled: last.seq,
+            ..start
+        })
+    );
+    drop(deliveries);
+    remove().await;
+    assert_eq!(observe().await, None);
+    assert_eq!(observe().await, None);
+    drop(state.consume("state", &filters).await.unwrap());
+    let new = observe().await.unwrap();
+    assert_ne!(new.created, start.created);
+    assert_eq!((new.settled, new.waiting), (0, 33));
+}
+
+/// On a fresh EVT stream, a wider filter cannot replay skipped work. A new
+/// reader after retention starts immediately before the first retained event.
+pub async fn observes_reader_cursors(f: &dyn Fixture) {
+    let state = f.connect("state").await;
+    let watcher = f.connect("watcher").await;
+    let observe = async |durable: &str| {
+        watcher
+            .reader_state("state", durable, crate::hub::EVENTS)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let a = "evt.state.a";
+    let b = "evt.state.b";
+    let first = state.publish(event(a, 1)).await.unwrap().place;
+    let second = state.publish(event(b, 2)).await.unwrap().place;
+    assert_eq!((first.seq, second.seq), (1, 2));
+    let mut narrow = state.consume("state", &[b.into()]).await.unwrap();
+    let delivery = next(&mut narrow).await;
+    assert_eq!(delivery.place(), &second);
+    delivery.ack().await.unwrap();
+    drop(narrow);
+    let before = observe("state").await;
+    assert_eq!((before.settled, before.waiting), (2, 0));
+    let both = [a.into(), b.into()];
+    let mut wide = state.consume("state", &both).await.unwrap();
+    assert_eq!(observe("state").await, before);
+    let third = state.publish(event(a, 3)).await.unwrap().place;
+    let delivery = next(&mut wide).await;
+    assert_eq!(delivery.place(), &third);
+    delivery.ack().await.unwrap();
+
+    f.remove(&first).await;
+    let mut fresh = state.consume("fresh", &both).await.unwrap();
+    let initial = observe("fresh").await;
+    assert_eq!((initial.settled, initial.waiting), (1, 2));
+    let delivery = next(&mut fresh).await;
+    assert_eq!(delivery.place(), &second);
+    delivery.ack().await.unwrap();
+    assert_eq!(observe("fresh").await.settled, 2);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn observes_reader_cursors_in_memory() {
+    observes_reader_cursors(&Memory::default()).await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn observes_state_in_memory() {
+    let f = Memory::default();
+    observes_a_reader(&f, async || {
+        f.hub.remove_reader("state", "state", crate::hub::EVENTS)
+    })
+    .await;
+}
+
 pub async fn stamps_the_envelope(f: &dyn Fixture) {
     let hub = f.connect("stamp").await;
     let p = hub.publish(event("evt.stamp.done", 1)).await.unwrap();
@@ -360,6 +487,15 @@ impl Hub for SlowHub {
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
         self.hub.consume(durable, filters).await
     }
+    async fn reader_state(
+        &self,
+        identity: &str,
+        durable: &str,
+        stream: &str,
+    ) -> Result<Option<crate::ReaderState>> {
+        self.hub.reader_state(identity, durable, stream).await
+    }
+
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.hub.settled(identity, durable, place).await
     }
@@ -1797,6 +1933,7 @@ async fn silence(f: &dyn Fixture, host: &str) {
         started_at: utc_stamp(f.clock().now()),
         at: utc_stamp(f.clock().now()),
         every_s: 0,
+        silent_after: crate::Alive::SILENT_AFTER,
     })
     .unwrap();
     match hub.doc_get(&sign).await.unwrap() {
@@ -2282,6 +2419,30 @@ pub async fn fetches_by_the_reads_of_its_unit(
     let asker = connect("asker").await;
     let sender = connect("sender").await;
     let reader = connect("reader").await;
+    // Consumer information follows the stream grant, even when subject reads differ.
+    drop(
+        teller
+            .consume("observe", &["evt.teller.other".into()])
+            .await
+            .unwrap(),
+    );
+    let info = reader
+        .reader_state("teller", "observe", "EVT")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.waiting, 1);
+    assert_eq!(
+        asker
+            .reader_state("teller", "observe", "NOTE")
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(matches!(
+        sender.reader_state("teller", "observe", "NOTE").await,
+        Err(HubError::Denied { .. })
+    ));
     // The event that each consumes; first, so that each has read the events once.
     for hub in [&asker, &sender, &reader] {
         assert!(hub.fetch("said").await.unwrap().is_some());

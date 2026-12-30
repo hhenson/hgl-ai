@@ -21,7 +21,7 @@ impl Lander {
             // Rejudge on each proposed parent. Restore individual mode even
             // when the receiver or the evidence store cannot answer.
             lane.train = Some(train);
-            let looked = Box::pin(self.look(lane, s, ask)).await;
+            let looked = Box::pin(self.look(lane, s, ask, None)).await;
             train = lane.train.take().expect("stack");
             let (Ok(answered), mut view, mut judged) = looked? else {
                 return Ok(false);
@@ -51,6 +51,8 @@ impl Lander {
             let unit = target.unit.clone();
             members.push(train.admit(ask, answered.visit.clone(), &mut judged)?);
             candidates.push(Candidate {
+                alone: false,
+                flow: None,
                 ask,
                 answered,
                 view,
@@ -88,6 +90,8 @@ impl Lander {
             change: None,
             originals: &originals,
             after: gate.after(),
+            visit: None,
+            moved: gate.moved(),
             asked: &lane.asked,
             past: None,
             recorded: None,
@@ -111,7 +115,7 @@ impl Lander {
             stack: true,
         };
         let mark = lane.mark.take().context("no stack mark")?;
-        let land = self.land_train(s, r, remote, mark, work, &candidates, false);
+        let land = self.land_train(s, r, remote, mark, work, &candidates, None);
         Box::pin(land).await?;
         Ok(true)
     }

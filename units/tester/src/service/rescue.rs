@@ -19,6 +19,44 @@ fn open(name: &str, row: &Value) -> bool {
     }
 }
 
+/// Builder's first_start requires every earlier attempt to have ended
+/// without a result. Retrying a withdrawn verdict leaves no `replaces`
+/// on the retry itself, so follow the chain back to the first attempt.
+async fn rebuildable_history(h: &dyn Hub, r: &Value) -> Result<bool> {
+    let independent = |run: &Value| {
+        run["replaced"].is_null() && run["replaces"].is_null() && run["reused"].is_null()
+    };
+    if !independent(r) {
+        return Ok(false);
+    }
+    let mut seen = BTreeSet::new();
+    let mut parent = r["retry_of"].clone();
+    while !parent.is_null() {
+        let Some(id) = parent.as_str() else {
+            return Ok(false);
+        };
+        if crate::build::check_build_id(id).is_err() || !seen.insert(id.to_owned()) {
+            return Ok(false);
+        }
+        let Some(doc) = h.doc_get(&key(id)).await? else {
+            return Ok(false);
+        };
+        let old = doc.value;
+        let same = ["asked", "build", "builder", "host", "kind"]
+            .iter()
+            .all(|k| old[k] == r[k]);
+        if old["id"] != parent
+            || !same
+            || !independent(&old)
+            || !matches!(old["status"].as_str(), Some("not-run" | "stopped"))
+        {
+            return Ok(false);
+        }
+        parent = old["retry_of"].clone();
+    }
+    Ok(true)
+}
+
 impl Worker {
     pub(super) fn for_run(&self, r: &Value) -> Self {
         Self {
@@ -36,20 +74,29 @@ impl Worker {
     }
 
     pub(super) async fn watch_claims(&self, h: &Bus) {
+        self.watch_until_quiet(h, "tester claims", || self.follow_once(h))
+            .await;
+    }
+
+    pub(super) async fn watch_until_quiet<F: Future<Output = Result<()>>>(
+        &self,
+        h: &Bus,
+        watch: &'static str,
+        open: impl Fn() -> F,
+    ) {
+        let follow = async {
+            let clock = h.clock();
+            loop {
+                if let Err(e) = open().await {
+                    tracing::warn!(%e,watch,"reopening watch");
+                }
+                clock.until(clock.now() + Duration::seconds(1)).await;
+            }
+        };
         tokio::select! {
             biased;
             _ = self.quieted() => {}
-            _ = self.follow_claims(h) => {}
-        }
-    }
-
-    async fn follow_claims(&self, h: &Bus) {
-        let clock = h.clock();
-        loop {
-            if let Err(e) = self.follow_once(h).await {
-                tracing::warn!(%e, "reopening tester claim watches");
-            }
-            clock.until(clock.now() + Duration::seconds(1)).await;
+            _ = follow => {}
         }
     }
 
@@ -140,10 +187,10 @@ impl Worker {
         let now = self.hub_now(h).await?;
         let mut since = d.created;
         if let Some(sign) = h.doc_get(&name).await? {
-            let Some(every) = sign.value["every_s"].as_u64().filter(|n| *n > 0) else {
+            if sign.value["every_s"].as_u64().is_none_or(|n| n == 0) {
                 return Ok(None);
-            };
-            let Some(end) = gone::holds_until(sign.created, every) else {
+            }
+            let Some(end) = gone::holds_until(sign.created, &sign.value) else {
                 return Ok(None);
             };
             since = since.max(end);
@@ -166,6 +213,7 @@ impl Worker {
         let Some(now) = self.expired(h, d, host).await? else {
             return Ok(true);
         };
+        let rebuildable = rebuildable_history(h, r).await?;
         let intake = self.intake.lock().await;
         let ended = r["closed"] == true
             || r["replaced"].is_object()
@@ -181,7 +229,9 @@ impl Worker {
             not_run(&mut next, "Ready ended or replaced", Some("ended"));
         } else {
             not_run(&mut next, "Ready tester absent after grace", None);
-            next["ready_rebuild"] = true.into();
+            if rebuildable {
+                next["ready_rebuild"] = true.into();
+            }
         }
         next["ended_at"] = utc_stamp(now).into();
         let written = h.doc_update(&d.name, next.clone(), d.revision).await;

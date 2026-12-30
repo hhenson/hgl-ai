@@ -7,7 +7,7 @@ identity = "bridge"
 per_host = true
 
 # Exceptions: it publishes evt.roles.> for the roles it runs, and it writes notes: its
-# roles' (`report`, `distil`) and its own `moved`.
+# roles' (`report`, `distil`) and its own `moved` and `sendback` (for a follow-main conflict).
 [[access]]
 target = { kind = "subjects", subject = "evt.roles.>" }
 access = "w"

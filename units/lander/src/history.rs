@@ -26,9 +26,10 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+mod decisions;
 mod index;
 mod mend;
-use index::{Changes, Index, Lately, Old, Ref};
+use index::{Changes, Index, Lately, Nodes, Ref};
 
 /// Every document of the lander.
 const OWN: &str = "doc.lander.";
@@ -66,7 +67,7 @@ const READS: [&str; 3] = ["evt.roles.done", OBJECTION, DECISION];
 const OBJECTION: &str = "evt.roles.blocked";
 const DECISION: &str = "evt.coordinator.decision";
 /// The rule of the request for the designer's read. That, each request for a
-/// review and an operator's step to land are the decisions that are facts. The
+/// review and operator steps to land or set aside a writer line are facts. The
 /// others follow what the lander says, and would wake it for nothing.
 pub(crate) const READ_RULE: &str = "contract-read";
 
@@ -79,12 +80,19 @@ pub(crate) fn kinds(read: bool, bar: bool) -> impl Iterator<Item = &'static str>
     FACTS.into_iter().chain([NOT_RUN]).chain(reads)
 }
 
+fn writer_decision(m: &Message) -> bool {
+    m.env.kind == DECISION
+        && m.body["action"] == "superseded"
+        && m.body["detached_writer_head"].is_string()
+}
+
 pub fn is_fact(m: &Message) -> bool {
     let kind = m.env.kind.as_str();
     if kind == DECISION {
         let b = &m.body;
         return b["rule"] == READ_RULE
             || b["action"] == "review"
+            || writer_decision(m)
             || (b["action"] == "land" && b["override"].is_object());
     }
     FACTS.contains(&kind) || kind == NOT_RUN || READS.contains(&kind)
@@ -146,6 +154,10 @@ fn names(m: &Message) -> (Option<&str>, Vec<(Option<String>, u64)>) {
     }
     for key in ["task", "seat"] {
         name(b[key]["repo"].as_str().or(home), b[key]["issue"].as_u64());
+    }
+    if m.env.kind == "evt.bridge.turn" {
+        let target = &b["target"];
+        name(target["repo"].as_str().or(home), target["issue"].as_u64());
     }
     if let Some(hub::Seat::Worker { repo, issue, .. } | hub::Seat::Topic { repo, issue, .. }) =
         m.env.from_seat()
@@ -232,6 +244,9 @@ struct Head {
     through: u64,
     /// Places passed without a delivery, as inclusive ranges.
     missing: Vec<(u64, u64)>,
+    /// Older readers counted detached writer decisions as passed places.
+    #[serde(default)]
+    writer_decisions: bool,
     /// The index of the facts in all earlier pages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root: Option<Ref>,
@@ -261,6 +276,7 @@ impl Head {
             made,
             through: 0,
             missing: Vec::new(),
+            writer_decisions: true,
             root: None,
             pages: Vec::new(),
             facts: 0,
@@ -571,13 +587,22 @@ async fn begun(hub: &dyn Hub) -> Result<bool> {
     }
 }
 
+/// The last committed evidence state. Health reads it even while a deferred
+/// scan holds the history lock.
+#[derive(Clone)]
+pub(crate) struct EvidenceHealth {
+    pub(crate) progress: (Time, u64, Option<Lost>),
+    pub(crate) pending: bool,
+}
+
 pub struct History {
+    health: Option<tokio::sync::watch::Sender<EvidenceHealth>>,
     hub: Arc<dyn Hub>,
     head: Head,
     head_revision: Revision,
     index: Index,
-    /// How many pages the head names itself before they move into the index.
-    listed: usize,
+    figures: Figures,
+    recovery: decisions::Recovery,
     /// The facts of the pages that the head names, each with its page.
     recent: BTreeMap<u64, (String, Message)>,
     /// The last page: its revision and its rows.
@@ -590,7 +615,11 @@ pub struct History {
 }
 
 fn row(m: &Message) -> Value {
-    json!({"seq": m.place.seq, "message": m.to_json()})
+    let mut row = json!({"seq": m.place.seq, "message": m.to_json()});
+    if let Some(at) = m.accepted_at() {
+        row["accepted_at"] = json!(at);
+    }
+    row
 }
 
 fn place(row: &Value) -> Result<u64> {
@@ -600,8 +629,11 @@ fn place(row: &Value) -> Result<u64> {
 fn fact(row: &Value) -> Result<Message> {
     let seq = place(row)?;
     let bytes = serde_json::to_vec(&row["message"])?;
-    Message::decode(&bytes, Place::new(hub::EVENTS, seq))
-        .map_err(|_| anyhow::anyhow!("invalid evidence at EVT {seq}"))
+    let mut place = Place::new(hub::EVENTS, seq);
+    if let Some(at) = row.get("accepted_at") {
+        place = place.with_accepted_at(serde_json::from_value(at.clone())?);
+    }
+    Message::decode(&bytes, place).map_err(|_| anyhow::anyhow!("invalid evidence at EVT {seq}"))
 }
 
 /// A page of the copy of the EVT made at `made`. A repair tells by that time whose places
@@ -625,12 +657,16 @@ fn pulls<'a>(facts: impl Iterator<Item = &'a Message>) -> BTreeMap<Name, Pull> {
     pulls
 }
 
+fn fact_key(subject: &str, seq: u64) -> String {
+    format!("{FACT}{subject}!{seq:020}")
+}
+
 /// The rows of the index for these facts, each with its page.
 fn fact_rows<'a>(facts: impl Iterator<Item = (&'a str, &'a Message)>) -> Changes {
     let mut changes = Changes::new();
     for (page, m) in facts {
         for subject in subjects(m) {
-            let key = format!("{FACT}{subject}!{:020}", m.place.seq);
+            let key = fact_key(&subject, m.place.seq);
             changes.insert(key, Some(json!(page)));
         }
     }
@@ -646,9 +682,28 @@ fn pull_rows(changes: &mut Changes, (repo, pr): &Name, pull: &Pull) {
 }
 
 impl History {
+    fn snapshot(&self) -> EvidenceHealth {
+        EvidenceHealth {
+            progress: (self.made(), self.through(), self.lost()),
+            pending: self.recovery_pending(),
+        }
+    }
+
+    pub(crate) fn observe(&mut self) -> tokio::sync::watch::Receiver<EvidenceHealth> {
+        let (send, receive) = tokio::sync::watch::channel(self.snapshot());
+        self.health = Some(send);
+        receive
+    }
+
+    fn report_health(&self) {
+        if let Some(health) = &self.health {
+            health.send_replace(self.snapshot());
+        }
+    }
+
     /// Apply live figure updates for inline head pages, index fanout and caches.
     pub fn configure(&mut self, figures: &Figures) {
-        self.listed = figures.evidence_head_pages.max(1);
+        self.figures.clone_from(figures);
         self.index
             .configure(figures.evidence_index_rows, figures.evidence_index_cache);
         self.read.resize(figures.evidence_page_cache);
@@ -701,25 +756,39 @@ impl History {
         }
     }
 
-    /// [Self::load], where each part of the index is there and unchanged too. Without one,
-    /// no later page can be put away.
-    async fn whole(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
+    /// [Self::saved], where each part of the index is there and unchanged too. Without one,
+    /// no later page can be put away. The flag defers recovery when repeated
+    /// index rotations have exhausted this startup's traversal budget.
+    async fn whole(hub: Arc<dyn Hub>, figures: &Figures) -> Result<(Self, bool)> {
+        let mut remaining = figures.decision_recovery_tries.max(1);
         loop {
-            let mut history = Self::load(hub.clone(), figures).await?;
+            let mut history = Self::saved(hub.clone(), figures).await?;
             let root = history.head.root.clone();
             let Err(e) = history.index.check(root.as_ref()).await else {
-                return Ok(history);
+                return Ok((history, false));
             };
             if !unread::is_unreadable(&e) {
                 // It shows no fault of the index. What rests on that part fails by itself.
                 let why = crate::redact::redact(&e.to_string());
                 tracing::warn!(%why, "the evidence index is not checked");
-                return Ok(history);
+                return Ok((history, false));
             }
             // Another instance can have made a new root since, and taken the old parts away.
             let now = hub.doc_get(HEAD).await?;
             if now.is_some_and(|doc| doc.revision == history.head_revision) {
                 return Err(e);
+            }
+            if history.recovery_pending() {
+                remaining -= 1;
+                if remaining == 0 {
+                    // The old root is gone. Take a fresh readable head and pages
+                    // without starting another traversal before readiness.
+                    let latest = Self::saved(hub, figures).await?;
+                    tracing::warn!(
+                        "evidence index changed during startup, writer decision recovery deferred"
+                    );
+                    return Ok((latest, true));
+                }
             }
         }
     }
@@ -727,7 +796,16 @@ impl History {
     /// [Self::load], where a head that cannot be read, or a page or a part of the index
     /// that it rests on, is made anew first.
     pub async fn reload(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
+        let (mut history, deferred) = Self::checked(hub, figures).await?;
+        if !deferred {
+            history.try_recovery().await?;
+        }
+        Ok(history)
+    }
+
+    async fn checked(hub: Arc<dyn Hub>, figures: &Figures) -> Result<(Self, bool)> {
         let why = match Self::whole(hub.clone(), figures).await {
+            Err(e) if e.is::<Remade>() => return Err(e),
             Err(why) if unread::is_unreadable(&why) => why,
             loaded => return loaded,
         };
@@ -737,9 +815,9 @@ impl History {
             Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => None,
             Err(e) => return Err(e.context(format!("{why:#}, and it is not rebuilt"))),
         };
-        let mut history = Self::load(hub, figures).await?;
+        let mut history = Self::saved(hub, figures).await?;
         history.mended = mended;
-        Ok(history)
+        Ok((history, false))
     }
 
     /// The document that was made anew for this one, and what the health check says of it.
@@ -751,6 +829,23 @@ impl History {
     /// not count yet is delivered again. A counted one that is gone is an
     /// error: its place would read as passed.
     pub async fn load(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
+        let mut history = Self::saved(hub, figures).await?;
+        history.try_recovery().await?;
+        Ok(history)
+    }
+
+    /// A racing delivery also reloads the copy. Keep the retained read across
+    /// that replacement, just as for a conflict on the marker itself.
+    pub(crate) async fn refresh(&mut self, figures: &Figures) -> Result<()> {
+        let (saved, deferred) = Self::checked(self.hub.clone(), figures).await?;
+        self.adopt(saved)?;
+        if !deferred {
+            self.try_recovery().await?;
+        }
+        Ok(())
+    }
+
+    async fn saved(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
         let saved = hub.doc_get(HEAD).await?.context("lost evidence head")?;
         let head = Head::read(saved.value)?;
         // Without the root no fact in the index is found, and its place would read as passed.
@@ -791,7 +886,9 @@ impl History {
                 figures.evidence_index_rows,
                 figures.evidence_index_cache,
             ),
-            listed: figures.evidence_head_pages.max(1),
+            figures: figures.clone(),
+            health: None,
+            recovery: Default::default(),
             hub,
             head,
             head_revision: saved.revision,
@@ -999,9 +1096,9 @@ impl History {
             let fits = rows.len() == 1 || serde_json::to_vec(&value)?.len() <= figures.page_bytes;
             let mut revision = self.page_revision;
             let mut away = BTreeSet::new();
-            let mut old = Old::new();
+            let mut old = Nodes::new();
             if head.pages.is_empty() || !fits {
-                if head.pages.len() >= self.listed {
+                if head.pages.len() >= self.figures.evidence_head_pages.max(1) {
                     (away, old) = self.put_away(&mut head).await?;
                 }
                 // Under a new id, so that two readers never write one page
@@ -1029,8 +1126,12 @@ impl History {
 
     /// Move the first pages that this next head names into its index. A head
     /// from before there was one can name many: some go each time.
-    async fn put_away(&mut self, head: &mut Head) -> Result<(BTreeSet<String>, Old)> {
-        let count = self.listed.min(head.pages.len());
+    async fn put_away(&mut self, head: &mut Head) -> Result<(BTreeSet<String>, Nodes)> {
+        let count = self
+            .figures
+            .evidence_head_pages
+            .max(1)
+            .min(head.pages.len());
         let away: BTreeSet<String> = head.pages.drain(..count).collect();
         let of = |(page, _): &&(String, Message)| away.contains(page);
         let facts = self.recent.values().filter(of);
@@ -1057,12 +1158,16 @@ impl History {
         let at = Some(self.head_revision);
         self.head_revision = write(self.hub.as_ref(), HEAD, value, at).await?;
         self.head = head;
+        self.report_health();
         Ok(())
     }
 
     /// `issues`: what the forge's risk evidence names beside the task. Their
     /// own events count too, in any repository.
     pub async fn view(&mut self, t: Target<'_>, issues: Issues) -> Result<View> {
+        if !self.head.writer_decisions {
+            Box::pin(self.recover_decisions()).await?;
+        }
         let mut wanted: BTreeSet<_> = issues
             .iter()
             .map(|(repo, n)| subject(Some(repo), Some(*n)))
@@ -1152,6 +1257,26 @@ pub struct View {
     pub unproved: Option<String>,
 }
 
+impl View {
+    /// Old evidence pages omit storage times. Recover them from the original
+    /// EVT record where it is still retained, and verify its stream and body.
+    pub(crate) async fn restore_visit_times(&mut self, hub: &dyn Hub, made: Time) -> Result<()> {
+        let missing = |m: &Message| m.accepted_at().is_none() && crate::evidence::visit_evidence(m);
+        if !self.events.iter().any(missing) {
+            return Ok(());
+        }
+        same_evt(hub, made).await?;
+        for m in self.events.iter_mut().filter(|m| missing(m)) {
+            if let Some(live) = hub.read_at(&m.place).await?
+                && live == *m
+            {
+                m.place = live.place;
+            }
+        }
+        same_evt(hub, made).await
+    }
+}
+
 fn names_one(m: &Message, issues: &Issues) -> bool {
     let repo = m.env.about.as_ref().and_then(|a| a.repo.as_deref());
     m.env.kind == "evt.forge.issue"
@@ -1187,5 +1312,7 @@ impl View {
     }
 }
 
+#[cfg(test)]
+pub(crate) use tests::READS_AFTER;
 #[cfg(test)]
 mod tests;

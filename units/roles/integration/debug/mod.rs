@@ -12,7 +12,7 @@ const ASK: &str = "evt-0034-7c1e";
 const KEY: &str = "host-b=demo=12=debug";
 
 fn of_run() -> Value {
-    contract("roles/cmd.roles.turn.v2.examples/ok/debug-first-turn.json")["request"].take()
+    contract("roles/cmd.roles.turn.v3.examples/ok/debug-first-turn.json")["request"].take()
 }
 
 fn of_build() -> Value {

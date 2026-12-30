@@ -61,8 +61,8 @@ the signer. The tap uses [separate grants](#manual-publication).
 
 ## Configure the destinations
 
-Start from [the watcher configuration](../examples/release-back.toml) and
-[the App configuration](../examples/release-back-apps.toml). Set the hub URL,
+Start from the watcher configuration (`examples/release-back.toml`, gone with v2) and
+the App configuration (`examples/release-back-apps.toml`, gone with v2). Set the hub URL,
 both forge origins and owners, the release commit identity, and `reply_author`
 to the **fleet App's** actual bot login including `[bot]`. Enter each App's own
 installation ID for the public owner. Keep credential values in the four private

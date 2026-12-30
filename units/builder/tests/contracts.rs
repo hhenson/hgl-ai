@@ -10,24 +10,67 @@ mod examples;
 #[tokio::test(start_paused = true)]
 async fn service() {
     let e = examples::Examples::new();
-    let manifest = e.manifest();
-    let roots = e.roots();
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().to_path_buf();
-    contract::service_with(
-        &e.roots(),
-        &manifest,
-        |_| {},
-        |hub| async move {
-            let contracts = Contracts::open(&roots).unwrap();
-            let worker = state::seed(hub.as_ref(), &path, &contracts).await;
-            Builder::service(hub)
-                .start(Builder::new(contracts, worker))
-                .await
-        },
-    )
-    .await
-    .assert_clean();
+    // Play every request against its own fixture. The kept gate and its
+    // release share an ID, an addressed host and a 24-hour time window.
+    for (stack, gate) in [(false, false), (true, false), (true, true)] {
+        let roots = e.roots();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_path_buf();
+        let manifest = path.join("unit.toml");
+        let mut unit: toml::Table = include_str!("../unit.toml").parse().unwrap();
+        // Split only the request examples. Both services subscribe to the
+        // same events and the player grants read access from `consumes`.
+        unit.get_mut("provides")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .retain(|v| {
+                let id = v.as_str().unwrap();
+                if id.starts_with("req.") || id.starts_with("override.") {
+                    if id == "req.builder.gate.v1" {
+                        return gate;
+                    }
+                    return !gate
+                        && stack
+                            == matches!(id, "req.builder.run.v3" | "req.builder.release-pack.v1");
+                }
+                true
+            });
+        std::fs::write(&manifest, toml::to_string(&unit).unwrap()).unwrap();
+        contract::service_with(
+            &e.roots(),
+            &manifest,
+            |player| {
+                if stack {
+                    player.clock.set("2026-12-18T16:42:00Z".parse().unwrap());
+                }
+            },
+            |hub| async move {
+                let contracts = Contracts::open(&roots).unwrap();
+                if gate {
+                    // Replay the committed handoff. The separate worker tests admit
+                    // a real pack with the revision calculated from its bytes.
+                    let accepted = include_str!(
+                        "../../../contracts/builder/doc.builder.build.v4.examples/ok/gate-accepted.json"
+                    );
+                    let mut row: serde_json::Value = serde_json::from_str(accepted).unwrap();
+                    row["published"] = true.into();
+                    let name = format!("doc.builder.build.{}", row["id"].as_str().unwrap());
+                    hub.doc_create(&name, row).await.unwrap();
+                }
+                let worker = if stack {
+                    state::stack(hub.as_ref(), &path, &contracts).await
+                } else {
+                    state::seed(hub.as_ref(), &path, &contracts).await
+                };
+                Builder::service(hub)
+                    .start(Builder::new(contracts, worker))
+                    .await
+            },
+        )
+        .await
+        .assert_clean();
+    }
 }
 
 #[test]

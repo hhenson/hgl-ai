@@ -2,6 +2,8 @@ pub mod command;
 pub mod dispatch_hold;
 mod edit;
 mod fleet;
+mod flow;
+mod glob;
 pub mod health;
 mod hold;
 mod redact;
@@ -15,6 +17,7 @@ mod store;
 pub mod usage_dispatch;
 mod validate;
 mod view;
+mod waiver;
 mod ways;
 
 use hgl_ai_kit::{
@@ -112,6 +115,14 @@ impl Unit for Rules {
             "evt.scheduler.tick" if m.env.sender == "scheduler" => {
                 store::expire(h, m.env.time).await
             }
+            "evt.forge.pr" if m.env.sender == "forge" => match m.body["kind"].as_str() {
+                Some("pull-request-opened") => waiver::record_head(h, m).await,
+                Some("pull-request-synchronized") => match waiver::record_head(h, m).await {
+                    Ok(()) => store::apply(h, store::Input::HeadChanged).await.map(|_| ()),
+                    Err(err) => Err(err),
+                },
+                _ => Ok(()),
+            },
             _ => return Handled::Refused("unexpected sender or event".into()),
         };
         match result {
@@ -124,8 +135,13 @@ pub async fn start(h: Arc<dyn Hub>) -> hub::Result<Running> {
     store::apply(h.as_ref(), store::Input::Initialize)
         .await
         .map_err(|e| hub::HubError::Invalid(e.to_string()))?;
+    if let Some(doc) = h.doc_get(RULES).await? {
+        for warning in flow::warnings(&doc.value["flow"]) {
+            tracing::warn!(version = env!("CARGO_PKG_VERSION"), %warning, "live flow rules");
+        }
+    }
     Service::new("rules", env!("CARGO_PKG_VERSION"), h)
-        .consume(&["evt.scheduler.tick", "evt.bridge.account"])
+        .consume(&["evt.scheduler.tick", "evt.bridge.account", "evt.forge.pr"])
         .start(Rules)
         .await
 }
