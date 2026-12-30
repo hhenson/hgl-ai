@@ -13,11 +13,13 @@ struct Standby {
 #[async_trait::async_trait]
 impl Unit for Standby {
     async fn checks(&self, _: &Ctx) -> Vec<Check> {
-        vec![
+        let mut checks = vec![
             Check::ok("standby", "no work until the other bridge ends"),
             self.shown.check(),
             self.programs.check(),
-        ]
+        ];
+        checks.extend(self.programs.formatter().await);
+        checks
     }
 }
 
