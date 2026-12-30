@@ -670,6 +670,8 @@ test("the themes are read on a phone, and a row that is open stays so", options,
   assert.equal(await page.run(() => document.querySelector("nav [aria-current]").textContent), "Themes");
   assert.deepEqual(await page.run(() => rowsOf(".themes")), ["theme:rust-runtime", "theme:feature-a", "none"]);
   assert.match(await page.run(() => rowAt(".themes", "theme:rust-runtime").querySelector("summary").textContent), /^Rust runtime Nobody on it.*2 not started1 blocked/);
+  // A count of zero is said, too.
+  assert.match(await page.run(() => rowAt(".themes", "theme:feature-a").querySelector("summary").textContent), /0 not started0 blocked1 landed in 7 days1 in 24 hours/);
   const fits = () => page.run(() => document.documentElement.scrollWidth <= innerWidth);
   assert.ok(await fits());
   const parts = await page.run(async () => {

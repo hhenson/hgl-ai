@@ -1873,10 +1873,21 @@ test("a landing counts for its theme for 7 days, and apart for 24 hours", () => 
   const { repos: [demo] } = model.themes(all, WEEK, NOW);
   assert.deepEqual(counted(demo), [["Old", 0, 0, 1, 0, 0, 0, true], ["Kit", 0, 0, 1, 0, 3, 1, false]]);
   assert.deepEqual(demo.themes[1].landed.map((r) => r.title), ["A clock no longer stops.", "Fixed: A bell is late", "demo#3"]);
-  // The page is not told of older ones, so it says for how long it counts.
-  const short = model.themes(all, { ...STATUS, landed_hours: 48 }, NOW);
-  assert.deepEqual([short.hours, counted(short.repos[0])[1][5]], [48, 2]);
-  assert.equal(model.themes(all, { ...STATUS, landed_hours: 720 }, NOW).hours, 168);
+  // A longer time on the page "Landed" changes no count.
+  const long = model.themes(all, { ...STATUS, landed_hours: 720 }, NOW);
+  assert.deepEqual([long.hours, counted(long.repos[0])], [168, counted(demo)]);
+});
+
+test("where the page is told of less than a week, no theme is said to have nobody on it", () => {
+  const all = docs(idle(1, ["theme:kit"]), lands(2, "20261220T120000Z", ["theme:kit"]), lands(3, "20261223T110000Z", ["theme:zoo"]));
+  const told = (landed_hours) => {
+    const { hours, repos: [demo] } = model.themes(all, { ...STATUS, landed_hours }, NOW);
+    return [hours, demo.nobody, counted(demo)];
+  };
+  assert.deepEqual(told(48), [48, null, [["Kit", 0, 0, 1, 0, 0, 0, false], ["Zoo", 0, 0, 0, 0, 1, 1, false]]]);
+  // A part of a day is not given as the day.
+  assert.deepEqual(told(12), [12, null, [["Kit", 0, 0, 1, 0, 0, null, false], ["Zoo", 0, 0, 0, 0, 1, null, false]]]);
+  assert.deepEqual(told(24)[2][1], ["Zoo", 0, 0, 0, 0, 1, 1, false]);
 });
 
 test("what has no theme is in the last row, and an issue of unknown labels only while it moves", () => {
@@ -1908,5 +1919,14 @@ test("the repositories of the themes are in the order of their newest landing, t
   const of = (repo, t) => ({ ...t, repo });
   const all = docs(of("alpha", idle(1, ["theme:a"])), of("beta", works(1, ["theme:a"])),
     of("gamma", lands(1, "20261222T100000Z", ["theme:a"])), of("omega", lands(1, "20261223T100000Z", ["theme:a"])));
-  assert.deepEqual(model.themes(all, WEEK, NOW).repos.map((r) => r.repo), ["omega", "gamma", "alpha", "beta"]);
+  const order = (more, status = WEEK) => model.themes({ ...all, ...more }, status, NOW).repos.map((r) => r.repo);
+  assert.deepEqual(order(), ["omega", "gamma", "alpha", "beta"]);
+  // As "Landed" has it, also by a landing that is too old to count here.
+  const older = docs(of("zeta", lands(1, "20261215T100000Z", ["theme:a"])), of("zeta", idle(2, ["theme:a"])));
+  assert.deepEqual(order(older), ["omega", "gamma", "alpha", "beta", "zeta"]);
+  assert.deepEqual(order(older, { ...STATUS, landed_hours: 336 }), ["omega", "gamma", "zeta", "alpha", "beta"]);
+  // One of the rules is there with nothing to show.
+  const rules = { "doc.rules.rules": { repos: ["omega", "bare"] } };
+  assert.deepEqual(order(rules), ["omega", "gamma", "alpha", "bare", "beta"]);
+  assert.deepEqual(model.themes(rules, WEEK, NOW).repos[0], { repo: "bare", themes: [], working: 0, nobody: 0 });
 });

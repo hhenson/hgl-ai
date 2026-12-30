@@ -939,8 +939,8 @@ const themeRow = (repo, x, span) => {
     [h("span", { class: "name" }, x.name, x.nobody ? [" ", badge("warn", "Nobody on it")] : null),
       count(x.active.length, "in work"),
       count(x.queue.length, "in the queue"),
-      count(x.open.length, "not started", x.blocked ? `${x.blocked} blocked` : ""),
-      count(x.landed.length, `landed in ${span}`, x.lately ? `${x.lately} in 24 hours` : "")],
+      count(x.open.length, "not started", `${x.blocked} blocked`),
+      count(x.landed.length, `landed in ${span}`, x.lately === null ? "" : `${x.lately} in 24 hours`)],
     themePart("active", "In work", x.active, (rows) => activeList(rows, "")),
     themePart("landed", "Landed", x.landed, (rows) => h("ul", { class: "list" }, rows.map((r) =>
       h("li", { "data-row": r.key }, a(r.pr?.url ?? r.issue, prose(r.title)), " ", h("small", null, clock(r.since)))))),
@@ -957,9 +957,12 @@ function themesView() {
   return [
     back(),
     h("ul", { class: "card list" }, repos.map((r) => h("li", { "data-row": r.repo }, h("b", null, r.repo), ": ",
-      `${r.working} in work, ${some(r.nobody, "theme has nobody on it", "themes have nobody on them")}.`))),
+      `${r.working} in work${r.nobody === null ? "" : `, ${some(r.nobody, "theme has nobody on it", "themes have nobody on them")}`}.`))),
+    repos.some((r) => r.nobody === null) ? h("p", { class: "quiet" }, `Landings are shown for ${span} only, so this page cannot say which themes have had nobody on them for 7 days.`) : null,
     repos.map((r) => h("section", { "data-part": r.repo }, h("h2", null, r.repo),
-      h("ol", { class: "card list themes" }, r.themes.map((x) => themeRow(r.repo, x, span))))),
+      r.themes.length
+        ? h("ol", { class: "card list themes" }, r.themes.map((x) => themeRow(r.repo, x, span)))
+        : h("p", { class: "empty card" }, "No open issue is known, and nothing has landed lately."))),
   ];
 }
 
