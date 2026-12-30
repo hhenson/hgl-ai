@@ -116,6 +116,35 @@ async fn the_stage_count_starts_nothing() {
     assert_eq!(fleet.item("e1").await.unwrap().get("wake"), None);
 }
 
+/// The settings cap the time of the rules and name the long rows, and each write of the record
+/// says which cap it had.
+#[tokio::test]
+async fn the_settings_cap_the_minutes_and_the_rows() {
+    let long = json!({ "event": BACK, "when": { "unit": ["bridge", "u".repeat(600)] },
+        "stage": "beside", "per_day": 10 });
+    let mut fleet = Fleet::waking(json!([long]), 60).await;
+    let mut settings = settings();
+    settings.tuning.wake_most_minutes = 2;
+    settings.tuning.wake_row_bytes = 512;
+    fleet.live = Arc::new(Live::fixed(settings));
+    let mut up = fleet.start().await;
+    fleet.rolled_back("e1", "bridge").await;
+    fleet.attempts.recv().await.unwrap();
+    assert_eq!(handled(&mut up, "e1").await, Handled::Done);
+    let record = fleet.once(wake::RECORD, |_| true).await;
+    assert_eq!(record["most_minutes"], 2);
+    let named = &record["days"]["20261218"][0]["when"]["(row)"][0];
+    assert!(named.as_str().unwrap().starts_with("sha256:"), "{named}");
+    fleet.after(119);
+    fleet.check("wakes").await;
+    assert!(notes_of(&fleet.bus).is_empty());
+    fleet.after(1);
+    fleet.noted(1).await;
+    assert_eq!(fleet.counted("20261218", 1).await, [1, 1, 1]);
+    let record = fleet.once(wake::RECORD, |_| true).await;
+    assert_eq!(record["most_minutes"], 2);
+}
+
 /// More gathers than one document of the hub can hold: the next event is still counted.
 #[tokio::test]
 async fn an_oversized_record_counts_on() {

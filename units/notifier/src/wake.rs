@@ -22,7 +22,7 @@ use serde_json::{Value, json, to_value};
 
 use crate::{
     item::{Item, PREFIX, QUESTION, Row, short, subject},
-    settings::Live,
+    settings::{Live, Tuning},
 };
 
 const RULES: &str = "doc.rules.rules";
@@ -39,8 +39,6 @@ const KEPT: usize = 256;
 /// The most bytes of the record. The hub takes a document of 64 KiB more, and refuses a
 /// larger one whole.
 const MOST_BYTES: usize = MAX_MESSAGE_BYTES;
-/// The longest that events are gathered, or wait for the deputy, whatever the rules say.
-const MOST_MINUTES: u64 = 24 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -83,9 +81,9 @@ pub struct WakeRow {
 }
 
 impl WakeRow {
-    /// For how long an event waits for the deputy.
+    /// For how long an event waits for the deputy. [`Wakes::of`] has capped it.
     fn wait(&self) -> Duration {
-        Duration::minutes(self.minutes.min(MOST_MINUTES) as i64)
+        Duration::minutes(self.minutes as i64)
     }
 }
 
@@ -105,7 +103,8 @@ pub struct Wakes {
 }
 
 impl Wakes {
-    pub fn of(rules: &Value) -> Result<Self, String> {
+    /// No time in it is longer than `most` minutes.
+    pub fn of(rules: &Value, most: u32) -> Result<Self, String> {
         #[derive(Deserialize)]
         struct Section {
             rows: Vec<WakeRow>,
@@ -124,8 +123,10 @@ impl Wakes {
         };
         let section =
             Section::deserialize(section).map_err(|e| format!("the rules' wakes: {e}"))?;
+        let most = u64::from(most);
         let mut rows: Vec<WakeRow> = Vec::new();
-        for row in section.rows {
+        for mut row in section.rows {
+            row.minutes = row.minutes.min(most);
             // A row given twice is one: an event counts once for it.
             if !rows
                 .iter()
@@ -136,7 +137,7 @@ impl Wakes {
         }
         Ok(Self {
             rows,
-            gather: section.gather_minutes.min(MOST_MINUTES),
+            gather: section.gather_minutes.min(most),
             deputy,
         })
     }
@@ -168,7 +169,8 @@ fn is_from(msg: &Message, control: &str) -> bool {
 
 /// Whether a row lets this event wait for the deputy. A `p1` never does, whatever it says.
 pub(crate) fn may_wait(rules: &Value, msg: &Message) -> bool {
-    let Ok(wakes) = Wakes::of(rules) else {
+    // Whether it waits, and not how long.
+    let Ok(wakes) = Wakes::of(rules, u32::MAX) else {
         return false;
     };
     let mut rows = wakes.matching(msg).into_iter();
@@ -313,6 +315,9 @@ struct Record {
     /// The events last taken: one that comes again is not counted again.
     #[serde(default)]
     seen: Vec<String>,
+    /// The setting `wake_most_minutes` at the last write, for those who read the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    most_minutes: Option<u32>,
 }
 
 fn bytes(v: &impl Serialize) -> usize {
@@ -342,6 +347,30 @@ struct Event {
 }
 
 impl Record {
+    fn rows_mut(&mut self) -> impl Iterator<Item = &mut Row> {
+        let counted = self.days.values_mut().flatten().map(|c| &mut c.row);
+        counted.chain(self.open.iter_mut().map(|g| &mut g.row))
+    }
+
+    /// Name each row as the setting `wake_row_bytes` has it now: it can be lower than when
+    /// the row was written, and an earlier version wrote long rows whole.
+    fn shorten(&mut self, most: usize) {
+        for row in self.rows_mut() {
+            *row = row.kept(most);
+        }
+    }
+
+    /// Name these rows of the rules in full again where the setting is higher than when they
+    /// were written, so that their counts, limits and gatherings go on.
+    fn restore<'a>(&mut self, rows: impl Iterator<Item = &'a Row>, most: usize) {
+        for row in rows.filter(|row| row.kept(most) == **row) {
+            let digested = row.digested();
+            for named in self.rows_mut().filter(|named| **named == digested) {
+                *named = row.clone();
+            }
+        }
+    }
+
     fn row(&self, day: &str, row: &Row, stage: Stage) -> Option<&Counted> {
         let mut rows = self.days.get(day)?.iter();
         rows.find(|c| c.row == *row && c.stage == stage)
@@ -377,13 +406,16 @@ impl Record {
     }
 
     /// Take the event for each of `rows`. False: it was taken before.
-    fn take(&mut self, event: &Event, rows: &[&WakeRow], wakes: &Wakes, keep: Duration) -> bool {
+    fn take(&mut self, event: &Event, rows: &[&WakeRow], wakes: &Wakes, tuning: &Tuning) -> bool {
         if self.seen.contains(&event.woke.id) {
             return false;
         }
         self.seen.push(event.woke.id.clone());
         let over = self.seen.len().saturating_sub(KEPT);
         self.seen.drain(..over);
+        let keep = Duration::days(tuning.keep_days.into());
+        let most = tuning.wake_row_bytes as usize;
+        self.restore(rows.iter().map(|r| &r.row), most);
         for g in &mut self.open {
             if g.hold.is_some_and(|hold| hold <= event.at) {
                 g.held.clear();
@@ -399,7 +431,7 @@ impl Record {
         let oldest = day(event.at - keep);
         self.days.retain(|day, _| *day >= oldest);
         // Each with its row as the record names it.
-        let rows: Vec<(&WakeRow, Row)> = rows.iter().map(|r| (*r, r.row.kept())).collect();
+        let rows: Vec<(&WakeRow, Row)> = rows.iter().map(|r| (*r, r.row.kept(most))).collect();
         let joins = |(r, row): &(&WakeRow, Row)| {
             self.open.iter().position(|g| {
                 g.row == *row
@@ -621,13 +653,9 @@ async fn load(hub: &dyn Hub) -> hub::Result<(Record, Option<Revision>)> {
     };
     let mut record: Record = serde_json::from_value(doc.value)
         .map_err(|e| HubError::Invalid(format!("{RECORD} is not a record of wakes: {e}")))?;
-    // An earlier version wrote long rows and subjects whole.
+    // An earlier version wrote long subjects whole.
     for g in &mut record.open {
         g.subject = short(std::mem::take(&mut g.subject));
-    }
-    let counted = record.days.values_mut().flatten().map(|c| &mut c.row);
-    for row in counted.chain(record.open.iter_mut().map(|g| &mut g.row)) {
-        *row = row.kept();
     }
     Ok((record, Some(doc.revision)))
 }
@@ -683,12 +711,18 @@ pub(crate) async fn holds(hub: &dyn Hub) -> hub::Result<BTreeMap<String, Hold>> 
 
 /// Change the record, unless `change` says that there is nothing to write. This gives the
 /// record as the hub then has it: a full one can have lost what `change` put there.
-async fn change(hub: &dyn Hub, mut change: impl FnMut(&mut Record) -> bool) -> hub::Result<Record> {
+async fn change(
+    hub: &dyn Hub,
+    tuning: &Tuning,
+    mut change: impl FnMut(&mut Record) -> bool,
+) -> hub::Result<Record> {
     loop {
         let (mut record, at) = load(hub).await?;
+        record.shorten(tuning.wake_row_bytes as usize);
         if !change(&mut record) {
             return Ok(record);
         }
+        record.most_minutes = Some(tuning.wake_most_minutes);
         record.fit(MOST_BYTES);
         let value = to_value(&record).expect("a record is JSON");
         let written = match at {
@@ -747,8 +781,10 @@ impl Waker {
         item: bool,
         waits: bool,
     ) -> hub::Result<Option<Hold>> {
+        let settings = self.live.refresh();
+        let tuning = &settings.tuning;
         // Rows that cannot be read stop nothing. Health shows it.
-        let wakes = match Wakes::of(rules) {
+        let wakes = match Wakes::of(rules, tuning.wake_most_minutes) {
             Ok(wakes) => wakes,
             Err(why) => {
                 tracing::error!("{why}");
@@ -759,7 +795,6 @@ impl Waker {
         if rows.is_empty() {
             return Ok(None);
         }
-        let settings = self.live.refresh();
         let now = self.hub.clock().now();
         // As the owner gets it.
         let told = Item::new(msg, &settings, now);
@@ -781,9 +816,8 @@ impl Waker {
             item,
             waits,
         };
-        let keep = Duration::days(settings.tuning.keep_days.into());
-        let taken = change(self.hub.as_ref(), |record| {
-            record.take(&event, &rows, &wakes, keep)
+        let taken = change(self.hub.as_ref(), tuning, |record| {
+            record.take(&event, &rows, &wakes, tuning)
         });
         match taken.await {
             Ok(record) => {
@@ -855,7 +889,8 @@ impl Waker {
                 if named.is_empty() {
                     continue;
                 }
-                change(hub, |record| {
+                let tuning = self.live.refresh().tuning;
+                change(hub, &tuning, |record| {
                     let mut open = record.open.iter_mut();
                     let Some(o) = open.find(|o| o.note == g.note) else {
                         return false;
@@ -877,8 +912,9 @@ impl Waker {
     async fn send(&self, id: &str) -> hub::Result<()> {
         let _guard = self.hold_lock.lock().await;
         let hub = self.hub.as_ref();
+        let tuning = self.live.refresh().tuning;
         let mut fixed = None;
-        change(hub, |record| {
+        change(hub, &tuning, |record| {
             let g = record.open.iter_mut().find(|g| g.note == id);
             let Some(g) = g.filter(|g| {
                 matches!(g.post, Post::Waits | Post::Sending) && !self.has_pending_hold(&g.held)
@@ -935,14 +971,16 @@ impl Waker {
                 }
             }
         };
-        change(hub, |record| {
+        change(hub, &tuning, |record| {
             let mut open = record.open.iter_mut();
             let Some(o) = open.find(|o| o.note == id && o.post == Post::Sending) else {
                 return false;
             };
             if sent {
                 o.post = Post::Sent;
-                record.row_mut(day(g.at), &g.row, g.stage).notes += 1;
+                // As the record names it now: the setting can have changed since.
+                let row = o.row.clone();
+                record.row_mut(day(g.at), &row, g.stage).notes += 1;
             } else {
                 o.post = Post::None;
                 o.items.clear();
@@ -957,11 +995,15 @@ impl Waker {
     pub(crate) async fn check(&self, reads: impl Fn(&str) -> bool) -> Check {
         let hub = self.hub.as_ref();
         let fix = "see hgl-ai rules show and hgl-ai notifier wakes";
+        let tuning = self.live.refresh().tuning;
+        let most = tuning.wake_row_bytes as usize;
         let read = async {
             let rules = hub.doc_get(RULES).await.map_err(|e| e.to_string())?;
             let rules = rules.ok_or_else(|| format!("{RULES} is not there"))?;
-            let wakes = Wakes::of(&rules.value)?;
-            let (record, _) = load(hub).await.map_err(|e| e.to_string())?;
+            let wakes = Wakes::of(&rules.value, tuning.wake_most_minutes)?;
+            let (mut record, _) = load(hub).await.map_err(|e| e.to_string())?;
+            record.shorten(most);
+            record.restore(wakes.rows.iter().map(|r| &r.row), most);
             Ok::<_, String>((wakes, record))
         };
         let (wakes, record) = match read.await {
@@ -977,7 +1019,7 @@ impl Waker {
         let mut shown = Vec::new();
         let mut together = Vec::new();
         for r in &wakes.rows {
-            let row = r.row.kept();
+            let row = r.row.kept(most);
             let name = label(&row, r.stage);
             let own = record.sums(&week, &today, &row, r.stage);
             // Of a day that was too full the counts are no longer known by row.
@@ -1300,6 +1342,15 @@ pub async fn show(hub: &dyn Hub, query: &Query) -> hub::Result<Done> {
 mod tests {
     use super::*;
 
+    const DAY: u32 = 1440;
+
+    fn tuning() -> Tuning {
+        Tuning {
+            keep_days: 15,
+            ..Tuning::default()
+        }
+    }
+
     #[test]
     fn the_rows_and_the_deputy_are_read() {
         let rules = json!({
@@ -1311,15 +1362,15 @@ mod tests {
                 { "event": "evt.a.b", "stage": "instead", "minutes": 9, "per_day": 1 },
             ] },
         });
-        let wakes = Wakes::of(&rules).unwrap();
+        let wakes = Wakes::of(&rules, DAY).unwrap();
         let rows: Vec<_> = wakes.rows.iter().map(|r| (r.stage, r.per_day)).collect();
         assert_eq!(
             rows,
             [(Stage::Count, 0), (Stage::Beside, 2), (Stage::Instead, 1)]
         );
         assert_eq!((wakes.gather, wakes.deputy.as_deref()), (5, Some("aide")));
-        assert_eq!(Wakes::of(&json!({})), Ok(Wakes::default()));
-        let unnamed = Wakes::of(&json!({ "deputy": {} })).unwrap();
+        assert_eq!(Wakes::of(&json!({}), DAY), Ok(Wakes::default()));
+        let unnamed = Wakes::of(&json!({ "deputy": {} }), DAY).unwrap();
         assert_eq!(unnamed.deputy.as_deref(), Some("deputy"));
         for bad in [
             json!([]),
@@ -1327,7 +1378,7 @@ mod tests {
             json!({ "rows": [{ "event": "evt.a.b" }] }),
             json!({ "rows": [{ "event": "evt.a.b", "stage": "later" }] }),
         ] {
-            assert!(Wakes::of(&json!({ "wakes": bad })).is_err());
+            assert!(Wakes::of(&json!({ "wakes": bad }), DAY).is_err());
         }
     }
 
@@ -1335,7 +1386,7 @@ mod tests {
     #[test]
     fn the_record_keeps_a_bounded_time_and_number() {
         let rules = json!({ "wakes": { "rows": [{ "event": "evt.a.b", "stage": "count" }] } });
-        let wakes = Wakes::of(&rules).unwrap();
+        let wakes = Wakes::of(&rules, DAY).unwrap();
         let rows: Vec<_> = wakes.rows.iter().collect();
         let start: Time = "2026-12-18T00:00:00Z".parse().unwrap();
         let mut record = Record::default();
@@ -1352,8 +1403,8 @@ mod tests {
                 item: false,
                 waits: false,
             };
-            assert!(record.take(&event, &rows, &wakes, Duration::days(15)));
-            assert!(!record.take(&event, &rows, &wakes, Duration::days(15)));
+            assert!(record.take(&event, &rows, &wakes, &tuning()));
+            assert!(!record.take(&event, &rows, &wakes, &tuning()));
         }
         assert_eq!((record.seen.len(), record.open.len()), (KEPT, 1));
         assert_eq!(record.days.len(), 16);
@@ -1361,11 +1412,91 @@ mod tests {
         assert_eq!((last[0].wakes, last[0].events), (24, 24));
     }
 
+    #[test]
+    fn no_time_of_the_rules_is_longer_than_the_setting() {
+        let rules = json!({ "wakes": { "gather_minutes": 5000, "rows": [
+            { "event": "evt.a.b", "stage": "instead", "minutes": u64::MAX, "per_day": 1 },
+            { "event": "evt.a.c", "stage": "instead", "minutes": 7, "per_day": 1 }] } });
+        for most in [10, 2880] {
+            let wakes = Wakes::of(&rules, most).unwrap();
+            assert_eq!(wakes.gather, u64::from(most));
+            let waits: Vec<_> = wakes.rows.iter().map(|r| r.wait().num_minutes()).collect();
+            assert_eq!(waits, [i64::from(most), 7]);
+        }
+    }
+
+    /// The setting goes down and up again: one row, one gathering, and the limit of the day.
+    #[test]
+    fn a_row_keeps_its_counts_when_the_setting_changes() {
+        let rules = json!({ "deputy": {}, "wakes": { "rows": [
+            { "event": "evt.a.b", "when": { "unit": ["u".repeat(700)] }, "stage": "beside",
+              "per_day": 1 }] } });
+        let wakes = Wakes::of(&rules, DAY).unwrap();
+        let rows: Vec<_> = wakes.rows.iter().collect();
+        let row = &rows[0].row;
+        let mut record = Record::default();
+        for (n, most) in [1024, 512, 1024, 512].into_iter().enumerate() {
+            let event = Event {
+                subject: "s".into(),
+                woke: Woke {
+                    kind: "evt.a.b".into(),
+                    id: format!("e-{n}"),
+                    title: "t".into(),
+                    link: "l".into(),
+                },
+                at: "2026-12-18T00:00:00Z".parse().unwrap(),
+                item: false,
+                waits: false,
+            };
+            let tuning = Tuning {
+                wake_row_bytes: most,
+                ..tuning()
+            };
+            record.shorten(most as usize);
+            assert!(record.take(&event, &rows, &wakes, &tuning));
+            let counted = &record.days["20261218"];
+            assert_eq!((counted.len(), record.open.len()), (1, 1), "{most}");
+            assert_eq!((counted[0].wakes, counted[0].events), (1, n as u64 + 1));
+            let whole = most == 1024;
+            assert_eq!(counted[0].row == *row, whole);
+            assert_eq!(record.open[0].row, counted[0].row);
+        }
+    }
+
+    /// A row that the record made is kept, also where its event is longer than the setting.
+    #[test]
+    fn a_digest_is_not_shortened_again() {
+        for event in ["evt.a.b".to_owned(), format!("evt.a.{}", "b".repeat(600))] {
+            let long = json!({ "event": event, "when": { "unit": ["u".repeat(700)] } });
+            let long: Row = serde_json::from_value(long).unwrap();
+            let kept = long.kept(512);
+            assert_ne!(kept, long);
+            assert_eq!(kept, long.digested());
+            assert_eq!(kept.kept(512), kept);
+            let others = Row::others(&event);
+            assert_eq!(others.kept(512), others);
+        }
+        let short: Row = serde_json::from_value(json!({ "event": "evt.a.b" })).unwrap();
+        assert!(bytes(&short.digested()) < 512);
+    }
+
+    #[tokio::test]
+    async fn show_has_the_rows_as_they_are_written() {
+        let (bus, _clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = bus.connect("notifier");
+        let row = json!({ "event": "evt.a.b", "when": { "unit": ["u".repeat(3000)] },
+            "stage": "count", "wakes": 1, "events": 1, "notes": 0 });
+        let record = json!({ "days": { "20261218": [row] } });
+        hub.doc_create(RECORD, record).await.unwrap();
+        let done = show(&hub, &Query::default()).await.unwrap();
+        assert_eq!(done.value["days"][0]["rows"][0], row);
+    }
+
     /// 40 wakes of one day, whose notes all wait.
     fn waiting() -> Record {
         let rules = json!({ "deputy": {}, "wakes": { "gather_minutes": 1440, "rows": [
             { "event": "evt.a.b", "stage": "beside", "per_day": 1000 }] } });
-        let wakes = Wakes::of(&rules).unwrap();
+        let wakes = Wakes::of(&rules, DAY).unwrap();
         let rows: Vec<_> = wakes.rows.iter().collect();
         let start: Time = "2026-12-18T00:00:00Z".parse().unwrap();
         let mut record = Record::default();
@@ -1382,7 +1513,7 @@ mod tests {
                 item: true,
                 waits: false,
             };
-            assert!(record.take(&event, &rows, &wakes, Duration::days(15)));
+            assert!(record.take(&event, &rows, &wakes, &tuning()));
         }
         record
     }
@@ -1450,7 +1581,7 @@ mod tests {
     fn a_full_record_keeps_what_waits_for_an_answer() {
         let rules = json!({ "deputy": {}, "wakes": { "gather_minutes": 1440, "rows": [
             { "event": "evt.a.b", "stage": "instead", "minutes": 1440, "per_day": 1000 }] } });
-        let wakes = Wakes::of(&rules).unwrap();
+        let wakes = Wakes::of(&rules, DAY).unwrap();
         let rows: Vec<_> = wakes.rows.iter().collect();
         let start: Time = "2026-12-18T00:00:00Z".parse().unwrap();
         let mut record = Record::default();
@@ -1467,7 +1598,7 @@ mod tests {
                 item: true,
                 waits: true,
             };
-            assert!(record.take(&event, &rows, &wakes, Duration::days(15)));
+            assert!(record.take(&event, &rows, &wakes, &tuning()));
         }
         for g in &mut record.open[..20] {
             g.post = Post::Sent;
@@ -1506,7 +1637,7 @@ mod tests {
         for (per_day, post) in [(5, Post::None), (6, Post::Waits)] {
             let rules = json!({ "deputy": {}, "wakes": { "rows": [
                 { "event": "evt.a.b", "stage": "beside", "per_day": per_day }] } });
-            let wakes = Wakes::of(&rules).unwrap();
+            let wakes = Wakes::of(&rules, DAY).unwrap();
             let event = Event {
                 subject: "s".into(),
                 woke: Woke {
@@ -1521,7 +1652,7 @@ mod tests {
             };
             let mut record = record.clone();
             let rows: Vec<_> = wakes.rows.iter().collect();
-            assert!(record.take(&event, &rows, &wakes, Duration::days(15)));
+            assert!(record.take(&event, &rows, &wakes, &tuning()));
             assert_eq!(record.open[0].post, post);
         }
     }
@@ -1954,9 +2085,9 @@ mod tests {
                 ],
             },
         });
-        let wakes = Wakes::of(&rules).unwrap();
+        let wakes = Wakes::of(&rules, DAY).unwrap();
         let rows: Vec<_> = wakes.rows.iter().collect();
-        let keep = Duration::days(15);
+        let keep = &tuning();
         let mut record = Record::default();
         assert!(record.take(&make("e1", 0), &rows, &wakes, keep));
         assert_eq!(record.open.len(), 2);
