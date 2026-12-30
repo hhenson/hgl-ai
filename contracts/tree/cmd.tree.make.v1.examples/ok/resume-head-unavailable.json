@@ -1,0 +1,36 @@
+{
+  "args": [
+    "--request",
+    "make.json",
+    "--json"
+  ],
+  "exit": 1,
+  "request": {
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "create": {
+      "kind": "implement",
+      "title": "",
+      "delivery": {
+        "stream_created": 1734500000000000000,
+        "seq": 115923
+      },
+      "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+    },
+    "user": {
+      "kind": "turn",
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
+      "turn": "20261219T110000Z-host-b-impl-demo-12-2-1"
+    }
+  },
+  "result": {
+    "error": "the configured task origin cannot supply resume commit 0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+  }
+}
