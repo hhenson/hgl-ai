@@ -2144,7 +2144,11 @@ mod tests {
     #[test]
     fn open_gathering_tracks_total_events_for_count_and_post_sent_joins() {
         let start: Time = "2026-12-18T00:00:00Z".parse().unwrap();
-        let make = |id: &str, mins| event("unit bridge", id, start + Duration::minutes(mins));
+        let make = |id: &str, mins| {
+            let mut event = event("unit bridge", id, start + Duration::minutes(mins));
+            event.woke.kind = "evt.deploy.rolled_back".into();
+            event
+        };
         let rules = json!({
             "deputy": {},
             "wakes": {

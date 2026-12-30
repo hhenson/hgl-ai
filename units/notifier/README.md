@@ -223,6 +223,8 @@ At the stage `instead`, an event that the owner gets waits for `minutes` (at mos
 `wake_most_minutes`) from when the hub took it. One that joins a wake waits until the end of
 that wake's first event. Where `wake_most_minutes` is lowered, the waits already given stay, what
 gathers takes no event past the new limit, and one that would wait longer than it goes at once.
+What gathers already gets its new end with the next event that a row of `wakes` matches. Until
+one comes, its note keeps the time it had.
 
 - **The note** says `until` when. It goes once the events are gathered, and at the latest after
   half of `minutes`, so that the deputy has the other half. An event that comes after it and
