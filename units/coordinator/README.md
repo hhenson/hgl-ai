@@ -99,9 +99,10 @@ the task's if
 
 A task that has not started gets no worker and takes no place. An applied `park`
 names each question, `for` the `owner`. A bind that is out already is finished.
-For a task that has begun, nothing new goes out: no review, sign-off, contract
+For a task that has begun, the question holds back review, sign-off, contract
 read, send-back, repeated request, build or test asked again, word of a Ready that
-the builder refused, turn at the controller's word, or landing ask. One `park` that is `not-acted` names the
+the builder refused and turns at the controller's word. It holds back landing
+asks when join requires `no-hold`. One `park` that is `not-acted` names the
 questions, and state goes on to show where the task stands. A turn that runs
 finishes, and the bridge starts the turn that takes the answer. The controller is
 still told of a worker that stands still. What came meanwhile is kept, and counts
@@ -116,7 +117,7 @@ room with the others, in the usual order.
 `step REPO#N assign`, `review` or `land` takes that one step all the same, and the
 hold stays for the rest. That is so for a first review or landing too, which the
 hold kept back: `review` binds the reviewer that the rules pick, and is refused
-if no review is due. `land` still needs the review and the sign-off. What the step
+if no review is due. `land` checks the same live join requirements as an automatic ask. What the step
 set aside names the question. The lander still refuses a change with an open question
 that names it. A question that nothing will answer is closed with
 `hgl-ai thread close`.
@@ -1530,14 +1531,32 @@ Slice 5 moves candidate order from `crates/gh/src/candidates.rs` and the
 merge review and decision from `crates/gh/src/routing.rs` and
 `routing/{cap,events}.rs` at `564092aba6cbcb1e934fbae7079941e4eb86914e`.
 
-A change has one land step per head. It starts once the review and the
-signoff hold and no finding is open. Changes that one event makes eligible
+A change has one land step per head. The first matching `flow` row in the
+live rules sets `steps.join.needs`. Both flow and review selectors match
+`labels` against whole issue label names in `doc.state.task`. If no row
+matches or the row omits `join`, the usual review and signoff must hold
+and no finding may be open. A waiver counts only for its repository,
+issue, head and proof, up to its expiry. The request records the matched
+row's id, revision and needs before waivers. Retries keep that body.
+
+When a selector uses issue labels, routing waits until state has folded
+the latest label event. An open owner question blocks automatic joining
+only when `no-hold` is due. It still holds back other work. The designer's
+read belongs to `pull-request` for joining and still precedes final review.
+
+When the change joins before review, review continues. A missing receipt
+while it waits leaves the review request in place. Findings still go to
+the author, and the lander sees the receipt in the event stream.
+
+Changes that one event makes eligible
 ask in owner priority, then Ready order. The lander's queue holds the asks:
 the coordinator keeps none of its own. It asks for every repository of the
 landing settings. `lander_serves`, `train` and `coordinator_lands` choose
 among v2's ways to land and do not count here. The task keeps its place
 until the landing or the closure. An accepted ask, a status and a passing
-gate do not release it.
+gate do not release it. A landing alert has its own order so that a review
+waiting for room can proceed. Removing the proof that caused a refusal
+allows one fresh ask. An operator's drop stays in force.
 
 Save the step with its one request id, publish its decision, then ask. Check
 the rules and the row again before every request. Wait `land_ask_seconds` for
@@ -1643,7 +1662,7 @@ entry yet or the PR's task is not proved. It counts for the task that the
 record's `before` names, or for the PR's task if that is missing. It ends
 with a new head, or with a push that returns to this one. Until then no
 request goes out. A step without an entry ends there, with its decision once
-the review and the signoff hold. An entry made after the drop is the
+the join requirements hold. An entry made after the drop is the
 operator's own: the step stands in it, but asks nothing when it ends. That
 includes a step which the drop had already ended (#3384). If the entry is of
 the step's own request, that went out before the drop was known.
@@ -1663,7 +1682,8 @@ Ask the lander before reviewing again when only `main` moved, or when a
 merge may carry the earlier head's receipt and the policy stage allows it
 (#2409). Contradictory answers at the earlier head carry nothing. If the
 lander then names the review as missing, evidence through that place carries
-no more and slice 3 requests the review. Only the newest status of the entry
+no more and slice 3 requests the review. A missing receipt alone never
+authorizes repeating a cleared order. Only the newest status of the entry
 counts, in whatever order they come, and one that did not come to judge the
 review says nothing of it. If the lander misses a review that holds here on
 older evidence, one `escalate` says so, since the two then read different
@@ -1678,10 +1698,10 @@ neither mends it.
 | Answer | Next |
 | --- | --- |
 | status, or a refusal with `retry` | hold: the lander keeps the ask |
-| `review` refused | review, then a new step on newer evidence |
+| `review` refused | a new step on newer evidence or when join stops requiring review |
 | `build_not_run` | a new step when its wait is over, or at once on a newer Ready of this head, a moved `main` or the operator's word. After the last try one `escalate` (see "Work that was not run") |
 | failed gate, also of a red shared train | slice 4 sends it back; a new head asks again. So does one more Ready of this head after the refusal: its fault was elsewhere (#6624). That is one new step. If `main` moved first, nothing goes back and a new step gets a fresh gate |
-| conflict | the same, but only a new head asks again |
+| conflict | a new head, a moved main or removal of the merge requirement allows a fresh ask |
 | `stacked`, `WAIT`, `BEHIND` | a new step when `main` moves, and on nothing else; if it names no `main`, one `escalate` |
 | any other refusal | one `escalate`, then a new step on newer evidence or Ready |
 | the request itself refused | one `escalate` at once, then as for any other refusal or when `main` moves |

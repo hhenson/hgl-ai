@@ -28,6 +28,9 @@ impl<T> Fact<T> {
 /// The change's facts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Change {
+    /// None means state has not reported the issue labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Vec<String>>,
     pub repo: Fact<String>,
     /// Author families from the bound ledger.
     pub authors: Fact<Vec<String>>,

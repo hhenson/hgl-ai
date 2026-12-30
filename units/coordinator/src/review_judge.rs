@@ -308,6 +308,7 @@ pub(crate) fn takes(
 /// The change's facts as the conditions read them: an empty author or contributor list
 /// is unknown, and receipts with findings move the newest finding.
 struct Normal<'a> {
+    labels: Option<&'a [String]>,
     tuning: &'a Tuning,
     held: &'a Held,
     repo: Fact<&'a str>,
@@ -332,6 +333,7 @@ impl<'a> Normal<'a> {
             .map(|r| r.seq)
             .max();
         Normal {
+            labels: c.labels.as_deref(),
             tuning,
             held,
             repo: match &c.repo {
@@ -398,6 +400,15 @@ enum When3 {
     },
 }
 
+/// Flow uses the same selectors and unknown facts as review.
+pub(crate) fn matches_flow(w: &When, change: &Change, tuning: &Tuning) -> Option<bool> {
+    match when(w, &Normal::of(change, &[], tuning, &FREE)) {
+        When3::True => Some(true),
+        When3::False(_) => Some(false),
+        When3::Unknown { .. } => None,
+    }
+}
+
 /// Whether `w` matches: false when one condition is false; else unknown when one names
 /// an unknown fact; else true.
 fn when(w: &When, c: &Normal<'_>) -> When3 {
@@ -415,6 +426,16 @@ fn when(w: &When, c: &Normal<'_>) -> When3 {
                         )
                     })
                 }),
+            ),
+            "labels" => (
+                "labels",
+                c.labels
+                    .ok_or("issue labels absent from state")
+                    .map(|labels| {
+                        (!labels.iter().any(|label| any_glob(globs, label))).then(|| {
+                            format!("no issue label matches {}", alternatives(globs, c.tuning))
+                        })
+                    }),
             ),
             "authors_within" | "authors_include" => (
                 "authors",

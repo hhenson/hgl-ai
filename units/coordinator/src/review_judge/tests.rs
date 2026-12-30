@@ -26,6 +26,7 @@ fn known(v: &[&str]) -> Fact<Vec<String>> {
 /// GPT-only work by w33, class standard, no finding, no sign-off.
 fn gpt_change() -> Change {
     Change {
+        labels: None,
         repo: Fact::Known("hgl-ai".into()),
         authors: known(&["gpt"]),
         contributors: known(&["w33"]),

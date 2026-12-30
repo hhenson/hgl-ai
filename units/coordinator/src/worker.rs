@@ -63,6 +63,8 @@ pub struct Binding {
 #[derive(Default, Debug, Deserialize)]
 #[serde(default)]
 pub struct Rules {
+    pub(crate) flow: Value,
+    pub(crate) waivers: Value,
     pub models: BTreeMap<String, Model>,
     pub queue_priority: Vec<String>,
     pub tasks_in_hand: Option<usize>,
@@ -556,6 +558,7 @@ impl Pool<'_> {
         let unknown = || Fact::Unknown("not known yet".into());
         let risk = self.snapshot.tasks.get(&w.task).and_then(|t| t.risk);
         let change = Change {
+            labels: self.snapshot.labels.get(&w.task).cloned(),
             repo: Fact::Known(w.task.repo.clone()),
             authors: Fact::Known(writers.iter().cloned().collect()),
             contributors: unknown(),
