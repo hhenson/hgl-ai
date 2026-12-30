@@ -4,3 +4,6 @@
 [toolchain]
 channel = "1.100"
 components = ["clippy", "rustfmt"]
+# The release publishes its x86_64 Linux programs for this target (ci/release-package.sh). It is
+# named here so that rustup, and the builder before its first step, install it (hgl-ai#7125).
+targets = ["x86_64-unknown-linux-musl"]
