@@ -78,8 +78,8 @@ the message of what a wait ended names the value. All are durations but
 For an implementor, `roles.cargo_build_jobs.HOST` and `roles.rust_test_threads.HOST` of
 `doc.rules` go before the host file's two settings. HOST is the binding's host. They come
 with the turn's one read of the rules at its start: a change holds from the next turn, and
-a turn that runs keeps what it has. Where the rules have no figure for the host, or cannot
-be read, the host file's holds. `roles health` shows the host file's.
+a turn that runs keeps what it has. Where the rules have no whole number from 1 to 256 for
+the host, or cannot be read, the host file's holds. `roles health` shows the host file's.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -102,8 +102,8 @@ be read, the host file's holds. `roles health` shows the host file's.
 | `git_busy_tries` | `200` | 1 to 10000 | how often a Git program that another process has open for writing is started |
 | `diagnostic_bytes` | `300` | 100 to 2048 | the bytes that a message has at most of what Git said of a failure |
 | `turn_gib` | `16` | 2 to 512 | the memory limit of one turn in GiB, with all that it starts; cap counts it whole against `total_gib` of all caps on the host |
-| `cargo_build_jobs` | `4` | 1 to 256 | `CARGO_BUILD_JOBS` for an implementor on this host, unless the rules have a figure |
-| `rust_test_threads` | `4` | 1 to 256 | `RUST_TEST_THREADS` for that implementor's tests, unless the rules have a figure |
+| `cargo_build_jobs` | `4` | 1 to 256 | `CARGO_BUILD_JOBS` for an implementor on this host, unless the rules have a usable figure |
+| `rust_test_threads` | `4` | 1 to 256 | `RUST_TEST_THREADS` for that implementor's tests, unless the rules have a usable figure |
 | `clone_url` | `[tree] clone_url` in the same host file | an address with `{repo}` | where the forge has a repository, to read the context layers and records from; it holds no credential |
 | `record_repos` | none | a list of names | the repositories that `hgl-ai record` reads beside the turn's own |
 | `record_bytes` | `24576` | 1024 to 1048576 | the bytes that `hgl-ai record` prints at most of a file |
