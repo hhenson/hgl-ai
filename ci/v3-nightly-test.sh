@@ -20,16 +20,34 @@ status=$(tail -n 1 "$file")
 [ "$status" != wait ] || { echo ready >"$MEET"; exec cat "$MEET.never"; }
 exit "$status"
 STUB
-# Two locked packages, and a Cargo that only says what it is to fetch.
-mkdir -p units/a kit "$work/bin"
+# Two locked packages, and a Cargo that only says what it is to fetch or to check. The units a
+# and b are for x86_64 Linux, and mac is not.
+mkdir -p units/a units/b units/mac kit "$work/bin"
 touch units/a/Cargo.lock kit/Cargo.lock
+cp "$root/ci/unit-platforms.sh" ci/
+echo 'platforms = ["linux-x86_64", "macos-arm64"]' >units/a/unit.toml
+echo 'platforms = ["linux-x86_64"]' >units/b/unit.toml
+echo 'platforms = ["macos-arm64"] # not "linux-x86_64"' >units/mac/unit.toml
 cat >"$work/bin/cargo" <<'STUB'
 #!/bin/sh
+if [ "$1" = check ]; then
+  echo "$* cc=$CC_x86_64_unknown_linux_musl target=${CARGO_TARGET_DIR#"$work/dir/"}" >>"$MUSL_LOG"
+  # It starts a compiler, and both stay.
+  [ -z "${HOLDS:-}" ] || { cat "$MEET.never" >"$MEET.compiler" & echo ready >"$MEET"; wait; }
+  for bad in ${NO_MUSL:-}; do [ "${*##* }" != "$bad/Cargo.toml" ] || exit 101; done
+  exit 0
+fi
 echo "${*##*/src/}" >>"$FETCH_LOG"
 [ "${*##*/src/}" != "${NO_FETCH:-}" ]
 STUB
-chmod +x "$work/bin/cargo"
-export PATH="$work/bin:$PATH" FETCH_LOG="$work/fetched"
+cat >"$work/bin/rustup" <<'STUB'
+#!/bin/sh
+echo "rustup $*" >>"$MUSL_LOG"
+[ -z "${NO_TARGET:-}" ]
+STUB
+printf '#!/bin/sh\n' >"$work/bin/musl-gcc"
+chmod +x "$work/bin/cargo" "$work/bin/rustup" "$work/bin/musl-gcc"
+export PATH="$work/bin:$PATH" FETCH_LOG="$work/fetched" MUSL_LOG="$work/checked" work
 git add -A
 git commit -qm fixture
 commit=$(git rev-parse HEAD)
@@ -44,6 +62,7 @@ passes() {
 # `night STATUS`: one run, which must end so.
 night() {
   : >"$GATE_LOG"
+  : >"$MUSL_LOG"
   status=0
   sh "$root/ci/v3-nightly.sh" "$work/dir" >"$work/out" 2>&1 || status=$?
   [ "$status" = "$1" ] || { echo "status $status, not $1"; cat "$work/out"; exit 1; }
@@ -54,7 +73,7 @@ passes
 night 0
 has 'v3 nightly: passed'
 has "commit:  $commit (main)"
-grep -Ex 'minutes: [0-9]+, integration [0-9]+, hub [0-9]+, landing [0-9]+, pack [0-9]+' "$work/dir/result"
+grep -Ex 'minutes: [0-9]+, musl [0-9]+, integration [0-9]+, hub [0-9]+, landing [0-9]+, pack [0-9]+' "$work/dir/result"
 printf 'kit/Cargo.toml\nunits/a/Cargo.toml\n' | cmp - "$FETCH_LOG"
 for target in units/a units/b units/hub landing; do has "pass  $target"; done
 if grep Failures "$work/dir/result"; then exit 1; fi
@@ -66,6 +85,30 @@ sed 's/^\(.*\)$/\1 debug=false target=target id=none/' >"$work/wanted" <<'CALLS'
 --pack
 CALLS
 cmp "$work/wanted" "$GATE_LOG"
+# The musl step adds the target, then checks each unit for x86_64 Linux and no other.
+cat >"$work/wanted" <<'CALLS'
+rustup target add x86_64-unknown-linux-musl
+check --bins --locked --target x86_64-unknown-linux-musl --manifest-path units/a/Cargo.toml cc=musl-gcc target=target/musl
+check --bins --locked --target x86_64-unknown-linux-musl --manifest-path units/b/Cargo.toml cc=musl-gcc target=target/musl
+CALLS
+cmp "$work/wanted" "$MUSL_LOG"
+
+# Each unit that does not compile for musl is named, and the other steps run.
+(NO_MUSL="units/a units/b" && export NO_MUSL && night 1)
+has 'FAIL  units/a  (musl)'
+has 'FAIL  units/b  (musl)'
+has 'pass  units/hub'
+has 'musl: units/a: does not compile for x86_64-unknown-linux-musl'
+has 'musl: units/b: does not compile for x86_64-unknown-linux-musl'
+test "$(wc -l <"$GATE_LOG")" -eq 4
+(NO_MUSL=units/a && export NO_MUSL && night 1)
+has 'FAIL  units/a  (musl)'
+has 'pass  units/b'
+# Without the target no unit is checked, and none has passed.
+(NO_TARGET=1 && export NO_TARGET && night 1)
+has 'FAIL  units/a  (musl not run)'
+has 'musl: rustup cannot add the target x86_64-unknown-linux-musl'
+test "$(wc -l <"$MUSL_LOG")" -eq 1
 
 # A failed step runs once and stops no other. Only the gate's own end counts: what a test
 # printed before it does not.
@@ -169,6 +212,22 @@ wait "$night" || status=$?
 test "$status" -eq 1
 has 'FAIL  units/a  (pack not run)'
 has 'FAIL  units/hub  (hub not run, pack not run)'
+has 'the run was stopped'
+
+# A stop in the musl step ends the compilers that Cargo started too. The reader ends with the
+# last of them.
+passes
+mkfifo "$MEET.compiler"
+timeout 60 cat "$MEET.compiler" &
+reader=$!
+HOLDS=1 sh "$root/ci/v3-nightly.sh" "$work/dir" >"$work/out" 2>&1 &
+night=$!
+read -r _ <"$MEET"
+kill "$night"
+status=0
+wait "$night" || status=$?
+test "$status" -eq 1
+wait "$reader"
 has 'the run was stopped'
 
 # No copy, no pass. A directory of something else is left alone.
