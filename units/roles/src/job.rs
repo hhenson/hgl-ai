@@ -229,6 +229,27 @@ impl Job {
                     && j.issue() > 0,
             "expected the worker's own task tree"
         );
+        if let Some(head) = j.target.get("resume_head") {
+            ensure!(
+                matches!(j.role.as_str(), "implementor" | "pin-updater"),
+                "resume_head requires an implementor or pin-updater task tree"
+            );
+            ensure!(
+                j.owed.is_none(),
+                "resume_head cannot be used while a round end is owed"
+            );
+            ensure!(
+                j.create
+                    .as_ref()
+                    .is_none_or(|create| create["kind"] == "implement"),
+                "resume_head requires implement creation"
+            );
+            ensure!(
+                head.as_str()
+                    .is_some_and(|head| crate::check_head(head).is_ok()),
+                "resume_head must be a full commit id"
+            );
+        }
         let runs = if pins {
             crate::pin::host_alone(&v["binding"])
         } else {
@@ -759,6 +780,10 @@ impl Job {
         }
         ask
     }
+    pub fn resume_head(&self) -> Option<&str> {
+        self.target["resume_head"].as_str()
+    }
+
     fn place(&self) -> Value {
         let user = json!({"kind":"turn","seat":self.seat,"turn":self.turn_id});
         if let Some(review) = &self.review {
@@ -766,7 +791,7 @@ impl Job {
         }
         // An implementor takes the existing tree, even with an unpaid push. "at"
         // would ask for a clean review checkout and make recovery impossible.
-        let create = self.create.clone().unwrap_or_else(|| {
+        let mut create = self.create.clone().unwrap_or_else(|| {
             let mut d = json!({"seq":self.items().first().map_or(0,|i|i.seq)});
             if let Some(stream) = self.notes_stream {
                 d["stream_created"] = json!(stream);
@@ -786,6 +811,9 @@ impl Job {
                 .unwrap_or_default();
             json!({"kind":"implement","title":title,"delivery":d})
         });
+        if let Some(head) = self.resume_head() {
+            create["head"] = json!(head);
+        }
         json!({"kind":"task","task":self.task(),"user":user,"create":create})
     }
 }
@@ -810,6 +838,40 @@ pub fn example(name: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_writers_without_debt_can_request_a_resume_head() {
+        for name in ["reassigned-implementor", "reassigned-pin-updater"] {
+            let mut request = example(name);
+            let make = Job::parse(&request).unwrap().make();
+            assert_eq!(make["create"]["head"], request["target"]["resume_head"]);
+            assert_eq!(make["create"]["kind"], "implement");
+            request["owed"] = json!({"turn":"evt-0111-7c1e"});
+            let Err(error) = Job::parse(&request) else {
+                panic!("accepted a resume head with debt");
+            };
+            assert_eq!(
+                error.to_string(),
+                "resume_head cannot be used while a round end is owed"
+            );
+        }
+
+        let mut request = example("reassigned-implementor");
+        request["create"]["kind"] = json!("pull-request");
+        assert!(Job::parse(&request).is_err());
+        request["create"]["kind"] = json!("implement");
+        request["target"]["resume_head"] = json!("0e9d8c7");
+        assert!(Job::parse(&request).is_err());
+
+        let mut request = example("reassigned-pin-updater");
+        request.as_object_mut().unwrap().remove("notes_stream");
+        let make = Job::parse(&request).unwrap().make();
+        assert_eq!(
+            make["create"]["delivery"],
+            json!({"seq": request["notes"][0]["seq"]})
+        );
+    }
+
     #[test]
     fn a_worker_needs_its_number_and_model_and_a_new_session_needs_its_thread() {
         let v = example("assign");

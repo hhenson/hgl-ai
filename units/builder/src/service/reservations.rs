@@ -343,16 +343,24 @@ impl Worker {
     // Named program requests have no run document. Record a renewable
     // transfer lease on the producer, shared by all aliases. Only the
     // renewal schedule is cached, so a restart cannot lose the lease.
-    pub(super) async fn hold_transfer(&self, h: &dyn Hub, pack: &ArtifactPack) -> Result<()> {
+    pub(super) async fn hold_transfer(
+        &self,
+        h: &dyn Hub,
+        pack: &ArtifactPack,
+        deadline: hgl_ai_kit::Time,
+    ) -> Result<bool> {
         let mut renew = pack.renew_after.lock().await;
         if renew.is_some_and(|at| at > h.clock().now()) {
-            return Ok(());
+            return Ok(h.clock().now() < deadline);
         }
         let idle = chrono::Duration::from_std(self.lane.cfg.waits.get().transfer_idle)?;
-        loop {
+        while h.clock().now() < deadline {
             let mut d = get(h, &pack.summary.id).await?;
             ensure!(d.value["removed"] != true, "no artifacts");
             let now = h.clock().now();
+            if now >= deadline {
+                break;
+            }
             let until = (now + idle).timestamp_millis();
             if d.value["transfer_until"]
                 .as_i64()
@@ -371,8 +379,9 @@ impl Worker {
                 }
             }
             *renew = Some(now + idle / 2);
-            return Ok(());
+            return Ok(h.clock().now() < deadline);
         }
+        Ok(false)
     }
 
     pub(super) async fn protected(&self, h: &dyn Hub, id: &str) -> Result<bool> {

@@ -250,6 +250,15 @@ async fn missing_executable_after_restart_refuses_reuse() {
 
 #[tokio::test(start_paused = true)]
 async fn slow_transfer_write_renews_before_the_local_offer() {
+    slow_transfer(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn consecutive_slow_writes_release_the_read_guard_at_the_request_deadline() {
+    slow_transfer(true).await;
+}
+
+async fn slow_transfer(outlast_request: bool) {
     let (memory, clock) = MemoryHub::scripted();
     let (memory, h) = on(memory);
     let root = tempfile::tempdir().unwrap();
@@ -262,17 +271,40 @@ async fn slow_transfer_write_renews_before_the_local_offer() {
     w.store_result(h.as_ref(), &mut d).await.unwrap();
     w.mark_gone(h.as_ref(), FIRST, false).await.unwrap();
     clock.advance(chrono::Duration::seconds(59));
-    let write = memory.gate(&format!("put:{}", key(FIRST)));
+    let point = format!("wrote:{}", key(FIRST));
+    let write = memory.gate(&point);
+    let second = outlast_request.then(|| memory.gate(&point));
     let body = json!({"id":FIRST,"step":"artifacts/pack/tests.toml","bytes":"0-2"});
-    let offer = w.local_read(h.as_ref(), "req.builder.artifact", &body, true);
+    let deadline = h.clock().now() + chrono::Duration::seconds(3);
+    let offer = w.local_read_until(
+        h.as_ref(),
+        "req.builder.artifact",
+        &body,
+        true,
+        Some(deadline),
+    );
     let delay = async {
         write.reached().await;
         // Both the original reservation and the proposed transfer lease expire.
         clock.advance(chrono::Duration::seconds(2));
         write.open();
+        if let Some(second) = second {
+            second.reached().await;
+            clock.advance(chrono::Duration::seconds(2));
+            second.open();
+        }
     };
     let (reply, ()) = tokio::join!(offer, delay);
-    let value = reply.unwrap().value.unwrap();
+    let reply = reply.unwrap();
+    if outlast_request {
+        assert_eq!(reply.state, hgl_ai_kit::State::Refused);
+        assert!(reply.value.is_none());
+        assert!(w.pack_access.try_write().is_ok());
+        w.sweep_packs(h.as_ref()).await.unwrap();
+        assert!(!file(&w, FIRST).exists());
+        return;
+    }
+    let value = reply.value.unwrap();
     w.sweep_packs(h.as_ref()).await.unwrap();
     assert_eq!(
         std::fs::read(value["path"].as_str().unwrap()).unwrap(),

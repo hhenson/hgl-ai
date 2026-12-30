@@ -2641,7 +2641,8 @@ impl Worker {
             && h.host() == Some(self.lane.cfg.host.as_str())
             && m.env.host.as_deref() == h.host()
             && m.env.sender.strip_prefix("tester.") == h.host();
-        self.local_read(h, &m.env.kind, &m.body, local).await
+        self.local_read_until(h, &m.env.kind, &m.body, local, m.env.until)
+            .await
     }
     /// What the build `id` packed here. The artifacts of a passed build never change, so
     /// only the first piece of a build asks the hub (hgl-ai#6604). Once they are removed,
@@ -2672,7 +2673,18 @@ impl Worker {
             .put(id, pack.clone(), self.lane.cfg.waits.get().artifact_cache);
         Ok(pack)
     }
+    #[cfg(test)]
     async fn local_read(&self, h: &dyn Hub, kind: &str, b: &Value, local: bool) -> Result<Reply> {
+        self.local_read_until(h, kind, b, local, None).await
+    }
+    async fn local_read_until(
+        &self,
+        h: &dyn Hub,
+        kind: &str,
+        b: &Value,
+        local: bool,
+        until: Option<hgl_ai_kit::Time>,
+    ) -> Result<Reply> {
         if kind == "req.builder.artifact" {
             let root = self.lane.cfg.root.clone();
             let reader = self.pack_access.clone().read_owned().await;
@@ -2705,7 +2717,21 @@ impl Worker {
             // Keep the read guard until the next piece or local open is
             // protected durably, before returning an offer to the tester.
             if let Some(pack) = transfer {
-                self.hold_transfer(h, &pack).await?;
+                let clock = h.clock();
+                let deadline =
+                    until.unwrap_or_else(|| clock.now() + self.lane.cfg.waits.get().reply_kept);
+                // Bound even a stalled write or a wait behind another reader.
+                // The tester asks for a refused piece again with a new ID.
+                let held = tokio::select! {
+                    biased;
+                    () = clock.until(deadline) => false,
+                    result = self.hold_transfer(h, &pack, deadline) => result?,
+                };
+                if !held {
+                    return Ok(Reply::refused(
+                        "transfer deadline passed, ask again with a new id",
+                    ));
+                }
             }
             return Ok(Reply::value(value));
         }
