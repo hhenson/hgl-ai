@@ -6,6 +6,7 @@ use crate::review_policy::PolicyDoc;
 pub(super) enum Batch {
     /// Individual mode uses the train protocol for a single v5 member.
     Single,
+    SinglePinned,
     Host(u32),
     Rules(u32),
     Unavailable,
@@ -16,7 +17,11 @@ impl Batch {
         let Some(doc) = hub.doc_get(PolicyDoc::RULES).await? else {
             return Ok(BTreeMap::new());
         };
-        let Some(lander) = doc.value.get("lander") else {
+        Self::limits(&doc.value)
+    }
+
+    fn limits(doc: &Value) -> Result<BTreeMap<String, u32>> {
+        let Some(lander) = doc.get("lander") else {
             return Ok(BTreeMap::new());
         };
         ensure!(schema::lander_rules(lander), "invalid lander rules");
@@ -26,7 +31,11 @@ impl Batch {
     }
 
     pub(super) async fn read(hub: &dyn Hub, repo: &str, host: u32) -> Self {
-        match Self::rules(hub).await {
+        Self::configured(Self::rules(hub).await, repo, host)
+    }
+
+    fn configured(rows: Result<BTreeMap<String, u32>>, repo: &str, host: u32) -> Self {
+        match rows {
             Ok(rows) => rows
                 .get(repo)
                 .copied()
@@ -35,26 +44,43 @@ impl Batch {
         }
     }
 
-    pub(super) async fn for_repo(hub: &dyn Hub, repo: &str, s: &Settings) -> Result<Self> {
-        let batch = Self::read(hub, repo, s.figures.batch).await;
-        if s.write_v5
-            && !s.train_repositories.contains(repo)
-            && batch.limit() > 0
-            && hub
-                .doc_get(PolicyDoc::RULES)
-                .await?
-                .is_some_and(|d| crate::flow::applies(&d.value, repo))
-        {
-            return Ok(Self::Single);
+    pub(super) async fn for_repo(hub: &dyn Hub, repo: &str, s: &Settings) -> Result<(Self, bool)> {
+        if !s.write_v5 {
+            return Ok((Self::read(hub, repo, s.figures.batch).await, false));
         }
-        Ok(batch)
+        // A pause and the destination protocol come from the same read.
+        let Some(doc) = hub.doc_get(PolicyDoc::RULES).await? else {
+            return Ok((Self::Host(s.figures.batch), false));
+        };
+        let batch = Self::configured(Self::limits(&doc.value), repo, s.figures.batch);
+        let flow = crate::flow::applies(&doc.value, repo);
+        Ok((
+            if flow && !s.train_repositories.contains(repo) {
+                batch.individual()
+            } else {
+                batch
+            },
+            flow,
+        ))
+    }
+
+    fn individual(self) -> Self {
+        match self {
+            Self::Rules(0) => Self::SinglePinned,
+            Self::Host(0) | Self::Unavailable => self,
+            _ => Self::Single,
+        }
+    }
+
+    pub(super) fn single(self) -> bool {
+        matches!(self, Self::Single | Self::SinglePinned)
     }
 
     pub(super) fn limit(self) -> usize {
         match self {
             Self::Single => 1,
             Self::Host(n) | Self::Rules(n) => n as usize,
-            Self::Unavailable => 0,
+            Self::SinglePinned | Self::Unavailable => 0,
         }
     }
 
@@ -65,14 +91,16 @@ impl Batch {
 
     /// A host pause drains the gate as before. A rule holds only new work.
     pub(super) fn allows_train(self, pinned: bool) -> bool {
-        self.limit() > 0 || pinned && matches!(self, Self::Rules(0))
+        self.limit() > 0 || pinned && matches!(self, Self::Rules(0) | Self::SinglePinned)
     }
 
     pub(super) fn held(self) -> &'static str {
         match self {
             Self::Single => "waiting for an individual landing",
             Self::Host(_) => "no build yet: new repository gates are held (figures.batch is 0)",
-            Self::Rules(_) => "no build yet: new repository gates are held (lander.batch is 0)",
+            Self::SinglePinned | Self::Rules(_) => {
+                "no build yet: new repository gates are held (lander.batch is 0)"
+            }
             Self::Unavailable => "no build yet: lander.batch could not be read",
         }
     }
@@ -80,6 +108,7 @@ impl Batch {
     fn label(self) -> String {
         match self {
             Self::Single => "one member".into(),
+            Self::SinglePinned => "lander.batch 0 (rules)".into(),
             Self::Host(n) => format!("figures.batch {n} (host)"),
             Self::Rules(n) => format!("lander.batch {n} (rules)"),
             Self::Unavailable => "lander.batch unavailable".into(),
@@ -111,6 +140,15 @@ impl Batch {
 mod tests {
     use super::*;
     use hgl_ai_kit::hub::memory::MemoryHub;
+
+    #[test]
+    fn a_paused_individual_keeps_only_a_rules_pinned_gate() {
+        let held = Batch::Rules(0).individual();
+        assert!(held.single() && held.allows_train(true));
+        assert!(!held.allows_train(false) && !held.fits(None, 0));
+        assert!(!Batch::Host(0).individual().allows_train(true));
+        assert_eq!(Batch::Host(16).individual().limit(), 1);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn live_limits_apply_only_to_the_named_repository() -> Result<()> {

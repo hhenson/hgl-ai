@@ -666,6 +666,7 @@ impl Lander {
             false
         };
         let mut plans = Vec::new();
+        let mut can_test_prefix = true;
         let mut candidates: Vec<Candidate<'_>> = Vec::new();
         let pinned = active
             .iter()
@@ -818,7 +819,11 @@ impl Lander {
                 && !judged.standing.can_join()
                 && ready.is_empty()
                 && (judged.standing.holds() || judged.standing.only_gate_open());
-            let eligible = judged.stands && (judged.standing.join_gate() || alone);
+            // No gate will start the review timer for an untested group.
+            // Leave waiting members in the queue and try independent ones.
+            let eligible = judged.stands
+                && (judged.standing.join_gate() || alone)
+                && (judged.standing.needs(5) || judged.standing.holds());
             if let Some(parked) = &mut solo
                 && !parked
                     .can_pass(
@@ -890,12 +895,30 @@ impl Lander {
                                 .filter_map(|c| c.flow.as_ref())
                                 .chain(flow),
                         );
-                    let plan = if skip {
-                        Tip::new(&judged, ask)
-                    } else {
-                        let previous_root = candidates.iter().any(|c| c.unit == plan::REPOSITORY);
-                        train.plan(&remote.ws, &judged, ask, previous_root).await
-                    };
+                    // Isolation can probe any prefix, even one whose own
+                    // members omitted testing. If a prefix has no usable
+                    // plan, land it separately before admitting tested work.
+                    if !skip && (!can_test_prefix || judged.targets[0].platforms.is_empty()) {
+                        judged
+                            .standing
+                            .replace(9, on(9, "waiting for a separate landing before testing"));
+                        statuses.push((ask, *place, judged));
+                        continue;
+                    }
+                    let previous_root = candidates.iter().any(|c| c.unit == plan::REPOSITORY);
+                    let plan =
+                        if skip && (!can_test_prefix || judged.targets[0].platforms.is_empty()) {
+                            can_test_prefix = false;
+                            Tip::new(&judged, ask)
+                        } else {
+                            match train.plan(&remote.ws, &judged, ask, previous_root).await {
+                                Err(_) if skip => {
+                                    can_test_prefix = false;
+                                    Tip::new(&judged, ask)
+                                }
+                                other => other,
+                            }
+                        };
                     match plan {
                         Ok(next) => {
                             let candidate = Candidate {
@@ -1111,7 +1134,7 @@ impl Lander {
             let current = self.settings.current();
             ensure!(
                 (current.train_repositories.contains(&lane.repo)
-                    || (current.write_v5 && lane.batch == Batch::Single))
+                    || (current.write_v5 && lane.batch.single()))
                     && current.recipe_limits(&lane.repo) == limits,
                 "train admission changed"
             );
@@ -1157,13 +1180,14 @@ impl Lander {
             }
         }
         if let Some(batch) = train.live {
-            let replacing = gate.is_some() && gate != active && train.draining.is_none();
+            let replacing = (gate.is_some() && gate != active && train.draining.is_none())
+                || (without_gate.is_some() && active.is_none() && !later);
             let mut enabled = self.check_train_enabled(&lane.repo, batch);
             if enabled.is_ok() && (replacing || (active.is_none() && recheck.is_some())) {
                 let current =
                     Batch::for_repo(self.hub.as_ref(), &lane.repo, &self.settings.current())
                         .await?;
-                if current != batch
+                if current != (batch, lane.flow_destination)
                     || (active.is_none()
                         && self.settings.current().recipe_limits(&lane.repo) != limits)
                 {
@@ -1234,43 +1258,14 @@ impl Lander {
         let jobs = journal.train_jobs().clone();
         let spent = journal.train_spent();
         drop(slot);
-        if let Some(group) = without_gate.filter(|_| dispatch_free) {
+        let mut passed = without_gate.filter(|_| dispatch_free).map(|group| {
             train.active = group.members.len();
-            let mut ready = true;
-            for (ask, place, judged) in &statuses {
-                if group.members.iter().any(|m| m.request == ask.request) {
-                    ready &= judged.standing.holds();
-                    let body = judged.status(ask, *place)?;
-                    if lane.told.get(&ask.request) != Some(&body) {
-                        self.tell(ask, &body).await?;
-                        lane.told.insert(ask.request.clone(), body);
-                    }
-                }
-            }
-            if ready && train.dispatch {
-                let remote = lane.remotes.as_ref().context("no Git remotes")?;
-                let mark = lane.mark.take().context("no train mark")?;
-                let work = TrainWork {
-                    stack: false,
-                    gate: group,
-                    passes: vec![],
-                };
-                let result =
-                    Box::pin(self.land_train(s, r, remote, mark, work, &candidates, train.live))
-                        .await;
-                match result {
-                    Err(e) if e.is::<crate::journal::PushRefused>() => {
-                        lane.refused_push = true;
-                        failed = Some(e);
-                    }
-                    Err(e) => return Err(e),
-                    Ok(()) => {
-                        train.passed = true;
-                        return Ok(());
-                    }
-                }
-            }
-        }
+            Box::new(TrainWork {
+                stack: false,
+                gate: group,
+                passes: vec![],
+            })
+        });
         // Verdicts received since the first decision wake a new round.
         // This pass only updates admissions and statuses.
         if let Some(gate) = gate.filter(|_| !later && !plans.is_empty()) {
@@ -1346,51 +1341,7 @@ impl Lander {
                         None => "train gate passed, waiting for landing proofs".into(),
                     });
                 }
-                Progress::Passed(work) => {
-                    train.passed = true;
-                    if train.dispatch {
-                        if let Some(batch) = train.live {
-                            self.check_train_enabled(&lane.repo, batch)?;
-                        }
-                        for (ask, place, judged) in &mut statuses {
-                            if candidates
-                                .iter()
-                                .any(|c| c.ask.request == ask.request && c.flow.is_some())
-                            {
-                                if !untested {
-                                    judged.standing.train_passed();
-                                }
-                                let body = judged.status(ask, *place)?;
-                                if lane.told.get(&ask.request) != Some(&body) {
-                                    self.tell(ask, &body).await?;
-                                    lane.told.insert(ask.request.clone(), body);
-                                }
-                            }
-                        }
-                        let mark = lane.mark.take().context("no train mark")?;
-                        let result = Box::pin(self.land_train(
-                            s,
-                            r,
-                            remote,
-                            mark,
-                            *work,
-                            &candidates,
-                            train.live,
-                        ))
-                        .await;
-                        // Publish the settled refusal before the retry wait.
-                        match result {
-                            Err(e) if e.is::<crate::journal::PushRefused>() => {
-                                lane.refused_push = true;
-                                train.refusals = train.refusals.saturating_add(1);
-                                failed = Some(e);
-                            }
-                            other => return other,
-                        }
-                    } else {
-                        train.proofs = work.passes;
-                    }
-                }
+                Progress::Passed(work) => passed = Some(work),
                 Progress::Narrow(failed) => {
                     if self
                         .isolate(s, r, remote, &gate, train, &candidates, failed)
@@ -1402,6 +1353,28 @@ impl Lander {
                 }
             }
         }
+        // Both paths publish the same final judgement, then settle the
+        // push before reporting a receiver refusal on line 9.
+        if let Some(work) = passed {
+            train.passed = true;
+            if train.dispatch {
+                let result =
+                    Box::pin(self.dispatch_passed(lane, r, s, *work, &candidates, &mut statuses))
+                        .await;
+                match result {
+                    Err(e) if e.is::<crate::journal::PushRefused>() => {
+                        lane.refused_push = true;
+                        let train = lane.train.as_mut().expect("preview");
+                        train.refusals = train.refusals.saturating_add(1);
+                        failed = Some(e);
+                    }
+                    other => return other,
+                }
+            } else {
+                train.proofs = work.passes;
+            }
+        }
+        let train = lane.train.as_ref().expect("preview");
         for (ask, place, mut judged) in statuses {
             train.describe(ask.pr, &mut judged);
             if let Some(e) = &failed
@@ -1430,11 +1403,43 @@ impl Lander {
 }
 
 impl Lander {
+    async fn dispatch_passed(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        work: TrainWork,
+        candidates: &[Candidate<'_>],
+        statuses: &mut [(&LandAsk, (usize, usize), Judged)],
+    ) -> Result<()> {
+        let live = lane.train.as_ref().expect("preview").live;
+        if let Some(batch) = live {
+            self.check_train_enabled(&lane.repo, batch)?;
+        }
+        for (ask, place, judged) in statuses {
+            if candidates
+                .iter()
+                .any(|c| c.ask.request == ask.request && c.flow.is_some())
+            {
+                if !work.passes.is_empty() {
+                    judged.standing.train_passed();
+                }
+                let body = judged.status(ask, *place)?;
+                if lane.told.get(&ask.request) != Some(&body) {
+                    self.tell(ask, &body).await?;
+                    lane.told.insert(ask.request.clone(), body);
+                }
+            }
+        }
+        let remote = lane.remotes.as_ref().context("no Git remotes")?;
+        let mark = lane.mark.take().context("no train mark")?;
+        Box::pin(self.land_train(s, r, remote, mark, work, candidates, live)).await
+    }
+
     fn check_train_enabled(&self, repo: &str, batch: Batch) -> Result<()> {
         let current = self.settings.current();
         ensure!(
-            (current.train_repositories.contains(repo)
-                || (batch == Batch::Single && current.write_v5))
+            (current.train_repositories.contains(repo) || (batch.single() && current.write_v5))
                 && (!matches!(batch, Batch::Host(_)) || current.figures.batch > 0),
             "train dispatch paused"
         );

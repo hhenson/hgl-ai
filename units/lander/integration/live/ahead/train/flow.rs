@@ -160,6 +160,120 @@ async fn a_lost_acceptance_does_not_block_gate_free_renewal() -> Result<()> {
     Ok(())
 }
 
+pub(super) async fn flow_needs(run: &Run, needs: &[&str]) -> Result<()> {
+    let file = run.fleet.dir.path().join("host.toml");
+    let text = std::fs::read_to_string(&file)?;
+    std::fs::write(file, text.replace("[lander]", "[lander]\nwrite_v5=true"))?;
+    let rules = run.fleet.hub("rules");
+    let key = "doc.rules.rules";
+    let mut doc = rules.doc_get(key).await?.unwrap();
+    doc.value["flow"] =
+        json!([{"id":"quick","steps":{"join":{"needs":[]},"land":{"needs":needs}}}]);
+    rules.doc_update(key, doc.value, doc.revision).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn removing_a_manifest_lands_without_announcing_the_removed_unit() -> Result<()> {
+    let path = "units/demo/unit.toml";
+    let mut rig = rig_with(&CHECKS, &[("units/demo/src/a", "2\n")]).await?;
+    let ws = &rig.primary;
+    let base = &rig.staged.main;
+    ws.run_checked(&["read-tree", base], None, None).await?;
+    let removal = format!("0 {}\t{path}\n", "0".repeat(40));
+    ws.run_checked(
+        &["update-index", "--index-info"],
+        None,
+        Some(removal.as_bytes()),
+    )
+    .await?;
+    let tree = ws.run_checked(&["write-tree"], None, None).await?;
+    let who = CommitIdentity {
+        name: "test".into(),
+        email: "test@example.invalid".into(),
+    };
+    let head = ws
+        .commit_tree(tree.trim(), &[base], "remove unit", &who, Time::UNIX_EPOCH)
+        .await?;
+    for name in [SOURCE, "refs/pull/34/head"] {
+        ws.run_checked(&["update-ref", name, &head], None, None)
+            .await?;
+    }
+    rig.staged = rig.remote.stage(34, base, &head, Time::UNIX_EPOCH).await?;
+    let run = asked_of(set_up(rig, Work::Silent, 6).await?, &[path], "").await?;
+    caught_up(&run).await?;
+    flow_needs(&run, &[]).await?;
+    assert!(run.lander.exercise_train("demo").await?);
+    let event = stated(&run.hub, LANDED).pop().unwrap();
+    assert_eq!(event.body["units"], json!([]));
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_gate_free_review_wait_leaves_independent_members_ready() -> Result<()> {
+    let files = ["src/a", "src/b"];
+    let rig = super::super::super::repository::change("", None, &[files[0]]).await?;
+    let set = set_up(rig, Work::Silent, 6).await?;
+    Fleet::rows(
+        set.0.dir.path(),
+        "[github.gate.demo.units.repository]\nverdicts=['linux-x86_64']\n",
+    )?;
+    let run = asked_of(set, &files, "evt.roles.receipt").await?;
+    caught_up(&run).await?;
+    live::enable(&run, 16, 4)?;
+    flow_needs(&run, &["reviewed"]).await?;
+    assert!(run.lander.exercise_train("demo").await?);
+    assert_eq!(landings(&run.hub), [35]);
+    assert!(stated(&run.hub, GATE).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_empty_row_lands_without_gate_paths_or_platforms() -> Result<()> {
+    let (run, _) = repository(&["src/a"], 1).await?;
+    flow_needs(&run, &[]).await?;
+    Fleet::rows(
+        run.fleet.dir.path(),
+        "[github.gate.demo.units.repository]\npaths=['other/']\nverdicts=[]\n",
+    )?;
+    run.until(|h| !landings(h).is_empty()).await?;
+    assert_eq!(landings(&run.hub), [34]);
+    assert!(stated(&run.hub, GATE).is_empty());
+    let event = stated(&run.hub, LANDED).pop().unwrap();
+    assert_eq!(event.body["units"], json!([]));
+    assert_eq!(
+        event.body["judged"]["exceptions"].as_array().unwrap().len(),
+        7
+    );
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeating_a_gate_free_refusal_reports_the_next_action_after_settlement() -> Result<()> {
+    let (run, _) = repository(&["src/a"], 1).await?;
+    flow_needs(&run, &[]).await?;
+    let hooks = run.fleet.rig.primary.path().join("hooks");
+    for action in ["wait, then judge again", "ask the operator"] {
+        std::fs::write(
+            hooks.join("refuse"),
+            "hgl-refused {\"nonce\":\"NONCE\",\"reason\":\"member 34: no-hold refused\"}\n",
+        )?;
+        assert!(run.lander.exercise_train("demo").await.is_err());
+        let status = told(&run.hub, 34).pop().unwrap();
+        let (_, why) = row(&status, 9);
+        assert!(why.contains(action) && why.contains("no-hold"), "{why}");
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        assert!(landings(&run.hub).is_empty());
+    }
+    assert!(run.lander.exercise_train("demo").await?);
+    assert_eq!(landings(&run.hub), [34]);
+    run.running.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_flow_push_saves_each_exception_and_never_requests_omitted_tests() -> Result<()> {
     for count in [1, 2] {

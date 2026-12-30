@@ -396,6 +396,31 @@ async fn several_members_of_a_red_unit_are_halved_by_builds_of_that_unit_alone()
     Ok(())
 }
 
+#[tokio::test]
+async fn a_mixed_train_can_probe_the_prefix_that_needed_no_tests_alone() -> Result<()> {
+    let mut play =
+        whole_stack_of(&FILES[..3], Work::TestsFail, 24, |prs, _| prs.contains(&35)).await?;
+    play.mark = 5;
+    super::flow::flow_needs(&play.run, &["tested"]).await?;
+    let rules = play.run.fleet.hub("rules");
+    let key = "doc.rules.rules";
+    let mut doc = rules.doc_get(key).await?.unwrap();
+    let now = play.run.fleet.clock.now();
+    doc.value["waivers"] = json!({"first":{
+        "repo":"demo","issue":12,"head":play.run.fleet.rig.staged.head,"proof":"tested",
+        "until":utc_stamp(now + seconds(86400)),
+        "set":{"by":"operator","at":utc_stamp(now),"rev":1,"reason":"incident"}
+    }});
+    rules.doc_update(key, doc.value, doc.revision).await?;
+    let play = play.lands(&[34, 36]).await?;
+    assert!(
+        play.asked()
+            .await?
+            .contains(&row_of(&["repository"], &[34]))
+    );
+    play.stop().await
+}
+
 /// From hgl-compiler is also the case of 2026-12-28 (#4013 and #4032): each of two passes
 /// without the other, and a test that neither has changed fails with both. The later one goes
 /// back.

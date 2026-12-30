@@ -132,10 +132,6 @@ pub(crate) fn applies(doc: &Value, repo: &str) -> bool {
 }
 
 impl Flow {
-    #[cfg(test)]
-    pub fn read(doc: &Value, t: Target<'_>, change: &Change, limits: &Limits, now: Time) -> Self {
-        Self::for_push(doc, t, change, limits, now, false)
-    }
     pub fn for_push(
         doc: &Value,
         t: Target<'_>,
@@ -313,17 +309,7 @@ impl Flow {
             .iter()
             .filter(|e| e["proof"] == LINES[item - 1])
         {
-            let mut line = format!("{} {}", e["proof"].as_str()?, e["kind"].as_str()?);
-            if let Some(by) = e["by"].as_str() {
-                line += &format!(" by {by}");
-            }
-            if let Some(until) = e["until"].as_str() {
-                line += &format!(" until {until}");
-            }
-            if let Some(reason) = e["reason"].as_str() {
-                line += &format!(" ({reason})");
-            }
-            lines.push(line);
+            lines.push(hgl_ai_kit::landing::exception(e));
         }
         (!lines.is_empty()).then(|| lines.join(". "))
     }

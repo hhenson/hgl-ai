@@ -907,9 +907,13 @@ impl Journal {
             );
             observations.push(decision.before(hub.as_ref()).await?);
             reviewed.push(Reviewed {
-                unit: match work.gate.unit_train() {
-                    true => Some(decision.changed()?.clone()),
-                    false => None,
+                unit: if work.passes.is_empty() {
+                    let deployed = decision.changed()?;
+                    crate::plan::is_unit(&deployed.unit).then(|| deployed.clone())
+                } else if work.gate.unit_train() {
+                    Some(decision.changed()?.clone())
+                } else {
+                    None
                 },
                 ask: check.ask.clone(),
                 staged: staged.clone(),
@@ -1010,6 +1014,14 @@ impl Journal {
             state: State::Dispatched,
         };
         record.validate(&self.repo)?;
+        if record.gate_free()
+            && !kept
+                .attempt
+                .as_ref()
+                .is_some_and(|old| record.repeats_free_decision(old))
+        {
+            kept.train_refusals = 0;
+        }
         kept.attempt = Some(record.clone());
         allowed()?;
         self.save(kept).await?;

@@ -161,6 +161,7 @@ struct Lane {
     /// Per-look train state. Rebuild from the journal on every look.
     train: Option<train::Train>,
     batch: Batch,
+    flow_destination: bool,
     merges: BTreeMap<String, train::Merges>,
     review_ancestry: BTreeMap<(String, String), bool>,
     /// Conflicts that cannot be decided on this look's view of main.
@@ -208,6 +209,7 @@ impl Lane {
             stack: Stack::default(),
             train: None,
             batch: Batch::Unavailable,
+            flow_destination: false,
             merges: BTreeMap::new(),
             review_ancestry: BTreeMap::new(),
             main_wait: BTreeMap::new(),
@@ -1684,7 +1686,8 @@ impl Lander {
             follow::end(self.hub.as_ref(), &lane.repo).await?;
             lane.served = true;
         }
-        lane.batch = Batch::for_repo(self.hub.as_ref(), &lane.repo, &s).await?;
+        (lane.batch, lane.flow_destination) =
+            Batch::for_repo(self.hub.as_ref(), &lane.repo, &s).await?;
         let mut trouble = None;
         lane.stuck = None;
         lane.unread = false;
@@ -1860,7 +1863,7 @@ impl Lander {
         lane.changes.retain(|request, _| open(request));
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
-        let selected = s.train_repositories.contains(&lane.repo) || lane.batch == Batch::Single;
+        let selected = s.train_repositories.contains(&lane.repo) || lane.flow_destination;
         let enabled = selected && lane.batch.allows_train(pinned_gate.is_some());
         let prioritize = match &lane.train {
             Some(train) => train.dispatches(),
@@ -3332,7 +3335,7 @@ impl Lander {
         } else {
             closes
         };
-        if clean.is_err() && !s.write_v5 {
+        if clean.is_err() && !lane.flow_destination {
             j.standing.take(1, clean);
             return Ok(j);
         }
@@ -3356,10 +3359,15 @@ impl Lander {
             Err(e) => return Err(e),
         };
         let paths = changes.combined();
+        let mut unplanned = None;
         let chosen = match landing_file(s) {
-            Ok(file) => choose(ws, &ask.repo, &file, &paths, [main, &staged.merge])
-                .await?
-                .map(|unit| (unit, file)),
+            Ok(file) => match choose(ws, &ask.repo, &file, &paths, [main, &staged.merge]).await? {
+                Err(e) if lane.flow_destination => {
+                    unplanned = Some(e);
+                    Ok((plan::REPOSITORY.to_owned(), file))
+                }
+                other => other.map(|unit| (unit, file)),
+            },
             Err(e) => Err(on(5, e.to_string())),
         };
         let Some((unit, file)) = j.standing.take(1, chosen) else {
@@ -3378,7 +3386,12 @@ impl Lander {
             staged: &staged,
             checks: s.checks.as_deref(),
         };
-        let targets = if lane.train.is_some() && !plan::whole(&j.rows) {
+        let targets = if let Some(e) = unplanned {
+            if lane.train.is_some() && !plan::whole(&j.rows) {
+                j.member_paths = Some(changes);
+            }
+            Err(e)
+        } else if lane.train.is_some() && !plan::whole(&j.rows) {
             let result = source.member_targets(&unit, &changes).await;
             j.member_paths = Some(changes);
             result
@@ -3433,17 +3446,26 @@ impl Lander {
             )
             .await;
         if let Err(e) = clean {
-            j.standing.proof::<()>(1, Err(e));
+            if j.standing.flow.as_ref().is_some_and(|f| f.mark.is_some()) {
+                j.standing.proof::<()>(1, Err(e));
+            } else {
+                j.standing.take::<()>(1, Err(e));
+            }
         }
         if !j.standing.needs(5) && lane.train.is_some() {
             if j.targets.is_empty() {
-                match source.row(&unit) {
-                    Ok(row) => j.targets.push(row),
-                    Err(e) => {
-                        j.standing.take::<()>(1, Err(e));
-                        return Ok(j);
-                    }
-                }
+                let originals =
+                    complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
+                let push = crate::tier::bound(target, &originals)?.0.after;
+                let cutoff = Asked::cutoff(asked.ok(), push);
+                j.after = cutoff.request_after(&originals);
+                j.moved = cutoff.timed_bound();
+                // A gate-free admission carries no test platforms. Dispatch
+                // derives the deployment from the actual first-parent diff.
+                j.targets.push(GateUnit {
+                    unit,
+                    platforms: Vec::new(),
+                });
             }
             j.stands = true;
         }

@@ -37,8 +37,17 @@ the push. A changed revision, moved head or expired waiver invalidates
 the decision. The next look judges again. After a refused push, Git
 settlement comes first. Line 9 reports the receiver’s reason, including
 the PR and need when supplied. Changed evidence triggers a new judgement.
-Other refusals wait for the retry. Repeated refusals of a pinned gate
-call for operator attention. A receiver refusal never fails a test.
+Other refusals wait for the retry. Repeated refusals of a pinned gate or
+the same gate-free decision call for operator attention. A receiver
+refusal never fails a test.
+
+A member that needs no tests waits outside the group until its landing
+proofs hold. Independent changes can land while its review is pending.
+If the group needs a shared gate, each prefix must have a usable plan
+for failure isolation. A gate-free prefix without a plan lands separately.
+For a gate-free push, each merge announces only units changed against
+its first parent that still have a manifest at that merge. Their platforms
+come from those manifests.
 
 Recovery checks the repository, tasks, shared rules revision and complete
 merge chain. Replay uses the accepted needs and exceptions, even after a

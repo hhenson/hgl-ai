@@ -507,6 +507,38 @@ impl Record {
                     .all(|platform| named.contains(&(&changed.unit, platform)))
     }
 
+    fn gate_free(&self) -> bool {
+        self.train
+            .as_ref()
+            .is_some_and(|saved| saved.attempt.v == 5 && !saved.attempt.needs_gate())
+    }
+
+    fn repeats_free_decision(&self, prior: &Self) -> bool {
+        self.gate_free()
+            && prior.gate_free()
+            && prior.state == State::Missed
+            && self.primary == prior.primary
+            && self.review.revision == prior.review.revision
+            && self
+                .asks()
+                .map(|a| (&a.request, &a.head))
+                .eq(prior.asks().map(|a| (&a.request, &a.head)))
+            && self
+                .train
+                .as_ref()
+                .zip(prior.train.as_ref())
+                .is_some_and(|(new, old)| {
+                    let (new, old) = (&new.attempt.land, &old.attempt.land);
+                    new.base == old.base
+                        && new.hold_labels == old.hold_labels
+                        && new
+                            .members
+                            .iter()
+                            .zip(&old.members)
+                            .all(|(a, b)| a.visit == b.visit && a.audit().ok() == b.audit().ok())
+                })
+    }
+
     fn outstanding(&self) -> bool {
         matches!(self.state, State::Dispatched | State::Landed)
     }
@@ -1270,11 +1302,11 @@ impl Kept {
         if self.train_place {
             value["train_place"] = json!(true);
         }
+        if self.train_refusals > 0 {
+            value["train_refusals"] = json!(self.train_refusals);
+        }
         if let Some(gate) = &self.train_gate {
             value["train_gate"] = json!(gate);
-            if self.train_refusals > 0 {
-                value["train_refusals"] = json!(self.train_refusals);
-            }
             value["train_jobs"] = json!(self.train_jobs);
             // The send fence survives damage to either queue field. Never
             // release the ahead ref on the strength of an empty default.
@@ -3457,7 +3489,7 @@ impl Journal {
                     record.state = State::Landed;
                 } else {
                     if record.over.is_none()
-                        && kept.train_gate.is_some()
+                        && (kept.train_gate.is_some() || record.gate_free())
                         && matches!(self.sent, Sent::Yes(_))
                     {
                         kept.train_refusals = kept.train_refusals.saturating_add(1);

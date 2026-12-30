@@ -677,16 +677,14 @@ impl Gate<'_> {
         }
         // Taken below, in the order of the lines. The review needs it here.
         let flow = st.flow.as_ref().filter(|f| f.mark.is_some());
+        let need_tier = flow.is_none_or(|f| [1, 2, 3].iter().any(|&n| f.land(n) || f.join(n)));
         let tier = match &risk {
-            _ if flow.is_some_and(|f| [1, 2, 3, 7].iter().all(|&n| !f.land(n) && !f.join(n))) => {
-                None
-            }
-            Some((_, labels)) => Some(
+            Some((_, labels)) if need_tier => Some(
                 remote
                     .landing_tier_snapshot(target, mark, labels, self.settings, self.scope, stage)
                     .await,
             ),
-            None => None,
+            _ => None,
         };
         // Where the tier is unknown, the review is required.
         let waived = match &tier {
@@ -782,12 +780,28 @@ impl Gate<'_> {
             let why = format!("ok: passed on {mains}, and its inputs are the same now");
             st.says(5, &why);
         }
-        let tier = tier
-            .and_then(|tier| st.take(1, tier))
-            .map(|(assessment, text, questions)| {
+        let tier = match tier {
+            Some(Ok((assessment, text, questions))) => {
                 st.proof(7, questions);
-                (assessment, text)
-            });
+                Some((assessment, text))
+            }
+            other if st.flow.as_ref().is_some_and(|f| f.mark.is_some()) => {
+                if let Some((_, labels)) = &risk {
+                    st.proof(7, crate::tier::owner_questions(&file, target.repo, labels));
+                }
+                if let Some(Err(e)) = other {
+                    // A tier needed only to join cannot veto landing singly.
+                    for item in 1..=3 {
+                        st.proof::<()>(item, Err(anyhow::anyhow!("{e}")));
+                    }
+                } else {
+                    st.proof(3, Ok(()));
+                }
+                None
+            }
+            Some(Err(e)) => st.take(1, Err(e)),
+            None => None,
+        };
         let current =
             async { crate::tier::require_current(self.events, self.passed, current_evt().await?) };
         st.take(1, current.await);
@@ -1059,7 +1073,31 @@ impl Gate<'_> {
             checks: self.checks,
         };
         if work.passes.is_empty() {
-            return Ok((vec![source.row(self.unit)?], Vec::new(), Vec::new()));
+            let files =
+                crate::evidence::carry::files(&remote.ws, &staged.main, &staged.merge, false)
+                    .await?;
+            let changed = super::landed::deployable(&remote.ws, &staged.merge, &files).await?;
+            ensure!(changed.len() <= 1, "multiple deployments in one member");
+            let deployment = if let Some(unit) = changed.first() {
+                let path = format!("{}:units/{unit}/unit.toml", staged.merge);
+                let text = remote.ws.texts(&[path]).await?.pop().flatten();
+                let platforms = crate::required::manifest(unit, text.as_deref())?;
+                GateUnit {
+                    unit: unit.clone(),
+                    platforms,
+                }
+            } else {
+                GateUnit {
+                    unit: plan::REPOSITORY.into(),
+                    platforms: Vec::new(),
+                }
+            };
+            super::landed::check_deployment(
+                staged.pr,
+                &changed,
+                std::iter::once(&deployment).filter(|u| plan::is_unit(&u.unit)),
+            )?;
+            return Ok((vec![deployment], Vec::new(), Vec::new()));
         }
         let targets = if plan::whole(plan::rows(file, target.repo)) {
             Box::pin(source.targets(self.unit)).await?

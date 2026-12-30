@@ -1291,25 +1291,28 @@ mod flow_tests {
     };
     use serde_json::{Value, json};
 
-    fn read(doc: &Value, head: &str, now: Time) -> Flow {
+    fn urgent() -> Change {
         let mut change = gpt_change();
         change.labels = vec!["urgent".into()];
-        Flow::read(
-            doc,
-            Target {
-                repo: "hgl-ai",
-                issue: 5,
-                pr: 8,
-                head,
-                main: "",
-            },
-            &change,
-            &Limits::default(),
-            now,
-        )
+        change
+    }
+
+    fn read(doc: &Value, head: &str, now: Time) -> Flow {
+        evaluate(doc, 5, head, now, &urgent(), false)
     }
 
     fn push(doc: &Value, issue: u64, head: &str, now: Time) -> Flow {
+        evaluate(doc, issue, head, now, &urgent(), true)
+    }
+
+    fn evaluate(
+        doc: &Value,
+        issue: u64,
+        head: &str,
+        now: Time,
+        change: &Change,
+        writer: bool,
+    ) -> Flow {
         Flow::for_push(
             doc,
             Target {
@@ -1319,10 +1322,10 @@ mod flow_tests {
                 head,
                 main: "",
             },
-            &gpt_change(),
+            change,
             &Limits::default(),
             now,
-            true,
+            writer,
         )
     }
 

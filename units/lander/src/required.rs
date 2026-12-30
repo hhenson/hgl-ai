@@ -98,7 +98,7 @@ fn whole(there: &BTreeMap<String, BTreeSet<String>>, rows: &Value) -> Result<()>
 }
 
 /// The platforms that a manifest names.
-fn manifest(unit: &str, text: Option<&str>) -> Result<Vec<String>> {
+pub(crate) fn manifest(unit: &str, text: Option<&str>) -> Result<Vec<String>> {
     let manifest: Option<Value> = text.and_then(|text| toml::from_str(text).ok());
     let platforms = manifest
         .filter(|m| m["name"] == unit)
@@ -370,7 +370,7 @@ impl Source<'_> {
 
     /// The platforms of a gate are those of the owner's row. A manifest can only
     /// show that the row lacks one.
-    pub(crate) fn row(&self, unit: &str) -> Result<GateUnit> {
+    fn row(&self, unit: &str) -> Result<GateUnit> {
         let platforms = platforms(self.file, self.repo, unit)?;
         ensure!(
             platforms.iter().collect::<BTreeSet<_>>().len() == platforms.len(),
