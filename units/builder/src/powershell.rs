@@ -25,23 +25,26 @@ pub(crate) fn select<'a>(recipe: &'a Recipe, name: &str) -> Result<&'a crate::St
 /// prerequisites already staged. Compile width is capped at eight jobs or
 /// the recipe's smaller limit.
 pub fn plan(tree: &Path, text: &str, name: &str) -> Result<Command, RecipeError> {
-    plan_with_jobs(tree, text, name, DEFAULT_STEP_JOBS)
+    plan_with_jobs(tree, text, name, DEFAULT_STEP_JOBS, Vec::new())
 }
 
 pub(crate) const DEFAULT_STEP_JOBS: usize = 8;
 
+/// `known` holds what the step inherits and its recipe may refer to. The recipe's own
+/// variables come after it and win.
 pub(crate) fn plan_with_jobs(
     tree: &Path,
     text: &str,
     name: &str,
     host_jobs: usize,
+    known: Vec<(String, String)>,
 ) -> Result<Command, RecipeError> {
     let recipe = Recipe::parse(text).map_err(RecipeError::told)?;
     let step = select(&recipe, name)?;
     let run = step
         .run_for(Platform::Windows)
         .expect("planned Windows step");
-    let mut env = Vec::new();
+    let mut env = known;
     for (key, value) in recipe.env.iter().chain(&step.env) {
         env.push((key.clone(), expand_vars(value, &env)));
     }
@@ -97,6 +100,38 @@ run.windows = "cargo build"
     }
 
     #[test]
+    fn expands_the_build_directory_before_recipe_overrides() {
+        let recipe = r#"
+repo = "sample"
+env = { CACHE = "$HGL_AI_BUILD_DIR/cache", CARGO_TARGET_DIR = "${CARGO_TARGET_DIR}/own" }
+[[step]]
+name = "compile"
+env = { NESTED = "$CACHE/one", TARGET = "$CARGO_TARGET_DIR", OTHER = "$UNKNOWN" }
+run.windows = "cargo build"
+"#;
+        let known = [
+            ("HGL_AI_BUILD_DIR", "build"),
+            ("CARGO_TARGET_DIR", "target"),
+        ]
+        .map(|(key, value)| (key.to_owned(), value.to_owned()));
+        let cmd = plan_with_jobs(Path::new("tree"), recipe, "compile", 8, known.into()).unwrap();
+        let env = cmd.get_envs().collect::<std::collections::BTreeMap<_, _>>();
+        for (key, value) in [
+            ("HGL_AI_BUILD_DIR", "build"),
+            ("CACHE", "build/cache"),
+            ("NESTED", "build/cache/one"),
+            ("CARGO_TARGET_DIR", "target/own"),
+            ("TARGET", "target/own"),
+            ("OTHER", "$UNKNOWN"),
+        ] {
+            assert_eq!(
+                env[std::ffi::OsStr::new(key)],
+                Some(std::ffi::OsStr::new(value))
+            );
+        }
+    }
+
+    #[test]
     fn plans_compile_width_after_recipe_and_step_environment() {
         let recipe = r#"
 repo = "sample"
@@ -121,6 +156,7 @@ run.windows = "cargo build"
                 &format!("{recipe}{extra}"),
                 "compile",
                 host_jobs,
+                Vec::new(),
             )
             .unwrap();
             let env = cmd.get_envs().collect::<std::collections::BTreeMap<_, _>>();
