@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "step.v1: v2's `Step` (crates/build-client/src/recipe.rs), one `[[step]]` of `recipe.toml` or of `tests.toml`, read as JSON. A part of a file: an example is the value. Each pattern is v2's check. A reader keeps the rest of v2's check of a step (`Recipe::validate`), which these words cannot say: a nonempty `on` and `paths`, paths and `cwd` that stay inside the checkout, `needs` that name an earlier step, `cxx_cache` with a declared source, and memory limits that fit. Added: `arch`, `target`, `package`, `sockets`, `terminal`.",
+  "description": "step.v1: v2's `Step` (crates/build-client/src/recipe.rs), one `[[step]]` of `recipe.toml` or of `tests.toml`, read as JSON. A part of a file: an example is the value. Each pattern is v2's check. A reader keeps the rest of v2's check of a step (`Recipe::validate`), which these words cannot say: a nonempty `on` and `paths`, paths and `cwd` that stay inside the checkout, `needs` that name an earlier step, `cxx_cache` with a declared source, and memory limits that fit. Added: `arch`, `target`, `package`, `sockets`, `terminal`, `compile`.",
   "type": "object",
   "properties": {
     "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
@@ -71,7 +71,7 @@
       "enum": ["cargo", "gcc", "clang", "msvc", "ctest", "catch2", "junit", "hgl-test", "lines"]
     },
     "compile": {
-      "description": "Optional compile-ahead role for a recipe step. `check` checks or compiles without leaving output that a test needs, as a formatter or lint step does. `build` produces output that other steps need. `suites` produces the test programs that are packed. Compile ahead reads this key only from the activated recipe and ignores it in the recipe from the change being built. A step without this key uses the existing command classification. A step with this key and `parser = \"cargo\"` still has its Cargo messages parsed.",
+      "description": "Optional compile-ahead role for a recipe step. `check` checks or compiles without leaving output that a test needs, as a formatter or lint step does. `build` produces output that other steps need. `suites` produces the test programs that are packed. Compile ahead reads this key only from the activated recipe and ignores it in the recipe from the change being built. A step without this key uses the existing command classification. A step with this key and `parser = \"cargo\"` still has its Cargo messages parsed. Only the builder reads this: on a step of `tests.toml` it changes nothing.",
       "enum": ["check", "build", "suites"]
     },
     "needs": {

@@ -1,0 +1,6 @@
+{
+  "name": "compile-tests",
+  "run": "cargo test --locked --no-run",
+  "on": ["train"],
+  "compile": "package"
+}
