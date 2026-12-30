@@ -145,7 +145,7 @@ fn deputy_faults(doc: &Value) -> Vec<String> {
     for (row, offer) in map(&deputy["models"]) {
         if !ways::is_id(row) {
             faults.push(format!(
-                "deputy.models has a row with an invalid name: {row}"
+                "deputy.models has a row with an invalid name: `{row}`"
             ));
         }
         let at = format!("deputy.models.{row} names an");
