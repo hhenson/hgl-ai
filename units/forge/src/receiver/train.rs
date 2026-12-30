@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path};
 
 mod plan;
-mod scope;
+pub(super) mod scope;
 mod work;
 
 pub(super) struct Mark {
@@ -75,6 +75,7 @@ impl Mark {
             anyhow::bail!("waiver verification is unavailable");
         }
         let (schema, mut minimum) = match version {
+            Some(5) => ("landing-attempt.v5", 1),
             Some(6) => ("landing-attempt.v6", 1),
             Some(7) => ("landing-attempt.v7", 1),
             Some(2) => ("landing-attempt.v2", 2),
@@ -88,12 +89,22 @@ impl Mark {
                 });
             }
         };
+        if version == Some(5) {
+            super::flow::known_names(&body["land"])?;
+        }
         ensure!(
             crate::schema::accepts(schema, &body),
             "the mark states no valid attempt"
         );
         let mut tasks = None;
         let mut units = version == Some(4);
+        if version == Some(5) {
+            let land = &body["land"];
+            let mut scope = super::hub::Tasks::read(land, false)?;
+            scope.flow = Some(land.clone());
+            tasks = Some(scope);
+            units = land.get("gate").is_some();
+        }
         if matches!(version, Some(6 | 7)) {
             let land = &body["land"];
             let scope = super::hub::Tasks::read(land, version == Some(6))?;
@@ -161,7 +172,11 @@ impl Mark {
             "the last merge is not the train tip"
         );
         if let Some(scope) = &tasks {
-            scope.check(&land.evidence.hub)?;
+            if scope.flow.is_some() {
+                scope.check_flow(&land.evidence.hub)?
+            } else {
+                scope.check(&land.evidence.hub)?
+            }
         } else {
             super::hub::train_bounds(&land.evidence.hub)?;
         }
@@ -231,7 +246,7 @@ impl super::hub::Tasks {
             scope::destination(dir)?.eq_ignore_ascii_case(&self.repo),
             "wrong landing repository"
         );
-        let repository = scope::Gate::scoped(dir, cfg, main, land)?;
+        let repository = scope::Gate::scoped(dir, cfg, main, land, self)?;
         let owner = dir
             .parent()
             .and_then(Path::file_name)
@@ -250,7 +265,7 @@ impl super::hub::Tasks {
             .to_owned(),
             Landing::Train(t) | Landing::Units(t, _) => t.tree.clone(),
         };
-        work::scoped::verify(cfg, self, owner, land, &tree, repository.as_ref())
+        work::scoped::verify(cfg, self, owner, dir, land, &tree, repository.as_ref())
     }
 }
 
@@ -310,6 +325,23 @@ impl Landing {
         Ok(())
     }
 
+    pub fn verify_for(
+        &self,
+        main: &Update,
+        dir: &Path,
+        cfg: &super::Config,
+        tasks: Option<&super::hub::Tasks>,
+    ) -> Result<()> {
+        if tasks.is_some_and(|t| !t.tested()) {
+            let Self::Train(t) = self else {
+                anyhow::bail!("unexpected gate without tested")
+            };
+            ensure!(main.old == t.base, "main is not at the attempt's base");
+            return t.chain(main, &scope::Objects(cfg));
+        }
+        self.verify(main, dir, cfg)
+    }
+
     pub fn verify(&self, main: &Update, dir: &Path, cfg: &super::Config) -> Result<()> {
         self.verify_with(main, dir, cfg, &scope::Objects(cfg), work::verify)
     }
@@ -346,16 +378,7 @@ impl Landing {
                 } else {
                     None
                 };
-                let mut previous = t.base.as_str();
-                for m in &t.members {
-                    let tree = src
-                        .merge(m, previous)
-                        .with_context(|| format!("merge of #{}", m.pr))?;
-                    if m.merge == t.tip {
-                        ensure!(tree == t.tree, "the tip differs from the gated tree");
-                    }
-                    previous = &m.merge;
-                }
+                t.chain(main, src)?;
                 if let Some(((repo, scope), gate)) = scope {
                     let root = scope.verify(t, gate, src)?;
                     let judge = cfg
@@ -412,5 +435,23 @@ impl Member {
         .context("cannot prove a clean merge")?;
         ensure!(clean.trim_end() == tree, "not the clean merge tree");
         Ok(tree.to_owned())
+    }
+}
+
+impl Train {
+    fn chain(&self, main: &Update, src: &impl scope::Source) -> Result<()> {
+        ensure!(main.new == self.tip, "main must move to the train tip");
+        let mut previous = self.base.as_str();
+        for m in &self.members {
+            let tree = src
+                .merge(m, previous)
+                .with_context(|| format!("merge of #{}", m.pr))?;
+            if m.merge == self.tip {
+                ensure!(tree == self.tree, "the tip differs from the gated tree");
+            }
+            previous = &m.merge;
+        }
+
+        Ok(())
     }
 }

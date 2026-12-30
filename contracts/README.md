@@ -276,14 +276,25 @@ Verify the whole pack before acceptance.
 Derive the ordinary full gate from the recipes at that tree and base,
 including platform filters, train steps and release cuts. Check both
 recipe revisions and every build result required by that gate, including
-mandatory checks and packing. When compiling ahead, the lander names
-every required recipe step beyond compile and pack in
-`compile_only.quick_steps`. Where the ordinary gate also runs the
+mandatory checks and packing. When compiling ahead for a full gate,
+the lander sets `full` to true and names only the required runnable
+extras beyond compile and pack in `compile_only.quick_steps`. Leave
+trigger-skipped steps out of that list. Where the ordinary gate runs the
 builder's built-in checks, include `checks-change`, `checks-contracts`,
 `checks-units` and `checks-literals` there too. See
 `req.builder.run.v3.examples/ok/kept-with-checks.json`.
 The builder must support these names before the lander sends them.
-A missing required result gives `wrong_plan`.
+
+For a kept full gate of the unit `repository`, the builder uses the
+ordinary full repository planner before executing the compile. Keep
+`compared` equal to `base_sha` and preserve the ordinary build rows in
+both the build record and the published event. Include path selections
+(`full` or `nightly` for a release cut), skipped rows with their exact
+`trigger_skip`, and ordinary scheduled or synthetic packing. A skipped
+row requires no command. Naming only runnable extras must not erase it.
+Admission refuses missing or different evidence with `wrong_plan`.
+It cannot add results or repair the event.
+
 Compare `plan` in recipe order with the expected test
 rows, including exact trigger skips for repository work. For other units
 use the ordinary whole release list (omit night-only steps). No path
@@ -313,7 +324,7 @@ of the example above and use the request id in the corresponding
 | Change one digit of the base | `wrong_base` |
 | Use stack-43 or release stack-42 first | `stale_stack` |
 | Change Linux to macOS or x86_64 to aarch64 | `wrong_platform` |
-| Ask at or after 20261219T164000Z | `pack_expired` |
+| Set `env.time` to `20261219T163959Z` and `env.until` to `20261219T164500Z`. Take the request at the pack deadline `20261219T164000Z`. | `pack_expired` |
 | Remove the reserved crate-lists executable | `pack_missing` |
 | Empty the plan, omit crate-lists, change a revision or lack a required build result | `wrong_plan` |
 
@@ -338,6 +349,14 @@ startup and after gaps. The compile event alone starts nothing. Check
 the handoff against that event and record. Claim the named run by
 create-if-absent in `doc.tester.run.v2` before executing. Only the
 claimant starts work. Preserve the built event link in `asked.event`.
+For `repository`, the tester takes the plan from the build record's
+`gate.request.body.plan` on execution and recovery. Copy it unchanged
+to `doc.tester.run.v2.test_plan` on claim and require equality on
+recovery. Never fall back to an unplanned release. Keep `full` true.
+Report one result per plan row in the run and verdict, including
+`skipped` with the exact `trigger_skip`. Omit `test_plan` from the
+verdict and from runs of other units.
+
 Verify the fetched pack and recipe against the admission. Execute the
 ordinary full release once, with purpose `gate`. Recover by run id,
 resume observation of running work and replay pending publication with
@@ -364,6 +383,12 @@ reports the actual results of both steps against the original build.
 Keep the ordinary verdict, completion, replacement and reuse checks.
 No second built event is published.
 
+The `kept-repository.json` examples in the v3 built event, v4 build
+record, v2 run and v1 verdict show a pull-request gate. The path-filtered
+compile records `selection` of `full`. The main-only build step is
+skipped without being requested. The night-only test remains in the
+handoff plan and has a skipped row in both results.
+
 * Lander and Forge receiver read built v3 alongside v1 and v2. The
   receiver currently requires a v2 build request and `test.release`
   in train work. For a kept compile only, require the v3 request,
@@ -371,7 +396,8 @@ No second built event is published.
   Bind that record revision and check the run id, built event id,
   request scope and both recipe revisions. Use the handoff plan where
   repository checks expect the build's test plan (v3 forbids top-level
-  `test_plan`). Recompute the same full gate and check every build and
+  `test_plan`). Require the repository run's `test_plan` to equal that
+  handoff plan. Recompute the same full gate and check every build and
   test row, tree, base, platform and underlying producer as usual.
   A missing handoff, finding or compile proof alone never suffices.
 * Tester keeps the ordinary handoff for ordinary events. Rules matching

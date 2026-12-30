@@ -278,6 +278,9 @@ impl Request {
             locks.push(SourceLock::take(&self.cfg, dir, branches)?);
         }
         for (input, at) in bindings {
+            if let Some(land) = self.tasks.as_ref().and_then(|t| t.flow.as_ref()) {
+                at.check_holds(db, land, input.pr)?;
+            }
             let (now, _) = at.source(db, self.repo, input.pr, input.issues)?;
             now.require(&input)
                 .with_context(|| format!("pull request {}", input.pr))?;
@@ -410,13 +413,17 @@ fn held(place: &Place, text: &str) -> Result<()> {
             .find(|u| u.name == cfg.main())
             .context("missing main")?;
         tasks.destination(&ask.dir, cfg, main, land)?;
-        land.verify(main, &ask.dir, cfg)?;
+        land.verify_for(main, &ask.dir, cfg, Some(tasks))?;
     }
     // The hub shares no transaction with Git, so it is read last. A write that
     // it stored before this read refuses the attempt; a later one follows it.
     if let (Some((settings, hub)), Some(reader)) = (land.evidence(), reader) {
         settings_unchanged(settings, cfg)?;
-        hub::within(&runtime, hub_wait, reader.check(hub, ask.tasks.as_ref()))?;
+        hub::within(
+            &runtime,
+            hub_wait,
+            reader.finish(hub, ask.tasks.as_ref(), &ask.dir),
+        )?;
     }
     drop(runtime);
     let (_dir, path) = socket(place)?;

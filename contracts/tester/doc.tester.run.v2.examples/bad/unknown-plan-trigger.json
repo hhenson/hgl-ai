@@ -1,0 +1,59 @@
+{
+  "v": 1,
+  "id": "20261218-164510-b70362",
+  "repo": "demo-whole",
+  "head": "081758b904176822cd468d609fe391b124fd07d3",
+  "base_sha": "dd89230b3cad6c215c3fa63ace259db25906413a",
+  "tree": "ccbf88defa6735783eca30df2ca7b5c14d2f6444",
+  "host": "test-a",
+  "platform": "linux",
+  "arch": "x86_64",
+  "executor": "local",
+  "recipe_rev": 7,
+  "started_at": "20261218T164510Z",
+  "ended_at": "20261218T164530Z",
+  "wall_ms": 20000,
+  "log_dir": "",
+  "steps": [
+    {
+      "name": "unit",
+      "status": "pass"
+    },
+    {
+      "name": "night",
+      "status": "skipped",
+      "trigger_skip": "trigger-mismatch"
+    }
+  ],
+  "tests": {
+    "passed": 2,
+    "failed": 0,
+    "skipped": 0
+  },
+  "status": "pass",
+  "build": "20261218-164114-b70361",
+  "builder": "lab1",
+  "full": true,
+  "kind": "release",
+  "purpose": "gate",
+  "unit": "repository",
+  "asked": {
+    "event": {
+      "kind": "evt.builder.built",
+      "id": "whole-compiled-44",
+      "build": "20261218-164114-b70361",
+      "purpose": "gate",
+      "worktree_trigger": "full",
+      "unit": "repository"
+    }
+  },
+  "test_plan": [
+    {
+      "name": "unit"
+    },
+    {
+      "name": "night",
+      "trigger_skip": "unrecognized"
+    }
+  ]
+}

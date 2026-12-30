@@ -266,6 +266,7 @@ impl<'a, S: Source> Proof<'a, S> {
     async fn event(&self, pass: &Pass, kind: Kind, seq: u64) -> Result<Message> {
         let (service, subject) = kind.event();
         let data = self.source.read(EVENTS, subject, seq).await?;
+        crate::receiver::unique::check(&data)?;
         let m = Message::decode(&data, Place::new(EVENTS, seq))
             .ok()
             .context("invalid gate event")?;
@@ -466,8 +467,13 @@ impl<'a, S: Source> Proof<'a, S> {
             self.work(pass, Build, &built.body["id"]),
             self.work(pass, Run, &tested.body["id"])
         )?;
-        let request = &build.row["asked"]["request"]["env"];
-        for (event, record) in [(&built, &build.row), (&tested, &run.row)] {
+        self.agree(&built, &tested, &build.row, &run.row)?;
+        self.check_artifact(pass, &build, &run).await
+    }
+
+    fn agree(&self, built: &Message, tested: &Message, build: &Value, run: &Value) -> Result<()> {
+        let request = &build["asked"]["request"]["env"];
+        for (event, record) in [(built, build), (tested, run)] {
             let about = event.env.about.as_ref().context("missing gate address")?;
             ensure!(
                 about.ask.as_ref().is_none_or(|ask| request["id"] == *ask)
@@ -500,11 +506,11 @@ impl<'a, S: Source> Proof<'a, S> {
         ensure!(
             tested.body["word"] == "pass"
                 && tested.body.get("test_plan").is_none()
-                && built.body["test_plan"] == build.row["test_plan"]
-                && run.row["asked"]["event"]["id"] == built.env.id,
+                && built.body["test_plan"] == build["test_plan"]
+                && run["asked"]["event"]["id"] == built.env.id,
             "different build or verdict"
         );
-        self.check_artifact(pass, &build, &run).await
+        Ok(())
     }
 
     async fn check_artifact(&self, pass: &Pass, build: &Work, run: &Work) -> Result<()> {

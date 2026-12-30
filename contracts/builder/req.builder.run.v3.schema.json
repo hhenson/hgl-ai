@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "compile_only": {
-      "description": "Compile and pack all programs including every test program at the gate's merged tree. Beyond compilation and packing, run only the recipe steps and built-in gate checks named in quick_steps. A failed step or check fails the build. Run no test programs and start no tester handoff. Omit this object for the usual gate including release tests.",
+      "description": "Compile and pack all programs including every test program at the gate's merged tree. Beyond compilation and packing, run only the recipe steps and built-in gate checks named in quick_steps. For a kept repository compile intended for a full gate, set full to true and use the ordinary full repository planner. Preserve compared, build selections and trigger-skipped rows in the record and event. A failed step or check fails the build. Run no test programs and start no tester handoff. Omit this object for the usual gate including release tests.",
       "type": "object",
       "properties": {
         "keep": {
@@ -24,7 +24,7 @@
           "required": ["stack", "until"]
         },
         "quick_steps": {
-          "description": "Names from the current build recipe or the builder's built-in checks for this repository's ordinary gate (checks-change, checks-contracts, checks-units and checks-literals). Absent or empty means none. The builder refuses duplicates, unknown steps, checks unavailable for this gate and steps that run test programs or start a tester handoff. A failed quick step or check fails the build.",
+          "description": "Name only runnable extras from the current build recipe or the builder's built-in checks for this repository's ordinary gate (checks-change, checks-contracts, checks-units and checks-literals). Omit trigger-skipped steps even when the planner records their skipped rows. Absent or empty means none. The builder refuses duplicates, unknown steps, checks unavailable for this gate and steps that run test programs or start a tester handoff. A failed quick step or check fails the build.",
           "type": "array",
           "items": {"$ref": "req.builder.run.v2.schema.json#/properties/steps/items"}
         }
