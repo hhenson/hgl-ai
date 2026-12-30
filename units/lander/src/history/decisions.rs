@@ -9,7 +9,69 @@ pub(super) struct Recovery {
     candidates: BTreeMap<u64, Message>,
     // A repair can adopt any whole page of this EVT. Reuse it by place
     // instead of deleting it or writing another copy on each conflict.
-    pages: BTreeMap<u64, String>,
+    pages: Vec<(String, BTreeSet<u64>)>,
+}
+
+/// Staged decisions were written in place order. Compare the entire row,
+/// including the storage time. Rows now indexed by the other writer still
+/// have to decode when the page is read back.
+fn matches_page(
+    page: &Value,
+    made: Time,
+    places: &BTreeSet<u64>,
+    found: &BTreeMap<u64, &Message>,
+) -> bool {
+    let Some(rows) = page["facts"].as_array() else {
+        return false;
+    };
+    page["made"] == json!(made)
+        && rows.len() == places.len()
+        && rows
+            .iter()
+            .zip(places)
+            .all(|(saved, seq)| match found.get(seq) {
+                Some(m) => *saved == row(m),
+                None => fact(saved).is_ok_and(|m| m.place.seq == *seq),
+            })
+}
+
+/// An unpublished page may have disappeared or changed since the last
+/// attempt. Read it directly, bypassing the cache of published pages.
+async fn stage_pages(
+    hub: &dyn Hub,
+    made: Time,
+    found: &BTreeMap<u64, &Message>,
+    page_bytes: usize,
+    pages: &mut Vec<(String, BTreeSet<u64>)>,
+) -> Result<Changes> {
+    let mut covered = BTreeSet::new();
+    for i in (0..pages.len()).rev() {
+        let (id, places) = &pages[i];
+        if !places.iter().any(|seq| found.contains_key(seq)) {
+            continue;
+        }
+        let doc = hub
+            .doc_get(&format!("{PAGES}{id}"))
+            .await
+            .context(NotNow("cannot check staged writer decisions"))?;
+        if doc.is_some_and(|doc| matches_page(&doc.value, made, places, found)) {
+            covered.extend(places.iter().copied());
+        } else {
+            pages.swap_remove(i);
+        }
+    }
+    let new = found
+        .values()
+        .copied()
+        .filter(|m| !covered.contains(&m.place.seq))
+        .collect();
+    mend::write_pages(hub, made, new, page_bytes, pages).await?;
+    let rows = pages.iter().flat_map(|(id, places)| {
+        places
+            .iter()
+            .filter_map(move |seq| found.get(seq).map(|m| (id.as_str(), *m)))
+    });
+    Ok(fact_rows(rows))
 }
 
 impl History {
@@ -170,24 +232,14 @@ impl History {
         let mut old = Nodes::new();
         let mut created = Nodes::new();
         if !found.is_empty() {
-            let staged = &mut self.recovery.pages;
-            let new: Vec<_> = found
-                .values()
-                .copied()
-                .filter(|m| !staged.contains_key(&m.place.seq))
-                .collect();
-            if !new.is_empty() {
-                let pages =
-                    mend::write_pages(self.hub.as_ref(), head.made, new, self.figures.page_bytes)
-                        .await?;
-                for (id, places) in pages {
-                    for seq in places {
-                        staged.insert(seq, id.clone());
-                    }
-                }
-            }
-            let rows = found.iter().map(|(seq, m)| (staged[seq].as_str(), *m));
-            let changes = fact_rows(rows);
+            let changes = stage_pages(
+                self.hub.as_ref(),
+                head.made,
+                &found,
+                self.figures.page_bytes,
+                &mut self.recovery.pages,
+            )
+            .await?;
             (head.root, old) = match self
                 .index
                 .stage(head.root.as_ref(), changes, &mut created)

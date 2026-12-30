@@ -245,16 +245,66 @@ async fn four_decisions(hub: &MemoryHub) -> Result<Vec<Message>> {
     Ok(decisions)
 }
 
-#[tokio::test]
-async fn an_ambiguous_marker_write_keeps_the_staged_documents() -> Result<()> {
-    let (hub, _) = MemoryHub::scripted();
-    let mut active = load(&hub).await;
-    let own = Arc::new(hub.connect("lander"));
-    let decisions = four_decisions(&hub).await?;
+async fn passed_decisions(hub: &MemoryHub) -> Result<(History, Vec<Message>)> {
+    let mut active = load(hub).await;
+    let decisions = four_decisions(hub).await?;
     let mut legacy = active.head.clone();
     legacy.writer_decisions = false;
     legacy.through = decisions.last().unwrap().place.seq;
     active.save_head(legacy).await?;
+    Ok((active, decisions))
+}
+
+#[tokio::test]
+async fn deferred_upgrade_replaces_lost_and_changed_pages_before_marking() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let (mut active, decisions) = passed_decisions(&hub).await?;
+    let own = Arc::new(hub.connect("lander"));
+    let figures = Figures {
+        page_bytes: 1,
+        decision_recovery_tries: 1,
+        ..Figures::default()
+    };
+    let gate = hub.gate(&format!("put:{HEAD}"));
+    let writer = async {
+        gate.reached().await;
+        active.save_head(active.head.clone()).await?;
+        gate.open();
+        Ok::<_, anyhow::Error>(())
+    };
+    let (mut standby, ()) = tokio::try_join!(History::open(own.clone(), &figures), writer)?;
+    assert!(standby.recovery_pending());
+    let pages = own.doc_keys(PAGES).await?;
+    assert_eq!(pages.len(), 4);
+    let lost = own.doc_get(&pages[0]).await?.unwrap();
+    own.doc_delete(&lost.name, lost.revision).await?;
+    spoil(&hub, &pages[1], |v| v["facts"] = json!([])).await;
+    spoil(&hub, &pages[2], |v| {
+        v["facts"][0]["message"]["body"]["action"] = json!("review");
+    })
+    .await;
+    // Only the retained candidates can restore the three damaged pages.
+    for m in &decisions {
+        hub.remove(&m.place);
+    }
+    let view = standby.view(target(1), Issues::new()).await?;
+    assert_eq!(view.events, decisions);
+    assert_eq!(own.doc_keys(PAGES).await?.len(), 6);
+    let mut reopened = History::saved(own, &figures).await?;
+    assert!(!reopened.recovery_pending());
+    assert_eq!(reopened.head.facts, 4);
+    assert_eq!(
+        reopened.view(target(1), Issues::new()).await?.events,
+        decisions
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_ambiguous_marker_write_keeps_the_staged_documents() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    passed_decisions(&hub).await?;
+    let own = Arc::new(hub.connect("lander"));
     hub.cut(HEAD, 0);
     let err = History::upgrade_decisions(own.clone(), &Figures::default())
         .await

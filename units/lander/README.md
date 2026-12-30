@@ -212,7 +212,8 @@ When an older evidence head lacks `writer_decisions`, startup reads retained
 writer decisions through its cursor. The log gives the range, event count and
 elapsed seconds. If another writer advances the head, the next attempt reads
 only the new places and checks the decisions against the current pages and
-index. Retries reuse staged pages. A definite conflict discards only newly
+index. Retries verify staged pages against the retained decisions and
+rewrite missing or changed pages from memory. A definite conflict discards only newly
 written index nodes. An uncertain write keeps the nodes the head may name.
 
 `figures.decision_recovery_tries` bounds attempts to save the marker and
