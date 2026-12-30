@@ -61,7 +61,22 @@ fn exact_worker_ignores_a_newer_branch_tip_on_creation_and_reuse() {
 
     let ask = exact("topic", &f.head);
     let tree = at(&f, &f.ok(&["make"], ask.clone()), "topic", &f.head);
+    let lock = f
+        .git
+        .run(
+            &tree.join("src"),
+            [
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "index.lock",
+            ],
+        )
+        .unwrap();
+    let lock = Path::new(lock.trim());
+    drop(old_lock(lock));
     let moved = f.ok(&["make"], exact("topic", &newer));
+    assert!(!lock.exists());
     assert_eq!(moved["reused"], true);
     assert_eq!(moved["file"]["start"], f.head);
     at(&f, &moved, "topic", &newer);
@@ -163,15 +178,14 @@ fn exact_worker_keeps_hook_edits_without_claiming_the_checkout() {
                 json!({"task": task(), "user": turn("review"), "at": f.base}),
             );
             f.free(SECOND_KEY, turn("review"));
+        } else {
+            f.ok(
+                &["make"],
+                json!({"kind":"main","repo":"demo","user":build()}),
+            );
         }
 
-        let hooks = f.root.join("hooks");
-        fs::create_dir(&hooks).unwrap();
-        fs::write(
-            f.root.join("gitconfig"),
-            format!("[core]\nhooksPath = \"{}\"\n", hooks.display()),
-        )
-        .unwrap();
+        let hooks = f.root.join("second/clones/demo/hooks");
         let hook = hooks.join("post-checkout");
         let edit = "printf '%s\n' edited > topic";
         let stage = if stage { "git add -- topic" } else { "" };

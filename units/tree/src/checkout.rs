@@ -289,7 +289,7 @@ impl Trees {
             self.recover_partial(p)?;
         }
         if reused {
-            self.ready_submodules(p)?;
+            self.ready_submodules(p, ask.implement_head(&request["create"]).is_none())?;
         }
         let mut result = json!({"key":key,"dir":dir,"reused":reused});
         if let Some(task) = &p.task {
@@ -333,7 +333,7 @@ impl Trees {
                         if let Some(head) = ask.implement_head(&request["create"]) {
                             let _guard = self.lock_clone(&p.repo)?;
                             self.check_exact_worker(dir, &made.file, head)?;
-                            self.check_checkout_index(dir, head)?;
+                            self.checkout_is_clean(&dir.join("src"), head)?;
                             self.fill_locked(p, Fill::Worker)?;
                             self.check_exact_worker(dir, &made.file, head)?;
                             self.checkout_is_clean(&dir.join("src"), head)?;
@@ -389,7 +389,7 @@ impl Trees {
     }
 
     /// Before anything moves the checkout: its paths are still those of the stopped fill.
-    fn ready_submodules(&self, place: &Place) -> Result<()> {
+    fn ready_submodules(&self, place: &Place, note_pins: bool) -> Result<()> {
         let _guard = self.lock_clone(&place.repo)?;
         if self.verify_checkout(&place.dir, &place.repo).is_err() {
             // The checks that follow judge it.
@@ -397,7 +397,8 @@ impl Trees {
         }
         let src = place.dir.join("src");
         self.drop_unfinished(&src)?;
-        if place.suffix != Some("gate")
+        if note_pins
+            && place.suffix != Some("gate")
             && let Err(e) = self.note_submodules(&src)
         {
             tracing::warn!(key = %place.key, "reading the submodules: {e}");
@@ -802,6 +803,10 @@ impl Trees {
                 return Err(unpushed());
             }
         }
+        // The old worktree has passed its cleanliness check, including .gitmodules.
+        if let Err(e) = self.note_submodules(&src) {
+            tracing::warn!(repo = %file.repo, issue = file.issue, "reading the submodules: {e}");
+        }
         Ok((head, old))
     }
 
@@ -985,13 +990,23 @@ impl Trees {
         let file = result?;
         // A hook can move HEAD or change the index. Leave such work for
         // inspection before following any submodule pins.
-        if staged {
-            if file.start != *head {
-                return Err(TreeError::BranchBlocked(
-                    "checkout moved from the staged head".into(),
-                ));
-            }
-            self.check_checkout_index(dir, head)?;
+        if staged
+            && (file.start != *head
+                || !self.git.check(
+                    &dir.join("src"),
+                    [
+                        "--no-replace-objects",
+                        "diff-index",
+                        "--cached",
+                        "--quiet",
+                        head,
+                        "--",
+                    ],
+                )?)
+        {
+            return Err(TreeError::BranchBlocked(
+                "checkout moved from the staged head".into(),
+            ));
         }
         let gate_copy = p.suffix == Some("gate");
         self.fill_locked(p, if gate_copy { Fill::Gate } else { Fill::Copy })?;
@@ -1001,25 +1016,6 @@ impl Trees {
             self.checkout_is_clean(&dir.join("src"), head)?;
         }
         Ok(file)
-    }
-
-    fn check_checkout_index(&self, dir: &Path, head: &str) -> Result<()> {
-        if !self.git.check(
-            &dir.join("src"),
-            [
-                "--no-replace-objects",
-                "diff-index",
-                "--cached",
-                "--quiet",
-                head,
-                "--",
-            ],
-        )? {
-            return Err(TreeError::BranchBlocked(
-                "checkout index differs from the requested head".into(),
-            ));
-        }
-        Ok(())
     }
 
     fn main_tree(&self, p: &Place, at: Option<&str>, reused: bool) -> Result<()> {

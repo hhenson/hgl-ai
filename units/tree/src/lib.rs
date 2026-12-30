@@ -269,6 +269,8 @@ impl Trees {
             }
             let mut file = read_task(&dir)?;
             if let ImplementBranch::Exact { head, .. } = source {
+                self.verify_checkout(&dir, &task.repo)?;
+                clear_stale_index_lock(&dir.join("src"));
                 let clone = self.ensure_clone(&task.repo)?;
                 self.take_exact_head(&clone, &dir, &task.repo, head)?;
                 let (current, old) = self.exact_move_source(&clone, &dir, &file)?;
@@ -280,9 +282,10 @@ impl Trees {
                 if current != head || self.head_ref(&src)?.as_deref() != Some(local_ref.as_str()) {
                     self.restore_tip(&src, &local_ref, old.as_deref(), &current, head)?;
                 }
+            } else {
+                // A git killed in an earlier turn may have left its lock behind.
+                clear_stale_index_lock(&dir.join("src"));
             }
-            // A git killed in an earlier turn may have left its lock behind.
-            clear_stale_index_lock(&dir.join("src"));
             if let Some((clone, branch, tracking, pushed)) = &pr {
                 self.refresh_supplied_branch(clone, &dir, &mut file, branch, tracking, pushed)?;
             }
