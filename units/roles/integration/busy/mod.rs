@@ -168,13 +168,17 @@ impl Fixture {
         assert_eq!(self.unprepared(&alone(&first, 2))["outcome"], "clean");
         assert!(self.journal_has("unsent"));
     }
-    /// A directory where the journal's replacement `name` is written, which no user can write
-    /// as a file. The journal itself stays readable.
-    fn blocks_journal(&self, name: &str) -> PathBuf {
+    /// Where the journal's replacement `name` is written.
+    fn replacement(&self, name: &str) -> PathBuf {
         let dir = self.src.parent().unwrap();
         let scratch = Some(dir.join("tmp")).filter(|tmp| tmp.is_dir());
         let scratch = scratch.unwrap_or(dir.to_path_buf());
-        let path = scratch.join(format!(".work.json.{name}.tmp"));
+        scratch.join(format!(".work.json.{name}.tmp"))
+    }
+    /// A directory in that place, which no user can write as a file. The journal itself stays
+    /// readable.
+    fn blocks_journal(&self, name: &str) -> PathBuf {
+        let path = self.replacement(name);
         fs::create_dir(&path).unwrap();
         path
     }
@@ -261,18 +265,16 @@ fn a_kept_ready_that_cannot_be_dropped_is_not_asked_for_and_stays() {
     assert!(f.journal_has("unsent"));
     fs::remove_dir(blocked).unwrap();
 
-    // And after it accepted.
-    let journal = f.src.parent().unwrap().join("work.json");
-    let whole = fs::read(&journal).unwrap();
+    // And after it accepted: the replacement is gone, so its rename fails.
     let (r, p) = f.bound(&again(&assign(), 4), |p| {
-        fs::write(&journal, "{").unwrap();
+        fs::remove_file(f.replacement("unsent")).unwrap();
         prepared::accept(p)
     });
     assert_eq!(p.expect("a request")["writes"], false, "{r}");
     assert_eq!(r["outcome"], "prep-failed", "{r}");
     assert!(r.get("failure").is_none(), "{r}");
     assert!(find(&r, "req.builder.run").is_none(), "{r}");
-    fs::write(&journal, whole).unwrap();
+    assert!(f.journal_has("unsent"));
     f.sends_kept(5);
 }
 
