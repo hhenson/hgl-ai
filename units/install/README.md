@@ -267,6 +267,30 @@ the command line.
    reports. Enable each reviewed service separately. Automatic rolls need
    the protected helper and compatible service manager (#2667, #2681, #2682).
 
+## From a release package
+
+Unpack the release. From its root, print the tables for this host's programs.
+
+```sh
+bin/hgl-ai install programs cli install bridge.one > programs.toml
+```
+
+Use the assigned host label in place of `one`. Without roles the command
+lists every unit under its plain name. The running installer finds the root
+above `units/`. To read another package, pass `--root DIR`. The paths point
+to the resolved files. Add `--contracts` for the build home's contract tree
+and `--replace` to mark each program for replacement.
+
+Put the host's `machine`, `user`, `host` and `endpoint` before the first
+table. Add the settings and other tables from step 3 and supply the host's
+credentials separately. Keep the package in place through staging.
+
+```sh
+bin/hgl-ai install stage < programs.toml
+```
+
+The package does not contain the hub server program.
+
 ## One scheduler for the fleet
 
 1. As the Linux service user, run `install prepare` and `install apply` with
