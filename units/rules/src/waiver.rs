@@ -102,6 +102,16 @@ fn head_key(token: &str, pr: u64, head: &str) -> String {
     format!("doc.rules.waiver-head.{token}.{pr}.{head}")
 }
 
+fn push_visits(value: &Value) -> &[Value] {
+    if let Some(visits) = value.get("visits").and_then(Value::as_array) {
+        visits
+    } else if let Some(visits) = value.as_array() {
+        visits
+    } else {
+        std::slice::from_ref(value)
+    }
+}
+
 /// Record that this PR carried the head and keep the two highest distinct
 /// push heads. Keeping both preserves the evidence across a return push.
 pub async fn record_head(h: &dyn Hub, event: &Message) -> Result<()> {
@@ -128,13 +138,9 @@ pub async fn record_head(h: &dyn Hub, event: &Message) -> Result<()> {
     let incoming = json!({"push":push,"head":head,"at":at});
     for _ in 0..ATTEMPTS {
         let old = h.doc_get(&key).await?;
-        // Also read the former single-push format during upgrade.
+        // Read both older formats during upgrade.
         let prior = old.as_ref().map(|doc| &doc.value);
-        let mut visits = match prior {
-            Some(value) if value.is_array() => value.as_array().unwrap().clone(),
-            Some(value) => vec![value.clone()],
-            None => Vec::new(),
-        };
+        let mut visits = prior.map_or_else(Vec::new, |value| push_visits(value).to_vec());
         if visits.iter().any(|visit| visit["push"] == push) {
             return Ok(());
         }
@@ -144,7 +150,7 @@ pub async fn record_head(h: &dyn Hub, event: &Message) -> Result<()> {
         let other = visits.iter().skip(1).find(|visit| visit["head"] != latest);
         let mut kept = vec![&visits[0]];
         kept.extend(other);
-        let value = json!(kept);
+        let value = json!({"visits":kept});
         if prior == Some(&value) || store::cas(h, &key, value, old.as_ref()).await?.is_some() {
             return Ok(());
         }
@@ -188,12 +194,7 @@ async fn superseded(h: &dyn Hub, waiver: &Value) -> Result<bool> {
     let Some(doc) = h.doc_get(&push_key(&token, pr)).await? else {
         return Ok(false);
     };
-    let visits = doc
-        .value
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_else(|| std::slice::from_ref(&doc.value));
-    let changed = visits.iter().any(|visit| {
+    let changed = push_visits(&doc.value).iter().any(|visit| {
         visit["head"].as_str().is_some_and(|other| other != head)
             && visit["at"]
                 .as_str()
