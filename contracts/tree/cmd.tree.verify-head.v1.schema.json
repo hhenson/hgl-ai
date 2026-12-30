@@ -85,7 +85,7 @@
             "code": {
               "type": "string",
               "minLength": 1,
-              "description": "A short machine-readable reason."
+              "description": "A short stable reason: `not-on-forge` (origin answered and cannot supply `head`, or `head` is not a commit), `not-clean` (origin could not be consulted: ask again), `bad-request` (the request is invalid). With any other code the head is not verified, and nothing is said of whether origin has it."
             },
             "error": {
               "type": "string",

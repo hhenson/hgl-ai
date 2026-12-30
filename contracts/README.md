@@ -177,15 +177,74 @@ tests. A v2 successful gate event requires that handoff.
 The lander sends `compile_only: {}` for compilation and packing alone, or
 names extra build steps in `compile_only.quick_steps`. The initial reply
 acknowledges the build id. The builder records the result in
-`doc.builder.build.v3` and publishes `evt.builder.built.v3`. Only a successful
+`doc.builder.build.v3` for unreserved compile-only work or
+`doc.builder.build.v4` for work with `compile_only.keep`. It publishes
+`evt.builder.built.v3` in either case. Only a successful
 compile-only gate carries `proof` set to `compiled` for its `tree` and
 `base_sha`. Omitting `compile_only` keeps the ordinary gate.
 
-The lander can later send `req.tester.programs.v1` for a kept build.
-The tester answers with `reply.v1`. Its `value` follows `programs-answer.v1`.
-A `done` reply reports each requested program. If the build has gone, the
-tester replies `refused` with a reason and `value.kind` set to `build_not_kept`.
-Neither compilation nor program results count as a verdict on the tree.
+For stack work, the lander supplies `compile_only.keep` with a unique stack
+generation id and a UTC deadline. The first member starts a fresh
+generation. When a member joins at the end, build it under the current
+tip's generation and keep all earlier packs. When
+a member leaves or its head changes, assign a fresh generation from that
+position up. A move of the base gives every position a fresh generation.
+Prefixes below a change keep their generations and packs.
+The deadline must be after acceptance and at most 24 hours from it.
+Before reporting `compiled`, the builder durably reserves
+the test pack under its build id through that deadline. If it cannot reserve
+the full pack, the build fails. The event and record copy the reservation
+scope. The builder preserves the reservation across restarts and ordinary
+artifact pruning. For `reused.from`, reserve the bytes of the build that
+did the work until the last reservation on those bytes ends. Builds without
+`keep` use ordinary artifact retention.
+
+When a reservation loses its last live stack, including when the stack
+lands or is discarded, the lander sends `req.builder.release-pack.v1`.
+The lander sets `env.host` to the owning builder's host from the build
+record. The builder refuses a release without that target.
+The reservation ends on release or at the deadline, whichever comes first.
+The builder records the first end in `doc.builder.build.v4.reservation_ended`
+even if the build is still in progress, and preserves it on every later write.
+Release is idempotent. Return `done` once the end is durable, including on
+repeats. If the build record is already gone, return `done` only when that
+reservation can no longer take effect. Refuse a known build and stack
+mismatch. An ended reservation cannot be revived by retry or by late build
+completion. An early release ends retention without changing the build's
+compile result. After the end, ordinary pruning can reclaim unreserved bytes.
+
+For stack diagnosis, send `req.tester.programs.v2` with the build id,
+exact checkout root tree, program names and the generation recorded for
+that build. The tester checks the build record and compiled proof before
+obtaining the pack. A reservation is live while `compile_only.keep.until`
+is in the future and `reservation_ended` is absent.
+A tree or stack mismatch is refused with a reason. If the reservation
+has ended or the pack is gone, reply `refused` with a reason and
+`value.kind` set to `build_not_kept`. Verify the requested pack before
+starting any program. Once the tester has copied it, the run can finish
+even if the reservation ends. The v1 request remains available to its
+existing callers. Both versions answer with `reply.v1` and
+`programs-answer.v1` as its value for a completed run. Each requested
+name gets one result.
+
+After a stack test fails, the lander requests the failed programs in
+parallel at every member's kept prefix.
+It matches answers by request id and build and compares each program at
+adjacent positions in merge order. A pass immediately below a failure
+identifies the member that introduced that failure. At the first member,
+a failure on its own build identifies that member. One round finds every
+visible pass-to-fail transition, including multiple transitions for the
+same program. A fail-to-fail pair leaves the later member unresolved:
+an earlier failure can mask an independent failure in that member.
+To resolve it, rebuild the remaining stack after removing the identified
+changes and run the gate again. Missing packs, missing results and
+`not_run` also leave comparisons unresolved. The results are findings.
+Neither the compile proof nor the named results
+satisfy `tested` or authorize landing.
+
+Enable scoped requests only after the builder honors reservations and
+release and the tester checks v2 scope. Keep legacy readers and their
+examples through rollout.
 
 ## Ready on current main
 
