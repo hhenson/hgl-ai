@@ -330,11 +330,19 @@ of the example above and use the request id in the corresponding
 
 ### One run
 
-Under the pack lock, protect the bytes during validation. Commit the
-immutable `gate` in `doc.builder.build.v4` by revision only while the
-reservation is still live. This write both pins the bytes for the run
-and hands the work to the tester. Store the entire request, original
-built event id and a fresh run id. Preserve the handoff on every write.
+Admission, release, expiry and pruning of a pack take the same lock of
+the owning builder, also when several builds share the bytes. Admission
+holds it from its check of the reservation until its write has returned.
+The reservation must be live once admission has the lock:
+`reservation_ended` is absent and the builder's clock is before
+`keep.until`. It then counts as live for this admission, however long
+validation and the write take. Commit the immutable `gate` in
+`doc.builder.build.v4` by revision. If the revision has moved, repeat the
+checks on the new record, except the clock. A `gate` committed after
+`keep.until` is valid, and no reader refuses it for its time. This write
+both pins the bytes for the run and hands the work to the tester. Store
+the entire request, original built event id and a fresh run id.
+Preserve the handoff on every write.
 Only then answer `accepted`. See `gate-accepted.json` and the answer
 examples `accepted.json` and `asked-twice.json`. Sending the same request
 twice, even concurrently or after reply expiry, returns run
@@ -343,6 +351,12 @@ Check existing admission before checking expiry on replay. A new
 envelope for the same scope also finds the same run. Never overwrite
 the first admission or use it to answer a different scope. Persist
 the builder's admission refusals by request id across restarts.
+
+A passed `keep.until` alone never deletes a pack. The builder first
+records `reservation_ended` by revision. It deletes the bytes only when
+every kept build that shares them has a recorded end and none has a
+`gate` whose run has not ended. A `gate` write left over from before a
+restart is then either found in the record or fails on the revision.
 
 The tester watches build records and reconciles existing handoffs on
 startup and after gaps. The compile event alone starts nothing. Check
