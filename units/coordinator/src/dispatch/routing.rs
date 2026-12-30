@@ -28,6 +28,7 @@ mod contract_read;
 mod dispute;
 pub(super) mod failed;
 mod landed;
+mod moved;
 mod one_more;
 mod pin;
 mod quota;
