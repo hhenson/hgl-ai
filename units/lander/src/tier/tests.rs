@@ -452,6 +452,29 @@ fn draft_and_binding_are_independent_current_observations() {
     assert!(check(&events).is_ok());
     next(&mut events, 3).body["draft"] = json!(true);
     assert!(check(&events).is_err());
+    let originals = crate::evidence::complete_originals(&events, &[]).unwrap();
+    let (_, draft) = facts::bound(t, &originals).unwrap();
+    assert!(draft);
+    assert!(
+        facts::bound(
+            Target {
+                issue: t.issue + 1,
+                ..t
+            },
+            &originals
+        )
+        .is_err()
+    );
+    assert!(
+        facts::bound(
+            Target {
+                head: &"c".repeat(40),
+                ..t
+            },
+            &originals
+        )
+        .is_err()
+    );
     // Replaying the earlier non-draft read cannot reopen the gate.
     let mut old = events[3].clone();
     old.place.seq = 8;
@@ -1161,7 +1184,9 @@ fn question_label_defaults_and_replacements_apply_to_every_subject() {
                 value["owner_question_labels"] = serde_json::from_str(config).unwrap();
             }
             let gate: Gate = serde_json::from_value(value).unwrap();
-            gate.assess(&paths(["docs/a"]), &names)
+            let tier = gate.assess(&paths(["docs/a"]), &names)?;
+            assert_eq!(tier.tier, 2);
+            gate.check_questions(&names)
         };
         assert!(
             assess(None, "Needs-Owner")

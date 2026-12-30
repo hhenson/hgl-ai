@@ -310,6 +310,7 @@ fn agreed(
     };
     let author: Seat = serde_json::from_value(writer(3).body["seat"].clone()).unwrap();
     let change = Change {
+        labels: None,
         repo: Known("demo".into()),
         authors: Known(vec!["gpt".into()]),
         contributors: Known(vec![author.key().unwrap()]),

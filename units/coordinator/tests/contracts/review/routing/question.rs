@@ -254,3 +254,31 @@ async fn a_step_past_the_question_keeps_its_mark_when_its_reviewer_is_picked_ane
     assert!(sent[0].body["reason"].as_str().unwrap().contains(Q));
     keeps_contracts(&mut p, &unit);
 }
+
+#[tokio::test]
+async fn a_join_without_no_hold_leaves_the_review_held() {
+    for waived in [false, true] {
+        let (mut p, unit, ctx, m) = setup_route(14, true, false).await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            let needs = if waived {
+                json!(["no-hold"])
+            } else {
+                json!([])
+            };
+            r["flow"] = json!([{"id":"quick","steps":{"join":{"needs":needs}}}]);
+            if waived {
+                r["waivers"] = json!({"hold":{"repo":"demo","issue":12,"head":HEAD,
+                    "proof":"no-hold","until":"20991230T120000Z",
+                    "set":{"rev":1,"at":"20261220T090000Z","by":"operator","reason":"urgent"}}});
+            }
+        })
+        .await;
+        let _a = p.answer_requests(&unit).await;
+        upgrade(&p, 20);
+        ask(&p, "q-0123abcd", Some("demo#12")).await;
+        give(&ctx, &m).await;
+        assert_eq!((asked(&p).len(), asks(&p).len()), (1, 0));
+        assert!(all(&p, "req.bridge.bind").is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
+}

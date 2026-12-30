@@ -62,6 +62,8 @@ pub(crate) enum What {
 pub(crate) enum Review {
     Holds,
     Missing,
+    /// The receipt line explicitly failed, even without writer details.
+    Failed,
     /// The lander did not come to judge the review.
     Unjudged,
     /// A receipt is of one of these families, which wrote the change.
@@ -110,6 +112,14 @@ impl Review {
             Some(wrote) => Self::Wrote(wrote.iter().filter_map(text).collect()),
             // It judges in order, and states the rest as missing too.
             None if unmet("pull request") => Self::Unjudged,
+            None if b["lines"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|line| line["name"] == "receipt" && line["status"] == "fails") =>
+            {
+                Self::Failed
+            }
             None => Self::Missing,
         }
     }
@@ -266,6 +276,9 @@ mod tests {
         let holds = What::Status(Review::Holds, Signoff::Holds);
         assert_eq!(said(&v), holds);
         assert_eq!(v["body"]["lines"][2]["name"], "sign-off");
+        v["body"]["lines"][1]["status"] = json!("fails");
+        assert_eq!(said(&v), What::Status(Review::Failed, Signoff::Holds));
+        v["body"]["lines"][1]["status"] = json!("holds");
         // It judges in order: what comes after an unmet line says nothing.
         for (line, review, signoff) in [
             (2, Review::Holds, Signoff::Missing),

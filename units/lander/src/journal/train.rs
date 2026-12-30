@@ -844,7 +844,7 @@ impl Journal {
                 let originals =
                     crate::evidence::complete_originals(check.gate.events, check.gate.passed)
                         .map_err(anyhow::Error::msg)?;
-                let push = crate::tier::from_originals(target, &originals)?.after;
+                let push = crate::tier::bound(target, &originals)?.0.after;
                 let cutoff = Asked::cutoff(Some(asked), push);
                 (cutoff.request_after(&originals), cutoff.timed_bound())
             } else {

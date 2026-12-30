@@ -596,7 +596,7 @@ impl Owner<'_> {
             )
         })?;
         report!(
-            "The console runs as {login} on 127.0.0.1:{port}. It sends no request yet. \
+            "The console runs as {login} on 127.0.0.1:{port}. \
              Waits: health_wait {}, step_wait {}, restart_wait {}, reload_seconds {}, \
              reload_check_ms {}",
             plan.health_wait,

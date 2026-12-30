@@ -21,7 +21,7 @@ impl Lander {
             // Rejudge on each proposed parent. Restore individual mode even
             // when the receiver or the evidence store cannot answer.
             lane.train = Some(train);
-            let looked = Box::pin(self.look(lane, s, ask)).await;
+            let looked = Box::pin(self.look(lane, s, ask, None)).await;
             train = lane.train.take().expect("stack");
             let (Ok(answered), mut view, mut judged) = looked? else {
                 return Ok(false);

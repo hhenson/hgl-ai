@@ -78,6 +78,10 @@ pub(crate) fn lander_rules(value: &Value) -> bool {
     accepts_part("doc.rules.v2", "#/properties/lander", value)
 }
 
+pub(crate) fn flow_rules(value: &Value) -> bool {
+    accepts_part("doc.rules.v2", "#/properties/flow", value)
+}
+
 pub(crate) fn gate_unit(value: &Value) -> bool {
     accepts_part("evt.lander.landed.v1", "#/properties/units/items", value)
 }
