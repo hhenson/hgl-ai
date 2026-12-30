@@ -1704,8 +1704,18 @@ impl Handling<'_> {
         past: Option<&Task>,
         own: Option<&Task>,
     ) -> Result<()> {
-        for input in self.review_inputs(hub).await? {
-            let task = &input.task;
+        let inputs = self.review_inputs(hub).await?;
+        let mut tasks: Vec<_> = inputs.into_iter().map(|input| input.task).collect();
+        // A pushed pin can wait for the same account before it has any
+        // review inputs. Offer it room before admitting a new task.
+        if let Some((rows, _)) = self.reading.rows(hub).await? {
+            for row in rows {
+                if row.review.step.is_none() && row.has_pin_correction() {
+                    tasks.push(row.task.clone());
+                }
+            }
+        }
+        for task in &tasks {
             if repo.is_some_and(|r| r != task.repo) || past == Some(task) {
                 continue;
             }

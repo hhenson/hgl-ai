@@ -43,6 +43,8 @@ pub(in crate::dispatch) struct Report {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     held: Option<Held>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin: Option<Box<pin::Block>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     remind_at: Option<Time>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reminder_seconds: Option<usize>,
@@ -193,7 +195,7 @@ fn turn_at(doc: &Value, m: &Message) -> Option<String> {
 }
 
 impl Row {
-    fn current_binding(&self, worker: &Worker, doc: &Value) -> Result<Option<u64>> {
+    pub(super) fn current_binding(&self, worker: &Worker, doc: &Value) -> Result<Option<u64>> {
         let mut seats = Snapshot::default();
         seats.seat(doc.clone())?;
         seats.set_aside(&self.task, &self.work.prior, self.reopened());
@@ -534,6 +536,7 @@ impl Report {
             },
             owner: false,
             held: None,
+            pin: None,
             remind_at: None,
             reminder_seconds: None,
             binding: None,
@@ -958,9 +961,18 @@ impl Handling<'_> {
         } else {
             None
         };
+        let pin = if served && matches!(halt, Halt::Blocked) && worker.role == "pin" {
+            turn_at(&doc, m).and_then(|turn| pin::Block::read(m, at, turn, binding))
+        } else {
+            None
+        };
+        if pin.is_some() && row.routing.pin.as_ref().is_some_and(|p| !at.newer(&p.at)) {
+            return Ok(());
+        }
         let halted = Halted::read((m, at), worker, halt, &doc);
         let mut report = Report {
             held,
+            pin: pin.map(Box::new),
             review_note,
             ask: m.env.about.as_ref().and_then(|a| a.ask.clone()),
             ..Report::new(halted, decides, &tuning)
@@ -1004,6 +1016,23 @@ impl Handling<'_> {
         while at < j.row.reports.len() {
             let report = &j.row.reports[at];
             let over = j.row.work.ended;
+            if !over && let Some(pin) = &report.pin {
+                match pin.proof(hub, &j.row).await? {
+                    pin::Proof::Running => {
+                        at += 1;
+                        continue;
+                    }
+                    proof @ (pin::Proof::Pushed | pin::Proof::Superseded) => {
+                        let report = j.row.reports.remove(at);
+                        if matches!(proof, pin::Proof::Pushed) {
+                            j.row.routing.pin = report.pin;
+                        }
+                        *rev = j.save(hub, Some(*rev)).await?;
+                        continue;
+                    }
+                    pin::Proof::Missing => (),
+                }
+            }
             let reminder = report.remind_at.is_some();
             if reminder && !report.due(hub.clock().now()) && !over {
                 at += 1;
