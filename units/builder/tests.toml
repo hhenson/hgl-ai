@@ -3,8 +3,23 @@ unit = "builder"
 
 [[step]]
 name = "engine"
-run = "tests/hgl_ai_builder"
+run = "tests/hgl_ai_builder --skip service::tests::serving::artifact_reads_and_replies_leave_the_builder_responsive --skip service::tests::serving::taking_artifacts_"
 time = "40m"
+
+[[step]]
+name = "artifact_sweep"
+run = "tests/hgl_ai_builder service::tests::serving::taking_artifacts_uses_the_current_sweep_floor --exact --nocapture"
+time = "5m"
+
+[[step]]
+name = "artifact_retry"
+run = "tests/hgl_ai_builder service::tests::serving::taking_artifacts_counts_refusals_and_retries_outages --exact --nocapture"
+time = "5m"
+
+[[step]]
+name = "artifact_responsiveness"
+run = "tests/hgl_ai_builder service::tests::serving::artifact_reads_and_replies_leave_the_builder_responsive --exact --nocapture"
+time = "5m"
 
 [[step]]
 name = "contracts"

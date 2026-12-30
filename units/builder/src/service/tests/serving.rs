@@ -1844,8 +1844,6 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
     let until = clock.now() + chrono::Duration::minutes(5);
     let operator = site.memory.connect("operator");
     site.memory.only("req.builder.health", &["operator"]);
-    let service = serve_artifact_fixture(&site, site.h.clone()).await;
-
     let hold_piece = |n| {
         let id = format!("piece-{n}");
         let mut pending = Box::pin(
@@ -1894,15 +1892,25 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
         let _ = started.send(());
         let _ = futures::executor::block_on(read_finish);
     }));
-    let mut pieces = vec![hold_piece(0)];
-    read_started.await.unwrap();
+    // Store all requests and arm their actual inboxes before Builder starts consuming.
+    let pieces: Vec<_> = (0..16).map(hold_piece).collect();
+    let service = serve_artifact_fixture(&site, site.h.clone()).await;
+    let all_replies_held = async {
+        for (_, gate, _) in &pieces {
+            gate.reached().await;
+        }
+    };
+    tokio::select! {
+        result = read_started => result.unwrap(),
+        () = all_replies_held => panic!("all replies reached the hub before the read barrier"),
+    }
+    eprintln!("artifact read entered the blocking worker");
     log().await;
     finish.send(()).unwrap();
-    pieces.extend((1..16).map(hold_piece));
-
     for (_, gate, _) in &pieces {
         gate.reached().await;
     }
+    eprintln!("all sixteen artifact replies reached their inbox gates");
     log().await;
     let status = crate::cli::client(&operator, "status", &args, None)
         .await
@@ -1946,6 +1954,7 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
     };
     assert_eq!(reply.body["state"], "accepted", "{}", reply.body);
     assert_eq!(reply.body["value"]["id"], SECOND);
+    eprintln!("control requests finished and the gate was admitted");
     assert!(
         pieces
             .iter()
@@ -2067,12 +2076,15 @@ async fn take_artifact_piece(
     if let Some(answer) = pending.as_mut().now_or_never() {
         panic!("request {id} ended before delivery: {answer:?}");
     }
-    let place = memory
+    let request = memory
         .stored()
         .into_iter()
-        .find(|entry| entry.decode().is_ok_and(|m| m.env.id == id))
-        .unwrap()
-        .place;
+        .filter_map(|entry| entry.decode().ok())
+        .find(|m| m.env.kind == "req.builder.artifact" && m.env.id == id)
+        .expect("stored artifact request");
+    assert_eq!(request.env.sender, h.identity());
+    assert_eq!(request.body["taken"].as_str(), taken);
+    let place = request.place;
     let status = service
         .wait(|status| {
             status.settled.contains(&place) || status.deferred.iter().any(|deferred| deferred == id)
@@ -2085,7 +2097,7 @@ async fn take_artifact_piece(
     let Some(Ok(hgl_ai_kit::Answer::Reply(reply))) = pending.now_or_never() else {
         panic!("no reply for settled request {id}");
     };
-    assert_eq!(reply.body["state"], "done", "{}", reply.body);
+    assert_eq!(reply.body["state"], "done", "{id}: {}", reply.body);
     assert_eq!(
         STANDARD
             .decode(reply.body["value"]["data"].as_str().unwrap())
@@ -2162,9 +2174,11 @@ async fn taking_artifacts_counts_refusals_and_retries_outages() {
         });
         let mut service = serve_artifact_fixture(&site, hub).await;
         let worker = &site.worker;
+        let retry = chrono::Duration::seconds(7);
         let set_limit = |reply_refusals| {
             worker.lane.cfg.waits.set(crate::waits::Waits {
                 reply_refusals,
+                result_retry: retry.to_std().unwrap(),
                 ..Default::default()
             })
         };
@@ -2182,7 +2196,9 @@ async fn taking_artifacts_counts_refusals_and_retries_outages() {
         )
         .await;
         assert_eq!(worker.replies.tracked_taken("operator"), ["retry-a"]);
-        let retry = chrono::Duration::seconds(15);
+        eprintln!(
+            "artifact take registered with refusal limit {limit}, live reduction {lower_live}"
+        );
         let armed = &mut site.armed;
         let mut next_retry = async || {
             while armed.recv().await.unwrap() != retry {}
@@ -2195,6 +2211,8 @@ async fn taking_artifacts_counts_refusals_and_retries_outages() {
             if lower_live && completed == 2 {
                 set_limit(2);
             }
+            assert_eq!(calls.load(Ordering::SeqCst), completed);
+            eprintln!("cleanup retry armed after call {completed}");
             site.clock.advance(retry);
         }
         tokio::select! {
