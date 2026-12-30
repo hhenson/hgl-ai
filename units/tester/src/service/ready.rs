@@ -102,6 +102,7 @@ impl Worker {
     /// Check before forwarding and again on receipt. Only the receiver
     /// needs to be the host of the placed build.
     pub(super) async fn repeat_build(&self, h: &dyn Hub, r: &Value) -> Result<Option<Value>> {
+        kept::allow_repeat(h, r).await?;
         ensure!(r["ready_rebuild"] != true, FENCED);
         let build = self.placed_build(h, r).await?;
         if let Some(build) = &build {

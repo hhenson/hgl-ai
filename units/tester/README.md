@@ -46,7 +46,16 @@ The kit owns delivery. The hub run document holds the frozen ask and
 result. During `unskip`, the handler queues the run through the kit's
 fenced hub. After a create conflict or lost acknowledgement, event intake
 retries transient reads on the hub clock and checks the saved ask.
-A build event starts one run. `doc.tester.built.*` keeps the run's ID under the
+A compile-only event starts no run. The tester watches build records,
+including existing records at startup and after a gap. A kept build's
+`gate` names the only run that may test it. The tester checks the compiled
+event, claims that ID in the ordinary queue and verifies the packed recipe
+against the admission. For `repository` it freezes the admitted plan in the
+run and checks it again on recovery. The builder can release the pin when
+that run durably ends, including when it ends without a verdict. Neither
+`again` nor `fresh` can repeat it. Another run needs a new kept build.
+
+An ordinary handoff starts one run. `doc.tester.built.*` keeps the run's ID under the
 event's ID and the build, so the event finds its run also when the builder
 publishes it again after the hub's duplicate window (hgl-ai#6295). A run saved
 by an older tester has no such document. Its ID has the time of the first
