@@ -191,7 +191,7 @@ pub fn write_line(out: &mut dyn Write, line: &Value) -> anyhow::Result<()> {
 /// Read up to `limit` bytes of UTF-8: v2's `read_bounded`.
 pub fn read_bounded(r: impl Read, what: &str, limit: usize) -> anyhow::Result<String> {
     let mut buf = Vec::new();
-    r.take(limit as u64 + 1)
+    r.take((limit as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .with_context(|| format!("reading {what}"))?;
     if buf.len() > limit {
@@ -595,6 +595,7 @@ mod tests {
         let exact = "x".repeat(8);
         assert_eq!(read_bounded(exact.as_bytes(), "f", 8).unwrap(), exact);
         assert_eq!(read_bounded(&b"abc"[..], "f", 8).unwrap(), "abc");
+        assert_eq!(read_bounded(&b"ok"[..], "f", usize::MAX).unwrap(), "ok");
         let over = read_bounded("x".repeat(9).as_bytes(), "f", 8).unwrap_err();
         assert!(over.to_string().contains("over the 8 byte limit"), "{over}");
         let bad = read_bounded(&[0xff, 0xfe][..], "f", 8).unwrap_err();
