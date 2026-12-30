@@ -8,6 +8,7 @@ mod full_hub;
 mod hosts;
 mod reservations;
 mod serving;
+mod train;
 use futures::FutureExt;
 use hgl_ai_kit::hub::memory::MemoryHub;
 
@@ -2279,6 +2280,7 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
     // From before a build had the pins of its commit (hgl-ai#4140).
     let old_pins = key_of(json!(["ready.v3", input]));
     let before_batch_check = key_of(json!(["ready.v4", input]));
+    let before_external_batch_check = key_of(json!(["ready.v5", input]));
     let current = w.lane.ready_key(&ready, &main, &Value::Null).unwrap();
     assert!(old != current && old_pins != current);
     let mut gate = record(SECOND, "running");
@@ -2294,6 +2296,7 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
         (old, false),
         (old_pins, false),
         (before_batch_check, false),
+        (before_external_batch_check, false),
         (current.clone(), true),
     ] {
         let mut proof = record(FIRST, "pass");
