@@ -182,6 +182,71 @@ async fn reader_stopped_examples_name_the_wait_and_group_replays() {
     }
 }
 
+#[tokio::test]
+async fn partial_reader_wait_rejoins_the_remaining_reader_after_a_quiet_cycle() {
+    let example = |name| {
+        let path = format!("watcher/evt.watcher.stall.v4.examples/ok/{name}.json");
+        serde_json::from_str::<Value>(&CONTRACTS[&path]).unwrap()
+    };
+    let full = example("reader-stopped");
+    let partial = example("reader-stopped-minimal");
+    let mut other = full.clone();
+    other["body"]["reader"] = json!("state~other");
+    let fleet = Fleet::new(&[None, None, None, None, Some("down")]).await;
+    let mut up = fleet.start().await;
+    for (id, fixture) in [
+        ("reader-a", &full),
+        ("reader-b", &other),
+        ("partial-reader", &partial),
+    ] {
+        let mut event = fixture.clone();
+        event["env"]["id"] = json!(id);
+        fleet.inject_stall(&event);
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        fleet.settled(id, "sent", "").await;
+    }
+    fleet.stall_tick("reader-cycle-1", "watch", 1, 300).await;
+    assert_eq!(handled(&mut up, "reader-cycle-1").await, Handled::Done);
+
+    fleet.after(3600);
+    for (id, fixture, state, why) in [
+        ("reader-a-repeat", &full, "sent", ""),
+        ("partial-repeat", &partial, "unsent", "down"),
+    ] {
+        let mut event = fixture.clone();
+        event["env"]["id"] = json!(id);
+        fleet.inject_stall(&event);
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        fleet.settled(id, state, why).await;
+    }
+    fleet.stall_tick("reader-cycle-2", "watch", 2, 300).await;
+    assert_eq!(handled(&mut up, "reader-cycle-2").await, Handled::Done);
+    let hub = fleet.notifier();
+    let (ledger, _) = stall::load(&hub).await.unwrap();
+    assert_eq!(ledger.active.len(), 2);
+    assert!(!ledger.active.contains_key(&stall::key(&other["body"])));
+    assert_eq!(
+        fleet.item("partial-repeat").await.unwrap()["state"],
+        "unsent"
+    );
+
+    let mut event = partial;
+    event["env"]["id"] = json!("partial-reconciled");
+    fleet.inject_stall(&event);
+    assert_eq!(handled(&mut up, "partial-reconciled").await, Handled::Done);
+    let (ledger, _) = stall::load(&hub).await.unwrap();
+    assert_eq!(ledger.active.len(), 1);
+    let remaining = &ledger.active[&stall::key(&full["body"])];
+    assert_eq!(remaining.event_id, "partial-reconciled");
+    assert_eq!(remaining.last_item, "reader-a-repeat");
+    assert!(fleet.item("partial-reconciled").await.is_none());
+    assert_eq!(
+        fleet.item("partial-repeat").await.unwrap()["state"],
+        "dropped"
+    );
+    up.stop().await;
+}
+
 /// Every `ok` example of `evt.watcher.stall.v2` is accepted and every `bad` example of
 /// `evt.watcher.stall.v2` and `evt.scheduler.tick.v1` is refused.
 #[tokio::test]

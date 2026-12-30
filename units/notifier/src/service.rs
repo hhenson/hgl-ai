@@ -923,7 +923,21 @@ impl Unit for Notify {
         };
         let stall_push = stall_record
             .as_ref()
-            .map(|(_, key)| (key.as_str(), repeat, state_backed));
+            .map(|(_, observation)| (observation.key.as_str(), repeat, state_backed));
+        if let Some((_, observation)) = &stall_record
+            && let Some(superseded) = observation.superseded.as_deref()
+            && let Err(e) = self
+                .reconcile_reminders(
+                    hub,
+                    Reconcile::DropKey(superseded),
+                    &rules,
+                    &rows,
+                    &self.live.refresh(),
+                )
+                .await
+        {
+            return Handled::Stuck(e.to_string());
+        }
         let waits = item && wake::may_wait(&rules, msg);
         // The owner first: a wake holds nothing back, unless a row at `instead` says so.
         if item
@@ -956,14 +970,15 @@ impl Unit for Notify {
         if let Err(e) = taken {
             return Handled::Stuck(e.to_string());
         }
-        if let Some((at, key)) = stall_record {
+        if let Some((at, observation)) = stall_record {
+            let key = &observation.key;
             let pushed = item;
             let settings = self.live.refresh();
             // Reconcile pending reminders BEFORE committing `seen_events` / ledger removal
             // so a failed reminder update retries cleanly instead of being skipped as Duplicate.
             if !urgent {
                 if let Err(e) = self
-                    .reconcile_reminders(hub, Reconcile::DropKey(&key), &rules, &rows, &settings)
+                    .reconcile_reminders(hub, Reconcile::DropKey(key), &rules, &rows, &settings)
                     .await
                 {
                     return Handled::Stuck(e.to_string());
@@ -976,7 +991,7 @@ impl Unit for Notify {
                     Err(e) => return Handled::Stuck(e.to_string()),
                 };
                 let scope = Reconcile::RefreshKey {
-                    key: &key,
+                    key,
                     detail: &summary,
                     obs_id: &msg.env.id,
                     obs_seq: msg.place.seq,
@@ -992,7 +1007,8 @@ impl Unit for Notify {
             }
             let input = stall::RecordInput {
                 msg,
-                key: &key,
+                key,
+                superseded: observation.superseded.as_deref(),
                 urgent,
                 pushed,
                 repeat,

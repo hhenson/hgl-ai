@@ -202,10 +202,16 @@ pub enum Decision {
     Push { repeat: bool, state_backed: bool },
 }
 
+pub(crate) struct Observation {
+    pub key: String,
+    pub superseded: Option<String>,
+}
+
 /// Parameters for committing a handled `evt.watcher.stall` into `doc.notifier.stalls`.
 pub struct RecordInput<'a> {
     pub msg: &'a Message,
     pub key: &'a str,
+    pub superseded: Option<&'a str>,
     pub urgent: bool,
     pub pushed: bool,
     pub repeat: bool,
@@ -243,6 +249,13 @@ impl ReaderWait {
             && agrees(&self.stream, &other.stream)
             && agrees(&self.reader, &other.reader)
     }
+
+    fn refines(&self, other: &Self) -> bool {
+        self != other
+            && self.compatible(other)
+            && (other.stream.is_none() || self.stream.is_some())
+            && (other.reader.is_none() || self.reader.is_some())
+    }
 }
 
 fn bytes(v: &impl Serialize) -> usize {
@@ -262,10 +275,14 @@ fn add_wait(at: Time, wait: chrono::Duration) -> Time {
 }
 
 impl Ledger {
-    fn observation_key(&self, msg: &Message) -> String {
+    fn observation(&self, msg: &Message) -> Observation {
+        let single = |key| Observation {
+            key,
+            superseded: None,
+        };
         let base = key(&msg.body);
         let Some(wait) = ReaderWait::of(&msg.body) else {
-            return base;
+            return single(base);
         };
         let known = || {
             self.active.iter().filter_map(|(key, entry)| {
@@ -273,7 +290,18 @@ impl Ledger {
             })
         };
         if let Some((key, _)) = known().find(|(_, identity)| **identity == wait) {
-            return key.clone();
+            let mut candidates = known()
+                .filter(|(other_key, identity)| *other_key != key && wait.compatible(identity));
+            if let Some((identified_key, identity)) = candidates.next()
+                && candidates.next().is_none()
+                && identity.refines(&wait)
+            {
+                return Observation {
+                    key: identified_key.clone(),
+                    superseded: Some(key.clone()),
+                };
+            }
+            return single(key.clone());
         }
         // A partial observation can identify one known wait. A more specific observation
         // can refine a partial wait only if that partial wait has no other possible owner.
@@ -284,7 +312,7 @@ impl Ledger {
                 other_key != key && identity.compatible(other) && !wait.compatible(other)
             })
         {
-            return key.clone();
+            return single(key.clone());
         }
         if self
             .active
@@ -292,9 +320,9 @@ impl Ledger {
             .is_some_and(|entry| entry.reader_wait.is_some())
         {
             // This key began as a partial identity and now belongs to a specific wait.
-            return short(format!("{base}:{}", msg.env.id));
+            return single(short(format!("{base}:{}", msg.env.id)));
         }
-        base
+        single(base)
     }
 
     /// Whether `key` is specifically recorded as evicted under size pressure rather than
@@ -406,16 +434,16 @@ pub(crate) async fn decide(
     msg: &Message,
     urgent: bool,
     at: Time,
-) -> hub::Result<(Decision, String)> {
+) -> hub::Result<(Decision, Observation)> {
     let (ledger, _) = load(hub).await?;
-    let k = ledger.observation_key(msg);
+    let observation = ledger.observation(msg);
     if ledger.seen_events.contains(&msg.env.id) {
-        return Ok((Decision::Duplicate, k));
+        return Ok((Decision::Duplicate, observation));
     }
     if !urgent {
-        return Ok((Decision::Suppress, k));
+        return Ok((Decision::Suppress, observation));
     }
-    let decision = match ledger.active.get(&k) {
+    let decision = match ledger.active.get(&observation.key) {
         None => Decision::Push {
             repeat: false,
             state_backed: false,
@@ -430,7 +458,7 @@ pub(crate) async fn decide(
         },
         Some(_) => Decision::Suppress,
     };
-    Ok((decision, k))
+    Ok((decision, observation))
 }
 
 /// Bounded rule-matching projection extracted from an `evt.watcher.stall` body.
@@ -552,6 +580,9 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
         }
         push_capped(&mut ledger.seen_events, msg.env.id.clone(), KEPT);
         ledger.evicted.retain(|x| x != k);
+        if let Some(superseded) = input.superseded {
+            ledger.active.remove(superseded);
+        }
         if !input.urgent {
             ledger.active.remove(k);
             return true;
