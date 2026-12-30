@@ -1,6 +1,7 @@
-//! The real lander and the real receiver land two tasks of two units on a live
-//! Forgejo and hub (hgl-ai#3358, hgl-ai#3614). README.md says what is real, what
-//! is played and why this is in neither unit's suite. `run.sh` starts it.
+//! The real lander and the real receiver land tasks on a live Forgejo and hub
+//! (hgl-ai#3358, hgl-ai#3614), in one run for each kind of mark (hgl-ai#7138).
+//! README.md says what is real, what is played and why this is in neither unit's
+//! suite. `run.sh` starts it.
 use futures::StreamExt;
 use hgl_ai_kit::{
     About, Answer, Deliveries, Draft, Hub, Message, UtcClock,
@@ -30,18 +31,17 @@ mod forge;
 mod peers;
 #[path = "landing/release.rs"]
 mod release;
+#[path = "landing/scoped.rs"]
+mod scoped;
 #[path = "landing/tasks.rs"]
 mod tasks;
 use forge::{Forge, MAIN, MARK};
+use scoped::Marks;
 use tasks::{Farm, REPO};
 
 const BRIDGE: &str = "bridge.host-a";
 const UNITS: [&str; 2] = ["demo", "extra"];
 const HOOKS: &str = include_str!("../../../units/forge/README.md");
-/// A gate row for each unit, as the owner's file has them.
-const LANDING: &str = "[landing]\noverriders=['operator']\n[github.gate.demo]\ntier3_paths=[]\n\
-    [github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n\
-    [github.gate.demo.units.extra]\nverdicts=['linux-x86_64']\n";
 /// One row for the repository: it names no task and no unit.
 const READY: &str = "[[forge.ready]]\nrepo = \"demo\"\nwriter_id = 3\n\
     [[forge.ready.scope]]\nlabel = \"unit:{unit}\"\npaths = [\"units/{unit}/\"]\n";
@@ -175,7 +175,7 @@ async fn document(hub: &NatsHub, name: &str, wanted: impl Fn(&Value) -> bool) ->
 /// Install the receiver as the forge's README has it, with a barrier before it.
 /// The barrier holds the next push of `main` until the test opens it, and then no
 /// other while `once` is there. It returns the end that opens it.
-async fn install(root: &Path, forge: &Forge, hub: &LaidOut) -> pipe::Sender {
+async fn install(root: &Path, forge: &Forge, hub: &LaidOut, marks: Marks) -> pipe::Sender {
     let dir = root.display();
     let state = root.join("state");
     std::fs::create_dir(&state).unwrap();
@@ -185,9 +185,10 @@ async fn install(root: &Path, forge: &Forge, hub: &LaidOut) -> pipe::Sender {
         &file,
         &format!(
             "[receiver]\nlander = 2\nrepositories = \"{dir}/repos\"\ndatabase = \"{dir}/forge.db\"\n\
-             landing_settings = \"{dir}/landing.toml\"\n\
-             [receiver.hub]\nurl = \"{}\"\ncredential = \"{dir}/receiver.key\"\n",
-            hub.url()
+             landing_settings = \"{dir}/landing.toml\"\n{more}\
+             [receiver.hub]\nurl = \"{url}\"\ncredential = \"{dir}/receiver.key\"\n",
+            more = marks.receiver(),
+            url = hub.url(),
         ),
     );
     let mut init = Command::new(program("hgl-ai-forge"));
@@ -258,18 +259,27 @@ async fn health(operator: &NatsHub, unit: &str) {
     }
 }
 
-/// From a checkout this test packs itself and has the tester run the pack.
+/// From a checkout this test packs itself and has the tester run the pack. The runs
+/// share nothing and go one after the other, so that none slows the checks of another.
 #[tokio::test]
-async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
+async fn the_lander_and_the_receiver_land_tasks_by_each_kind_of_mark() {
     if pack().is_none() {
         return release::run().await;
     }
+    for marks in [Marks::Strict, Marks::Units, Marks::Repository] {
+        eprintln!("=== {marks:?}");
+        guarded(marks).await;
+    }
+}
+
+/// One run, with a directory and servers of its own.
+async fn guarded(marks: Marks) {
     let guard = std::env::var("LANDING_GUARD").map_or(600, |s| s.parse().unwrap());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut logs = Logs(root.into(), false);
     let (operator, forge) = (OnceLock::new(), OnceLock::new());
-    let mut landing = Box::pin(land(root, &operator, &forge));
+    let mut landing = Box::pin(land(root, marks, &operator, &forge));
     // Only a hang guard, over the start of the servers too: nothing depends on a time.
     // The programs live in `landing`, so they still answer here.
     tokio::select! {
@@ -285,15 +295,15 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
                 Some(forge) => eprintln!("--- the mark is at {:?}", forge_ref(forge, MARK).await),
                 None => eprintln!("--- Forgejo is not ready"),
             }
-            panic!("no landing in {guard} s");
+            panic!("{marks:?}: not over in {guard} s");
         }
         () = &mut landing => logs.1 = true,
     }
 }
 
-/// Start the servers and the programs, and land both tasks. The caller has the operator
+/// Start the servers and the programs, and land the tasks. The caller has the operator
 /// and the forge as soon as they are there, for what it prints of a hung run.
-async fn land(root: &Path, operator: &OnceLock<NatsHub>, forge: &OnceLock<Forge>) {
+async fn land(root: &Path, marks: Marks, operator: &OnceLock<NatsHub>, forge: &OnceLock<Forge>) {
     std::fs::create_dir(root.join("bin")).unwrap();
     let on_path = root.join("bin/hgl-ai-forge");
     std::os::unix::fs::symlink(program("hgl-ai-forge"), on_path).unwrap();
@@ -343,7 +353,7 @@ async fn land(root: &Path, operator: &OnceLock<NatsHub>, forge: &OnceLock<Forge>
         Vec::new(),
     );
 
-    // The repository: a protected main with two units, and the labels.
+    // The repository: a protected main with what the marks need, and the labels.
     let (started, mut server) = Forge::start(root).await;
     let forge = forge.get_or_init(|| started);
     forge
@@ -355,11 +365,11 @@ async fn land(root: &Path, operator: &OnceLock<NatsHub>, forge: &OnceLock<Forge>
             .api("owner", "PUT", &path, json!({"permission": "write"}))
             .await;
     }
-    let recipes = UNITS.map(|unit| {
-        let recipe = format!("repo = \"demo\"\nunit = \"{unit}\"\n");
-        (format!("units/{unit}/tests.toml"), recipe)
-    });
-    let files = recipes.each_ref().map(|(path, text)| (&**path, &**text));
+    let files = marks.files();
+    let files: Vec<_> = files
+        .iter()
+        .map(|(path, text)| (&**path, &**text))
+        .collect();
     let main = forge.commit("owner", None, &files).await;
     forge.push("owner", &main, MAIN).await;
     forge.recorded().await;
@@ -378,8 +388,8 @@ async fn land(root: &Path, operator: &OnceLock<NatsHub>, forge: &OnceLock<Forge>
     }
 
     // Both programs read the same landing settings, as on one host.
-    private(&root.join("landing.toml"), LANDING);
-    let mut open = install(root, forge, &hub).await;
+    private(&root.join("landing.toml"), &marks.landing());
+    let mut open = install(root, forge, &hub, marks).await;
 
     // The forge's adaptor, with its webhook.
     let hook = format!("http://{}/hook", forge::address(2));
@@ -420,19 +430,21 @@ async fn land(root: &Path, operator: &OnceLock<NatsHub>, forge: &OnceLock<Forge>
     private(
         &root.join("lander.toml"),
         &format!(
-            "[lander]\nlanding = \"{dir}/landing.toml\"\nfull_name = \"owner/{{repo}}\"\n\
-             hub = {{ url = \"{}\", credential = \"{dir}/lander.key\" }}\n\
-             forge = {{ url = \"http://{}/owner/{{repo}}.git\", credential = \"{dir}/lander.auth\" }}\n\
+            "[lander]\n{more}landing = \"{dir}/landing.toml\"\nfull_name = \"owner/{{repo}}\"\n\
+             hub = {{ url = \"{url}\", credential = \"{dir}/lander.key\" }}\n\
+             forge = {{ url = \"http://{at}/owner/{{repo}}.git\", credential = \"{dir}/lander.auth\" }}\n\
              mirror = {{ url = \"{dir}/second/{{repo}}.git\" }}\n\
              [lander.figures]\nretry_seconds = 1\nrecheck_seconds = 5\n",
-            hub.url(),
-            forge.at,
+            more = marks.lander(),
+            url = hub.url(),
+            at = forge.at,
         ),
     );
     let mut lander = start(root, "lander", &program("hgl-ai-lander"), &["serve"]);
     let gate = peers::gate(connect(&builder).await, connect(&tester).await, forge);
     let mut farm = Farm {
         forge,
+        marks,
         second,
         events,
         state,
@@ -445,6 +457,9 @@ async fn land(root: &Path, operator: &OnceLock<NatsHub>, forge: &OnceLock<Forge>
         farm.events
             .until("the adaptor serves", |m| m.env.kind == "evt.forge.up")
             .await;
+        if marks != Marks::Strict {
+            return Box::pin(scoped::land(root, &hub, &mut farm, &mut open)).await;
+        }
         let first = farm.start("demo", "a").await;
         farm.ask(&first).await;
 
@@ -486,24 +501,15 @@ async fn land(root: &Path, operator: &OnceLock<NatsHub>, forge: &OnceLock<Forge>
 
         // The attempt that landed is a mark of the forge, after the fence. The
         // refused one is not.
-        let marks = ok(Command::new("git")
-            .arg("--git-dir")
-            .arg(forge.bare())
-            .args(["log", "--format=%B", &format!("{fence}..{MARK}")]))
-        .await;
-        let nonce = |n: &Value| n["nonce"].as_str().unwrap().to_owned();
-        let stated: Vec<Value> = marks
-            .lines()
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect();
-        let of = |n: &Value| stated.iter().find(|a| a["nonce"] == nonce(n));
+        let stated = stated(forge, &fence).await;
+        let of = |n: &Value| stated.iter().find(|a| a["nonce"] == n["nonce"]);
         let attempt = of(&taken).expect("the mark of the landing");
         assert_eq!(
             (&attempt["v"], &attempt["land"]["by"]),
             (&json!(1), &json!("rules"))
         );
         assert_eq!(attempt["land"]["head"], *first.head);
-        assert!(of(&refused).is_none(), "{marks}");
+        assert!(of(&refused).is_none(), "{stated:?}");
 
         // Another task, of another unit: the same programs and the same settings.
         let second = farm.start("extra", "b").await;
@@ -542,6 +548,14 @@ async fn pushes(root: &Path, events: &mut Events) {
         read = held.read_exact(&mut said) => assert_eq!(read.unwrap(), 5),
         m = events.until("never", |_| false) => panic!("{}", m.body),
     }
+}
+
+/// The attempts that the forge's marks after `fence` state.
+async fn stated(forge: &Forge, fence: &str) -> Vec<Value> {
+    let after = format!("{fence}..{MARK}");
+    let marks = forge.stored(&["log", "--format=%B", &after]).await;
+    let lines = marks.lines();
+    lines.filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
 /// Where a ref of the forge's repository is.

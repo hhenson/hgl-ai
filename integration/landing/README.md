@@ -1,8 +1,8 @@
 # Landing integration test
 
 `sh integration/landing/run.sh` builds the lander, the forge and the tester
-programs and runs one test (hgl-ai#3358, hgl-ai#3614): the first two land two tasks
-of two units on a live Forgejo and hub. It needs cargo, git, tar, sqlite3, forgejo and
+programs and runs one test (hgl-ai#3358, hgl-ai#3614): the first two land tasks on a
+live Forgejo and hub, in three runs one after the other. It needs cargo, git, tar, sqlite3, forgejo and
 nats-server on `PATH`, and Linux. It starts its own servers and needs no credential.
 
 It is an integration test of two units, so it is in neither unit's suite and
@@ -22,7 +22,7 @@ worker (`doc.bridge.seat`, which a bind by the coordinator causes), its Ready, t
 review, the builder, the tester and the rules. The second host is a bare repository.
 Nothing between the lander and the receiver is played.
 
-The test covers, in order:
+The first run has the settings as they are by default, and v1 marks. It covers, in order:
 
 1. The lander's fence passes the receiver.
 2. An event is stored between the lander's last read and the receiver's check.
@@ -36,11 +36,33 @@ The test covers, in order:
    stopped while the lander pushes. Started again, it closes both before it serves,
    and does not report the issue as open.
 
+The other two runs have `[lander] write_scoped = true` (hgl-ai#7138), each with new
+servers:
+
+| Run | Repository | Mark | Also set |
+| --- | --- | --- | --- |
+| `Units` | two units, each with its gate | v7 `units`, a train of one | `train_repositories` of the lander, `unit_train_repositories` and `judge_repository` of the receiver |
+| `Repository` | one gate, `repository` | v6 | |
+
+The receiver has `landing_settings` in every run. For these marks it also reads the
+recipes, the risk record and the records of the played gate, and proves them. Each of the
+two lands three tasks. The barrier holds the first push of each while something is stored
+in the hub:
+
+1. A turn of another task of the same repository. The first attempt moves `main` and the
+   mark, whose bound on the turns is before that turn.
+2. A turn of the task's own reviewer. Neither ref moves, and the lander counts the refusal
+   by the place. The next attempt lands.
+3. A turn that cannot be read. Neither ref moves, and the refusal names the place. The run
+   ends here, as the lander gets no further either.
+
+Not covered: a train of two or more, v7 `repository`, and later events other than turns.
+
 The settings have one `[[forge.ready]]` row for the repository and a gate row for each
-unit. They are written before the programs start. No other program starts again. One
+gate. They are written before the programs start. No other program starts again. One
 that ends fails the test; the adaptor's end is seen as a hang.
 
 It waits on events. `LANDING_GUARD` (default 600) is the number of seconds, from
-before the servers start, after which a hung run is stopped. A failed run prints the
+before the servers of a run start, after which it is stopped if it hangs. A failed run prints the
 programs' logs. A hung one prints also their health and the mark, or which server is
 not up yet.
