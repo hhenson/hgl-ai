@@ -203,6 +203,11 @@ impl Fixture for Nats {
 }
 
 #[tokio::test]
+async fn observes_reader_cursors_on_nats() {
+    hub_suite::observes_reader_cursors(&Nats::start().await).await;
+}
+
+#[tokio::test]
 async fn observes_state_on_nats() {
     let f = Nats::start().await;
     let events = f.hub.admin().get_stream("EVT").await.unwrap();

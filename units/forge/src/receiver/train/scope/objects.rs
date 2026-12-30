@@ -3,21 +3,16 @@
 use super::{Change, Member, Names, Source, unit_name};
 use crate::receiver::Config;
 use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::command::read_bounded;
 use hgl_ai_kit::hub::is_head;
-use std::{
-    io::Read,
-    process::{Command, Stdio},
-};
+use std::process::{Command, Stdio};
 
 pub(in crate::receiver::train) struct Objects<'a>(pub(in crate::receiver::train) &'a Config);
 
-fn bounded(input: impl Read, limit: usize) -> Result<String> {
-    let mut text = String::new();
-    input
-        .take((limit as u64).saturating_add(1))
-        .read_to_string(&mut text)?;
-    ensure!(text.len() <= limit, "gate input exceeds {limit} bytes");
-    Ok(text)
+fn read_git_output(stdout: impl std::io::Read, limit: usize) -> Result<String> {
+    // Leave room for the shared reader's extra byte when detecting overflow.
+    let max_limit = usize::try_from(u64::MAX - 1).unwrap_or(usize::MAX);
+    read_bounded(stdout, "gate input", limit.min(max_limit))
 }
 
 fn git(args: &[&str], limit: usize) -> Result<String> {
@@ -28,7 +23,8 @@ fn git(args: &[&str], limit: usize) -> Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let result = bounded(child.stdout.take().expect("piped output"), limit);
+    let stdout = child.stdout.take().expect("piped output");
+    let result = read_git_output(stdout, limit);
     if result.is_err() {
         let _ = child.kill();
     }
@@ -225,10 +221,18 @@ mod tests {
 
     #[test]
     fn reads_stop_at_one_byte_over_the_configured_ceiling() {
-        assert_eq!(bounded(&b"abc"[..], 3).unwrap(), "abc");
+        assert_eq!(read_git_output("éa".as_bytes(), 3).unwrap(), "éa");
+        assert!(read_git_output(&b"\xff"[..], 1).is_err());
         let mut bytes = &b"abcde"[..];
-        assert!(bounded(&mut bytes, 3).is_err());
+        assert!(read_git_output(&mut bytes, 3).is_err());
         assert_eq!(bytes, b"e");
+    }
+
+    #[test]
+    fn reads_git_output_with_the_largest_byte_limit() {
+        let text = "abc";
+        let output = read_git_output(text.as_bytes(), usize::MAX).unwrap();
+        assert_eq!(output, text);
     }
 
     #[test]

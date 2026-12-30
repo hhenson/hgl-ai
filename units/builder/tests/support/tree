@@ -46,6 +46,10 @@ case "$1" in
     fi
     printf '{"key":"%s","marked":true}\n' "$2" ;;
   list)
+    if [ -f "$root/hold-list" ]; then
+      printf '%s\n' "$HGL_AI_RECORD" > "$root/reached"
+      read -r _ < "$root/gate"
+    fi
     cat "$root/list.json" ;;
   *) exit 2 ;;
 esac

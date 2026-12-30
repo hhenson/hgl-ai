@@ -232,6 +232,54 @@ pub async fn observes_a_reader(f: &dyn Fixture, remove: impl AsyncFnOnce()) {
     assert_eq!((new.settled, new.waiting), (0, 33));
 }
 
+/// On a fresh EVT stream, a wider filter cannot replay skipped work. A new
+/// reader after retention starts immediately before the first retained event.
+pub async fn observes_reader_cursors(f: &dyn Fixture) {
+    let state = f.connect("state").await;
+    let watcher = f.connect("watcher").await;
+    let observe = async |durable: &str| {
+        watcher
+            .reader_state("state", durable, crate::hub::EVENTS)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let a = "evt.state.a";
+    let b = "evt.state.b";
+    let first = state.publish(event(a, 1)).await.unwrap().place;
+    let second = state.publish(event(b, 2)).await.unwrap().place;
+    assert_eq!((first.seq, second.seq), (1, 2));
+    let mut narrow = state.consume("state", &[b.into()]).await.unwrap();
+    let delivery = next(&mut narrow).await;
+    assert_eq!(delivery.place(), &second);
+    delivery.ack().await.unwrap();
+    drop(narrow);
+    let before = observe("state").await;
+    assert_eq!((before.settled, before.waiting), (2, 0));
+    let both = [a.into(), b.into()];
+    let mut wide = state.consume("state", &both).await.unwrap();
+    assert_eq!(observe("state").await, before);
+    let third = state.publish(event(a, 3)).await.unwrap().place;
+    let delivery = next(&mut wide).await;
+    assert_eq!(delivery.place(), &third);
+    delivery.ack().await.unwrap();
+
+    f.remove(&first).await;
+    let mut fresh = state.consume("fresh", &both).await.unwrap();
+    let initial = observe("fresh").await;
+    assert_eq!((initial.settled, initial.waiting), (1, 2));
+    let delivery = next(&mut fresh).await;
+    assert_eq!(delivery.place(), &second);
+    delivery.ack().await.unwrap();
+    assert_eq!(observe("fresh").await.settled, 2);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn observes_reader_cursors_in_memory() {
+    observes_reader_cursors(&Memory::default()).await;
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn observes_state_in_memory() {

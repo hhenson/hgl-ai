@@ -1,0 +1,18 @@
+{
+  "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 43},
+  "repo": "demo",
+  "issue": 43,
+  "bindings": [{"number": 1, "host": "host-b", "account": "worker-b", "model": "vendor/model-2"}],
+  "turn": {
+    "id": "20261222T094000Z-host-b-impl-demo-43-1-2",
+    "started_at": "20261222T094000Z",
+    "notes": ["report-debug-43"],
+    "end_id": "end-debug-43",
+    "matched": {
+      "report-debug-43": {
+        "id": "ask-debug-43", "kind": "debug", "ref_kind": "build", "ref": "20261222-090000-ab0043",
+        "result": {"build": {"id": "20261222-090000-ab0043", "status": "pass"}}
+      }
+    }
+  }
+}

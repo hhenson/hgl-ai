@@ -658,7 +658,12 @@ async fn a_ready_rule_selects_what_goes_out_after_push() {
         assert_eq!(ask["body"]["id"], id);
         assert_eq!(ask["body"]["test"], json!({"release":true}));
 
-        let pass = json!({"body":{"build":"build-1"}});
+        let pass = crate::job::Item {
+            seq: 1,
+            delivery: 1,
+            note: json!({"env":{"kind":"note.test"},"body":{"build":"build-1","kind":"release","status":"pass"}}),
+            matched: None,
+        };
         let cause = Cause::Pass(&pass);
         let ready = note_send::stamp_ready(&job, &cause, "task", &head, None, None);
         assert_eq!(ready["body"].get("rule"), request.get("flow"));
@@ -697,11 +702,46 @@ async fn a_ready_rule_selects_what_goes_out_after_push() {
     }
 
     // A standalone wait opened before the stack rule applied still completes by its pass.
-    let pass = json!({"body":{"build":"build-1"}});
-    let ready = note_send::stamp_ready(&job, &Cause::Pass(&pass), "topic", &head, None, None);
+    let pass = crate::job::Item {
+        seq: 1,
+        delivery: 1,
+        note: json!({"env":{"kind":"note.test"},"body":{
+            "id":"run-1","build":"build-1","head":head,"kind":"release","status":"pass",
+            "platform":"macos","arch":"aarch64","host":"tester-a","steps":[]
+        }}),
+        matched: Some(json!({"kind":"build","purpose":"ready","result":{
+            "build":{"host":"builder-a","platform":"macos","arch":"aarch64","status":"pass",
+                "steps":[{"name":"compile","status":"pass"},
+                    {"name":"docs","status":"skipped","selection":"unrelated"}]},
+            "test":{"id":"run-1","host":"tester-a","platform":"macos","arch":"aarch64",
+                "status":"pass","steps":[{"name":"unit","status":"pass"},
+                    {"name":"gate","status":"skipped","left_for":"train",
+                        "trigger_skip":"trigger-mismatch"},
+                    {"name":"release","status":"skipped","reason":"",
+                        "trigger_skip":"release-only"}]}
+        }})),
+    };
+    let ready = note_send::stamp_ready(
+        &job,
+        &Cause::Pass(&pass),
+        "topic",
+        &head,
+        Some("Release tests pending."),
+        None,
+    );
     assert_eq!(ready["body"]["rule"], request["flow"]);
     let text = ready["body"]["text"].as_str().unwrap();
-    assert!(text.contains("Release tests passed on build build-1."));
+    assert!(text.contains(&format!("Release tests passed at this head ({head}).")));
+    assert!(text.contains("Build build-1 (pass) on macos/aarch64, host builder-a."));
+    assert!(text.contains("Test run run-1 (pass) on macos/aarch64, host tester-a."));
+    assert!(text.contains("- compile pass"));
+    assert!(text.contains("- unit pass"));
+    assert!(text.contains("- docs skipped (unrelated to the change)"));
+    assert!(text.contains("- gate skipped (left to the landing group)"));
+    assert!(text.contains("- release skipped (release-only)"));
+    assert!(text.contains(
+        "Release tests pending.\n\nThe bridge added this result after the author's text above."
+    ));
     assert!(text.contains("completed the original standalone test wait"));
     assert!(text.contains("current turn carries rule stack (revision 8)"));
 }
@@ -1157,7 +1197,7 @@ async fn run_held(
         draft.round_end(&end, true);
         let waiting = ask::waiting(j, &Outbox::default(), &kept);
         let fits = match cause {
-            Cause::Pass(pass) => check_pass(j, pass, &start),
+            Cause::Pass(pass) => check_pass(j, &pass.note, &start),
             Cause::Pushed(..) => unreachable!("only a pass or override starts a Ready turn"),
             // Its head is checked, and an open question holds it as it does a pass. The
             // operator asked, so the turn says that no Ready went out.

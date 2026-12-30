@@ -1352,7 +1352,8 @@ pub trait Hub: Send + Sync {
 pub struct ReaderState {
     /// Compare progress only while this creation time stays the same.
     pub created: Time,
-    /// Stream sequence at the acknowledgement floor, initially zero.
+    /// Stream sequence at the acknowledgement floor. A new reader starts
+    /// just before the first retained message, or at the tail of an empty stream.
     pub settled: u64,
     /// Matching messages still to deliver plus outstanding deliveries.
     pub waiting: u64,

@@ -1,0 +1,11 @@
+{
+  "waivers": {
+    "restore": {
+      "repo": "demo",
+      "issue": 691,
+      "head": "bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc",
+      "proof": "reviewed",
+      "until": "20261230T120000Z"
+    }
+  }
+}

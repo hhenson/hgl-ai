@@ -603,6 +603,7 @@ pub struct Worker {
     /// What the last look at the ages of the claims found.
     claims_seen: Arc<tokio::sync::watch::Sender<Option<hgl_ai_kit::Check>>>,
     retry_landing: Arc<tokio::sync::Notify>,
+    end_scan: Arc<tokio::sync::Mutex<Option<landing::EndScan>>>,
     /// A build has met a fault of main to tell.
     faults: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
@@ -610,6 +611,7 @@ pub struct Worker {
     /// [`Worker::on_checkout`].
     checkouts: Arc<tokio::sync::RwLock<()>>,
     kept: Arc<owner::Kept>,
+    cleanup_warnings: Arc<Mutex<[Option<String>; 3]>>,
     /// The builds that this process runs, for the others of this host.
     live: Arc<crate::live::Live>,
     beside: Arc<beside::Known>,
@@ -677,10 +679,12 @@ impl Worker {
             unsubmitted: Default::default(),
             claims_seen: Default::default(),
             retry_landing: Default::default(),
+            end_scan: Default::default(),
             faults: Default::default(),
             cleanup: Default::default(),
             checkouts: Default::default(),
             kept: Default::default(),
+            cleanup_warnings: Default::default(),
             admits: Default::default(),
             signs: Default::default(),
             sharing: Default::default(),
@@ -2568,7 +2572,7 @@ impl Worker {
     /// only the first piece of a build asks the hub (hgl-ai#6604). Once they are removed,
     /// the files say so.
     async fn pack(&self, h: &dyn Hub, id: &str) -> Result<Arc<Summary>> {
-        if let Some(pack) = self.packs.get(id) {
+        if let Some(pack) = self.packs.get(id, self.lane.cfg.waits.get().artifact_cache) {
             return Ok(pack);
         }
         if let Some(reason) = self.owner_away(h, id).await? {
@@ -2585,19 +2589,38 @@ impl Worker {
             "no artifacts"
         );
         let pack = Arc::new(serde_json::from_value::<Summary>(leader.value)?);
-        self.packs.put(id, pack.clone());
+        self.packs
+            .put(id, pack.clone(), self.lane.cfg.waits.get().artifact_cache);
         Ok(pack)
     }
     async fn local_read(&self, h: &dyn Hub, kind: &str, b: &Value, local: bool) -> Result<Reply> {
         if kind == "req.builder.artifact" {
-            return Ok(Reply::value(crate::log::artifact(
-                &self.lane.cfg.root,
-                self.pack(h, field(b, "id")?).await?.as_ref(),
-                b["step"].as_str().context("no path")?,
-                b["bytes"].as_str(),
-                local,
-                b["large"] == true,
-            )?));
+            let root = self.lane.cfg.root.clone();
+            let pack = self.pack(h, field(b, "id")?).await?;
+            let step = b["step"].as_str().context("no path")?.to_owned();
+            let bytes = b["bytes"].as_str().map(str::to_owned);
+            let large = b["large"] == true;
+            #[cfg(test)]
+            let before_read = self
+                .lane
+                .cfg
+                .script
+                .as_ref()
+                .and_then(|script| script.artifact_read.lock().unwrap().take());
+            let value = tokio::task::spawn_blocking(move || {
+                crate::log::artifact(
+                    &root,
+                    &pack,
+                    &step,
+                    bytes.as_deref(),
+                    local,
+                    large,
+                    #[cfg(test)]
+                    before_read,
+                )
+            })
+            .await??;
+            return Ok(Reply::value(value));
         }
         let d = get(h, field(b, "id")?).await?;
         let leader = get(h, work(&d.value)).await?;
@@ -2617,17 +2640,30 @@ impl Worker {
             !step.is_some_and(|s| s.starts_with("artifacts/")),
             "request an artifact separately"
         );
-        let dir = match self.lane.log_dir(id) {
+        let lane = self.lane.clone();
+        let log_id = id.to_owned();
+        let dir = match tokio::task::spawn_blocking(move || lane.log_dir(&log_id)).await? {
             Ok(dir) => dir,
             Err(_) if get(h, id).await?.value["gone"] == true => return gone(),
             Err(e) => return Err(e),
         };
-        let data = match crate::log::saved_redacted(&dir, id, &self.lane.cfg.host, step, bytes) {
-            Ok(data) => data,
-            Err(_) if !dir.exists() && task_issue(&leader.value).is_some() => return gone(),
-            Err(e) => bail!("{e}"),
-        };
-        Ok(Reply::value(json!({"data":STANDARD.encode(data)})))
+        let id = id.to_owned();
+        let host = self.lane.cfg.host.clone();
+        let step = step.map(str::to_owned);
+        let bytes = bytes.map(str::to_owned);
+        let has_task = task_issue(&leader.value).is_some();
+        let value = tokio::task::spawn_blocking(move || {
+            match crate::log::saved_redacted(&dir, &id, &host, step.as_deref(), bytes.as_deref()) {
+                Ok(data) => Ok(Some(json!({"data":STANDARD.encode(data)}))),
+                Err(_) if !dir.exists() && has_task => Ok(None),
+                Err(e) => Err(anyhow::anyhow!("{e}")),
+            }
+        })
+        .await??;
+        match value {
+            Some(value) => Ok(Reply::value(value)),
+            None => gone(),
+        }
     }
     async fn again(&self, h: Bus, m: &Message, old: &Value, way: &str) -> Result<Reply> {
         let made = match way {
@@ -3170,14 +3206,11 @@ impl Worker {
                     self.retry_landing.notify_one();
                 }
             }
-        } else if m.env.kind == "evt.coordinator.decision"
-            && b["state"] == "applied"
-            && matches!(b["action"].as_str(), Some("landed" | "closed"))
-        {
+        } else if landing::is_end_decision(m) {
             let task = m.env.about.as_ref().context("no task")?;
             let repo = task.repo.as_deref().context("missing repo")?;
             let issue = task.issue.context("no issue")?;
-            let end = self.end_part(h.as_ref(), m, repo, issue).await?;
+            let (end, _) = self.end_part(h.as_ref(), m, repo, issue).await?;
             self.record_landing(h.as_ref(), repo, issue, end).await?;
         }
         Ok(())

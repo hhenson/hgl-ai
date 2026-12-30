@@ -25,6 +25,19 @@ fn example(name: &str) -> Value {
     EXAMPLES[name].clone()
 }
 
+impl At {
+    pub(crate) fn with_closing_issue() -> Self {
+        let doc = example("asked-for-a-landing");
+        let read = &doc["read"];
+        Self {
+            key: key("demo", 40).unwrap(),
+            revision: Revision(1),
+            issues: within(read, "acme/demo", 40).collect(),
+            others: others(read, "acme/demo").unwrap(),
+        }
+    }
+}
+
 fn all_issues() -> Issues {
     [("demo", 41), ("demo", 43), ("tools", 12)]
         .map(|(repo, n)| (repo.to_owned(), n))

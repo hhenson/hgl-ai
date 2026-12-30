@@ -37,6 +37,13 @@ type Run = dyn Fn(&Workspace, &StepSpec, &Path, &Cancel) -> StepRun + Send + Syn
 
 #[derive(Default)]
 pub(crate) struct Script {
+    pub before_unlock: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    pub artifact_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub recipe: String,
     pub unit: Option<&'static str>,
     pub ready_base: Option<&'static str>,

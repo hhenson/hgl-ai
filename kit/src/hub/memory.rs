@@ -120,6 +120,9 @@ pub struct NoteReader {
 struct Reader {
     created: Time,
     filters: Vec<String>,
+    initial_floor: u64,
+    /// Last sequence delivered, preserved through filter changes and redelivery.
+    through: u64,
 }
 
 #[derive(Default)]
@@ -132,10 +135,20 @@ struct Consumer {
     // All outstanding NOTE orders, including returns and deliveries from
     // previous filters. Events on the same durable have a separate floor.
     pending_notes: BTreeSet<u64>,
-    note_through: u64,
     acked: HashSet<u64>,
     taken: HashSet<u64>,
     delivered: HashMap<u64, u64>,
+}
+
+impl Consumer {
+    /// Outstanding deliveries survive a filter change. Only new deliveries
+    /// must match the current filters and be ahead of the stream cursor.
+    fn waiting(&self, reader: &Reader, m: &Stored) -> bool {
+        !self.acked.contains(&m.order)
+            && (self.delivered.contains_key(&m.order)
+                || (m.place.seq > reader.through
+                    && reader.filters.iter().any(|f| matches(f, &m.subject))))
+    }
 }
 
 #[derive(Default)]
@@ -223,6 +236,16 @@ impl Gate {
 }
 
 impl State {
+    // A late action on a delivery must not affect a replacement reader.
+    fn current_reader(&self, consumer: &str, reader: Option<(&str, Time)>) -> bool {
+        reader.is_none_or(|(stream, created)| {
+            self.consumers
+                .get(consumer)
+                .and_then(|c| c.readers.get(stream))
+                .is_some_and(|r| r.created == created)
+        })
+    }
+
     fn store(
         &mut self,
         subject: &str,
@@ -285,9 +308,19 @@ impl State {
                     .last_reader
                     .map_or(now, |last| now.max(last + chrono::Duration::nanoseconds(1)));
                 self.last_reader = Some(created);
+                let initial_floor = self
+                    .messages
+                    .iter()
+                    .find(|m| m.place.stream == stream)
+                    .map_or_else(
+                        || self.places.get(stream).copied().unwrap_or_default(),
+                        |m| m.place.seq - 1,
+                    );
                 Reader {
                     created,
                     filters: Vec::new(),
+                    initial_floor,
+                    through: initial_floor,
                 }
             });
             reader.filters = selected;
@@ -704,7 +737,6 @@ impl MemoryHub {
         if stream == NOTES {
             c.note_filters.clear();
             c.pending_notes.clear();
-            c.note_through = 0;
         }
     }
 
@@ -920,17 +952,26 @@ impl MemoryHub {
                         let found = state
                             .messages
                             .iter()
-                            .filter(|m| {
-                                (inbox.is_some() && c.pending_notes.contains(&m.order))
-                                    || filters.iter().any(|f| matches(f, &m.subject))
+                            .find(|m| {
+                                if c.taken.contains(&m.order) {
+                                    return false;
+                                }
+                                let stream = m.place.stream.as_str();
+                                if stream == REQUESTS {
+                                    return !c.acked.contains(&m.order)
+                                        && filters.iter().any(|f| matches(f, &m.subject));
+                                }
+                                filters.iter().any(|f| stream_of(f) == Some(stream))
+                                    && c.readers.get(stream).is_some_and(|r| c.waiting(r, m))
                             })
-                            .find(|m| !c.acked.contains(&m.order) && !c.taken.contains(&m.order))
                             .cloned();
                         found.map(|m| {
                             c.taken.insert(m.order);
                             if m.place.stream == NOTES {
                                 c.pending_notes.insert(m.order);
-                                c.note_through = c.note_through.max(m.place.seq);
+                            }
+                            if let Some(r) = c.readers.get_mut(m.place.stream.as_str()) {
+                                r.through = r.through.max(m.place.seq);
                             }
                             let n = c.delivered.entry(m.order).or_default();
                             *n += 1;
@@ -980,25 +1021,16 @@ impl MemoryHub {
     fn settle(&self, consumer: &str, reader: Option<(&str, Time)>, order: u64, done: bool) {
         {
             let mut state = self.lock();
-            let c = state.consumers.entry(consumer.to_owned()).or_default();
-            // An old ack or delayed return cannot settle a replacement's delivery.
-            if let Some((stream, created)) = reader
-                && c.readers.get(stream).map(|r| r.created) != Some(created)
-            {
+            if !state.current_reader(consumer, reader) {
                 return;
             }
+            let c = state.consumers.entry(consumer.to_owned()).or_default();
             c.taken.remove(&order);
             if done {
                 c.pending_notes.remove(&order);
                 c.acked.insert(order);
             }
         }
-        self.bump();
-    }
-
-    fn record(&self, consumer: &str, order: u64, e: Ev) {
-        let event = (consumer.to_owned(), order, e);
-        self.lock().events.push(event);
         self.bump();
     }
 }
@@ -1062,7 +1094,12 @@ impl MemoryAck {
     }
 
     fn record(&self, e: Ev) {
-        self.hub.record(&self.consumer, self.order, e);
+        let mut state = self.hub.lock();
+        if state.current_reader(&self.consumer, self.reader) {
+            state.events.push((self.consumer.clone(), self.order, e));
+            drop(state);
+            self.hub.bump();
+        }
     }
 }
 
@@ -1534,8 +1571,9 @@ impl MemoryClient {
         if !c.note_filters.is_empty() {
             check_inbox_filters(durable, &c.note_filters, &filters)?;
         }
-        let (opened_pending, opened_through) = (c.pending_notes.len(), c.note_through);
+        let opened_pending = c.pending_notes.len();
         state.open_readers(&name, &filters, self.hub.clock.now(), true);
+        let opened_through = state.consumers[&name].readers[NOTES].through;
         drop(state);
         Ok(NoteInbox {
             opened_pending,
@@ -1797,13 +1835,11 @@ impl Hub for MemoryClient {
         let mut waiting = 0;
         let mut first_pending = None;
         for m in &state.messages {
-            if m.place.stream != stream || c.acked.contains(&m.order) {
+            if m.place.stream != stream || !c.waiting(reader, m) {
                 continue;
             }
             if c.delivered.contains_key(&m.order) {
                 first_pending.get_or_insert(m.order);
-            } else if !reader.filters.iter().any(|f| matches(f, &m.subject)) {
-                continue;
             }
             waiting += 1;
         }
@@ -1816,7 +1852,7 @@ impl Hub for MemoryClient {
                     .then_some(seq)
             })
             .max()
-            .unwrap_or_default();
+            .unwrap_or(reader.initial_floor);
         Ok(Some(crate::ReaderState {
             created: reader.created,
             settled,
@@ -2334,6 +2370,33 @@ mod tests {
         assert_eq!(m.place.cmp(&place), std::cmp::Ordering::Equal);
         assert!(std::collections::HashSet::from([place]).contains(&m.place));
         d.ack().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_late_term_cannot_end_the_replacement_readers_note() {
+        let (hub, _) = MemoryHub::scripted();
+        hub.grant("reader", "note.>");
+        let reader = hub.connect("reader");
+        let filters = ["note.desk".into()];
+        let mut first = reader.consume("desk", &filters).await.unwrap();
+        let place = reader
+            .send_note("desk", Draft::new("note.note", json!({})))
+            .await
+            .unwrap()
+            .place;
+        let old = first.next().await.unwrap().unwrap();
+        drop(first);
+        hub.remove_reader("reader", "desk", NOTES);
+        let mut replacement = reader.consume("desk", &filters).await.unwrap();
+        let current = replacement.next().await.unwrap().unwrap();
+        let desk = &hub.note_readers("reader")[0];
+        old.term().await.unwrap();
+        assert!(hub.events(&place).is_empty());
+        assert!(!hub.ended_by(desk, &place));
+        assert!(!reader.settled("reader", "desk", &place).await.unwrap());
+        current.term().await.unwrap();
+        assert!(hub.ended_by(desk, &place));
+        assert_eq!(hub.events(&place), [Ev::Term]);
     }
 
     #[tokio::test]

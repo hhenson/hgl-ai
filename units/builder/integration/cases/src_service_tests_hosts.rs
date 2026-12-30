@@ -157,7 +157,7 @@ mod execution {
         );
         let h = linux.h.as_ref();
         assert!(
-            pair.validate_local(other.h.as_ref(), &json!({"request":{"body":b}}), None)
+            pair.validate_local(other.h.as_ref(), &json!({"request":{"body":b}}), None, None)
                 .await
                 .is_err()
         );
@@ -167,7 +167,7 @@ mod execution {
             .initial(h, SECOND, json!({"request":{"body":b}}));
         linux
             .worker
-            .validate_local(h, &r["asked"], None)
+            .validate_local(h, &r["asked"], None, None)
             .await
             .unwrap();
         let job = linux
@@ -424,7 +424,7 @@ mod execution {
                     "{step}"
                 );
                 assert_eq!(
-                    worker.validate_local(h, &asked, None).await.is_ok(),
+                    worker.validate_local(h, &asked, None, None).await.is_ok(),
                     h.host() == Some(LINUX)
                 );
             }
@@ -615,12 +615,25 @@ mod execution {
                 "evt.coordinator.decision",
                 serde_json::to_vec(&decision).unwrap(),
             );
+            let peer_platform = b.worker.lane.platform();
+            let peer_id = next_id(&event, &format!("demo-{peer_platform}"));
+            let peer = memory.gate(&format!("put:{}", key(&peer_id)));
             handled(&mut first).await;
-            a.worker.drained().await;
+            tokio::join!(a.worker.drained(), peer.reached());
             let rows = artifacts(a.h.as_ref()).await;
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0]["status"], "pass", "{}", rows[0]);
-            assert!(!a.root.path().join("removed").exists());
+            let first_row = rows
+                .iter()
+                .find(|r| r["host"] == a.h.host().unwrap())
+                .unwrap();
+            assert_eq!(first_row["status"], "pass", "{first_row}");
+            assert!(
+                rows.iter()
+                    .all(|r| r["id"] != peer_id.as_str() || r["status"] != "pass")
+            );
+            for site in [a, b] {
+                assert!(!site.root.path().join("removed").exists());
+            }
+            peer.open();
             let mut second = b.serve().await;
             handled(&mut second).await;
             b.worker.drained().await;

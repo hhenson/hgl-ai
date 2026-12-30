@@ -811,6 +811,11 @@ fn public(ask: &Value) -> Value {
             row[key] = value.clone();
         }
     }
+    if matches!(ask["kind"].as_str(), Some("build" | "test"))
+        && let Some(result) = ask.get("result")
+    {
+        row["result"] = result.clone();
+    }
     row
 }
 
@@ -1675,6 +1680,41 @@ pub(super) async fn ready_recorded(bus: &Bus, seat: &Value, ask: &Value) -> Resu
         && targets(&build, seat))
 }
 
+/// The display fields of a verified build or test record.
+fn result_fields(record: &Value) -> Value {
+    let mut fields = accounts::picked(
+        record,
+        &["id", "head", "platform", "arch", "host", "status"],
+    );
+    if let Some(steps) = record["steps"].as_array() {
+        let rows = steps
+            .iter()
+            .map(|step| {
+                let mut row = accounts::picked(
+                    step,
+                    &["name", "status", "selection", "trigger_skip", "left_for"],
+                );
+                // Free-form diagnostics can contain artifact names and private data.
+                if matches!(
+                    step["reason"].as_str(),
+                    Some(
+                        "left out by the landed recipe"
+                            | "left out by the override (without)"
+                            | "stopped before it started"
+                            | "iteration build has no comparison base"
+                            | "build has no comparison base"
+                    )
+                ) {
+                    row["reason"] = step["reason"].clone();
+                }
+                row
+            })
+            .collect::<Vec<_>>();
+        fields["steps"] = Value::Array(rows);
+    }
+    fields
+}
+
 /// The builder's or the tester's reply against the records of the work: the
 /// row as verified, with the work that is in force. None: not proven.
 async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<Option<Value>> {
@@ -1896,6 +1936,10 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
         plan(&mut row, ask["kind"].as_str().unwrap_or_default(), &request);
     }
     row["ref"] = json!(work);
+    row["result"] = json!({"build":result_fields(&build)});
+    if let Some(run) = &run {
+        row["result"]["test"] = result_fields(run);
+    }
     Ok(candidate(&bus.senders, value, &row, msg).then_some(row))
 }
 
@@ -1986,9 +2030,31 @@ pub(super) fn ends(name: &str, value: &Value, msg: &Message, found: Option<&Matc
 }
 
 /// The private reservation of a match by the turn that admits `note`.
-pub(super) fn claim(turn: &mut Value, note: &str, at: Option<Revision>, found: &Match) {
-    turn["claim"] = json!({"note":note,"at":at.map(|r| r.0),"match":found.ask,
+pub(super) fn claim(
+    name: &str,
+    value: &mut Value,
+    note: &str,
+    at: Option<Revision>,
+    found: &Match,
+) -> Result<()> {
+    value["turn"]["claim"] = json!({"note":note,"at":at.map(|r| r.0),"match":found.ask,
         "source":found.source});
+    if found.ask.get("result").is_some() {
+        let limit = Revision(u64::MAX);
+        let fits = recovery::seat_write_fits(value, limit)?;
+        // A topic temporarily keeps both its claim and its committed match.
+        let fits = if fits && found.source != name {
+            let mut settled = value.clone();
+            commit(name, &mut settled);
+            recovery::seat_write_fits(&settled, limit)?
+        } else {
+            fits
+        };
+        if !fits && let Some(matched) = value["turn"]["claim"]["match"].as_object_mut() {
+            matched.remove("result");
+        }
+    }
+    Ok(())
 }
 
 /// The claim is proven: keep its snapshot, and retire the waits of this
@@ -2752,6 +2818,12 @@ mod tests {
         let matched = &job.request["notes"][0]["matched"];
         assert_eq!(matched["id"], "ask-a");
         assert_eq!(matched["ref"], id);
+        assert_eq!(matched["result"]["build"]["steps"][0]["name"], "compile");
+        if kind == "test" {
+            assert_eq!(matched["result"]["test"]["steps"][0]["name"], "unit");
+        } else {
+            assert!(matched["result"].get("test").is_none());
+        }
         assert_eq!(
             &admitted.value["turn"]["matched"]["current-result"],
             matched
@@ -3330,6 +3402,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn result_rows_keep_public_reasons_and_omit_private_diagnostics() {
+        let record = json!({"steps":[
+            {"name":"compile","status":"fail",
+                "reason":"artifact left out: report.xml exceeds the limit","log_path":"build.log"},
+            {"name":"check","status":"fail","reason":"token=private-value"},
+            {"name":"slow","status":"skipped","reason":"left out by the landed recipe",
+                "trigger_skip":"trigger-mismatch","left_for":"train"}
+        ]});
+        assert_eq!(
+            result_fields(&record)["steps"],
+            json!([
+                {"name":"compile","status":"fail"},
+                {"name":"check","status":"fail"},
+                {"name":"slow","status":"skipped","reason":"left out by the landed recipe",
+                    "trigger_skip":"trigger-mismatch","left_for":"train"}
+            ])
+        );
+    }
+
+    #[test]
+    fn oversized_result_does_not_prevent_claiming_and_retiring_the_wait() {
+        let limit = kit::hub::nats::MAX_DOC_BYTES;
+        let ask = json!({"id":"ask-a","kind":"build","ref":FIRST});
+        let result = json!({"build":{"steps":[{"name":"compile","status":"pass"}]},
+            "test":{"steps":[{"name":"suite".repeat(limit / 8),"status":"pass"}]}});
+        let found = Match {
+            ask: changed(&ask, |ask| ask["result"] = result.clone()),
+            source: "source".into(),
+        };
+        for (destination, existing, keep) in [
+            ("source", 0, true),
+            ("source", limit / 2, false),
+            ("topic", 0, false),
+        ] {
+            let mut seat = json!({
+                "asks":[ask],"existing":"x".repeat(existing),
+                "turn":{"id":"turn-a","answers":[]}
+            });
+            if destination == found.source {
+                seat["turn"]["answers"] = json!(["ask-a"]);
+            }
+            claim(destination, &mut seat, "note-a", None, &found).unwrap();
+            assert_eq!(seat["turn"]["claim"]["match"]["ref"], FIRST);
+            assert_eq!(seat["turn"]["claim"]["match"].get("result").is_some(), keep);
+            assert!(recovery::seat_write_fits(&seat, Revision(u64::MAX)).unwrap());
+            commit(destination, &mut seat);
+            let matched = &seat["turn"]["matched"]["note-a"];
+            assert_eq!(matched["id"], "ask-a");
+            assert_eq!(matched.get("result").is_some(), keep);
+            assert!(recovery::seat_write_fits(&seat, Revision(u64::MAX)).unwrap());
+            if destination == found.source {
+                assert_eq!(seat["asks"], json!([]));
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_release_pass_agrees_with_its_run_and_its_build() {
         let rig = Rig::new();
@@ -3339,6 +3468,27 @@ mod tests {
         rig.put(BUILDS, &made).await;
         rig.put(RUNS, &good).await;
         assert_eq!(rig.proves(&ask, &of(&good)).await, Some(json!(FIRST)));
+        let matched = prove(&rig.bus, &desk(), &ask, &of(&good))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            matched["result"]["build"],
+            json!({"id":FIRST,"head":H1,"host":"build-a","platform":"linux","arch":"x86_64",
+                "status":"pass","steps":[{"name":"compile","status":"pass"}]})
+        );
+        assert_eq!(
+            matched["result"]["test"],
+            json!({"id":LATER,"head":H1,"host":"tester-a","platform":"linux","arch":"x86_64",
+                "status":"pass","steps":[{"name":"unit","status":"pass"}]})
+        );
+        for steps in [
+            json!([]),
+            json!([{"name":"other","status":"pass","exit":0}]),
+        ] {
+            let said = changed(&good, |r| r["steps"] = steps);
+            assert_eq!(rig.proves(&ask, &of(&said)).await, None);
+        }
         for (key, other) in [
             ("builder", json!("build-b")),
             ("notify", json!("other")),

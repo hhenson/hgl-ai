@@ -798,6 +798,11 @@ the task timeline when the event and turn IDs differ. A pin contributes
 its seat alone. Check each writer's seat and role. Paired starts and ends
 must agree on account, runtime and start time as well as model and family.
 Contradictory pin stamps and invalid heads block the chain.
+A turn that ends at its starting head adds no link or starting head to the
+chain. Its end evidence is still required.
+After upgrading, use `hgl-ai forge override read REPO PR --reason TEXT` to
+retry a review parked for a gap caused by an unchanged turn. The coordinator
+rechecks the existing Ready when it receives the PR read.
 A slice 2 row publishes one task-scoped `park` decision after the upgrade.
 Its place follows all history slice 2 saw, so the row parks until the task
 timeline is folded through it. `doc.coordinator.waits` lists these rows too.
@@ -2001,6 +2006,16 @@ order before it. A cut one is finished by the same request, the task's next
 event or the timer. If the note is not out by then, and the request it repeats
 is gone, or a receipt for any of its notes has come since, nothing is sent, and
 one `park` decision says so.
+
+### Set aside a detached writer line
+
+If the writer chain has a single detached line, an operator can allow review
+of the current head with
+`hgl-ai coordinator override step REPO#N review --pr N --head HEAD --set-aside COMMIT --reason TEXT`.
+Use the detached tip reported by `why`. The override is scoped to that PR and
+head. The decision records the operator's reason and names
+the tip in `detached_writer_head`. Review routing still counts the families
+of all the writers, including those on the detached line.
 
 ## Why a task stands where it does
 

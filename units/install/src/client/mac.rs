@@ -190,14 +190,14 @@ impl Role {
     }
 }
 
-/// The offline Rust that the build user staged for the bootstrap.
-pub(super) fn toolchain(host: &Host) -> Result<()> {
+/// The private offline Rust staged for this login.
+pub(super) fn toolchain(host: &Host, tools: &[&str]) -> Result<()> {
     let bin = host.home.join("toolchain/bin");
     host.managed.dir(&bin)?;
     for dir in [bin.parent().unwrap(), &bin] {
         files::directory(dir, false)?;
     }
-    for tool in ["cargo", "rustc"] {
+    for tool in tools {
         let m = bin.join(tool).symlink_metadata();
         let m = m.with_context(|| format!("no {tool} in toolchain/bin"))?;
         ensure!(
@@ -258,9 +258,9 @@ pub(crate) fn worker_path(home: &str, git: &str) -> String {
     )
 }
 
-/// The path of the bridge and its roles on a person's own Mac, which `Bundle::role` writes
+/// The path of the bridge and its roles on a Mac, which `Bundle::role` writes
 /// too. cap grants a seat the toolchain and `.cargo/bin`, and not the workers' `cargo/bin`.
-pub(super) fn single_path(home: &Path) -> String {
+pub(super) fn seat_path(home: &Path) -> String {
     let h = home.display();
     format!("{h}/.local/bin/v3/bin:{SYSTEM_PATH}:{h}/.local/bin:{h}/toolchain/bin:{h}/.cargo/bin")
 }

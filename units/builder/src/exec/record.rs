@@ -101,6 +101,7 @@ pub struct Held {
 
 /// A record whose owner is gone, held by this process now.
 pub struct Dead {
+    pub(super) last_warning: std::sync::Mutex<Option<Result<(), String>>>,
     /// `None`: only looked at ([`Records::seen`]).
     lock: Option<FileLock>,
     dir: PathBuf,
@@ -236,6 +237,7 @@ impl Records {
                 .filter(|seen| !seen.is_empty()),
         });
         Dead {
+            last_warning: Default::default(),
             boot,
             current,
             lock,
@@ -495,6 +497,7 @@ impl Held {
     /// former holder's, still locked by this process.
     pub(crate) fn into_dead(self) -> Dead {
         Dead {
+            last_warning: Default::default(),
             lock: Some(self.lock),
             dir: self.dir,
             nonce: self.record.nonce.clone(),

@@ -17,6 +17,7 @@ pub mod command_path;
 #[cfg(any(windows, test))]
 mod drain;
 pub mod failure_log;
+pub mod gate_order;
 mod glob;
 pub mod hub;
 pub mod lease;

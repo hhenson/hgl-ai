@@ -1,0 +1,40 @@
+{
+  "env": {
+    "id": "merged-b53ff8d954f1501e1ea9c1e2",
+    "kind": "evt.lander.landed",
+    "v": 1,
+    "time": "20261229T121000Z",
+    "sender": "lander",
+    "about": {
+      "repo": "demo",
+      "issue": 719,
+      "pr": 720,
+      "head": "e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4"
+    }
+  },
+  "body": {
+    "merge": {
+      "previous_main": "9999999999999999999999999999999999999999",
+      "merge_commit": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+      "resulting_main": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4"
+    },
+    "units": [],
+    "mark": "rules",
+    "judged": {
+      "exceptions": [
+        {
+          "proof": "signed",
+          "kind": "omitted",
+          "by": "owner",
+          "reason": "Emergency fixes may land without sign-off"
+        },
+        {
+          "proof": "reviewed",
+          "kind": "waived",
+          "by": "operator",
+          "reason": "Restore service while the reviewer is offline"
+        }
+      ]
+    }
+  }
+}
