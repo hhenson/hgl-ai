@@ -178,14 +178,15 @@ fn a_kept_ready_whose_build_cannot_be_asked_for_is_stated_as_refused() {
     assert_eq!(f.run.runs().len(), 1);
 }
 
-/// The write of the journal fails and leaves the old one, which still has the Ready. So it is
-/// not refused: a reader of `ready_refused` would ask for another, and this one be sent too.
+/// The write of the journal fails, and the old one stays readable. The Ready is refused, and
+/// is not in that journal: the order that comes again goes to the model.
 #[test]
-fn a_kept_ready_that_the_journal_could_not_drop_is_not_refused_and_goes_out_later() {
+fn a_refused_kept_ready_is_not_sent_later_where_the_journal_could_not_be_written() {
     let f = Fixture::new();
     let (first, git) = f.held_up();
     finish(git);
     assert_eq!(f.unprepared(&alone(&first, 2))["outcome"], "clean");
+    assert!(f.journal_has("unsent"));
     let dir = f.src.parent().unwrap();
     let scratch = Some(dir.join("tmp")).filter(|tmp| tmp.is_dir());
     let scratch = scratch.unwrap_or(dir.to_path_buf());
@@ -200,18 +201,33 @@ fn a_kept_ready_that_the_journal_could_not_drop_is_not_refused_and_goes_out_late
     });
     let r = f.checked(&request, &prepared::ARGS, output);
     assert_eq!(p.expect("a request")["writes"], false, "{r}");
-    assert_eq!(r["outcome"], "failed", "{r}");
-    let why = r["failure"]["why"].as_str().unwrap();
-    assert!(why.contains("the Ready is kept"), "{why}");
-    assert!(r["failure"].get("ready_refused").is_none(), "{r}");
+    refused_ready(&f, &r, "File exists");
+    let refused = &r["failure"]["ready_refused"];
+    assert_eq!(refused["reason"], r["failure"]["why"], "{r}");
+    assert!(!f.journal_has("unsent"));
+    assert_eq!(f.run.runs().len(), 1);
+
+    fs::remove_dir(blocked.unwrap()).unwrap();
+    f.prepared(&again(&assign(), 4), true);
+    assert_eq!(f.run.runs().len(), 2);
+}
+
+/// The turn that would send it may not act, so nothing was asked for and nothing refused.
+#[test]
+fn a_kept_ready_outlives_a_turn_that_the_bridge_refuses() {
+    let f = Fixture::new();
+    let (first, git) = f.held_up();
+    finish(git);
+    assert_eq!(f.unprepared(&alone(&first, 2))["outcome"], "clean");
+    let (r, p) = f.bound(&again(&assign(), 3), prepared::refuse);
+    assert_eq!(p.expect("a request")["writes"], false, "{r}");
+    assert_eq!(r["outcome"], "prep-failed", "{r}");
     assert!(find(&r, "req.builder.run").is_none(), "{r}");
     assert!(f.journal_has("unsent"));
 
-    fs::remove_dir(blocked.unwrap()).unwrap();
     let r = f.prepared(&again(&assign(), 4), false);
     assert_eq!(r["outcome"], "clean", "{r}");
-    let build = find(&r, "req.builder.run").expect("a Ready build");
-    assert_eq!(build["body"]["head"], f.head());
+    assert!(find(&r, "req.builder.run").is_some(), "{r}");
     assert!(!f.journal_has("unsent"));
     assert_eq!(f.run.runs().len(), 1);
 }

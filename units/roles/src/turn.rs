@@ -482,15 +482,6 @@ impl Checkout {
             }
         }
     }
-    /// Whether a later turn can still find a Ready to send. A journal that is no journal has
-    /// none, and one that cannot be read now may have it.
-    fn keeps_unsent(&self) -> bool {
-        match work::read_work(&self.dir) {
-            Ok(rec) => rec.unsent.is_some(),
-            Err(TreeError::Json { .. }) => false,
-            Err(_) => true,
-        }
-    }
     async fn check_ready(
         &self,
         j: &Job,
@@ -1528,8 +1519,17 @@ async fn unsent_turn(
     if let Some(checkpoint) = checkpoint {
         prepared["checkpoint"] = checkpoint;
     }
+    // The journal drops it before anything is asked. So one that is stated as refused below is
+    // never sent by a later turn, also where the journal cannot be written by then.
+    if let Err(e) = ck.journal(|rec| rec.unsent = None) {
+        return Ok(ck.held_back(j, result, draft, &start, &e.to_string(), control));
+    }
     let refused = control.prepare(&prepared).await.denied();
     if refused.is_some() || control.ended().is_some() {
+        // This turn did not get to act on it, and the same order can come again.
+        if let Err(e) = ck.journal(|rec| rec.unsent = Some(unsent)) {
+            tracing::warn!("the Ready is not kept, and the model has to ask again: {e}");
+        }
         let why = refused.unwrap_or_default();
         return Ok(ck.held_back(j, result, draft, &start, &why, control));
     }
@@ -1537,12 +1537,6 @@ async fn unsent_turn(
     draft.round_end(&end, true);
     match ck.send_ready(j, &start, ready, unsent.said) {
         Ok(message) => result["messages"] = json!([message]),
-        // The journal can be as it was, where its write is what failed. Then the Ready is still
-        // kept and not refused: the request of a failed turn comes again, and sends it.
-        Err(e) if ck.keeps_unsent() => {
-            let why = format!("the Ready is kept and its build not asked for: {e}");
-            fail(j, &mut result, &why, None);
-        }
         Err(e) => refuse_ready(j, &mut result, &start, &e.to_string()),
     }
     result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
