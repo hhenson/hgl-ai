@@ -349,7 +349,9 @@ pub(crate) async fn publish_scoped(
     }
     published += drain(hub, ledger, &mut revision, now).await?;
     match refused.first() {
-        Some(key) => Err(HubError::Invalid(format!("{key}: invalid watcher stall body"))),
+        Some(key) => Err(HubError::Invalid(format!(
+            "{key}: invalid watcher stall body"
+        ))),
         None => Ok(published),
     }
 }

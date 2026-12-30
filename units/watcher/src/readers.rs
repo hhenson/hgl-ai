@@ -29,9 +29,11 @@ pub(crate) async fn read(hub: &dyn Hub) -> Result<Observations, HubError> {
     let mut expected = BTreeSet::new();
     for host in &hosts {
         if let Some(units) = host["units"].as_object() {
-            expected.extend(units.iter().filter_map(|(service, record)| {
-                record["installed"].as_str().map(|_| service)
-            }));
+            expected.extend(
+                units
+                    .iter()
+                    .filter_map(|(service, record)| record["installed"].as_str().map(|_| service)),
+            );
         }
     }
 
@@ -78,7 +80,9 @@ pub(crate) fn evaluate(
         stalls.push(Stall::simple(
             format!(
                 "reader_stopped:{EVENTS}:{reader}:{}:{}:{}",
-                wait.created.to_rfc3339(), wait.settled, wait.since.to_rfc3339(),
+                wait.created.to_rfc3339(),
+                wait.settled,
+                wait.since.to_rfc3339(),
             ),
             None,
             json!({
@@ -100,10 +104,10 @@ pub(crate) fn evaluate(
 mod tests {
     use super::*;
     use crate::ledger::{self, Ledger};
-    use hgl_ai_kit::{Clock, Draft};
+    use futures::StreamExt;
     use hgl_ai_kit::clock::parse_stamp;
     use hgl_ai_kit::hub::memory::MemoryHub;
-    use futures::StreamExt;
+    use hgl_ai_kit::{Clock, Draft};
 
     #[tokio::test]
     async fn installed_services_are_observed_even_without_a_running_service() {
@@ -120,7 +124,11 @@ mod tests {
             drop(reader);
         }
         watcher
-            .publish(Draft::new("evt.watcher.stall", json!({})).v(2).id("backlog"))
+            .publish(
+                Draft::new("evt.watcher.stall", json!({}))
+                    .v(2)
+                    .id("backlog"),
+            )
             .await
             .unwrap();
         let installed = json!({
@@ -150,7 +158,11 @@ mod tests {
             .unwrap();
         assert_eq!(retired.waiting, 1);
 
-        let mut events = bus.connect("state").consume("check", &filters).await.unwrap();
+        let mut events = bus
+            .connect("state")
+            .consume("check", &filters)
+            .await
+            .unwrap();
         let delivery = events.next().await.unwrap().unwrap();
         assert_eq!(delivery.message.as_ref().unwrap().env.id, "backlog");
         delivery.ack().await.unwrap();

@@ -271,7 +271,8 @@ impl Watcher {
             ledger.readers.clone(),
         );
         let stalls = evaluate_picture(&picture, &mut ledger, now);
-        let state_changed = ledger.first_seen != before_meta.0 || ledger.idle != before_meta.1
+        let state_changed = ledger.first_seen != before_meta.0
+            || ledger.idle != before_meta.1
             || ledger.readers != before_meta.2;
         let force_save = meta_changed || state_changed;
         let _ =
