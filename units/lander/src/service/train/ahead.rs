@@ -86,12 +86,21 @@ impl Lander {
         }) || self.now() >= j.until)
     }
 
-    async fn release_old(&self, book: &mut Book, fig: &Figures) -> Result<bool> {
+    async fn release_old(&self, book: &mut Book, fig: &Figures) {
         let until = self.now() + seconds(fig.ask_seconds);
         let results = join_all(book.retired.iter().map(|job| self.release_job(job, until))).await;
-        let mut done = results.into_iter().collect::<Result<Vec<_>>>()?.into_iter();
-        book.retired.retain(|_| done.next() != Some(true));
-        Ok(book.retired.is_empty())
+        let mut done = results.into_iter();
+        book.retired.retain(|job| match done.next() {
+            Some(Ok(true)) => {
+                book.fences.remove(&job.id);
+                false
+            }
+            Some(Err(e)) => {
+                tracing::warn!(build=%job.build(),reason=%e,"pack release pending");
+                true
+            }
+            _ => true,
+        });
     }
 
     pub(in crate::service) async fn clean_ahead(
@@ -103,78 +112,106 @@ impl Lander {
         let mut book = j.ahead().clone();
         if all {
             book.align(&[], false);
+            book.fences
+                .extend(book.retired.iter().map(|job| job.id.clone()));
         }
         if !book.retired.is_empty() {
             j.save_ahead(&book).await?;
-            self.release_old(&mut book, fig).await?;
+            self.release_old(&mut book, fig).await;
         }
         j.save_ahead(&book).await
     }
 
-    async fn reserve_tip(&self, remote: &Remotes, head: &str) -> Result<()> {
-        let name = crate::landing::ahead_ref(head);
-        match remote.ws.remote_ref(&remote.forge, &name).await? {
-            Some(at) => ensure!(at == head, "unexpected compile ref"),
-            None => remote.keep_ahead(head).await?,
+    // Release and admission share the builder lock. A deadline alone
+    // doesn't settle a handoff whose answer was lost.
+    async fn ended_before_retry(&self, job: &Job, fig: &Figures) -> Result<bool> {
+        if !self
+            .release_job(job, self.now() + seconds(fig.ask_seconds))
+            .await?
+        {
+            return Ok(false);
         }
-        Ok(())
+        if job.gate.is_none() {
+            return Ok(true);
+        }
+        let key = format!("doc.builder.build.{}", job.build());
+        let Some(doc) = self.hub.doc_get(&key).await? else {
+            return Ok(true);
+        };
+        let b = &doc.value;
+        if let Some(id) = b["gate"]["run"].as_str() {
+            let Some(r) = self.hub.doc_get(&format!("doc.tester.run.{id}")).await? else {
+                return Ok(false);
+            };
+            return Ok(
+                matches!(r.value["status"].as_str(), Some("not-run" | "stopped"))
+                    || !r.value["replaced"].is_null()
+                    || (r.value["reused"].is_object()
+                        && plan::run_replaced(self.hub.as_ref(), id).await?),
+            );
+        }
+        Ok(!b["reservation_ended"].is_null())
     }
 
     async fn prepare_jobs(
         &self,
-        remote: &Remotes,
+        remote: &impl CompileSource,
         gate: &TrainGate,
         ask: &LandAsk,
         stack: &str,
         cfg: CompileAhead,
+        only: Option<usize>,
     ) -> Result<Vec<Job>> {
         let head = &gate.tip().merge;
         let base = &gate.members[0].staged.main;
-        self.reserve_tip(remote, head).await?;
+        remote.reserve_tip(head).await?;
         let mut ask = ask.clone();
         ask.head = head.clone();
         ask.request = gate.request()?;
         let mut jobs = Vec::new();
-        for target in gate.whole()? {
-            for platform in target.platforms {
-                let recipe = RecipePlan::load(
-                    &remote.ws,
-                    &ask.repo,
-                    gate,
-                    &target.unit,
-                    &platform,
-                    cfg.checks,
-                )
-                .await?;
-                let now = self.now();
-                let until = now + seconds(cfg.keep_seconds);
-                let draft = plan::builder_request(
-                    &ask,
-                    (gate.after(), None),
-                    base,
-                    &target.unit,
-                    &platform,
-                    &hub::new_id(),
-                    true,
-                )?;
-                let mut body = draft.body;
-                body["compile_only"] = json!({"keep":{"stack":stack,"until":hgl_ai_kit::clock::utc_stamp(until)},"quick_steps":recipe.quick});
-                ensure!(
-                    schema::accepts("req.builder.run.v3", &body),
-                    "invalid kept compile"
-                );
-                jobs.push(Job {
-                    id: draft.id.context("missing compile id")?,
-                    about: ask.about(),
-                    body,
-                    until,
-                    sent: now,
-                    accepted: false,
-                    declined: false,
-                    retry: None,
-                    gate: None,
-                });
+        let targets = gate.whole()?.into_iter().flat_map(|target| {
+            target
+                .platforms
+                .into_iter()
+                .map(move |p| (target.unit.clone(), p))
+        });
+        for (index, (unit, platform)) in targets.enumerate() {
+            if only.is_some_and(|k| k != index) {
+                continue;
             }
+            let recipe = remote
+                .recipe(&ask.repo, gate, &unit, &platform, cfg.checks)
+                .await?;
+            let now = self.now();
+            let until = now + seconds(cfg.keep_seconds);
+            let draft = plan::builder_request(
+                &ask,
+                (gate.after(), None),
+                base,
+                &unit,
+                &platform,
+                &hub::new_id(),
+                true,
+            )?;
+            let mut body = draft.body;
+            body["compile_only"] = json!({"keep":{"stack":stack,"until":hgl_ai_kit::clock::utc_stamp(until)},"quick_steps":recipe.quick});
+            ensure!(
+                schema::accepts("req.builder.run.v3", &body),
+                "invalid kept compile"
+            );
+            jobs.push(Job {
+                id: draft.id.context("missing compile id")?,
+                about: ask.about(),
+                body,
+                until,
+                sent: now,
+                accepted: false,
+                declined: false,
+                refusal: None,
+                hold: None,
+                retry: None,
+                gate: None,
+            });
         }
         ensure!(!jobs.is_empty(), "empty compile plan");
         Ok(jobs)
@@ -206,8 +243,46 @@ impl Lander {
                 && why == plan::LATE
             {
                 gate.id = hub::new_id();
-            } else {
+            } else if why == plan::LATE
+                || reply.value.as_ref().is_some_and(|v| {
+                    matches!(
+                        v["kind"].as_str(),
+                        Some(
+                            "pack_expired"
+                                | "pack_missing"
+                                | "not_compiled"
+                                | "stale_stack"
+                                | "build_not_kept"
+                        )
+                    )
+                })
+            {
                 j.declined = true;
+            } else if reply.value.as_ref().is_some_and(|v| {
+                matches!(
+                    v["kind"].as_str(),
+                    Some(
+                        "wrong_plan"
+                            | "wrong_scope"
+                            | "wrong_host"
+                            | "wrong_tree"
+                            | "wrong_base"
+                            | "wrong_platform"
+                            | "invalid-request"
+                    )
+                )
+            }) || why == "invalid-request"
+            {
+                j.hold = Some(format!("{}: {why}", j.build()));
+            } else if j.refusal.is_some() {
+                j.hold = Some(format!("{} refused twice: {why}", j.build()));
+            } else {
+                j.refusal = Some(why);
+                if let Some(gate) = &mut j.gate {
+                    gate.id = hub::new_id();
+                } else {
+                    j.declined = true;
+                }
             }
             j.retry = Some(again);
         }
@@ -215,12 +290,65 @@ impl Lander {
     }
 }
 
-pub(super) struct Look<'a> {
+pub(super) trait CompileSource {
+    async fn reserve_tip(&self, head: &str) -> Result<()>;
+    async fn recipe(
+        &self,
+        repo: &str,
+        gate: &TrainGate,
+        unit: &str,
+        platform: &str,
+        checks: bool,
+    ) -> Result<RecipePlan>;
+    async fn verify(&self, main: &str, rows: &[crate::ahead::Position]) -> Result<()>;
+}
+
+impl CompileSource for Remotes {
+    async fn reserve_tip(&self, head: &str) -> Result<()> {
+        let name = crate::landing::ahead_ref(head);
+        match self.ws.remote_ref(&self.forge, &name).await? {
+            Some(at) => ensure!(at == head, "unexpected compile ref"),
+            None => self.keep_ahead(head).await?,
+        }
+        Ok(())
+    }
+    async fn recipe(
+        &self,
+        repo: &str,
+        gate: &TrainGate,
+        unit: &str,
+        platform: &str,
+        checks: bool,
+    ) -> Result<RecipePlan> {
+        RecipePlan::load(&self.ws, repo, gate, unit, platform, checks).await
+    }
+    async fn verify(&self, main: &str, rows: &[crate::ahead::Position]) -> Result<()> {
+        ensure!(
+            self.ws.remote_ref(&self.forge, MAIN).await?.as_deref() == Some(main),
+            "main moved before compile"
+        );
+        for row in rows {
+            let m = &row.member.staged;
+            ensure!(
+                self.ws
+                    .remote_ref(&self.forge, &pull_ref(m.pr))
+                    .await?
+                    .as_ref()
+                    == Some(&m.head),
+                "head moved before compile"
+            );
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Look<'a, R> {
     pub config: CompileAhead,
     pub settings: &'a Settings,
-    pub remote: &'a Remotes,
+    pub remote: &'a R,
     pub gate: &'a TrainGate,
     pub later: bool,
+    pub successor: usize,
     pub pinned: bool,
     pub batch: Batch,
     pub events: &'a [&'a Message],
@@ -233,7 +361,7 @@ impl Lander {
     pub(super) async fn ahead(
         &self,
         j: &mut Journal,
-        look: Look<'_>,
+        look: Look<'_, impl CompileSource>,
         train: &mut Train,
     ) -> Result<Progress> {
         let Look {
@@ -242,6 +370,7 @@ impl Lander {
             remote,
             gate,
             later,
+            successor,
             pinned,
             batch,
             events,
@@ -249,7 +378,7 @@ impl Lander {
         } = look;
         let n = gate.members.len();
         let mut book = j.ahead().clone();
-        let limit = cfg.length.min(batch.limit());
+        let limit = cfg.length.min(batch.limit()).min(successor);
         let end = if later {
             j.train().len().min(n.saturating_add(limit))
         } else {
@@ -284,22 +413,26 @@ impl Lander {
                 .asks()
                 .iter()
                 .any(|a| !gate.members.iter().any(|m| m.request == a.request));
-        book.arrange(&members[..end], n, deferred);
-        // Keep the old generation visible until release is durable. A
-        // takeover sees the same obligations even if the heads return.
-        if !book.retired.is_empty() && book.retired != j.ahead().retired {
-            let mut old = j.ahead().clone();
-            old.retired.clone_from(&book.retired);
-            j.save_ahead(&old).await?;
+        book.reconcile(&members[..end], n, deferred, &gate.platforms, cfg.checks);
+        // Remove obsolete ownership atomically. The next cleanup retries
+        // just the outstanding releases, even across a lease takeover.
+        j.save_ahead(&book).await?;
+        if book.rows.len() < end {
+            for m in &members[book.rows.len()..end] {
+                train
+                    .notes
+                    .insert(m.staged.pr, "waiting for the previous pack release".into());
+            }
+            end = book.rows.len();
         }
-        let handed = !later && book.rows[n - 1].jobs.iter().any(|job| job.gate.is_some());
-        if !self.release_old(&mut book, &s.figures).await? && !handed {
-            train.isolating = Some("waiting for the previous pack release".into());
-            return Ok(Progress::Waiting);
-        }
+        let handed =
+            !later && end >= n && book.rows[n - 1].jobs.iter().any(|job| job.gate.is_some());
         let mut pending = Vec::new();
+        let mut replacements = BTreeSet::new();
         let mut busy = book.running();
-        let mut ready = true;
+        let mut ready = !later || (end >= n && book.rows[..n].iter().all(|p| p.compiled));
+        let (spent, charged) = j.train_spent();
+        let mut extra = 0;
         let mut passes = Vec::new();
         let mut failures = Vec::new();
         let mut recipes = BTreeMap::<String, Value>::new();
@@ -344,12 +477,15 @@ impl Lander {
                     continue;
                 }
                 row.jobs = self
-                    .prepare_jobs(remote, &prefix, ask, &row.stack, cfg)
+                    .prepare_jobs(remote, &prefix, ask, &row.stack, cfg, None)
                     .await?;
+                if charged && !later {
+                    extra += row.jobs.len();
+                }
                 busy += 1;
             }
             let mut compiled = true;
-            let mut retry = false;
+            let mut failed = None;
             let mut notes = Vec::new();
             for (k, job) in row.jobs.iter_mut().enumerate() {
                 let key = format!("doc.builder.build.{}", job.build());
@@ -370,6 +506,25 @@ impl Lander {
                     crate::builds::platform(&job.body),
                     job.build()
                 ));
+                if let Some(b) = b
+                    && b["asked"]["request"]["env"]["id"] == job.id
+                    && b["not_run_cause"] == "invalid-request"
+                {
+                    job.hold = Some(format!(
+                        "{}: {}",
+                        job.build(),
+                        b["reason"].as_str().unwrap_or("invalid-request")
+                    ));
+                }
+                if let Some(why) = &job.hold {
+                    train.stop(why, "Check the request and drop the affected member");
+                    notes.push(why.clone());
+                    compiled = false;
+                    continue;
+                }
+                if let Some(why) = &job.refusal {
+                    notes.push(why.clone());
+                }
                 match status {
                     Status::Wait | Status::Send => {
                         compiled = false;
@@ -379,15 +534,16 @@ impl Lander {
                     }
                     Status::Retry => {
                         compiled = false;
-                        retry |= !wait;
+                        if !wait {
+                            replacements.insert((i, k));
+                        }
                         notes.push("waiting to retry unavailable compile or pack".into());
                     }
                     Status::Failed => {
                         compiled = false;
                         let d = doc.as_ref().context("missing failed build")?;
                         let b = &d.value;
-                        if ready
-                            && b["asked"]["request"]["body"] == job.body
+                        if b["asked"]["request"]["body"] == job.body
                             && b["id"] == job.build()
                             && b["head"] == member.merge
                             && b["base_sha"] == prefix.members[0].staged.main
@@ -398,13 +554,16 @@ impl Lander {
                                 .get(job.build())
                                 .is_some_and(|m| kept::outcome(job, b, m))
                         {
-                            let failure =
-                                plan::TrainFailure::kept(job, d, None, prefix.unit_train());
-                            train.failed_compile = Some((
-                                ask.request.clone(),
-                                format!("{failure}: {}", failure.told(b)),
-                            ));
-                            return Ok(Progress::Waiting);
+                            failed =
+                                Some(plan::TrainFailure::kept(job, d, None, prefix.unit_train()));
+                            notes.push("failed, waiting for lower compiles".into());
+                        } else if self.now() >= job.sent + seconds(cfg.timeout_seconds)
+                            || self.now() >= job.until
+                        {
+                            replacements.insert((i, k));
+                            notes.push("unproven failure, retrying".into());
+                        } else {
+                            notes.push("waiting for proof of the failed compile".into());
                         }
                     }
                     Status::Compiled | Status::Admitted => {
@@ -426,12 +585,21 @@ impl Lander {
                     }
                 }
             }
-            if retry {
-                book.retired.append(&mut row.jobs);
-                pending.retain(|(index, _)| *index != i);
+            if ready
+                && let Some(failure) = failed
+                && !row.jobs.iter().any(|j| j.hold.is_some())
+            {
+                if s.figures.red_builds == 0 {
+                    train.stop("compile failed", "Check the failed build");
+                } else {
+                    train.failed_compile = Some((i, failure));
+                }
+                return Ok(Progress::Waiting);
             }
             if compiled && !row.compiled {
                 busy = busy.saturating_sub(1);
+            } else if !compiled && row.compiled {
+                busy += 1;
             }
             row.compiled = compiled;
             ready &= compiled;
@@ -444,9 +612,9 @@ impl Lander {
                 ),
             );
         }
-        if !later && ready {
+        if !later && (ready || handed) && end >= n {
             let row = &mut book.rows[n - 1];
-            let mut invalid = false;
+            let mut runs = Vec::new();
             let mut expected = gate
                 .whole()?
                 .into_iter()
@@ -457,14 +625,24 @@ impl Lander {
                     job.body["unit"] == unit && crate::builds::platform(&job.body) == platform,
                     "gate targets changed"
                 );
-                let recipe =
-                    RecipePlan::load(&remote.ws, &repo, gate, &unit, &platform, cfg.checks).await?;
-                let d = self
+                if !ready && job.gate.is_none() {
+                    continue;
+                }
+                let recipe = remote
+                    .recipe(&repo, gate, &unit, &platform, cfg.checks)
+                    .await?;
+                let Some(d) = self
                     .hub
                     .doc_get(&format!("doc.builder.build.{}", job.build()))
                     .await?
-                    .context("lost compile")?;
+                else {
+                    ready = false;
+                    continue;
+                };
                 let b = &d.value;
+                if !ready && b["gate"]["run"].as_str().is_none() {
+                    continue;
+                }
                 ensure!(
                     kept::compiled(job, b, &gate.tip().tree)
                         && job.body["compile_only"]["quick_steps"] == json!(recipe.quick),
@@ -502,6 +680,9 @@ impl Lander {
                     "gate binding changed"
                 );
                 let Some(run) = b["gate"]["run"].as_str() else {
+                    if !ready {
+                        continue;
+                    }
                     if self.now() >= job.sent + seconds(cfg.timeout_seconds) {
                         job.declined = true;
                     } else if job.retry.is_none_or(|t| t <= self.now()) {
@@ -511,7 +692,7 @@ impl Lander {
                 };
                 for member in &gate.members {
                     let note = train.notes.entry(member.staged.pr).or_default();
-                    note.push_str(&format!(", gate {} test {run}", job.build()));
+                    note.insert_str(0, &format!("test {run} build {}, ", job.build()));
                 }
                 let Some(r) = self.hub.doc_get(&format!("doc.tester.run.{run}")).await? else {
                     continue;
@@ -521,11 +702,20 @@ impl Lander {
                     || (r.value["reused"].is_object()
                         && plan::run_replaced(self.hub.as_ref(), run).await?)
                 {
-                    invalid = true;
-                    pending.clear();
-                    break;
+                    replacements.insert((n - 1, k));
+                    continue;
                 }
                 if !matches!(r.value["status"].as_str(), Some("pass" | "fail")) {
+                    ensure!(
+                        b["gate"]["request"]["body"] == body
+                            && b["gate"]["request"]["env"]["sender"] == "lander"
+                            && r.value["id"] == run
+                            && r.value["builder"] == b["host"]
+                            && r.value["build"] == job.build()
+                            && r.value["asked"]["event"]["id"] == b["gate"]["event"],
+                        "wrong active run"
+                    );
+                    runs.push(r.value);
                     continue;
                 }
                 if !events
@@ -560,44 +750,120 @@ impl Lander {
                     passes.push(pass);
                 }
             }
-            if invalid {
-                book.retired.append(&mut row.jobs);
-                row.compiled = false;
-            }
-            if row.compiled {
-                ensure!(expected.next().is_none(), "missing gate job");
+            ensure!(expected.next().is_none(), "missing gate job");
+            if !failures.is_empty() {
+                if s.figures.red_builds == 0 {
+                    train.stop("the kept gate failed", "check the failed run");
+                    return Ok(Progress::Waiting);
+                }
+                if row.jobs.iter().any(|j| j.hold.is_some()) {
+                    return Ok(Progress::Waiting);
+                }
+                if s.gate.stop_on_failure {
+                    let reason = format!("ended: the gate failed on {}", failures[0].platform);
+                    let until = self.now() + seconds(s.figures.ask_seconds);
+                    j.refresh().await?;
+                    for result in join_all(runs.iter().map(|run| {
+                        cancel::interrupt(self.hub.as_ref(), "tester", run, &reason, until)
+                    }))
+                    .await
+                    {
+                        result?;
+                    }
+                }
+                // Every admission without a visible run must be fenced
+                // before isolation. A concurrent admission wins the lock.
+                let mut settled = runs.is_empty();
+                for job in &row.jobs {
+                    let key = format!("doc.builder.build.{}", job.build());
+                    let d = self.hub.doc_get(&key).await?.context("lost kept gate")?;
+                    if let Some(id) = d.value["gate"]["run"].as_str() {
+                        let run = self.hub.doc_get(&format!("doc.tester.run.{id}")).await?;
+                        settled &= run.is_some_and(|r| match r.value["status"].as_str() {
+                            Some("fail") => failures.iter().any(|f| f.failed_id() == id),
+                            Some("pass" | "not-run" | "stopped") => true,
+                            _ => false,
+                        });
+                    } else {
+                        settled &= self.ended_before_retry(job, &s.figures).await?;
+                    }
+                }
+                if settled {
+                    return Ok(Progress::Narrow(Probe {
+                        failures,
+                        passes: Vec::new(),
+                    }));
+                }
+                train.isolating = Some("waiting for the other kept runs to finish".into());
+                return Ok(Progress::Waiting);
             }
         }
-
-        j.save_ahead(&book).await?;
-        if !pending.is_empty() && book.retired.is_empty() {
-            self.check_train_enabled(&repo, batch)?;
+        for (i, k) in replacements {
+            if cfg.at_once == 0 {
+                continue;
+            }
+            if book.rows[i].compiled {
+                if busy >= cfg.at_once {
+                    continue;
+                }
+                busy += 1;
+            }
+            let row = &mut book.rows[i];
+            let job = &row.jobs[k];
+            if !self.ended_before_retry(job, &s.figures).await? {
+                continue;
+            }
+            let start = if later { n } else { 0 };
+            let prefix = TrainGate {
+                members: members[start..=i].to_vec(),
+                platforms: gate.platforms.clone(),
+                search: None,
+                restart: None,
+            };
+            let ask = j
+                .queue()
+                .asks()
+                .iter()
+                .find(|a| a.request == row.member.request)
+                .context("missing retry ask")?;
+            let mut replacement = self
+                .prepare_jobs(remote, &prefix, ask, &row.stack, cfg, Some(k))
+                .await?
+                .pop()
+                .context("missing retry target")?;
+            if !job.declined || job.gate.is_some() || job.accepted {
+                extra += 1;
+            }
+            replacement.refusal.clone_from(&job.refusal);
+            row.jobs[k] = replacement;
+            row.compiled = false;
+            pending.push((i, k));
+        }
+        if extra > 0 && spent + extra > s.figures.red_builds as usize {
+            // Leave every new intent out of the journal together. Requests
+            // already pinned before the budget changed may still be sent.
+            train.hold(gate, (spent, extra), s.figures.red_builds);
+            let saved = j.ahead();
+            pending.retain(|&(i, k)| saved.rows[i].jobs.get(k) == Some(&book.rows[i].jobs[k]));
+            book.clone_from(saved);
+            extra = 0;
+            ready = false;
+        }
+        self.check_train_figures(s, &repo, batch)?;
+        j.pin_ahead(&book, gate, extra).await?;
+        if !pending.is_empty() {
             ensure!(
                 self.settings.current().compile_ahead.get(&repo) == Some(&cfg),
                 "compile settings changed"
-            );
-            ensure!(
-                remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref()
-                    == Some(&gate.members[0].staged.main),
-                "main moved before compile"
             );
             let last = pending
                 .iter()
                 .map(|(i, _)| *i)
                 .max()
                 .context("missing compile")?;
-            for row in &book.rows[..=last] {
-                let m = &row.member.staged;
-                ensure!(
-                    remote
-                        .ws
-                        .remote_ref(&remote.forge, &pull_ref(m.pr))
-                        .await?
-                        .as_ref()
-                        == Some(&m.head),
-                    "head moved before compile"
-                );
-            }
+            remote
+                .verify(&gate.members[0].staged.main, &book.rows[..=last])
+                .await?;
             j.refresh().await?;
             ensure!(
                 j.train_gate() == Some(gate) && j.ahead() == &book,
@@ -611,6 +877,7 @@ impl Lander {
                     .any(|a| a.request == row.member.request && a.head == row.member.staged.head)),
                 "withdrawn stack member"
             );
+            self.check_train_figures(s, &repo, batch)?;
             let sends = pending.iter().map(|&(i, k)| {
                 let mut job = book.rows[i].jobs[k].clone();
                 async move {
@@ -624,18 +891,11 @@ impl Lander {
             }
             j.save_ahead(&book).await?;
         }
+        if end < n {
+            return Ok(Progress::Waiting);
+        }
         let tip = &book.rows[n - 1];
         if !later && ready && tip.compiled && passes.len() + failures.len() == tip.jobs.len() {
-            if !failures.is_empty() {
-                if s.figures.red_builds == 0 {
-                    train.stop("the kept gate failed", "check the failed run");
-                    return Ok(Progress::Waiting);
-                }
-                return Ok(Progress::Narrow(Probe {
-                    failures,
-                    passes: Vec::new(),
-                }));
-            }
             return Ok(Progress::Passed(Box::new(TrainWork {
                 gate: gate.clone(),
                 stack: false,

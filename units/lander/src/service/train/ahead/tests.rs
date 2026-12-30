@@ -68,6 +68,8 @@ fn job() -> Job {
         gate: None,
         accepted: false,
         declined: false,
+        refusal: None,
+        hold: None,
     }
 }
 
@@ -249,5 +251,292 @@ fn concurrent_positions_and_the_next_stack_survive_replay() -> Result<()> {
     restored.align(&[], false);
     assert_eq!(restored.retired.len(), 8);
     assert!(restored.rows.is_empty());
+    Ok(())
+}
+
+struct StagedSource;
+
+impl CompileSource for StagedSource {
+    async fn reserve_tip(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn recipe(
+        &self,
+        _: &str,
+        _: &TrainGate,
+        _: &str,
+        _: &str,
+        _: bool,
+    ) -> Result<RecipePlan> {
+        Ok(RecipePlan {
+            quick: vec![],
+            tests: json!([{"name":"unit"}]),
+            builds: vec![json!({"name":"compile"}), json!({"name":"pack"})],
+            test_rev: 12,
+        })
+    }
+    async fn verify(&self, main: &str, rows: &[crate::ahead::Position]) -> Result<()> {
+        assert_eq!(main, rows[0].member.staged.main);
+        assert!(
+            rows.windows(2)
+                .all(|p| p[0].member.staged.merge == p[1].member.staged.main)
+        );
+        Ok(())
+    }
+}
+
+async fn record_compile(
+    h: &dyn Hub,
+    row: &crate::ahead::Position,
+    failed: bool,
+) -> Result<Message> {
+    let job = &row.jobs[0];
+    let mut doc = fixture!("builder/doc.builder.build.v4.examples/ok/compiled-kept");
+    if failed {
+        doc.as_object_mut().unwrap().remove("proof");
+        doc["status"] = json!("fail");
+        doc["steps"] = json!([{"name":"compile","status":"fail"}]);
+    }
+    for key in ["id", "unit", "head", "compile_only"] {
+        doc[key] = job.body[key].clone();
+    }
+    doc["tree"] = json!(row.member.staged.tree);
+    doc["base_sha"] = job.body["base"].clone();
+    let mut event = fixture!("builder/evt.builder.built.v3.examples/ok/compiled-kept");
+    event["env"]["about"] = json!(job.about);
+    event["body"] = doc.clone();
+    event["body"].as_object_mut().unwrap().remove("asked");
+    doc["asked"]["request"]["env"]["about"] = json!(job.about);
+    doc["asked"]["request"]["env"]["id"] = json!(job.id);
+    doc["asked"]["request"]["body"] = job.body.clone();
+    let msg = Message::decode(
+        event.to_string().as_bytes(),
+        Place::new("EVT", 101 + row.member.staged.pr),
+    )
+    .map_err(anyhow::Error::msg)?;
+    assert!(kept::outcome(job, &doc, &msg));
+    h.doc_create(&format!("doc.builder.build.{}", job.build()), doc)
+        .await?;
+    Ok(msg)
+}
+
+#[tokio::test(start_paused = true)]
+async fn takeover_during_successor_failure_and_release() -> Result<()> {
+    use hgl_ai_kit::hub::memory::MemoryHub;
+    let (memory, clock) = MemoryHub::scripted();
+    memory.only("req.>", &["lander"]);
+    memory.unit("builder", "builder", true);
+    let h: Arc<dyn Hub> = Arc::new(memory.connect("lander"));
+    let file = tempfile::NamedTempFile::new()?;
+    let rules = tempfile::NamedTempFile::new()?;
+    std::fs::write(
+        rules.path(),
+        toml::to_string(&fixture!(
+            "lander/file.lander.landing.v1.examples/ok/repository-only"
+        ))?,
+    )?;
+    std::fs::write(
+        file.path(),
+        format!(
+            "[lander]\nlanding='{}'\nfull_name='Acme/{{repo}}'\nhub={{url='nats://hub',credential='seed'}}\nforge={{url='https://forge/{{repo}}.git'}}\nmirror={{url='https://second/{{repo}}.git'}}\ntrain_repositories=['demo']\n[lander.compile_ahead.demo]\nat_once=3\n",
+            rules.path().display()
+        ),
+    )?;
+    let lander = Lander::open(h.clone(), Box::new(Hosts), Live::open(file.path())?).await?;
+    let mut settings = lander.settings.current();
+    settings.figures.ask_seconds = 0;
+    let take = |who| Journal::acquire(h.clone(), "demo", who, seconds(60));
+    let mut j = take("first").await?;
+    let (_, _, mut gate) = formation::tests::gated(&["bravo"; 3])?;
+    let all = gate.members.clone();
+    for m in &all {
+        let mut value = fixture!("lander/req.lander.land.v1.examples/ok/reopened-task");
+        value["env"]["id"] = json!(m.request);
+        value["env"]["about"] =
+            json!({"pr":m.staged.pr,"issue":100+m.staged.pr,"repo":"demo","head":m.staged.head});
+        let msg = Message::decode(
+            value.to_string().as_bytes(),
+            Place::new(hub::memory::REQUESTS, m.staged.pr),
+        )
+        .map_err(anyhow::Error::msg)?;
+        j.enqueue(&msg, clock.now()).await?;
+    }
+    gate.members.truncate(1);
+    j.save_train(all.clone(), Some(gate.clone()), Default::default())
+        .await?;
+    let mut train = Train::default();
+    let mut events = BTreeMap::new();
+    let drive = async |journal: &mut Journal,
+                       t: &mut Train,
+                       later: bool,
+                       proof: &BTreeMap<String, Message>| {
+        let look = Look {
+            config: settings.compile_ahead["demo"],
+            settings: &settings,
+            remote: &StagedSource,
+            gate: &gate,
+            later,
+            successor: 2,
+            pinned: !later,
+            batch: Batch::Rules(3),
+            events: &[],
+            compiled_events: proof,
+        };
+        Box::pin(lander.ahead(journal, look, t)).await
+    };
+    let count = || {
+        memory
+            .sent_calls()
+            .iter()
+            .filter(|(kind, _)| kind == "req.builder.run")
+            .count()
+    };
+    drive(&mut j, &mut train, false, &events).await?;
+    drive(&mut j, &mut train, true, &events).await?;
+    assert_eq!(count(), 3);
+    let rows = j.ahead().rows.clone();
+    let builder = memory.connect("builder.lab1");
+    events.insert(
+        rows[1].jobs[0].build().to_owned(),
+        record_compile(&builder, &rows[1], true).await?,
+    );
+    j.release().await?;
+    let mut j = take("second").await?;
+    drive(&mut j, &mut train, true, &events).await?;
+    assert!(train.failed_compile.is_none());
+    assert_eq!(count(), 3);
+    events.insert(
+        rows[0].jobs[0].build().to_owned(),
+        record_compile(&builder, &rows[0], false).await?,
+    );
+    drive(&mut j, &mut train, false, &events).await?;
+    assert!(j.ahead().rows[0].jobs[0].gate.is_some());
+    drive(&mut j, &mut train, true, &events).await?;
+    let (index, failure) = train.failed_compile.take().context("missing failure")?;
+    assert_eq!(index, 1);
+    assert_eq!(failure.build, rows[1].jobs[0].build());
+    let ask = j.queue().asks()[index].clone();
+    let aside = aside::set_aside(
+        &ask,
+        &all[index].visit,
+        (105, clock.now()),
+        "failed compile",
+    )?;
+    j.refuse_compile(
+        &ask,
+        refused(
+            &ask,
+            isolate::FAILED,
+            "failed compile",
+            Some(&all[0].staged.main),
+        ),
+        aside,
+    )
+    .await?;
+    assert_eq!(
+        j.queue().asks().iter().map(|a| a.pr).collect::<Vec<_>>(),
+        [1, 3]
+    );
+    j.save_train(gate.members.clone(), Some(gate.clone()), Default::default())
+        .await?;
+    drive(&mut j, &mut train, true, &events).await?;
+    assert_eq!(j.ahead().retired.len(), 2);
+    j.release().await?;
+    let mut j = take("third").await?;
+    lander.clean_ahead(&mut j, &settings.figures, false).await?;
+    assert_eq!(j.ahead().retired.len(), 1);
+    drive(&mut j, &mut train, true, &events).await?;
+    assert_eq!(j.ahead().retired.len(), 1);
+    assert_eq!(j.ahead().rows[0].jobs[0].id, rows[0].jobs[0].id);
+    assert_eq!(count(), 3);
+    // The builder took its lock just before expiry. No release answer
+    // arrived, and the old admission becomes visible only after takeover.
+    let tip = j.ahead().rows[0].jobs[0].clone();
+    j.release().await?;
+    clock.set(tip.until);
+    assert!(!lander.ended_before_retry(&tip, &settings.figures).await?);
+    let key = format!("doc.builder.build.{}", tip.build());
+    let mut doc = builder.doc_get(&key).await?.unwrap();
+    let mut admission =
+        fixture!("builder/doc.builder.build.v4.examples/ok/gate-accepted")["gate"].clone();
+    admission["request"]["body"] = tip.gate.as_ref().unwrap().body.clone();
+    admission["request"]["env"]["about"] = json!(tip.about);
+    admission["request"]["env"]["id"] = json!(tip.gate.as_ref().unwrap().id);
+    doc.value["gate"] = admission;
+    builder.doc_update(&key, doc.value, doc.revision).await?;
+    let mut j = take("fourth").await?;
+    drive(&mut j, &mut train, false, &events).await?;
+    assert_eq!(j.ahead().rows[0].jobs[0].id, tip.id);
+    assert!(train.notes[&1].starts_with("test "));
+    assert_eq!(count(), 3);
+
+    // The third member moves onto the first. A missing builder, then a
+    // full pack store, each costs one repeat across journal recovery.
+    lander.clean_ahead(&mut j, &settings.figures, false).await?;
+    let mut last = all[2].clone();
+    last.staged.main.clone_from(&gate.tip().merge);
+    last.staged.merge = "f".repeat(40);
+    last.overlaps = vec![1];
+    j.save_train(
+        vec![all[0].clone(), last],
+        Some(gate.clone()),
+        Default::default(),
+    )
+    .await?;
+    drive(&mut j, &mut train, true, &events).await?;
+    assert_eq!(count(), 4);
+    assert_ne!(j.ahead().rows[1].jobs[0].id, rows[2].jobs[0].id);
+    for (step, holder) in ["fifth", "sixth"].into_iter().enumerate() {
+        let old = j.ahead().rows[1].jobs[0].clone();
+        if step == 1 {
+            builder.doc_create(&format!("doc.builder.build.{}",old.build()),json!({
+                "id":old.build(),"status":"fail","reservation_failed":true,
+                "reservation_ended":{"reason":"release"},"asked":{"request":{"env":{"id":old.id}}}
+            })).await?;
+        }
+        j.release().await?;
+        clock.advance(seconds(settings.compile_ahead["demo"].timeout_seconds));
+        j = take(holder).await?;
+        drive(&mut j, &mut train, true, &events).await?;
+        assert_ne!(j.ahead().rows[1].jobs[0].id, old.id);
+        assert_eq!(j.ahead().rows[0].jobs[0].id, tip.id);
+        assert_eq!(j.train_spent().0, step + 1);
+        assert_eq!(count(), 5 + step);
+        assert!(train.failed_compile.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn changing_platform_or_checks_retires_once_and_keeps_the_release_fence() -> Result<()> {
+    let gate = formation::tests::whole(1)?;
+    for change_platform in [false, true] {
+        let mut book = Book::default();
+        let platforms = vec!["linux-x86_64".to_owned()];
+        book.reconcile(&gate.members, 1, false, &platforms, false);
+        let mut j = job();
+        j.body["platform"] = json!("linux");
+        j.body["arch"] = json!("x86_64");
+        j.body["base"] = json!(gate.members[0].staged.main);
+        j.body["compile_only"]["quick_steps"] = json!([]);
+        book.rows[0].jobs.push(j);
+        book.reconcile(&gate.members, 1, false, &platforms, false);
+        let generation = book.rows[0].stack.clone();
+        let next = if change_platform {
+            &gate.platforms
+        } else {
+            &platforms
+        };
+        for _ in 0..3 {
+            book = restart(&book)?;
+            book.reconcile(&gate.members, 1, false, next, !change_platform);
+            assert_eq!(book.retired.len(), 1);
+            assert!(book.rows.is_empty());
+        }
+        book.retired.clear();
+        book.fences.clear();
+        book.reconcile(&gate.members, 1, false, next, !change_platform);
+        assert_ne!(book.rows[0].stack, generation);
+    }
     Ok(())
 }

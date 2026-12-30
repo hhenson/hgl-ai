@@ -2483,6 +2483,49 @@ impl Journal {
         &self.kept.ahead
     }
 
+    /// Charge once, in the same revision as the first durable send intent.
+    pub(crate) async fn pin_ahead(
+        &mut self,
+        book: &crate::ahead::Book,
+        gate: &TrainGate,
+        extra: usize,
+    ) -> Result<()> {
+        if extra == 0 {
+            return self.save_ahead(book).await;
+        }
+        ensure!(self.train_gate() == Some(gate), "compile gate changed");
+        let mut kept = self.kept.clone();
+        kept.red(gate).builds += extra;
+        kept.ahead = book.clone();
+        self.save(kept).await
+    }
+
+    pub(crate) async fn refuse_compile(
+        &mut self,
+        ask: &LandAsk,
+        body: Value,
+        aside: SetAside,
+    ) -> Result<()> {
+        ensure!(
+            self.kept.refusal.is_none() && !self.outstanding(),
+            "another decision is pending"
+        );
+        self.queue().refusable(ask)?;
+        let mut kept = self.kept.clone();
+        if let Some(gate) = self.train_gate()
+            && gate.members.iter().any(|m| m.request == ask.request)
+        {
+            kept.red(gate).back = Some(ask.request.clone());
+        }
+        kept.refusal = Some(Refusal {
+            ask: ask.clone(),
+            body,
+            aside: Some(aside),
+        });
+        self.save(kept).await?;
+        self.state_refusal().await
+    }
+
     pub(crate) async fn save_ahead(&mut self, book: &crate::ahead::Book) -> Result<()> {
         if self.ahead() == book {
             return Ok(());

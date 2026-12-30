@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) struct RecipePlan {
+pub(in crate::service::train) struct RecipePlan {
     pub quick: Vec<String>,
     pub tests: Value,
     pub builds: Vec<Value>,
@@ -125,16 +125,26 @@ impl RecipePlan {
         let tip = gate.tip();
         let base = &gate.members[0].staged.main;
         let whole = unit == plan::REPOSITORY;
+        let reviewed = plan::is_area(unit)
+            || (plan::is_unit(unit)
+                && !ws
+                    .unit_manifests(base, "units/ in compile base", &[])
+                    .await?
+                    .contains_key(unit));
         let dir = if whole {
             String::new()
-        } else if plan::is_area(unit) {
+        } else if reviewed {
             format!("units/builder/plans/{repo}/{unit}/")
         } else {
             format!("units/{unit}/")
         };
         let files = [
             format!("{base}:{dir}recipe.toml"),
-            plan::tests_file_at(repo, unit, base, &tip.merge),
+            if reviewed {
+                format!("{base}:{dir}tests.toml")
+            } else {
+                plan::tests_file_at(repo, unit, base, &tip.merge)
+            },
         ];
         let texts = ws.texts(&files).await?;
         let [Some(build), Some(tests)] = texts.as_slice() else {

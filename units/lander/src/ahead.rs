@@ -9,6 +9,12 @@ use serde_json::Value;
 pub(crate) struct Book {
     pub rows: Vec<Position>,
     pub retired: Vec<Job>,
+    /// The drained suffix alone fences a new generation. A release
+    /// left over from a landing cannot block its successor.
+    #[serde(default)]
+    pub fences: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub fresh: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -28,6 +34,10 @@ pub(crate) struct Job {
     pub sent: Time,
     pub accepted: bool,
     pub declined: bool,
+    #[serde(default)]
+    pub refusal: Option<String>,
+    #[serde(default)]
+    pub hold: Option<String>,
     pub retry: Option<Time>,
     pub gate: Option<Handoff>,
 }
@@ -125,6 +135,58 @@ impl Book {
         }
     }
 
+    pub fn reconcile(
+        &mut self,
+        members: &[Admission],
+        front: usize,
+        keep_tail: bool,
+        platforms: &[String],
+        checks: bool,
+    ) {
+        let mut cut = self
+            .rows
+            .iter()
+            .zip(members)
+            .enumerate()
+            .take_while(|(i, (row, m))| {
+                let base = &members[if *i < front { 0 } else { front }].staged.main;
+                row.member.request == m.request
+                    && row.member.visit == m.visit
+                    && row.member.staged == m.staged
+                    && row.member.targets == m.targets
+                    && (row.jobs.is_empty()
+                        || !m.targets.is_empty()
+                        || row
+                            .jobs
+                            .iter()
+                            .map(|j| crate::builds::platform(&j.body))
+                            .eq(platforms.iter().cloned()))
+                    && row.jobs.iter().all(|j| {
+                        j.body["base"] == *base
+                            && j.body["compile_only"]["quick_steps"]
+                                .as_array()
+                                .is_some_and(|q| {
+                                    (q.first().is_some_and(|s| s == "checks-change")) == checks
+                                })
+                    })
+            })
+            .count();
+        if keep_tail && cut == members.len() {
+            cut = self.rows.len();
+        }
+        if cut < self.rows.len() {
+            let was = self.retired.len();
+            self.retired
+                .extend(self.rows.drain(cut..).flat_map(|p| p.jobs));
+            self.fresh = true;
+            self.fences
+                .extend(self.retired[was..].iter().map(|job| job.id.clone()));
+        }
+        if self.fences.is_empty() {
+            self.arrange(members, front, keep_tail);
+        }
+    }
+
     pub fn landed(&mut self, tip: &str) {
         if let Some(last) = self.rows.iter().position(|r| r.member.staged.merge == tip) {
             self.retired
@@ -151,7 +213,13 @@ impl Book {
         let changed = same < self.rows.len();
         self.retired
             .extend(self.rows.drain(same..).flat_map(|r| r.jobs));
-        let stack = if changed || same == 0 {
+        if changed {
+            self.fresh = true;
+        }
+        if same == members.len() {
+            return;
+        }
+        let stack = if std::mem::take(&mut self.fresh) || same == 0 {
             hub::new_id()
         } else {
             self.rows[same - 1].stack.clone()

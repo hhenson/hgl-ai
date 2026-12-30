@@ -215,6 +215,7 @@ fn check_scope(scope: &[&str], files: &BTreeSet<String>) -> Result<()> {
 
 /// Scope covers both comparisons. A train must also prove that each
 /// independently selects the same target and repository trigger.
+#[derive(Clone)]
 pub(crate) struct MemberPaths {
     pub fork: String,
     pub branch: BTreeSet<String>,

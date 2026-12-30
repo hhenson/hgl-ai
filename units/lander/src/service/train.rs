@@ -65,7 +65,7 @@ pub(super) struct Train {
     live: Option<Batch>,
     pub(super) compiling: bool,
     notes: BTreeMap<u64, String>,
-    failed_compile: Option<(String, String)>,
+    failed_compile: Option<(usize, plan::TrainFailure)>,
     members: Vec<Staged>,
     paths: Vec<BTreeSet<String>>,
     member_paths: Vec<crate::tier::MemberPaths>,
@@ -341,8 +341,11 @@ impl Train {
             line += &format!(", refused attempts: {}", self.refusals);
         }
         if let Some(note) = self.notes.get(&pr) {
-            line.push_str(", ");
-            line.push_str(note);
+            line = format!(
+                "{name} member {} of {}, {note}, tip {tip}",
+                index + 1 - start,
+                end - start
+            );
         }
         standing.take(9, Ok(()));
         standing.says(9, &line);
@@ -688,6 +691,9 @@ impl Lander {
         });
         lane.train.as_mut().expect("train").compiling = cfg.is_some();
         let mut compiled_events = BTreeMap::new();
+        let mut origins = BTreeMap::new();
+        let mut successor = Train::default();
+        let mut predicted = None;
         let mut plans = Vec::new();
         let mut candidates: Vec<Candidate<'_>> = Vec::new();
         let pinned = active
@@ -885,6 +891,9 @@ impl Lander {
             if eligible {
                 let answered = asked.map_err(anyhow::Error::msg)?;
                 let visit = answered.visit.clone();
+                if cfg.is_some() {
+                    origins.insert(ask.request.clone(), (answered.clone(), view.through));
+                }
                 let waited = saved_wait
                     .filter(|m| m.visit == visit && m.staged.head == ask.head)
                     .and_then(|m| m.recipe_wait);
@@ -960,6 +969,38 @@ impl Lander {
                         Err(e) => return Err(e),
                     }
                 } else {
+                    if matches!(formation, Formation::Later)
+                        && let Some(c) = cfg
+                        && !candidates.is_empty()
+                        && ready.len() == candidates.len() + successor.paths.len()
+                        && successor.paths.len() < c.length.min(lane.batch.limit())
+                    {
+                        let ws = &lane.remotes.as_ref().context("no Git remotes")?.ws;
+                        let published = judged
+                            .main
+                            .replace(ready[candidates.len() - 1].staged.merge.clone());
+                        let next = successor.plan(ws, &judged, ask, predicted.as_ref()).await;
+                        judged.main = published;
+                        match next {
+                            Ok(tip) if tip.platforms == plans[0].platforms => {
+                                predicted = Some(tip);
+                                successor.paths.push(
+                                    judged
+                                        .change
+                                        .as_ref()
+                                        .context("missing successor paths")?
+                                        .paths
+                                        .clone(),
+                                );
+                                successor
+                                    .member_paths
+                                    .extend(judged.member_paths.iter().cloned());
+                            }
+                            Ok(_) => (),
+                            Err(e) if e.is::<Unmet>() => (),
+                            Err(e) => return Err(e),
+                        }
+                    }
                     ready.push(train.admit(ask, visit, &mut judged)?);
                 }
             } else if let Some(member) = &judged.staged
@@ -1081,10 +1122,14 @@ impl Lander {
         if let Some(gate) = gate.as_ref().filter(|g| g.unit_train())
             && let Some(tip) = plans.get(gate.width() - 1)
         {
-            let remote = lane.remotes.as_ref().context("no Git remotes")?;
-            (_, train.planned) = tip
-                .unit_plan(gate, async |files| remote.ws.texts(files).await)
-                .await?;
+            // Kept compiles resolve both files together, including the
+            // reviewed plan of a unit absent from the comparison base.
+            if cfg.is_none() || gate.search.is_some() {
+                let remote = lane.remotes.as_ref().context("no Git remotes")?;
+                (_, train.planned) = tip
+                    .unit_plan(gate, async |files| remote.ws.texts(files).await)
+                    .await?;
+            }
             train.targets = gate.whole()?;
         }
         if let Some(first) = train.members.first() {
@@ -1233,11 +1278,6 @@ impl Lander {
         let answers = journal.train_answers().clone();
         let jobs = journal.train_jobs().clone();
         let spent = journal.train_spent();
-        let saved_visits: BTreeMap<_, _> = journal
-            .train()
-            .iter()
-            .map(|m| (m.request.clone(), m.visit.clone()))
-            .collect();
         let mut kept_progress = None;
         if let (Some(config), Some(batch), Some(current)) = (cfg, train.live, gate.as_ref())
             && train.draining.is_none()
@@ -1257,6 +1297,7 @@ impl Lander {
                 batch,
                 events: &events,
                 compiled_events: &compiled_events,
+                successor: successor.paths.len(),
             };
             kept_progress = Some(Box::pin(self.ahead(journal, look, train)).await?);
         } else if cfg.is_some()
@@ -1266,30 +1307,77 @@ impl Lander {
         {
             self.clean_ahead(journal, &s.figures, true).await?;
         }
-        drop(slot);
-        if let Some((request, why)) = train.failed_compile.take() {
+        if let Some((index, failure)) = train.failed_compile.take() {
             train.again = true;
+            let remote = lane.remotes.as_ref().context("no Git remotes")?;
+            let prefix = journal
+                .ahead()
+                .rows
+                .get(..=index)
+                .context("lost failed prefix")?
+                .to_vec();
+            drop(slot);
+            let mut through = u64::MAX;
+            for row in &prefix {
+                let m = &row.member;
+                let (answered, at) = origins.get(&m.request).context("missing compile visit")?;
+                through = through.min(*at);
+                let fresh = remote.ask(Some((m.staged.pr, &answered.issues))).await?;
+                if fresh.receiver != answered.receiver
+                    || !fresh.source.is_some_and(|v| {
+                        v.head == m.staged.head
+                            && v.visit == m.visit
+                            && v.visit == answered.visit
+                            && v.facts == answered.facts
+                    })
+                {
+                    return Ok(());
+                }
+            }
+            let main = &prefix[0].member.staged.main;
+            if remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() != Some(main) {
+                return Ok(());
+            }
+            let made = self.history.lock().await.made();
+            let mut slot = r.slot.lock().await;
+            let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+            let record = failure.evidence(self.hub.as_ref()).await?;
+            journal.refresh().await?;
+            ensure!(
+                journal.lease_token() == lease
+                    && journal.train_gate() == gate.as_ref()
+                    && journal.ahead().rows.starts_with(&prefix)
+                    && prefix[index]
+                        .jobs
+                        .iter()
+                        .any(|job| job.id == failure.request && job.build() == failure.build)
+                    && prefix.iter().enumerate().all(|(i, row)| {
+                        journal.train().get(i).is_some_and(|m| {
+                            m.request == row.member.request
+                                && m.staged == row.member.staged
+                                && m.visit == row.member.visit
+                        }) && revised.iter().any(|a| {
+                            a.request == row.member.request
+                                && a.head == row.member.staged.head
+                                && journal.queue().asks().contains(a)
+                        })
+                    }),
+                "compile prefix changed during refusal"
+            );
+            let member = &prefix[index].member;
             let ask = revised
                 .iter()
-                .find(|a| a.request == request)
+                .find(|a| a.request == member.request)
                 .context("failed member left")?;
-            let (_, _, judged) = statuses
-                .iter()
-                .find(|(a, _, _)| a.request == request)
-                .context("failed member missing")?;
-            let remote = lane.remotes.as_ref().context("no Git remotes")?;
-            let source = remote.ask(Some((ask.pr, &[]))).await?;
-            if source
-                .source
-                .is_some_and(|v| v.head == ask.head && saved_visits.get(&request) == Some(&v.visit))
-                && remote.ws.remote_ref(&remote.forge, MAIN).await? == judged.main
-            {
-                self.check_train_enabled(&lane.repo, lane.batch)?;
-                self.terminal(r, s, ask, judged, isolate::FAILED, &why)
-                    .await?;
-            }
+            let why = format!("{failure}: {}", failure.told(&record));
+            let aside = aside::set_aside(ask, &member.visit, (through, made), &why)?;
+            self.check_train_figures(s, &lane.repo, lane.batch)?;
+            journal
+                .refuse_compile(ask, refused(ask, isolate::FAILED, &why, Some(main)), aside)
+                .await?;
             return Ok(());
         }
+        drop(slot);
         // Verdicts received since the first decision wake a new round.
         // This pass only updates admissions and statuses.
         if let Some(gate) = gate.filter(|_| !later && !plans.is_empty()) {

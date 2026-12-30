@@ -1010,9 +1010,16 @@ before admitting its replacement. Settlement releases the landed packs.
 A matching predicted tip keeps the waiting builds. A changed base requires
 fresh compiles.
 
-Line 9 and the landing log identify the position and builds, then the
-admitted test run. A merge conflict or confirmed compile failure ends
-that ask. Capacity failures and missing builders retry. The full gate
+Line 9 puts the admitted test and its build beside the position. The log
+retains every pair even for wide gates. A merge conflict ends that ask.
+A compile failure goes back only after the lower positions have compiled
+and every contributing visit is checked again. That visit needs a new
+Ready or an operator request. Capacity failures and missing builders
+retry the affected pair within the red train budget. A missing failure
+event gets the same timeout as a missing builder. A pending admission
+needs a recorded end or a recovered run even after the deadline.
+Invalid requests and repeated refusals appear on line 5 and in health.
+The full gate
 tests the kept tip and requires a release verdict for each target. An
 admission remains valid after the reservation expires. Failed tests use
 the existing red train search below. For rollback, drain with the train
