@@ -106,13 +106,13 @@ fn binding_prefix(token: &str, issue: u64, head: &str) -> String {
     format!("doc.rules.waiver-binding.{token}.{issue}.{head}.")
 }
 
-async fn binding_at(
-    h: &dyn Hub,
-    token: &str,
-    issue: u64,
-    head: &str,
-    at: Time,
-) -> Result<Option<u64>> {
+enum Binding {
+    Known(u64),
+    Unobserved,
+    Unordered,
+}
+
+async fn binding_at(h: &dyn Hub, token: &str, issue: u64, head: &str, at: Time) -> Result<Binding> {
     let prefix = binding_prefix(token, issue, head);
     let mut latest = None;
     for key in h.doc_keys(&prefix).await? {
@@ -124,18 +124,30 @@ async fn binding_at(
             doc.value["at"].as_str().and_then(parse_stamp),
             doc.value["place"].as_u64(),
         ) && when <= at
-            && latest.is_none_or(|(prev, _)| (when, place) > prev)
         {
+            // The waiver stores seconds but no EVT position. The two
+            // possible orders must agree before this binding is usable.
+            if when == at {
+                return Ok(Binding::Unordered);
+            }
             if let Some(push) = doc.value["push"].as_u64()
                 && let Some(receipt) = h.doc_get(&receipt_key(token, pr, push)).await?
-                && attribution_at(&receipt.value, at) != Some((issue, place))
             {
-                continue;
+                let before = attribution_at(&receipt.value, at - Duration::nanoseconds(1));
+                let after = attribution_at(&receipt.value, at);
+                if before != after {
+                    return Ok(Binding::Unordered);
+                }
+                if before != Some((issue, place)) {
+                    continue;
+                }
             }
-            latest = Some(((when, place), pr));
+            if latest.is_none_or(|(prev, _)| (when, place) > prev) {
+                latest = Some(((when, place), pr));
+            }
         }
     }
-    Ok(latest.map(|(_, pr)| pr))
+    Ok(latest.map_or(Binding::Unobserved, |(_, pr)| Binding::Known(pr)))
 }
 
 fn attribution(visit: &Value) -> Option<(Time, u64, u64)> {
@@ -414,8 +426,10 @@ async fn superseded(h: &dyn Hub, waiver: &Value) -> Result<bool> {
     if !changed {
         return Ok(false);
     }
-    if let Some(bound) = binding_at(h, &token, issue, head, at).await? {
-        return Ok(bound == pr);
+    match binding_at(h, &token, issue, head, at).await? {
+        Binding::Known(bound) => return Ok(bound == pr),
+        Binding::Unordered => return Ok(false),
+        Binding::Unobserved => {}
     }
     // Old observations lack an issue. Only consult the marker for the
     // PR already confirmed by the task projection.

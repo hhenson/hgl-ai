@@ -133,6 +133,7 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
         (true, false, ""),
         (true, true, ""),
         (true, true, "corrected"),
+        (true, true, "same-second"),
         (true, true, "replacement-open"),
         (true, false, "push"),
         (true, false, "open"),
@@ -187,7 +188,11 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
         } else {
             None
         };
-        clock.advance(Duration::seconds(2));
+        clock.advance(Duration::seconds(if legacy == "same-second" {
+            1
+        } else {
+            2
+        }));
         ctx.hub.doc_create(RULES, stored()).await.unwrap();
         if legacy == "push" {
             ctx.hub
@@ -224,13 +229,16 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
                     .unwrap();
             }
         }
-        if legacy == "corrected" {
+        if matches!(legacy, "corrected" | "same-second") {
             let corrected = forge
                 .publish(push("corrected", 1, 13, waived_head.clone()))
                 .await
                 .unwrap();
             let corrected = forge.read_at(&corrected.place).await.unwrap().unwrap();
             assert_eq!(Rules.handle(&ctx, &corrected).await, Handled::Done);
+            if legacy == "same-second" {
+                clock.advance(Duration::seconds(1));
+            }
         }
         let archived = ok(&ctx, &set("archive", "tasks_in_hand", json!(2))).await;
         ok(&ctx, &set("change", "tasks_in_hand", json!(3))).await;
@@ -313,7 +321,11 @@ async fn head_cleanup_works_on_either_side_of_state_folding() {
                 .unwrap();
             let moved = forge.read_at(&moved.place).await.unwrap().unwrap();
             assert_eq!(Rules.handle(&ctx, &moved).await, Handled::Done);
-            assert!(current(&ctx).await.get("waivers").is_none());
+            if legacy == "same-second" {
+                assert_eq!(current(&ctx).await["waivers"], stored()["waivers"]);
+            } else {
+                assert!(current(&ctx).await.get("waivers").is_none());
+            }
         } else if state_first {
             assert!(current(&ctx).await.get("waivers").is_none());
         } else if legacy == "late-link" {
