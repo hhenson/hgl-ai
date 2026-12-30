@@ -2240,7 +2240,7 @@ async fn incomplete_reader_check_preserves_other_stalls() {
     assert!(
         checks
             .iter()
-            .any(|c| c.line().starts_with("fail reader-placements"))
+            .any(|c| c.name == "reader-placements" && c.level == hgl_ai_kit::Level::Fail)
     );
     let err = cmd::run_check(&hub).await.unwrap_err();
     let result = err.downcast_ref::<command::WithValue>().unwrap();
