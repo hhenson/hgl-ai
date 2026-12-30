@@ -1950,7 +1950,11 @@ impl Trees {
             match self.git.run(clone, args) {
                 Ok(_) => return Ok(()),
                 Err(TreeError::Git { stderr, .. })
-                    if retries > 0 && stderr.contains("cannot lock ref") =>
+                    if retries > 0
+                        && stderr.lines().any(|line| {
+                            line.starts_with("error: cannot lock ref ")
+                                || line.starts_with("fatal: cannot lock ref ")
+                        }) =>
                 {
                     retries -= 1;
                     #[cfg(not(test))]

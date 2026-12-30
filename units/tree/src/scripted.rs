@@ -104,7 +104,8 @@ const MOVED: &str =
 fn a_fetch_retries_a_moved_ref_and_succeeds() {
     let f = fixture();
     let clone = f.trees.layout.clone_dir(&f.file.repo).unwrap();
-    f.script.expect_failure(FETCH, 1, MOVED);
+    f.script
+        .expect_failure(FETCH, 1, &format!("remote: counting objects\n{MOVED}"));
     f.script.expect(&[(FETCH, 0, "")]);
     f.trees.fetch_origin(&clone, None).unwrap();
     f.script.done();
@@ -130,12 +131,16 @@ fn a_fetch_returns_the_fourth_lock_error() {
 fn a_fetch_returns_other_errors_immediately() {
     let f = fixture();
     let clone = f.trees.layout.clone_dir(&f.file.repo).unwrap();
-    let missing = "fatal: couldn't find remote ref refs/heads/topic";
-    f.script.expect_failure(FETCH, 128, missing);
-    let result = f.trees.fetch_origin(&clone, None);
-    assert!(
-        matches!(result, Err(TreeError::Git { code: Some(128), stderr, .. }) if stderr == missing)
-    );
+    for message in [
+        "fatal: couldn't find remote ref refs/heads/topic",
+        "remote: error: cannot lock ref 'refs/heads/topic'\nfatal: remote rejected fetch",
+    ] {
+        f.script.expect_failure(FETCH, 128, message);
+        let result = f.trees.fetch_origin(&clone, None);
+        assert!(
+            matches!(result, Err(TreeError::Git { code: Some(128), stderr, .. }) if stderr == message)
+        );
+    }
     f.script.done();
 }
 
