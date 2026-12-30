@@ -147,6 +147,8 @@ struct Consumer {
     acked: HashSet<u64>,
     taken: HashSet<u64>,
     delivered: HashMap<u64, u64>,
+    /// Delivery counts for deleted NOTE readers, keyed by creation time and message order.
+    past_note_deliveries: HashMap<(Time, u64), u64>,
 }
 
 impl Consumer {
@@ -731,14 +733,18 @@ impl MemoryHub {
         let Some(c) = state.consumers.get_mut(&format!("{identity}\0{durable}")) else {
             return;
         };
-        if c.readers.remove(stream).is_none() {
+        let Some(reader) = c.readers.remove(stream) else {
             return;
-        }
+        };
         for ((s, _), order) in &state.orders {
             if *s == stream {
                 c.acked.remove(order);
                 c.taken.remove(order);
-                c.delivered.remove(order);
+                let delivered = c.delivered.remove(order);
+                if stream == NOTES && let Some(count) = delivered {
+                    c.past_note_deliveries
+                        .insert((reader.created, *order), count);
+                }
             }
         }
         if stream == NOTES {
@@ -881,9 +887,22 @@ impl MemoryHub {
     /// How often `reader` was given the message at `place`.
     pub fn given(&self, reader: &NoteReader, place: &Place) -> u64 {
         let state = self.lock();
-        let order = state.orders.get(&(place.stream.as_str(), place.seq));
-        let consumer = state.consumers.get(&reader.consumer);
-        let given = order.zip(consumer).and_then(|(o, c)| c.delivered.get(o));
+        if place.stream != NOTES {
+            return 0;
+        }
+        let order = state.orders.get(&(NOTES, place.seq));
+        let given = order
+            .zip(state.consumers.get(&reader.consumer))
+            .and_then(|(order, c)| {
+                if c.readers
+                    .get(NOTES)
+                    .is_some_and(|r| r.created == reader.created)
+                {
+                    c.delivered.get(order)
+                } else {
+                    c.past_note_deliveries.get(&(reader.created, *order))
+                }
+            });
         given.copied().unwrap_or_default()
     }
 
@@ -2439,32 +2458,42 @@ mod tests {
         d.ack().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn a_replayed_note_keeps_each_readers_term_history() {
+    async fn note_for_desk() -> (MemoryHub, MemoryClient, Deliveries, Place) {
         let (hub, _) = MemoryHub::scripted();
         hub.grant("reader", "note.>");
         let reader = hub.connect("reader");
-        let filters = ["note.desk".into()];
-        let mut first = reader.consume("desk", &filters).await.unwrap();
-        let original = hub.note_readers("reader").remove(0);
+        let first = reader.consume("desk", &["note.desk".into()]).await.unwrap();
         let place = reader
             .send_note("desk", Draft::new("note.note", json!({})))
             .await
             .unwrap()
             .place;
+        (hub, reader, first, place)
+    }
+
+    #[tokio::test]
+    async fn a_replayed_note_keeps_each_readers_history() {
+        let (hub, reader, mut first, place) = note_for_desk().await;
+        let original = hub.note_readers("reader").remove(0);
         first.next().await.unwrap().unwrap().term().await.unwrap();
         assert!(hub.ended_by(&original, &place));
 
         drop(first);
         hub.remove_reader("reader", "desk", NOTES);
-        let mut replacement = reader.consume("desk", &filters).await.unwrap();
+        let mut replacement = reader.consume("desk", &["note.desk".into()]).await.unwrap();
+        let current = hub.note_readers("reader").remove(0);
+        assert_eq!(hub.given(&original, &place), 1);
+        assert_eq!(hub.given(&current, &place), 0);
         let replay = replacement.next().await.unwrap().unwrap();
         assert_eq!(replay.message.as_ref().unwrap().place, place);
-        let current = hub.note_readers("reader").remove(0);
         assert!(!hub.ended_by(&current, &place));
         assert!(hub.ended_by(&original, &place));
         assert_eq!(hub.events(&place), [Ev::Term]);
 
+        drop(replay);
+        let replay = replacement.next().await.unwrap().unwrap();
+        assert_eq!(hub.given(&current, &place), 2);
+        assert_eq!(hub.given(&original, &place), 1);
         replay.term().await.unwrap();
         assert!(hub.ended_by(&current, &place));
         assert!(hub.ended_by(&original, &place));
@@ -2473,20 +2502,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_late_term_cannot_end_the_replacement_readers_note() {
-        let (hub, _) = MemoryHub::scripted();
-        hub.grant("reader", "note.>");
-        let reader = hub.connect("reader");
-        let filters = ["note.desk".into()];
-        let mut first = reader.consume("desk", &filters).await.unwrap();
-        let place = reader
-            .send_note("desk", Draft::new("note.note", json!({})))
-            .await
-            .unwrap()
-            .place;
+        let (hub, reader, mut first, place) = note_for_desk().await;
         let old = first.next().await.unwrap().unwrap();
         drop(first);
         hub.remove_reader("reader", "desk", NOTES);
-        let mut replacement = reader.consume("desk", &filters).await.unwrap();
+        let mut replacement = reader.consume("desk", &["note.desk".into()]).await.unwrap();
         let current = replacement.next().await.unwrap().unwrap();
         let desk = &hub.note_readers("reader")[0];
         old.term().await.unwrap();
