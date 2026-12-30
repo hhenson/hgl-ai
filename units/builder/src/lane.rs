@@ -140,6 +140,10 @@ impl Drop for Lane {
 #[error("{0}")]
 pub(crate) struct NotOnForge(String);
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct RemovalRefused(String);
+
 /// What became of an opening that was to be removed.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Removal {
@@ -628,8 +632,8 @@ impl Lane {
         if exit == Some(1) && result["code"] == "merge-conflict" {
             return Err(ready::Refused(format!("tree {cmd}: {}", field(&result, "error")?)).into());
         }
-        if exit != Some(0) && cmd == "remove" {
-            bail!("{}", field(&result, "error")?);
+        if exit == Some(1) && cmd == "remove" {
+            return Err(RemovalRefused(field(&result, "error")?.into()).into());
         }
         ensure!(exit == Some(0), "tree {cmd}: {}", field(&result, "error")?);
         Ok(result)

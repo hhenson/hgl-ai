@@ -15,9 +15,6 @@ pub trait Admin: Send + Sync + 'static {
         Ok(None)
     }
     fn remove_place(&self, key: &str, id: &str, life: Option<u64>) -> Result<Value>;
-    fn removal_receipt(&self, _key: &str, _id: &str) -> Result<Value> {
-        bail!("no removal receipt")
-    }
     fn refresh(&self, repo: &str, unit: &str) -> Result<()>;
 }
 
@@ -44,19 +41,15 @@ impl Admin for Lane {
         }
         self.tree("remove", &args, None)
     }
-    fn removal_receipt(&self, key: &str, id: &str) -> Result<Value> {
-        // Tree checks the receipt before the opening under the same lock.
-        // Its openings are hex UUIDs. A fresh, prefixed value cannot name
-        // one, even on a manual reopening in the very same life.
-        let probe = format!("receipt-{}", hgl_ai_kit::hub::new_id());
-        let args = [key, "--salvage", "--id", id, "--opening", &probe];
-        let result = self.tree("remove", &args, None)?;
-        ensure!(result["repeated"] == true, "no receipt for {id}");
-        Ok(result)
-    }
     fn refresh(&self, repo: &str, unit: &str) -> Result<()> {
         self.refresh_recipe(repo, unit)
     }
+}
+
+fn missing_answer(id: &str, key: &str) -> String {
+    format!(
+        "tree-remove request {id} for {key} has no recorded answer from tree. Check the place and run `hgl-ai tree remove {key} --salvage` by hand."
+    )
 }
 
 async fn save_outcome(h: &dyn Hub, name: &str, outcome: &WayOutcome) -> Result<()> {
@@ -205,10 +198,11 @@ impl Worker {
         // Only the creator may initiate a task removal. A successor cannot
         // tell whether the original command even reached tree.
         let name = format!("doc.builder.salvage.{id}");
-        let (plan, fence) = match h.doc_get(&name).await? {
+        let missing = || missing_answer(id, key);
+        let (plan, _lock) = match h.doc_get(&name).await? {
             Some(doc) => {
                 ensure!(doc.value["key"] == key, "different removal key");
-                (doc.value, None)
+                (doc.value, lock)
             }
             None => {
                 // Exclude local make and copy from the first observation
@@ -236,31 +230,48 @@ impl Worker {
                     let place = key.to_owned();
                     plan["life"] = self.on_checkout(move || admin.life(&place)).await?.into();
                 }
-                h.doc_create(&name, plan.clone()).await?;
-                (plan, Some(fence))
+                let revision = h
+                    .doc_create(&name, plan.clone())
+                    .await
+                    .with_context(missing)?;
+                let life = plan["life"].as_u64();
+                let admin = self.admin.clone();
+                let (place, request) = (key.to_owned(), id.to_owned());
+                // Even a cancelled waiter leaves both guards with the command.
+                let (answer, lock) = self
+                    .on_checkout(move || {
+                        let _fence = fence;
+                        Ok((admin.remove_place(&place, &request, life), lock))
+                    })
+                    .await
+                    .with_context(missing)?;
+                match answer {
+                    Ok(result) => plan["answer"] = result,
+                    Err(error) if error.is::<crate::lane::RemovalRefused>() => {
+                        plan["refused"] = error.to_string().into();
+                    }
+                    Err(error) => bail!("{} {error}", missing()),
+                }
+                // Journal tree's answer before any of the build or landing
+                // writes. A lost acknowledgement can be checked here.
+                if let Err(error) = h.doc_update(&name, plan.clone(), revision).await
+                    && !matches!(h.doc_get(&name).await, Ok(Some(d)) if d.value == plan)
+                {
+                    bail!("{} {error}", missing());
+                }
+                (plan, lock)
             }
         };
-        let life = plan["life"].as_u64();
-        let admin = self.admin.clone();
-        let (place, request) = (key.to_owned(), id.to_owned());
-        // Cancellation drops the async waiter, but the command must still
-        // exclude automatic removal until its blocking thread returns.
-        let (result, _lock) = self
-            .on_checkout(move || {
-                let result = match fence {
-                    None if issue.is_some() => admin.removal_receipt(&place, &request)?,
-                    _ => admin.remove_place(&place, &request, life)?,
-                };
-                drop(fence);
-                Ok((result, lock))
-            })
-            .await?;
+        if let Some(reason) = plan["refused"].as_str() {
+            bail!("{reason}");
+        }
+        let result = plan.get("answer").with_context(missing)?;
         if let Some(issue) = issue {
             let handled = self
                 .finish_salvage(h, repo, issue, &plan["target"], id)
                 .await?;
             if !handled {
-                // A receipt proves removal, not the completion of these writes.
+                // Tree's answer precedes these writes.
                 // Never add builds that came after the original request.
                 for build in plan["builds"].as_array().into_iter().flatten() {
                     self.clear_outputs(
@@ -274,7 +285,7 @@ impl Worker {
         }
         Ok(Changed {
             before: Some(item.clone()),
-            after: Some(result),
+            after: Some(result.clone()),
             ..Default::default()
         })
     }

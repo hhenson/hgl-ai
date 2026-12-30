@@ -37,8 +37,6 @@ case "$1" in
       [ "$4" = --id ] && [ "$5" = damaged ] || exit 2
       if [ "$#" = 6 ] && [ "$6" = --json ]; then
         printf '%s %s\n' "$2" "$3" >> "$root/removed"
-      elif [ "$#" = 8 ] && [ "$6" = --opening ] && [ "$8" = --json ]; then
-        case "$7" in receipt-*) ;; *) exit 2 ;; esac
       else
         exit 2
       fi

@@ -710,20 +710,28 @@ async fn an_unlisted_place_that_appears_while_saving_the_plan_is_left_alone() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_plan_without_a_receipt_cannot_remove_a_manual_reopening() {
-    for listed in [true, false] {
+async fn a_plan_without_an_answer_cannot_remove_a_manual_reopening() {
+    for (listed, acted) in [(true, false), (false, false), (true, true)] {
         let site = Ended::new().await;
         let (ask, ov) = salvage_request(&site);
         if !listed {
             site.script.tree.lock().unwrap().list = Some(json!([]));
         }
-        // The plan was committed, but its creator never got to run tree.
-        let lost = Faulty::at(&site.h, "create", "doc.builder.salvage.ask", Fault::Lost, 1);
-        assert!(site.worker.way(lost, &ask, &ov).await.is_err());
-        assert_eq!(site.place(), stands("first", 0));
-        let mut other = ask.clone();
-        other.env.id = "other".into();
-        site.worker.way(site.h.clone(), &other, &ov).await.unwrap();
+        // Either the plan's acknowledgement or the answer itself is lost.
+        let (call, fault) = if acted {
+            ("put", Fault::Away)
+        } else {
+            ("create", Fault::Lost)
+        };
+        let lost = Faulty::at(&site.h, call, "doc.builder.salvage.ask", fault, 1);
+        let error = site.worker.way(lost, &ask, &ov).await.unwrap_err();
+        assert!(error.to_string().contains("no recorded answer from tree"));
+        if !acted {
+            assert_eq!(site.place(), stands("first", 0));
+            let mut other = ask.clone();
+            other.env.id = "other".into();
+            site.worker.way(site.h.clone(), &other, &ov).await.unwrap();
+        }
         site.open("second");
         {
             let mut tree = site.script.tree.lock().unwrap();
@@ -731,8 +739,25 @@ async fn a_plan_without_a_receipt_cannot_remove_a_manual_reopening() {
             tree.place.as_mut().unwrap().unpushed = true;
         }
         let next = Worker::new(Lane::new(site.worker.lane.cfg.clone()).await.unwrap());
+        *site.script.remove.lock().unwrap() = Some(Box::new(|| panic!("asked tree again")));
         let replay = next.way(site.h.clone(), &ask, &ov).await;
-        assert_eq!(replay.unwrap_err().to_string(), "other-opening");
+        let error = replay.unwrap_err().to_string();
+        let args = ["--salvage".into(), ask.env.id.clone()];
+        let status = crate::cli::client(site.h.as_ref(), "status", &args, None)
+            .await
+            .unwrap();
+        assert_eq!(status.value["request"], ask.env.id);
+        assert_eq!(status.value["task"], TASK);
+        for text in [error.as_str(), status.text.as_str()] {
+            assert!(text.contains("no recorded answer from tree"), "{text}");
+            assert!(text.contains("ask") && text.contains(TASK), "{text}");
+        }
+        assert!(
+            error.contains("request ask")
+                && error.contains("tree remove")
+                && error.contains("by hand")
+        );
+        assert!(site.script.remove.lock().unwrap().is_some());
         let tree = site.script.tree.lock().unwrap();
         assert_eq!(tree.removed.len(), 1);
         let place = tree.place.as_ref().unwrap();
@@ -742,7 +767,7 @@ async fn a_plan_without_a_receipt_cannot_remove_a_manual_reopening() {
 }
 
 /// Stop before the kit redelivers. Even losing the first build update
-/// leaves tree's receipt and the original set of builds to finish.
+/// leaves the journalled answer and the original set of builds to finish.
 #[tokio::test(start_paused = true)]
 async fn an_override_replayed_by_a_successor_keeps_the_reopened_place() {
     #[derive(Clone, Copy, PartialEq)]
@@ -807,6 +832,7 @@ async fn an_override_replayed_by_a_successor_keeps_the_reopened_place() {
         }
         site.build(SECOND, "pass", None, Some("second")).await;
         let next = Worker::new(Lane::new(site.worker.lane.cfg.clone()).await.unwrap());
+        *site.script.remove.lock().unwrap() = Some(Box::new(|| panic!("asked tree again")));
         let replay = || next.tree_override(site.h.clone(), &ask, &ov);
         if lost {
             assert!(replay().await.is_none());
@@ -817,7 +843,7 @@ async fn an_override_replayed_by_a_successor_keeps_the_reopened_place() {
             let Some(WayOutcome::Done(change)) = replay().await else {
                 panic!("missing durable removal outcome");
             };
-            assert_eq!(change.after.unwrap()["repeated"] == true, lost);
+            assert_eq!(change.after.unwrap(), json!({"key":TASK,"marked":true}));
         }
         assert_eq!(site.saved(FIRST).await["gone"], true);
         if stop == PendingPrune {

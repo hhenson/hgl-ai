@@ -51,10 +51,13 @@ async fn removal_records_the_whole_tree_result_or_refuses_with_its_error() {
     fs::write(root.join("remove.exit"), "0").unwrap();
     let salvage = || worker.remove_override(h.as_ref(), &item, "damaged");
     assert_eq!(salvage().await.unwrap().after, Some(kept.clone()));
-    let mut repeated = kept;
-    repeated["repeated"] = true.into();
-    fs::write(root.join("remove.json"), repeated.to_string()).unwrap();
-    assert_eq!(salvage().await.unwrap().after, Some(repeated));
+    fs::write(root.join("remove.exit"), "2").unwrap();
+    let args = ["--salvage".into(), "damaged".into()];
+    let status = crate::cli::client(h.as_ref(), "status", &args, None)
+        .await
+        .unwrap();
+    assert_eq!(status.value["answer"], kept);
+    assert_eq!(salvage().await.unwrap().after, Some(kept));
     assert_eq!(
         fs::read_to_string(root.join("removed")).unwrap(),
         "host-a=demo=12 --salvage\n"
