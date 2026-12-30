@@ -252,7 +252,9 @@ Only the lander sends `req.builder.gate.v1`. The owning builder can
 serialize acceptance with release, expiry and pruning of the actual pack,
 including bytes behind reuse. Set `env.host` to that builder and copy the
 compile request's `about`. The lander saves the exact request before sending
-and retries under the same envelope id. It checks the current stack position
+and retries under the same envelope id. As in the kit's request binding,
+exact agreement excludes `env.time`, `env.until` and `env.reply`.
+The lander checks the current stack position
 under its queue lease before asking. Serialize invalidation with admission
 by ending the old reservation with `release-pack` before publishing a
 generation change. Recover pending releases before admitting more work.
@@ -271,14 +273,22 @@ Verify the whole pack before acceptance.
 Derive the ordinary full gate from the recipes at that tree and base,
 including platform filters, train steps and release cuts. Check both
 recipe revisions and every build result required by that gate, including
-mandatory checks and packing. A quick compile missing any such result
+mandatory checks and packing. When compiling ahead, the lander names
+every required build step beyond compile and pack in
+`compile_only.quick_steps`. A quick compile missing any such result
 cannot qualify. Compare `plan` in recipe order with the expected test
 rows, including exact trigger skips for repository work. For other units
 use the ordinary whole release list (omit night-only steps). No path
 reduction, deferred step, empty plan, subset or extra row qualifies.
 The caller cannot select commands.
 
-These are independent examples before acceptance. Change one condition
+Before admission checks, a late request, a reused id naming another
+request or an invalid body gets `reply.v1` with `state` set to `refused`
+and a reason alone. See `gate-answer.v1.examples/ok/late.json`.
+A late refusal decides nothing. The builder persists no decision for it.
+The lander asks again under the same id with a new `until`.
+
+These are independent examples of builder admission refusals. Change one condition
 of the example above and use the request id in the corresponding
 `gate-answer.v1.examples/ok` file. Reply `refused` with the reason and
 `value.kind`. Start no work and emit no test result.
@@ -294,7 +304,7 @@ of the example above and use the request id in the corresponding
 | Change Linux to macOS or x86_64 to aarch64 | `wrong_platform` |
 | Ask at or after 20261219T164000Z | `pack_expired` |
 | Remove the reserved crate-lists executable | `pack_missing` |
-| Omit crate-lists, change a revision or lack a required build result | `wrong_plan` |
+| Empty the plan, omit crate-lists, change a revision or lack a required build result | `wrong_plan` |
 
 ### One run
 
@@ -310,12 +320,12 @@ twice, even concurrently or after reply expiry, returns run
 Check existing admission before checking expiry on replay. A new
 envelope for the same scope also finds the same run. Never overwrite
 the first admission or use it to answer a different scope. Persist
-refusals by request id across restarts.
+the builder's admission refusals by request id across restarts.
 
 The tester watches build records and reconciles existing handoffs on
 startup and after gaps. The compile event alone starts nothing. Check
 the handoff against that event and record. Claim the named run by
-create-if-absent in `doc.tester.run.v1` before executing. Only the
+create-if-absent in `doc.tester.run.v2` before executing. Only the
 claimant starts work. Preserve the built event link in `asked.event`.
 Verify the fetched pack and recipe against the admission. Execute the
 ordinary full release once, with purpose `gate`. Recover by run id,
@@ -327,9 +337,18 @@ only after the matching run durably ends, including cancellation or
 non-execution. Neither an early release nor the keep deadline drops
 this pin. The pin grants no new admissions or diagnostic runs.
 
+For a run started by this handoff the tester refuses both `again`
+and `fresh`. Explain that the handoff authorizes only its original
+run and another run needs a new kept build. Even after the run ends,
+asking again for the same scope returns the original run id. The
+lander reads the run record. A `not-run`, `stopped` or replaced run
+ends use of that handoff. None counts as a failed test. For a gate
+still needed, the lander requests a new kept compile with a new build
+id and gates that build. It may restate eligible work by `reused`.
+
 ### Proof and rollout
 
-See `kept-gate.json` in the v1 run and verdict examples. The tester
+See `kept-gate.json` in the v2 run and v1 verdict examples. The tester
 reports the actual results of both steps against the original build.
 Keep the ordinary verdict, completion, replacement and reuse checks.
 No second built event is published.
@@ -347,8 +366,9 @@ No second built event is published.
 * Tester keeps the ordinary handoff for ordinary events. Rules matching
   built events read v3 summary fields and distinguish compilation from
   a gate verdict. Console reads v3/v4 build records for status and links
-  the run by id. Any event view accepts v3 and labels compilation
-  separately. Neither needs to schedule work.
+  the run by id. State reads built v3 alongside v1 and v2 and reports
+  a successful compile as compilation only. Only a matching test
+  verdict can show a passed gate.
 * After designer agreement, implement builder admission and tester
   recovery, including builder read access to run records. Install
   readers including the receiver before enabling lander requests.

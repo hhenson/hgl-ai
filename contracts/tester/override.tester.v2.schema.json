@@ -17,7 +17,7 @@
       }
     },
     {
-      "description": "`fresh RUN` (bypass a control): run again though a verdict for the same artifacts and recipe is held; the earlier run's record is marked `replaced`. v2 `cold` on a new job.",
+      "description": "`fresh RUN` (bypass a control): run again though a verdict for the same artifacts and recipe is held; the earlier run's record is marked `replaced`. Refuse a run named by doc.builder.build.v4 gate.run before replacing it and explain that the handoff permits only one run per kept build. v2 `cold` on a new job.",
       "properties": {
         "way": {"const": "fresh"},
         "item": {

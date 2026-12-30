@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "Level: the task's. The reply.v1 body for req.builder.gate. A part, each example is the body alone. id echoes the request envelope id, value.build the kept build. Only acceptance names a tester run. No reply gives a verdict.",
+  "description": "Level: the task's. The reply.v1 body for req.builder.gate. A part, each example is the body alone. id echoes the request envelope id. A refusal before admission checks carries a reason alone. The builder's admission decision names value.build, with value.kind on refusal or value.id for the accepted run. No reply gives a verdict.",
   "$ref": "../common/reply.v1.schema.json",
   "properties": {
     "value": {
@@ -33,11 +33,9 @@
       ]
     }
   },
-  "required": [
-    "value"
-  ],
   "oneOf": [
     {
+      "required": ["value"],
       "properties": {
         "state": {
           "const": "accepted"
@@ -55,6 +53,7 @@
       }
     },
     {
+      "required": ["value"],
       "properties": {
         "state": {
           "const": "refused"
@@ -69,6 +68,12 @@
             }
           }
         }
+      }
+    },
+    {
+      "properties": {
+        "state": {"const": "refused"},
+        "value": {"enum": []}
       }
     }
   ]
