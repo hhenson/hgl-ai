@@ -79,13 +79,19 @@ pub(crate) fn kinds(read: bool, bar: bool) -> impl Iterator<Item = &'static str>
     FACTS.into_iter().chain([NOT_RUN]).chain(reads)
 }
 
+fn writer_decision(m: &Message) -> bool {
+    m.env.kind == DECISION
+        && m.body["action"] == "superseded"
+        && m.body["detached_writer_head"].is_string()
+}
+
 pub fn is_fact(m: &Message) -> bool {
     let kind = m.env.kind.as_str();
     if kind == DECISION {
         let b = &m.body;
         return b["rule"] == READ_RULE
             || b["action"] == "review"
-            || (b["action"] == "superseded" && b["detached_writer_head"].is_string())
+            || writer_decision(m)
             || (b["action"] == "land" && b["override"].is_object());
     }
     FACTS.contains(&kind) || kind == NOT_RUN || READS.contains(&kind)
@@ -237,6 +243,9 @@ struct Head {
     through: u64,
     /// Places passed without a delivery, as inclusive ranges.
     missing: Vec<(u64, u64)>,
+    /// Older readers counted detached writer decisions as passed places.
+    #[serde(default)]
+    writer_decisions: bool,
     /// The index of the facts in all earlier pages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root: Option<Ref>,
@@ -266,6 +275,7 @@ impl Head {
             made,
             through: 0,
             missing: Vec::new(),
+            writer_decisions: true,
             root: None,
             pages: Vec::new(),
             facts: 0,
@@ -637,12 +647,16 @@ fn pulls<'a>(facts: impl Iterator<Item = &'a Message>) -> BTreeMap<Name, Pull> {
     pulls
 }
 
+fn fact_key(subject: &str, seq: u64) -> String {
+    format!("{FACT}{subject}!{seq:020}")
+}
+
 /// The rows of the index for these facts, each with its page.
 fn fact_rows<'a>(facts: impl Iterator<Item = (&'a str, &'a Message)>) -> Changes {
     let mut changes = Changes::new();
     for (page, m) in facts {
         for subject in subjects(m) {
-            let key = format!("{FACT}{subject}!{:020}", m.place.seq);
+            let key = fact_key(&subject, m.place.seq);
             changes.insert(key, Some(json!(page)));
         }
     }
@@ -740,6 +754,7 @@ impl History {
     /// that it rests on, is made anew first.
     pub async fn reload(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
         let why = match Self::whole(hub.clone(), figures).await {
+            Err(e) if e.is::<Remade>() => return Err(e),
             Err(why) if unread::is_unreadable(&why) => why,
             loaded => return loaded,
         };
@@ -763,6 +778,75 @@ impl History {
     /// not count yet is delivered again. A counted one that is gone is an
     /// error: its place would read as passed.
     pub async fn load(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
+        loop {
+            let mut history = Self::saved(hub.clone(), figures).await?;
+            if !history.head.writer_decisions {
+                match Box::pin(history.recover_decisions(figures)).await {
+                    Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => {
+                        continue;
+                    }
+                    result => result?,
+                }
+            }
+            return Ok(history);
+        }
+    }
+
+    /// Acknowledged decisions will not come again. Add only previously passed
+    /// places to the index, leaving the cursor, losses and writable page alone.
+    /// The new root and the upgrade marker become visible in one head update.
+    async fn recover_decisions(&mut self, figures: &Figures) -> Result<()> {
+        let mut head = self.head.clone();
+        same_evt(self.hub.as_ref(), head.made).await?;
+        let mut tail = self.hub.events_tail().await?;
+        tail.seq = tail.seq.min(head.through);
+        let mut at = Place::new(hub::EVENTS, 0);
+        let filters = [DECISION.to_owned()];
+        let mut found = BTreeMap::new();
+        while at.seq < tail.seq {
+            let step = self.hub.event_next(&filters, &at, &tail).await?;
+            let Some(place) = step.place() else { break };
+            at = place.clone();
+            if let EventStep::Event(m) = step
+                && writer_decision(&m)
+                && !head.lacks(at.seq)
+                && !self.recent.contains_key(&at.seq)
+            {
+                // A previous reader may already have indexed this place.
+                let key = fact_key(&subjects(&m)[0], at.seq);
+                if self.index.get(head.root.as_ref(), &key).await?.is_none() {
+                    found.insert(at.seq, *m);
+                }
+            }
+        }
+        same_evt(self.hub.as_ref(), head.made).await?;
+        let mut old = Old::new();
+        if !found.is_empty() {
+            let pages = mend::write_pages(
+                self.hub.as_ref(),
+                head.made,
+                found.values().collect(),
+                figures.page_bytes,
+            )
+            .await?;
+            let rows = pages.iter().flat_map(|(id, places)| {
+                let facts = &found;
+                places.iter().map(move |seq| (id.as_str(), &facts[seq]))
+            });
+            (head.root, old) = self
+                .index
+                .update(head.root.as_ref(), fact_rows(rows))
+                .await?;
+            head.indexed += found.len() as u64;
+            head.facts += found.len() as u64;
+        }
+        head.writer_decisions = true;
+        self.save_head(head).await?;
+        self.index.forget(old).await;
+        Ok(())
+    }
+
+    async fn saved(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
         let saved = hub.doc_get(HEAD).await?.context("lost evidence head")?;
         let head = Head::read(saved.value)?;
         // Without the root no fact in the index is found, and its place would read as passed.
