@@ -5,6 +5,7 @@
     "v": 1,
     "time": "20261218T171000Z",
     "sender": "lander",
+    "host": "lab1",
     "until": "20261218T172000Z",
     "reply": "_INBOX.lander.releasepack42"
   },
