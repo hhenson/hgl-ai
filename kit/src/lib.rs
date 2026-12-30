@@ -20,6 +20,7 @@ pub mod failure_log;
 pub mod gate_order;
 mod glob;
 pub mod hub;
+pub mod kept_gate;
 pub mod lease;
 pub mod log;
 pub mod powershell;
