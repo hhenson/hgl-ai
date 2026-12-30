@@ -1849,3 +1849,5 @@ async fn a_full_nightly_plan_can_move_twice_without_losing_selection_or_history(
     let history = a.doc_get(link).await.unwrap().unwrap();
     assert_eq!(history.value[0]["host"], "test-a");
 }
+
+mod programs;

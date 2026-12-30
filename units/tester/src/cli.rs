@@ -497,7 +497,10 @@ async fn override_host(h: &dyn Hub, body: &Value, again: Option<&str>) -> Result
     }
     let id = body["item"]["id"].as_str().context("missing run id")?;
     check_build_id(id)?;
-    let run = h.doc_get(&format!("doc.tester.run.{id}")).await?;
+    let mut run = h.doc_get(&format!("doc.tester.run.{id}")).await?;
+    if run.is_none() && body["way"] == "end" {
+        run = h.doc_get(&format!("doc.tester.program-host.{id}")).await?;
+    }
     let Some(run) = run.map(|d| d.value) else {
         return Ok(None);
     };

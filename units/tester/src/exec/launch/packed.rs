@@ -1,5 +1,5 @@
 //! Trusted launcher inside cap. Only this process writes execution evidence
-//! on stderr. Each child inherits the bounded output pipe on both streams.
+//! on stderr. Named findings reserve the bounded output pipe for the final child.
 use std::{
     collections::BTreeMap,
     io,
@@ -9,10 +9,13 @@ use std::{
 };
 
 pub const ARG: &str = "--tester-exec-packed";
+const FINAL_OUTPUT_ONLY: &str = "--final-output-only";
 /// What it says first, before it has a permit.
 pub(crate) const THERE: &[u8] = b"R";
 /// The program that unpacks a packed step's tests: no search of `PATH` finds it.
 pub const TAR: &str = "/usr/bin/tar";
+/// Emitted on the private evidence stream after the final spawn succeeds.
+pub(super) const FINAL_STARTED: &str = "tester-packed-final-started";
 pub(super) const EXIT: &str = "tester-packed-exit=";
 /// Why no program ran to its end, on one line.
 pub(super) const REFUSED: &str = "tester-packed-refused=";
@@ -118,7 +121,7 @@ pub(crate) fn command(
     script: &str,
     env: &BTreeMap<String, String>,
 ) -> io::Result<Command> {
-    command_in(&executable()?, cwd, cwd, script, env, &[])
+    command_in(&executable()?, cwd, cwd, script, env, &[], false)
 }
 
 /// Run `script` by `program`, from `cwd`, a directory of the workspace `root`. `needs` are the compilers
@@ -130,6 +133,7 @@ pub(crate) fn command_in(
     script: &str,
     env: &BTreeMap<String, String>,
     needs: &[(String, String)],
+    final_output_only: bool,
 ) -> io::Result<Command> {
     if env
         .keys()
@@ -143,8 +147,11 @@ pub(crate) fn command_in(
         .arg(root)
         .arg(script)
         .arg(serde_json::to_string(env)?);
-    if !needs.is_empty() {
+    if !needs.is_empty() || final_output_only {
         cmd.arg(serde_json::to_string(needs)?);
+    }
+    if final_output_only {
+        cmd.arg(FINAL_OUTPUT_ONLY);
     }
     Ok(cmd)
 }
@@ -327,6 +334,11 @@ fn execute() -> io::Result<ExitStatus> {
         Some(needs) => serde_json::from_str(&needs?)?,
         None => Vec::new(),
     };
+    let final_output_only = match args.next().transpose()?.as_deref() {
+        None => false,
+        Some(FINAL_OUTPUT_ONLY) => true,
+        Some(_) => return Err(io::Error::other("invalid packed output mode")),
+    };
     let mut cwd = boundary.resolve(&std::env::current_dir()?)?;
     let commands = super::super::local::packed_command(&script)?;
     for (index, command) in commands.iter().enumerate() {
@@ -364,7 +376,16 @@ fn execute() -> io::Result<ExitStatus> {
                 program
             }
         };
-        let status = Command::new(program)
+        let last = index + 1 == commands.len();
+        let mut child = Command::new(program);
+        // Separate the streams before setup can consume any of the log
+        // budget or leave a writer running alongside the selected program.
+        if final_output_only && !last {
+            child.stdout(Stdio::null()).stderr(Stdio::null());
+        } else {
+            child.stderr(Stdio::from(io::stdout().as_fd().try_clone_to_owned()?));
+        }
+        let mut child = child
             .args(&command[1..])
             .current_dir(&cwd)
             .stdin(Stdio::null())
@@ -374,9 +395,12 @@ fn execute() -> io::Result<ExitStatus> {
                 crate::container::NONCE_ENV,
                 std::env::var_os(crate::container::NONCE_ENV).unwrap_or_default(),
             )
-            .stderr(Stdio::from(io::stdout().as_fd().try_clone_to_owned()?))
-            .status()
+            .spawn()
             .map_err(|e| io::Error::other(format!("{}: {e}", command[0])))?;
+        if last {
+            eprintln!("{FINAL_STARTED}");
+        }
+        let status = child.wait()?;
         if !status.success() {
             if command[0] == "tar" {
                 return Err(io::Error::other("could not unpack tests"));

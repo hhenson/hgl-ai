@@ -115,7 +115,7 @@ fn extract(
     Ok(())
 }
 
-pub(super) fn unpack(root: &Path, file: &Path, cancel: &Cancel) -> Result<TempDir> {
+pub(in crate::lane) fn unpack(root: &Path, file: &Path, cancel: &Cancel) -> Result<TempDir> {
     let dir = tempfile::tempdir_in(root)?;
     let mut input = BufReader::new(fs::File::open(file)?);
     let mut extension = None;

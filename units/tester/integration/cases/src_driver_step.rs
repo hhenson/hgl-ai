@@ -1,3 +1,72 @@
+#[cfg(all(unix, test, feature = "integration"))]
+#[test]
+fn named_programs_parse_only_the_final_command_in_the_shared_workspace() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (diagnostic, runner) in [(false, false), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bin = root.join("pack/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let setup = bin.join("prepare");
+        std::fs::write(
+            &setup,
+            r#"#!/bin/sh
+set -eu
+echo 'setup banner'
+echo 'test probe ... FAILED' >&2
+echo ready >"$TMPDIR/prepared"
+echo ready >"$HOME/config"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(setup, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut recipe = Recipe::parse(
+            r#"
+repo = "fixture"
+[[step]]
+name = "suite"
+run = "bin/prepare && tests/check"
+parser = "cargo"
+"#,
+        )
+        .unwrap();
+        if runner {
+            recipe.steps[0]
+                .env
+                .insert(test_retry::MODE.into(), "1".into());
+        }
+        let script = r#"#!/bin/sh
+set -eu
+test -s "$TMPDIR/prepared" && test -s "$HOME/config" || exit 2
+if test -n "${HGL_AI_RETRY_PROGRAM_IDS:-}"; then
+  echo 'hgl-test-programs-plan ["check"]'
+  echo 'hgl-test-program ["check",true]'
+  echo 'hgl-test-programs-complete 1'
+else
+  echo 'test check ... ok'
+fi
+"#;
+        let opts = Options {
+            times: 1,
+            only: Some(vec!["suite".into()]),
+            program_ids: diagnostic.then(|| [("suite".into(), vec!["check".into()])].into()),
+            ..Default::default()
+        };
+        let done = packed_with_options(root.clone(), &recipe, script, 1 << 20, opts);
+        assert_eq!(done.summary.exit, Some(0), "{:?}", done.summary);
+        let log = std::fs::read_to_string(root.join("suite.log")).unwrap();
+        assert_eq!(log.contains("setup banner"), !diagnostic);
+        assert_eq!(log.contains("test probe ... FAILED"), !diagnostic);
+        let expected = if diagnostic {
+            StepStatus::Pass
+        } else {
+            StepStatus::Fail
+        };
+        assert_eq!(done.summary.status, expected, "{log}");
+    }
+}
+
 #[cfg(all(test, feature = "integration"))]
 #[test]
 fn quoted_comment_opener_cannot_hide_a_packed_failure() {

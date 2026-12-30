@@ -232,6 +232,9 @@ pub struct Resource {
 /// One step to run.
 #[derive(Debug, Clone)]
 pub struct StepSpec {
+    /// The last packed command alone supplies a named finding's parser input.
+    #[cfg(unix)]
+    pub(crate) final_output_only: bool,
     #[cfg(unix)]
     pub(crate) reuse: Option<std::sync::Arc<crate::lane::reuse::View>>,
     /// Remaining bytes in this suite’s retained output.
@@ -296,6 +299,9 @@ pub struct StepRun {
     /// It could not start because `run` names what the pack does not have. That is the
     /// change's own fault, and the same on every host and at every try.
     pub absent: bool,
+    /// The packed launcher did not confirm starting the last command.
+    /// Earlier commands can still have an exit status for ordinary runs.
+    pub packed_final_missing: bool,
     /// It did not start because this host lacks a program that it needs, which `error`
     /// names. As with a blocked tool, that stops no other step.
     pub blocked: bool,
