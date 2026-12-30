@@ -1,11 +1,11 @@
 //! Task waiver decisions and expiry for the rules writer.
-use crate::{edit, redact::single_line, schema, validate::map};
-use anyhow::{Context, Result, ensure};
+use crate::{ATTEMPTS, edit, redact::single_line, schema, store, validate::map};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::Duration;
 use hgl_ai_kit::{
-    Hub, Place, Time,
+    Hub, Message, Time,
     clock::{parse_stamp, utc_stamp},
-    hub::{is_head, key_token},
+    hub::{is_head, is_repo, key_token},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -94,8 +94,42 @@ fn task(waiver: &Value) -> Option<(&str, u64)> {
     Some((waiver["repo"].as_str()?, waiver["issue"].as_u64()?))
 }
 
-/// A projection can be rewritten without observing a head. Use the event
-/// cited by the PR projection only if it records that very push.
+fn push_key(token: &str, pr: u64) -> String {
+    format!("doc.rules.waiver-push.{token}.{pr}")
+}
+
+/// Keep the first observation of a push. A repeated delivery or a late
+/// comparison for an older push must not refresh its time or move the head.
+pub async fn record_push(h: &dyn Hub, event: &Message) -> Result<()> {
+    let Some(about) = &event.env.about else {
+        return Ok(());
+    };
+    let (Some(repo), Some(pr), Some(head), Some(push)) = (
+        about.repo.as_deref().filter(|repo| is_repo(repo)),
+        about.pr.filter(|pr| *pr > 0),
+        about.head.as_deref().filter(|head| is_head(head)),
+        event.body["push"].as_u64().filter(|push| *push > 0),
+    ) else {
+        return Ok(());
+    };
+    let token = key_token(repo).map_err(anyhow::Error::msg)?;
+    let key = push_key(&token, pr);
+    let value = json!({"push":push,"head":head,"at":utc_stamp(event.env.time)});
+    for _ in 0..ATTEMPTS {
+        let old = h.doc_get(&key).await?;
+        if old.as_ref().and_then(|doc| doc.value["push"].as_u64()) >= Some(push)
+            || store::cas(h, &key, value.clone(), old.as_ref())
+                .await?
+                .is_some()
+        {
+            return Ok(());
+        }
+    }
+    bail!("waiver push kept changing")
+}
+
+/// State supplies only the task-to-PR link. The durable push observation
+/// can be used even after the PR's projection folds another event.
 pub async fn prune_superseded(h: &dyn Hub, doc: &mut Value) -> Result<bool> {
     let mut tasks = BTreeMap::new();
     for (_, waiver) in map(&doc["waivers"]) {
@@ -136,32 +170,16 @@ async fn observed_head(h: &dyn Hub, repo: &str, issue: u64) -> Result<Option<(St
     if task.value["repo"] != repo || task.value["issue"] != issue {
         return Ok(None);
     }
-    let Some(doc) = h.doc_get(&format!("doc.state.pr.{token}.{pr}")).await? else {
+    let Some(doc) = h.doc_get(&push_key(&token, pr)).await? else {
         return Ok(None);
     };
     let Some(head) = doc.value["head"].as_str().filter(|head| is_head(head)) else {
         return Ok(None);
     };
-    let Some(place) = doc.value["folded"]["place"].as_u64() else {
-        return Ok(None);
-    };
-    let Some(event) = h.read_at(&Place::new("EVT", place)).await? else {
-        return Ok(None);
-    };
-    let Some(about) = &event.env.about else {
-        return Ok(None);
-    };
-    if doc.value["folded"]["id"] != event.env.id
-        || event.env.kind != "evt.forge.pr"
-        || event.env.sender != "forge"
-        || event.body["kind"] != "pull-request-synchronized"
-        || about.repo.as_deref() != Some(repo)
-        || about.pr != Some(pr)
-        || about.head.as_deref() != Some(head)
-    {
-        return Ok(None);
-    }
-    Ok(Some((head.to_owned(), event.env.time)))
+    Ok(doc.value["at"]
+        .as_str()
+        .and_then(parse_stamp)
+        .map(|at| (head.to_owned(), at)))
 }
 
 fn describe(id: &str, waiver: &Value, status: &str) -> String {

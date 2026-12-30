@@ -126,63 +126,73 @@ async fn no_waivers_or_flow_keeps_an_ordinary_edit_and_show() {
 }
 
 #[tokio::test]
-async fn a_newer_observed_head_removes_a_stored_waiver_on_the_next_write() {
-    let (hub, clock) = MemoryHub::scripted();
-    let ctx = context(&hub);
-    clock.set("2026-12-29T11:59:59Z".parse().unwrap());
-    let state = hub.connect("state");
-    let forge = hub.connect("forge");
-    let push = |id: &str, n, head: String| {
-        Draft::new(
-            "evt.forge.pr",
-            json!({"kind":"pull-request-synchronized","push":n}),
-        )
-        .id(id)
-        .about(hgl_ai_kit::hub::About {
-            repo: Some("demo".into()),
-            pr: Some(12),
-            head: Some(head),
-            ..Default::default()
-        })
-    };
-    let older = forge
-        .publish(push("older-push", 1, "a".repeat(40)))
-        .await
-        .unwrap();
-    state
-        .doc_create(
-            "doc.state.task.demo.691",
-            json!({"repo":"demo","issue":691,"pr":{"number":12,"head":"a".repeat(40)}}),
-        )
-        .await
-        .unwrap();
-    clock.advance(Duration::seconds(2));
-    ctx.hub.doc_create(RULES, stored()).await.unwrap();
+async fn head_cleanup_works_on_either_side_of_state_folding() {
+    for state_first in [false, true] {
+        let (hub, clock) = MemoryHub::scripted();
+        let ctx = context(&hub);
+        let state = hub.connect("state");
+        let forge = hub.connect("forge");
+        let push = |id: &str, n, head: String| {
+            Draft::new(
+                "evt.forge.pr",
+                json!({"kind":"pull-request-synchronized","push":n}),
+            )
+            .id(id)
+            .about(hgl_ai_kit::hub::About {
+                repo: Some("demo".into()),
+                pr: Some(12),
+                head: Some(head),
+                ..Default::default()
+            })
+        };
+        clock.set("2026-12-29T11:59:59Z".parse().unwrap());
+        let older = forge
+            .publish(push("older", 1, "a".repeat(40)))
+            .await
+            .unwrap();
+        let older = forge.read_at(&older.place).await.unwrap().unwrap();
+        clock.advance(Duration::seconds(2));
+        ctx.hub.doc_create(RULES, stored()).await.unwrap();
+        assert_eq!(Rules.handle(&ctx, &older).await, Handled::Done);
+        let archived = ok(&ctx, &set("archive", "tasks_in_hand", json!(2))).await;
+        ok(&ctx, &set("change", "tasks_in_hand", json!(3))).await;
+        assert_eq!(current(&ctx).await["waivers"], stored()["waivers"]);
 
-    let key = "doc.state.pr.demo.12";
-    let mut row = json!({"repo":"demo","number":12,"head":"a".repeat(40),
-        "folded":{"id":older.id,"place":older.place.seq}});
-    // A newly written projection can still cite a push older than the waiver.
-    let revision = state.doc_create(key, row.clone()).await.unwrap();
-    let archived = ok(&ctx, &set("archive", "tasks_in_hand", json!(2))).await;
-    ok(&ctx, &set("change", "tasks_in_hand", json!(3))).await;
-    assert_eq!(current(&ctx).await["waivers"], stored()["waivers"]);
-
-    let newer = forge
-        .publish(push("newer-push", 2, "c".repeat(40)))
-        .await
-        .unwrap();
-    row["head"] = json!("c".repeat(40));
-    row["folded"] = json!({"id":newer.id,"place":newer.place.seq});
-    state.doc_update(key, row, revision).await.unwrap();
-    // An unrelated controller revert can trigger the automatic cleanup.
-    ok(&ctx, &controller(revert("restore", &archived["revision"]))).await;
-    assert_eq!(current(&ctx).await, json!({"tasks_in_hand":2}));
-    let log = store::log(ctx.hub.as_ref()).await.unwrap();
-    assert_eq!(
-        log.last().unwrap()["keys"],
-        json!(["tasks_in_hand", "waivers"])
-    );
+        let task = "doc.state.task.demo.691";
+        let row = json!({"repo":"demo","issue":691,"pr":{"number":12,"head":"a".repeat(40)}});
+        if state_first {
+            state.doc_create(task, row.clone()).await.unwrap();
+        }
+        let newer = forge
+            .publish(push("newer", 2, "c".repeat(40)))
+            .await
+            .unwrap();
+        let newer = forge.read_at(&newer.place).await.unwrap().unwrap();
+        assert_eq!(Rules.handle(&ctx, &newer).await, Handled::Done);
+        if state_first {
+            assert!(current(&ctx).await.get("waivers").is_none());
+        } else {
+            assert_eq!(current(&ctx).await["waivers"], stored()["waivers"]);
+            // A late replay cannot displace the newer push while the task link is missing.
+            assert_eq!(Rules.handle(&ctx, &older).await, Handled::Done);
+            state.doc_create(task, row).await.unwrap();
+            state
+                .doc_create(
+                    "doc.state.pr.demo.12",
+                    json!({"repo":"demo","number":12,"head":"c".repeat(40),
+                    "folded":{"id":"unrelated-wait","place":999}}),
+                )
+                .await
+                .unwrap();
+            ok(&ctx, &controller(revert("restore", &archived["revision"]))).await;
+            assert_eq!(current(&ctx).await, json!({"tasks_in_hand":2}));
+            let log = store::log(ctx.hub.as_ref()).await.unwrap();
+            assert_eq!(
+                log.last().unwrap()["keys"],
+                json!(["tasks_in_hand", "waivers"])
+            );
+        }
+    }
 }
 
 #[tokio::test]

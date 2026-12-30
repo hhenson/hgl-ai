@@ -117,7 +117,10 @@ impl Unit for Rules {
             }
             "evt.forge.pr" if m.env.sender == "forge" => {
                 if m.body["kind"] == "pull-request-synchronized" {
-                    store::apply(h, store::Input::HeadChanged).await.map(|_| ())
+                    match waiver::record_push(h, m).await {
+                        Ok(()) => store::apply(h, store::Input::HeadChanged).await.map(|_| ()),
+                        Err(err) => Err(err),
+                    }
                 } else {
                     Ok(())
                 }
