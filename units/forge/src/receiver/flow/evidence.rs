@@ -177,15 +177,17 @@ async fn events(
     schemas: &mut Contracts,
     land: &Value,
     history_file: &Path,
+    risks: &[Value],
 ) -> Result<()> {
     let members = list(&land["members"]);
     let repo = land["repo"].as_str().context("missing repo")?;
-    let history = if members.iter().any(|m| needs(m, "no-finding")) {
+    let (truncated, history) = if members.iter().any(|m| needs(m, "no-finding")) {
         snapshots(source, bounds, schemas, repo, members, history_file).await?
     } else {
-        BTreeMap::new()
+        (false, BTreeMap::new())
     };
-    for m in members {
+    ensure!(members.len() == risks.len(), "missing member risk");
+    for (m, risk) in members.iter().zip(risks) {
         let pr = &m["pr"];
         for n in list(&m["judged"]["needs"]) {
             let Some(p) = n.get("proof") else { continue };
@@ -206,7 +208,14 @@ async fn events(
             let used = cited(p, bounds)?;
             let places = numbers(&p["places"])?;
             if name == "no-finding" {
-                current(&history, repo, m, &places).with_context(|| format!("PR {pr} {name}"))?
+                current(
+                    &history,
+                    repo,
+                    m,
+                    &places,
+                    truncated.then_some(&risk["read"]["visit"]),
+                )
+                .with_context(|| format!("PR {pr} {name}"))?
             }
             for seq in places {
                 let (subject, data) = source.event_at(seq).await?;
@@ -369,7 +378,7 @@ pub(in crate::receiver) async fn verify(
         "invalid rules_rev {rev}"
     );
     compare(land, &rules, Utc::now().naive_utc())?;
-    events(source, bounds, schemas, land, &tasks.history).await?;
+    events(source, bounds, schemas, land, &tasks.history, risks).await?;
     let mut wanted = BTreeSet::new();
     for (m, risk) in list(&land["members"]).iter().zip(risks) {
         if needs(m, "no-hold") {
@@ -502,18 +511,57 @@ mod tests {
             (4, late),
             (5, pr("opened", 0)),
         ]);
-        current(&history, "hgl-ai", &m, &[2]).unwrap();
+        current(&history, "hgl-ai", &m, &[2], None).unwrap();
         history.insert(6, pr("synchronized", 11));
-        assert!(current(&history, "hgl-ai", &m, &[2]).is_err());
+        assert!(current(&history, "hgl-ai", &m, &[2], None).is_err());
         history.insert(7, pr("closed", 0));
         history.insert(8, pr("read", 0));
         history.insert(9, review.clone());
         history.insert(10, pr("opened", 0));
-        assert!(current(&history, "hgl-ai", &m, &[9]).is_err());
+        assert!(current(&history, "hgl-ai", &m, &[9], None).is_err());
         history.insert(11, review.clone());
-        current(&history, "hgl-ai", &m, &[11]).unwrap();
+        current(&history, "hgl-ai", &m, &[11], None).unwrap();
         history.insert(12, pr("merged", 0));
-        assert!(current(&history, "hgl-ai", &m, &[11]).is_err());
+        assert!(current(&history, "hgl-ai", &m, &[11], None).is_err());
+    }
+
+    #[test]
+    fn truncated_history_requires_the_current_boundary_before_the_snapshot() {
+        let bytes = include_bytes!(
+            "../../../../../contracts/forge/evt.forge.review.v1.examples/ok/threads-resolved.json"
+        );
+        let review = Message::decode(bytes, Place::new(EVENTS, 52)).unwrap();
+        let m = review.to_json()["env"]["about"].clone();
+        let mut push = review.clone();
+        push.env.kind = PR.into();
+        push.body = json!({"kind":"pull-request-synchronized","push":8});
+        let visit = json!({"by":"push","push":8});
+        let mut history = BTreeMap::from([(52, review.clone())]);
+        assert!(current(&history, "hgl-ai", &m, &[52], Some(&visit)).is_err());
+        history.insert(51, push.clone());
+        current(&history, "hgl-ai", &m, &[52], Some(&visit)).unwrap();
+        assert!(
+            current(
+                &history,
+                "hgl-ai",
+                &m,
+                &[52],
+                Some(&json!({"by":"push","push":9}))
+            )
+            .is_err()
+        );
+
+        push.env.about.as_mut().unwrap().head = None;
+        push.body["push"] = json!(9);
+        history.insert(53, push);
+        let mut read = review;
+        read.env.kind = PR.into();
+        read.body = json!({"kind":"pull-request-read"});
+        history.insert(54, read);
+        for required in [None, Some(&visit)] {
+            let err = current(&history, "hgl-ai", &m, &[52], required).unwrap_err();
+            assert!(err.to_string().contains("missing synchronized head"));
+        }
     }
 
     #[test]
@@ -525,19 +573,19 @@ mod tests {
         let mut wire: Value = serde_json::from_slice(data).unwrap();
         let m = wire["env"]["about"].clone();
         let mut events = BTreeMap::from([(1, decode(data, 1, REVIEW, &mut schemas).unwrap())]);
-        current(&events, "hgl-ai", &m, &[1]).unwrap();
+        current(&events, "hgl-ai", &m, &[1], None).unwrap();
         wire["body"]["blocking"] = json!(1);
         events.insert(
             2,
             decode(&serde_json::to_vec(&wire).unwrap(), 2, REVIEW, &mut schemas).unwrap(),
         );
-        assert!(current(&events, "hgl-ai", &m, &[1]).is_err());
-        assert!(current(&events, "hgl-ai", &m, &[2]).is_err());
+        assert!(current(&events, "hgl-ai", &m, &[1], None).is_err());
+        assert!(current(&events, "hgl-ai", &m, &[2], None).is_err());
         wire["env"]["kind"] = json!(PR);
         wire["body"] = json!({"kind":"pull-request-synchronized","push":10});
         let moved =
             Message::decode(&serde_json::to_vec(&wire).unwrap(), Place::new(EVENTS, 2)).unwrap();
         events.insert(2, moved);
-        assert!(current(&events, "hgl-ai", &m, &[1]).is_err());
+        assert!(current(&events, "hgl-ai", &m, &[1], None).is_err());
     }
 }

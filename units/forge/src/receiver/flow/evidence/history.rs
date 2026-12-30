@@ -1,10 +1,11 @@
-//! Index only immutable EVT positions in the receiver's private state.
-//! The index never grants a proof. Re-read every matching position from
-//! the leader, including earlier deliveries needed to identify originals.
+//! Keep immutable EVT positions and delivery identities in private state.
+//! Only retained originals can supply evidence and are read from the leader.
+mod visit;
 use super::*;
 use crate::receiver::facts::Database;
 use futures::{StreamExt, TryStreamExt, stream};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::fmt::Write;
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ struct Position {
 }
 
 const TABLES: &str = "CREATE TABLE IF NOT EXISTS coverage(stream TEXT, subject TEXT, seq INTEGER, PRIMARY KEY(stream,subject));
-CREATE TABLE IF NOT EXISTS events(stream TEXT, subject TEXT, repo TEXT, pr INTEGER, seq INTEGER, PRIMARY KEY(stream,subject,repo,pr,seq))";
+CREATE TABLE IF NOT EXISTS events(stream TEXT, subject TEXT, repo TEXT, pr INTEGER, seq INTEGER, id TEXT, digest TEXT, PRIMARY KEY(stream,subject,repo,pr,seq))";
 
 async fn range(source: &Reader, b: &Bound, mut start: u64, end: u64) -> Result<String> {
     let mut sql = String::new();
@@ -32,12 +33,17 @@ async fn range(source: &Reader, b: &Bound, mut start: u64, end: u64) -> Result<S
             msg.env.kind == subject && msg.env.sender == "forge",
             "invalid Forge event at {seq}"
         );
+        let id = hex::encode(&msg.env.id);
+        let digest = hex::encode(Sha256::digest(serde_json::to_vec(&(
+            msg.env.fixed(),
+            msg.body,
+        ))?));
         let about = msg.env.about.context("missing Forge address")?;
         let repo = hex::encode(about.repo.context("missing Forge repository")?);
         let pr = about.pr.context("missing Forge PR")?;
         writeln!(
             sql,
-            "INSERT OR IGNORE INTO events VALUES('{}','{}','{repo}',{pr},{seq});",
+            "INSERT OR IGNORE INTO events VALUES('{}','{}','{repo}',{pr},{seq},'{id}','{digest}');",
             b.created.to_rfc3339(),
             subject
         )?;
@@ -47,8 +53,9 @@ async fn range(source: &Reader, b: &Bound, mut start: u64, end: u64) -> Result<S
 }
 
 // The subject is one of the two fixed Forge subjects. Publish each complete
-// prefix and its positions in one transaction. Concurrent hooks can extend
-// the same prefix without regressing it. A timeout leaves completed chunks.
+// retained interval in one transaction. Expiry only advances the lower edge.
+// Concurrent hooks can extend the same interval without regressing its end.
+// A timeout leaves completed chunks.
 async fn extend(source: &Reader, b: &Bound, db: &mut Database) -> Result<()> {
     let stream = b.created.to_rfc3339();
     let subject = b.subject.as_str();
@@ -56,8 +63,9 @@ async fn extend(source: &Reader, b: &Bound, db: &mut Database) -> Result<()> {
     let rows: Vec<Position> = db.rows(&format!(
         "SELECT seq FROM coverage WHERE stream='{stream}' AND subject='{subject}';"
     ))?;
-    let mut after = rows.first().map_or(0, |p| p.seq);
-    source.coverage(b, after).await?;
+    let saved = rows.first().map_or(0, |p| p.seq);
+    let first = source.coverage(b, saved).await?;
+    let mut after = saved.max(first - 1);
     while after < b.after {
         let end = b.after.min(after.saturating_add(2048));
         // Disjoint searches avoid a round trip per historical event in series.
@@ -67,7 +75,9 @@ async fn extend(source: &Reader, b: &Bound, db: &mut Database) -> Result<()> {
             .buffer_unordered(64)
             .try_collect()
             .await?;
-        source.coverage(b, after).await?;
+        // A message missed because it aged out while scanning is below
+        // this floor. Never query the index for that lost prefix.
+        let first = source.coverage(b, after).await?;
         db.text(&format!(
             "BEGIN IMMEDIATE;
              {}INSERT INTO coverage VALUES('{stream}','{subject}',{end})
@@ -75,9 +85,15 @@ async fn extend(source: &Reader, b: &Bound, db: &mut Database) -> Result<()> {
              COMMIT;",
             batches.concat()
         ))?;
-        after = end;
+        after = end.max(first - 1);
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct Original {
+    seq: u64,
+    variants: u64,
 }
 
 pub(super) async fn snapshots(
@@ -87,25 +103,40 @@ pub(super) async fn snapshots(
     repo: &str,
     members: &[Value],
     file: &Path,
-) -> Result<BTreeMap<u64, Message>> {
+) -> Result<(bool, BTreeMap<u64, Message>)> {
     let mut db = Database::at(file, TABLES, Duration::from_millis(250))?;
-    let mut events = BTreeMap::new();
-    for b in bounds
+    let pr_bound = bounds
         .iter()
-        .filter(|b| matches!(b.subject.as_str(), PR | REVIEW))
-    {
+        .find(|b| b.subject == PR)
+        .context("missing PR bound")?;
+    let subjects = bounds
+        .iter()
+        .filter(|b| matches!(b.subject.as_str(), PR | REVIEW));
+    for b in subjects.clone() {
         extend(source, b, &mut db).await?;
+    }
+    let first = source.coverage(pr_bound, 0).await?;
+    let mut events = BTreeMap::new();
+    for b in subjects {
         for m in members.iter().filter(|m| needs(m, "no-finding")) {
             let pr = m["pr"].as_u64().context("invalid member PR")?;
-            let positions: Vec<Position> = db.rows(&format!(
-                "SELECT seq FROM events WHERE stream='{}' AND subject='{}'
-                 AND repo='{}' AND pr={pr} AND seq<={} ORDER BY seq;",
+            // Group before filtering by retention. A redelivery of an
+            // expired original cannot become a fresh snapshot or push.
+            let positions: Vec<Original> = db.rows(&format!(
+                "SELECT min(seq) AS seq, count(DISTINCT digest) AS variants
+                 FROM events WHERE stream='{}' AND subject='{}'
+                 AND repo='{}' AND pr={pr} AND seq<={}
+                 GROUP BY id HAVING max(seq)>={first} ORDER BY min(seq);",
                 b.created.to_rfc3339(),
                 b.subject,
                 hex::encode(repo),
                 b.after
             ))?;
-            let mut reads = stream::iter(positions)
+            ensure!(
+                positions.iter().all(|p| p.variants == 1),
+                "conflicting Forge deliveries for PR {pr}"
+            );
+            let mut reads = stream::iter(positions.into_iter().filter(|p| p.seq >= first))
                 .map(|p| async move { (p.seq, source.event_at(p.seq).await) })
                 .buffered(16);
             while let Some((seq, result)) = reads.next().await {
@@ -123,84 +154,82 @@ pub(super) async fn snapshots(
             }
         }
     }
-    let mut ids = BTreeMap::new();
-    let mut originals = BTreeMap::new();
-    for (seq, msg) in events {
-        let value = (msg.env.fixed(), msg.body.clone());
-        if let Some(old) = ids.insert(msg.env.id.clone(), value) {
-            ensure!(
-                old == (msg.env.fixed(), msg.body),
-                "conflicting Forge event at {seq}"
-            );
-        } else {
-            originals.insert(seq, msg);
-        }
-    }
-    Ok(originals)
+    let retained = source.coverage(pr_bound, 0).await?;
+    ensure!(
+        events.keys().next().is_none_or(|seq| *seq >= retained),
+        "Forge evidence expired during scan"
+    );
+    let mut ids = BTreeSet::new();
+    ensure!(
+        events.values().all(|m| ids.insert(&m.env.id)),
+        "conflicting Forge event identities"
+    );
+    Ok((retained > 1, events))
 }
 
-// Match Told::visit in lander. A comparison supplement preserves the
-// snapshot. A new push, even to the same SHA, starts a fresh visit.
+// A truncated history needs a retained boundary matching the independently
+// bound risk read. A head alone cannot distinguish two stays at the same SHA.
 pub(super) fn current(
     events: &BTreeMap<u64, Message>,
     repo: &str,
     m: &Value,
     places: &[u64],
+    required: Option<&Value>,
 ) -> Result<()> {
+    use visit::{Change, Transition, Visit};
     let mut latest = None;
-    let mut head: Option<&str> = None;
-    let mut last = 0;
-    let mut left = BTreeSet::<&str>::new();
-    let mut shut = false;
+    let mut order = Visit::default();
+    let mut anchored = required.is_none();
     for (&seq, msg) in events.iter().filter(|(_, msg)| addressed(msg, repo, m)) {
         let to = msg.env.about.as_ref().and_then(|a| a.head.as_deref());
         if msg.env.kind == REVIEW {
-            if !shut && to == m["head"].as_str() && head.is_none_or(|h| Some(h) == to) {
+            if anchored
+                && !order.closed()
+                && to == m["head"].as_str()
+                && order.head().is_none_or(|h| Some(h) == to)
+            {
                 latest = Some((seq, &msg.body));
             }
             continue;
         }
         let kind = msg.body["kind"].as_str().context("missing PR kind")?;
-        match kind {
-            "pull-request-merged" => bail!("PR already merged"),
-            "pull-request-closed" => {
-                shut = true;
-                latest = None;
-                continue;
-            }
-            "pull-request-opened" if shut => {
-                let to = to.context("missing reopened head")?;
-                shut = false;
-                left.extend(head);
-                left.remove(to);
-                head = Some(to);
-                continue;
-            }
-            _ if shut => continue,
-            _ => {}
-        }
-        let Some(to) = to else { continue };
-        let moves = head != Some(to);
-        let push = if kind == "pull-request-synchronized" {
-            Some(msg.body["push"].as_u64().context("missing push number")?)
-        } else {
-            None
+        let head = to.filter(|h| hgl_ai_kit::hub::is_head(h) && h.bytes().any(|b| b != b'0'));
+        let change = match kind {
+            "pull-request-merged" => Change::Merged,
+            "pull-request-closed" => Change::Closed,
+            "pull-request-opened" => Change::Opened(head.context("missing opening head")?),
+            "pull-request-synchronized" => Change::Pushed(
+                head.context("missing synchronized head")?,
+                msg.body["push"].as_u64().context("missing push number")?,
+            ),
+            _ => match head {
+                Some(h) => Change::Shown(h),
+                None => continue,
+            },
         };
-        if push.is_some_and(|n| n < last || (moves && n == last))
-            || (push.is_none() && moves && left.contains(to))
+        match order.observe(change) {
+            Transition::Merged => bail!("PR already merged"),
+            Transition::Closed | Transition::Start => {
+                latest = None;
+                anchored = required.is_none();
+            }
+            Transition::Ignore => continue,
+            Transition::Supplement => {}
+        }
+        if let Some(visit) = required
+            && order.head() == m["head"].as_str()
+            && !order.closed()
         {
-            continue;
+            anchored |= match kind {
+                "pull-request-opened" => visit["by"] == "opened" && order.push() == 0,
+                "pull-request-synchronized" => {
+                    visit["by"] == "push" && visit["push"] == order.push()
+                }
+                _ => false,
+            };
         }
-        if moves {
-            left.extend(head);
-            left.remove(to);
-            head = Some(to);
-        }
-        if moves || push.is_some_and(|n| n > last) {
-            latest = None
-        }
-        last = push.unwrap_or(last);
     }
+    ensure!(anchored, "missing retained opening or push for this visit");
     let (seq, body) = latest.context("missing review snapshot for this visit")?;
     ensure!(
         places.contains(&seq) && body["blocking"] == 0,

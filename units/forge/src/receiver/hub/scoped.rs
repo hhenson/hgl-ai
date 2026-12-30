@@ -263,14 +263,17 @@ fn event(tasks: &Tasks, bounds: &[Bound], seq: u64, subject: &str, data: &[u8]) 
 }
 
 impl Reader {
-    pub(in crate::receiver) async fn coverage(&self, b: &Bound, after: u64) -> Result<()> {
+    /// Check the bound and stream identity and return the retained floor.
+    /// The floor can advance during a scan as old events expire.
+    pub(in crate::receiver) async fn coverage(&self, b: &Bound, previous: u64) -> Result<u64> {
         let info = self
             .ask(format!("{API_PREFIX}.STREAM.INFO.{EVENTS}"), json!({}))
             .await?;
-        let mut start = b.clone();
-        start.after = after.min(b.after);
-        tail(&info, &[start], after.max(b.after))?;
-        Ok(())
+        tail(&info, std::slice::from_ref(b), previous)?;
+        Ok(info["state"]["first_seq"]
+            .as_u64()
+            .context("missing EVT start")?
+            .max(1))
     }
 
     pub(in crate::receiver) async fn check(

@@ -547,7 +547,7 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
         );
     }
     if let Some(tasks) = &mut stated.tasks {
-        tasks.history = place.state.join("forge-history-v1.sqlite");
+        tasks.history = place.state.join("forge-history-v2.sqlite");
         tasks.destination(&dir, cfg, main, &land)?;
     }
     land.verify_for(main, &dir, cfg, stated.tasks.as_ref())?;

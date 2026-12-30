@@ -864,6 +864,19 @@ async fn flow_checks_default_and_single_omission_gates_under_lock() {
             head: Some(r.head.clone()),
             ..Default::default()
         };
+        if i == 1 {
+            // A fresh receiver on an established hub never saw sequence one.
+            let first = now(hub, "EVT", "evt.forge.pr").await.after + 1;
+            assert!(first > 1);
+            hub.admin()
+                .get_stream("EVT")
+                .await
+                .unwrap()
+                .purge()
+                .sequence(first)
+                .await
+                .unwrap();
+        }
         events
             .publish(
                 Draft::new("evt.forge.pr", json!({"kind":"pull-request-opened"}))
@@ -974,7 +987,28 @@ async fn flow_checks_default_and_single_omission_gates_under_lock() {
                 json!([places[0]]);
             refused(&r, &wrong, "expected latest snapshot");
 
-            // Extend the saved prefix. Even a newer zero supersedes the old citation.
+            // Age out this indexed visit, keeping the gate records. Neither
+            // a same-SHA return nor a new zero can reuse the old citation.
+            let stream = hub.admin().get_stream("EVT").await.unwrap();
+            let old = stream.get_raw_message(review).await.unwrap();
+            stream.purge().sequence(places[0]).await.unwrap();
+            events
+                .publish(
+                    Draft::new(
+                        "evt.forge.pr",
+                        json!({"kind":"pull-request-synchronized","push":19}),
+                    )
+                    .about(about.clone()),
+                )
+                .await
+                .unwrap();
+            let key = format!("doc.forge.risk.{name}.1");
+            let mut risk = events.doc_get(&key).await.unwrap().unwrap();
+            risk.value["read"]["visit"] = json!({"by":"push","push":19});
+            let revision = events
+                .doc_update(&key, risk.value, risk.revision)
+                .await
+                .unwrap();
             let latest = events
                 .publish(
                     Draft::new(
@@ -987,11 +1021,24 @@ async fn flow_checks_default_and_single_omission_gates_under_lock() {
                 .unwrap()
                 .place
                 .seq;
+            // A delayed copy of the expired review must not supersede the
+            // new original. Bypass the publisher's short deduplication window.
+            hub.admin()
+                .publish("evt.forge.review", old.payload)
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+            let through = now(hub, "EVT", "evt.forge.review").await.after;
+            assert!(through > latest);
             for b in body["land"]["evidence"]["hub"].as_array_mut().unwrap() {
                 if b["stream"] == "EVT" {
-                    b["after"] = json!(latest);
+                    b["after"] = json!(through);
+                } else if b["stream"] == "KV_doc_forge" {
+                    b["after"] = json!(revision.0);
                 }
             }
+            body["land"]["members"][0]["judged"]["needs"][1]["proof"]["places"] = json!([latest]);
             refused(&r, &body, "expected latest snapshot");
             body["land"]["members"][0]["judged"]["needs"][2]["proof"]["places"] = json!([latest]);
         }

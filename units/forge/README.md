@@ -967,13 +967,14 @@ remaining need. Only `tested` requires a gate. Waiving that gate requires a
 live waiver for every member, including any whose row omits it. The exact
 tasks, heads, visits, Forge facts and clean merge chain always have to match.
 
-For blocking reviews the receiver keeps an index of PR and review event
-positions in `forge-history-v1.sqlite` in its private state directory.
-It checks stream identity and coverage before advancing the index and
-stores each complete interval atomically. It reads the events for each
-affected PR from the hub again under lock. A cold index can require several
-attempts on a large stream. If retained history no longer covers the next
-unindexed position, the receiver refuses the landing.
+For blocking reviews the receiver indexes event positions, IDs and content
+digests in `forge-history-v2.sqlite` in its private state directory. It
+checks stream identity and coverage before committing each interval and
+rereads retained originals for each affected PR under lock. A cold index
+can require several attempts on a large stream. After retention removes
+the start of the stream, the receiver requires a retained opening or push
+matching the bound risk visit before the snapshot. A redelivery of an
+indexed event cannot replace its expired original.
 
 The final hub read checks the current rules revision. A failed read, a
 changed revision or an expired waiver refuses the push. The adaptor copies
