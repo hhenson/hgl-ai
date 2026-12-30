@@ -68,14 +68,6 @@ pub const APPLICATIONS: &[&str] = &[
 /// One generator for the fleet, wherever the operator stages it.
 pub const SCHEDULER: &str = "scheduler";
 
-/// Services that send no request yet, whatever the contracts let them ask. The console
-/// stays here until the corrections to its sign-in are read again (hgl-ai#3931).
-const ASK_NOTHING: &[&str] = &["console"];
-
-pub fn asks_nothing(unit: &str) -> bool {
-    ASK_NOTHING.contains(&unit)
-}
-
 /// Services with a login of their own, under which no agent runs, and which alone holds
 /// their key (`install console`, hgl-ai#3931). Root keeps the public half. While the hub's
 /// login still holds a whole key, an agent might too, so that key sends no request, whatever
@@ -292,11 +284,8 @@ impl Keys {
         let body = self.body(profile, root, &accounts);
         Ok(format!("server_name: {}\n{body}", generation(&body)))
     }
+    /// The accounts, with request sending disabled for keys of [`APART`] still held here.
     pub fn accounts(&self, layout: &Layout) -> Result<String> {
-        self.accounts_but(layout, ASK_NOTHING)
-    }
-    /// The accounts, where `mute` and a key of [`APART`] that is still here ask nothing.
-    fn accounts_but(&self, layout: &Layout, mute: &[&str]) -> Result<String> {
         let users = self
             .users
             .iter()
@@ -319,15 +308,14 @@ impl Keys {
         // as in the contracts, so such a key too joins a running hub by a reload.
         let mut less = layout.clone();
         for request in &mut less.requests {
-            let asks = |s: &String| !APART.contains(&s.as_str()) && !mute.contains(&s.as_str());
-            request.senders.retain(asks);
+            request.senders.retain(|s| !APART.contains(&s.as_str()));
         }
         let less = render(&less)?;
         let narrow = |line: &str| {
             let (_, id) = line.split_once(MARK)?;
             let own = |l: &&str| l.split_once(MARK).is_some_and(|(_, of)| of == id);
             let held = APART.contains(&id) && self.users.iter().any(|c| c.identity == id);
-            let line = (held || mute.contains(&id)).then(|| less.lines().find(own));
+            let line = held.then(|| less.lines().find(own));
             line.flatten().map(str::to_owned)
         };
         let full = render(layout)?;
@@ -931,7 +919,7 @@ mod tests {
         assert!(remote_agents(&layout, &["../two".into()]).is_err());
     }
 
-    /// hgl-ai#3931: which key of the console may ask, now and once `ASK_NOTHING` lets it.
+    /// hgl-ai#3931: only the console key held under its own login may ask.
     #[test]
     fn the_console_asks_only_once_it_is_let_and_only_with_a_key_of_its_own_login() {
         let layout = contracts().unwrap();
@@ -950,14 +938,44 @@ mod tests {
             users: vec![],
             apart: vec![(id, public)],
         };
-        let asks = |keys: &Keys, mute: &[&str]| {
-            let conf = keys.accounts_but(&layout, mute).unwrap();
-            let line = conf.lines().find(|l| l.ends_with("  # console")).unwrap();
-            line.contains("req.owner.answer")
+        let local = ours.accounts(&layout).unwrap();
+        let separate = theirs.accounts(&layout).unwrap();
+        let contract = layout
+            .render_accounts(&[ours.admin.public_key()], &theirs.apart)
+            .unwrap();
+        let console_line = |conf: &str| {
+            conf.lines()
+                .find(|line| line.ends_with("  # console"))
+                .unwrap()
+                .to_owned()
         };
-        assert!(!asks(&ours, ASK_NOTHING) && !asks(&theirs, ASK_NOTHING));
-        assert!(!asks(&ours, &[]) && asks(&theirs, &[]));
-        let conf = theirs.accounts(&layout).unwrap();
-        assert_eq!(conf, theirs.accounts_but(&layout, &["console"]).unwrap());
+        assert!(console_line(&contract).contains("req.owner.answer"));
+        assert_eq!(console_line(&separate), console_line(&contract));
+        let local_user = crate::conf::parse(&format!("user: {}", console_line(&local))).unwrap();
+        let publish = local_user
+            .get("user")
+            .and_then(|user| user.get("permissions"))
+            .and_then(|permissions| permissions.get("publish"))
+            .and_then(|publish| publish.get("allow"))
+            .unwrap()
+            .items();
+        for request in layout
+            .requests
+            .iter()
+            .filter(|request| request.senders.iter().any(|sender| sender == "console"))
+        {
+            assert!(
+                !publish.iter().any(|allow| {
+                    let allow = allow.as_str().unwrap();
+                    covers(allow, &request.name) || covers(&request.name, allow)
+                }),
+                "hub-held console key can send {}",
+                request.name
+            );
+        }
+        assert_eq!(
+            local.replace(&console_line(&local), &console_line(&separate)),
+            separate
+        );
     }
 }

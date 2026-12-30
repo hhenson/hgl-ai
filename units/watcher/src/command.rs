@@ -8,7 +8,7 @@ use hgl_ai_kit::command::{self, Command, Ctx, Done, Usage, WithValue};
 use serde_json::{Value, json};
 
 use crate::disk::{self, LARGEST};
-use crate::{schema, service};
+use crate::{schema, service, stall};
 
 pub const USAGE: &str = "usage: hgl-ai watcher <serve|check|health|override>";
 
@@ -60,11 +60,11 @@ pub fn grouped_health(cmd: &dyn Command, ctx: &Ctx) -> Result<Done> {
 pub async fn run_check(hub: &dyn Hub) -> Result<Done> {
     let (stalls, picture) = service::check_once(hub).await?;
     let bodies: Vec<Value> = stalls.iter().map(|s| s.body.clone()).collect();
-    if let Some(stall) = stalls
-        .iter()
-        .find(|stall| !schema::accepts("evt.watcher.stall.v2", &stall.body))
-    {
-        return Err(anyhow!("{}: invalid evt.watcher.stall.v2", stall.key));
+    for stall in &stalls {
+        let (id, _) = stall::contract(&stall.body);
+        if !schema::accepts(id, &stall.body) {
+            return Err(anyhow!("{}: invalid {id}", stall.key));
+        }
     }
     let mut text = String::new();
     if stalls.is_empty() {

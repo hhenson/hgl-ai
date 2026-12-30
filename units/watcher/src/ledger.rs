@@ -2,7 +2,7 @@
 //! `crates/gh/src/coord/fleet_health.rs` (`Ledger`, `Fault`, `round`).
 //!
 //! Each active stall is recorded under its incident key. Its event is written to the
-//! `outbox`, whole and under a fixed id, before `evt.watcher.stall.v2` is published, and
+//! `outbox`, whole and under a fixed id, before `evt.watcher.stall` is published, and
 //! leaves it once the hub has it. So a crash or redelivery resends the same event under the
 //! same id, also where the condition has cleared or changed since. What is owed goes out
 //! before anything new is written, and a whole round is written before any of it goes out.
@@ -22,10 +22,9 @@ use serde_json::{Value, json, to_value};
 use crate::checks::FirstSeen;
 use crate::checks::idle::IdleSnapshot;
 use crate::schema;
-use crate::stall::Stall;
+use crate::stall::{Stall, contract};
 
 pub const LEDGER_KEY: &str = "doc.watcher.ledger";
-const STALL: &str = "evt.watcher.stall.v2";
 /// The room for a value in one document. JetStream counts the header of a write too.
 const DOC_ROOM: usize = MAX_DOC_BYTES - 128;
 
@@ -44,6 +43,8 @@ pub struct Ledger {
     pub schedules: BTreeMap<String, String>,
     #[serde(default)]
     pub idle: IdleSnapshot,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub readers: crate::readers::Waits,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,7 +84,7 @@ impl Pending {
 
     fn draft(&self) -> Draft {
         let mut draft = Draft::new("evt.watcher.stall", self.body.clone())
-            .v(2)
+            .v(contract(&self.body).1)
             .id(&self.event_id);
         draft.about.clone_from(&self.about);
         draft
@@ -96,6 +97,7 @@ impl Ledger {
             && self.active.is_empty()
             && self.outbox.is_empty()
             && self.first_seen.is_empty()
+            && self.readers.is_empty()
             && self.schedules.is_empty()
             && self.idle.seats.is_empty()
             && self.idle.checked_at.is_empty()
@@ -276,7 +278,7 @@ pub(crate) async fn open(hub: &dyn Hub) -> Result<(Ledger, Revision), HubError> 
     Ok((ledger, revision))
 }
 
-/// Publish every event of the outbox as `evt.watcher.stall.v2`, and take out what the hub
+/// Publish every event of the outbox, and take out what the hub
 /// has. An error is the first of those that stay owed.
 async fn drain(
     hub: &dyn Hub,
@@ -337,7 +339,7 @@ pub(crate) async fn publish_scoped(
 ) -> Result<usize, HubError> {
     let (valid, invalid): (Vec<&Stall>, Vec<&Stall>) = stalls
         .iter()
-        .partition(|stall| schema::accepts(STALL, &stall.body));
+        .partition(|stall| schema::accepts(contract(&stall.body).0, &stall.body));
     let refused: BTreeSet<&str> = invalid.iter().map(|stall| stall.key.as_str()).collect();
     let mut published = drain(hub, ledger, &mut revision, now).await?;
     let changed =
@@ -347,7 +349,7 @@ pub(crate) async fn publish_scoped(
     }
     published += drain(hub, ledger, &mut revision, now).await?;
     match refused.first() {
-        Some(key) => Err(HubError::Invalid(format!("{key}: invalid {STALL}"))),
+        Some(key) => Err(HubError::Invalid(format!("{key}: invalid watcher stall body"))),
         None => Ok(published),
     }
 }

@@ -2220,6 +2220,27 @@ impl Hub for NatsHub {
         Ok(event_step(subject, &raw.payload, place))
     }
 
+    async fn reader_state(
+        &self,
+        identity: &str,
+        durable: &str,
+        stream: &str,
+    ) -> Result<Option<crate::ReaderState>> {
+        super::check_reader(identity, durable, stream)?;
+        let name = consumer_name(identity, durable);
+        let Some(info) = self.conn.consumer_info(stream, &name).await? else {
+            return Ok(None);
+        };
+        let created = hub_time(info.created).ok_or_else(|| {
+            HubError::Invalid(format!("invalid creation time of {stream}/{name}"))
+        })?;
+        Ok(Some(crate::ReaderState {
+            created,
+            settled: info.ack_floor.stream_sequence,
+            waiting: info.num_pending + info.num_ack_pending as u64,
+        }))
+    }
+
     /// Settled only at or below the consumer's acknowledgement floor: JetStream says no
     /// more of one message, so one settled above it reads as not settled yet.
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {

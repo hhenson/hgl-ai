@@ -38,8 +38,8 @@ pub use clock::{Clock, ScriptedClock, Time, UtcClock};
 pub use glob::glob;
 pub use hub::{
     About, Answer, Deliveries, Delivery, Doc, Draft, Envelope, EnvelopeSeat, EventStep, Held,
-    HeldDocs, Hub, HubError, Malformed, Message, NoteInbox, Place, Revision, Revisions, Seat,
-    SeatKind, SendReceipt, StreamState, key_token, read_key_token,
+    HeldDocs, Hub, HubError, Malformed, Message, NoteInbox, Place, ReaderState, Revision,
+    Revisions, Seat, SeatKind, SendReceipt, StreamState, key_token, read_key_token,
 };
 pub use lease::{
     Lease, LeaseError, LockRecord, fenced_write, lock_acquire, lock_get, lock_take_over,

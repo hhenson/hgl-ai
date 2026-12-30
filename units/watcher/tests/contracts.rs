@@ -13,8 +13,9 @@ use serde_json::{Value, json};
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 7] = [
+const UNITS: [&str; 8] = [
     "common",
+    "deploy",
     "watcher",
     "scheduler",
     "rules",

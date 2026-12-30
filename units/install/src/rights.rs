@@ -652,13 +652,11 @@ impl Record {
                         access.push(row);
                     }
                 }
-                let mute = crate::hub::asks_nothing(unit);
                 for name in stated.asks {
                     let has = had.is_some_and(|had| reaches(&had.asks, &name));
                     let gives = has || ordinary_ask(&name);
-                    // The hub's file has such a row, and no key may use it.
-                    if !gives || mute {
-                        leave(unit, format!("sending {name}"), !mute);
+                    if !gives {
+                        leave(unit, format!("sending {name}"), true);
                     }
                     if gives || person {
                         asks.insert(name);

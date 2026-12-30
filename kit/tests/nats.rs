@@ -59,6 +59,8 @@ struct Nats {
 impl Nats {
     async fn start() -> Self {
         let mut units: Vec<String> = [
+            "state",
+            "watcher",
             "stamp",
             "once",
             "order",
@@ -101,6 +103,8 @@ impl Nats {
         units.push(unit("due", &ask("req.due.x", "asker3")));
         units.push(unit("aside", &ask("req.aside.override", "asker")));
         let mut ids: Vec<&str> = vec![
+            "state",
+            "watcher",
             "stamp",
             "once",
             "order",
@@ -198,6 +202,24 @@ impl Fixture for Nats {
     }
 }
 
+#[tokio::test]
+async fn observes_reader_cursors_on_nats() {
+    hub_suite::observes_reader_cursors(&Nats::start().await).await;
+}
+
+#[tokio::test]
+async fn observes_state_on_nats() {
+    let f = Nats::start().await;
+    let events = f.hub.admin().get_stream("EVT").await.unwrap();
+    hub_suite::observes_a_reader(&f, async || {
+        events.delete_consumer("state~state").await.unwrap();
+    })
+    .await;
+    let watcher = f.connect("watcher").await;
+    f.hub.admin().delete_stream("EVT").await.unwrap();
+    assert!(watcher.reader_state("state", "state", "EVT").await.is_err());
+}
+
 /// The suite that the hub in memory passes, on NATS.
 #[tokio::test]
 async fn the_hub_suite() {
@@ -250,6 +272,17 @@ async fn a_bounded_read_makes_no_consumer() {
     let before = state().await;
     // An identity with no rows of its own.
     let other = f.connect("stranger").await;
+    let reader = other
+        .reader_state("order", "c", "EVT")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((reader.settled, reader.waiting), (0, 1));
+    assert_eq!(
+        other.reader_state("order", "absent", "EVT").await.unwrap(),
+        None
+    );
+    assert_eq!(state().await, before);
     let through = other.events_tail().await.unwrap();
     assert_eq!(through, sent.place);
     let start = Place::new("EVT", 0);

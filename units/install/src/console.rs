@@ -125,7 +125,7 @@ fn settings(home: &Path, given: &Files) -> Result<toml::Table> {
         Ok(path.to_str().context("a path is not UTF-8")?.into())
     };
     let mut table = given.settings.clone();
-    // Its key is the one that may ask, once it is let (`hub::ASK_NOTHING`).
+    // Its key may send the requests named for the console in the contracts.
     let users = table.get("sign_in").and_then(|s| s.get("users"));
     let email = |user: &toml::Value| Some(user.get("email")?.as_str()?.to_owned());
     ensure!(

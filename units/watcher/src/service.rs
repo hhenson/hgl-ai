@@ -1,5 +1,5 @@
 //! The watcher service: reads `doc.rules.v2`, `doc.scheduler.heartbeat.v1`, and
-//! `doc.state.*` on each tick and publishes `evt.watcher.stall.v2` via its durable ledger.
+//! `doc.state.*` on each tick and publishes `evt.watcher.stall` via its durable ledger.
 //! Between ticks it keeps only the deadline of [`crate::heartbeat`].
 
 use std::sync::Arc;
@@ -17,6 +17,7 @@ use crate::disk::{self, HostTree};
 use crate::fleet_health::{self, HealthLimits};
 use crate::heartbeat::{self, Deadline, HEARTBEAT_KEY};
 use crate::ledger::{self, Ledger};
+use crate::readers::{self, Observations};
 use crate::rules::{RULES_KEY, Rules};
 use crate::schema;
 use crate::stall::Stall;
@@ -39,6 +40,7 @@ pub struct Picture {
     pub seats: Vec<Value>,
     pub tasks: Vec<Value>,
     pub prs: Vec<Value>,
+    pub readers: Observations,
     pub forge_unit: Option<Value>,
 }
 
@@ -62,7 +64,13 @@ pub async fn read_picture(hub: &dyn Hub) -> Result<Picture, HubError> {
     let tasks = read_prefixed(hub, TASK_PREFIX, "doc.state.task.v1").await?;
     let prs = read_prefixed(hub, PR_PREFIX, "doc.state.pr.v1").await?;
     let forge_unit = ledger::read_unit_doc(hub, "forge").await?;
+    let readers = if rules.limits().reader_stopped.is_some() {
+        readers::read(hub).await?
+    } else {
+        Observations::new()
+    };
     Ok(Picture {
+        readers,
         rules,
         heartbeat,
         hosts,
@@ -73,7 +81,7 @@ pub async fn read_picture(hub: &dyn Hub) -> Result<Picture, HubError> {
     })
 }
 
-async fn read_prefixed(
+pub(crate) async fn read_prefixed(
     hub: &dyn Hub,
     prefix: &str,
     contract_id: &str,
@@ -93,8 +101,7 @@ async fn read_prefixed(
     Ok(docs)
 }
 
-/// Evaluate all watcher checks on `picture` at `now`, updating `ledger.first_seen` and
-/// `ledger.idle` in place.
+/// Evaluate all watcher checks on `picture` at `now`, updating the ledger observations.
 pub fn evaluate_picture(picture: &Picture, ledger: &mut Ledger, now: DateTime<Utc>) -> Vec<Stall> {
     let limits = picture.rules.limits();
     let health_limits = HealthLimits::from(&limits);
@@ -173,6 +180,12 @@ pub fn evaluate_picture(picture: &Picture, ledger: &mut Ledger, now: DateTime<Ut
         &limits,
         now,
     ));
+    stalls.extend(readers::evaluate(
+        &picture.readers,
+        &mut ledger.readers,
+        limits.reader_stopped,
+        now,
+    ));
     stalls
 }
 
@@ -204,6 +217,8 @@ pub async fn read_doc(hub: Arc<dyn Hub>, name: String) -> Result<(), String> {
         "doc.state.seat.v2"
     } else if name.starts_with(HOST_PREFIX) {
         "doc.state.host.v1"
+    } else if name.starts_with(readers::DEPLOY_PREFIX) {
+        "doc.deploy.host.v1"
     } else if name.starts_with("doc.state.unit.") {
         "doc.state.unit.v1"
     } else {
@@ -250,9 +265,14 @@ impl Watcher {
             return Ok(());
         }
         let picture = read_picture(hub).await?;
-        let before_meta = (ledger.first_seen.clone(), ledger.idle.clone());
+        let before_meta = (
+            ledger.first_seen.clone(),
+            ledger.idle.clone(),
+            ledger.readers.clone(),
+        );
         let stalls = evaluate_picture(&picture, &mut ledger, now);
-        let state_changed = ledger.first_seen != before_meta.0 || ledger.idle != before_meta.1;
+        let state_changed = ledger.first_seen != before_meta.0 || ledger.idle != before_meta.1
+            || ledger.readers != before_meta.2;
         let force_save = meta_changed || state_changed;
         let _ =
             ledger::publish_stalls(hub, &mut ledger, revision, &stalls, now, force_save).await?;

@@ -1,13 +1,13 @@
 # Watcher
 
 The v3 watcher unit (`hgl-ai#2399`, card **watcher** in `design/v3/3-contracts.md`): looks
-for what is stuck and publishes `evt.watcher.stall.v2`. It never acts on a stall and keeps
+for what is stuck and publishes `evt.watcher.stall`. It never acts on a stall and keeps
 no limit in its code.
 
-- **Provides:** `evt.watcher.stall.v2`.
+- **Provides:** `evt.watcher.stall.v2` and `evt.watcher.stall.v4`.
 - **Consumes:** `evt.scheduler.tick.v1`, `doc.scheduler.heartbeat.v1`, `doc.rules.v2`,
   `doc.state.task.v1`, `doc.state.pr.v1`, `doc.state.seat.v2`, `doc.state.host.v1`,
-  `doc.state.unit.v1`.
+  `doc.state.unit.v1`, `doc.deploy.host.v1`.
 - **Commands:** `hgl-ai watcher serve`, `hgl-ai watcher check [--json]`,
   `hgl-ai watcher health`, `hgl-ai watcher override <skip|unskip> ...`.
 
@@ -25,6 +25,18 @@ another unit is needed. A fresh heartbeat clears the incident at once. Where the
 heartbeat, the limit counts from when the watcher first missed it, also for a tick and for
 `watcher check`.
 This is a time-out inside a part and no timed job (hgl-ai#999, Q3, option a).
+
+## Stopped event readers
+
+Set `stall_limits.reader_stopped` in `doc.rules.v2` to enable the check. Deploy State
+and Notifier with v4 support before enabling it. If owner notifications are needed,
+the Notifier urgent rules must match the stall.
+
+Watcher checks the standard EVT durables of units listed as installed in
+`doc.deploy.host.*`. A backlog starts aging on the first watch scan that sees it.
+Advancing the acknowledgement floor, draining the backlog, or recreating the durable
+ends that wait. A stall reports the service, the current count of unsettled events,
+and when the wait was first observed.
 
 ## The ledger
 
@@ -92,7 +104,7 @@ both `seat` and `parts` and gate `ids` reopening), `restart_hold`, `reboot_pendi
 ### Not carried
 
 - Sending notes to seats or owner `Status` posts directly (watcher publishes
-  `evt.watcher.stall.v2` only; coordinator and notifier act on it).
+  `evt.watcher.stall` only; coordinator and notifier act on it).
 - `sweep` (`crates/gh/src/power/reoffer.rs`), nightly/gate-speed tick serving, host
   directory walks (`largest`/`over_budget` read `doc.state.host.trees`), and Forge/Bus
   live tests that exercise v2's `Bus`, `Forge`, `Gh`, `LandLock`, or controller note

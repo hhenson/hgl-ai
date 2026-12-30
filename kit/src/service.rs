@@ -2592,6 +2592,15 @@ impl Hub for Fence {
         self.hub.event_next(filters, after, through).await
     }
 
+    async fn reader_state(
+        &self,
+        identity: &str,
+        durable: &str,
+        stream: &str,
+    ) -> Result<Option<crate::ReaderState>> {
+        self.hub.reader_state(identity, durable, stream).await
+    }
+
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.hub.settled(identity, durable, place).await
     }

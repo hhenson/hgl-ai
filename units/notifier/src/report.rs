@@ -267,7 +267,7 @@ async fn window(hub: &dyn Hub, prior: &Report, tail: &Place) -> hub::Result<Wind
         at = place.clone();
         if let EventStep::Event(m) = step {
             // An event can be stored twice under its id.
-            let known = contract(&m.env.kind)
+            let known = contract(&m.env.kind, m.env.v)
                 .is_some_and(|(id, v)| m.env.v == v && schema::accepts(&id, &m.body));
             if known && seen.insert(m.env.id.clone()) {
                 window.take(&m);
