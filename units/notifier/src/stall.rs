@@ -143,6 +143,8 @@ pub struct ActiveStall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_seq: Option<u64>,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reader_wait: Option<ReaderWait>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, String>,
     #[serde(default = "default_true")]
@@ -203,6 +205,7 @@ pub enum Decision {
 /// Parameters for committing a handled `evt.watcher.stall` into `doc.notifier.stalls`.
 pub struct RecordInput<'a> {
     pub msg: &'a Message,
+    pub key: &'a str,
     pub urgent: bool,
     pub pushed: bool,
     pub repeat: bool,
@@ -211,6 +214,35 @@ pub struct RecordInput<'a> {
     pub rules: &'a Value,
     pub rows: &'a [Row],
     pub tuning: &'a Tuning,
+}
+
+/// A reader observation can omit either optional identifier. Keep the most specific
+/// identity separately so learning a reader never changes a queued reminder's key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ReaderWait {
+    service: String,
+    since: String,
+    stream: Option<String>,
+    reader: Option<String>,
+}
+
+impl ReaderWait {
+    fn of(body: &Value) -> Option<Self> {
+        (body["kind"] == "reader_stopped").then(|| Self {
+            service: canonical_token(text(body, "service")),
+            since: text(body, "since").to_owned(),
+            stream: body["stream"].as_str().map(canonical_token),
+            reader: body["reader"].as_str().map(canonical_token),
+        })
+    }
+
+    fn compatible(&self, other: &Self) -> bool {
+        let agrees = |a: &Option<String>, b: &Option<String>| a.is_none() || b.is_none() || a == b;
+        self.service == other.service
+            && self.since == other.since
+            && agrees(&self.stream, &other.stream)
+            && agrees(&self.reader, &other.reader)
+    }
 }
 
 fn bytes(v: &impl Serialize) -> usize {
@@ -230,6 +262,41 @@ fn add_wait(at: Time, wait: chrono::Duration) -> Time {
 }
 
 impl Ledger {
+    fn observation_key(&self, msg: &Message) -> String {
+        let base = key(&msg.body);
+        let Some(wait) = ReaderWait::of(&msg.body) else {
+            return base;
+        };
+        let known = || {
+            self.active.iter().filter_map(|(key, entry)| {
+                entry.reader_wait.as_ref().map(|identity| (key, identity))
+            })
+        };
+        if let Some((key, _)) = known().find(|(_, identity)| **identity == wait) {
+            return key.clone();
+        }
+        // A partial observation can identify one known wait. A more specific observation
+        // can refine a partial wait only if that partial wait has no other possible owner.
+        let mut matches = known().filter(|(_, identity)| wait.compatible(identity));
+        if let Some((key, identity)) = matches.next()
+            && matches.next().is_none()
+            && !known().any(|(other_key, other)| {
+                other_key != key && identity.compatible(other) && !wait.compatible(other)
+            })
+        {
+            return key.clone();
+        }
+        if self
+            .active
+            .get(&base)
+            .is_some_and(|entry| entry.reader_wait.is_some())
+        {
+            // This key began as a partial identity and now belongs to a specific wait.
+            return short(format!("{base}:{}", msg.env.id));
+        }
+        base
+    }
+
     /// Whether `key` is specifically recorded as evicted under size pressure rather than
     /// cleared or resolved. Never falls back to the lifetime `dropped` counter.
     pub fn was_evicted(&self, key: &str) -> bool {
@@ -339,30 +406,31 @@ pub(crate) async fn decide(
     msg: &Message,
     urgent: bool,
     at: Time,
-) -> hub::Result<Decision> {
+) -> hub::Result<(Decision, String)> {
     let (ledger, _) = load(hub).await?;
+    let k = ledger.observation_key(msg);
     if ledger.seen_events.contains(&msg.env.id) {
-        return Ok(Decision::Duplicate);
+        return Ok((Decision::Duplicate, k));
     }
     if !urgent {
-        return Ok(Decision::Suppress);
+        return Ok((Decision::Suppress, k));
     }
-    let k = key(&msg.body);
-    match ledger.active.get(&k) {
-        None => Ok(Decision::Push {
+    let decision = match ledger.active.get(&k) {
+        None => Decision::Push {
             repeat: false,
             state_backed: false,
-        }),
-        Some(entry) if has_new_gate_id(&msg.body, &entry.named_ids) => Ok(Decision::Push {
+        },
+        Some(entry) if has_new_gate_id(&msg.body, &entry.named_ids) => Decision::Push {
             repeat: false,
             state_backed: entry.state_backed,
-        }),
-        Some(entry) if at >= entry.next_push => Ok(Decision::Push {
+        },
+        Some(entry) if at >= entry.next_push => Decision::Push {
             repeat: true,
             state_backed: entry.state_backed,
-        }),
-        Some(_) => Ok(Decision::Suppress),
-    }
+        },
+        Some(_) => Decision::Suppress,
+    };
+    Ok((decision, k))
 }
 
 /// Bounded rule-matching projection extracted from an `evt.watcher.stall` body.
@@ -458,7 +526,8 @@ pub fn summary_for(msg: &Message, title_chars: usize) -> String {
 /// Record a handled `evt.watcher.stall` in `doc.notifier.stalls`.
 pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     let msg = input.msg;
-    let k = key(&msg.body);
+    let k = input.key;
+    let reader_wait = ReaderWait::of(&msg.body);
     let target = state_target(&msg.body);
     let state_backed = match target.doc_key() {
         Some(doc_key) => hub.doc_get(doc_key).await?.is_some(),
@@ -477,18 +546,23 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     let rule_every = rule_every_secs(input.rules, &kind);
     let ids = gate_ids(&msg.body);
     let base = input.hold.map_or(input.at, |h| h.until.max(input.at));
-    change(hub, Some(&k), |ledger| {
+    change(hub, Some(k), |ledger| {
         if ledger.seen_events.contains(&msg.env.id) {
             return false;
         }
         push_capped(&mut ledger.seen_events, msg.env.id.clone(), KEPT);
-        ledger.evicted.retain(|x| x != &k);
+        ledger.evicted.retain(|x| x != k);
         if !input.urgent {
-            ledger.active.remove(&k);
+            ledger.active.remove(k);
             return true;
         }
-        match ledger.active.get_mut(&k) {
+        match ledger.active.get_mut(k) {
             Some(entry) => {
+                if let Some(observed) = &reader_wait {
+                    let identity = entry.reader_wait.get_or_insert_with(|| observed.clone());
+                    identity.stream = identity.stream.take().or_else(|| observed.stream.clone());
+                    identity.reader = identity.reader.take().or_else(|| observed.reader.clone());
+                }
                 let new_work =
                     !ids.is_empty() && ids.iter().any(|id| !entry.named_ids.contains(id));
                 for id in &ids {
@@ -530,11 +604,12 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                 let count = u32::from(input.pushed).max(1);
                 let wait = input.tuning.stall_backoff(count, rule_every);
                 ledger.active.insert(
-                    k.clone(),
+                    k.to_owned(),
                     ActiveStall {
                         event_id: msg.env.id.clone(),
                         event_seq: Some(msg.place.seq),
                         kind: kind.clone(),
+                        reader_wait: reader_wait.clone(),
                         fields: snap.fields.clone(),
                         fields_complete: snap.complete,
                         rows_ref: rows_ref.clone(),
@@ -1915,6 +1990,7 @@ mod tests {
                     event_id: format!("e-{n}"),
                     event_seq: Some(n as u64 + 1),
                     kind: "disk".into(),
+                    reader_wait: None,
                     fields: BTreeMap::from([
                         ("kind".into(), "disk".into()),
                         ("level".into(), "critical".into()),

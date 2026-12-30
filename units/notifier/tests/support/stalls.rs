@@ -133,43 +133,49 @@ impl Fleet {
 
 #[tokio::test]
 async fn reader_stopped_examples_name_the_wait_and_group_replays() {
-    for name in ["reader-stopped", "reader-stopped-minimal"] {
+    let example = |name| {
         let path = format!("watcher/evt.watcher.stall.v4.examples/ok/{name}.json");
-        let mut event: Value = serde_json::from_str(&CONTRACTS[&path]).unwrap();
+        serde_json::from_str::<Value>(&CONTRACTS[&path]).unwrap()
+    };
+    let full = example("reader-stopped");
+    let minimal = example("reader-stopped-minimal");
+    let mut other = full.clone();
+    other["body"]["reader"] = json!("state~other");
+    let mut later = full.clone();
+    later["body"]["since"] = json!("20261228T222300Z");
+    for (first, second) in [(&full, &minimal), (&minimal, &full)] {
         let fleet = Fleet::new(&[]).await;
         let mut up = fleet.start().await;
-        let original = stall::key(&event["body"]);
-
-        for (field, value) in [
-            ("reader", json!("state~other")),
-            ("since", json!("20261228T222300Z")),
+        for (id, fixture, waiting, expected_count) in [
+            ("reader-wait", first, 12, Some(1)),
+            ("reader-wait-replay", second, 13, None),
+            ("other-reader", &other, 12, Some(2)),
+            ("later-wait", &later, 12, Some(3)),
+            ("ambiguous-replay", &minimal, 12, Some(4)),
+            ("full-replay", &full, 13, None),
+            ("other-replay", &other, 13, None),
         ] {
-            let mut other = event["body"].clone();
-            other[field] = value;
-            assert_ne!(stall::key(&other), original);
-        }
-
-        for (id, waiting, makes_item) in
-            [("reader-wait", 12, true), ("reader-wait-replay", 13, false)]
-        {
+            let mut event = fixture.clone();
             event["env"]["id"] = json!(id);
             event["body"]["waiting"] = json!(waiting);
-            assert_eq!(stall::key(&event["body"]), original);
             let place = fleet.inject_stall(&event);
             let status = up
                 .running
                 .wait(|s| s.handled.iter().any(|(at, ..)| *at == place))
                 .await;
             let (_, _, outcome) = status.handled.iter().find(|(at, ..)| *at == place).unwrap();
-            assert_eq!(*outcome, Handled::Done, "{name}");
+            assert_eq!(*outcome, Handled::Done, "{id}");
             let item = fleet.item(id).await;
-            if makes_item {
+            if let Some(count) = expected_count {
+                let since = event["body"]["since"].as_str().unwrap();
+                let title = format!("stall: State reader stopped (12 waiting) since {since}");
+                assert_eq!(item.unwrap()["title"].as_str(), Some(title.as_str()));
                 assert_eq!(
-                    item.unwrap()["title"],
-                    "stall: State reader stopped (12 waiting) since 20261228T222200Z"
+                    stall::load(&fleet.notifier()).await.unwrap().0.active.len(),
+                    count
                 );
             } else {
-                assert!(item.is_none(), "{name}");
+                assert!(item.is_none(), "{id}");
             }
         }
         up.stop().await;
