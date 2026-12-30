@@ -1,6 +1,6 @@
 //! Order observations of one pull request, in original delivery order.
-//! Follows lander's Told::visit. Keep ordering independent of the evidence
-//! so it can move to the kit in a separate one-area change.
+//! Follows the lander's Told::visit. hgl-ai#7037 tracks moving these
+//! transitions into the kit while each reader keeps its own evidence checks.
 use std::collections::BTreeSet;
 
 pub enum Change<'a> {
