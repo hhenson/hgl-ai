@@ -1,6 +1,7 @@
 //! Reading a lock file for rule 3 of `units/README.md` (a lock file of the kit or of a
 //! unit takes its third-party packages only at the versions that the root `Cargo.lock`
-//! names, from the same source) and for the lag of versions between locks.
+//! names, from the same source) and for the lag of versions between locks. The root lock is
+//! v2's: once it is gone a lock takes any registry's package, and the lag alone is left.
 //!
 //! Moved from v2: `sourced` and `lock_errors` of `crates/ci/src/v3.rs` (hgl-ai#2382), and
 //! the head of `cargo_gaps` in `crates/seatbelt/src/deps.rs` that they were copied from:
@@ -77,6 +78,33 @@ pub fn lock_errors(lock: &str, text: &str, known: &BTreeSet<Package>) -> Vec<Fin
     }
 }
 
+/// The packages of `text` where the tree has no root lock, and as findings on `lock` those
+/// that are from no registry: a Git source was in no lock before, and is a decision. Cargo
+/// writes a registry as `registry+`, or as `sparse+` where its index is read over HTTP.
+pub fn from_registry(lock: &str, text: &str) -> (BTreeSet<Package>, Vec<Finding>) {
+    match sourced(text) {
+        Err(error) => (
+            BTreeSet::new(),
+            vec![Finding::new("lock-source", lock, error)],
+        ),
+        Ok(found) => {
+            let errors = found
+                .iter()
+                .filter(|(_, _, source)| {
+                    !["registry+", "sparse+"]
+                        .iter()
+                        .any(|kind| source.starts_with(kind))
+                })
+                .map(|(name, version, source)| {
+                    let message = format!("{name} {version} ({source}) is from no registry");
+                    Finding::new("lock-source", lock, message)
+                })
+                .collect();
+            (found, errors)
+        }
+    }
+}
+
 /// Cargo's compatible range: a major version, a minor below 1, a patch below 0.1.
 fn range(version: &semver::Version) -> (u64, u64, u64) {
     match (version.major, version.minor, version.patch) {
@@ -88,8 +116,8 @@ fn range(version: &semver::Version) -> (u64, u64, u64) {
 
 /// The packages of the locks `(path, text)` whose version lags: the same package, from
 /// the same source and in the same compatible range, at a higher version in another lock.
-/// Only the root lock's packages count (`known`): one that it does not have is
-/// `lock_errors`'s, as is a lock that does not parse.
+/// Only the packages of `known` count, the root lock's or, without one, those of every lock
+/// here: another one is `lock_errors`'s, as is a lock that does not parse.
 pub fn lagging(locks: &[(String, String)], known: &BTreeSet<Package>) -> Vec<Finding> {
     type Core = (u64, u64, u64);
     type Key = (String, String, Core);

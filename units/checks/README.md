@@ -21,8 +21,8 @@ exit 2, and with `--request` the option is refused, as `--root` and `--base` are
 | --- | --- |
 | `change` | `one-area`, `unit-name`, `test-sleeps`, `test-time`, `release-workflow` (removal from the base) |
 | `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-in-use` |
-| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow` |
-| `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
+| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow`, `script` |
+| `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` and the repository's list in `ci/v3-literals.tsv` |
 | `layers` | `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`, `layer-cap`, `layer-near-cap` |
 | `skills` | `skill-head`, `skill-size`, `skill-links`, `skill-commands`, `skill-plain`, `skill-keeper`, `skill-mirror` |
 | `health` | `git`, `one-area`, `schemas` (`health.v1` diagnostics; `--json` or plain text) |
@@ -114,6 +114,23 @@ is on the last line or, after `set -e`, alone on an earlier one. Neither the ste
 sets `env`, which can turn a lint off. Put anything else in a step of its own. `unit-toml`
 refuses such a unit with no platform.
 
+`lock-source` holds a lock file to the root `Cargo.lock` while git tracks one, which is
+v2's. Without it a lock takes any registry's package, a Git source is a finding, and
+`lock-lag` compares the locks of the kit and the units with each other.
+
+`script` refuses a Python, Ruby or Perl file outside `scratch-prototypes/`, a link to that
+directory, and its name in what the farm runs: `.github/`, `.forgejo/`, `.cargo/`, `ci/`,
+`golive/`, `packaging/`, `tooling/` and each `.sh`. There a link to a directory is refused too,
+and a link to a file is judged by that file's text. Links are followed inside the tree alone.
+
+`literals` reads the three v3 directories, where no literal is kept, and what v3 keeps beside
+them: the root's files, `.github/`, `ci/`, `design/`, `docs/`, `golive/`,
+`integration/`, `packaging/` and `tooling/`. What a file there keeps is a row of
+`ci/v3-literals.tsv`: the path, the literal and the reason. A row that nothing needs is
+advisory, one for a file that is not read is refused, and a list that git does not track
+counts for nothing. Test and example files are not read, but a `test-*` or `test_*` file in
+`ci/` is. In `.github/CODEOWNERS` each `@login` is an owner.
+
 `literals` takes the names of repositories in `units/release/release.toml`, the release list,
 and in no other file (hgl-ai#4348). Every other literal there is a finding.
 
@@ -122,9 +139,10 @@ schema can have known that field. That stays open, and the `oneOf` is `stricter`
 is a link under `contracts/`, or where a file without the schema suffix that a schema refers
 to gains a reference that leads to the changed schema.
 
-`one-area.tsv` lists paths that may change together across areas. A change under
-`recipes/` may include its pin tests and builder recipe examples. The `contracts`
-command still checks example compatibility. A change to `kit/Cargo.toml` or
+`one-area.tsv` lists paths that may change together across areas. The table is empty.
+Each tab-separated row requires a change to its first entry and permits only paths
+in that row. A trailing slash names a directory and all its contents.
+A change to `kit/Cargo.toml` or
 `kit/Cargo.lock` may refresh the locks of the units and of the tests in `integration/`: each
 is a regular file before and after, and
 nothing else changes. No other change crosses areas, also not one that adds this unit's

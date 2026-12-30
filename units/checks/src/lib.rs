@@ -25,6 +25,7 @@ pub mod recipe;
 mod release_workflow;
 pub mod rust_source;
 pub mod schema;
+mod scripts;
 pub mod skills;
 pub mod source;
 mod test_code;
@@ -305,7 +306,7 @@ mod tests {
     fn health_evaluate_validates_ok_and_failure_shapes_against_schema() {
         let ok_checks = health::evaluate(
             Ok("git version 2.47.0".into()),
-            Ok(1),
+            health::parse_one_area(""),
             Ok("6 schemas, 27 protocol literals".into()),
         );
         let ok_done = health::render(&Checks, &ok_checks).unwrap();
@@ -313,7 +314,7 @@ mod tests {
         let expected_text = format!(
             "checks {}\n\
              ok   git: git version 2.47.0\n\
-             ok   one-area: 1 exception row(s)\n\
+             ok   one-area: 0 exception row(s)\n\
              ok   schemas: 6 schemas, 27 protocol literals",
             env!("CARGO_PKG_VERSION")
         );
@@ -338,12 +339,12 @@ mod tests {
 
     #[test]
     fn health_parsers_reject_invalid_embedded_tables() {
-        let valid = "# comment\n\nrecipes/\tcrates/build/tests/recipes.rs\n";
+        let valid = "# comment\n\nassets/\tunits/demo/tests/assets.rs\n";
         assert_eq!(health::parse_one_area(valid), Ok(1));
         for bad in [
             "only-one-column\n",
-            "recipes/\t\n",
-            "recipes/\t padded.rs\n",
+            "assets/\t\n",
+            "assets/\t padded.rs\n",
             "../escape\ta.rs\n",
             "/abs/path\ta.rs\n",
             "/\ta.rs\n",

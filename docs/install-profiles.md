@@ -22,7 +22,7 @@ Without the variable, the version line stays unchanged and the field is absent.
 
 ## Service identities
 
-Copy [the install profile](../crates/config/examples/install.toml) to
+Copy the install profile (`crates/config/examples/install.toml`, gone with v2) to
 `/etc/hgl-ai/install.toml` to set this host's launchd namespace, service
 accounts, and local Git authors. Keep it root-owned and readable by the
 service accounts, with the file and its parent directories writable only
@@ -570,10 +570,10 @@ refuse the field, so upgrade before adding it and remove it before a rollback.
 Missing or ambiguous bindings block shared verification. Restricted intake
 and existing reviewer keys retain their own checks.
 
-For hgl-ai on Forgejo use the [landing gate](../examples/forge-landing.toml)
+For hgl-ai on Forgejo use the landing gate (`examples/forge-landing.toml`, gone with v2)
 in all three configurations. Keep the train and coordinator landing off.
 Follow the [lander service handover](#lander-service) for Land asks.
-The [recipe](../recipes/hgl-ai.toml) supplies this FORGE-5 coverage.
+The recipe (`recipes/hgl-ai.toml`, gone with v2) supplies this FORGE-5 coverage.
 
 | Required check | Builder verdicts | Recipe steps |
 | --- | --- | --- |
@@ -1902,7 +1902,7 @@ Supply `--builder-token-file` with a separate builder-role NKey to include the
 builder. The installer creates `~/.hgl-ai-single-user` with mode 0700. Place
 the following files beneath it with mode 0600, then rerun the command.
 The Codex and Kimi homes in this table are their native directories under
-`cli-home`. The directory names come from the [native account paths](../crates/config/examples/account-paths.toml).
+`cli-home`. The directory names come from the native account paths (`crates/config/examples/account-paths.toml`, gone with v2).
 
 | File | Used for |
 | --- | --- |
@@ -2525,7 +2525,7 @@ real Git (its credential helper is written, not run).
 
 ## Console (hub host)
 
-The [installation network profile](../crates/config/examples/install-network.toml)
+The installation network profile (`crates/config/examples/install-network.toml`, gone with v2)
 lists the defaults. On macOS the seat profile uses the port in `hub.url`.
 Builder steps deny the local `egress.proxy_port`. Doctor uses
 `egress.registry_probe_host` for the fetch reachability check on TCP 443.

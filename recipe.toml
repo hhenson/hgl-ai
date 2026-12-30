@@ -1,13 +1,15 @@
 # How the unit `repository` of hgl-ai is built (file.builder.recipe.v1, contracts/README.md):
 # the paths outside units/, kit/ and contracts/ that the owner's landing settings give it
-# (units/README.md). v2 does not read this file: its recipe is recipes/hgl-ai.toml.
+# (units/README.md).
 repo = "hgl-ai"
 unit = "repository"
 
+# The rule `script`: among others no Python, Ruby or Perl file outside scratch-prototypes/.
+# The step has no `paths`, since such a file can be anywhere.
 [[step]]
 name = "test-plans"
 platforms = ["linux", "macos"]
-run = "cargo run --locked --manifest-path units/checks/Cargo.toml -- units --rule tests"
+run = "cargo run --locked --manifest-path units/checks/Cargo.toml -- units --rule tests --rule script"
 needs = ["tool:cargo", "tool:git"]
 time = "30m"
 
@@ -20,31 +22,13 @@ run = "cargo run --locked --manifest-path units/checks/Cargo.toml -- layers --ro
 needs = ["tool:cargo"]
 time = "30m"
 
-# v2's guard, with its list ci/deployment-literals.tsv, while it exists: that of
-# units/checks reads contracts/, kit/ and units/ alone.
+# The whole repository, with the rows of ci/v3-literals.tsv.
 [[step]]
 name = "literals"
 platforms = ["linux", "macos"]
-run = "cargo run --locked -p hgl-ai-ci -- deployment-literals"
+run = "cargo run --locked --manifest-path units/checks/Cargo.toml -- literals"
 needs = ["tool:cargo", "tool:git"]
-memcap_gb = 4
-time = "10m"
-
-# v2's guard as well, while it exists (hgl-ai#3653): among its rules, no Python, Ruby or
-# Perl file outside scratch-prototypes/. It has no `paths`, since such a file can be
-# anywhere. It compares with the job's base; a build without one looks for origin/main,
-# then main.
-[[step]]
-name = "structure"
-platforms = ["linux", "macos"]
-env = { HGL_AI_REQUIRES_BASE = "fallback" }
-run = """
-[ "$HGL_AI_BASE_SHA" = none ] || export HGL_AI_STRUCTURE_BASE="$HGL_AI_BASE_SHA"
-cargo run --locked -p hgl-ai-ci -- structure
-"""
-needs = ["tool:cargo", "tool:git"]
-memcap_gb = 4
-time = "10m"
+time = "30m"
 
 # The regression tests of units/checks/src/tiers.rs, compiled in the checks library.
 [[step]]
