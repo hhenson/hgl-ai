@@ -676,14 +676,15 @@ impl Worker {
             return Ok(None);
         }
         let now = hub_now(h, &self.lane.cfg.host).await?;
-        let seen = seen(h, host, now).await?;
-        // Another builder can have the record of a Windows build that none could run. It
-        // gives a sign of its own.
-        if reads && row["platform"] == "windows" && seen.last.is_none() {
+        // Who wrote the record tells, not which signs are there: the host may have an old one
+        // of a full builder. Such a builder marks each record `builder_job`, also that of a
+        // Windows build that none could run. The Windows service never does.
+        if reads && row["platform"] == "windows" && row["builder_job"] != true {
             let name = Alive::name("builder", host).map_err(anyhow::Error::msg)?;
             let why = silent(host, h.doc_get(&name).await?.as_ref(), Some(now))?;
             return Ok(why.map(|why| format!("{why}; restart it")));
         }
+        let seen = seen(h, host, now).await?;
         Ok((!seen.answers).then(|| {
             format!(
                 "{}; restart it, or, if it will not come back, `hgl-ai build override retire \

@@ -195,12 +195,12 @@ A step named `pack` must
 publish `tests.toml`. That step preserves subdirectories such as `tests/`
 and `bin/`. The tester takes the pack from the successful build event.
 
-Every request must name this `host`, health included. The service
+The service takes only requests addressed to this `host`, health included. It
 never takes shared requests, which stay for the other builders, also during
-standby and handover. With no other builder they get no answer. Another
-builder passes on a log or artifact request that names no host, by the build's
-record, while this service gives the kit's sign of life
-(`doc.builder.alive.<host>`), and else refuses it with the reason (#6397).
+standby and handover. With no other builder they get no answer. The caller of a
+log or artifact request can leave the host out: another builder then passes it
+on to the host in the build's record while this service gives the kit's sign of
+life (`doc.builder.alive.<host>`), and else refuses it with the reason (#6397).
 That sign offers the service no shared builds.
 `build run --platform windows --host HOST` and the operator's `build log` and
 `build artifact` of a Windows build name it. They fail at once if that builder has given
