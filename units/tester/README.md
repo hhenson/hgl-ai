@@ -232,6 +232,22 @@ release the claim once cap exits. Ambiguous records still block startup, and the
 names them. A record also names the start of the host in which its command ran, so
 `hgl-ai restart HOST` (or a reboot by hand) clears each one from before it.
 
+On Linux and macOS a step's `run` in `tests.toml` is no shell script. It has these forms,
+joined by `&&`, and the last one is a program:
+
+- `cd DIR`
+- `tar -xf artifacts/PATH`, which unpacks the whole archive. Names of members after the
+  path are not accepted: put what a step needs alone into an archive of its own.
+- a program with a slash in its name, such as `tests/check` or `./check`, with its
+  arguments. Quotes work as in a shell. Variables, patterns and pipes do not.
+
+Each path is relative and has no `..`. Before the first step starts, the tester checks the
+command of every step that is due (hgl-ai#7140). If one cannot start, the run fails at once
+and no step runs. The reason of the step names the part that is not accepted, and these
+forms. That is a result as any other, and the run is not asked for again. In a request for
+[named programs](#named-programs-for-stack-diagnosis) such a program is `not_run` instead.
+On Windows `run` is [PowerShell](#windows-x64), and this check does not apply.
+
 A step whose `run` names a file or directory that the pack does not have fails at
 once, and the reason names it (hgl-ai#4213). The cause is in the change, so the
 worker that asked gets this result as any other, and no retry is made. A step that

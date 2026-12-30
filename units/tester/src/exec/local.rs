@@ -89,12 +89,21 @@ pub struct Local {
     pub states: state::States,
 }
 
+/// What [`packed_command`] accepts. The README lists the same forms.
+#[cfg(unix)]
+const FORMS: &str = "accepted, joined by `&&`: `cd DIR`, `tar -xf artifacts/PATH`, \
+    a program with a slash in its name; the last is a program; paths are relative, no `..`";
+
 // Run packed entry points with literal arguments. Some packs first unpack a
 // declared tar file and change directory before running several suites.
+// The driver asks this of each step that is due before the first one starts.
 #[cfg(unix)]
 pub(crate) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> {
-    let invalid = || std::io::Error::other("expected a packed test program");
-    let words = shlex::split(script).ok_or_else(invalid)?;
+    let invalid = |why: &str| std::io::Error::other(format!("{why}; {FORMS}"));
+    // The forms have to fit behind it where a reason is cut.
+    let shown = |args: &[String]| crate::redact::cut(args.join(" "), 60);
+    let words = shlex::split(script)
+        .ok_or_else(|| invalid("a quote or an escape in `run` is not closed"))?;
     let directory = |s: &str| {
         !s.is_empty()
             // `cd -` and `cd -P` are no names. A path is joined to where the step is.
@@ -122,12 +131,14 @@ pub(crate) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> 
                 false
             }
             [path, ..] if relative(path) => true,
-            _ => return Err(invalid()),
+            [] => return Err(invalid("a part of `run` is empty")),
+            _ => return Err(invalid(&format!("`{}` is not accepted", shown(args)))),
         };
         commands.push(args.to_vec());
     }
     if !program {
-        return Err(invalid());
+        let last = commands.last().map(|args| shown(args)).unwrap_or_default();
+        return Err(invalid(&format!("the last part `{last}` is no program")));
     }
     Ok(commands)
 }
@@ -371,6 +382,11 @@ impl Executor for Local {
     }
     fn settle(&self, step: &StepSpec, keep: bool) {
         self.states.settle(&step.name, keep);
+    }
+
+    #[cfg(unix)]
+    fn check_command(&self, script: &str) -> Result<(), String> {
+        packed_command(script).map(drop).map_err(|e| e.to_string())
     }
 
     #[cfg(windows)]
@@ -869,6 +885,47 @@ fn only_packed_programs_are_test_commands() {
     assert!(
         packed_command("tar -xf artifacts/build/test.tar && cd units/demo && tests/check").is_ok()
     );
+}
+
+/// hgl-ai#7140: the author of a step could not see which part was wrong, nor what is right.
+#[cfg(unix)]
+#[test]
+fn a_refused_command_names_its_part_and_the_accepted_forms() {
+    let long = format!("cargo {}", "x".repeat(400));
+    let members = "`tar -xf artifacts/x/x.tar.gz one two` is not accepted; ";
+    for (script, part) in [
+        (
+            "tar -xf artifacts/x/x.tar.gz one two && tests/check",
+            members,
+        ),
+        ("tar -xf artifacts/x/x.tar.gz one two", members),
+        (
+            "tar -xf build/x.tar && tests/check",
+            "`tar -xf build/x.tar` is not accepted; ",
+        ),
+        (
+            "tests/check && cd .. && tests/more",
+            "`cd ..` is not accepted; ",
+        ),
+        (
+            "tests/check && cd units",
+            "the last part `cd units` is no program; ",
+        ),
+        ("tests/check &&", "a part of `run` is empty; "),
+        ("", "a part of `run` is empty; "),
+        (
+            "tests/check 'one",
+            "a quote or an escape in `run` is not closed; ",
+        ),
+        (long.as_str(), "`cargo xxx"),
+    ] {
+        let why = packed_command(script).unwrap_err().to_string();
+        assert!(why.starts_with(part), "{script}: {why}");
+        assert!(why.ends_with(FORMS), "{script}: {why}");
+        // The launcher's reason and the hub's copy are cut, and still have the forms whole.
+        let told = crate::redact::shared(&why, &[], 240);
+        assert!(told.ends_with(FORMS), "{script}: {told}");
+    }
 }
 
 #[cfg(unix)]
