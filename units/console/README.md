@@ -186,9 +186,10 @@ Missing in the documents, asked for on hgl-ai#3825:
   other, and a search sends at most 20. Where the sentence does not stand in its message, or that did
   not come or was not asked for, the page says that the text is not shown. Unit owner searches the text as it is: a search for a part
   of a secret still finds its thread.
-- **The right to send it** is withheld with that for an answer (`ASK_NOTHING`, hgl-ai#3931). Until then
-  the page says that the console may not search yet. Threads that are linked from elsewhere open, with
-  the messages that their documents have.
+- **The right to search** comes from the contracts. The key held by the console's own login
+  can send `req.owner.find.v1`. The hub login's console key has no request permissions, so the
+  page says that the console may not search. Links to threads still open with the messages
+  in their documents.
 
 ## The chat
 
@@ -233,8 +234,9 @@ hgl-ai#3963; `design/v3/9-chat.md`, "The deputy" and "When something fails". The
 - **An answer** has its model, its links, code as code, and "I don't know" or "Asks you back" as a mark.
 - **"Ask the chat"** stands first in the search where the text is a question or nothing was found. A tap
   starts a thread with that text.
-- **The right to send** is withheld with that for an answer (`ASK_NOTHING`, hgl-ai#3931). Until then each
-  message stays on the page as "not sent".
+- **The right to send a message** comes from the contracts. The key held by the console's own
+  login can send `req.owner.answer.v2`. The hub login's console key has no request permissions,
+  so each message stays on the page as "not sent".
 
 ## Live
 
@@ -403,9 +405,10 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   it, and so does the page once another user is signed in, also after a reload. A browser that
   keeps no site data has it until the page is left. An answer that the hub's largest message
   (1 MiB) does not hold is not sent, and the card says that.
-- **The right to send it** is in the contracts, but a session speaks for the owner. So
-  `units/install` withholds it from the console's key (`ASK_NOTHING`) until a security read
-  has found that all of these hold (hgl-ai#3931):
+- **The right to send an answer** comes from the contracts. The key held by the console's own
+  login can send the requests named for it there, including `req.owner.answer.v2`. The hub
+  login's console key has no request permissions. A session speaks for the owner, so these
+  seven security conditions apply (hgl-ai#3931):
   1. The console has a login of its own, under which no agent runs, and which alone holds its
      key and `dir`.
   2. A lost device can be taken off, and its sign-ins end, without a restart.
@@ -418,7 +421,7 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
      and no login with agents may change the proxy.
 
   `hgl-ai install console` sets up 1 and 5, the console itself does 2 to 4 and 6 ("Sign-in"),
-  and the operator sees to 7. Until then each answer fails as "not sent".
+  and the operator sees to 7.
 
 ## How you work
 
@@ -435,7 +438,7 @@ takes one out, each with one tap.
   key in the rules spoils nothing. Then the same tap can be tried again.
 - **"Taken" is only unit owner's `done`.** Unit owner takes a plain `act` for `way` where
   `powers.way` lets it (`asked`), and where it refuses, the page says that the change was not
-  taken. The right to send is the same as for an answer, and is withheld in the same way.
+  taken. The same request permissions apply as for an answer.
 - **Taking a change back** is a change like any other: an earlier version is put back as it
   was. `GET api/ways` has the versions, from `doc.rules.archive.r<N>`, each with the time from
   which it held. No contract describes the archive; units/rules/README.md does. What was read
