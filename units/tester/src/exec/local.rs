@@ -94,34 +94,19 @@ pub struct Local {
 const FORMS: &str = "accepted, joined by `&&`: `cd DIR`, `tar -xf artifacts/PATH`, \
     a program with a slash in its name; the last is a program; paths are relative, no `..`";
 
-/// `arg` with `[path]` for all from its first absolute path on, however many slashes that
-/// starts with. A slash goes on a relative path behind a name, a pattern or a variable, but
-/// not behind an option, as in `-I/srv/x`.
-#[cfg(unix)]
-fn without_path(arg: &str) -> String {
-    let arg = hgl_ai_kit::redact::credentials(arg);
-    let named = |c: char| c.is_alphanumeric() || "._-~".contains(c);
-    let starts = |at: usize| {
-        let before = &arg[..at];
-        let name = before.trim_end_matches(named);
-        match &before[name.len()..] {
-            "" => !name.ends_with(['/', '*', '?', '}', ']', ')']),
-            name => name.starts_with('-'),
-        }
-    };
-    let mut slashes = arg.match_indices('/').map(|(at, _)| at);
-    let path = slashes.find(|at| starts(*at));
-    match path {
-        Some(at) => format!("{}[path]", &arg[..at]),
-        None => arg,
-    }
-}
-
 /// A part of `run` for a reason, which can go into the message of a failed test: without
 /// credentials and absolute paths. Each reader escapes the reason again, so nothing here
 /// needs that and the text does not grow. The forms have to fit behind it where it is cut.
+///
+/// Where an absolute path starts in a script, an option or a URL is not guessed. An argument
+/// with a slash has to be a plain relative path, or the part has no excerpt.
 #[cfg(unix)]
-fn excerpt(args: &[String]) -> String {
+fn excerpt(args: &[String]) -> Option<String> {
+    let name = |c: char| c.is_ascii_alphanumeric() || "._-/".contains(c);
+    let relative = |arg: &String| !arg.starts_with(['/', '-']) && arg.chars().all(name);
+    if !args.iter().all(|arg| !arg.contains('/') || relative(arg)) {
+        return None;
+    }
     let plain = |c: char| match c {
         '\'' | '"' => '`',
         '\\' => '?',
@@ -129,11 +114,9 @@ fn excerpt(args: &[String]) -> String {
         c if !crate::redact::is_plain(c.encode_utf8(&mut [0; 4])) => '?',
         c => c,
     };
-    // While an argument is whole, it shows where a path with spaces ends.
-    let args: Vec<_> = args.iter().map(|arg| without_path(arg)).collect();
     let text = crate::redact::redact(&args.join(" "));
     let text: String = text.chars().map(plain).collect();
-    crate::redact::shared(&text, &[], 50)
+    Some(crate::redact::shared(&text, &[], 50))
 }
 
 // Run packed entry points with literal arguments. Some packs first unpack a
@@ -178,16 +161,20 @@ pub(crate) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> 
             }
             [path, ..] if relative(path) => true,
             [] => return Err(invalid(&format!("part {} of `run` is empty", index + 1))),
-            _ => return Err(invalid(&format!("`{}` is not accepted", excerpt(args)))),
+            _ => {
+                let part = match excerpt(args) {
+                    Some(text) => format!("`{text}`"),
+                    None => format!("part {} of `run`", index + 1),
+                };
+                return Err(invalid(&format!("{part} is not accepted")));
+            }
         };
         commands.push(args.to_vec());
     }
     if !program {
-        let last = commands
-            .last()
-            .map(|args| excerpt(args))
-            .unwrap_or_default();
-        return Err(invalid(&format!("the last part `{last}` is no program")));
+        let last = commands.last().and_then(|args| excerpt(args));
+        let last = last.map(|text| format!(" `{text}`")).unwrap_or_default();
+        return Err(invalid(&format!("the last part{last} is no program")));
     }
     Ok(commands)
 }
@@ -979,35 +966,43 @@ fn a_refused_command_names_its_part_and_the_accepted_forms() {
         (controls.as_str(), "`cargo ????"),
         (quotes.as_str(), "`cargo ````"),
         (long_cd.as_str(), "the last part `cd xxx"),
-        // The message of a failed test keeps other paths, so the excerpt has none.
+        ("cd 'an example/x'", "the last part is no program; "),
         (
-            "//srv/example/check --all",
-            "`[path] --all` is not accepted; ",
+            "cargo test units/a ../b",
+            "`cargo test units/a ../b` is not accepted; ",
+        ),
+        // The message of a failed test keeps other paths, so a part that can have an absolute
+        // one is told by its number.
+        (
+            "/srv/example/../check --all",
+            "part 1 of `run` is not accepted; ",
+        ),
+        (
+            "tests/a && //srv/example/check",
+            "part 2 of `run` is not accepted; ",
         ),
         (
             "'///srv/an example/check' --all",
-            "`[path] --all` is not accepted; ",
+            "part 1 of `run` is not accepted; ",
         ),
         (
-            "cargo --root='//srv/an example/x' -I//srv/x @/srv/y",
-            "`cargo --root=[path] -I[path] @[path]` is not accepted; ",
+            "cargo --root=//srv/example",
+            "part 1 of `run` is not accepted; ",
         ),
-        (
-            "sh -c 'cat \"//srv/an example/x\" y' units/a ../b",
-            "`sh -c cat `[path] units/a ../b` is not accepted; ",
-        ),
-        (
-            "/srv/example/../check --all",
-            "`[path] --all` is not accepted; ",
-        ),
+        ("cargo -I/srv/example", "part 1 of `run` is not accepted; "),
         (
             "cargo '\"/srv/example\"'",
-            "`cargo `[path]` is not accepted; ",
+            "part 1 of `run` is not accepted; ",
+        ),
+        (
+            "tests/a && sh -c 'case x in x)//srv/example;; esac'",
+            "part 2 of `run` is not accepted; ",
         ),
     ] {
         let why = packed_command(script).unwrap_err().to_string();
         assert!(why.starts_with(part), "{script}: {why}");
         assert!(why.ends_with(FORMS), "{script}: {why}");
+        assert!(!why.contains("srv"), "{script}: {why}");
         // The launcher cuts it twice, and the hub's copy again behind the longer of the two
         // starts. Nothing is lost or escaped on the way.
         let launcher = crate::redact::single_line(&why, 240);

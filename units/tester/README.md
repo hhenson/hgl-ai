@@ -245,7 +245,8 @@ joined by `&&`, and the last one is a program:
 Each path is relative and has no `..`. Before the first step starts, the tester checks the
 command of every step that is due (hgl-ai#7140). If one cannot start, the run fails at once
 and no step runs. The reason of the step names the part that is not accepted, by its text
-(`[path]` for an absolute path) or its number, and these forms. That is a result as any other, and the run is not asked for again. In a request for
+or its number, and these forms. It is the number where the part can have an absolute path.
+That is a result as any other, and the run is not asked for again. In a request for
 [named programs](#named-programs-for-stack-diagnosis) such a program is `not_run` instead.
 On Windows `run` is [PowerShell](#windows-x64), and this check does not apply.
 

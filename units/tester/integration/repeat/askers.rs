@@ -974,6 +974,18 @@ async fn a_worker_whose_step_has_a_command_that_cannot_start_is_told_at_the_firs
     .await;
 }
 
+/// hgl-ai#7140: the note keeps the paths of a test, so the reason has none of the command.
+#[tokio::test]
+async fn a_worker_is_told_the_number_of_a_part_with_an_absolute_path() {
+    told_at_the_first_try(
+        r#"tests/check && sh -c "case x in x)//srv/private;; esac""#,
+        "test command cannot start: part 2 of `run` is not accepted; \
+         accepted, joined by `&&`: `cd DIR`, `tar -xf artifacts/PATH`, \
+         a program with a slash in its name; the last is a program; paths are relative, no `..`",
+    )
+    .await;
+}
+
 /// A step with the command `run` fails for `why`, and its worker has the note.
 async fn told_at_the_first_try(run: &str, why: &str) {
     let e = Examples::new();
