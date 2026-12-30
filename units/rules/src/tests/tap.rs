@@ -135,7 +135,15 @@ async fn each_row_of_setters_needs_the_tap() {
         let mut approved = tapped(m);
         approved.env.id.push_str("-tap");
         if row == "waivers" {
-            refused(&ctx, &approved, "can honor waiver of reviewed").await;
+            // The tap authorizes the edit. The waiver itself still needs a reader.
+            refuse(&ctx, &approved).await;
+            let reply = Rules.request(&ctx, &approved).await;
+            assert!(
+                reply
+                    .reason
+                    .unwrap()
+                    .contains("can honor waiver of reviewed")
+            );
         } else {
             assert_eq!(ok(&ctx, &approved).await["state"], "changed", "{row}");
         }
