@@ -1894,7 +1894,8 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
     }));
     // Store all requests and arm their actual inboxes before Builder starts consuming.
     let pieces: Vec<_> = (0..16).map(hold_piece).collect();
-    let service = serve_artifact_fixture(&site, site.h.clone()).await;
+    let examples = hosts::examples::Examples::new();
+    let service = serve_artifact_fixture(&site, site.h.clone(), &examples).await;
     let all_replies_held = async {
         for (_, gate, _) in &pieces {
             gate.reached().await;
@@ -2048,8 +2049,12 @@ async fn artifact_reads_and_replies_leave_the_builder_responsive() {
     site.worker.drained().await;
 }
 
-async fn serve_artifact_fixture(site: &Site, hub: Bus) -> hgl_ai_kit::Running {
-    let examples = hosts::examples::Examples::new();
+// The caller keeps the schema files alive until the service stops.
+async fn serve_artifact_fixture(
+    site: &Site,
+    hub: Bus,
+    examples: &hosts::examples::Examples,
+) -> hgl_ai_kit::Running {
     let contracts = Contracts::open(&examples.roots()).unwrap();
     let service = Builder::service(hub)
         .start(Builder::new(contracts, site.worker.clone()))
@@ -2109,7 +2114,8 @@ async fn take_artifact_piece(
 #[tokio::test]
 async fn taking_artifacts_uses_the_current_sweep_floor() {
     let site = artifact_site().await;
-    let mut service = serve_artifact_fixture(&site, site.h.clone()).await;
+    let examples = hosts::examples::Examples::new();
+    let mut service = serve_artifact_fixture(&site, site.h.clone(), &examples).await;
     let worker = &site.worker;
     let operator = site.memory.connect("operator");
     take_artifact_piece(&mut service, &site.memory, &operator, "a", None, 1).await;
@@ -2172,7 +2178,8 @@ async fn taking_artifacts_counts_refusals_and_retries_outages() {
                 _ => Fault::No,
             }
         });
-        let mut service = serve_artifact_fixture(&site, hub).await;
+        let examples = hosts::examples::Examples::new();
+        let mut service = serve_artifact_fixture(&site, hub, &examples).await;
         let worker = &site.worker;
         let retry = chrono::Duration::seconds(7);
         let set_limit = |reply_refusals| {
