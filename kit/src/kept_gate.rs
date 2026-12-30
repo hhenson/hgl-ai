@@ -3,11 +3,13 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 /// Whether the step selects this exact trigger. An omitted list selects all triggers.
+/// Forge's `Step::selected` will call this function in #7056.
 pub fn trigger_selected(on: Option<&[String]>, trigger: &str) -> bool {
     on.is_none_or(|on| on.iter().any(|entry| entry == trigger))
 }
 
 /// The gate's skip reason. A pull-request gate also accepts train steps.
+/// Forge's `Step::skip` will call this function in #7056.
 pub fn trigger_skip(on: Option<&[String]>, trigger: &str) -> Option<&'static str> {
     if trigger_selected(on, trigger) || (trigger == "pull-request" && trigger_selected(on, "train"))
     {
@@ -27,6 +29,7 @@ pub fn trigger_skip(on: Option<&[String]>, trigger: &str) -> Option<&'static str
 
 /// Check that a schema-validated run binds to the admission on its schema-validated build.
 /// The caller verifies the admission request and journal evidence separately.
+/// Forge's `kept::admission` will call this function in #7056.
 pub fn check_run_binding(build: &Value, run: &Value) -> Result<()> {
     let gate = build.get("gate").context("missing gate admission")?;
     let scope = &gate["request"]["body"];
