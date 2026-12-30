@@ -101,6 +101,12 @@ impl Worker {
     // Re-read after validation and again before charging. The link survives
     // a restart or a replacement submitted by a successor.
     pub(super) async fn inherit_end(&self, h: &dyn Hub, r: &mut Value) -> Result<()> {
+        self.inherit_release(h, r).await?;
+        expire(r, &utc_stamp(h.clock().now()));
+        Ok(())
+    }
+
+    pub(super) async fn inherit_release(&self, h: &dyn Hub, r: &mut Value) -> Result<()> {
         let mut parent = r["reservation_parent"].as_str().map(str::to_owned);
         let mut seen = BTreeSet::new();
         while let Some(id) = parent {
@@ -118,7 +124,6 @@ impl Worker {
             }
             parent = old["reservation_parent"].as_str().map(str::to_owned);
         }
-        expire(r, &utc_stamp(h.clock().now()));
         Ok(())
     }
 
@@ -126,6 +131,11 @@ impl Worker {
     // can already see the parent's end after creating the child. Updating
     // the child revision fences a concurrent final write on any host.
     pub(super) async fn reconcile_retry(&self, h: &dyn Hub, id: &str) -> Result<()> {
+        let _guard = self.pack_changes.lock().await;
+        self.reconcile_locked(h, id).await
+    }
+
+    async fn reconcile_locked(&self, h: &dyn Hub, id: &str) -> Result<()> {
         loop {
             let Some(mut child) = h.doc_get(&key(id)).await? else {
                 return Ok(());
@@ -196,7 +206,7 @@ impl Worker {
                     && child["compile_only"]["keep"] == keep
                     && child["reservation_ended"].is_null()
                 {
-                    self.reconcile_retry(h, field(child, "id")?).await?;
+                    self.reconcile_locked(h, field(child, "id")?).await?;
                 }
             }
         }
@@ -454,6 +464,8 @@ impl Worker {
                 && r["proof"] == "compiled"
                 && (work(r) == id || r["id"] == id)
             {
+                // On restart the durable handoff covers even the interval
+                // before the tester creates its run. Expiry cannot lift this pin.
                 if live(r, &now)
                     || pinned(h, r).await?
                     || r["transfer_until"]

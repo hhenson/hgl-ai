@@ -36,6 +36,12 @@ and expiry end the reservation, but that run pins the producer's pack
 until its matching terminal record. Replaying the same scope returns
 the same run even after cleanup.
 
+Admission checks the deadline when it acquires the pack lock. Release
+and expiry wait for that decision, even if verification runs past the
+deadline. On restart, cleanup checks committed handoffs before deleting
+packs, including packs shared through reuse. A redelivery of a decided
+request retrieves its answer even after the request deadline.
+
 A unit is `units/<unit>` of its repository. The unit `repository` is the
 root: a repository without `units/` is that one unit, with `recipe.toml`,
 `tests.toml`, `tests/` and `scripts/` there. Its version is the last commit

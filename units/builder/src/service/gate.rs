@@ -170,17 +170,29 @@ fn matches_plan(r: &Value, b: &Value, text: &str) -> Result<bool> {
     Ok(b["plan"] == json!(expected))
 }
 
+fn same_request(prior: &Value, m: &Message) -> bool {
+    let mut env = prior["env"].clone();
+    if let Some(fields) = env.as_object_mut() {
+        for field in ["time", "until", "reply"] {
+            fields.remove(field);
+        }
+    }
+    env == m.env.fixed() && prior["body"] == m.body
+}
+
 impl Worker {
     pub(super) async fn gate(&self, h: &dyn Hub, m: &Message) -> Result<Reply> {
         if m.env.v != 1 || m.env.sender != "lander" || m.env.reply.is_none() {
             return Ok(Reply::refused("Only the lander may request a full gate."));
         }
-        if m.env.until.is_none_or(|until| until <= h.clock().now()) {
-            return Ok(Reply::refused("late: received after its until"));
-        }
+        let late = m.env.until.is_none_or(|until| until <= h.clock().now());
         let id = field(&m.body, "build")?;
         crate::build::check_build_id(id)?;
+        // A fresh override writes the producer, which may have a different
+        // revision from this alias. Hold its lock through the handoff CAS.
+        let _marking = self.marking.lock().await;
         let _guard = self.pack_changes.lock().await;
+        let locked_at = utc_stamp(h.clock().now());
         let name = format!(
             "doc.builder.gate.{}",
             hex::encode(Sha256::digest(m.env.id.as_bytes()))
@@ -189,6 +201,7 @@ impl Worker {
         loop {
             let mut bound = match h.doc_get(&name).await? {
                 Some(d) => d,
+                None if late => return self.late_gate(h, m, id).await,
                 None => match h.doc_create(&name, json!({"request":binding})).await {
                     Ok(_) | Err(HubError::Conflict { .. }) => continue,
                     Err(e) => return Err(e.into()),
@@ -200,7 +213,10 @@ impl Worker {
             if let Some(answer) = bound.value.get("reply") {
                 return Ok(serde_json::from_value(answer.clone())?);
             }
-            let answer = self.admit_gate(h, m, id).await?;
+            if late {
+                return self.late_gate(h, m, id).await;
+            }
+            let answer = self.admit_gate(h, m, id, &locked_at).await?;
             bound.value["reply"] = json!(answer);
             match h.doc_update(&name, bound.value, bound.revision).await {
                 Ok(_) => return Ok(answer),
@@ -210,7 +226,28 @@ impl Worker {
         }
     }
 
-    async fn admit_gate(&self, h: &dyn Hub, m: &Message, id: &str) -> Result<Reply> {
+    // A lost acknowledgement can leave only the committed gate. A new
+    // late envelope cannot use a previous admission for the same scope.
+    async fn late_gate(&self, h: &dyn Hub, m: &Message, id: &str) -> Result<Reply> {
+        if let Some(d) = h.doc_get(&key(id)).await? {
+            let gate = &d.value["gate"];
+            if let Some(run) = gate["run"].as_str()
+                && gate["request"]["env"]["id"] == m.env.id
+                && same_request(&gate["request"], m)
+            {
+                return Ok(accepted(id, run));
+            }
+        }
+        Ok(Reply::refused("late: received after its until"))
+    }
+
+    async fn admit_gate(
+        &self,
+        h: &dyn Hub,
+        m: &Message,
+        id: &str,
+        locked_at: &str,
+    ) -> Result<Reply> {
         let deny = |kind| Ok(refused(id, kind));
         if m.env.host.as_deref() != Some(self.lane.cfg.host.as_str()) {
             return deny("wrong_host");
@@ -223,16 +260,8 @@ impl Worker {
             let prior = &r["gate"]["request"];
             // A crash after the build CAS may leave only the handoff.
             // Rebinding an id must still compare every fixed field.
-            if prior["env"]["id"] == m.env.id {
-                let mut env = prior["env"].clone();
-                if let Some(fields) = env.as_object_mut() {
-                    for field in ["time", "until", "reply"] {
-                        fields.remove(field);
-                    }
-                }
-                if env != m.env.fixed() || prior["body"] != m.body {
-                    return Ok(Reply::refused("Request id already used."));
-                }
+            if prior["env"]["id"] == m.env.id && !same_request(prior, m) {
+                return Ok(Reply::refused("Request id already used."));
             }
             if let Some(run) = r["gate"]["run"].as_str()
                 && [
@@ -261,22 +290,33 @@ impl Worker {
             if !r["gate"].is_null() {
                 return deny("wrong_plan");
             }
-            self.inherit_end(h, r).await?;
+            self.inherit_release(h, r).await?;
             if r["reservation_ended"]["reason"] == "release" {
                 return deny("stale_stack");
             }
-            if !r["reservation_ended"].is_null() {
+            // The shared pack lock orders admission with release and expiry.
+            // Validation and the write may finish after the deadline.
+            if !r["reservation_ended"].is_null()
+                || locked_at >= field(&r["compile_only"]["keep"], "until")?
+            {
                 return deny("pack_expired");
             }
-            if r["published"] != true || !r["pack_bytes"].is_u64() {
+            if !r["pack_bytes"].is_u64() {
                 return deny("not_compiled");
             }
             if r["removed"] == true {
                 return deny("pack_missing");
             }
             let event = format!("result-{id}");
-            let Some(built) = h.fetch(&event).await? else {
-                return deny("not_compiled");
+            // Publication precedes its bookkeeping marker. A missing
+            // event falls through to notes, which the builder only writes.
+            let built = match h.fetch(&event).await {
+                Ok(Some(message)) => message,
+                Ok(None) => return deny("not_compiled"),
+                Err(HubError::Denied { subject, .. }) if subject == "note.>" => {
+                    return deny("not_compiled");
+                }
+                Err(error) => return Err(error.into()),
             };
             if built.env.id != event
                 || built.env.kind != "evt.builder.built"
@@ -377,10 +417,10 @@ impl Worker {
                 return deny("wrong_plan");
             }
             let run = self.gate_run(h, m).await?;
-            if utc_stamp(h.clock().now()).as_str() >= field(&r["compile_only"]["keep"], "until")? {
-                return deny("pack_expired");
-            }
             ensure!(!self.fenced.is_cancelled(), "successor took over");
+            // The verified event is the whole publication for a compile.
+            // Settle its marker too if the publisher has not yet done so.
+            r["published"] = true.into();
             r["gate"] = json!({"request":m.to_json(),"event":event,"run":run});
             match h.doc_update(&d.name, d.value, d.revision).await {
                 Ok(_) => return Ok(accepted(id, &run)),

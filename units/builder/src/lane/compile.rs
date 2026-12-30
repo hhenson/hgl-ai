@@ -120,8 +120,42 @@ pub(super) fn add_quick_checks(recipe: &mut Recipe, b: &Value, main: &str) -> Re
     Ok(())
 }
 
+fn kept_repository(b: &Value) -> bool {
+    b["unit"] == crate::unit::REPOSITORY
+        && b["full"] == true
+        && b["compile_only"]["keep"].is_object()
+}
+
+/// Placement has no checkout yet. Try each trigger independently, so an
+/// unavailable command in one cannot veto a valid plan for the other.
+/// Only checkout decides which plan to execute and validates it again.
 pub(crate) fn select(recipe: &mut Recipe, b: &Value, platform: Platform) -> Result<()> {
-    select_for(recipe, b, platform, None)
+    if !kept_repository(b) {
+        return select_for(recipe, b, platform, None);
+    }
+    let candidates = |trigger| -> Result<BTreeSet<String>> {
+        let mut copy = recipe.clone();
+        select_steps(&mut copy, b, platform, None, &trigger)?;
+        Ok(copy.steps.into_iter().map(|s| s.name).collect())
+    };
+    let selected = match (
+        candidates(request::trigger(b)),
+        candidates(crate::build::Trigger::Nightly),
+    ) {
+        (Ok(mut pr), Ok(night)) => {
+            pr.extend(night);
+            pr
+        }
+        (Ok(only), Err(_)) | (Err(_), Ok(only)) => only,
+        (Err(error), Err(_)) => return Err(error),
+    };
+    recipe.steps.retain(|s| selected.contains(&s.name));
+    // This copy is only for placement. Every retained step can run, so
+    // SDK and tool checks must not filter it again by the PR trigger.
+    for step in &mut recipe.steps {
+        step.on = None;
+    }
+    Ok(())
 }
 
 pub(super) fn select_for(
@@ -129,6 +163,16 @@ pub(super) fn select_for(
     b: &Value,
     platform: Platform,
     whole: Option<&whole::Whole>,
+) -> Result<()> {
+    select_steps(recipe, b, platform, whole, &request::trigger(b))
+}
+
+fn select_steps(
+    recipe: &mut Recipe,
+    b: &Value,
+    platform: Platform,
+    whole: Option<&whole::Whole>,
+    trigger: &crate::build::Trigger,
 ) -> Result<()> {
     ensure!(
         !recipe
@@ -148,19 +192,9 @@ pub(super) fn select_for(
             !generated_checks("gate").any(|check| name.strip_prefix("checks-") == Some(check))
         });
     }
-    let repository = b["unit"] == crate::unit::REPOSITORY
-        && b["full"] == true
-        && b["compile_only"]["keep"].is_object();
-    // The release cut is known only at checkout. Placement must allow either trigger.
     let skipped = |s: &crate::Step| {
         whole.and_then(|w| w.steps.get(&s.name)).map_or_else(
-            || {
-                s.trigger_skip_for(&request::trigger(b), "gate".into())
-                    .is_some()
-                    && !(repository
-                        && s.trigger_skip_for(&crate::build::Trigger::Nightly, "gate".into())
-                            .is_none())
-            },
+            || s.trigger_skip_for(trigger, "gate".into()).is_some(),
             |plan| plan.is_skipped(),
         )
     };
@@ -188,7 +222,7 @@ pub(super) fn select_for(
     ensure!(suites, "no test executable producer");
     // The reviewed repository guards run the checks CLI, including the
     // structure guard's base setup. Match the entire command, never a prefix.
-    let guards = if repository && b["repo"] == crate::unit::HOME {
+    let guards = if kept_repository(b) && b["repo"] == crate::unit::HOME {
         Some(Recipe::parse(include_str!("../../../../recipe.toml"))?)
     } else {
         None

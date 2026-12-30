@@ -530,6 +530,12 @@ fn only_ordinary_gates_hand_off_release_tests() {
 const TESTS: &str = "repo='demo'\n[[step]]\nname='suite'\nrun='true'\n[[step]]\nname='night'\nrun='true'\non=['nightly']\n[[step]]\nname='train'\nrun='true'\non=['train']\n";
 
 async fn kept(w: &Worker, h: &dyn Hub) -> Message {
+    let (d, ask) = unpublished(w, h).await;
+    publish(h, &d.value, &w.lane).await.unwrap();
+    ask
+}
+
+async fn unpublished(w: &Worker, h: &dyn Hub) -> (Doc, Message) {
     let mut d = prepared(w, h, FIRST, FIRST).await;
     std::fs::write(file(w, FIRST), TESTS).unwrap();
     let r = &mut d.value;
@@ -549,8 +555,10 @@ async fn kept(w: &Worker, h: &dyn Hub) -> Message {
     let m = json!({"env":{"id":"gate-demo","sender":"lander","v":1,"kind":"req.builder.gate","host":"host-a","time":now,"until":until,"reply":"_INBOX.lander.gate","about":about},
         "body":{"build":FIRST,"unit":"demo","tree":r["tree"],"base_sha":r["base_sha"],"stack":FIRST,"platform":"linux","arch":"x86_64","recipe_rev":41,"test_rev":crate::digest(TESTS.as_bytes()),"plan":[{"name":"suite"},{"name":"train"}]}});
     w.store_result(h, &mut d).await.unwrap();
-    publish(h, &d.value, &w.lane).await.unwrap();
-    Message::decode(m.to_string().as_bytes(), hgl_ai_kit::Place::new("REQ", 2)).unwrap()
+    (
+        d,
+        Message::decode(m.to_string().as_bytes(), hgl_ai_kit::Place::new("REQ", 2)).unwrap(),
+    )
 }
 
 #[tokio::test(start_paused = true)]
@@ -658,6 +666,9 @@ async fn gate_refusals_are_bound_and_survive_restart() {
         w.request(h.clone(), &original).await.unwrap().value,
         refused.value
     );
+    let mut redelivery = original.clone();
+    redelivery.env.until = Some(h.clock().now());
+    assert_eq!(w.request(h.clone(), &redelivery).await.unwrap(), refused);
     clock.advance(chrono::Duration::minutes(1));
     let mut m = original;
     m.env.id = "expired".into();
@@ -697,13 +708,39 @@ async fn failed_builtin_cannot_prove_compilation() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn deadline_during_admission_and_release_waiting_on_the_pack() {
+async fn reservation_must_be_live_when_admission_gets_the_lock() {
+    let (memory, clock) = MemoryHub::scripted();
+    let (_, h) = on(memory);
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path()).await;
+    let ask = kept(&w, h.as_ref()).await;
+    let guard = w.pack_changes.lock().await;
+    let admission = w.request(h.clone(), &ask);
+    tokio::pin!(admission);
+    assert!(admission.as_mut().now_or_never().is_none());
+    clock.advance(chrono::Duration::minutes(1));
+    drop(guard);
+    assert_eq!(
+        admission.await.unwrap().value.unwrap()["kind"],
+        "pack_expired"
+    );
+    assert!(get(h.as_ref(), FIRST).await.unwrap().value["gate"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn locked_admission_survives_expiry_and_restart() {
+    for point in ["get", "put"] {
+        locked_admission(point).await;
+    }
+}
+
+async fn locked_admission(point: &str) {
     let (memory, clock) = MemoryHub::scripted();
     let (memory, h) = on(memory);
     let root = tempfile::tempdir().unwrap();
     let w = worker(root.path()).await;
     let ask = kept(&w, h.as_ref()).await;
-    let barrier = memory.gate(&format!("get:{}", key(FIRST)));
+    let barrier = memory.gate(&format!("{point}:{}", key(FIRST)));
     let admit = w.request(h.clone(), &ask);
     let expire = async {
         barrier.reached().await;
@@ -715,9 +752,15 @@ async fn deadline_during_admission_and_release_waiting_on_the_pack() {
         release.await.unwrap();
     };
     let (answer, ()) = tokio::join!(admit, expire);
-    assert_eq!(answer.unwrap().value.unwrap()["kind"], "pack_expired");
+    let answer = answer.unwrap();
+    assert_eq!(answer.state, hgl_ai_kit::State::Accepted);
+    drop(w);
+    let w = worker(root.path()).await;
+    w.mark_gone(h.as_ref(), FIRST, false).await.unwrap();
+    w.sweep_packs(h.as_ref()).await.unwrap();
+    assert!(file(&w, FIRST).exists());
     let r = get(h.as_ref(), FIRST).await.unwrap().value;
-    assert!(r["gate"].is_null());
+    assert_eq!(r["gate"]["run"], answer.value.unwrap()["id"]);
     assert_eq!(r["reservation_ended"]["reason"], "deadline");
 }
 
@@ -746,7 +789,7 @@ async fn packed_bytes_and_build_rows_must_still_match() {
 
 #[tokio::test(start_paused = true)]
 async fn gate_of_reused_compile_checks_and_pins_the_producer() {
-    let (_, h) = hub();
+    let (memory, h) = hub();
     let root = tempfile::tempdir().unwrap();
     let w = worker(root.path()).await;
     let mut m = kept(&w, h.as_ref()).await;
@@ -776,11 +819,92 @@ async fn gate_of_reused_compile_checks_and_pins_the_producer() {
     d.value["tree"] = source.value["tree"].clone();
     h.doc_update(&d.name, d.value, rev).await.unwrap();
     m.env.id = "gate-alias".into();
-    assert_eq!(
-        w.request(h.clone(), &m).await.unwrap().state,
-        hgl_ai_kit::State::Accepted
-    );
+    let barrier = memory.gate(&format!("put:{}", key(SECOND)));
+    let replacing = async {
+        barrier.reached().await;
+        let mark = w.marking.lock();
+        tokio::pin!(mark);
+        assert!(mark.as_mut().now_or_never().is_none());
+        barrier.open();
+        let _guard = mark.await;
+        let leader = get(h.as_ref(), FIRST).await.unwrap();
+        replace_work(h.as_ref(), &m, leader, THIRD, &json!({"id":THIRD}))
+            .await
+            .unwrap();
+    };
+    let (answer, ()) = tokio::join!(w.request(h.clone(), &m), replacing);
+    assert_eq!(answer.unwrap().state, hgl_ai_kit::State::Accepted);
     w.end_pack(h.as_ref(), SECOND, Some(FIRST)).await.unwrap();
     w.mark_gone(h.as_ref(), FIRST, false).await.unwrap();
     assert!(file(&w, FIRST).exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn published_event_precedes_marker_and_transport_loss_does_not_decide() {
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path()).await;
+    let (row, ask) = unpublished(&w, h.as_ref()).await;
+    let marker = memory.gate(&format!("put:{}", row.name));
+    let admit = async {
+        marker.reached().await;
+        assert!(get(h.as_ref(), FIRST).await.unwrap().value["published"].is_null());
+        let away = Faulty::at(&h, "fetch", &format!("result-{FIRST}"), Fault::Away, 1);
+        assert!(is_away(&w.request(away, &ask).await.unwrap_err()));
+        let answer = w.request(h.clone(), &ask).await.unwrap();
+        assert_eq!(answer.state, hgl_ai_kit::State::Accepted);
+        marker.open();
+        answer.value.unwrap()["id"].clone()
+    };
+    let (published, run) = tokio::join!(publish(h.as_ref(), &row.value, &w.lane), admit);
+    published.unwrap();
+    let current = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(current["published"], true);
+    assert_eq!(current["gate"]["run"], run);
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_event_with_write_only_notes_is_a_durable_refusal() {
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path()).await;
+    let mut ask = kept(&w, h.as_ref()).await;
+    let event = h.fetch(&format!("result-{FIRST}")).await.unwrap().unwrap();
+    memory.remove(&event.place);
+    memory.reads("builder", &["doc.tester.run.>".into()]);
+    assert!(matches!(
+        h.fetch(&event.env.id).await,
+        Err(HubError::Denied { .. })
+    ));
+    let answer = w.request(h.clone(), &ask).await.unwrap();
+    assert_eq!(answer.value.as_ref().unwrap()["kind"], "not_compiled");
+    drop(w);
+    ask.env.until = Some(h.clock().now());
+    let w = worker(root.path()).await;
+    assert_eq!(w.request(h, &ask).await.unwrap(), answer);
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_gate_write_ack_replays_after_request_deadline() {
+    let (memory, clock) = MemoryHub::scripted();
+    let (memory, h) = on(memory);
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path()).await;
+    let mut ask = kept(&w, h.as_ref()).await;
+    let lost = Faulty::at(&h, "put", &key(FIRST), Fault::Lost, 1);
+    assert!(is_away(&w.request(lost, &ask).await.unwrap_err()));
+    let r = get(h.as_ref(), FIRST).await.unwrap().value;
+    drop(w);
+    clock.advance(chrono::Duration::minutes(6));
+    let w = worker(root.path()).await;
+    w.sweep_packs(h.as_ref()).await.unwrap();
+    w.mark_gone(h.as_ref(), FIRST, false).await.unwrap();
+    assert!(file(&w, FIRST).exists());
+    let replay = w.request(h.clone(), &ask).await.unwrap();
+    assert_eq!(replay.value.as_ref().unwrap()["id"], r["gate"]["run"]);
+    assert_eq!(w.request(h.clone(), &ask).await.unwrap(), replay);
+    let writes = memory.writes().len();
+    ask.env.id = "never-received".into();
+    assert!(w.request(h, &ask).await.unwrap().value.is_none());
+    assert_eq!(memory.writes().len(), writes);
 }
