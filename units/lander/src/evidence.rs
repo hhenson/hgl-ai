@@ -951,6 +951,7 @@ impl<'a> Checked<'a> {
         }
         let change = Change {
             repo: Fact::Known(t.repo.into()),
+            labels: names.to_vec(),
             authors: Fact::Known(authors),
             contributors: Fact::Known(writers.seats.into_iter().collect()),
             signers: Fact::Known(signers.into_iter().collect()),

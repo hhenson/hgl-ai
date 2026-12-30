@@ -9,6 +9,7 @@ mod formation;
 mod isolate;
 mod passed;
 mod proof;
+mod review;
 mod solo;
 use formation::{Tip, UnitPair};
 use proof::Proof;
@@ -528,7 +529,7 @@ impl Lander {
             return Ok(false);
         }
         self.mend_answers(j, repo, &gate).await?;
-        j.save_train(Vec::new(), None).await?;
+        j.save_train(Vec::new(), None, Default::default()).await?;
         capacity::release(self.hub.as_ref(), j, repo).await?;
         Ok(true)
     }
@@ -643,7 +644,7 @@ impl Lander {
         refused_visits: &BTreeSet<u64>,
         formation: Formation<'_>,
     ) -> Result<()> {
-        let (lease, order, active, jobs, mut answers, recheck) = {
+        let (lease, order, active, jobs, mut answers, recheck, mut reviews) = {
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
             (
@@ -653,6 +654,7 @@ impl Lander {
                 journal.train_jobs().clone(),
                 journal.train_answers().clone(),
                 journal.train_wait().cloned(),
+                journal.review_wait().clone(),
             )
         };
         let pinned_first = if let Formation::Pinned(first) = formation {
@@ -679,6 +681,7 @@ impl Lander {
             .collect();
         let mut ordered: Vec<_> = asks.iter().collect();
         ordered.sort_by_key(|(ask, _)| places.get(&ask.request).copied().unwrap_or(usize::MAX));
+        reviews.retain(|id| asks.iter().any(|(a, _)| a.request == id));
         let mut deferred = BTreeSet::new();
         let mut ready = Vec::new();
         let mut statuses = Vec::new();
@@ -761,7 +764,18 @@ impl Lander {
                 return Ok(());
             }
             ensure!(!lane.unread, "train waits for the remaining merge events");
-            let eligible = judged.stands && judged.standing.only_gate_open();
+            if judged.standing.review_wait().is_none() && judged.standing.can_join() {
+                reviews.release(&ask.request);
+            }
+            if reviews.excluded.contains_key(&ask.request) {
+                judged.standing.replace(
+                    9,
+                    on(9, "waiting for review after the green train timed out"),
+                );
+                statuses.push((ask, *place, judged));
+                continue;
+            }
+            let eligible = judged.stands && judged.standing.join_gate();
             if let Some(parked) = &mut solo
                 && !parked
                     .can_pass(
@@ -1120,7 +1134,8 @@ impl Lander {
         {
             first.recipe_wait = old.recipe_wait;
         }
-        journal.save_train(ready, saved).await?;
+        journal.save_train(ready, saved, reviews).await?;
+        reviews = journal.review_wait().clone();
         // Admission and release changed the revisions of the affected
         // entries. Keep this fenced snapshot for dispatch and isolation.
         let revised = journal.queue().asks().to_vec();
@@ -1151,6 +1166,25 @@ impl Lander {
             let progress = self
                 .train_gate(s, r, remote, &gate, plan, view, saved, train)
                 .await?;
+            let prior_reviews = reviews.clone();
+            let mut missing = BTreeSet::new();
+            let mut landable = true;
+            let mut minutes = 20;
+            for (ask, _, judged) in &statuses {
+                if !gate.members.iter().any(|m| m.request == ask.request) {
+                    continue;
+                }
+                landable &= judged.standing.only_gate_open();
+                if judged.standing.review_wait().is_some() {
+                    missing.insert(ask.request.clone());
+                    if let Some(flow) = &judged.standing.flow {
+                        minutes = flow.minutes;
+                    }
+                }
+            }
+            if !matches!(&progress, Progress::Passed(_)) || missing.is_empty() {
+                reviews.since = None;
+            }
             match progress {
                 Progress::Waiting => {}
                 // Replacement can make the proof complete while a
@@ -1163,6 +1197,25 @@ impl Lander {
                         .is_none() =>
                 {
                     train.draining = Some(gate.tip().merge.clone());
+                }
+                Progress::Passed(_) if !landable => {
+                    train.isolating = Some("train gate passed, waiting for landing proofs".into());
+                    if !missing.is_empty() {
+                        if let Some(due) = reviews.deadline(self.now(), minutes) {
+                            lane.train_recheck_at = Some(due);
+                            train.isolating = Some(format!(
+                                "train gate passed, waiting for review until {}",
+                                hgl_ai_kit::clock::utc_stamp(due)
+                            ));
+                        } else {
+                            reviews
+                                .exclude(&gate.members, &missing, &lane.gates, async |a, b| {
+                                    remote.ws.is_ancestor(a, b).await
+                                })
+                                .await?;
+                            train.again = true;
+                        }
+                    }
                 }
                 Progress::Passed(work) => {
                     train.passed = true;
@@ -1203,6 +1256,11 @@ impl Lander {
                         return Ok(());
                     }
                 }
+            }
+            if reviews != prior_reviews {
+                let mut slot = r.slot.lock().await;
+                let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+                journal.save_review_wait(&gate, reviews).await?;
             }
         }
         for (ask, place, mut judged) in statuses {

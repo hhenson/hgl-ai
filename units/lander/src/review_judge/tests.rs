@@ -25,6 +25,7 @@ fn gpt_change() -> Change {
         signers: known(&[]),
         class: Fact::Known("standard".into()),
         risk: Fact::Known("low".into()),
+        labels: vec![],
         last_finding: Fact::Known(None),
     }
 }
@@ -1249,4 +1250,188 @@ fn the_text_limits_bound_values_and_reasons_and_not_the_judgement() {
             .contains(&format!("({}…)", "u".repeat(17)))
     );
     assert!(unread.shown(&long).to_string().contains(&"u".repeat(600)));
+}
+
+#[test]
+fn review_labels_match_one_whole_issue_label() {
+    let policy = doc(
+        r#"
+[[rule]]
+id="urgent"
+when={repo=["hgl-*"],labels=["urgent","unit:land?r"]}
+[[rule.path]]
+id="p"
+[[rule.path.stage]]
+id="s"
+proof=["stamp"]
+main="any"
+"#,
+        4,
+    );
+    let mut change = gpt_change();
+    change.labels = vec!["not-urgent".into(), "unit:lander-extra".into()];
+    assert!(matches!(
+        judge(Ok(&policy), &change, &[]).outcome,
+        Outcome::NoRule(_)
+    ));
+    change.labels.push("unit:lander".into());
+    assert_eq!(judge(Ok(&policy), &change, &[]).rule(), Some("urgent"));
+}
+
+mod flow_tests {
+    use super::*;
+    use crate::{
+        evidence::Target,
+        flow::Flow,
+        standing::{Standing, fails, on},
+    };
+    use hgl_ai_kit::{
+        Time,
+        clock::{Clock, ScriptedClock, utc_stamp},
+    };
+    use serde_json::{Value, json};
+
+    fn read(doc: &Value, head: &str, now: Time) -> Flow {
+        let mut change = gpt_change();
+        change.labels = vec!["urgent".into()];
+        Flow::read(
+            doc,
+            Target {
+                repo: "hgl-ai",
+                issue: 5,
+                pr: 8,
+                head,
+                main: "",
+            },
+            &change,
+            &Limits::default(),
+            now,
+        )
+    }
+
+    fn pending(flow: Flow) -> Standing {
+        let mut s = Standing::default();
+        s.apply(flow);
+        for item in [1, 3, 4, 6, 7] {
+            s.proof(item, Ok(()));
+        }
+        s.proof::<()>(2, Err(on(2, "missing receipt")));
+        s.take::<()>(5, Err(on(5, "gate pending")));
+        s
+    }
+
+    #[test]
+    fn no_row_or_waiver_preserves_every_prerequisite() {
+        let flow = read(&json!({}), "head", Time::UNIX_EPOCH);
+        assert_eq!(flow.minutes, 20);
+        assert!(flow.judged.is_none());
+        for item in 1..=7 {
+            assert_eq!(flow.join(item), item != 5);
+            assert!(flow.land(item));
+        }
+        let s = pending(flow);
+        assert!(!s.join_gate());
+        assert!(!s.only_gate_open());
+    }
+
+    #[test]
+    fn first_row_is_whole_and_join_does_not_supply_a_review() {
+        let doc = json!({"flow":[
+            {"id":"fast","when":{"labels":["urg*"]},"steps":{"join":{"needs":["pull-request","merges","no-hold"]}}},
+            {"id":"later","steps":{"land":{"needs":[]}}}
+        ],"lander":{"review_wait":{"hgl-ai":3}}});
+        let flow = read(&doc, "head", Time::UNIX_EPOCH);
+        assert_eq!(flow.minutes, 3);
+        assert_eq!(flow.judged.as_ref().unwrap()["rule"]["id"], "fast");
+        let mut s = pending(flow);
+        assert!(s.join_gate());
+        assert!(!s.only_gate_open());
+        s.proof::<()>(4, Err(fails(4, "open finding")));
+        assert!(!s.join_gate());
+        let mut held = pending(read(&doc, "head", Time::UNIX_EPOCH));
+        held.proof::<()>(7, Err(fails(7, "held")));
+        assert!(!held.join_gate());
+        let mut moved = pending(read(&doc, "head", Time::UNIX_EPOCH));
+        moved.take::<()>(6, Err(on(6, "head moved")));
+        assert!(!moved.join_gate());
+    }
+
+    #[test]
+    fn exact_head_waivers_expire_and_the_gate_is_always_required() {
+        let clock = ScriptedClock::at_epoch();
+        let head = "a".repeat(40);
+        let minute = crate::settings::seconds(60);
+        let end = clock.now() + minute;
+        let mut doc = json!({"waivers":{}});
+        for proof in [
+            "pull-request",
+            "reviewed",
+            "signed",
+            "no-finding",
+            "tested",
+            "merges",
+            "no-hold",
+        ] {
+            doc["waivers"][proof] = json!({"repo":"hgl-ai","issue":5,"head":head,"proof":proof,
+                "until":utc_stamp(end),"set":{"by":"operator","reason":"incident","rev":9,"at":utc_stamp(clock.now())}});
+        }
+        let flow = read(&doc, &head, clock.now());
+        assert_eq!(flow.until, Some(end));
+        let audit = flow.judged.as_ref().unwrap();
+        assert!(audit.get("rule").is_none());
+        let exceptions = audit["exceptions"].as_array().unwrap();
+        assert_eq!(exceptions.len(), 6);
+        assert!(
+            exceptions.iter().all(|e| e["by"] == "operator"
+                && e["reason"] == "incident"
+                && e["kind"] == "waived")
+        );
+        for n in 1..=7 {
+            assert!(!flow.join(n));
+            assert_eq!(flow.land(n), n == 5);
+        }
+        assert!(pending(flow).only_gate_open());
+        assert!(read(&doc, &"b".repeat(40), clock.now()).judged.is_none());
+        clock.advance(minute);
+        assert!(read(&doc, &head, clock.now()).judged.is_none());
+    }
+
+    #[test]
+    fn a_land_waiver_and_an_omission_keep_their_own_attribution() {
+        let clock = ScriptedClock::at_epoch();
+        let head = "b".repeat(40);
+        let expected =
+            fixture!("lander/evt.lander.landed.v1.examples/ok/judged")["body"]["judged"].clone();
+        let set = |i: usize| {
+            json!({"by":expected["exceptions"][i]["by"],
+            "reason":expected["exceptions"][i]["reason"],"rev":39,"at":utc_stamp(clock.now())})
+        };
+        let mut doc = json!({"flow":[{"id":"urgent","steps":{"join":{"needs":[]},"land":{"needs":expected["rule"]["needs"]}},"set":set(0)}],
+            "waivers":{"incident":{"repo":"hgl-ai","issue":5,"head":head,"proof":"reviewed",
+            "until":utc_stamp(clock.now()+crate::settings::seconds(60)),"set":set(1)}}});
+        let flow = read(&doc, &head, clock.now());
+        assert_eq!(flow.judged.as_ref(), Some(&expected));
+        let s = pending(flow);
+        assert!(s.join_gate() && s.only_gate_open());
+        doc["waivers"]["incident"]["issue"] = json!(8);
+        let s = pending(read(&doc, &head, clock.now()));
+        assert!(s.join_gate() && !s.only_gate_open());
+        doc["flow"][0]["when"] = json!({"future-condition":["*"]});
+        assert!(read(&doc, &head, clock.now()).judged.is_none());
+    }
+
+    #[test]
+    fn copy_the_land_row_before_waivers_and_keep_unknown_proofs_unmet() {
+        let doc = json!({"flow":[{"id":"fast","steps":{"land":{"needs":["future"]}},
+            "set":{"rev":7,"by":"owner","reason":"urgent","at":"20261229T121000Z"}}]});
+        let f = read(&doc, "head", Time::UNIX_EPOCH);
+        assert!(f.land(5));
+        assert_eq!(f.unknown(false), Some("future"));
+        let j = f.judged.unwrap();
+        assert_eq!(j["rule"], json!({"id":"fast","rev":7,"needs":["future"]}));
+        assert_eq!(
+            j["exceptions"][0],
+            json!({"proof":"pull-request","kind":"omitted","by":"owner","reason":"urgent"})
+        );
+    }
 }

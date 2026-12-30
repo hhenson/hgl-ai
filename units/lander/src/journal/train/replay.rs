@@ -60,6 +60,7 @@ fn dispatch(single: bool) -> Result<Kept> {
             unit: Some(target),
             read: None,
             review: Judgement {
+                judged: None,
                 revision: Some(31),
                 outcome: Outcome::Waived { tier: 1 },
             },

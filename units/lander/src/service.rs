@@ -2861,7 +2861,7 @@ impl Lander {
         if wide && judged.standing.end().is_none() && !begun && judged.gating {
             let wide_cfg = self.settings.current().wide;
             let now = self.now();
-            let only_gate_pre = !judged.standing.holds() && judged.standing.only_gate_open();
+            let only_gate_pre = !judged.standing.holds() && judged.standing.join_gate();
             let defer = if wide_cfg.at_once == 0 {
                 Some(WIDE_HELD.into())
             } else if let Some(until) = wide_cfg.next_open(now) {
@@ -2905,7 +2905,7 @@ impl Lander {
         let end = judged.standing.end();
         let waits = end.is_none() && !judged.standing.holds();
         let news = lane.told.get(&ask.request) != Some(&body);
-        let only_gate = waits && judged.standing.only_gate_open();
+        let only_gate = waits && judged.standing.join_gate();
         let lacks_gate = only_gate && judged.gating;
         // One that no builder takes is asked for again when that is due, and has no place: it
         // would keep that from those behind it for as long as its builder is away.
@@ -2939,7 +2939,7 @@ impl Lander {
         }
         let change = judged.change.take();
         if let Some(change) = &change {
-            let ready = judged.standing.holds() || judged.standing.only_gate_open();
+            let ready = judged.standing.can_join();
             if end.is_none() && ready && judged.stands && !untaken {
                 if lane.stack.most > 0 {
                     ahead.eligible.insert(ask.request.clone(), ask.clone());

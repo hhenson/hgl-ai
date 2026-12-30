@@ -52,6 +52,14 @@ pub(crate) struct Admission {
     pub recipe_wait: Option<u32>,
 }
 
+/// A green gate's clock belongs to the exact gate. Exclusions outlive
+/// replacement and are keyed by immutable queue request, never PR number.
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReviewWait {
+    pub since: Option<Time>,
+    pub excluded: BTreeMap<String, BTreeSet<String>>,
+}
+
 /// The admitted asks that remained open when the last train landed.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TrainWait {
@@ -457,6 +465,13 @@ impl Record {
         }
         let (rule, path, stages) = match &review.outcome {
             Outcome::Holds { rule, path, stages } => (rule, path, stages),
+            Outcome::Skipped => {
+                return review.judged.as_ref().is_some_and(|j| {
+                    j["exceptions"]
+                        .as_array()
+                        .is_some_and(|xs| xs.iter().any(|x| x["proof"] == "reviewed"))
+                });
+            }
             Outcome::Waived { tier } => return (1..=3).contains(tier),
             _ => return false,
         };
@@ -1099,6 +1114,7 @@ struct Kept {
     train_red: Option<Red>,
     train_refusals: u64,
     train_wait: Option<TrainWait>,
+    review_wait: ReviewWait,
     /// By the request of each `queue-renew` whose answer the kit has not recorded: what
     /// it set aside.
     renewed: BTreeMap<String, Vec<String>>,
@@ -1127,6 +1143,7 @@ impl Kept {
             train_red: None,
             train_refusals: 0,
             train_wait: None,
+            review_wait: ReviewWait::default(),
             renewed: BTreeMap::new(),
             untold: None,
         })
@@ -1189,6 +1206,7 @@ impl Kept {
         if gate.is_some() {
             self.train_wait = None;
         }
+        self.review_wait.since = None;
         self.train_gate = gate;
         self.train_refusals = 0;
         self.train_jobs.clear();
@@ -1269,6 +1287,9 @@ impl Kept {
         }
         if let Some(red) = &self.train_red {
             value["train_red"] = json!(red);
+        }
+        if self.review_wait != ReviewWait::default() {
+            value["review_wait"] = json!(self.review_wait);
         }
         if let Some(wait) = &self.train_wait {
             value["train_wait"] = json!(wait);
@@ -1936,6 +1957,7 @@ impl Journal {
             train_red: part(value, "train_red")?,
             train_refusals: part(value, "train_refusals")?.unwrap_or_default(),
             train_wait: part(value, "train_wait")?,
+            review_wait: part(value, "review_wait")?.unwrap_or_default(),
             renewed: part(value, "renewed")?.unwrap_or_default(),
             untold,
         })
@@ -2553,16 +2575,42 @@ impl Journal {
         self.save(kept).await
     }
 
+    pub(crate) fn review_wait(&self) -> &ReviewWait {
+        &self.kept.review_wait
+    }
+
+    pub(crate) async fn save_review_wait(
+        &mut self,
+        gate: &TrainGate,
+        wait: ReviewWait,
+    ) -> Result<()> {
+        ensure!(
+            self.train_gate() == Some(gate),
+            "train changed during review wait"
+        );
+        if wait == self.kept.review_wait {
+            return Ok(());
+        }
+        let mut kept = self.kept.clone();
+        kept.review_wait = wait;
+        self.save(kept).await
+    }
+
     pub(crate) async fn save_train(
         &mut self,
         train: Vec<Admission>,
         gate: Option<TrainGate>,
+        reviews: ReviewWait,
     ) -> Result<()> {
-        if self.kept.train == train && self.kept.train_gate == gate {
+        if self.kept.train == train
+            && self.kept.train_gate == gate
+            && self.kept.review_wait == reviews
+        {
             return Ok(());
         }
         let mut kept = self.kept.clone();
         kept.train = train;
+        kept.review_wait = reviews;
         if kept.train_gate != gate {
             kept.replace_gate(gate);
         }
@@ -3251,6 +3299,7 @@ impl Journal {
             proofs: Vec::new(),
             read: None,
             review: Judgement {
+                judged: None,
                 revision: None,
                 outcome: Outcome::Unreadable("set aside by an override".into()),
             },

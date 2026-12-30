@@ -114,6 +114,8 @@ pub enum ReviewerRef {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct When {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Vec<String>>,
     /// Globs over the repository name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<Vec<String>>,
@@ -136,6 +138,7 @@ impl When {
     pub fn keys(&self) -> impl Iterator<Item = (&'static str, &[String])> {
         [
             ("repo", &self.repo),
+            ("labels", &self.labels),
             ("authors_within", &self.authors_within),
             ("authors_include", &self.authors_include),
             ("class", &self.class),
@@ -834,6 +837,7 @@ mod tests {
 /// or external struct literal can construct the judge input.
 #[derive(Debug)]
 pub struct PolicyDoc {
+    pub(crate) flow: Value,
     revision: u64,
     rows: Result<Policy, String>,
     freezes: BTreeMap<String, Option<Time>>,
@@ -910,6 +914,14 @@ impl PolicyDoc {
             )
         })();
         Self {
+            flow: if rows.is_ok() {
+                serde_json::json!({
+                    "flow":current.value["flow"], "waivers":current.value["waivers"],
+                    "lander":current.value["lander"]
+                })
+            } else {
+                Value::Null
+            },
             revision,
             rows,
             freezes,
@@ -951,6 +963,7 @@ impl PolicyDoc {
         Self {
             revision,
             rows: Policy::parse(text),
+            flow: Value::Null,
             freezes: BTreeMap::new(),
             designer: None,
         }
@@ -988,6 +1001,7 @@ mod retained_tests {
             signers: Fact::Known(vec![]),
             class: Fact::Unknown("missing".into()),
             risk: Fact::Unknown("missing".into()),
+            labels: vec![],
             last_finding: Fact::Known(None),
         };
         let j = judge(Ok(doc), &change, &[]);
@@ -1065,6 +1079,7 @@ mod retained_tests {
     fn judgement_rechecks_revision_stages_and_groups() {
         let p = Policy::parse(DEC19).unwrap();
         rejected(&PolicyDoc {
+            flow: Value::Null,
             revision: 0,
             rows: Ok(p.clone()),
             freezes: BTreeMap::new(),
@@ -1073,6 +1088,7 @@ mod retained_tests {
         let mut missing = p.clone();
         missing.reviewers.clear();
         rejected(&PolicyDoc {
+            flow: Value::Null,
             revision: 1,
             rows: Ok(missing),
             freezes: BTreeMap::new(),
@@ -1081,6 +1097,7 @@ mod retained_tests {
         let mut empty = p;
         empty.rule[0].path[0].stage.clear();
         rejected(&PolicyDoc {
+            flow: Value::Null,
             revision: 1,
             rows: Ok(empty),
             freezes: BTreeMap::new(),
