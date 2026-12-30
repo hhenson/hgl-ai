@@ -860,6 +860,7 @@ impl Local {
         ws: &Workspace,
         dir: &str,
         cargo: Option<&CargoPaths>,
+        steps: &[&crate::recipe::Step],
         sources: &[crate::recipe::Source],
         log_dir: &Path,
         cancel: &Cancel,
@@ -907,29 +908,27 @@ impl Local {
         // (hgl-ai#611), where a Cargo fetch is planned; a rustup proxy without a default
         // stops here, named. Every fetch launch grants this one rustup home and its
         // children name it (hgl-ai#617).
-        let cargo_fetch = std::fs::symlink_metadata(src.join("Cargo.lock")).is_ok();
-        let rust = match tools.cargo.as_ref().filter(|_| cargo_fetch) {
-            Some(cargo) => crate::cache::fetch_env::resolve_rust(
-                &home,
-                rustup_home,
-                cargo,
-                &std::env::var_os("PATH").unwrap_or_default(),
-                &layout.root,
-                crate::cache::fetch_env::RESOLVE_LIMIT,
-            )
-            .map_err(|e| format!("cargo: {e}"))?,
-            None => crate::cache::fetch_env::Rust {
+        let mut paths = super::fetch::Paths {
+            checkout: checkout.clone(),
+            src,
+            layout: layout.clone(),
+            rust: crate::cache::fetch_env::Rust {
                 rustup_home,
                 toolchain: None,
             },
         };
-        let paths = super::fetch::Paths {
-            checkout: checkout.clone(),
-            src: src.clone(),
-            layout: layout.clone(),
-            rust,
-        };
-        let fetches = super::fetch::plan(&paths, &tools)?;
+        let fetches = super::fetch::plan(&paths, &tools, steps, log_dir)?;
+        if let Some(super::fetch::Tool::Cargo(cargo, _)) = fetches.first().map(|f| &f.tool) {
+            paths.rust = crate::cache::fetch_env::resolve_rust(
+                &home,
+                paths.rust.rustup_home.take(),
+                cargo,
+                &path,
+                &layout.root,
+                crate::cache::fetch_env::RESOLVE_LIMIT,
+            )
+            .map_err(|e| format!("cargo: {e}"))?;
+        }
         // A fresh fetch profile for every child, scoped to its run directory; its
         // scratch is kept and goes with the run directory (A3).
         let mut runner = |cmd: &Command, log: &Path, run: &Path| {
@@ -1888,7 +1887,7 @@ impl Executor for Local {
         let mut dependency = ws.clone();
         dependency.src = src.to_string_lossy().into_owned();
         std::fs::create_dir_all(log_dir).map_err(|e| format!("Cargo fetch logs: {e}"))?;
-        self.profiled_fetch(&dependency, ".", cargo, &[], log_dir, cancel)
+        self.profiled_fetch(&dependency, ".", cargo, &[], &[], log_dir, cancel)
             .map(|_| ())
     }
 
@@ -1944,6 +1943,7 @@ cargo fetch --offline --locked --target "$host""#;
         ws: &Workspace,
         dir: &str,
         cargo: Option<&CargoPaths>,
+        steps: &[&crate::recipe::Step],
         sources: &[crate::recipe::Source],
         log_dir: &Path,
         cancel: &Cancel,
@@ -1954,7 +1954,7 @@ cargo fetch --offline --locked --target "$host""#;
                 .map_err(|why| format!("{why}. Repair: {}", crate::cache::apple::REPAIR))?;
             match self.mac_mode(ws) {
                 Ok(MacStepMode::MultiUser) => {
-                    return self.profiled_fetch(ws, dir, cargo, sources, log_dir, cancel);
+                    return self.profiled_fetch(ws, dir, cargo, steps, sources, log_dir, cancel);
                 }
                 Ok(_) => {}
                 Err(e) => return Err(format!("Seatbelt builder-step: {e}")),

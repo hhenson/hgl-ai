@@ -2461,7 +2461,7 @@ fn real_cap_lets_a_fetch_read_the_packages_beside_its_unit() {
         slot: true,
     };
     let cancel = Default::default();
-    let fetched = local.profiled_fetch(&ws, "units/demo", None, &[], &logs, &cancel);
+    let fetched = local.profiled_fetch(&ws, "units/demo", None, &[], &[], &logs, &cancel);
     #[cfg(target_os = "macos")]
     if crate::procs::macos::is_confined() {
         let why = "cargo: hgl-ai cap: cannot apply a nested Seatbelt profile (log fetch-cargo.log)";

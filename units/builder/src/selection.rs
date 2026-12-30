@@ -415,6 +415,7 @@ pub(crate) mod tests {
             _: &Workspace,
             _: &str,
             _: Option<&CargoPaths>,
+            _steps: &[&crate::recipe::Step],
             _: &[crate::recipe::Source],
             _: &Path,
             _: &Cancel,

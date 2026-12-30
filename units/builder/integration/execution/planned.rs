@@ -93,12 +93,13 @@ impl Executor for FailGit {
         ws: &Workspace,
         dir: &str,
         cargo: Option<&CargoPaths>,
+        steps: &[&crate::recipe::Step],
         sources: &[crate::recipe::Source],
         log_dir: &Path,
         cancel: &Cancel,
     ) -> Result<Vec<(String, String)>, String> {
         self.inner
-            .fetch_dependencies(ws, dir, cargo, sources, log_dir, cancel)
+            .fetch_dependencies(ws, dir, cargo, steps, sources, log_dir, cancel)
     }
     fn prepare_step_dirs(&self, ws: &Workspace, indices: &[usize]) -> Result<String, HostError> {
         self.inner.prepare_step_dirs(ws, indices)
