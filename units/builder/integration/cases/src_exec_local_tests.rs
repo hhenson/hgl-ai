@@ -179,8 +179,26 @@ fn concurrent_jobs_have_private_mounts() {
             base_sha: None,
             slot: true,
         };
-        let sdk = ("demo".into(), root.join("sdk").display().to_string());
-        let mounts = Mounts::new(&ws, std::iter::once(sdk)).unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink("/mnt", &alias).unwrap();
+        let sdk = ("demo".into(), alias.display().to_string());
+        let err = Mounts::new(&ws, std::iter::once(sdk.clone()))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("resolves to /mnt"), "{err}");
+        let mut hidden = ws.clone();
+        hidden.build = sdk.1.clone();
+        let err = Mounts::new(&hidden, std::iter::empty()).err().unwrap();
+        assert!(err.to_string().contains("resolves to /mnt"), "{err}");
+
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(root.join("sdk"), &alias).unwrap();
+        let mounts = Mounts::new(&ws, std::iter::once(sdk.clone())).unwrap();
+        let host = format!("{}/id", sdk.1);
+        let mut file = mounts.translate(&host);
+        assert_eq!(file, "/mnt/hgl/HGL_SDK_DEMO/id");
+        mounts.restore(&mut file);
+        assert_eq!(file, host);
         let mut cmd = Command::new("/bin/sh");
         cmd.current_dir(&ws.src)
             .stdin(Stdio::piped())
