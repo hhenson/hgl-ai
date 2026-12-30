@@ -157,6 +157,7 @@ run --purpose iterate --repo REPO --issue N --head SHA --unit UNIT --steps A,B
                                        TEST only the named build steps
 again BUILD                            ask again for a build that did not run
 status BUILD                           its record, and the command that gets past its state
+show BUILD                             the same record, including any kept pack
 list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM]
      [--host HOST] [--purpose PURPOSE] [--limit N]
                                        the builds; with --limit the N newest, newest first
@@ -1281,8 +1282,8 @@ pub(crate) async fn client(
             let text = render::resources(&rows);
             Ok(Done::new(rows.into(), text))
         }
-        "status" => {
-            let id = args.first().context("status BUILD")?;
+        "status" | "show" => {
+            let id = args.first().with_context(|| format!("{cmd} BUILD"))?;
             check_build_id(id)?;
             let mut control = None;
             let build = h.doc_get(&format!("doc.builder.build.{id}")).await?;
