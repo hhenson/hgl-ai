@@ -22,7 +22,8 @@ pub(crate) fn select<'a>(recipe: &'a Recipe, name: &str) -> Result<&'a crate::St
 }
 
 /// Plan one Windows x64 step. The caller supplies a trusted tree with its
-/// prerequisites already staged. No checkout, service or cap is involved.
+/// prerequisites already staged. Compile width is capped at eight jobs or
+/// the recipe's smaller limit.
 pub fn plan(tree: &Path, text: &str, name: &str) -> Result<Command, RecipeError> {
     plan_with_jobs(tree, text, name, DEFAULT_STEP_JOBS)
 }

@@ -90,6 +90,7 @@ impl Build<'_> {
         stop: &OwnedHandle,
         expected: Option<(&str, &str)>,
     ) -> Result<Outcome> {
+        let mut width = super::hub::LiveStepWidth::new();
         let mut fetch = self.worker("__fetch-revision")?;
         fetch.arg(remote).arg(self.head);
         if let Some((_, unit)) = expected {
@@ -158,6 +159,7 @@ impl Build<'_> {
             let mut worker = self.worker("__prepared-step")?;
             worker
                 .arg(&step.name)
+                .arg(width.reread().to_string())
                 .env("HGL_AI_BUILD_ID", self.id)
                 .env("HGL_AI_SRC", self.src.path())
                 .env("HGL_AI_BUILD_DIR", self.output.path())

@@ -85,6 +85,19 @@ fn main() -> anyhow::Result<()> {
         );
     }
     let usage = "usage: hgl-ai-builder build-one TREE STEP | builder serve [--service] | builder serve --prepared ROOT TREE | builder serve --fetch ROOT SOURCE";
+    if let [command, tree, name, jobs] = args.as_slice()
+        && command == "__prepared-step"
+    {
+        let name = name.to_str().ok_or_else(|| anyhow::anyhow!(usage))?;
+        let jobs = jobs.to_str().ok_or_else(|| anyhow::anyhow!(usage))?;
+        let jobs = jobs.parse::<std::num::NonZeroUsize>()?;
+        hgl_ai_kit::windows::job::await_assignment()?;
+        std::process::exit(
+            hgl_ai_builder::windows::run_in_job(Path::new(tree), name, Some(jobs))?
+                .code()
+                .unwrap_or(1),
+        );
+    }
     let [command, tree, name] = args.as_slice() else {
         anyhow::bail!(usage);
     };
@@ -93,14 +106,10 @@ fn main() -> anyhow::Result<()> {
     if command == "__checkout-guard" {
         return job::supervise(tree, name);
     }
-    if command == "__prepared-step" {
-        hgl_ai_kit::windows::job::await_assignment()?;
-    } else {
-        anyhow::ensure!(command == "build-one", usage);
-        job::contain_build_one(tree, name)?;
-    }
+    anyhow::ensure!(command == "build-one", usage);
+    job::contain_build_one(tree, name)?;
     std::process::exit(
-        hgl_ai_builder::windows::run_in_job(tree, name)?
+        hgl_ai_builder::windows::run_in_job(tree, name, None)?
             .code()
             .unwrap_or(1),
     )

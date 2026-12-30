@@ -46,25 +46,41 @@ impl StepWidth {
     }
 }
 
-/// Each step worker reads the host file just before planning its command.
-pub(in crate::windows) fn step_jobs() -> Result<usize> {
-    let explicit = std::env::var_os(settings::HOST_FILE_ENV).is_some_and(|v| !v.is_empty());
-    match settings::process_path() {
-        Ok(path) => step_jobs_at(&path, explicit),
-        Err(ConfigError::NoHome) => Ok(crate::powershell::DEFAULT_STEP_JOBS),
-        Err(error) => Err(error.into()),
-    }
+/// The owner retains the last valid ceiling when a host-file read fails.
+pub(in crate::windows) struct LiveStepWidth {
+    path: Option<PathBuf>,
+    explicit: bool,
+    jobs: usize,
 }
 
-fn step_jobs_at(path: &Path, explicit: bool) -> Result<usize> {
-    match settings::load_from::<StepWidth>(path, "builder") {
-        Ok(width) => Ok(width.jobs()),
-        Err(ConfigError::Read { source, .. })
-            if !explicit && source.kind() == ErrorKind::NotFound =>
-        {
-            Ok(crate::powershell::DEFAULT_STEP_JOBS)
+impl LiveStepWidth {
+    pub(in crate::windows) fn new() -> Self {
+        let explicit = std::env::var_os(settings::HOST_FILE_ENV).is_some_and(|v| !v.is_empty());
+        Self::at(settings::process_path().ok(), explicit)
+    }
+
+    fn at(path: Option<PathBuf>, explicit: bool) -> Self {
+        let mut width = Self {
+            path,
+            explicit,
+            jobs: crate::powershell::DEFAULT_STEP_JOBS,
+        };
+        width.reread();
+        width
+    }
+
+    pub(in crate::windows) fn reread(&mut self) -> usize {
+        if let Some(path) = &self.path {
+            match settings::load_from::<StepWidth>(path, "builder") {
+                Ok(width) => self.jobs = width.jobs(),
+                Err(ConfigError::Read { source, .. })
+                    if !self.explicit && source.kind() == ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(%error, step_jobs = self.jobs, "keeping Windows step ceiling")
+                }
+            }
         }
-        Err(error) => Err(error.into()),
+        self.jobs
     }
 }
 
@@ -72,11 +88,16 @@ fn step_jobs_at(path: &Path, explicit: bool) -> Result<usize> {
 fn step_width_reads_the_current_host_setting() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("host.toml");
-    assert_eq!(step_jobs_at(&path, false)?, 8);
-    for jobs in [8, 3] {
-        std::fs::write(&path, format!("[builder]\nstep_jobs = {jobs}\n"))?;
-        assert_eq!(step_jobs_at(&path, true)?, jobs);
-    }
+    let mut width = LiveStepWidth::at(Some(path.clone()), false);
+    assert_eq!(width.reread(), 8);
+    std::fs::write(&path, "[builder]\nstep_jobs = 3\n")?;
+    assert_eq!(width.reread(), 3);
+    std::fs::write(&path, "[builder]\nstep_jobs =")?;
+    assert_eq!(width.reread(), 3);
+    std::fs::remove_file(&path)?;
+    assert_eq!(width.reread(), 3);
+    std::fs::write(&path, "[builder]\nstep_jobs = 5\n")?;
+    assert_eq!(width.reread(), 5);
     Ok(())
 }
 

@@ -317,6 +317,7 @@ pub fn own(
             .arg("__prepared-step")
             .arg(tree)
             .arg(target)
+            .arg(hub::LiveStepWidth::new().reread().to_string())
             .stdout(Stdio::null());
         let name = target.to_str().context("invalid step")?;
         let outcome = checkout.with_step(name, |held, bytes| {
