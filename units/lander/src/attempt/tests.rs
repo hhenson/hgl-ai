@@ -57,6 +57,8 @@ fn a_refusal_belongs_to_its_attempt() {
 fn the_message_keeps_the_nanoseconds_and_a_fence_states_no_landing() -> Result<()> {
     let created = "2026-12-20T04:15:30.123456789Z";
     let land = Land {
+        repo: None,
+        issue: None,
         pr: 12,
         base: "a".repeat(40),
         head: "b".repeat(40),
