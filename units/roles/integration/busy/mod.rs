@@ -162,7 +162,7 @@ fn the_ready_build_follows_a_round_end_that_is_paid_late() {
 
 impl Fixture {
     /// The work of the held-up turn is pushed, and the journal keeps its Ready.
-    fn kept(&self) {
+    fn keeps_ready(&self) {
         let (first, git) = self.held_up();
         finish(git);
         assert_eq!(self.unprepared(&alone(&first, 2))["outcome"], "clean");
@@ -198,7 +198,7 @@ impl Fixture {
 #[test]
 fn a_refused_kept_ready_is_not_sent_later_where_the_journal_could_not_be_written() {
     let f = Fixture::new();
-    f.kept();
+    f.keeps_ready();
     let mut blocked = None;
     let request = again(&assign(), 3);
     let (output, p) = f.asked(&request, |p, role| {
@@ -223,7 +223,7 @@ fn a_refused_kept_ready_is_not_sent_later_where_the_journal_could_not_be_written
 #[test]
 fn a_kept_ready_outlives_a_turn_that_the_bridge_refuses() {
     let f = Fixture::new();
-    f.kept();
+    f.keeps_ready();
     let mut blocked = None;
     let request = again(&assign(), 3);
     let (output, p) = f.asked(&request, |p, role| {
@@ -243,7 +243,7 @@ fn a_kept_ready_outlives_a_turn_that_the_bridge_refuses() {
 #[test]
 fn a_kept_ready_outlives_a_role_that_is_killed_while_it_waits_for_the_bridge() {
     let f = Fixture::new();
-    f.kept();
+    f.keeps_ready();
     let (output, p) = f.asked(&again(&assign(), 3), |_, role| {
         role.kill();
         None
@@ -256,7 +256,7 @@ fn a_kept_ready_outlives_a_role_that_is_killed_while_it_waits_for_the_bridge() {
 #[test]
 fn a_kept_ready_that_cannot_be_dropped_is_not_asked_for_and_stays() {
     let f = Fixture::new();
-    f.kept();
+    f.keeps_ready();
     // Before the bridge is asked.
     let blocked = f.blocks_journal("unsent");
     let r = f.unprepared(&again(&assign(), 3));

@@ -1933,6 +1933,7 @@ async fn silence(f: &dyn Fixture, host: &str) {
         started_at: utc_stamp(f.clock().now()),
         at: utc_stamp(f.clock().now()),
         every_s: 0,
+        silent_after: crate::Alive::SILENT_AFTER,
     })
     .unwrap();
     match hub.doc_get(&sign).await.unwrap() {
