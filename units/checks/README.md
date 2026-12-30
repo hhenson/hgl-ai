@@ -139,9 +139,10 @@ schema can have known that field. That stays open, and the `oneOf` is `stricter`
 is a link under `contracts/`, or where a file without the schema suffix that a schema refers
 to gains a reference that leads to the changed schema.
 
-`one-area.tsv` lists paths that may change together across areas. A change under
-`recipes/` may include its pin tests and builder recipe examples. The `contracts`
-command still checks example compatibility. A change to `kit/Cargo.toml` or
+`one-area.tsv` lists paths that may change together across areas. The table is empty.
+Each tab-separated row requires a change to its first entry and permits only paths
+in that row. A trailing slash names a directory and all its contents.
+A change to `kit/Cargo.toml` or
 `kit/Cargo.lock` may refresh the locks of the units and of the tests in `integration/`: each
 is a regular file before and after, and
 nothing else changes. No other change crosses areas, also not one that adds this unit's

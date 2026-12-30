@@ -429,11 +429,10 @@ fn a_native_caller_runs_one_served_target() {
             &[("kit/Cargo.toml", None), ("units/tree/Cargo.lock", b)],
             None,
         ),
-        // The recipe row passes and is no native work; one more file is refused.
+        // A recipe and an example cross areas.
         (
             &[
                 ("recipes/a.toml", b),
-                ("crates/build/tests/recipes.rs", b),
                 (
                     "contracts/builder/file.builder.recipe.v1.examples/ok/x.json",
                     b,
@@ -461,17 +460,18 @@ fn a_native_caller_runs_one_served_target() {
 }
 
 #[test]
-fn the_recipe_row_passes_and_one_more_file_does_not() {
+fn a_recipe_and_a_contract_example_touch_two_areas() {
     let repo = repo();
     repo.write("recipes/a.toml", "b\n");
-    repo.write("crates/build/tests/recipes.rs", "b\n");
     repo.write(
         "contracts/builder/file.builder.recipe.v1.examples/ok/x.json",
         "b\n",
     );
-    assert_output(change(&repo, &["--base", "main"]), 0, &["change: pass"]);
-    repo.write("contracts/README.md", "b\n");
-    assert_output(change(&repo, &["--base", "main"]), 3, &["one-area"]);
+    assert_output(
+        change(&repo, &["--base", "main"]),
+        3,
+        &["one-area", "recipes/a.toml", "contracts other"],
+    );
 }
 
 #[test]
@@ -1312,7 +1312,11 @@ fn health_reports_git_one_area_and_schemas_in_both_forms() {
     let direct_text = assert_output(
         repo.command().args(["health"]).output().unwrap(),
         0,
-        &["ok   git:", "ok   one-area:", "ok   schemas:"],
+        &[
+            "ok   git:",
+            "ok   one-area: 0 exception row(s)",
+            "ok   schemas:",
+        ],
     );
     let grouped_text = assert_output(
         repo.command().args(["checks", "health"]).output().unwrap(),
