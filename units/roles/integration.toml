@@ -22,6 +22,6 @@ time = "30m"
 
 [[step]]
 name = "integration"
-run = 'HGL_AI_TEST_TREE="$HGL_AI_BUILD_DIR/tree/debug/tree" cargo test --locked --features integration --no-fail-fast --test integration --test integration_engine'
+run = "cargo test --locked --features integration --no-fail-fast --test integration --test integration_engine"
 needs = ["step:pack", "step:tree", "tool:cargo"]
 time = "60m"

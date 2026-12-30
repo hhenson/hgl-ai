@@ -748,8 +748,9 @@ fn assert_writer(r: &Value, j: &Value, start: &str) {
 
 impl Fixture {
     fn use_real_tree(&mut self) {
-        let binary = std::env::var_os("HGL_AI_TEST_TREE")
+        let build_dir = std::env::var_os("HGL_AI_BUILD_DIR")
             .expect("run the Roles integration recipe to build Tree");
+        let binary = PathBuf::from(build_dir).join("tree/debug/tree");
         std::os::unix::fs::symlink(binary, self.root.join("bin/tree")).unwrap();
         fs::rename(self.root.join("work/demo-12"), self.root.join("seed")).unwrap();
         fs::rename(&self.forge, self.root.join("demo.git")).unwrap();
