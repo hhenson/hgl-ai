@@ -22,9 +22,8 @@ async fn far(site: &mut Site, clock: &ScriptedClock) {
     });
 }
 
-/// The service takes no request while it handles an event, so a piece and a log wait for
-/// all that the event reads. Here both are asked for while a landing looks for a retry of
-/// its artifact.
+/// Ask for a piece and a log while the decision handler looks up the landing's builds.
+/// Count the hub calls of both event delivery and the subsequent cleanup.
 #[tokio::test(start_paused = true)]
 async fn a_piece_and_a_log_behind_a_landing_wait_for_no_read_of_each_build() {
     let (memory, clock) = fleet();
@@ -91,6 +90,10 @@ async fn a_piece_and_a_log_behind_a_landing_wait_for_no_read_of_each_build() {
     assert_eq!(status.stuck, None);
     let done = |(_, _, handled): &(_, _, Handled)| matches!(handled, Handled::Done);
     assert!(status.handled.iter().all(done), "{:?}", status.handled);
+
+    // Site::serve starts only the inbox. Drive the owner's cleanup of both
+    // tasks through the same metered hub before measuring the elapsed time.
+    site.worker.remove_saved(site.h.as_ref()).await;
 
     // One read of each build alone takes 24 s.
     let took = clock.now() - began;

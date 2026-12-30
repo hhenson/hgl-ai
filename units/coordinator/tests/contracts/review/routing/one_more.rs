@@ -674,6 +674,74 @@ async fn an_operators_step_does_not_count_and_is_not_refused() {
 }
 
 #[tokio::test]
+async fn a_later_turn_ending_during_the_rest_check_refuses_again() {
+    let (p, _, ctx) = coding().await;
+    let stop = idle(&p, "stop-1", |_| ());
+    play(&ctx, &stop).await;
+    let again = again("ask-1", &last(&p));
+    let mut operator = request("ov-1", 12, assign());
+    operator.body["item"]["repo"] = json!("demo");
+    set_aside(take(&ctx, &operator).await);
+    let note = assigns(&p).pop().unwrap();
+    over(&p, &note).await;
+
+    // Only the bridge document sees the later turn during the request.
+    let later = json!({"id":"20261220T110000Z-host-a-turn-2",
+        "binding":1,"notes":[{"id":note.env.id,"kind":"assign"}]});
+    revise(&p, "bridge.host-a", IMPL, |d| {
+        d["turns"] = json!([{"body":stop.body}]);
+        d["turn"] = later.clone();
+    })
+    .await;
+
+    // The note read falls between the two worker reads in at_rest.
+    let gate = p.hub.gate(&format!("get:doc.bridge.note.{}", note.env.id));
+    let finish = async {
+        gate.reached().await;
+        revise(&p, "bridge.host-a", IMPL, |d| {
+            d.as_object_mut().unwrap().remove("turn");
+            d["turns"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"body":later}));
+        })
+        .await;
+        gate.open();
+        std::future::pending::<()>().await;
+    };
+    let dispatch = service();
+    let why = tokio::select! {
+        why = refused(&dispatch, &ctx, &again) => why,
+        () = finish => unreachable!(),
+    };
+    assert!(
+        why.contains("a later turn of its worker has started"),
+        "{why}"
+    );
+    assert_eq!(assigns(&p).len(), 1);
+    assert!(
+        !decisions(&p, "assign").iter().any(|d| {
+            d.body["state"] == "applied" && d.body["asked"]["request"] == again.env.id
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_round_end_alone_in_the_worker_document_leaves_again_eligible() {
+    let (p, _, ctx) = coding().await;
+    let stop = idle(&p, "stop-1", |_| ());
+    play(&ctx, &stop).await;
+    revise(&p, "bridge.host-a", IMPL, |d| {
+        d["turns"] = json!([{"body":stop.body},{"body":{
+            "id":"20261220T110000Z-host-a-alone","binding":1,"can_write":false,"notes":[]
+        }}]);
+    })
+    .await;
+    given(&ctx, &again("ask-1", &last(&p))).await;
+    assert_eq!(assigns(&p).len(), 1);
+}
+
+#[tokio::test]
 async fn what_the_controller_cannot_answer_is_refused_with_the_reason() {
     let (p, _, ctx) = coding().await;
     play(&ctx, &idle(&p, "stop-1", |_| ())).await;
