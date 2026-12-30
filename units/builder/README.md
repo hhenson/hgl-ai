@@ -1638,6 +1638,21 @@ Only the operator's `tree-remove` override passes `--salvage`. It records
 the path tree returns for saved work and finishes pending cleanup, keeping
 any artifacts still used by a successful build of main.
 
+For a task, the builder keeps new local checkouts of that place waiting while
+it reads the life, records the affected builds and asks tree to remove it.
+It passes the listed life, including zero, and leaves it out when tree cannot
+tell the life. This lets tree keep a damaged place whole.
+
+If someone manually reopens the task in the same life between the builder's
+last look and removal, tree can remove the reopened place. Tree saves the
+work before removal so the operator can restore it from the saved path.
+
+`hgl-ai build status --salvage ID` shows the request ID, task and tree's
+answer in the builder's salvage journal. After an interruption the builder
+uses that answer to finish updating the original builds. If the override
+reports no recorded answer, the builder does not retry removal. The operator
+checks the place and runs `hgl-ai tree remove PLACE --salvage` by hand.
+
 The builder asks `tree list --no-size`: the walk for the sizes takes minutes on a
 host with many checkouts (#6569). A tree from before that option is asked without it.
 

@@ -127,6 +127,12 @@ impl Unit for Late {
             None => WayOutcome::Refused(self.no_work().into()),
         }
     }
+    async fn way_or_later(&self, ctx: &Ctx, m: &Message, ov: &Override) -> Option<WayOutcome> {
+        match self.builder.get() {
+            Some(builder) => builder.way_or_later(ctx, m, ov).await,
+            None => Some(WayOutcome::Refused(self.no_work().into())),
+        }
+    }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         match self.builder.get() {
             Some(builder) => builder.handle(ctx, m).await,

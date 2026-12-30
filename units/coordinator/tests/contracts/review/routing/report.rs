@@ -927,7 +927,7 @@ mod older;
 mod commit;
 
 #[path = "full.rs"]
-mod full;
+pub(super) mod full;
 
 #[tokio::test]
 async fn an_override_ready_turn_without_notes_resumes_the_work() {

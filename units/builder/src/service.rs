@@ -63,6 +63,12 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::faulty::{Fault, Faulty};
 type Bus = Arc<dyn Hub>;
+
+enum OutputCleanup {
+    Prune,
+    Retain,
+    Salvage,
+}
 pub(crate) const PREFIX: &str = "doc.builder.build.";
 /// What a record says of the plan of a whole repository (hgl-ai#3548).
 const PLAN: [&str; 2] = ["compared", "test_plan"];
@@ -592,11 +598,20 @@ impl Unit for Builder {
             Err(e) => WayOutcome::Refused(e.to_string()),
         }
     }
+    async fn way_or_later(&self, ctx: &Ctx, m: &Message, ov: &Override) -> Option<WayOutcome> {
+        if !matches!(ov.way.as_str(), "tree-remove" | "recipe") {
+            return Some(self.way(ctx, m, ov).await);
+        }
+        if let Err(error) = self.check(m) {
+            return Some(WayOutcome::Refused(error.to_string()));
+        }
+        self.jobs.tree_override(ctx.hub.clone(), m, ov).await
+    }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         if let Err(e) = self.check(m) {
             return Handled::Refused(e.to_string());
         }
-        match self.jobs.handle(ctx.hub.clone(), m).await {
+        match self.jobs.deliver(ctx.hub.clone(), m).await {
             Ok(()) => Handled::Done,
             Err(e) => Handled::Stuck(e.to_string()),
         }
@@ -630,7 +645,10 @@ pub struct Worker {
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     /// What the last look at the ages of the claims found.
     claims_seen: Arc<tokio::sync::watch::Sender<Option<hgl_ai_kit::Check>>>,
+    landing_saved: Arc<tokio::sync::Notify>,
+    saved_landings: Arc<Mutex<BTreeSet<String>>>,
     retry_landing: Arc<tokio::sync::Notify>,
+    tree_overrides: Arc<Mutex<HashMap<String, admin::Pending>>>,
     end_scan: Arc<tokio::sync::Mutex<Option<landing::EndScan>>>,
     /// A build has met a fault of main to tell.
     faults: Arc<tokio::sync::Notify>,
@@ -708,7 +726,10 @@ impl Worker {
             packs: Default::default(),
             unsubmitted: Default::default(),
             claims_seen: Default::default(),
+            landing_saved: Default::default(),
+            saved_landings: Default::default(),
             retry_landing: Default::default(),
+            tree_overrides: Default::default(),
             end_scan: Default::default(),
             faults: Default::default(),
             cleanup: Default::default(),
@@ -3204,9 +3225,19 @@ impl Worker {
         Ok(())
     }
     async fn mark_gone(&self, h: &dyn Hub, id: &str, retained: bool) -> Result<()> {
+        let cleanup = if retained {
+            OutputCleanup::Retain
+        } else {
+            OutputCleanup::Prune
+        };
+        self.clear_outputs(h, id, cleanup).await
+    }
+
+    async fn clear_outputs(&self, h: &dyn Hub, id: &str, cleanup: OutputCleanup) -> Result<()> {
         crate::build::check_build_id(id)?;
         let _access = self.pack_access.write().await;
         let _changes = self.pack_changes.lock().await;
+        let retained = !matches!(cleanup, OutputCleanup::Prune);
         let deferred = !retained && self.protected(h, id).await?;
         let retained = retained || deferred;
         if !retained {
@@ -3218,6 +3249,12 @@ impl Worker {
         // Publishing the final result can still advance the same record.
         loop {
             let mut d = get(h, id).await?;
+            // Automatic cleanup may have deferred pruning until a reservation
+            // ends. An older salvage must not change that decision, even on a
+            // retry after a revision conflict.
+            if matches!(cleanup, OutputCleanup::Salvage) && d.value["gone"] == true {
+                break;
+            }
             d.value["gone"] = true.into();
             if deferred {
                 d.value["prune_pending"] = true.into();
@@ -3313,7 +3350,9 @@ impl Worker {
             _ => bail!("unknown request"),
         }
     }
-    async fn handle(&self, h: Bus, m: &Message) -> Result<()> {
+    /// Persist the join before acknowledging the event. The owner uses its own
+    /// hub for removal, including after an unskip closes the delivery's hub.
+    async fn deliver(&self, h: Bus, m: &Message) -> Result<()> {
         self.check_identity(h.as_ref())?;
         let b = &m.body;
         if m.env.kind == "evt.lander.landed" {
@@ -3374,7 +3413,7 @@ impl Worker {
                 }
             }
             if let Some(part) = self.landing_part(h.as_ref(), m, builds).await? {
-                self.record_landing(h.as_ref(), repo, issue, part).await?;
+                self.queue_landing(h.as_ref(), repo, issue, part).await?;
                 if change.issue.is_none() {
                     // The end can be on record under the issue, and wait for this.
                     self.retry_landing.notify_one();
@@ -3385,7 +3424,7 @@ impl Worker {
             let repo = task.repo.as_deref().context("missing repo")?;
             let issue = task.issue.context("no issue")?;
             let (end, _) = self.end_part(h.as_ref(), m, repo, issue).await?;
-            self.record_landing(h.as_ref(), repo, issue, end).await?;
+            self.queue_landing(h.as_ref(), repo, issue, end).await?;
         }
         Ok(())
     }
@@ -3394,32 +3433,7 @@ impl Worker {
         let item = &m.body["item"];
         let mut change = Changed::default();
         match ov.way.as_str() {
-            "tree-remove" => {
-                let _lock = self.cleanup.lock().await;
-                let history = self.history(h.as_ref()).await?;
-                let changed = self.remove_override(item).await?;
-                if let [_, repo, number] =
-                    field(item, "id")?.split('=').collect::<Vec<_>>().as_slice()
-                {
-                    let issue = number.parse::<u64>()?;
-                    if self.finish_salvage(h.as_ref(), repo, issue).await? {
-                        return Ok(changed);
-                    }
-                    for doc in history.values() {
-                        let row = &doc.value;
-                        // A build that waits for another's result has freed its
-                        // tree. It still writes its answer at the revision it read.
-                        if !self.of_task_here(row, repo, issue)
-                            || row["gone"] == true
-                            || pending(row)
-                        {
-                            continue;
-                        }
-                        self.mark_gone(h.as_ref(), field(row, "id")?, true).await?;
-                    }
-                }
-                return Ok(changed);
-            }
+            "tree-remove" => return self.remove_override(h.as_ref(), item, &m.env.id).await,
             "settle" => return self.set_aside(h.as_ref(), m, item).await,
             "retire" | "resume" => {
                 let host = field(item, "id")?;

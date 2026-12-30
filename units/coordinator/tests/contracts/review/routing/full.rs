@@ -7,6 +7,21 @@ use crate::review::routing::sendbacks::{pin_update, started, unconfirmed_pin};
 
 const OTHER: &str = "doc.bridge.seat.worker.review.demo.77";
 
+/// Two control seats and the reviewer of demo#77 occupy all three places.
+pub(in crate::review::routing) async fn fill_pin_account(p: &Player) {
+    revise(p, "rules", "doc.rules.rules", |r| {
+        r["accounts"]["claude-a"]["workers"] = json!(3);
+    })
+    .await;
+    let doc = json!({"seat":{"kind":"worker","role":"review","repo":"demo","issue":77},
+        "repo":"demo","issue":77,
+        "bindings":[{"number":1,"model":NEON,"account":"claude-a","host":"host-a"}]});
+    p.connect("bridge.host-a")
+        .doc_create(OTHER, doc)
+        .await
+        .unwrap();
+}
+
 /// A Ready at HEAD whose review needs codex-b, under these rules. With `full`,
 /// the reviewer of demo#77 has that account's one place.
 async fn asking(full: bool, edit: impl FnOnce(&mut Value)) -> (Player, UnitToml, Ctx, Message) {
@@ -320,16 +335,7 @@ async fn a_takeover_that_waits_for_an_account_starts_once_when_it_has_room() {
         let (mut p, unit, ctx, _) = pin_update(1).await;
         let (key, _) = reading(&ctx, "claude-a").await;
         if full {
-            // Two control seats have the other places.
-            revise(&p, "rules", "doc.rules.rules", |r| {
-                r["accounts"]["claude-a"]["workers"] = json!(3);
-            })
-            .await;
-            let doc = json!({"seat":{"kind":"worker","role":"review","repo":"demo","issue":77},
-                "repo":"demo","issue":77,
-                "bindings":[{"number":1,"model":NEON,"account":"claude-a","host":"host-a"}]});
-            let bridge = p.connect("bridge.host-a");
-            bridge.doc_create(OTHER, doc).await.unwrap();
+            fill_pin_account(&p).await;
         } else {
             revise(&p, "usage", &key, |r| r["limit_reached"] = json!("primary")).await;
         }

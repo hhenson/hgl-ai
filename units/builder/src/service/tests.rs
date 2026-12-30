@@ -17,6 +17,15 @@ const SECOND: &str = "20261218-163500-4c2a20";
 const THIRD: &str = "20261218-163500-4c2a21";
 const CLAIM: &str = "doc.builder.admit.inputs";
 
+impl Worker {
+    /// Drive both delivery and the owner's cleanup step in worker fixtures.
+    async fn handle(&self, h: Bus, m: &Message) -> Result<()> {
+        self.deliver(h.clone(), m).await?;
+        self.remove_saved(h.as_ref()).await;
+        Ok(())
+    }
+}
+
 fn record(id: &str, status: &str) -> Value {
     json!({"v":1,"id":id,"repo":"demo","unit":"demo","purpose":"ready","host":"host-a",
     "platform":"linux","arch":"x86_64","executor":"local","status":status,
@@ -126,7 +135,7 @@ async fn decided(
     let place = hgl_ai_kit::Place::new("EVT", seq + 1);
     Message::decode(event.to_string().as_bytes(), place).unwrap()
 }
-fn hub() -> (MemoryHub, Bus) {
+pub(super) fn hub() -> (MemoryHub, Bus) {
     on(MemoryHub::scripted().0)
 }
 pub(super) fn on(hub: MemoryHub) -> (MemoryHub, Bus) {
@@ -656,7 +665,7 @@ async fn a_build_that_is_being_ended_is_not_dispatched() {
 
 struct Activation;
 impl Admin for Activation {
-    fn remove_place(&self, key: &str) -> Result<Value> {
+    fn remove_place(&self, key: &str, _: &str, _: Option<u64>) -> Result<Value> {
         Ok(json!({"key":key,"marked":true}))
     }
     fn refresh(&self, repo: &str, unit: &str) -> Result<()> {
@@ -2019,6 +2028,11 @@ async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool,
     let place = tempfile::tempdir().unwrap();
     let root = place.path().canonicalize().unwrap();
     let tree = root.join("tree");
+    std::fs::write(
+        root.join("list.json"),
+        r#"[{"key":"host-a=demo=12","life":0}]"#,
+    )
+    .unwrap();
     std::os::unix::fs::symlink(
         Path::new("tests/support/tree").canonicalize().unwrap(),
         &tree,
@@ -2080,6 +2094,7 @@ async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool,
     for message in &events {
         assert_eq!(builder.handle(&ctx, message).await, Handled::Done);
         assert_eq!(builder.handle(&ctx, message).await, Handled::Done);
+        builder.jobs.remove_saved(h.as_ref()).await;
     }
     let landing = "doc.builder.landing.demo.12";
     assert_eq!(
