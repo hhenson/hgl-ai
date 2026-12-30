@@ -29,11 +29,17 @@ pub(super) enum Formation<'a> {
 use crate::landing::lander_identity;
 
 #[derive(Debug)]
-pub(super) struct PrefixConflict(String);
+pub(super) enum PrefixConflict {
+    Included,
+    Merge(u64),
+}
 
 impl std::fmt::Display for PrefixConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Self::Included => f.write_str("head already included in the train"),
+            Self::Merge(pr) => write!(f, "conflicts with #{pr} in the train"),
+        }
     }
 }
 
@@ -171,7 +177,7 @@ impl Train {
             if parent == main || ws.is_ancestor(head, main).await? {
                 return Err(gone("BLOCKED", "already on main"));
             }
-            return Err(PrefixConflict("head already included in the train".into()).into());
+            return Err(PrefixConflict::Included.into());
         }
         let tree = match &cache {
             Some(m) if parent == main => Some(m.tree.clone()),
@@ -185,8 +191,7 @@ impl Train {
             {
                 for member in &self.members {
                     if ws.batch_tree(&member.merge, head).await?.is_none() {
-                        let why = format!("conflicts with #{} in the train", member.pr);
-                        return Err(PrefixConflict(why).into());
+                        return Err(PrefixConflict::Merge(member.pr).into());
                     }
                 }
             }
@@ -709,6 +714,9 @@ impl Lander {
         lane.train.as_mut().expect("train").compiling = cfg.is_some();
         let mut compiled_events = BTreeMap::new();
         let mut following: Vec<Candidate<'_>> = Vec::new();
+        // Flow destinations must check the entire queue for ancestors before
+        // dispatch. That full pass already has the successor's visits.
+        let full_flow = lane.flow_destination && matches!(formation, Formation::All);
         let mut unchanged = true;
         let mut successor = Train::default();
         let mut plans = Vec::new();
@@ -1074,7 +1082,7 @@ impl Lander {
                             && Some(&p.staged) == judged.staged.as_ref()
                             && (!units || p.targets == judged.targets)
                     });
-                    if matches!(formation, Formation::Later)
+                    if (full_flow || matches!(formation, Formation::Later))
                         && let Some(c) = cfg
                         && !candidates.is_empty()
                         && !judged.targets[0].platforms.is_empty()
@@ -1421,19 +1429,25 @@ impl Lander {
             let view = &candidates[current.width() - 1].view;
             let events =
                 complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
-            let look = ahead::Look {
+            let remote = lane.remotes.as_ref().context("no Git remotes")?;
+            let combined = full_flow && !following.is_empty();
+            let look = |later| ahead::Look {
                 config,
                 settings: s,
-                remote: lane.remotes.as_ref().context("no Git remotes")?,
+                remote,
                 gate: current,
                 later,
-                pinned: pinned_first,
+                pinned: pinned_first || combined,
                 batch,
                 events: &events,
                 compiled_events: &compiled_events,
                 successor: successor.paths.len(),
             };
-            kept_progress = Some(Box::pin(self.ahead(journal, look, train)).await?);
+            let progress = Box::pin(self.ahead(journal, look(later), train)).await?;
+            if combined && matches!(progress, Progress::Waiting) && train.failed_compile.is_none() {
+                Box::pin(self.ahead(journal, look(true), train)).await?;
+            }
+            kept_progress = Some(progress);
         } else if cfg.is_some()
             && journal.train_gate().is_none()
             && !journal.ahead().rows.is_empty()

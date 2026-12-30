@@ -294,6 +294,81 @@ async fn an_earlier_descendant_waits_for_its_ancestors_review() -> Result<()> {
     Ok(())
 }
 
+fn enable_compiles(run: &Run) -> Result<()> {
+    live::enable(run, 16, 4)?;
+    let file = run.fleet.dir.path().join("host.toml");
+    let mut text = std::fs::read_to_string(&file)?;
+    text.push_str("\n[lander.compile_ahead.demo]\nlength=1\nat_once=2\n");
+    std::fs::write(file, text)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn compiling_a_descendant_keeps_its_unreviewed_ancestor_in_the_queue() -> Result<()> {
+    let run = waiting_for_first_review(&["src/a", "src/b"], true, true).await?;
+    enable_compiles(&run)?;
+    flow_needs(&run, &["reviewed"]).await?;
+    remove_first_risk(&run).await?;
+    for missing in [true, false] {
+        if !missing {
+            restore_first_risk(&run).await?;
+        }
+        live::idle(&run).await;
+        let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
+        assert_eq!(
+            saved.value["review_wait"]["excluded"]["land-35"],
+            json!(["land-34"])
+        );
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        assert!(gates(&run.hub).is_empty());
+        assert!(landings(&run.hub).is_empty());
+    }
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn flow_compiles_past_a_conflicting_middle_head_on_the_pinned_tip() -> Result<()> {
+    let files = ["units/demo/src/a", "units/demo/src/a", "units/demo/src/b"];
+    let recipe = "[[step]]\nname='compile'\nrun='build'\n";
+    let tests = "[[step]]\nname='unit'\nrun='test'\n";
+    let rig = rig_with(
+        &[
+            ("units/demo/recipe.toml", recipe),
+            ("units/demo/tests.toml", tests),
+        ],
+        &[(files[0], "2\n")],
+    )
+    .await?;
+    let set = set_up(rig, Work::Silent, 6).await?;
+    let (run, later) = split_asks(set, &files, "", 1, None).await?;
+    caught_up(&run).await?;
+    enable_compiles(&run)?;
+    flow_needs(&run, &["tested"]).await?;
+    live::idle(&run).await;
+    let tip = live::saved_tip(&run).await?;
+    assert_eq!(tip.pr, 34);
+    assert_eq!(gates(&run.hub).len(), 1);
+    for ask in later {
+        trial::accepted(&run, ask).await?;
+    }
+    caught_up(&run).await?;
+    run.until(|hub| gates(hub).len() >= 2).await?;
+    let refused = stated(&run.hub, REFUSED);
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].body["request"], "land-35");
+    assert_eq!(live::saved_tip(&run).await?, tip);
+    assert_eq!(gates(&run.hub), [(34, tip.main), (36, tip.merge)]);
+    assert!(
+        stated(&run.hub, GATE)
+            .iter()
+            .all(|m| m.body["compile_only"]["keep"].is_object())
+    );
+    assert!(landings(&run.hub).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
 async fn remove_first_risk(run: &Run) -> Result<()> {
     let forge = run.fleet.hub("forge");
     let key = "doc.forge.risk.demo.34";

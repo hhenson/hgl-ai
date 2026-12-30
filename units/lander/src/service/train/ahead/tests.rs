@@ -885,7 +885,26 @@ async fn expiry_cannot_take_a_slot_already_used_by_the_successor() -> Result<()>
         assert_eq!(peer.sent("req.builder.run"), 2);
         j.release().await?;
     }
-    let mut j = peer.take("drain").await?;
+    let mut j = peer.take("successor-failed").await?;
+    let row = &j.ahead().rows[1];
+    let red = record_compile(&builder, row, true).await?;
+    let mut proofs = proofs;
+    proofs.insert(row.jobs[0].build().to_owned(), red);
+    let mut train = Train::default();
+    peer.drive(&mut j, &mut train, true, &proofs, &[]).await?;
+    assert!(train.failed_compile.is_none());
+    assert_eq!(j.ahead().running(), 0);
+    j.release().await?;
+    let mut j = peer.take("retry-prefix").await?;
+    peer.step(&mut j, false, &proofs, &[]).await?;
+    assert_eq!(j.ahead().running(), 1);
+    assert_ne!(j.ahead().rows[0].jobs[0].build(), id);
+    assert_eq!(peer.sent("req.builder.run"), 3);
+    // The failed compile kept no pack.
+    let key = format!("doc.builder.build.{}", j.ahead().rows[1].jobs[0].build());
+    let mut doc = builder.doc_get(&key).await?.unwrap();
+    doc.value["reservation_ended"] = json!({"reason":"release","at":"20261218T164530Z"});
+    builder.doc_update(&key, doc.value, doc.revision).await?;
     peer.lander
         .clean_ahead(&mut j, &peer.settings.figures, true)
         .await?;

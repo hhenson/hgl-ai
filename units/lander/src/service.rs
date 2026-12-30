@@ -3325,9 +3325,11 @@ impl Lander {
         };
         let staged = match staged {
             Ok(staged) => staged,
-            Err(e) if e.is::<train::PrefixConflict>() => {
+            Err(e) if let Some(conflict) = e.downcast_ref::<train::PrefixConflict>() => {
                 j.prefix_conflict = true;
-                let ahead = lane.train.as_ref().is_some_and(|t| t.compiling);
+                // An included ancestor still needs its own flow judgement.
+                let ahead = matches!(conflict, train::PrefixConflict::Merge(_))
+                    && lane.train.as_ref().is_some_and(|t| t.compiling);
                 let why = train::ahead::conflict(ahead, &e.to_string());
                 j.standing.take::<()>(6, Err(why));
                 return Ok(j);

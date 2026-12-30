@@ -529,6 +529,7 @@ impl Lander {
                 busy += 1;
             }
             let mut compiled = true;
+            let mut finished = true;
             let mut failed = None;
             let mut notes = Vec::new();
             for (k, job) in row.jobs.iter_mut().enumerate() {
@@ -543,6 +544,15 @@ impl Lander {
                 } else {
                     job.status(b, self.now(), cfg.timeout_seconds)
                 };
+                // A completed build frees capacity even if its event or a
+                // lower prefix is still missing. Count every target first.
+                finished &= job.declined
+                    || b.is_some_and(|doc| {
+                        matches!(
+                            doc["status"].as_str(),
+                            Some("pass" | "fail" | "not-run" | "stopped")
+                        )
+                    });
                 let wait = job.retry.is_some_and(|t| t > self.now());
                 notes.push(format!(
                     "{} {} build {}",
@@ -640,11 +650,11 @@ impl Lander {
                 }
                 return Ok(Progress::Waiting);
             }
-            if compiled {
+            if finished {
                 if !row.compiled && !row.waiting_slot {
                     busy = busy.saturating_sub(1);
                 }
-                row.waiting_slot = false;
+                row.waiting_slot = !compiled;
             } else if row.compiled {
                 row.waiting_slot = true;
             }
