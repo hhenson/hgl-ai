@@ -25,7 +25,8 @@ impl Source for Example {
 macro_rules! fixture {
     ($name:literal) => {
         serde_json::from_str::<Value>(include_str!(concat!(
-            "../../../../../../contracts/",
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contracts/",
             $name,
             ".json"
         )))
@@ -740,3 +741,5 @@ async fn a_release_cut_needs_the_nightly_step_in_the_plan_and_in_the_results() {
     }
     e.release_single("cuts/a").await.unwrap();
 }
+
+mod kept;
