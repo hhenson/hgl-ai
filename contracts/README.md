@@ -333,8 +333,12 @@ and locked Forge facts against that list, trimming whitespace and ignoring
 ASCII case. Check the destination for an active repository freeze in the
 bound rules document at the final decision. Read the bound owner thread
 set and refuse an open question on the PR, its task or any issue it
-closes, using the bound risk record for those identities. Check their
-current labels against the destination's `owner_question_labels` in the
+closes, using the bound risk record for those identities. Split the
+thread's issue reference at the last `#`. Compare the numeric issue
+number and the ASCII-lowercased last slash-separated component of the
+repository name on both sides. For example, `DEMO#12` and `team/demo#12`
+both match `demo#12`. Compare their current labels to the destination's
+`owner_question_labels` without regard to ASCII case, using the
 landing settings identified by `evidence.settings`. The default is
 `["needs-owner"]`. An empty list disables only the question label check.
 Refuse when any check fails or its inputs cannot be verified.
