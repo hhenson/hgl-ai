@@ -41,6 +41,9 @@ path, it prefers a host that can run both plans. Otherwise it tries the
 pull request plan first. Checkout checks the SDKs for the actual plan
 before execution. If a different host is needed, the build keeps its ID
 and moves to an eligible peer. An explicit host pin prevents a move.
+A host that was away can reclaim the build once its old attempt has
+stopped. A host that already checked the plan and lacked an SDK is
+excluded from further transfers of that build.
 
 Admission checks the deadline once when it acquires the pack lock.
 Release, expiry and pruning wait for that decision, even if verification

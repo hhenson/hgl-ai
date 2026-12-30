@@ -337,9 +337,11 @@ impl Worker {
             let id = field(r, "id")?;
             // The same request may come here meanwhile. The job that starts first takes
             // the record.
-            if r["host"] == self.lane.cfg.host
-                && r["status"] == "queued"
-                && !accepted::is_unplaced(r)
+            if r["compile_return"] == self.lane.cfg.host
+                && self.accept_compile_return(h.as_ref(), doc).await?
+                || r["host"] == self.lane.cfg.host
+                    && r["status"] == "queued"
+                    && !accepted::is_unplaced(r)
             {
                 self.dispatch(h.clone(), id.into());
             }

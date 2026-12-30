@@ -385,8 +385,23 @@ impl Worker {
             mut recipe,
             packages,
             pending_omissions,
-            release_cut,
+            mut release_cut,
         } = self.placement_data_at(h, b, resolved, installed).await?;
+        // A shared request can have been placed by a peer without the
+        // candidate tree. Let that provisional host reach checkout even
+        // when its own comparison already picks the other trigger.
+        if release_cut.is_some()
+            && crate::lane::compile::kept_repository(b)
+            && let Target::Delivery(_, request, delivery) = target
+            && delivery
+                .filter(|m| m.env.host.is_some())
+                .map(passed_copy)
+                .transpose()?
+                .unwrap_or(true)
+            && !ready::pinned(h, request).await?
+        {
+            release_cut = None;
+        }
         let trigger = request::trigger(b);
         let steps: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
         let checks = b["repo"] == crate::unit::HOME;
@@ -743,7 +758,7 @@ impl Worker {
             row.reachable
                 && row.platform == platform
                 && row.label != self.lane.cfg.host
-                && !had(r, &row.label)
+                && !absent::sdk_mismatch(r, &row.label)
                 && sdk::eligible(&actual, &plan, row)
         });
         prefer_able(&mut rows, &refusing, None);

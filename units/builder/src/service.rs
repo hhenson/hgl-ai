@@ -1438,7 +1438,10 @@ impl Worker {
                 self.free_owned(h.as_ref(), id).await?,
                 "checkout still in use"
             );
-            return self.queue_compile_on(h.as_ref(), &mut d, &host).await;
+            drop(slot);
+            return self
+                .queue_compile_on(h.as_ref(), &mut d, &host, cancel)
+                .await;
         }
         if r["unit"] == "release" {
             r["packed"] = job.packed.clone();

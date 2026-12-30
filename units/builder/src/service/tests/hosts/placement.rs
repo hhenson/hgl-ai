@@ -645,30 +645,7 @@ async fn explicit_names_include_generated_checks_and_require_every_cpu_match() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn split_gate_sdks_follow_the_plan_even_when_the_other_host_is_idle() {
-    let (memory, _) = fleet();
-    let site = Site::new(&memory, LINUX).await;
-    up(&memory, MAC).await;
-    let mut cfg = site.worker.lane.cfg.clone();
-    let peer = cfg.peers.get_mut(MAC).unwrap();
-    peer.platform = Platform::Linux;
-    peer.arch = "x86_64".into();
-    peer.sdks.insert("night".into());
-    let mut lane = Lane::for_shell(cfg).await.unwrap();
-    let local = Local::new(
-        lane.cfg.root.clone(),
-        [("pr".into(), "sdk".into())].into(),
-        Default::default(),
-    );
-    lane.exec = Arc::new(local.on_platform(Platform::Linux));
-    lane.arch = "x86_64".into();
-    let worker = Worker::new(lane);
-    let h = site.h.as_ref();
-    let base = "b".repeat(40);
-    let dir = worker.lane.cfg.root.join("placement").join(&base);
-    fs::create_dir_all(&dir).unwrap();
-    let text = r#"
+const SPLIT: &str = r#"
 repo="demo"
 unit="repository"
 [[step]]
@@ -688,13 +665,183 @@ parser="cargo"
 on=["nightly"]
 needs=["sdk:night"]
 "#;
-    fs::write(dir.join("repository"), text).unwrap();
+
+async fn split_worker(site: &Site, here: &str, there: &str, comparison: bool) -> Worker {
+    let mut cfg = site.worker.lane.cfg.clone();
+    let peer = cfg.peers.values_mut().next().unwrap();
+    peer.platform = Platform::Linux;
+    peer.arch = "x86_64".into();
+    peer.sdks.insert(there.into());
+    let dir = cfg.root.join("placement").join("b".repeat(40));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("repository"), SPLIT).unwrap();
+    if comparison {
+        cfg.placement_sources.insert("demo".into(), "source".into());
+    }
+    let mut lane = Lane::for_shell(cfg).await.unwrap();
+    lane.exec = Arc::new(crate::selection::tests::FakeExec {
+        sdks: vec![here.into()],
+        placement: comparison.then_some((
+            SPLIT,
+            r#"repo="demo"
+unit="repository"
+[[step]]
+name="suite"
+run="true"
+on=["nightly","release"]
+[release]
+paths=["releases"]
+steps=["suite"]
+"#,
+        )),
+        tree: Some(vec!["releases/new"]),
+        ..Default::default()
+    });
+    lane.arch = "x86_64".into();
+    Worker::new(lane)
+}
+
+fn split_ask(h: &dyn Hub) -> Message {
+    let base = "b".repeat(40);
     let mut ask = gate();
     ask.env.v = 3;
     ask.body = json!({"id":FIRST,"purpose":"gate","repo":"demo","unit":"repository",
         "base":base,"head":ask.env.about.as_ref().unwrap().head,"issue":34,"requester":"lander",
         "platform":"linux","arch":"x86_64","full":true,
         "compile_only":{"keep":{"stack":FIRST,"until":utc_stamp(h.clock().now() + chrono::Duration::minutes(5))},"quick_steps":[]}});
+    ask
+}
+
+fn split_steps(
+    recipe: &crate::Recipe,
+    trigger: &crate::build::Trigger,
+) -> BTreeMap<String, crate::selection::StepPlan> {
+    crate::selection::plan_for(
+        recipe.steps.iter().collect(),
+        trigger,
+        crate::selection::Purpose::Gate,
+        |_| crate::build::StepSelection::Matched,
+    )
+    .into_iter()
+    .map(|(step, plan)| (step.name.clone(), plan))
+    .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn provisional_delivery_can_learn_of_a_release_cut() {
+    let (memory, _) = fleet();
+    let mut a = Site::new(&memory, LINUX).await;
+    let mut b = Site::new(&memory, MAC).await;
+    a.worker = split_worker(&a, "pr", "night", true).await;
+    b.worker = split_worker(&b, "night", "pr", false).await;
+    let h = a.h.as_ref();
+    let ask = split_ask(h);
+    let passed = pass_to_linux(&b, &a, &ask).await;
+    assert_eq!(a.worker.route(h, &ask).await.unwrap().as_deref(), Some(MAC));
+    let route = format!("doc.builder.request-host.{}.{}", ask.env.kind, ask.env.id);
+    owner::replace(h, &route, json!({"host":LINUX,"passed":true}))
+        .await
+        .unwrap();
+    let mut row = a
+        .worker
+        .initial(h, FIRST, json!({"request":passed.to_json()}));
+    a.worker.admit_request(h, &passed, &mut row).await.unwrap();
+    let recipe = crate::Recipe::parse(SPLIT).unwrap();
+    let steps = split_steps(&recipe, &crate::build::Trigger::Nightly);
+    assert_eq!(
+        a.worker
+            .checked_compile_host(h, &row, &recipe, &steps)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(MAC)
+    );
+    assert_eq!(row["status"], "queued");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovered_host_can_take_a_compile_back_after_its_old_attempt_stops() {
+    let (memory, _) = fleet();
+    let a = Site::new(&memory, LINUX).await;
+    let b = Site::new(&memory, MAC).await;
+    let original = split_worker(&a, "pr", "night", false).await;
+    let peer = split_worker(&b, "night", "pr", false).await;
+    let h = b.h.as_ref();
+    let ask = split_ask(h);
+    let mut row = peer.initial(h, FIRST, json!({"request":ask.to_json()}));
+    row["status"] = "running".into();
+    row["moved"] = json!([{"from":LINUX,"at":utc_stamp(h.clock().now())}]);
+    h.doc_create(&key(FIRST), row.clone()).await.unwrap();
+    let recipe = crate::Recipe::parse(SPLIT).unwrap();
+    let steps = split_steps(&recipe, &request::trigger(&ask.body));
+    let host = peer
+        .checked_compile_host(h, &row, &recipe, &steps)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(host, LINUX);
+    let mut d = get(h, FIRST).await.unwrap();
+    let mut wake = a.h.doc_watch(&owner::late_doc(LINUX)).await.unwrap();
+    let receive = async {
+        wake.next().await.unwrap().unwrap();
+        let offer = get(h, FIRST).await.unwrap();
+        assert_eq!(offer.value["host"], MAC);
+        original
+            .active
+            .lock()
+            .unwrap()
+            .insert(FIRST.into(), Cancel::default());
+        assert!(
+            !original
+                .accept_compile_return(a.h.as_ref(), &offer)
+                .await
+                .unwrap()
+        );
+        original.active.lock().unwrap().remove(FIRST);
+        peer.end_pack(h, FIRST, Some(FIRST)).await.unwrap();
+        assert!(
+            !original
+                .accept_compile_return(a.h.as_ref(), &offer)
+                .await
+                .unwrap()
+        );
+        let offer = get(h, FIRST).await.unwrap();
+        assert!(
+            original
+                .accept_compile_return(a.h.as_ref(), &offer)
+                .await
+                .unwrap()
+        );
+    };
+    let cancel = Cancel::default();
+    let (sent, ()) = tokio::join!(peer.queue_compile_on(h, &mut d, &host, &cancel), receive);
+    sent.unwrap();
+    let returned = get(h, FIRST).await.unwrap().value;
+    assert_eq!(returned["host"], LINUX);
+    assert_eq!(returned["status"], "queued");
+    assert_eq!(returned["asked"], row["asked"]);
+    assert_eq!(returned["reservation_ended"]["reason"], "release");
+    assert!(returned["compile_return"].is_null());
+    assert_eq!(returned["moved"][1]["sdk_mismatch"], true);
+    // Even if a peer advertises stale inventory, a confirmed mismatch
+    // for this build cannot lead to another round trip.
+    row["moved"][0]["sdk_mismatch"] = true.into();
+    assert!(
+        peer.checked_compile_host(h, &row, &recipe, &steps)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn split_gate_sdks_follow_the_plan_even_when_the_other_host_is_idle() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    up(&memory, MAC).await;
+    let worker = split_worker(&site, "pr", "night", false).await;
+    let h = site.h.as_ref();
+    let ask = split_ask(h);
+    let base = "b".repeat(40);
     let busy = worker.slots.acquire().await.unwrap();
     assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
     drop(busy);
@@ -702,20 +849,12 @@ needs=["sdk:night"]
     // Checkout alone sees the candidate tests.toml. The filtered recipe
     // still includes skipped rows for the gate receipt.
     let mut r = worker.initial(h, FIRST, json!({"request":ask.to_json()}));
-    let recipe = crate::Recipe::parse(text).unwrap();
+    let recipe = crate::Recipe::parse(SPLIT).unwrap();
     for (trigger, expected) in [
         (request::trigger(&ask.body), None),
         (crate::build::Trigger::Nightly, Some(MAC)),
     ] {
-        let steps = crate::selection::plan_for(
-            recipe.steps.iter().collect(),
-            &trigger,
-            crate::selection::Purpose::Gate,
-            |_| crate::build::StepSelection::Matched,
-        )
-        .into_iter()
-        .map(|(step, plan)| (step.name.clone(), plan))
-        .collect();
+        let steps = split_steps(&recipe, &trigger);
         let host = worker
             .checked_compile_host(h, &r, &recipe, &steps)
             .await
@@ -744,7 +883,10 @@ needs=["sdk:night"]
             h.doc_create(&key(FIRST), r.clone()).await.unwrap();
             let mut d = get(h, FIRST).await.unwrap();
             worker.end_pack(h, FIRST, Some(FIRST)).await.unwrap();
-            worker.queue_compile_on(h, &mut d, &host).await.unwrap();
+            worker
+                .queue_compile_on(h, &mut d, &host, &Cancel::default())
+                .await
+                .unwrap();
             let moved = get(h, FIRST).await.unwrap().value;
             assert_eq!(moved["host"], MAC);
             assert_eq!(moved["status"], "queued");

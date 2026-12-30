@@ -378,6 +378,9 @@ pub(crate) mod tests {
 
     #[derive(Default)]
     pub(crate) struct FakeExec {
+        pub(crate) sdks: Vec<String>,
+        /// Candidate build and test files for a fast-forward comparison.
+        pub(crate) placement: Option<(&'static str, &'static str)>,
         pub(crate) diff_changed: bool,
         /// A scripted tree: the paths the change touches. Diffs answer by matching their
         /// pathspecs against it, as git does; without it `diff_changed` answers every diff.
@@ -396,7 +399,7 @@ pub(crate) mod tests {
             "fake"
         }
         fn sdk_names(&self) -> Vec<String> {
-            Vec::new()
+            self.sdks.clone()
         }
         fn sdk(&self, _: &str) -> Option<String> {
             None
@@ -434,6 +437,22 @@ pub(crate) mod tests {
         }
         fn git(&self, _: &str, args: &[&str]) -> Result<Out, HostError> {
             self.ran.lock().unwrap().push(args[0].into());
+            if let Some((recipe, tests)) = self.placement {
+                let text = match args {
+                    ["merge-base", base, _] => Some(*base),
+                    ["show", file] if file.ends_with(":recipe.toml") => Some(recipe),
+                    ["show", file] if file.ends_with(":tests.toml") => Some(tests),
+                    _ => None,
+                };
+                if let Some(text) = text {
+                    return Ok(Out {
+                        ok: true,
+                        code: Some(0),
+                        stdout: text.into(),
+                        ..Default::default()
+                    });
+                }
+            }
             if self
                 .fail
                 .is_some_and(|f| args.iter().any(|a| a.contains(f)))
