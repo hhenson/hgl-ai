@@ -1,4 +1,4 @@
-//! Stalls (`evt.watcher.stall.v2`) and their re-notification on later `watch` ticks
+//! Stalls (`evt.watcher.stall`) and their re-notification on later `watch` ticks
 //! (`evt.scheduler.tick.v1`): initial urgent push, deduplication, doubling repeat wait,
 //! current-state verification via `doc.state.*`, and clearing once resolved.
 
@@ -143,6 +143,8 @@ pub struct ActiveStall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_seq: Option<u64>,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reader_wait: Option<ReaderWait>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, String>,
     #[serde(default = "default_true")]
@@ -200,9 +202,16 @@ pub enum Decision {
     Push { repeat: bool, state_backed: bool },
 }
 
+pub(crate) struct Observation {
+    pub key: String,
+    pub superseded: Option<String>,
+}
+
 /// Parameters for committing a handled `evt.watcher.stall` into `doc.notifier.stalls`.
 pub struct RecordInput<'a> {
     pub msg: &'a Message,
+    pub key: &'a str,
+    pub superseded: Option<&'a str>,
     pub urgent: bool,
     pub pushed: bool,
     pub repeat: bool,
@@ -211,6 +220,42 @@ pub struct RecordInput<'a> {
     pub rules: &'a Value,
     pub rows: &'a [Row],
     pub tuning: &'a Tuning,
+}
+
+/// A reader observation can omit either optional identifier. Keep the most specific
+/// identity separately so learning a reader never changes a queued reminder's key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ReaderWait {
+    service: String,
+    since: String,
+    stream: Option<String>,
+    reader: Option<String>,
+}
+
+impl ReaderWait {
+    fn of(body: &Value) -> Option<Self> {
+        (body["kind"] == "reader_stopped").then(|| Self {
+            service: canonical_token(text(body, "service")),
+            since: text(body, "since").to_owned(),
+            stream: body["stream"].as_str().map(canonical_token),
+            reader: body["reader"].as_str().map(canonical_token),
+        })
+    }
+
+    fn compatible(&self, other: &Self) -> bool {
+        let agrees = |a: &Option<String>, b: &Option<String>| a.is_none() || b.is_none() || a == b;
+        self.service == other.service
+            && self.since == other.since
+            && agrees(&self.stream, &other.stream)
+            && agrees(&self.reader, &other.reader)
+    }
+
+    fn refines(&self, other: &Self) -> bool {
+        self != other
+            && self.compatible(other)
+            && (other.stream.is_none() || self.stream.is_some())
+            && (other.reader.is_none() || self.reader.is_some())
+    }
 }
 
 fn bytes(v: &impl Serialize) -> usize {
@@ -230,6 +275,60 @@ fn add_wait(at: Time, wait: chrono::Duration) -> Time {
 }
 
 impl Ledger {
+    fn observation(&self, msg: &Message, urgent: bool) -> Observation {
+        let single = |key| Observation {
+            key,
+            superseded: None,
+        };
+        let base = key(&msg.body);
+        let Some(wait) = ReaderWait::of(&msg.body) else {
+            return single(base);
+        };
+        let known = || {
+            self.active.iter().filter_map(|(key, entry)| {
+                entry.reader_wait.as_ref().map(|identity| (key, identity))
+            })
+        };
+        if let Some((key, _)) = known().find(|(_, identity)| **identity == wait) {
+            let mut candidates = known()
+                .filter(|(other_key, identity)| *other_key != key && wait.compatible(identity));
+            if urgent
+                && let Some((identified_key, identity)) = candidates.next()
+                && candidates.next().is_none()
+                && identity.refines(&wait)
+            {
+                return Observation {
+                    key: identified_key.clone(),
+                    superseded: Some(key.clone()),
+                };
+            }
+            return single(key.clone());
+        }
+        // A partial observation can identify one known wait. A more specific observation
+        // can refine a partial wait only if that partial wait has no other possible owner.
+        // A non-urgent partial report can clear only its own identity. It may lack
+        // fields that still make a compatible, more specific reader report urgent.
+        let mut matches = known().filter(|(_, identity)| wait.compatible(identity));
+        if urgent
+            && let Some((key, identity)) = matches.next()
+            && matches.next().is_none()
+            && !known().any(|(other_key, other)| {
+                other_key != key && identity.compatible(other) && !wait.compatible(other)
+            })
+        {
+            return single(key.clone());
+        }
+        if self
+            .active
+            .get(&base)
+            .is_some_and(|entry| entry.reader_wait.is_some())
+        {
+            // This key began as a partial identity and now belongs to a specific wait.
+            return single(short(format!("{base}:{}", msg.env.id)));
+        }
+        single(base)
+    }
+
     /// Whether `key` is specifically recorded as evicted under size pressure rather than
     /// cleared or resolved. Never falls back to the lifetime `dropped` counter.
     pub fn was_evicted(&self, key: &str) -> bool {
@@ -339,30 +438,31 @@ pub(crate) async fn decide(
     msg: &Message,
     urgent: bool,
     at: Time,
-) -> hub::Result<Decision> {
+) -> hub::Result<(Decision, Observation)> {
     let (ledger, _) = load(hub).await?;
+    let observation = ledger.observation(msg, urgent);
     if ledger.seen_events.contains(&msg.env.id) {
-        return Ok(Decision::Duplicate);
+        return Ok((Decision::Duplicate, observation));
     }
     if !urgent {
-        return Ok(Decision::Suppress);
+        return Ok((Decision::Suppress, observation));
     }
-    let k = key(&msg.body);
-    match ledger.active.get(&k) {
-        None => Ok(Decision::Push {
+    let decision = match ledger.active.get(&observation.key) {
+        None => Decision::Push {
             repeat: false,
             state_backed: false,
-        }),
-        Some(entry) if has_new_gate_id(&msg.body, &entry.named_ids) => Ok(Decision::Push {
+        },
+        Some(entry) if has_new_gate_id(&msg.body, &entry.named_ids) => Decision::Push {
             repeat: false,
             state_backed: entry.state_backed,
-        }),
-        Some(entry) if at >= entry.next_push => Ok(Decision::Push {
+        },
+        Some(entry) if at >= entry.next_push => Decision::Push {
             repeat: true,
             state_backed: entry.state_backed,
-        }),
-        Some(_) => Ok(Decision::Suppress),
-    }
+        },
+        Some(_) => Decision::Suppress,
+    };
+    Ok((decision, observation))
 }
 
 /// Bounded rule-matching projection extracted from an `evt.watcher.stall` body.
@@ -458,7 +558,8 @@ pub fn summary_for(msg: &Message, title_chars: usize) -> String {
 /// Record a handled `evt.watcher.stall` in `doc.notifier.stalls`.
 pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     let msg = input.msg;
-    let k = key(&msg.body);
+    let k = input.key;
+    let reader_wait = ReaderWait::of(&msg.body);
     let target = state_target(&msg.body);
     let state_backed = match target.doc_key() {
         Some(doc_key) => hub.doc_get(doc_key).await?.is_some(),
@@ -477,18 +578,26 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     let rule_every = rule_every_secs(input.rules, &kind);
     let ids = gate_ids(&msg.body);
     let base = input.hold.map_or(input.at, |h| h.until.max(input.at));
-    change(hub, Some(&k), |ledger| {
+    change(hub, Some(k), |ledger| {
         if ledger.seen_events.contains(&msg.env.id) {
             return false;
         }
         push_capped(&mut ledger.seen_events, msg.env.id.clone(), KEPT);
-        ledger.evicted.retain(|x| x != &k);
+        ledger.evicted.retain(|x| x != k);
+        if let Some(superseded) = input.superseded {
+            ledger.active.remove(superseded);
+        }
         if !input.urgent {
-            ledger.active.remove(&k);
+            ledger.active.remove(k);
             return true;
         }
-        match ledger.active.get_mut(&k) {
+        match ledger.active.get_mut(k) {
             Some(entry) => {
+                if let Some(observed) = &reader_wait {
+                    let identity = entry.reader_wait.get_or_insert_with(|| observed.clone());
+                    identity.stream = identity.stream.take().or_else(|| observed.stream.clone());
+                    identity.reader = identity.reader.take().or_else(|| observed.reader.clone());
+                }
                 let new_work =
                     !ids.is_empty() && ids.iter().any(|id| !entry.named_ids.contains(id));
                 for id in &ids {
@@ -530,11 +639,12 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                 let count = u32::from(input.pushed).max(1);
                 let wait = input.tuning.stall_backoff(count, rule_every);
                 ledger.active.insert(
-                    k.clone(),
+                    k.to_owned(),
                     ActiveStall {
                         event_id: msg.env.id.clone(),
                         event_seq: Some(msg.place.seq),
                         kind: kind.clone(),
+                        reader_wait: reader_wait.clone(),
                         fields: snap.fields.clone(),
                         fields_complete: snap.complete,
                         rows_ref: rows_ref.clone(),
@@ -1322,7 +1432,7 @@ fn seat_parts_display(v: &Value) -> String {
 
 /// Canonical deduplication key for an `evt.watcher.stall` body, naming the stalled thing
 /// rather than moving counters or event ids. Includes `since` for `ready_stalled` and
-/// `not_run_wait` build/run so a fresh wait after resolution/retry alerts immediately;
+/// `reader_stopped` and `not_run_wait` build/run so a fresh wait alerts immediately;
 /// gate stalls key by `(repo, pr, head, main)` and track `named_ids`.
 pub fn key(b: &Value) -> String {
     let raw = match text(b, "kind") {
@@ -1374,6 +1484,18 @@ pub fn key(b: &Value) -> String {
         "unread_inbox" => format!("unread_inbox:{}", text(b, "seat")),
         "schedule_missed" => format!("schedule_missed:{}", text(b, "schedule")),
         "scheduler_stale" => "scheduler_stale".into(),
+        "reader_stopped" => {
+            let wait = [
+                text(b, "service"),
+                text(b, "stream"),
+                text(b, "reader"),
+                text(b, "since"),
+            ];
+            format!(
+                "reader_stopped:{}",
+                serde_json::to_string(&wait).expect("reader wait fields are strings")
+            )
+        }
         "restart_hold" => format!("restart_hold:{}:{}", text(b, "host"), num(b, "hold")),
         "reboot_pending" => format!("reboot_pending:{}", text(b, "host")),
         "not_run_wait" => match text(b, "target") {
@@ -1439,6 +1561,17 @@ pub fn title(on: &str, b: &Value, repeat: bool) -> String {
 
 fn detail(on: &str, b: &Value) -> String {
     match text(b, "kind") {
+        "reader_stopped" => {
+            let mut service = text(b, "service").to_owned();
+            if let Some(initial) = service.get_mut(..1) {
+                initial.make_ascii_uppercase();
+            }
+            format!(
+                "{service} reader stopped ({} waiting) since {}",
+                num(b, "waiting"),
+                text(b, "since")
+            )
+        }
         "nightly" => {
             let mut s = format!(
                 "nightly {} {} {}",
@@ -1892,6 +2025,7 @@ mod tests {
                     event_id: format!("e-{n}"),
                     event_seq: Some(n as u64 + 1),
                     kind: "disk".into(),
+                    reader_wait: None,
                     fields: BTreeMap::from([
                         ("kind".into(), "disk".into()),
                         ("level".into(), "critical".into()),
