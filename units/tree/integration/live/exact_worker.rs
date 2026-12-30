@@ -108,9 +108,9 @@ fn verify_head_refuses_missing_and_local_only_commits_without_changing_a_tree() 
 #[test]
 fn verify_head_refuses_an_annotated_tag_object() {
     let f = Fixture::new();
-    f.git
-        .run(&f.seed, ["tag", "-a", "v1", "-m", "tag", &f.base])
-        .unwrap();
+    let mut args = testing::IDENTITY.to_vec();
+    args.extend(["tag", "-a", "v1", "-m", "tag", &f.base]);
+    f.git.run(&f.seed, args).unwrap();
     f.git.run(&f.seed, ["push", "origin", "v1"]).unwrap();
     let tag = f.git.run(&f.seed, ["rev-parse", "v1"]).unwrap();
     f.err(&["verify-head"], verify(tag.trim()), "not-on-forge");
