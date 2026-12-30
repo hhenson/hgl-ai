@@ -258,7 +258,7 @@ impl Fixture {
                 accounts.unwrap()
             };
             let full = render(&layout);
-            // As the installer has it: the console's key alone sends no request.
+            // This fixture keeps the console key under the hub's login.
             for request in &mut layout.requests {
                 request.senders.retain(|s| s != "console");
             }
