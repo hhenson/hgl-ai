@@ -965,9 +965,10 @@ async fn run_held(
         return review_turn(env, j, review, &ck, idle, out, control).await;
     }
     if let Some(head) = j.resume_head() {
-        let actual = ck.trees.head().map_err(|e| {
-            anyhow::anyhow!("cannot verify checkout for resume commit {head}: {e}")
-        })?;
+        let actual = ck
+            .trees
+            .head()
+            .map_err(|e| anyhow::anyhow!("cannot verify checkout for resume commit {head}: {e}"))?;
         ensure!(
             actual == head,
             "expected resume commit {head} at checkout HEAD, found {actual}"
