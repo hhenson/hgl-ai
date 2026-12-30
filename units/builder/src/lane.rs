@@ -1465,7 +1465,7 @@ impl Lane {
             ws.base_sha = Some(base.clone());
             meta.base = Some(base);
         }
-        let kept_full = b["compile_only"]["keep"].is_object() && b["full"] == true;
+        let kept_full = compile::kept_full(b);
         let whole = ((!compiling || kept_full) && whole::planned(unit, purpose))
             .then(|| {
                 self.plan_whole(
@@ -1550,6 +1550,7 @@ impl Lane {
                 &mut recipe,
                 platform,
                 whole.as_ref(),
+                b,
             )?);
             ensure!(
                 recipe.steps.iter().all(|s| !left_out.contains(&s.name)),

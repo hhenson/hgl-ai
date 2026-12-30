@@ -62,13 +62,13 @@ pub(super) fn pin_packers(
     recipe: &mut Recipe,
     platform: Platform,
     whole: Option<&whole::Whole>,
+    b: &Value,
 ) -> Result<&'static [&'static str]> {
     let mut archived: &[&str] = &[];
+    let trigger = request::trigger(b);
     let mut packers = recipe.steps.iter_mut().filter(|step| {
         step.run_for(platform) == Some("sh pack.sh")
-            && !whole
-                .and_then(|w| w.steps.get(&step.name))
-                .is_some_and(|p| p.is_skipped())
+            && !skipped(step, whole, &trigger)
     });
     if let Some(step) = packers.next() {
         ensure!(packers.next().is_none(), "ambiguous pack scripts");
@@ -120,10 +120,23 @@ pub(super) fn add_quick_checks(recipe: &mut Recipe, b: &Value, main: &str) -> Re
     Ok(())
 }
 
+pub(super) fn kept_full(b: &Value) -> bool {
+    b["full"] == true && b["compile_only"]["keep"].is_object()
+}
+
 pub(crate) fn kept_repository(b: &Value) -> bool {
-    b["unit"] == crate::unit::REPOSITORY
-        && b["full"] == true
-        && b["compile_only"]["keep"].is_object()
+    b["unit"] == crate::unit::REPOSITORY && kept_full(b)
+}
+
+fn skipped(
+    step: &crate::Step,
+    whole: Option<&whole::Whole>,
+    trigger: &crate::build::Trigger,
+) -> bool {
+    whole.and_then(|w| w.steps.get(&step.name)).map_or_else(
+        || step.trigger_skip_for(trigger, "gate".into()).is_some(),
+        |plan| plan.is_skipped(),
+    )
 }
 
 /// Filter placement copies independently. Without a comparison, return
@@ -198,12 +211,7 @@ fn select_steps(
             !generated_checks("gate").any(|check| name.strip_prefix("checks-") == Some(check))
         });
     }
-    let skipped = |s: &crate::Step| {
-        whole.and_then(|w| w.steps.get(&s.name)).map_or_else(
-            || s.trigger_skip_for(trigger, "gate".into()).is_some(),
-            |plan| plan.is_skipped(),
-        )
-    };
+    let skipped = |s: &crate::Step| skipped(s, whole, trigger);
     recipe.plan(platform, Some(&quick)).map_err(InvalidSteps)?;
     let mut names = BTreeSet::new();
 
@@ -269,12 +277,15 @@ fn select_steps(
             break;
         }
     }
-    if whole.is_some() {
+    if whole.is_some() || kept_full(b) && !kept_repository(b) {
         names.extend(
             recipe
                 .steps
                 .iter()
-                .filter(|s| skipped(s))
+                .filter(|s| s.applies(platform) && skipped(s))
+                // A skipped repository pack is replaced during execution.
+                // A unit with no selected pack uses synthetic packing.
+                .filter(|s| whole.is_some() || s.name != "pack")
                 .map(|s| s.name.clone()),
         );
     }
@@ -309,7 +320,7 @@ pub(super) fn evidence(
             Some(p) => p.trigger_skip,
             None => step.trigger_skip_for(&request::trigger(b), "gate".into()),
         };
-        if skip.is_some() && (whole.is_none() || step.name == "pack") {
+        if skip.is_some() && step.name == "pack" {
             continue;
         }
         let mut row =

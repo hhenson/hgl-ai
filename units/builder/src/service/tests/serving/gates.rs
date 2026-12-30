@@ -22,14 +22,19 @@ fn gate_at(site: &Site, id: &str, unit: &str, base: &str) -> Value {
     site.worker.initial(site.h.as_ref(), id, ask)
 }
 
-async fn repository_compile_site(steps: &str, suite_producer: &'static str) -> Site {
-    let site = Site::with_unit(crate::unit::REPOSITORY, steps, None, |_| {}).await;
+async fn compile_site(unit: &'static str, steps: &str, suite_producer: &'static str) -> Site {
+    let site = Site::with_unit(unit, steps, None, |_| {}).await;
     fs::write(
-        site.root.path().join("task/src/tests.toml"),
-        include_str!("../../../../../../tests.toml"),
+        site.root
+            .path()
+            .join("task/src")
+            .join(crate::unit::path(unit, "tests.toml")),
+        include_str!("../../../../../../tests.toml")
+            .replace("unit = \"repository\"", &format!("unit = \"{unit}\"")),
     )
     .unwrap();
     site.run(move |ws, step, log, _| {
+        assert_ne!(step.name, "main-packager");
         if step.name == suite_producer {
             let file = Path::new(&ws.build).join("hgl_ai_checks");
             fs::write(&file, "suite").unwrap();
@@ -42,9 +47,9 @@ async fn repository_compile_site(steps: &str, suite_producer: &'static str) -> S
     site
 }
 
-async fn kept_repository_compile(site: &Site, id: &str, options: impl FnOnce(&mut Value)) -> Value {
+async fn kept_compile(site: &Site, id: &str, unit: &str, options: impl FnOnce(&mut Value)) -> Value {
     let until = utc_stamp(site.h.clock().now() + chrono::Duration::hours(1));
-    let mut ask = gate(site, id, crate::unit::REPOSITORY)["asked"].take();
+    let mut ask = gate(site, id, unit)["asked"].take();
     ask["request"]["env"]["v"] = 3.into();
     let body = &mut ask["request"]["body"];
     body["compile_only"] = json!({"keep":{"stack":id,"until":until}});
@@ -57,13 +62,64 @@ async fn kept_repository_compile(site: &Site, id: &str, options: impl FnOnce(&mu
 }
 
 #[tokio::test(start_paused = true)]
+async fn kept_full_gates_publish_main_only_build_skips() {
+    let steps = r#"
+[[step]]
+name = "compile"
+run = "cargo test --no-run --message-format=json"
+parser = "cargo"
+[[step]]
+name = "main-packager"
+on = ["main"]
+run = "sh pack.sh"
+"#;
+    for unit in ["demo", crate::unit::REPOSITORY] {
+        let site = compile_site(unit, steps, "compile").await;
+        let quick: Vec<_> = crate::lane::generated_checks("gate")
+            .map(|name| format!("checks-{name}"))
+            .collect();
+        let row = kept_compile(&site, FIRST, unit, |body| {
+            body["full"] = true.into();
+            body["compile_only"]["quick_steps"] = json!(quick);
+        })
+        .await;
+        assert_eq!(row["proof"], "compiled", "{row}");
+        assert!(row["pack_bytes"].as_u64().unwrap() > 0);
+        let event = site
+            .memory
+            .stored()
+            .iter()
+            .filter(|m| m.subject == BUILT)
+            .map(|m| m.decode().unwrap())
+            .find(|m| m.body["id"] == FIRST)
+            .unwrap();
+        assert_eq!(row["compile_only"]["quick_steps"], json!(quick));
+        assert_eq!(event.body["steps"], row["steps"]);
+        for rows in [&row["steps"], &row["gate_plan"]["build"]] {
+            let rows = rows.as_array().unwrap();
+            let skip = rows
+                .iter()
+                .find(|step| step["name"] == "main-packager")
+                .unwrap();
+            assert_eq!(skip["status"], "skipped");
+            assert_eq!(skip["trigger_skip"], "main-only");
+            assert!(skip["reason"].is_null());
+            assert!(
+                rows.iter()
+                    .any(|step| step["name"] == "pack" && step["status"] == "pass")
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn two_generations_share_compilation_and_neither_starts_tests() {
     let recipe = include_str!("../../../../../../recipe.toml");
     // Site supplies repo and unit.
     let steps = &recipe[recipe.find("[[step]]").unwrap()..];
-    let site = repository_compile_site(steps, "compile").await;
+    let site = compile_site(crate::unit::REPOSITORY, steps, "compile").await;
     for id in [FIRST, SECOND] {
-        let row = kept_repository_compile(&site, id, |_| {}).await;
+        let row = kept_compile(&site, id, crate::unit::REPOSITORY, |_| {}).await;
         assert_eq!(row["proof"], "compiled", "{row}");
         assert_eq!(row["base_sha"], MAIN);
         assert_eq!(row["planned"], json!(["compile"]));
@@ -142,7 +198,7 @@ run = "build-macos"
         } else {
             steps.to_owned()
         };
-        let site = repository_compile_site(&candidate, "test-programs").await;
+        let site = compile_site(REPOSITORY, &candidate, "test-programs").await;
         *site.script.main_recipe.lock().unwrap() = Some(if activated_roles {
             activated
         } else {
@@ -151,7 +207,7 @@ run = "build-macos"
         let quick: Vec<_> = crate::lane::generated_checks("gate")
             .map(|name| format!("checks-{name}"))
             .collect();
-        let row = kept_repository_compile(&site, FIRST, |body| {
+        let row = kept_compile(&site, FIRST, REPOSITORY, |body| {
             body["full"] = true.into();
             body["compile_only"]["quick_steps"] = json!(quick);
         })
