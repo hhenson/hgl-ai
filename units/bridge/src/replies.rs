@@ -1682,29 +1682,27 @@ pub(super) async fn ready_recorded(bus: &Bus, seat: &Value, ask: &Value) -> Resu
 
 /// The display fields of a verified build or test record.
 fn result_fields(record: &Value) -> Value {
-    let mut fields = json!({});
-    for key in ["id", "head", "platform", "arch", "host", "status"] {
-        if let Some(value) = record.get(key) {
-            fields[key] = value.clone();
-        }
-    }
+    let mut fields = accounts::picked(record, &["id", "head", "platform", "arch", "host", "status"]);
     if let Some(steps) = record["steps"].as_array() {
         let rows = steps
             .iter()
             .map(|step| {
-                let mut row = json!({});
-                for key in ["name", "status", "selection", "trigger_skip", "left_for"] {
-                    if let Some(value) = step.get(key) {
-                        row[key] = value.clone();
-                    }
-                }
-                // Reasons can contain command diagnostics. Omit path-like or sensitive text.
-                if let Some(reason) = step["reason"].as_str()
-                    && !reason.contains(['/', '\\'])
-                    && kit::redact::is_plain(reason)
-                    && kit::redact::redact(reason) == reason
-                {
-                    row["reason"] = json!(reason);
+                let mut row = accounts::picked(
+                    step,
+                    &["name", "status", "selection", "trigger_skip", "left_for"],
+                );
+                // Free-form diagnostics can contain artifact names and private data.
+                if matches!(
+                    step["reason"].as_str(),
+                    Some(
+                        "left out by the landed recipe"
+                            | "left out by the override (without)"
+                            | "stopped before it started"
+                            | "iteration build has no comparison base"
+                            | "build has no comparison base"
+                    )
+                ) {
+                    row["reason"] = step["reason"].clone();
                 }
                 row
             })
@@ -2029,9 +2027,33 @@ pub(super) fn ends(name: &str, value: &Value, msg: &Message, found: Option<&Matc
 }
 
 /// The private reservation of a match by the turn that admits `note`.
-pub(super) fn claim(turn: &mut Value, note: &str, at: Option<Revision>, found: &Match) {
-    turn["claim"] = json!({"note":note,"at":at.map(|r| r.0),"match":found.ask,
+pub(super) fn claim(
+    name: &str,
+    value: &mut Value,
+    note: &str,
+    at: Option<Revision>,
+    found: &Match,
+) -> Result<()> {
+    value["turn"]["claim"] = json!({"note":note,"at":at.map(|r| r.0),"match":found.ask,
         "source":found.source});
+    if found.ask.get("result").is_some() {
+        let limit = Revision(u64::MAX);
+        let fits = recovery::seat_write_fits(value, limit)?;
+        // A topic temporarily keeps both its claim and its committed match.
+        let fits = if fits && found.source != name {
+            let mut settled = value.clone();
+            commit(name, &mut settled);
+            recovery::seat_write_fits(&settled, limit)?
+        } else {
+            fits
+        };
+        if !fits
+            && let Some(matched) = value["turn"]["claim"]["match"].as_object_mut()
+        {
+            matched.remove("result");
+        }
+    }
+    Ok(())
 }
 
 /// The claim is proven: keep its snapshot, and retire the waits of this
@@ -3381,12 +3403,11 @@ mod tests {
 
     #[test]
     fn result_rows_keep_public_reasons_and_omit_private_diagnostics() {
-        let path = ["", "tmp", "work", "config"].join("/");
         let record = json!({"steps":[
-            {"name":"compile","status":"fail","reason":format!("could not open {path}"),
-                "log_path":path},
+            {"name":"compile","status":"fail",
+                "reason":"artifact left out: report.xml exceeds the limit","log_path":"build.log"},
             {"name":"check","status":"fail","reason":"token=private-value"},
-            {"name":"slow","status":"skipped","reason":"scheduled for the train",
+            {"name":"slow","status":"skipped","reason":"left out by the landed recipe",
                 "trigger_skip":"trigger-mismatch","left_for":"train"}
         ]});
         assert_eq!(
@@ -3394,10 +3415,47 @@ mod tests {
             json!([
                 {"name":"compile","status":"fail"},
                 {"name":"check","status":"fail"},
-                {"name":"slow","status":"skipped","reason":"scheduled for the train",
+                {"name":"slow","status":"skipped","reason":"left out by the landed recipe",
                     "trigger_skip":"trigger-mismatch","left_for":"train"}
             ])
         );
+    }
+
+    #[test]
+    fn oversized_result_does_not_prevent_claiming_and_retiring_the_wait() {
+        let limit = kit::hub::nats::MAX_DOC_BYTES;
+        let ask = json!({"id":"ask-a","kind":"build","ref":FIRST});
+        let result = json!({"build":{"steps":[{"name":"compile","status":"pass"}]},
+            "test":{"steps":[{"name":"suite".repeat(limit / 8),"status":"pass"}]}});
+        let found = Match {
+            ask: changed(&ask, |ask| ask["result"] = result.clone()),
+            source: "source".into(),
+        };
+        for (destination, existing, keep) in [
+            ("source", 0, true),
+            ("source", limit / 2, false),
+            ("topic", 0, false),
+        ] {
+            let mut seat = json!({
+                "asks":[ask],"existing":"x".repeat(existing),
+                "turn":{"id":"turn-a","answers":[]}
+            });
+            if destination == found.source {
+                seat["turn"]["answers"] = json!(["ask-a"]);
+            }
+            claim(destination, &mut seat, "note-a", None, &found).unwrap();
+            assert_eq!(seat["turn"]["claim"]["match"]["ref"], FIRST);
+            assert_eq!(seat["turn"]["claim"]["match"].get("result").is_some(), keep);
+            assert!(recovery::seat_write_fits(&seat, Revision(u64::MAX)).unwrap());
+            commit(destination, &mut seat);
+            let matched = &seat["turn"]["matched"]["note-a"];
+            assert_eq!(matched["id"], "ask-a");
+            assert_eq!(matched.get("result").is_some(), keep);
+            assert!(recovery::seat_write_fits(&seat, Revision(u64::MAX)).unwrap());
+            if destination == found.source {
+                assert_eq!(seat["asks"], json!([]));
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
