@@ -28,5 +28,18 @@ Start here:
 
 ## Install
 
-No package is built from the units yet. The Homebrew formula `hhenson/hgraph/hgl-ai`
-still installs the last release of v2.
+```sh
+brew install hhenson/hgraph/hgl-ai
+```
+
+This installs the front, `hgl-ai`, and the units of the platform: Apple Silicon Macs, and
+Linux on x86_64 or arm64. `hgl-ai help` lists the commands. A host is then set up from the
+installed files as [units/install/README.md](units/install/README.md) has it. A release up
+to the one that was made last from `crates/` installs v2.
+
+The package is an archive of the GitHub release, made by `ci/release-package.sh`. From
+source, with the Rust of `rust-toolchain.toml` and `jq`:
+
+```sh
+sh ci/release-package.sh aarch64-apple-darwin
+```

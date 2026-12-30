@@ -30,7 +30,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  RUST_TOOLCHAIN: 1.98.1
+  # As rust-toolchain.toml names it: the compiler of the gates (hgl-ai#3907).
+  RUST_TOOLCHAIN: "1.100"
   TAP_REPO: hhenson/homebrew-hgraph
   RELEASE_TARGETS: >-
     aarch64-apple-darwin
@@ -49,13 +50,22 @@ jobs:
       - name: Test release recovery
         if: github.event_name == 'workflow_dispatch' && github.ref_type != 'tag'
         run: bash ci/test-release.sh
-      # v2's package went with its code. The release from v3 replaces this step by one that
-      # reads the version, and ci/release-package.sh by one that packs the units. Until then
-      # every run ends here and the jobs below are skipped.
       - id: metadata
+        shell: bash
         run: |
-          echo '::error::No package is built from v3 yet.'
-          exit 1
+          # The front's version is the release's (units/cli).
+          version=$(cargo metadata --no-deps --locked --format-version 1 --manifest-path units/cli/Cargo.toml |
+            jq -er '.packages[0].version')
+          if [[ ! $version =~ ^[1-9][0-9]{3}\.([1-9]|1[0-2])\.[1-9][0-9]*$ ]]; then
+            echo '::error::The version of units/cli must be YEAR.MONTH.COUNT (for example 2026.11.1).'
+            exit 1
+          fi
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "$version" ]]; then
+            echo "::error::Release tag does not match the version of units/cli (expected $version)"
+            exit 1
+          fi
+          commit=$(git rev-parse HEAD)
+          printf 'version=%s\ncommit=%s\n' "$version" "$commit" >> "$GITHUB_OUTPUT"
 
   # Published and verified, an earlier run's build to adopt, or a build (FORGE-12).
   plan:
@@ -108,24 +118,23 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.version.outputs.version }}
+      HGL_AI_BUILD_COMMIT: ${{ needs.version.outputs.commit }}
       # `musl-gcc` from musl-tools for the C in the dependency tree.
       CC_x86_64_unknown_linux_musl: musl-gcc
       CC_aarch64_unknown_linux_musl: musl-gcc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The commit that `version` read: a tag can move while a runner is awaited.
+          ref: ${{ needs.version.outputs.commit }}
           persist-credentials: false
       - name: Install the Rust toolchain
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
           rustup default "$RUST_TOOLCHAIN"
-          # A release keeps this exact version: rust-toolchain.toml, which names the
-          # gates' compiler, would otherwise take over (hgl-ai#3907).
           echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN" >>"$GITHUB_ENV"
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
-      # The build, check and package commands live in the script the recipe step also
-      # calls (hgl-ai#1109), so what the forge builds cannot drift from the release.
       - name: Build, check and package
         shell: bash
         run: bash ci/release-package.sh "$TARGET"
@@ -186,11 +195,8 @@ jobs:
       - name: Render the Homebrew formula
         shell: bash
         run: |
-          cd "$RUNNER_TEMP/dist"
-          name="hgl-ai-$VERSION-x86_64-unknown-linux-musl"
-          tar -xzf "$name.tar.gz"
           mkdir -p "$RUNNER_TEMP/Formula"
-          "./$name/hgl-ai" gh tap formula --version "$VERSION" --checksums . \
+          bash ci/tap-formula.sh formula --version "$VERSION" --checksums "$RUNNER_TEMP/dist" \
             --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/Formula/hgl-ai.rb"
       - name: Set up Homebrew
         uses: Homebrew/actions/setup-homebrew@63a2d4d8d4193eab3e62b1b782ff3ab8408f5b29 # 2026.11.09.1

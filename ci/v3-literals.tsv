@@ -9,6 +9,7 @@
 .github/workflows/release.yml	homebrew-hgraph	Release destination, package target or repository policy moves to the selected public profile (#825/#835/#836)
 README.md	hgraph	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 README.md	hhenson	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
+ci/test-release.sh	github.com	The formula test compares the release archive addresses that the formula names
 ci/v3-gate-test.sh	hgl-ai	The gate's own test writes a root recipe, whose repo field names the repository it belongs to (#5807)
 docs/build.md	hgl-ai	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 docs/build.md	hgraph	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
