@@ -41,6 +41,19 @@ pub(super) struct Land {
     // life, and in a step that an earlier version saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     life: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rule: Option<join::Rule>,
+    // A queue wait before the first receipt is not a rejection of evidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    parallel_review: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    parallel_sign: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    without_merges: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    without_findings: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    without_hold: bool,
     // The request that made the lander's entry, once that is seen. An ask
     // for a listed head changes the entry and keeps its first request.
     entry: Option<String>,
@@ -54,6 +67,9 @@ pub(super) struct Land {
     denied_at: u64,
     // The latest review judgment rejected the evidence, even if a later
     // queue status did not judge review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed_rejection: Option<At>,
+    // Older rows also set this for a missing receipt. Check the answer once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review_rejection: Option<At>,
     // Families that wrote the change, by the lander's chain of turns.
@@ -130,7 +146,10 @@ impl Word {
     fn denies(&self) -> bool {
         match self {
             Self::Status(a) => {
-                matches!(a.what, What::Status(Review::Missing | Review::Wrote(_), _))
+                matches!(
+                    a.what,
+                    What::Status(Review::Missing | Review::Failed | Review::Wrote(_), _)
+                )
             }
             Self::Refused(r) => r.failure == "review",
         }
@@ -274,11 +293,8 @@ impl Land {
 
     fn rejected_review(&self) -> Option<At> {
         match &self.state {
-            Standing::Queued if self.status.1.is_none() => self.review_rejection.or_else(|| {
-                // Rows written before the review judgment had its own place.
-                let denied = self.denied_through();
-                (denied.seq > 0 && denied.is(&self.status_at())).then_some(denied)
-            }),
+            // A carry cutoff alone does not prove the lander rejected a review.
+            Standing::Queued if self.status.1.is_none() => self.confirmed_rejection,
             Standing::Refused(r) if r.failure == "review" => Some(r.at()),
             _ => None,
         }
@@ -308,8 +324,41 @@ impl Land {
         }
     }
 
+    async fn rejected_at(&self, hub: &dyn Hub, said: &Refusals, at: At) -> Result<bool> {
+        let entry = self.entry.as_ref().unwrap_or(&self.request);
+        let rejects =
+            |a: &Said| matches!(a.what, What::Status(Review::Failed | Review::Wrote(_), _));
+        if let Some(a) = said.heard(entry)
+            && a.pr == self.pr
+            && a.head.as_ref() == Some(&self.head)
+            && a.at().same_place(&at)
+            // Older readers also stored a failed receipt without writer
+            // details as Missing. Only the original event can distinguish it.
+            && !matches!(a.what, What::Status(Review::Missing, _))
+        {
+            return Ok(rejects(a));
+        }
+        // A later unjudged status can have displaced the original answer.
+        let origin = Origin::of_place(hub, &ANSWERS, at.seq, |m| {
+            self.word(m).is_some_and(|w| {
+                self.names(w.request())
+                    && match w {
+                        Word::Status(a) => rejects(&a),
+                        Word::Refused(r) => r.retry && r.failure == "review",
+                    }
+            })
+        })
+        .await?;
+        Ok(origin != Origin::GONE && at.same_place(&At::of(at.seq, Some(origin))))
+    }
+
     /// Find the EVT of each place that an earlier version saved without it.
     async fn date(&mut self, hub: &dyn Hub, said: &Refusals, history: &History) -> Result<()> {
+        if let Some(at) = self.review_rejection.take()
+            && self.rejected_at(hub, said, at).await?
+        {
+            self.confirmed_rejection = Some(at);
+        }
         if self.origins.visit.is_none() {
             self.origins.visit = history.ready_origin(hub, &self.head, self.visit).await?;
         }
@@ -442,14 +491,15 @@ impl Land {
             Review::Holds => self.missing.is_none() && chain.is_none() && self.denied_at == 0,
             Review::Unjudged => false,
             Review::Breaks(at) => chain == Some(at),
-            Review::Missing => missing,
+            Review::Missing => self.parallel_review || missing,
+            Review::Failed => missing,
             Review::Wrote(wrote) => missing && wrote.iter().all(|f| self.wrote.contains(f)),
         };
         reviewed
             && match signoff {
                 Signoff::Holds => self.unsigned.is_none() && self.signoff_after == 0,
                 Signoff::Unjudged => self.unsigned.is_none() && (missing || chain.is_some()),
-                Signoff::Missing => self.unsigned == Some(a.seq),
+                Signoff::Missing => self.parallel_sign || self.unsigned == Some(a.seq),
             }
     }
 
@@ -467,8 +517,10 @@ impl Land {
                 if !self.news(a.at()) {
                     return;
                 }
-                if matches!(review, Review::Unjudged) {
-                    self.review_rejection = self.rejected_review();
+                if matches!(review, Review::Unjudged)
+                    || (self.parallel_review && matches!(review, Review::Missing))
+                {
+                    self.confirmed_rejection = self.rejected_review();
                 }
                 self.status = (a.seq, None);
                 self.origins.status = a.origin;
@@ -476,18 +528,22 @@ impl Land {
                 match review {
                     Review::Holds => {
                         (self.denied_at, self.origins.denied) = (0, None);
-                        self.review_rejection = None;
+                        self.confirmed_rejection = None;
                     }
                     // It says nothing new of the review.
                     Review::Unjudged => (),
+                    Review::Missing if self.parallel_review => (),
                     // Another review mends no broken chain.
                     Review::Breaks(at) => {
                         self.status.1 = Some(at.clone());
-                        self.review_rejection = None;
+                        self.confirmed_rejection = None;
                     }
-                    Review::Missing | Review::Wrote(_) => {
+                    Review::Missing | Review::Failed | Review::Wrote(_) => {
                         self.deny(a.at());
-                        self.review_rejection = Some(a.at());
+                        // Missing ends tentative carry. Only a failed receipt or
+                        // an identified writer authorizes repeating a cleared order.
+                        self.confirmed_rejection =
+                            (!matches!(review, Review::Missing)).then(|| a.at());
                         self.missing = Some(a.seq);
                         self.origins.missing = a.origin;
                     }
@@ -499,6 +555,7 @@ impl Land {
                 match signoff {
                     Signoff::Holds => (self.signoff_after, self.origins.signoff) = (0, None),
                     Signoff::Unjudged => (),
+                    Signoff::Missing if self.parallel_sign => (),
                     // Ask for one fresh signoff in each EVT. If the lander does
                     // not count that either, no other will help.
                     Signoff::Missing => {
@@ -543,7 +600,7 @@ impl Land {
         // An older one says nothing against the newest status.
         if r.failure == "review" && self.news(r.at()) {
             self.deny(r.at());
-            self.review_rejection = Some(r.at());
+            self.confirmed_rejection = Some(r.at());
             self.status.0 = r.seq;
             self.origins.status = r.origin;
         }
@@ -615,6 +672,23 @@ impl Land {
     /// Whether something that this answer lacked has since arrived.
     fn renewed(&self, ask: &Ask<'_>) -> bool {
         let (newest, main) = (ask.newest, ask.main);
+        // One renewal when the proof that stopped this ask drops out.
+        // The replacement saves the effective requirements, including waivers.
+        if let Standing::Refused(r) = &self.state {
+            let relaxed = match (r.kind.as_str(), r.failure.as_str()) {
+                ("CONFLICT", _) => !self.without_merges && !ask.join.merges,
+                ("HOLD", _) => !self.without_hold && !ask.join.hold,
+                (_, "review") => !self.parallel_review && !ask.join.review,
+                (_, "findings") => !self.without_findings && !ask.join.findings,
+                _ => false,
+            };
+            if relaxed {
+                return true;
+            }
+            if r.fault() == Some(refusal::Fault::Conflict) && ask.join.merges {
+                return r.outdated(ask.known);
+            }
+        }
         if self.wanted.is_some() && self.ended_by_lander() {
             return true;
         }
@@ -777,6 +851,9 @@ impl Land {
 
     fn ask(&self, t: &Task) -> Draft {
         let mut body = json!({});
+        if let Some(rule) = &self.rule {
+            body["rule"] = json!(rule);
+        }
         if let Some(life) = self.life {
             body["life"] = json!(life);
         }
@@ -803,18 +880,20 @@ pub(super) fn reviewed(
     facts: &Checked<'_>,
     tuning: &Tuning,
     held: &Held,
+    require_clear: bool,
 ) -> bool {
     match doc {
-        // Whatever the policy asks after findings, an open one stops the ask.
-        _ if facts.conflict || facts.open_finding.is_some() => false,
+        // Review policy and the independent no-finding proof.
+        _ if facts.conflict || (require_clear && facts.open_finding.is_some()) => false,
         Some(doc) => judge_held(Ok(doc), &facts.change, &facts.receipts, tuning, held).holds(),
         None => true,
     }
 }
 
-/// A change with its review and signoff.
+/// A change eligible to join under the current rules.
 pub(super) struct Ask<'a> {
     pub change: &'a Candidate,
+    pub join: join::Join,
     /// The Ready that it rests on.
     pub ready: At,
     /// The newest place of that Ready, the review and the signoff.
@@ -967,7 +1046,7 @@ impl routing::Routing {
         let Some(land) = land else {
             return Err(
                 "no landing was asked for at this head yet: it goes out by itself once \
-                 the review and the sign-off hold",
+                 the join requirements hold",
             );
         };
         match &land.state {
@@ -978,7 +1057,7 @@ impl routing::Routing {
                 Err("its landing is asked for and waits in the queue of the lander")
             }
             Standing::Landed(_) | Standing::Closed(_) => Err("the change is over"),
-            Standing::Refused(r) if r.fault().is_some() => Err(
+            Standing::Refused(r) if r.fault() == Some(refusal::Fault::Gate) => Err(
                 "its gate failed or it conflicts with main: it waits for a new head, or \
                      after a failed gate for one more Ready",
             ),
@@ -1167,12 +1246,19 @@ impl Handling<'_> {
             supersedes,
             request: new_id(),
             life: row.life(),
+            rule: ask.join.rule.clone(),
+            parallel_review: !ask.join.review,
+            parallel_sign: !ask.join.sign,
+            without_merges: !ask.join.merges,
+            without_findings: !ask.join.findings,
+            without_hold: !ask.join.hold,
             entry: None,
             entry_seen: None,
             prior: same
                 .filter(|l| matches!(l.state, Standing::Refused(_)))
                 .map(|l| l.entry.clone().unwrap_or_else(|| l.request.clone())),
             denied_at: same.map_or(0, |l| l.denied_at),
+            confirmed_rejection: None,
             review_rejection: None,
             wrote: same.map_or_else(BTreeSet::new, |l| l.wrote.clone()),
             status: (0, None),
@@ -1233,6 +1319,13 @@ impl Handling<'_> {
             && entry.as_ref().is_none_or(|e| e.request == last.request)
         {
             let mut found = self.begin(hub, &j.row, (from, rev), ask, None).await?;
+            // This external entry predates our first decision. Its refusal
+            // proves that the blocking requirement applied then. Only the
+            // replacement should inherit today's omissions and waivers.
+            found.parallel_review = false;
+            found.without_merges = false;
+            found.without_hold = false;
+            found.without_findings = false;
             found.end(last);
             // The operator's word renews it at once.
             found.wanted = found.asked.take();
@@ -1286,9 +1379,23 @@ impl Handling<'_> {
                 self.reading.end();
                 return Ok(Asked::Changed);
             }
-            // An unpublished step can stand under the new rules.
-            if land.revision != ask.rules {
+            // Labels and time can change the selected row or its waivers
+            // without a rules edit. Freeze the body only at publication.
+            if land.revision != ask.rules
+                || land.rule != ask.join.rule
+                || land.parallel_review == ask.join.review
+                || land.parallel_sign == ask.join.sign
+                || land.without_merges == ask.join.merges
+                || land.without_findings == ask.join.findings
+                || land.without_hold == ask.join.hold
+            {
                 land.revision = ask.rules;
+                land.rule.clone_from(&ask.join.rule);
+                land.parallel_review = !ask.join.review;
+                land.parallel_sign = !ask.join.sign;
+                land.without_merges = !ask.join.merges;
+                land.without_findings = !ask.join.findings;
+                land.without_hold = !ask.join.hold;
                 rev = put(hub, j, &land, rev).await?;
             }
             unchanged(hub, ask.rules, rev).await?;
@@ -1321,6 +1428,9 @@ impl Handling<'_> {
         let wait = std::time::Duration::from_secs(tuning.land_ask_seconds as u64);
         unchanged(hub, ask.rules, rev).await?;
         let sent = clock.now();
+        if ask.join.until.is_some_and(|end| sent >= end) {
+            return Ok(Asked::Changed);
+        }
         let answer = tokio::select! {
             biased;
             answer = hub.request(land.ask(&task), sent + valid) => Some(answer),
@@ -1488,7 +1598,7 @@ impl Land {
             self.status = (0, None);
             self.origins.status = None;
             self.missing = None;
-            self.review_rejection = None;
+            self.confirmed_rejection = None;
             self.unsigned = None;
         }
         self.state = Standing::Queued;

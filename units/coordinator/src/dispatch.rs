@@ -36,6 +36,7 @@ mod follow;
 pub use follow::{Follow, watch_follow};
 mod held;
 mod helper;
+mod join;
 mod landing;
 mod reading;
 mod refill;
@@ -3611,6 +3612,13 @@ impl Unit for Dispatch {
             refill::check(hub, rules.as_ref().ok()).await,
             Check::ok("nightly", "switched off"),
         ];
+        if rules.as_ref().is_ok_and(|r| join::unreadable(&r.flow)) {
+            checks.push(Check::warn(
+                "flow",
+                "unreadable flow row, using default join requirements where reached",
+                "check flow selectors and join needs in the live rules",
+            ));
+        }
         checks.extend(expected);
         checks
     }

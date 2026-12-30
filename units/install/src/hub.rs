@@ -951,7 +951,28 @@ mod tests {
         };
         assert!(console_line(&contract).contains("req.owner.answer"));
         assert_eq!(console_line(&separate), console_line(&contract));
-        assert!(!console_line(&local).contains("req.owner.answer"));
+        let local_user = crate::conf::parse(&format!("user: {}", console_line(&local))).unwrap();
+        let publish = local_user
+            .get("user")
+            .and_then(|user| user.get("permissions"))
+            .and_then(|permissions| permissions.get("publish"))
+            .and_then(|publish| publish.get("allow"))
+            .unwrap()
+            .items();
+        for request in layout
+            .requests
+            .iter()
+            .filter(|request| request.senders.iter().any(|sender| sender == "console"))
+        {
+            assert!(
+                !publish.iter().any(|allow| {
+                    let allow = allow.as_str().unwrap();
+                    covers(allow, &request.name) || covers(&request.name, allow)
+                }),
+                "hub-held console key can send {}",
+                request.name
+            );
+        }
         assert_eq!(
             local.replace(&console_line(&local), &console_line(&separate)),
             separate
