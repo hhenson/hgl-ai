@@ -73,11 +73,6 @@
         }
       }
     },
-    "layers": {
-      "core": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
-      "project": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
-      "role": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f"
-    },
     "history": [
       {
         "env": {
