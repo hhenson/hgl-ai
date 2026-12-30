@@ -458,6 +458,15 @@ pub struct CxxCache {
     pub direct: bool,
 }
 
+/// The role of an activated step in a compile-only build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompileKind {
+    Check,
+    Build,
+    Suites,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -468,6 +477,8 @@ pub struct Step {
     pub package: Option<String>,
     pub name: String,
     pub run: Run,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile: Option<CompileKind>,
     #[serde(default = "dot")]
     pub cwd: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1124,6 +1135,16 @@ time = "40m"
             .plan(Platform::Linux, Some(&["new-step".into()]))
             .unwrap_err();
         assert_eq!(err, RecipeError::MissingStep("new-step".into()));
+    }
+
+    #[test]
+    fn rejects_invalid_compile_roles() {
+        for compile in [r#""""#, r#"["suites"]"#, r#""unknown""#] {
+            let text =
+                format!("repo='demo'\n[[step]]\nname='build'\nrun='true'\ncompile={compile}\n");
+            let error = Recipe::parse(&text).unwrap_err();
+            assert!(error.to_string().contains("compile"), "{error}");
+        }
     }
 
     #[test]

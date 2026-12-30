@@ -1,30 +1,25 @@
 //! Select producers from the landed build recipe only. tests.toml is an
 //! input to packing, never a source of steps for this build.
 use super::*;
+use crate::recipe::CompileKind;
 use std::collections::BTreeSet;
-
-enum Command {
-    Check,
-    Build,
-    Suites,
-}
 
 // Only reviewed shell commands and literal Cargo arguments. In particular
 // never accept Cargo aliases or arguments after a test separator.
-fn classify(cmd: &str) -> Option<Command> {
+fn classify(cmd: &str) -> Option<CompileKind> {
     match cmd {
         "sh pack.sh"
         | "cargo test --locked --manifest-path units/checks/Cargo.toml --lib --no-run --message-format=json"
         | "cargo build --release --locked --test contracts --message-format=json"
         | "cargo build --release --locked --tests --features integration --message-format=json" => {
-            return Some(Command::Suites);
+            return Some(CompileKind::Suites);
         }
         "cargo fmt --check"
         | "cargo fmt --check && rustfmt --edition 2024 --check src/lib.rs"
         | "cargo fmt --check && rustfmt --edition 2024 --check src/main.rs"
         | "cargo clippy --all-targets --all-features --locked -- -D warnings"
         | "cargo clippy"
-        | "cargo clippy --all-targets --locked -- -D warnings" => return Some(Command::Check),
+        | "cargo clippy --all-targets --locked -- -D warnings" => return Some(CompileKind::Check),
         _ => (),
     }
     let mut words = cmd.split_ascii_whitespace();
@@ -45,12 +40,17 @@ fn classify(cmd: &str) -> Option<Command> {
         }
     }
     match action {
-        "check" => Some(Command::Check),
+        "check" => Some(CompileKind::Check),
         "test" if !no_run => None,
-        "build" | "test" if suites && messages => Some(Command::Suites),
-        "build" | "test" => Some(Command::Build),
+        "build" | "test" if suites && messages => Some(CompileKind::Suites),
+        "build" | "test" => Some(CompileKind::Build),
         _ => None,
     }
+}
+
+fn compile_kind(step: &crate::Step, platform: Platform) -> Option<CompileKind> {
+    step.compile
+        .or_else(|| classify(step.run_for(platform).unwrap_or_default()))
 }
 
 // Execute the reviewed text itself. A checkout can change pack.sh independently
@@ -212,15 +212,17 @@ fn select_steps(
         if !s.applies(platform) || skipped(s) {
             continue;
         }
-        let cmd = s.run_for(platform).unwrap_or_default();
         let cargo = s.parser == crate::ParserKind::Cargo;
-        match classify(cmd) {
-            Some(command @ (Command::Suites | Command::Build)) => {
-                suites |= cargo && matches!(command, Command::Suites);
+        match compile_kind(s, platform) {
+            Some(command @ (CompileKind::Suites | CompileKind::Build)) => {
+                suites |= command == CompileKind::Suites && (s.compile.is_some() || cargo);
                 names.insert(s.name.clone());
             }
             None if cargo || matches!(s.name.as_str(), "compile" | "build" | "pack") => {
-                bail!("unknown compile producer {}", s.name);
+                bail!(
+                    "unknown compile producer {}: recipe step lacks compile",
+                    s.name
+                );
             }
             _ => (),
         }
@@ -246,7 +248,7 @@ fn select_steps(
                 step.name
             );
             ensure!(
-                classify(step.run_for(platform).unwrap_or_default()).is_some()
+                compile_kind(step, platform).is_some()
                     || guards
                         .as_ref()
                         .is_some_and(|r| r.steps.iter().any(|guard| matches!(
@@ -254,7 +256,7 @@ fn select_steps(
                             "test-plans" | "layers" | "literals" | "structure"
                         ) && guard.name == step.name
                             && guard.run_for(platform) == step.run_for(platform))),
-                "step {} is not a known build command",
+                "unknown compile step {}: recipe step lacks compile",
                 step.name
             );
             for need in step.needs() {
@@ -361,6 +363,52 @@ mod tests {
             assert_eq!(recipe.steps.len(), 1);
             assert_eq!(recipe.steps[0].name, "compile");
         }
+    }
+
+    #[test]
+    fn unit_gate_keeps_the_legacy_pack_and_its_checks() {
+        let mut recipe = Recipe::parse(include_str!("../../recipe.toml")).unwrap();
+        select(
+            &mut recipe,
+            &json!({"purpose":"gate","compile_only":{}}),
+            Platform::Linux,
+        )
+        .unwrap();
+        assert_eq!(
+            recipe
+                .steps
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["fmt", "clippy", "compile"]
+        );
+    }
+
+    #[test]
+    fn marked_producer_requires_a_known_prerequisite() {
+        let mut recipe = Recipe::parse(
+            r#"
+repo = "demo"
+[[step]]
+name = "prepare"
+run = "sh prepare.sh"
+[[step]]
+name = "test-programs"
+compile = "suites"
+run = "sh build-test-programs.sh"
+needs = ["step:prepare"]
+"#,
+        )
+        .unwrap();
+        let request = json!({"purpose":"gate","compile_only":{}});
+        let error = select(&mut recipe, &request, Platform::Linux).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unknown compile step prepare: recipe step lacks compile"
+        );
+        recipe.steps[0].compile = Some(CompileKind::Build);
+        select(&mut recipe, &request, Platform::Linux).unwrap();
+        assert_eq!(recipe.steps.len(), 2);
     }
 
     #[test]
