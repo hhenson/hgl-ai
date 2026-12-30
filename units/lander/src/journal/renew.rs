@@ -148,19 +148,24 @@ struct Known {
 /// By each head that came onto `main`, the merges that joined it.
 type Merges = BTreeMap<String, Vec<String>>;
 
-/// The task as events name it, if the mark says for which one the landing was
-/// judged. No surviving ask and no event can name another.
-fn marked_task(land: &Land, event: Option<&Message>) -> Result<Option<Option<u64>>> {
+/// Give the ask the task that the mark says the landing was judged for. An event
+/// that states the landing has to be about the same. `false`: the mark names none.
+fn take_marked_task(land: &Land, ask: &mut LandAsk, event: Option<&Message>) -> Result<bool> {
     let Some(task) = land.issue else {
-        return Ok(None);
+        return Ok(false);
     };
-    let issue = Some(task).filter(|task| *task != land.pr);
+    ask.issue = Some(task).filter(|task| *task != land.pr);
     ensure!(
-        event.is_none_or(|m| m.env.about.as_ref().and_then(|a| a.issue) == issue),
-        "different task for the landing of #{}",
+        event.is_none_or(|m| {
+            m.env.sender == "lander"
+                && m.env.kind == "evt.lander.landed"
+                && m.env.v == 1
+                && m.env.about == Some(ask.about())
+        }),
+        "conflicting event for the landing of #{}",
         land.pr
     );
-    Ok(Some(issue))
+    Ok(true)
 }
 
 /// The lost attempt, which landed.
@@ -2273,9 +2278,8 @@ impl Sorter<'_> {
             }
         };
         let mut ask = ask.context("the mark names no change")?;
-        if let Some(issue) = marked_task(&land, event.as_ref())? {
-            ask.issue = issue;
-        } else if !stated {
+        let marked = take_marked_task(&land, &mut ask, event.as_ref())?;
+        if !marked && !stated {
             // The event is for good. So it has the task that Forge names now, and what was
             // saved only where that is not known.
             r.history.lock().await.configure(r.figures);
@@ -2388,27 +2392,48 @@ mod tests {
         let mark = fixture!("lander/landing-attempt.v6.examples/ok/rules");
         let made = Attempt::of_message(&format!("lander mark\n\n{mark}\n"))?;
         let mut land = made.land.unwrap();
-        let event = |issue: Option<u64>| {
+        let head = land.head.clone();
+        let event = |about: Value| {
             let mut event = fixture!("lander/evt.lander.landed.v1.examples/ok/by-rules");
-            event["env"]["about"] = json!({"repo":"demo","pr":12,"head":land.head});
-            if let Some(issue) = issue {
-                event["env"]["about"]["issue"] = json!(issue);
-            }
+            event["env"]["about"] = about;
             Message::decode(&serde_json::to_vec(&event)?, Place::new("EVT", 1))
                 .map_err(anyhow::Error::msg)
         };
-        let [seven, other, none] = [event(Some(7))?, event(Some(99))?, event(None)?];
-        assert_eq!(marked_task(&land, None)?, Some(Some(7)));
-        assert_eq!(marked_task(&land, Some(&seven))?, Some(Some(7)));
-        assert!(marked_task(&land, Some(&other)).is_err());
-        assert!(marked_task(&land, Some(&none)).is_err());
+        let seven = event(json!({"repo":"demo","pr":12,"issue":7,"head":head}))?;
+        let own = event(json!({"repo":"demo","pr":12,"head":head}))?;
+        let mut bare = event(json!({"repo":"demo"}))?;
+        bare.env.about = None;
+        let others = [
+            event(json!({"repo":"demo","pr":12,"issue":99,"head":head}))?,
+            event(json!({"repo":"demo","pr":99,"head":head}))?,
+            event(json!({"repo":"other","pr":12,"head":head}))?,
+            event(json!({"repo":"demo","pr":12,"head":"7".repeat(40)}))?,
+            bare,
+        ];
+        // An ask for the same head that survived under another issue.
+        let about = json!({"pr":12,"head":head,"issue":99});
+        let left = LandAsk::named("demo", "land-12", &about).unwrap();
+        let take = |land: &Land, event: Option<&Message>| {
+            let mut ask = left.clone();
+            take_marked_task(land, &mut ask, event).map(|marked| (marked, ask.issue))
+        };
+        assert_eq!(take(&land, None)?, (true, Some(7)));
+        assert_eq!(take(&land, Some(&seven))?, (true, Some(7)));
+        assert!(take(&land, Some(&own)).is_err());
+        for other in &others {
+            assert!(take(&land, Some(other)).is_err(), "{other:?}");
+        }
         // The pull request was its own task.
         land.issue = Some(12);
-        assert_eq!(marked_task(&land, Some(&none))?, Some(None));
-        assert!(marked_task(&land, Some(&seven)).is_err());
+        assert_eq!(take(&land, None)?, (true, None));
+        assert_eq!(take(&land, Some(&own))?, (true, None));
+        assert!(take(&land, Some(&seven)).is_err());
+        for other in &others {
+            assert!(take(&land, Some(other)).is_err(), "{other:?}");
+        }
         // A mark of before says nothing.
         land.issue = None;
-        assert_eq!(marked_task(&land, Some(&other))?, None);
+        assert_eq!(take(&land, Some(&others[0]))?, (false, Some(99)));
         Ok(())
     }
 

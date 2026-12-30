@@ -309,6 +309,28 @@ bind: the refusal is on record as a `park`, and the task stays listed. A full N 
 implementor's next turn, unless it is a round end alone, or a later note to it,
 ends the wait. The helpers' turns (`debug`, `test`) are not asked again.
 
+An implementor's note can also find its account spent before a turn takes it
+(#7128). The bridge then says `limited` of the seat, and says it again every few
+minutes (`state_beats` of the bridge). At each of these the coordinator binds the
+worker anew, by the rule `account-wait`, if
+
+- a note waits: the coordinator's last one, or a result, an answer or a report that
+  a bridge took or that was moved to the worker. The latter are found in the task's
+  timeline, and the seat and the end in `doc.bridge.note.*` decide;
+- the stated end of the wait is more than `account_wait_seconds` away. Of several
+  windows that hold the task the last end counts. A reservation does not count, nor a
+  stop that a waiver sets aside for the task: the bridge starts a turn past both. A
+  wait with no stated end is left alone;
+- the mix offers an account with room, picked as after a turn that ran out. A push
+  that is owed keeps the worker on its host.
+
+No note goes out. A note is its worker's, so the bridge of the new binding gives the
+same ones, with their findings and results. With no room elsewhere the note waits
+where it is until the next statement. A bind that the bridge refuses is on record as
+a `park`. A change that waits for review, signoff or landing gives its author no
+work, so that worker stays, also with a result that comes in meanwhile. A reviewer's
+request is not moved by this rule.
+
 `start_labels` in `doc.rules` lists, by repository, the labels that a task
 starts by (#3612). A task starts by rule only if its issue has a listed label
 and no unlisted one of that label's scope, which is its text through the first
@@ -665,6 +687,7 @@ redacted and escaped with `redact::line`.
 | `not_run_tries` | 3 | 0 to 20 | How often work that was not run is asked for again before the controller is told, where the rules have no `stall_limits.not_run_tries`. The wait is the rules' or `not_run_wait_seconds` (see "Work that was not run") |
 | `failed_turn_tries` | 3 | 0 to 20 | How often in a row a worker's failed turn is run again before the controller is told (see "A turn that failed") |
 | `accounts_look_seconds` | 5 | 1 to 3600 | Seconds from one look at the accounts' state to the next, at least (see "The state of each account"), and the same for the free places |
+| `account_wait_seconds` | 1800 | 60 to 604800 | Seconds that an implementor's note may still wait for its spent account. Where the stated end is further off, the worker goes to an account with room |
 | `refill_files` | 200 | 0 to 10000 | Paths of one task in hand that a request for more work names, at most (see "Asking triage for more work") |
 | `forge_conflicts` | 0 | 0 to 1 | 1: the forge's word that a head does not merge sends it back by itself. Only with an adaptor that says so after the forge's check alone (see "Send-backs") |
 | `seat_repeat_s` | 300 | 0 to 86400 | Seconds for which a reviewer's stated state stands for each repeat of it, by the events' own times. The next repeat routes the task again; 0 lets each one (see "A seat's state that comes again") |
@@ -904,7 +927,8 @@ a later main and carries no list.
 A bridge states what each seat does now (`idle`, `busy`, `held`, `limited` and so
 on) over and over (#4679). Of a seat that is no reviewer such an `evt.bridge.seat`
 is done at once, with one read, by which the task's row comes to know of each EVT
-that it had an event in. For a reviewer it routes the task when it says something new: a
+that it had an event in. Only `limited` of an implementor looks for another account
+each time (see the accounts above). For a reviewer it routes the task when it says something new: a
 state, a hold, a binding number, a host, an account or a model. The times of its
 turns are nothing new. A repeat can find that what stood in the way of a review or
 of a closing note is gone, though no event says so. So it routes too, but only
@@ -1872,7 +1896,7 @@ override merge REPO#PR HEAD`.
 | The worker is idle, blocked, or its turn failed or was refused | `step assign`, or the controller's `hgl-ai coordinator again` |
 | The worker's account, model or login cannot do the work | `step assign --account ACCOUNT` |
 | The worker's host is gone, with a turn, an owed push or an open bind there | `step assign --account ACCOUNT --over` |
-| The worker's host is gone and a note waits there that no turn took | none yet: the bridge has to serve `drop` (the bridge's part of #4301) |
+| The worker's host is gone and a note waits there that no turn took | `step assign --account ACCOUNT`, with `--over` if a turn, an owed push or an open bind is there too. The note goes with the worker |
 | The reviewer gave no receipt | `step review` |
 | No reviewer can be picked, the reviewer's host is gone, the evidence conflicts, or the designer's read fails | a new head or other rules where that helps, or `merge` |
 | The landing's ask ended, or its gate was not run | `step land` |
@@ -1908,7 +1932,8 @@ So `unit.toml` does not list the contract in `provides`.
 | --- | --- |
 | has no worker | binds one and assigns now, ahead of the tasks that wait |
 | has a worker | sends one more `note.assign` with the operator's reason. Binding, session and branch stay |
-| has a worker, and `--account` is given | binds that worker again, on this account |
+| has a worker, and `--account` is given | binds that worker again, on this account, and sends the note there |
+| has a worker with a note that no turn has taken, and `--account` is given | binds that worker again, on this account. The note that waits goes with it, and no other is sent |
 
 `land` makes a new land step at the head that state shows, with no new review.
 The review, the signoff and the lander's own gate still have to hold. It is
@@ -1941,10 +1966,14 @@ A hold is set aside for the bind alone. The bridge starts no turn under it, so
 the note waits until the hold ends, also for a worker that is bound already.
 
 An `assign` is refused, with what stands in the way, while a turn of the worker
-runs, while its last note is not over (`doc.bridge.note.*` has no end), and
-once the task is over. A bind that the bridge refuses refuses the step too, and
-the task waits on as before. The row keeps the refused request and reason so
-that recovering its wake gives the same answer without another bind.
+runs, while its last note is not over (`doc.bridge.note.*` has no end) and no
+`--account` is given, and once the task is over. With `--account` such a note needs
+no `drop` before (#7128): it keeps its findings or results, and the decision names
+it. For this the step also reads what the bridges said since the last event in the
+task's timeline, which state can have yet to fold. The operator's reason is then in the decision alone, and so are the head and the
+base of a merge conflict that the step would have sent back. A bind that the bridge refuses refuses the step
+too, and the task waits on as before. The row keeps the refused request and reason
+so that recovering its wake gives the same answer without another bind.
 
 The step is saved in the task's row before anything goes out, and its IDs come
 from the request. A restart finishes it once. Its decision has the rule
@@ -1985,7 +2014,7 @@ in the decision:
   instead, and the command says so.
 
 If the step is refused after a bind was made void, the refusal names that bind.
-A last note that no turn has taken still refuses the step.
+A last note that no turn has taken goes with the worker, as without `--over`.
 
 ### End a task whose merge has no record
 

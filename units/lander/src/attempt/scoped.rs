@@ -20,12 +20,16 @@ pub(crate) enum Mode {
     Units,
 }
 
-/// The streams that the receiver may read (contracts/receiver/hub.toml).
-const BUCKETS: [&str; 5] = ["rules", "builder", "tester", "owner", "forge"];
+/// The grants of the receiver (contracts/receiver/hub.toml).
+const STREAMS: &[&str] = include!(concat!(env!("OUT_DIR"), "/streams.rs"));
 const WORK: [&str; 2] = ["$KV.doc_builder.build.", "$KV.doc_tester.run."];
 
-/// Whether the receiver takes a bound on this subject of this stream.
+/// Whether the receiver takes a bound on this subject of this stream. It is
+/// `validate_bounds` of `units/forge` for one bound, until the kit has it (#7152).
 fn fits(b: &Bound) -> bool {
+    if !STREAMS.contains(&b.stream.as_str()) {
+        return false;
+    }
     let mut tokens = b.subject.split('.').peekable();
     while let Some(token) = tokens.next() {
         let wild = token == "*" || token == ">" && tokens.peek().is_none();
@@ -43,7 +47,7 @@ fn fits(b: &Bound) -> bool {
     }
     let bucket = b.stream.strip_prefix("KV_doc_");
     bucket.is_some_and(|bucket| {
-        BUCKETS.contains(&bucket) && b.subject.starts_with(&format!("$KV.doc_{bucket}."))
+        bucket != "receiver" && b.subject.starts_with(&format!("$KV.doc_{bucket}."))
     })
 }
 

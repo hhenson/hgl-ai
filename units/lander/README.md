@@ -155,9 +155,9 @@ Order of the rollout, as the lander cannot check the first two steps:
 
 1. The Forge receiver (#6845) and the install access window (#6909) read v6
    and v7 everywhere, and the receiver has `landing_settings`.
-2. Both slots of the lander run this reader. A run against the real receiver
-   under turn traffic (#7138) has passed, and its result is on that issue. It
-   has not been made yet.
+2. Both slots of the lander run this reader. Keep `write_scoped` off until a run
+   against the real receiver under turn traffic has passed and its result is
+   recorded on #7138.
 3. Set `write_scoped = true` on every holder. It counts from the next look.
 
 To roll back set it to false first. Keep the readers while a saved attempt or

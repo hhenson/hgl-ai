@@ -326,6 +326,41 @@ pub async fn read_history(
     Ok(None)
 }
 
+/// What is at the place `seq`, for a reader of this kind of event.
+pub(crate) async fn step_at(
+    hub: &dyn Hub,
+    kind: &str,
+    seq: u64,
+) -> hgl_ai_kit::hub::Result<EventStep> {
+    let after = Place::new(EVENTS, seq.saturating_sub(1));
+    let through = Place::new(EVENTS, seq);
+    hub.event_next(&[kind.to_owned()], &after, &through).await
+}
+
+/// Every step of today's EVT after the place `after`, in order, with `ahead` asked for
+/// at once. What has aged out since is passed over as one gap, however long.
+pub(crate) async fn steps_since(
+    hub: &dyn Hub,
+    kind: &str,
+    after: u64,
+    ahead: usize,
+    mut each: impl FnMut(EventStep),
+) -> Result<()> {
+    let tail = hub.events_tail().await?;
+    let first = Place::new(EVENTS, after);
+    let from = match hub.event_next(&[kind.to_owned()], &first, &tail).await? {
+        EventStep::Gap { last, .. } => last.seq,
+        _ => after,
+    };
+    let mut steps = futures::stream::iter(from..tail.seq)
+        .map(|before| async move { step_at(hub, kind, before + 1).await })
+        .buffered(ahead);
+    while let Some(step) = steps.next().await {
+        each(step?);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

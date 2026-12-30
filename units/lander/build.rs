@@ -63,6 +63,21 @@ fn examples(dir: &Path) -> BTreeMap<String, Value> {
     found
 }
 
+/// The streams that the forge's receiver may read by sequence, as in the
+/// build of `units/forge`. It refuses a mark that binds another one.
+fn receiver_streams() -> Vec<String> {
+    let path = "../../contracts/receiver/hub.toml";
+    println!("cargo:rerun-if-changed={path}");
+    let rights: toml::Table = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let rows = rights["access"].as_array().unwrap().iter();
+    rows.filter(|row| {
+        matches!(row["access"].as_str(), Some("r" | "rw"))
+            && row["target"]["kind"].as_str() == Some("by-sequence")
+    })
+    .map(|row| row["target"]["stream"].as_str().unwrap().to_owned())
+    .collect()
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=unit.toml");
     let risk = examples(Path::new(
@@ -75,6 +90,8 @@ fn main() {
         serde_json::to_vec(&risk).unwrap(),
     )
     .unwrap();
+    let streams = format!("&{:?}", receiver_streams());
+    fs::write(out.join("streams.rs"), streams).unwrap();
     let mut schemas = BTreeMap::new();
     let unit: toml::Table = toml::from_str(include_str!("unit.toml")).unwrap();
     for id in ["provides", "consumes"]
