@@ -144,7 +144,8 @@ async fn upgrade_with_decision(cut: Option<usize>) -> Result<()> {
     if cut.is_some() {
         assert!(!upgraded.head.writer_decisions);
         assert_eq!(upgraded.through(), place.seq);
-        assert_eq!(upgraded.of_pull("demo", 1).await?, [first.clone()]);
+        let saved = upgraded.of_pull("demo", 1).await?;
+        assert_eq!(saved.as_slice(), std::slice::from_ref(&first));
         hub.cut("stream:EVT", 0);
         let failed = upgraded.view_past(t, Issues::new(), None).await;
         assert!(failed.is_err_and(|e| e.is::<NotNow>()));
