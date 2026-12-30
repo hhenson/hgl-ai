@@ -1257,6 +1257,43 @@ impl Worker {
         part: Value,
     ) -> Result<()> {
         let _lock = self.cleanup.lock().await;
+        let name = self.save_landing(h, repo, issue, part).await?;
+        self.attempt_remove(h, &name).await;
+        Ok(())
+    }
+
+    /// The key only wakes the owner. A restart recovers the work from the row.
+    pub(super) async fn queue_landing(
+        &self,
+        h: &dyn Hub,
+        repo: &str,
+        issue: u64,
+        part: Value,
+    ) -> Result<()> {
+        let name = self.save_landing(h, repo, issue, part).await?;
+        if self.saved_landings.lock().unwrap().insert(name) {
+            self.landing_saved.notify_one();
+        }
+        Ok(())
+    }
+
+    pub(super) async fn remove_saved(&self, h: &dyn Hub) {
+        let names = std::mem::take(&mut *self.saved_landings.lock().unwrap());
+        for name in names {
+            let _lock = self.cleanup.lock().await;
+            self.attempt_remove(h, &name).await;
+        }
+    }
+
+    /// Delivery can add a half while tree works. Join at the revision read so
+    /// neither this write nor the remover's final update can lose a newer end.
+    async fn save_landing(
+        &self,
+        h: &dyn Hub,
+        repo: &str,
+        issue: u64,
+        part: Value,
+    ) -> Result<String> {
         let name = landing(h, repo, issue);
         loop {
             let mut old = h.doc_get(&name).await?;
@@ -1269,18 +1306,14 @@ impl Worker {
                 .unwrap_or_else(|| json!({"repo":repo,"issue":issue}));
             let Some(row) = joined(row, &part)? else {
                 // The answer to the write can have been lost, with the cleanup still to do.
-                self.attempt_remove(h, &name).await;
-                return Ok(());
+                return Ok(name);
             };
             let wrote = match old {
                 Some(d) => h.doc_update(&name, row, d.revision).await,
                 None => h.doc_create(&name, row).await,
             };
             match wrote {
-                Ok(_) => {
-                    self.attempt_remove(h, &name).await;
-                    return Ok(());
-                }
+                Ok(_) => return Ok(name),
                 Err(HubError::Conflict { .. }) => continue,
                 Err(e) => return Err(e.into()),
             }
@@ -1672,7 +1705,7 @@ impl Worker {
         Ok(Cleanup::Settled)
     }
 
-    // Every caller holds cleanup, including delivery of either event.
+    // Every remover holds cleanup. A concurrent delivery can advance the row.
     async fn try_remove(&self, h: &dyn Hub, name: &str) -> Result<Cleanup> {
         let Some(mut row) = h.doc_get(name).await? else {
             return Ok(Cleanup::Settled);

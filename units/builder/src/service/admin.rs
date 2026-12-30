@@ -1,6 +1,14 @@
 //! Only the neighbouring commands are played when the kit exercises
 //! operator requests against the real worker.
 use super::*;
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
+
+pub(super) struct Pending {
+    way: String,
+    task: tokio::task::AbortHandle,
+    pub(super) answer: Shared<BoxFuture<'static, WayOutcome>>,
+}
 
 pub trait Admin: Send + Sync + 'static {
     fn remove_place(&self, key: &str) -> Result<Value>;
@@ -18,6 +26,58 @@ impl Admin for Lane {
 }
 
 impl Worker {
+    /// The kit keeps the claim and redelivers the same override until it
+    /// gets an outcome. Keep the result for that delivery. In particular,
+    /// asking again during a removal must not start another tree command.
+    pub(super) fn tree_override(&self, h: Bus, m: &Message, ov: &Override) -> Option<WayOutcome> {
+        let mut jobs = self.tree_overrides.lock().unwrap();
+        let id = &m.env.id;
+        if let Some(job) = jobs.get(id) {
+            let answer = job.answer.clone().now_or_never()?;
+            jobs.remove(id);
+            return Some(answer);
+        }
+        // Leave excess work on the hub, not in a queue of spawned tasks.
+        if jobs
+            .values()
+            .any(|j| j.way == ov.way && !j.task.is_finished())
+        {
+            return None;
+        }
+        let (worker, request, action) = (self.clone(), m.clone(), ov.clone());
+        let work = tokio::spawn(async move {
+            match worker.way(h, &request, &action).await {
+                Ok(change) => WayOutcome::Done(change),
+                Err(error) => WayOutcome::Refused(error.to_string()),
+            }
+        });
+        let job = Pending {
+            way: ov.way.clone(),
+            task: work.abort_handle(),
+            answer: work
+                .map(|done| done.unwrap_or_else(|e| WayOutcome::Refused(e.to_string())))
+                .boxed()
+                .shared(),
+        };
+        jobs.insert(id.clone(), job);
+        None
+    }
+
+    /// After the service stops, no new override can start. On a second
+    /// stop, recovery_ended still waits for any blocking checkout thread.
+    pub(crate) async fn finish_tree_overrides(&self) {
+        let jobs = std::mem::take(&mut *self.tree_overrides.lock().unwrap());
+        for mut job in jobs.into_values() {
+            tokio::select! {
+                _ = &mut job.answer => {}
+                () = self.ended_running() => {
+                    job.task.abort();
+                    job.answer.await;
+                }
+            }
+        }
+    }
+
     /// `work` removes or uses a checkout for no build. Its thread goes on when nobody waits
     /// for it any more, and [`Worker::recovery_ended`] waits until it is done.
     pub(super) async fn on_checkout<T: Send + 'static>(

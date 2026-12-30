@@ -412,6 +412,7 @@ pub(crate) async fn serve(
     }
     tracing::info!("no request is taken any more: exiting after the running builds");
     worker.quiesce();
+    worker.finish_tree_overrides().await;
     // After a start that failed the lock stays: it may have left more than its builds.
     if let Some(ownership) = &mut owning
         && local

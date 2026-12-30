@@ -777,6 +777,12 @@ impl Worker {
                     worker.look_at_landings(h.as_ref()).await;
                 }
             };
+            let landings = async {
+                loop {
+                    worker.landing_saved.notified().await;
+                    worker.remove_saved(h.as_ref()).await;
+                }
+            };
             let kept = async {
                 loop {
                     worker.kept_pause(h.as_ref()).await;
@@ -794,6 +800,7 @@ impl Worker {
             tokio::select! {
                 result = fence => result,
                 result = joins => result,
+                () = landings => unreachable!("the owner follows new landings for ever"),
                 result = worker.follow_beside(&h, beside) => result,
                 () = waits => unreachable!("the waits are read for ever"),
                 () = worker.look_at_claims(&h) => unreachable!("the claims are looked at for ever"),

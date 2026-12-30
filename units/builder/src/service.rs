@@ -592,11 +592,20 @@ impl Unit for Builder {
             Err(e) => WayOutcome::Refused(e.to_string()),
         }
     }
+    async fn way_or_later(&self, ctx: &Ctx, m: &Message, ov: &Override) -> Option<WayOutcome> {
+        if !matches!(ov.way.as_str(), "tree-remove" | "recipe") {
+            return Some(self.way(ctx, m, ov).await);
+        }
+        if let Err(error) = self.check(m) {
+            return Some(WayOutcome::Refused(error.to_string()));
+        }
+        self.jobs.tree_override(ctx.hub.clone(), m, ov)
+    }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         if let Err(e) = self.check(m) {
             return Handled::Refused(e.to_string());
         }
-        match self.jobs.handle(ctx.hub.clone(), m).await {
+        match self.jobs.deliver(ctx.hub.clone(), m).await {
             Ok(()) => Handled::Done,
             Err(e) => Handled::Stuck(e.to_string()),
         }
@@ -630,7 +639,10 @@ pub struct Worker {
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     /// What the last look at the ages of the claims found.
     claims_seen: Arc<tokio::sync::watch::Sender<Option<hgl_ai_kit::Check>>>,
+    landing_saved: Arc<tokio::sync::Notify>,
+    saved_landings: Arc<Mutex<BTreeSet<String>>>,
     retry_landing: Arc<tokio::sync::Notify>,
+    tree_overrides: Arc<Mutex<HashMap<String, admin::Pending>>>,
     end_scan: Arc<tokio::sync::Mutex<Option<landing::EndScan>>>,
     /// A build has met a fault of main to tell.
     faults: Arc<tokio::sync::Notify>,
@@ -708,7 +720,10 @@ impl Worker {
             packs: Default::default(),
             unsubmitted: Default::default(),
             claims_seen: Default::default(),
+            landing_saved: Default::default(),
+            saved_landings: Default::default(),
             retry_landing: Default::default(),
+            tree_overrides: Default::default(),
             end_scan: Default::default(),
             faults: Default::default(),
             cleanup: Default::default(),
@@ -3313,7 +3328,9 @@ impl Worker {
             _ => bail!("unknown request"),
         }
     }
-    async fn handle(&self, h: Bus, m: &Message) -> Result<()> {
+    /// Persist the join before acknowledging the event. The owner uses its own
+    /// hub for removal, including after an unskip closes the delivery's hub.
+    async fn deliver(&self, h: Bus, m: &Message) -> Result<()> {
         self.check_identity(h.as_ref())?;
         let b = &m.body;
         if m.env.kind == "evt.lander.landed" {
@@ -3374,7 +3391,7 @@ impl Worker {
                 }
             }
             if let Some(part) = self.landing_part(h.as_ref(), m, builds).await? {
-                self.record_landing(h.as_ref(), repo, issue, part).await?;
+                self.queue_landing(h.as_ref(), repo, issue, part).await?;
                 if change.issue.is_none() {
                     // The end can be on record under the issue, and wait for this.
                     self.retry_landing.notify_one();
@@ -3385,7 +3402,7 @@ impl Worker {
             let repo = task.repo.as_deref().context("missing repo")?;
             let issue = task.issue.context("no issue")?;
             let (end, _) = self.end_part(h.as_ref(), m, repo, issue).await?;
-            self.record_landing(h.as_ref(), repo, issue, end).await?;
+            self.queue_landing(h.as_ref(), repo, issue, end).await?;
         }
         Ok(())
     }

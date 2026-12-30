@@ -464,6 +464,39 @@ impl Admin for Refresh {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_deferred_override_stays_with_its_builder_until_shutdown() {
+    for second_stop in [false, true] {
+        let site = Site::new(LINT).await;
+        let (begun, begins) = oneshot::channel();
+        let (go, going) = mpsc::channel();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker = site.worker.clone().with_admin(Arc::new(Refresh {
+            held: Mutex::new(Some((begun, going))),
+            done: done.clone(),
+        }));
+        let body = json!({"way":"recipe","item":{"id":"demo"},"reason":"landed"});
+        let ask = message(&body);
+        let ov = serde_json::from_value(body).unwrap();
+        assert!(worker.tree_override(site.h.clone(), &ask, &ov).is_none());
+        begins.await.unwrap();
+        worker.quiesce();
+        let mut stop = Box::pin(worker.finish_tree_overrides());
+        assert!(stop.as_mut().now_or_never().is_none());
+        if second_stop {
+            worker.end_running();
+            stop.await;
+            assert!(worker.recovery_ended().now_or_never().is_none());
+            go.send(()).unwrap();
+        } else {
+            go.send(()).unwrap();
+            stop.await;
+        }
+        worker.recovery_ended().await;
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+    }
+}
+
 /// A second stop drops the request, and its thread still uses the checkout of main.
 #[tokio::test(start_paused = true)]
 async fn the_lock_stays_while_an_activation_uses_the_main_checkout() {
