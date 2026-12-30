@@ -1,6 +1,7 @@
 #!/bin/sh
 # The nightly run of v3 (hgl-ai#6719): the integration tier and the release tests of a clean
-# copy of main, by that copy's own ci/v3-gate.sh. It needs no build service and no hub of the
+# copy of main, by that copy's own ci/v3-gate.sh, and before them whether the units compile for
+# musl, as the release builds them (hgl-ai#7125). It needs no build service and no hub of the
 # fleet: a test starts the servers it uses. ci/v3-nightly.service and .timer start it.
 #
 #   sh ci/v3-nightly.sh DIR          the run
@@ -22,6 +23,7 @@
 #   HGL_AI_NIGHTLY_JOBS   compile jobs, and test threads before the gate's share (default: 16)
 #   HGL_AI_NIGHTLY_TELL   for --tell alone: a shell command that reads the text on its stdin
 # The tools of the integration tier must be on PATH: the gate names one that is missing.
+# The musl step needs rustup and musl-gcc (musl-tools), and adds the Rust target itself.
 # Exit 0: every target passed. 1: one failed or did not run. 2: a usage error, or another run
 # has DIR.
 set -u
@@ -176,12 +178,59 @@ judge() {
     echo "$1: its output could not be judged" >>"$tmp/failures"
   }
 }
-# `run STEP ARGUMENT...`: one run of the gate. It is not run again, whatever it says.
+# The commands of the steps. Each runs in the copy, in a shell of its own.
+gate() { exec sh ci/v3-gate.sh "$@"; }
+# Whether each unit that the release packs for x86_64 Linux compiles for musl, where libc has
+# other types than in the regular builds. A unit that does not stops no other. It ends as the
+# gate does, for `judge`. The target is added here and not in rust-toolchain.toml, by which
+# every Mac would install it too.
+musl() {
+  target=x86_64-unknown-linux-musl
+  goals=
+  red=
+  check=
+  trap '[ -z "$check" ] || { kill "$check"; wait "$check"; }; exit 143' HUP INT TERM
+  . ci/unit-platforms.sh
+  for manifest in units/*/unit.toml; do
+    goal=${manifest%/unit.toml}
+    if names=$(platforms "$manifest"); then
+      printf '%s\n' "$names" | grep -Fqx linux-x86_64 || continue
+    else
+      red="$red
+  $goal: cannot read the platforms of its unit.toml"
+    fi
+    goals="$goals $goal"
+  done
+  echo "v3-gate: gates:$goals"
+  lacks=
+  command -v musl-gcc || lacks="missing tool musl-gcc, which the musl step needs"
+  rustup target add "$target" || lacks="rustup cannot add the target $target"
+  if [ -n "$lacks" ]; then
+    printf 'v3-gate: failed:\n  %s\n' "$lacks"
+    exit 1
+  fi
+  # One directory for all units, so that what they share is checked once.
+  export CC_x86_64_unknown_linux_musl=musl-gcc CARGO_TARGET_DIR="$dir/target/musl"
+  for goal in $goals; do
+    echo "v3-nightly: musl: $goal"
+    cargo check --bins --locked --target "$target" --manifest-path "$goal/Cargo.toml" &
+    check=$!
+    wait "$check" || red="$red
+  $goal: does not compile for $target"
+    check=
+  done
+  if [ -n "$red" ]; then
+    printf 'v3-gate: failed:%s\n' "$red"
+    exit 1
+  fi
+  echo "v3-gate: pass:$goals"
+}
+# `run STEP COMMAND...`: one step. It is not run again, whatever it says.
 run() {
   step=$1
   shift
   since=$(date +%s)
-  (cd "$dir/src" && exec sh ci/v3-gate.sh "$@") >"$dir/logs/$step" 2>&1 </dev/null 9>&- &
+  (cd "$dir/src" && "$@") >"$dir/logs/$step" 2>&1 </dev/null 9>&- &
   child=$!
   wait "$child"
   status=$?
@@ -218,8 +267,9 @@ for lock in "$dir"/src/kit/Cargo.lock "$dir"/src/units/*/Cargo.lock "$dir"/src/i
   }
   child=
 done
-run integration --integration
-run hub --integration --hub
-run landing --integration --hub landing
-run pack --pack
+run musl musl
+run integration gate --integration
+run hub gate --integration --hub
+run landing gate --integration --hub landing
+run pack gate --pack
 finish

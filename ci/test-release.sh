@@ -262,7 +262,7 @@ pass 'each job after version checks out its commit, and build stamps it into the
 tree=$root/tree
 stubs=$root/stubs
 mkdir -p "$tree/ci" "$tree/contracts" "$stubs"
-cp ci/release-package.sh ci/sha256.sh "$tree/ci/"
+cp ci/release-package.sh ci/sha256.sh ci/unit-platforms.sh "$tree/ci/"
 touch "$tree/LICENSE" "$tree/README.md"
 unit() { mkdir -p "$tree/units/$1"; printf 'name = "%s"\n%s\n' "$1" "$2" > "$tree/units/$1/unit.toml"; }
 stub() { printf '#!/usr/bin/env bash\nset -eu\n%s\n' "$2" > "$stubs/$1"; chmod +x "$stubs/$1"; }
