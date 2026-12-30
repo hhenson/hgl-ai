@@ -1,7 +1,6 @@
 //! Verify a reassignment before taking its note. Tree owns the origin,
 //! clone lock and proof. No seat waits for another seat's network call.
 use super::*;
-use std::io::Write as _;
 use tokio::task::JoinSet;
 
 #[derive(Default)]
@@ -73,16 +72,10 @@ impl Verification {
 }
 
 async fn verify(bus: &Bus, tree: &dyn accounts::Adaptor, request: &Value) -> Result<()> {
-    let mut file = tempfile::NamedTempFile::new()?;
-    file.write_all(request.to_string().as_bytes())?;
-    let path = file.path().to_str().context("no path for the request")?;
-    let said = tree
-        .ask(&["verify-head", "--request", path, "--json"])
-        .await
-        .map_err(|_| anyhow::anyhow!("tree verification failed"))?;
-    let record = json!({"args":["--request","verify.json","--json"],"request":request,
-        "exit":said.exit,"result":said.result});
-    bus.check("cmd.tree.verify-head.v1", &record)?;
+    let said = ways::tree_request(bus, tree, "verify-head", request, |_| {
+        anyhow::anyhow!("tree verification failed")
+    })
+    .await?;
     if said.exit != 0 {
         // Only a definitive refusal says anything about availability.
         // Keep origin diagnostics out of the seat's health report.

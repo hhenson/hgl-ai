@@ -1360,6 +1360,18 @@ impl Bound {
                 self.known.because(&id, why);
                 return Ok(());
             };
+            // Each verification wakes a new scan from the front. An unproven
+            // reply must not displace the result for a later proven reply.
+            // A Ready pass was checked above. begin rechecks under the lock.
+            if job.request["target"].get("resume_head").is_some()
+                && !ready
+                && replies::admit(bus, (&self.name, &self.seen), None, msg)
+                    .await?
+                    .is_none()
+            {
+                i += 1;
+                continue;
+            }
             if !self.verification.ready(bus, opts, state, self.at, &job)? {
                 return Ok(());
             }

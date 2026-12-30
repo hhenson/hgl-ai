@@ -140,6 +140,24 @@ impl Program {
         }
     }
 
+    // A host file selected with --host-file need not be in the bridge's
+    // environment. Verification and checkout must use the same origin.
+    fn local(opts: &Options, executable: PathBuf, args: Vec<String>) -> Self {
+        Self {
+            executable,
+            args,
+            host_file: opts.file.clone(),
+        }
+    }
+
+    pub fn tree(opts: &Options) -> Self {
+        Self::local(opts, "hgl-ai".into(), vec!["tree".into()])
+    }
+
+    pub fn roles(opts: &Options) -> Command {
+        Self::local(opts, opts.roles.clone(), Vec::new()).command(&[])
+    }
+
     fn command(&self, words: &[&str]) -> Command {
         let mut cmd = Command::new(&self.executable);
         cmd.args(&self.args).args(words);
@@ -153,13 +171,8 @@ impl Program {
         let runtime = &login.runtime;
         if own == Some(login.user.as_str()) {
             let set = opts.adaptors.get(runtime).cloned();
-            return Self {
-                executable: set.unwrap_or_else(|| format!("seat-{runtime}").into()),
-                args: Vec::new(),
-                // A host file selected with --host-file need not be in the
-                // bridge's environment. Use the configuration we loaded.
-                host_file: opts.file.clone(),
-            };
+            let executable = set.unwrap_or_else(|| format!("seat-{runtime}").into());
+            return Self::local(opts, executable, Vec::new());
         }
         let words = HELPER[1..]
             .iter()

@@ -840,7 +840,7 @@ pub(super) fn run(
         warning,
         ending: false,
     };
-    let program = opts.roles.clone();
+    let program = accounts::Program::roles(opts);
     if let Some(link) = &bus.link {
         link.runs(true);
     }

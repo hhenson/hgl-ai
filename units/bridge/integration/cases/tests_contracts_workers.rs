@@ -1439,14 +1439,11 @@ async fn reassignment_checks_the_pushed_head_before_taking_the_note() {
         } else {
             // Observe a retry so that stopping B cannot preempt processing
             // the first refusal and make the no-start assertion vacuous.
-            // Allow a reopened inbox its full acknowledgement window.
-            for _ in 0..(kit::hub::nats::ACK_WAIT.as_secs() / 30 + 5) {
-                w.beats(1).await;
-                if !checks.is_empty() {
-                    break;
-                }
-            }
-            assert_eq!(checks.try_recv().unwrap(), json!({"repo":"demo","head":H1}));
+            let retry = tokio::select! {
+                request = checks.recv() => request.unwrap(),
+                () = w.beats(120) => panic!("no retry after an hour of simulated beats"),
+            };
+            assert_eq!(retry, json!({"repo":"demo","head":H1}));
             assert!(!head.exists());
         }
         second.stop().await.unwrap();
@@ -1458,6 +1455,51 @@ async fn reassignment_checks_the_pushed_head_before_taking_the_note() {
         first.stop().await.unwrap();
         w.check();
     }
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_reassigned_writer_takes_the_proven_build_reply_past_an_unproven_candidate() {
+    let mut w = W::new().await;
+    let first = w.start().await;
+    w.bind("impl", 1).await;
+    let place = w.assign("first").await;
+    w.h.ack(&place).await;
+    first.stop().await.unwrap();
+
+    let to = worker("impl");
+    let row = json!({"kind":"build","id":"ask-a","ref":"20261217-000000-aaaaaa",
+        "head":H1,"purpose":"iterate","task":{"repo":"demo","issue":12},"expected":"build"});
+    w.amend(PLAYED_HOST, DOC, |d| d["asks"] = json!([row]))
+        .await;
+    let proven = w.build_of(&to, "ask-a").await;
+    // Both replies match the wait, but the builder has no record of the first.
+    let mut unproven = proven.clone();
+    unproven["id"] = json!("20261217-000000-bbbbbb");
+    let builder = w.h.p.connect(&w.h.p.identity("builder"));
+    let reply = |id: &str, body| {
+        Draft::new("note.build", body).id(id).about(kit::About {
+            ask: Some("ask-a".into()),
+            ..demo()
+        })
+    };
+    builder
+        .send_note_to(&to, reply("unproven", unproven))
+        .await
+        .unwrap();
+    let good = builder
+        .send_note_to(&to, reply("proven", proven))
+        .await
+        .unwrap();
+    let (second, theirs) = w.second().await;
+    assert_eq!(w.ask(there("impl", 2)).await["state"], "done");
+    w.h.ack(&good.place).await;
+    let runs = theirs.runs();
+    assert_eq!(runs[0]["target"]["resume_head"], H1);
+    assert_eq!(runs[0]["notes"][0]["note"]["env"]["id"], "proven");
+    assert_eq!(runs[0]["notes"][0]["matched"]["id"], "ask-a");
+    second.stop().await.unwrap();
+    w.check();
 }
 
 #[cfg(feature = "integration")]
