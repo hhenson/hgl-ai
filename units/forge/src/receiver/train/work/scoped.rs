@@ -1,6 +1,7 @@
 //! Resolve the task of each locked PR and the repository gate's records.
 //! Flow marks also cite the repository gate events for the train.
 use super::*;
+use crate::receiver::flow::identity;
 use crate::receiver::train::Landing;
 use crate::receiver::train::scope::RepositoryGate;
 use hgl_ai_kit::hub::key_token;
@@ -13,11 +14,12 @@ pub(in crate::receiver::train) fn verify(
     land: &Landing,
     tree: &str,
     repository: Option<&RepositoryGate>,
-) -> Result<()> {
+) -> Result<Option<hub::Related>> {
     let (_, bounds) = land.evidence().context("missing scoped evidence")?;
     let full = format!("{owner}/{}", tasks.repo);
     let token = key_token(&tasks.repo).map_err(anyhow::Error::msg)?;
     let mut schemas = Contracts::built().ok().context("missing proof contracts")?;
+    let mut related = None;
     hub::within(&hub::runtime()?, wait(&cfg.hub_wait)?, async {
         let source = hub::Reader::open(cfg).await?;
         let inputs = land.inputs();
@@ -50,6 +52,12 @@ pub(in crate::receiver::train) fn verify(
                 member.head,
             )?;
             risks.push(doc);
+        }
+        related = hub::related(&risks);
+        if let Some(all) = &mut related {
+            // The issues whose labels the Forge facts cover.
+            let issues = inputs.iter().flat_map(|member| member.issues);
+            all.extend(issues.map(|n| identity(&tasks.repo, *n)));
         }
         if tasks.flow.is_some() {
             crate::receiver::flow::verify(&source, tasks, bounds, &risks, dir, cfg, &mut schemas)
@@ -127,7 +135,8 @@ pub(in crate::receiver::train) fn verify(
                 )
             })
             .await
-    })
+    })?;
+    Ok(related)
 }
 
 fn risk(doc: &Value, full: &str, pr: u64, issue: u64, head: &str) -> Result<()> {

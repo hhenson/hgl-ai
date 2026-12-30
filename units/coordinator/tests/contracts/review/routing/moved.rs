@@ -3,14 +3,13 @@
 use super::quota::{binds, offered, reviewing, writing};
 use super::*;
 use crate::review::routing::landing::{asked, give};
-use crate::step::{full_for, limited};
+use crate::step::{assign, full_for, limited, request, set_aside, take};
 
 const TIMELINE: &str = "doc.state.timeline.demo.12";
 const DESK: &str = "controller";
 
-/// A failed test run is sent to the implementor. State's timeline has that its bridge
-/// took the note, and the coordinator itself is told nothing, as before a start.
-async fn result(p: &Player) -> String {
+/// A failed test run is sent to the implementor.
+async fn sent(p: &Player) -> String {
     let fail = event("roles/note.test.v1.examples/ok/fail", 0);
     let seat: Seat = serde_json::from_value(worker().unwrap()).unwrap();
     let note = Draft::new("note.test", fail.body)
@@ -18,8 +17,28 @@ async fn result(p: &Player) -> String {
         .about(fail.env.about.unwrap());
     let tester = p.connect("tester.tester-a");
     tester.send_note_to(&seat, note).await.unwrap();
-    row(p, json!({"state":"taken","seat":worker().unwrap()})).await;
     "test-result".into()
+}
+
+/// The same, and state's timeline has that the bridge took the note. The coordinator
+/// itself is told nothing, as before a start.
+async fn result(p: &Player) -> String {
+    let id = sent(p).await;
+    row(p, json!({"state":"taken","seat":worker().unwrap()})).await;
+    id
+}
+
+/// The bridge says this of that note, and state has yet to fold it.
+fn bridge_says(p: &Player, state: &str, edit: impl FnOnce(&mut Value)) {
+    let mut m = event("bridge/evt.bridge.note.v1.examples/ok/taken", 0);
+    m.env.id = format!("result-{state}");
+    m.body["note"] = json!("test-result");
+    m.body["kind"] = json!("note.test");
+    m.body["sender"] = json!("tester.tester-a");
+    m.body["seat"] = worker().unwrap();
+    m.body["state"] = json!(state);
+    edit(&mut m.body);
+    inject(p, &mut m);
 }
 
 /// The next row of the timeline says this of that note.
@@ -126,6 +145,39 @@ async fn a_result_that_was_moved_counts_where_it_is_now() {
     assert_eq!(bound.len(), 1);
     assert_eq!(bound[0].body["account"], "claude-b");
     assert!(answering.findings().is_empty());
+}
+
+/// The operator's step sends a note of its own only where none waits, also while state is
+/// behind the bridge or has no timeline of the task.
+#[tokio::test]
+async fn an_assign_finds_a_result_that_state_has_yet_to_fold() {
+    for (timeline, ended) in [(true, false), (true, true), (false, false)] {
+        let (p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
+        let answering = p.answer_requests(&unit).await;
+        if timeline {
+            caught_up(&p, 0).await;
+        }
+        let id = sent(&p).await;
+        bridge_says(&p, "taken", |_| ());
+        if ended {
+            bridge_says(&p, "ended", |b| {
+                b["end"] = json!("turn");
+                b["turn"] = json!("20261218T170000Z-host-a-impl-demo-12-1-1");
+            });
+        }
+        let mut value = assign();
+        value["account"] = json!("claude-b");
+        let mut ask = request("ov-1", 12, value);
+        ask.body["item"]["repo"] = json!("demo");
+        set_aside(take(&ctx, &ask).await);
+        let case = format!("{timeline} {ended}");
+        assert_eq!(binds(&p).len(), 1, "{case}");
+        assert_eq!(all(&p, "note.assign").len(), usize::from(ended), "{case}");
+        let decision = decisions(&p, "assign").pop().unwrap();
+        let why = decision.body["reason"].as_str().unwrap();
+        assert_eq!(why.contains(&id), !ended, "{case}: {why}");
+        assert!(answering.findings().is_empty());
+    }
 }
 
 /// The bridge goes by no reservation, so the worker goes on in five minutes.

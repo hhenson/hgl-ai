@@ -236,7 +236,7 @@ async fn events(
     Ok(())
 }
 
-fn identity(repo: &str, n: u64) -> (String, u64) {
+pub(in crate::receiver) fn identity(repo: &str, n: u64) -> (String, u64) {
     (
         repo.rsplit('/')
             .next()

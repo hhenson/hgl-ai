@@ -51,6 +51,7 @@ pub use receipts::Figures as ReceiptFigures;
 mod record;
 mod risk;
 pub use risk::Figures;
+pub(crate) use risk::watched;
 
 mod normalize;
 mod review;

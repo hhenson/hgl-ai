@@ -731,7 +731,7 @@ impl Handling<'_> {
                 // step gives. As in `at_rest`, it is read before the turn.
                 let doc = closing::worker_doc(hub, &worker).await?;
                 let doc = doc.context("the worker's document moved")?;
-                asked.keeps = j.row.waiting_note(hub, &doc).await?;
+                asked.keeps = j.row.waiting_note(hub, &doc, tuning.history_reads).await?;
                 no_turn(hub, &worker, ask.over).await?
             } else {
                 at_rest(hub, &j.row, &worker, ask.over).await?

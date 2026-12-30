@@ -1969,7 +1969,8 @@ An `assign` is refused, with what stands in the way, while a turn of the worker
 runs, while its last note is not over (`doc.bridge.note.*` has no end) and no
 `--account` is given, and once the task is over. With `--account` such a note needs
 no `drop` before (#7128): it keeps its findings or results, and the decision names
-it. The operator's reason is then in the decision alone, and so are the head and the
+it. For this the step also reads what the bridges said since the last event in the
+task's timeline, which state can have yet to fold. The operator's reason is then in the decision alone, and so are the head and the
 base of a merge conflict that the step would have sent back. A bind that the bridge refuses refuses the step
 too, and the task waits on as before. The row keeps the refused request and reason
 so that recovering its wake gives the same answer without another bind.

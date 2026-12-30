@@ -16,9 +16,13 @@ use hgl_ai_kit::clock::utc_stamp;
 
 /// A note for this worker that a bridge took and that is still not over, or that was
 /// moved here. The end of a task is no work, and no account holds it up.
-async fn still_taken(hub: &dyn Hub, worker: &Worker) -> Result<Option<String>> {
+async fn still_taken(
+    hub: &dyn Hub,
+    worker: &Worker,
+    open: crate::timeline::OpenNotes,
+) -> Result<Option<String>> {
     let is_worker = |seat: &Value| Worker::deserialize(seat).is_ok_and(|w| w == *worker);
-    for (id, note) in crate::timeline::open_notes(hub, &worker.task).await? {
+    for (id, note) in open.0 {
         if matches!(note["kind"].as_str(), Some("note.landed" | "note.closed")) {
             continue;
         }
@@ -38,16 +42,20 @@ async fn still_taken(hub: &dyn Hub, worker: &Worker) -> Result<Option<String>> {
 
 impl Row {
     /// A note of the implementor that no turn has taken: this unit's last one, or
-    /// else another's, such as a result.
+    /// else another's, such as a result. A step that sends a note of its own where there
+    /// is none cannot take that back, so it also goes by what state has yet to fold.
     pub(in crate::dispatch) async fn waiting_note(
         &self,
         hub: &dyn Hub,
         doc: &Value,
+        reads: usize,
     ) -> Result<Option<String>> {
-        match self.open_note(hub, doc).await? {
-            Some(id) => Ok(Some(id)),
-            None => still_taken(hub, &self.task.worker("impl")).await,
+        if let Some(id) = self.open_note(hub, doc).await? {
+            return Ok(Some(id));
         }
+        let open = crate::timeline::open_notes(hub, &self.task, Some(reads)).await?;
+        let open = open.context("the task's timeline moved while it was read")?;
+        still_taken(hub, &self.task.worker("impl"), open).await
     }
 
     /// The same, if it is work. A change that waits for review or landing gives its
@@ -64,7 +72,11 @@ impl Row {
         if self.in_hand(now.or(ready).as_deref()) {
             return Ok(None);
         }
-        still_taken(hub, &self.task.worker("impl")).await
+        // The bridge's next statement finds what state has yet to fold.
+        let Some(open) = crate::timeline::open_notes(hub, &self.task, None).await? else {
+            return Ok(None);
+        };
+        still_taken(hub, &self.task.worker("impl"), open).await
     }
 
     /// Whether nothing else has this worker's next step in hand.
