@@ -16,6 +16,7 @@ mod events;
 mod feed;
 mod flow;
 mod follow;
+mod formatter;
 mod gather;
 mod held;
 mod host;
