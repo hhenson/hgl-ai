@@ -459,12 +459,28 @@ pub struct CxxCache {
 }
 
 /// The role of an activated step in a compile-only build.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CompileKind {
     Check,
     Build,
     Suites,
+    /// A value rejected by build recipe validation.
+    #[serde(skip)]
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for CompileKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Defer validation until the reader knows whether compile is relevant.
+        let value = toml::Value::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            Some("check") => Self::Check,
+            Some("build") => Self::Build,
+            Some("suites") => Self::Suites,
+            _ => Self::Invalid,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -722,16 +738,12 @@ impl Recipe {
 
     #[cfg(unix)]
     fn without_compile(text: &str) -> Result<Self, RecipeError> {
-        let mut table: toml::Table =
+        let mut recipe: Self =
             toml::from_str(text).map_err(|e| RecipeError::Parse(e.to_string()))?;
-        if let Some(toml::Value::Array(steps)) = table.get_mut("step") {
-            for step in steps.iter_mut().filter_map(toml::Value::as_table_mut) {
-                step.remove("compile");
-            }
+        for step in &mut recipe.steps {
+            step.compile = None;
         }
-        toml::Value::Table(table)
-            .try_into()
-            .map_err(|e: toml::de::Error| RecipeError::Parse(e.to_string()))
+        Ok(recipe)
     }
 
     /// Compile-ahead only uses roles from the activated recipe.
@@ -933,6 +945,9 @@ impl Recipe {
         }
         for s in &self.steps {
             let at = |m: &str| RecipeError::Invalid(format!("step {:?}: {m}", s.name));
+            if s.compile == Some(CompileKind::Invalid) {
+                return Err(at("compile must be check, build or suites"));
+            }
             if s.arch
                 .as_ref()
                 .is_some_and(|a| a.iter().any(|v| !arch_ok(v)))
