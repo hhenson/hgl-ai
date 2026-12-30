@@ -9780,9 +9780,20 @@ async fn reader_stopped_stalls_are_recorded_and_replayed() {
         assert_eq!(entry["message"]["env"]["v"], 4, "{name}");
         assert!(entry.get("pending").is_none(), "{name}");
 
-        let live = picture(&c).await;
-        apply(&Projector::default(), &c, stall, 1).await;
-        assert_eq!(picture(&c).await, live, "{name}");
+        // The first projector leaves only the index. Save the cold replay
+        // so we can check its event IDs even though the stall has no task row.
+        apply(&Projector::saving_every(1), &c, stall, 1).await;
+        let head = get(&c, "picture.head").await;
+        let ids = head["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|section| section["name"] == "ids")
+            .unwrap();
+        let part = ids["parts"][0].as_str().unwrap();
+        let saved = get(&c, &format!("picture.{part}")).await;
+        let ids: Value = serde_json::from_str(saved["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ids, json!([[1, entry["message"]["env"]["id"]]]), "{name}");
     }
 }
 
