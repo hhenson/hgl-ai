@@ -4617,7 +4617,7 @@ impl Unit for Front {
         checks.push(caught_up(lander.hub.as_ref(), history, tail).await);
         let figures = lander.settings.current().figures;
         checks.push(Batch::health(lander.hub.as_ref(), figures.batch).await);
-        checks.push(crate::flow::health(lander.hub.as_ref()).await);
+        checks.push(crate::flow::health(lander.hub.as_ref(), &figures.review()).await);
         let (first, most) = (figures.attempts_counted, figures.attempts_hub_percent);
         let counted = lander.counted.lock().expect("attempts").clone();
         let lines: Vec<_> = counted

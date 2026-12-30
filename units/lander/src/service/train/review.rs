@@ -23,26 +23,33 @@ impl<'a> Scan<'a> {
         }
     }
 
+    /// A path limit is a failure of this request on published main. Keep
+    /// it out of admission even if a prefix would shrink its diff.
     pub(super) async fn paths(
         &mut self,
         merges: &'a mut BTreeMap<String, Merges>,
-        ws: &GitWorkspace,
         renew: &impl AsyncFn() -> Result<()>,
-    ) -> Result<()> {
-        use crate::evidence::carry;
+        read: impl AsyncFn(&Merges) -> Result<BTreeSet<String>>,
+    ) -> Result<BTreeMap<String, (String, anyhow::Error)>> {
+        let mut failures = BTreeMap::new();
         for (request, merge) in merges {
             if merge.paths.is_none() {
                 renew().await?;
-                let (_, mut paths) = carry::comparison(ws, &merge.main, &merge.head).await?;
-                paths.extend(carry::files(ws, &merge.main, &merge.tree, false).await?);
-                merge.paths = Some(paths);
+                match read(merge).await {
+                    Ok(paths) => merge.paths = Some(paths),
+                    Err(e) if e.is::<Unmet>() => {
+                        failures.insert(request.clone(), (merge.main.clone(), e));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             self.paths.insert(
                 request.clone(),
                 merge.paths.as_ref().expect("computed paths"),
             );
         }
-        Ok(())
+        Ok(failures)
     }
 
     async fn depends(

@@ -57,11 +57,26 @@ fn readable_rows(flow: &Value) -> Option<&[Value]> {
     .then_some(rows.as_slice())
 }
 
-pub(crate) async fn health(hub: &dyn Hub) -> Check {
+pub(crate) async fn health(hub: &dyn Hub, limits: &Limits) -> Check {
     let Ok(doc) = hub.doc_get(PolicyDoc::RULES).await else {
         return Check::warn("flow", "cannot read flow rules", "check the rules document");
     };
-    if let Some(flow) = doc.as_ref().and_then(|d| d.value.get("flow")) {
+    if let Some(doc) = doc
+        && let Some(flow) = doc.value.get("flow")
+    {
+        let policy = PolicyDoc::from_current(hub, &doc, limits).await;
+        if policy.rows().is_err() {
+            let why = if crate::schema::flow_rules(flow) {
+                "Cannot read retained rules. Landing is blocked"
+            } else {
+                "Malformed flow invalidates the rules document. Landing is blocked"
+            };
+            return Check::warn(
+                "flow",
+                why,
+                "check the retained revision and its flow and review rows against doc.rules.v2",
+            );
+        }
         let Some(rows) = readable_rows(flow) else {
             return Check::warn(
                 "flow",
@@ -190,14 +205,17 @@ mod tests {
     use hgl_ai_kit::hub::memory::MemoryHub;
 
     #[tokio::test(start_paused = true)]
-    async fn health_warns_on_unknown_conditions_until_the_row_is_corrected() -> anyhow::Result<()> {
+    async fn health_distinguishes_rejected_rules_from_default_needs_and_recovers()
+    -> anyhow::Result<()> {
         let (hub, _) = MemoryHub::scripted();
         let rules = hub.connect("rules");
         let lander = hub.connect("lander");
-        let mut doc = json!({"flow":[{"id":"fast","when":{"future-condition":["urgent"]},
+        let limits = Limits::default();
+        let review: toml::Table = toml::from_str(crate::review_policy::DEC19)?;
+        let mut doc = json!({"review":review, "flow":[{"id":"fast","when":{"future-condition":["urgent"]},
             "steps":{"join":{"needs":[]}}}]});
         let mut revision = rules.doc_create(PolicyDoc::RULES, doc.clone()).await?;
-        let warning = health(&lander).await.line();
+        let warning = health(&lander, &limits).await.line();
         assert!(
             warning.contains("flow row 1") && warning.contains("default needs"),
             "{warning}"
@@ -207,16 +225,46 @@ mod tests {
             json!({}),
             json!([{"id":"fast"}]),
             json!([{"id":"fast","steps":{"join":{"needs":"invalid"}}}]),
-            json!([doc["flow"][0], doc["flow"][0]]),
         ] {
             revision = rules
-                .doc_update(PolicyDoc::RULES, json!({"flow":flow}), revision)
+                .doc_update(
+                    PolicyDoc::RULES,
+                    json!({"review":review,"flow":flow}),
+                    revision,
+                )
                 .await?;
-            assert!(health(&lander).await.line().contains("unreadable flow"));
+            let policy = PolicyDoc::read(&lander, &limits).await.unwrap();
+            assert_eq!(policy.rows().err(), Some("invalid rules document"));
+            let warning = health(&lander, &limits).await.line();
+            assert!(
+                warning.contains("Landing is blocked") && !warning.contains("default needs"),
+                "{warning}"
+            );
         }
+        let row = &doc["flow"][0];
+        revision = rules
+            .doc_update(
+                PolicyDoc::RULES,
+                json!({"review":review, "flow":[row,row]}),
+                revision,
+            )
+            .await?;
+        assert!(
+            PolicyDoc::read(&lander, &limits)
+                .await
+                .unwrap()
+                .rows()
+                .is_ok()
+        );
+        assert!(
+            health(&lander, &limits)
+                .await
+                .line()
+                .contains("default needs")
+        );
         rules.doc_update(PolicyDoc::RULES, doc, revision).await?;
         assert!(
-            health(&lander)
+            health(&lander, &limits)
                 .await
                 .line()
                 .contains("conditions understood")

@@ -863,12 +863,12 @@ impl PolicyDoc {
             .await
             .map_err(|_| "rules unavailable")?
             .ok_or("no rules")?;
+        Ok(Self::from_current(hub, &current, limits).await)
+    }
+
+    pub(crate) async fn from_current(hub: &dyn Hub, current: &Doc, limits: &Limits) -> Self {
         let kept = hub.doc_get_at(Self::RULES, current.revision).await;
-        Ok(Self::retained(
-            &current,
-            kept.as_ref().ok().and_then(Option::as_ref),
-            limits,
-        ))
+        Self::retained(current, kept.as_ref().ok().and_then(Option::as_ref), limits)
     }
 
     /// The live revision alone, to confirm an earlier [Self::read].

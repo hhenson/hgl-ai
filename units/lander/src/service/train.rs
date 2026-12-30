@@ -684,13 +684,21 @@ impl Lander {
         let mut ordered: Vec<_> = asks.iter().collect();
         ordered.sort_by_key(|(ask, _)| places.get(&ask.request).copied().unwrap_or(usize::MAX));
         reviews.retain(|id| asks.iter().any(|(a, _)| a.request == id));
+        let mut path_failures = BTreeMap::new();
         if !reviews.excluded.is_empty() {
             let ws = &lane.remotes.as_ref().context("no Git remotes")?.ws;
             let queued: Vec<_> = ordered.iter().map(|(ask, _)| ask).collect();
             let repo = &lane.repo;
             let renew = async || self.keep_lease(repo, r, s).await;
             let mut scan = review::Scan::new(&mut lane.review_ancestry, &queued);
-            scan.paths(&mut lane.merges, ws, &renew).await?;
+            path_failures = scan
+                .paths(&mut lane.merges, &renew, async |merge: &Merges| {
+                    use crate::evidence::carry;
+                    let (_, mut paths) = carry::comparison(ws, &merge.main, &merge.head).await?;
+                    paths.extend(carry::files(ws, &merge.main, &merge.tree, false).await?);
+                    Ok(paths)
+                })
+                .await?;
             reviews
                 .extend(
                     &queued,
@@ -729,14 +737,19 @@ impl Lander {
             }
             self.keep_lease(&lane.repo, r, s).await?;
             self.same_evt().await?;
-            if let Some((main, why)) = lane.main_wait.get(&ask.request) {
+            let blocked = lane
+                .main_wait
+                .get(&ask.request)
+                .map(|(main, why)| (main.clone(), on(1, why)))
+                .or_else(|| path_failures.remove(&ask.request));
+            if let Some((main, why)) = blocked {
                 let mut judged = Judged {
                     batch: Some(lane.batch),
-                    main: Some(main.clone()),
+                    main: Some(main),
                     ..Default::default()
                 };
                 judged.standing.word = lane.words.get(&ask.request).cloned();
-                judged.standing.take::<()>(1, Err(on(1, why)));
+                judged.standing.take::<()>(1, Err(why));
                 statuses.push((ask, *place, judged));
                 continue;
             }
