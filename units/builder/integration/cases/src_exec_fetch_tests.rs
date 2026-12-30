@@ -271,7 +271,7 @@ fn a_real_fetch_runs_no_project_code() {
     };
     assert!(tools.cargo.is_some(), "cargo is not on PATH");
     let cancel = Cancel::default();
-    let fetches = plan(&f.paths, &tools).unwrap();
+    let fetches = plan(&f.paths, &tools, &[], &f.logs).unwrap();
     let result = run(
         fetches,
         &f.paths,
@@ -328,7 +328,7 @@ fn a_planted_step_config_is_ignored_by_the_next_fetch() {
         npm: None,
     };
     let cancel = Cancel::default();
-    let result = plan(&f.paths, &tools).and_then(|fetches| {
+    let result = plan(&f.paths, &tools, &[], &f.logs).and_then(|fetches| {
         run(
             fetches,
             &f.paths,
@@ -417,7 +417,7 @@ fn a_real_npm_fetch_stages_local_tarballs_and_no_project_config() {
         npm: Some(npm),
     };
     let cancel = Cancel::default();
-    let result = plan(&f.paths, &tools).and_then(|fetches| {
+    let result = plan(&f.paths, &tools, &[], &f.logs).and_then(|fetches| {
         run(
             fetches,
             &f.paths,
@@ -538,7 +538,7 @@ fn a_real_npm_fetch_skips_ineligible_optional_children_and_keeps_reachable_ones(
         npm: Some(npm.clone()),
     };
     let cancel = Cancel::default();
-    let fetches = plan(&f.paths, &tools).unwrap();
+    let fetches = plan(&f.paths, &tools, &[], &f.logs).unwrap();
     run(
         fetches,
         &f.paths,
@@ -633,7 +633,7 @@ fn a_real_npm_fetch_discovers_shrinkwrap_without_package_lock() {
         npm: Some(npm),
     };
     let cancel = Cancel::default();
-    let fetches = plan(&f.paths, &tools).unwrap();
+    let fetches = plan(&f.paths, &tools, &[], &f.logs).unwrap();
     assert_eq!(fetches.len(), 1);
     run(
         fetches,
@@ -709,7 +709,7 @@ fn a_real_npm_fetch_stages_local_dependency_symlinks() {
         npm: Some(npm),
     };
     let cancel = Cancel::default();
-    let fetches = plan(&f.paths, &tools).unwrap();
+    let fetches = plan(&f.paths, &tools, &[], &f.logs).unwrap();
     run(
         fetches,
         &f.paths,
@@ -859,7 +859,7 @@ fn a_real_cargo_fetch_repairs_corrupt_locked_archive() {
         npm: None,
     };
     let cancel = Cancel::default();
-    let fetches = plan(&f.paths, &tools).unwrap();
+    let fetches = plan(&f.paths, &tools, &[], &f.logs).unwrap();
     let seen_cmds = RefCell::new(Vec::new());
     let mut runner = real_runner(&cancel);
     run(

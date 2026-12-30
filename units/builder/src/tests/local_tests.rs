@@ -174,6 +174,7 @@ struct OfflineFetch {
     fetched: std::sync::atomic::AtomicUsize,
     fetch: Fetch,
     asked: std::sync::Mutex<Vec<String>>,
+    steps: std::sync::Mutex<Vec<String>>,
     /// The checkout and the unit's directory that the fetch and the preflight had.
     places: std::sync::Mutex<Vec<(String, String)>>,
     /// The URL its checkout's `origin` answers, or `None` as a plain directory does.
@@ -197,6 +198,7 @@ impl OfflineFetch {
             fetched: Default::default(),
             fetch,
             asked: Default::default(),
+            steps: Default::default(),
             places: Default::default(),
             origin_url: None,
         }
@@ -257,7 +259,7 @@ impl Executor for OfflineFetch {
         ws: &crate::exec::Workspace,
         dir: &str,
         _: Option<&crate::exec::CargoPaths>,
-        sources: &[crate::recipe::Source],
+        crate::exec::FetchInputs { steps, sources }: crate::exec::FetchInputs<'_>,
         _: &Path,
         _: &crate::exec::Cancel,
     ) -> Result<Vec<(String, String)>, String> {
@@ -269,6 +271,10 @@ impl Executor for OfflineFetch {
             .lock()
             .unwrap()
             .extend(sources.iter().map(|s| s.name.clone()));
+        self.steps
+            .lock()
+            .unwrap()
+            .extend(steps.iter().map(|s| s.name.clone()));
         match &self.fetch {
             Fetch::Offline => {}
             Fetch::NoSources | Fetch::CacheMiss => return Ok(Vec::new()),
@@ -383,11 +389,13 @@ fn a_failed_dependency_fetch_is_not_run_not_fail() {
         slot: false,
     };
     let opts = Options {
+        only: Some(vec!["clippy".into()]),
         log_dir: tmp.path().join("logs"),
         ..Options::default()
     };
     let recipe = crate::Recipe::parse(
-        "repo = \"demo\"\n[[step]]\nname = \"clippy\"\nrun = 'cargo clippy --locked'\nmemcap_gb = 1\n",
+        "repo = \"demo\"\n[[step]]\nname = \"clippy\"\nrun = 'cargo clippy --locked'\nmemcap_gb = 1\n\
+         [[step]]\nname = \"other\"\nrun = 'cargo test --manifest-path other/Cargo.toml'\nmemcap_gb = 1\n",
     )
     .unwrap();
     let d = driver::drive(
@@ -408,6 +416,7 @@ fn a_failed_dependency_fetch_is_not_run_not_fail() {
         "{reason}"
     );
     assert_eq!(ex.fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(*ex.steps.lock().unwrap(), ["clippy"]);
 }
 
 /// hgl-ai#1073 (r16 on #1118): a full gate build chooses no step by path, and still runs

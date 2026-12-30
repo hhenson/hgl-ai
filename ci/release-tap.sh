@@ -12,9 +12,8 @@ api="repos/$GITHUB_REPOSITORY"
 tap="repos/$TAP_REPO"
 branch="codex/hgl-ai-$VERSION"
 file=Formula/hgl-ai.rb
-musl=x86_64-unknown-linux-musl
 work=$(mktemp -d "$RUNNER_TEMP/tap.XXXXXX")
-mkdir "$work/checksums" "$work/archive" "$work/found"
+mkdir "$work/checksums" "$work/found"
 
 [[ $(gh api "$api/commits/refs/tags/$VERSION" --jq .sha 2>/dev/null) == "$RELEASE_COMMIT" ]] ||
   fail 'The release tag no longer points to the verified commit.'
@@ -32,16 +31,9 @@ read -ra targets <<< "$RELEASE_TARGETS"
 for target in "${targets[@]}"; do
   download "hgl-ai-$VERSION-$target.tar.gz.sha256" "$work/checksums/hgl-ai-$VERSION-$target.tar.gz.sha256"
 done
-archive="hgl-ai-$VERSION-$musl.tar.gz"
-download "$archive" "$work/$archive"
-read -r digest _ < "$work/checksums/$archive.sha256"
-[[ $digest =~ ^[0-9a-f]{64}$ && $(sha256sum "$work/$archive" | cut -d' ' -f1) == "$digest" ]] ||
-  fail "The published $archive does not match its sidecar."
-tar -xzf "$work/$archive" -C "$work/archive"
-bin="$work/archive/hgl-ai-$VERSION-$musl/hgl-ai"
 rendered="$work/hgl-ai.rb"
-"$bin" gh tap formula --version "$VERSION" --checksums "$work/checksums" \
-  --repo "$GITHUB_REPOSITORY" --template packaging/hgl-ai.rb.tmpl --out "$rendered"
+bash ci/tap-formula.sh formula --version "$VERSION" --checksums "$work/checksums" \
+  --repo "$GITHUB_REPOSITORY" --out "$rendered"
 
 prs=$(tap_gh api "$tap/pulls?head=${TAP_REPO%/*}:$branch&base=main&state=all&per_page=100" |
   jq -c '[.[] | select(.state == "open" or .merged_at != null)
@@ -87,14 +79,14 @@ for ref in $refs; do
       first=$(tap_gh api "$tap/pulls/$number/commits?per_page=100" --jq '.[0].sha') ||
         fail "Cannot list the commits of tap pull request #$number."
       fetch "$first" "$work/found/first.rb"
-      [[ $("$bin" gh tap check --rendered "$rendered" --found "$work/found/first.rb" || true) == exact ]] ||
+      [[ $(bash ci/tap-formula.sh check --rendered "$rendered" --found "$work/found/first.rb" || true) == exact ]] ||
         fail "Tap pull request #$number: the formula commit $first was changed."
       bottle="$work/hgl-ai-$VERSION.arm64_tahoe.bottle.tar.gz"
       download "${bottle##*/}" "$bottle"
     fi
     want=(stanza --bottle "$bottle")
   fi
-  result=$("$bin" gh tap check --rendered "$rendered" --found "$work/found/$ref.rb" "${want[@]:1}") ||
+  result=$(bash ci/tap-formula.sh check --rendered "$rendered" --found "$work/found/$ref.rb" "${want[@]:1}") ||
     fail "Tap pull request #$number: $file at $ref is neither the rendered formula nor it plus a verified bottle stanza."
   [[ $result == "${want[0]}" ]] ||
     fail "Tap pull request #$number: $file at $ref checks as '$result', expected '${want[0]}'."

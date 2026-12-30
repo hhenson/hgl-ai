@@ -40,6 +40,9 @@ done is finished under its own number.
 that is not in it is never pushed. It is part of the program: a change to it lands, and is
 installed, as any other change to the unit.
 
+The version of hgl-ai is `package.version` in `units/cli/Cargo.toml`. The entry for
+`hgl-ai-cli` in `units/cli/Cargo.lock` must give the same version.
+
 The reader takes a list that matches the contract and refuses one that contradicts itself:
 a repository that stands in it twice; a need that the list does not release or sync to
 GitHub; releases that follow each other in a ring; a version from the tag with version
