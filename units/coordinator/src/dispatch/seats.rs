@@ -82,6 +82,8 @@ pub(super) async fn says_now(
     }
     let w = match fact(m) {
         Ok(Fact::Seat(w)) => w,
+        // Each one looks again for an account with room (moved.rs).
+        Ok(Fact::Limited(_)) => return Ok(Now::New),
         // Only a reviewer's proof can rest on it.
         Ok(_) => return Ok(Now::Aside),
         // It is refused as any event is.

@@ -413,7 +413,7 @@ struct Unassigned {
 
 impl Step {
     fn admission(&self) -> Option<u64> {
-        (self.asked.is_none() && self.resent.is_none()).then_some(self.trigger)
+        (self.asked.is_none() && !self.in_place()).then_some(self.trigger)
     }
 }
 
@@ -1427,7 +1427,7 @@ impl Handling<'_> {
             .flatten()
             .reduce(At::or_newer)
             // The row keeps a repeated request, and no label makes it anew.
-            .filter(|_| step.resent.is_none());
+            .filter(|_| !step.in_place());
         let held_class = journal.row.work.class;
         let refused_before = journal.row.refused_offers.len();
         let mut outcome = Box::pin(self.resolve(hub, journal, &mut revision, retry)).await?;
@@ -1882,7 +1882,7 @@ impl Handling<'_> {
                         journal
                             .reservations
                             .retain(|(w, b)| w != &step.worker || b != &pick.binding);
-                        if step.incomplete_labels && step.resent.is_none() {
+                        if step.incomplete_labels && !step.in_place() {
                             journal.row.work.class = None;
                         }
                         // Nothing of its own tries this task again. After an
@@ -1892,7 +1892,7 @@ impl Handling<'_> {
                             let limit = self.tuning.get().escalation_bytes;
                             let why = journal.row.bind_refusal(&asked.request, &reason, limit);
                             journal.row.refused_binds.insert(asked.request.clone(), why);
-                        } else if step.resent.is_none() {
+                        } else if !step.in_place() {
                             journal.row.wants_room = journal.row.deferred.is_none();
                             // A fenced request or an active turn says nothing
                             // about whether the bridge takes this mix choice.
@@ -1922,7 +1922,11 @@ impl Handling<'_> {
         journal.row.parked = step.choice.as_ref().err().and_then(Refusal::word);
         journal.row.repo_full =
             step.choice.as_ref().err().and_then(|r| r.cause) == Some(crate::Cause::RepoFull);
-        if step.choice.is_ok() {
+        if let Some(kept) = step.keeps() {
+            // Older rows went by the decision that bound the worker, which is
+            // another now.
+            journal.row.last_note.get_or_insert_with(|| kept.to_owned());
+        } else if step.choice.is_ok() {
             // The note can outlive JetStream's duplicate window.
             let note = step.note();
             let sent = hub.fetch(note.id.as_deref().unwrap()).await?;
@@ -1946,6 +1950,8 @@ impl Handling<'_> {
             } else if !overtaken {
                 self.notes.send(hub, &step.worker.seat(), note).await?;
             }
+        }
+        if step.choice.is_ok() {
             journal.row.wants_room = false;
             journal.row.awaits = None;
             journal.row.short = None;
@@ -2230,6 +2236,7 @@ impl Handling<'_> {
             delivered_in: None,
             asked: None,
             resent: None,
+            moved: None,
             scope: freed.then(|| crate::review::scope(&row.task)),
             worker,
             class,
@@ -2836,6 +2843,13 @@ impl Handling<'_> {
                 || (m.body["rule"] == "queue-bind-refused" && m.body["action"] == "park"))
         {
             Box::pin(self.offer_room(hub, m.place.seq, true, Some(m))).await?;
+            return Ok(Handled::Done);
+        }
+        if m.env.kind == "evt.bridge.note" {
+            routing::note_taken(hub, m).await?;
+        }
+        if let Fact::Limited(worker) = &fact {
+            Box::pin(self.move_worker(hub, worker, m.place.seq)).await?;
             return Ok(Handled::Done);
         }
         if m.env.kind == "evt.scheduler.tick" {
@@ -3479,6 +3493,7 @@ impl Handling<'_> {
             // Nothing new is known. The route below tries the ask again.
             Fact::Again(_) => false,
             Fact::Rules
+            | Fact::Limited(_)
             | Fact::Allowance
             | Fact::Reading(_)
             | Fact::HelperAsked(_)

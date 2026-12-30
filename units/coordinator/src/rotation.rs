@@ -273,6 +273,21 @@ impl Rules {
             })
     }
 
+    /// Until when this account, on this host, has no allowance for the model at the
+    /// least. None: it has, or nothing states an end.
+    pub(crate) fn spent_until(
+        &self,
+        o: &crate::allowance::Offered,
+        host: &str,
+        records: &[UsageRecord],
+        now: Time,
+    ) -> Option<Time> {
+        let account = self.accounts.get(&o.account).filter(|a| a.host == host)?;
+        let against = self.against(&o.account, account, &o.model, records, now);
+        // All of it must end, so the last end that is known counts.
+        against.err()?.iter().filter_map(Against::ends).max()
+    }
+
     /// The fullest applicable bucket, for ordering accounts that pass, or all
     /// that usage holds against the model. The first of it is the refusal.
     pub(crate) fn against(

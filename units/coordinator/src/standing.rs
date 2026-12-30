@@ -74,6 +74,11 @@ impl Against {
         Self { window, ..self }
     }
 
+    /// When it ends by itself, if that is stated.
+    pub(crate) fn ends(&self) -> Option<Time> {
+        self.until
+    }
+
     pub(crate) fn is_spent(&self) -> bool {
         self.refusal.cause == Some(Cause::Spent)
     }

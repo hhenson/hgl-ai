@@ -498,6 +498,7 @@ impl Handling<'_> {
             conflict: None,
             failed: j.row.failed_lead().filter(|_| worker.role == "impl"),
             over: false,
+            keeps: None,
         };
         let (decision, step) = if let Some((pr, head)) = change {
             let again = self.again(hub, &mut j.row, &s, (pr, head.as_str()), asked.clone());

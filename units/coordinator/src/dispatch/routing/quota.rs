@@ -636,6 +636,7 @@ impl Handling<'_> {
                     scope: None,
                     asked: None,
                     resent: Some(Box::new(spent.request.clone())),
+                    moved: None,
                     worker,
                     class,
                     choice: Ok(pick),
@@ -675,7 +676,7 @@ impl Handling<'_> {
 
     /// The bind, its decision, then the note. A refusal leaves the request for
     /// the next event, and the task listed for the reset.
-    async fn bind_next(
+    pub(super) async fn bind_next(
         &self,
         hub: &dyn Hub,
         j: &mut Journal,
