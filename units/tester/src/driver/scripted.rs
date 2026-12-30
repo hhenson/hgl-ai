@@ -2215,3 +2215,137 @@ fn backfill_reports_only_waiters_that_can_run_beside_it() {
         assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
     });
 }
+
+#[test]
+fn diagnostic_selection_does_not_retry_or_accept_unreported_programs() {
+    use crate::driver::test_retry::{IDS, MODE};
+    let mut build = Build::new(&[
+        ("suite", &[]),
+        ("pass", &[]),
+        ("absent", &[]),
+        ("setup", &[]),
+        ("blocked", &["setup"]),
+        ("other", &[]),
+    ]);
+    build.recipe.steps[0].env.insert(MODE.into(), "1".into());
+    build.opts.program_ids = Some(
+        [
+            ("suite".into(), vec!["crate:lists".into()]),
+            ("blocked".into(), vec!["check".into()]),
+        ]
+        .into(),
+    );
+    build.opts.only = Some(vec![
+        "suite".into(),
+        "pass".into(),
+        "absent".into(),
+        "setup".into(),
+        "blocked".into(),
+    ]);
+    build.opts.keep_going = true;
+    let calls = std::sync::Mutex::new(Vec::new());
+    let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+        let name = log.file_stem().unwrap().to_str().unwrap();
+        calls.lock().unwrap().push(name.to_owned());
+        #[cfg(unix)]
+        assert_eq!(step.final_output_only, name == "suite");
+        match name {
+            "suite" => {
+                assert!(
+                    step.env
+                        .iter()
+                        .any(|(key, value)| key == IDS && value == r#"["crate:lists"]"#)
+                );
+                std::fs::write(
+                    log,
+                    concat!(
+                        "hgl-test-programs-plan [\"crate:lists\"]\n",
+                        "hgl-test-program [\"crate:lists\",false]\n",
+                        "hgl-test-programs-complete 1\n"
+                    ),
+                )
+                .unwrap();
+                StepRun {
+                    exit: Some(1),
+                    ..Default::default()
+                }
+            }
+            "pass" => {
+                std::fs::write(log, []).unwrap();
+                pass()
+            }
+            "absent" => StepRun {
+                absent: true,
+                error: Some("missing".into()),
+                ..Default::default()
+            },
+            "setup" => StepRun {
+                exit: Some(1),
+                ..Default::default()
+            },
+            _ => panic!("unselected or blocked step"),
+        }
+    });
+    let done = build.run::<1>(&exec, &Cancel::default(), |_| {});
+    assert_eq!(
+        statuses(&done.summary),
+        [
+            StepStatus::Fail,
+            StepStatus::Pass,
+            StepStatus::NotRun,
+            StepStatus::Fail,
+            StepStatus::Skipped
+        ]
+    );
+    assert_eq!(calls.into_inner().unwrap().len(), 4);
+}
+
+#[test]
+fn diagnostic_requires_the_requested_report_and_the_final_program_start() {
+    use crate::driver::test_retry::{IDS, MODE};
+    let mut build = Build::new(&[("first", &[]), ("second", &[]), ("inline", &[])]);
+    for step in &mut build.recipe.steps[..2] {
+        step.env.insert(MODE.into(), "1".into());
+    }
+    build.opts.program_ids = Some(
+        [
+            ("first".into(), vec!["suite".into()]),
+            ("second".into(), vec!["suite.exe".into()]),
+            ("inline".into(), vec!["check".into()]),
+        ]
+        .into(),
+    );
+    build.opts.keep_going = true;
+    let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+        #[cfg(unix)]
+        assert!(step.final_output_only);
+        if step.name == "inline" {
+            return StepRun {
+                exit: Some(1),
+                packed_final_missing: true,
+                ..Default::default()
+            };
+        }
+        let expected = if step.name == "first" {
+            r#"["suite"]"#
+        } else {
+            r#"["suite.exe"]"#
+        };
+        assert!(step.env.iter().any(|(k, v)| k == IDS && v == expected));
+        std::fs::write(
+            log,
+            concat!(
+                "hgl-test-programs-plan [\"suite\"]\n",
+                "hgl-test-program [\"suite\",true]\n",
+                "hgl-test-programs-complete 1\n"
+            ),
+        )
+        .unwrap();
+        pass()
+    });
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {});
+    assert_eq!(
+        statuses(&result.summary),
+        [StepStatus::Pass, StepStatus::NotRun, StepStatus::NotRun]
+    );
+}

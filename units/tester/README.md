@@ -596,6 +596,28 @@ reader finishes, even while other keys are in use. All steps in one
 process share one lock per store. After a crash the next sweep discards
 the abandoned lists.
 
+## Named programs for stack diagnosis
+
+The lander sends `req.tester.programs.v2` with the build, tree, stack
+generation and unique program names. The tester checks the compiled proof
+and reservation again when a place opens. A released or expired reservation
+or missing pack gives `build_not_kept`. Version 1 still accepts a build
+and program names without the stack fields.
+
+Set `program_slots` in `[tester]` to limit concurrent requests on this host
+(default 2, range 1 to 16, applied at startup). Each uses an ordinary place
+behind waiting gates. Set `program_names` to limit names per request
+(default 32, range 1 to 256).
+
+A request runs each selected program once with its prerequisites. Kept
+packs share a local copy until expiry. Every run gets a private workspace.
+A single runner opting into program selection can also take individual
+identifiers such as `crate:lists`. The answer lists each name as `passed`,
+`failed` or `not_run`. The tester publishes named start and end events.
+The request journal keeps findings through redelivery. After a restart or
+`test override end RUN`, unfinished names get `not_run`. These requests
+write no gate run or verdict.
+
 ## Retrying failed programs in a packed step
 
 A packed runner can set `env = { HGL_AI_RETRY_PROGRAMS = "1" }` on its
