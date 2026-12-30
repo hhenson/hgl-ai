@@ -7,7 +7,7 @@ use hgl_ai_kit::{
     UtcClock,
     hub::nats::NatsHub,
     service::scm,
-    settings::{self, HubSettings},
+    settings::{self, ConfigError, HubSettings},
     way,
 };
 use serde::Deserialize;
@@ -15,6 +15,8 @@ use serde_json::Value;
 use std::{
     ffi::OsStr,
     fs::File,
+    io::ErrorKind,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -26,6 +28,55 @@ struct Settings {
     repo: String,
     unit: String,
     source: String,
+    #[serde(flatten)]
+    _width: StepWidth,
+}
+
+#[derive(Deserialize)]
+struct StepWidth {
+    step_jobs: Option<NonZeroU32>,
+}
+
+impl StepWidth {
+    fn jobs(&self) -> usize {
+        self.step_jobs.map_or(crate::powershell::DEFAULT_STEP_JOBS, |jobs| {
+            jobs.get() as usize
+        })
+    }
+}
+
+/// Each step worker reads the host file just before planning its command.
+pub(in crate::windows) fn step_jobs() -> Result<usize> {
+    let explicit = std::env::var_os(settings::HOST_FILE_ENV).is_some_and(|v| !v.is_empty());
+    match settings::process_path() {
+        Ok(path) => step_jobs_at(&path, explicit),
+        Err(ConfigError::NoHome) => Ok(crate::powershell::DEFAULT_STEP_JOBS),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn step_jobs_at(path: &Path, explicit: bool) -> Result<usize> {
+    match settings::load_from::<StepWidth>(path, "builder") {
+        Ok(width) => Ok(width.jobs()),
+        Err(ConfigError::Read { source, .. })
+            if !explicit && source.kind() == ErrorKind::NotFound =>
+        {
+            Ok(crate::powershell::DEFAULT_STEP_JOBS)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[test]
+fn step_width_reads_the_current_host_setting() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("host.toml");
+    assert_eq!(step_jobs_at(&path, false)?, 8);
+    for jobs in [8, 3] {
+        std::fs::write(&path, format!("[builder]\nstep_jobs = {jobs}\n"))?;
+        assert_eq!(step_jobs_at(&path, true)?, jobs);
+    }
+    Ok(())
 }
 
 pub struct Native {

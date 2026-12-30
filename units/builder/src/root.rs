@@ -19,6 +19,7 @@ mod history;
 mod pieces;
 pub mod powershell;
 pub mod recipe;
+mod step_width;
 #[cfg(windows)]
 pub mod request;
 #[cfg(any(windows, feature = "integration"))]

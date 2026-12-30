@@ -105,7 +105,12 @@ pub fn run_in_job(tree: &Path, name: &str) -> anyhow::Result<ExitStatus> {
     let tree = Directory::open(tree, false)?;
     let mut text = String::new();
     tree.read("recipe.toml")?.read_to_string(&mut text)?;
-    let mut cmd = crate::powershell::plan(tree.path(), &text, name)?;
+    let mut cmd = crate::powershell::plan_with_jobs(
+        tree.path(),
+        &text,
+        name,
+        prepared::hub::step_jobs()?,
+    )?;
     let cwd = cmd.get_current_dir().expect("PowerShell plan sets cwd");
     anyhow::ensure!(cwd.starts_with(tree.path()), "cwd outside checkout");
     let _cwd = Directory::open(cwd, false)?;
