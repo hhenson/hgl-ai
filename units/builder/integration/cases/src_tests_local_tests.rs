@@ -68,6 +68,7 @@ fn a_recipe_is_not_run_in_another_repositorys_checkout() {
         // If the diagnosis is missing, the fetch passes and the step runs (and fails).
         fetch: Fetch::NoSources,
         asked: Default::default(),
+        steps: Default::default(),
         places: Default::default(),
         origin_url: Some("https://forge.example.test/owner/hgl_core.git".into()),
     };
@@ -466,6 +467,7 @@ fn a_step_reads_the_sources_it_needs_from_the_fetch() {
             fetched: Default::default(),
             fetch,
             asked: Default::default(),
+            steps: Default::default(),
             places: Default::default(),
             origin_url: None,
         };

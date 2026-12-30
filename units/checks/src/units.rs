@@ -7863,6 +7863,7 @@ mod tests {
         assert!(allowed["install"].contains("deploy"));
         assert!(allowed["install"].contains("seat-agy"));
         assert!(allowed["install"].contains("cli"));
+        assert!(allowed["release"].contains("cli"));
         assert!(allowed["tester"].contains("builder"));
         assert!(allowed["tester"].contains("cap"));
     }

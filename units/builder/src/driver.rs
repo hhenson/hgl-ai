@@ -1038,38 +1038,35 @@ fn drive_inner<const WIDTH: usize>(
         selection::changed_paths(exec, ws, &planned, &opts.trigger)
     };
     // Those left out are rows of the summary, and never of this count.
-    s.total_steps = u32::try_from(planned.iter().filter(|(_, p)| !p.is_skipped()).count()).ok();
+    let steps: Vec<_> = planned
+        .iter()
+        .filter_map(|(step, p)| (!p.is_skipped()).then_some(*step))
+        .collect();
+    s.total_steps = u32::try_from(steps.len()).ok();
     // Dependencies before the first step, outside every step's profile (hgl-ai#555). A
     // fetch that fails is the builder's, not the change's: the build is not run.
-    let runs_a_step = planned.iter().any(|(_, p)| !p.is_skipped());
+    let runs_a_step = !steps.is_empty();
     // The recipe sources a step that runs needs (hgl-ai#636).
     let sources: Vec<_> = recipe
         .sources
         .iter()
         .filter(|src| {
-            planned.iter().any(|(step, p)| {
-                !p.is_skipped()
-                    && step
-                        .needs()
-                        .iter()
-                        .any(|n| matches!(n, Need::Source(x) if *x == src.name))
+            steps.iter().any(|step| {
+                step.needs()
+                    .iter()
+                    .any(|n| matches!(n, Need::Source(x) if *x == src.name))
             })
         })
         .cloned()
         .collect();
-    let needs_sdk = meta.builder_job
-        && planned
-            .iter()
-            .any(|(step, p)| !p.is_skipped() && needs_hgraph(step));
+    let needs_sdk = meta.builder_job && steps.iter().any(|step| needs_hgraph(step));
     let mut mirrors = BTreeMap::new();
     for dep in &recipe.git_dependencies {
         if cancel.is_cancelled()
-            || !planned.iter().any(|(step, p)| {
-                !p.is_skipped()
-                    && step
-                        .needs()
-                        .iter()
-                        .any(|n| matches!(n, Need::Git(name) if *name == dep.name))
+            || !steps.iter().any(|step| {
+                step.needs()
+                    .iter()
+                    .any(|n| matches!(n, Need::Git(name) if *name == dep.name))
             })
         {
             continue;
@@ -1129,7 +1126,17 @@ fn drive_inner<const WIDTH: usize>(
     let unit = recipe.unit.as_deref().unwrap_or(crate::unit::REPOSITORY);
     let dir = crate::unit::dir(crate::unit::package(unit));
     if runs_a_step && !cancel.is_cancelled() {
-        match exec.fetch_dependencies(ws, &dir, opts.cargo.as_ref(), &sources, log_dir, cancel) {
+        match exec.fetch_dependencies(
+            ws,
+            &dir,
+            opts.cargo.as_ref(),
+            crate::exec::FetchInputs {
+                steps: &steps,
+                sources: &sources,
+            },
+            log_dir,
+            cancel,
+        ) {
             Ok(staged) => build_env.extend(staged),
             Err(_) if cancel.is_cancelled() => {}
             Err(why) => {
