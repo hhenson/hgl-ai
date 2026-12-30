@@ -22,8 +22,9 @@ use serde_json::{Value, to_value};
 use crate::{
     gate_speed,
     item::{Asked, QUESTION, shown},
-    redact, schema, stall,
+    redact, schema,
     service::{ANSWER, OVERRIDES, contract, is_override},
+    stall,
 };
 
 pub const NAME: &str = "doc.notifier.report";
