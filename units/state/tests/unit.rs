@@ -7814,6 +7814,110 @@ fn landing_status(outcome: &str, lines: &[(&str, &str, &str)]) -> Value {
 }
 
 #[tokio::test]
+async fn default_rules_keep_review_and_landing_waits_with_independent_times() {
+    use hgl_ai_kit::Hub;
+
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    bus.connect("rules")
+        .doc_create("doc.rules.rules", json!({}))
+        .await
+        .unwrap();
+    let p = Projector::default();
+    let key = "task.demo.17";
+    let head = "a".repeat(40);
+    let mut pr = forge_pr_at("opened", &head);
+    pr["env"]["about"]["issue"] = json!(17);
+    apply(&p, &c, pr, 1).await;
+    let opened = get(&c, key).await;
+    assert_eq!(opened["open_waits"], json!([]));
+    assert!(opened.get("labels").is_none());
+
+    clock.advance(chrono::Duration::minutes(1));
+    apply(&p, &c, ready(18, &head), 2).await;
+    let review = get(&c, key).await["waits"].clone();
+    assert_eq!(review["on"], "review");
+
+    clock.advance(chrono::Duration::minutes(1));
+    let queued = landing_status("not_ready", &[("gate", "missing", "running")]);
+    apply(&p, &c, queued.clone(), 3).await;
+    let task = get(&c, key).await;
+    let queue = task["open_waits"][1].clone();
+    assert_eq!(task["state"]["for"], "review");
+    assert_eq!(task["waits"], review);
+    assert_eq!(task["open_waits"], json!([review, queue]));
+    assert_eq!(queue["on"], "queue");
+    assert_ne!(review["since"], queue["since"]);
+
+    let mut labels = labelled(&["urgent-fix", "bug"]);
+    labels["body"]["number"] = json!(17);
+    clock.advance(chrono::Duration::minutes(1));
+    apply(&Projector::default(), &c, labels, 4).await;
+    let task = get(&c, key).await;
+    assert_eq!(task["labels"], json!(["urgent-fix", "bug"]));
+    assert_eq!(task["open_waits"], json!([review, queue]));
+    apply(&p, &c, forge_pr_at("labelled", &head), 5).await;
+    assert_eq!(get(&c, key).await["labels"], task["labels"]);
+
+    let mut receipt = example("evt.roles.receipt.v2", "v3-review-final-of-x");
+    receipt["env"]["about"] = queued["env"]["about"].clone();
+    receipt["env"]["about"]["issue"] = json!(17);
+    receipt["body"]["repo"] = json!("demo");
+    receipt["body"]["pr"] = json!(18);
+    receipt["body"]["head"] = json!(head);
+    receipt["body"]["reviewer"] =
+        json!({"kind":"worker","role":"review-final","repo":"demo","issue":17});
+    clock.advance(chrono::Duration::minutes(1));
+    apply(&p, &c, receipt, 6).await;
+    let task = get(&c, key).await;
+    assert_eq!(task["state"]["for"], "queue");
+    assert_eq!(task["waits"]["on"], queue["on"]);
+    assert_eq!(task["waits"]["since"], task["state"]["since"]);
+    assert_ne!(task["waits"]["since"], queue["since"]);
+    assert_eq!(task["open_waits"], json!([queue]));
+
+    let mut removed = labelled(&[]);
+    removed["body"]["number"] = json!(17);
+    apply(&p, &c, removed, 7).await;
+    assert_eq!(get(&c, key).await["labels"], json!([]));
+}
+
+#[tokio::test]
+async fn a_task_keeps_each_gate_platform_wait_at_its_own_start() {
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let p = Projector::default();
+    let mut gate = example("evt.builder.not_run.v1", "no-builder");
+    let mut pr = example("evt.forge.pr.v1", "opened");
+    pr["env"]["about"] = gate["env"]["about"].clone();
+    pr["env"]["about"]["issue"] = json!(17);
+    apply(&p, &c, pr, 1).await;
+    gate["body"]["base_sha"] = json!("b".repeat(40));
+    apply(&p, &c, gate.clone(), 2).await;
+    let key = "task.hgl-ai.17";
+    let first = get(&c, key).await;
+    let linux = first["open_waits"][0].clone();
+    assert_eq!(linux["on"], "build");
+    clock.advance(chrono::Duration::minutes(1));
+    gate["body"]["id"] = json!("20261218-172959-aaaaaa");
+    gate["body"]["platform"] = json!("macos");
+    gate["body"]["reason"] = json!("no macOS builder");
+    apply(&p, &c, gate, 3).await;
+    let task = get(&c, key).await;
+    let macos = task["open_waits"][1].clone();
+    assert_eq!(macos["detail"], "no macOS builder");
+    assert_ne!(macos["since"], linux["since"]);
+    assert_eq!(task["open_waits"], json!([linux, macos]));
+    assert_eq!(task["waits"], first["waits"]);
+}
+
+#[tokio::test]
 async fn a_limited_reviewer_leaves_the_clean_tasks_landing_wait_in_force() {
     let (_, c) = context();
     let p = Projector::default();
