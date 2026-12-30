@@ -72,6 +72,13 @@ fn check_reader(m: &Message, run: &Value) -> Result<()> {
 
 impl Worker {
     pub(super) async fn request(&self, h: &dyn Hub, m: &Message) -> Result<Reply> {
+        if m.env.kind == "req.tester.programs" {
+            return self
+                .diagnose(h, m, |build, id, cancel, progress| {
+                    self.run_programs(h, m, build, id, cancel, progress)
+                })
+                .await;
+        }
         if m.env.kind == "req.tester.cancel" {
             return self.cancel_work(h, m).await;
         }

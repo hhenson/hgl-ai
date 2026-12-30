@@ -12,7 +12,7 @@ const PLAN: &[u8] = b"hgl-test-programs-plan ";
 const RESULT: &[u8] = b"hgl-test-program ";
 const END: &[u8] = b"hgl-test-programs-complete ";
 
-fn report(log: &[u8]) -> Option<BTreeMap<String, bool>> {
+pub(super) fn report(log: &[u8]) -> Option<BTreeMap<String, bool>> {
     let mut lines = log.strip_suffix(b"\n")?.split(|&byte| byte == b'\n');
     let plan: Vec<String> = serde_json::from_slice(lines.next()?.strip_prefix(PLAN)?).ok()?;
     let expected: BTreeSet<_> = plan.iter().map(String::as_str).collect();

@@ -467,6 +467,16 @@ impl StepContext<'_> {
         let mut spec = spec;
         spec.env
             .retain(|(k, _)| !k.eq_ignore_ascii_case(test_retry::IDS));
+        if let Some(id) = self
+            .opts
+            .program_ids
+            .as_ref()
+            .and_then(|ids| ids.get(&step.name))
+            .filter(|_| step.env.get(test_retry::MODE).is_some_and(|v| v == "1"))
+        {
+            spec.env
+                .push((test_retry::IDS.into(), serde_json::json!([id]).to_string()));
+        }
         #[cfg(unix)]
         if let Some(store) = &self.opts.reuse
             && let Some(scratch) = &spec.scratch
@@ -534,6 +544,31 @@ impl StepContext<'_> {
         };
         let absent = run.absent;
         let mut first = self.finish(step, &at, st.clone(), cancel, &mut versions, run, 1);
+        if let Some(ids) = &self.opts.program_ids {
+            if absent {
+                first.summary.status = StepStatus::NotRun;
+            } else if let Some(id) = ids.get(&step.name)
+                && step.env.get(test_retry::MODE).is_some_and(|v| v == "1")
+            {
+                let log = read_log(&self.log(step));
+                let report = first
+                    .child_ranges
+                    .first()
+                    .filter(|_| !first.output_incomplete)
+                    .and_then(|range| log.get(..range.end as usize))
+                    .and_then(test_retry::report)
+                    .filter(|results| results.len() == 1);
+                first.summary.status = match (
+                    first.summary.status,
+                    report.and_then(|r| r.get(id).copied()),
+                ) {
+                    (StepStatus::Pass, Some(true)) => StepStatus::Pass,
+                    (StepStatus::Fail, Some(false)) => StepStatus::Fail,
+                    _ => StepStatus::NotRun,
+                };
+            }
+            return first;
+        }
         if absent {
             return first;
         }

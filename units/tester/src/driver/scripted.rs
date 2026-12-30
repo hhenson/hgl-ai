@@ -2215,3 +2215,61 @@ fn backfill_reports_only_waiters_that_can_run_beside_it() {
         assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
     });
 }
+
+#[test]
+fn diagnostic_selection_does_not_retry_or_accept_unreported_programs() {
+    use crate::driver::test_retry::{IDS, MODE};
+    let mut build = Build::new(&[
+        ("suite", &[]),
+        ("pass", &[]),
+        ("absent", &[]),
+        ("other", &[]),
+    ]);
+    build.recipe.steps[0].env.insert(MODE.into(), "1".into());
+    build.opts.program_ids = Some([("suite".into(), "crate:lists".into())].into());
+    build.opts.only = Some(vec!["suite".into(), "pass".into(), "absent".into()]);
+    build.opts.keep_going = true;
+    let calls = std::sync::Mutex::new(Vec::new());
+    let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+        let name = log.file_stem().unwrap().to_str().unwrap();
+        calls.lock().unwrap().push(name.to_owned());
+        match name {
+            "suite" => {
+                assert!(
+                    step.env
+                        .iter()
+                        .any(|(key, value)| key == IDS && value == r#"["crate:lists"]"#)
+                );
+                std::fs::write(
+                    log,
+                    concat!(
+                        "hgl-test-programs-plan [\"crate:lists\"]\n",
+                        "hgl-test-program [\"crate:lists\",false]\n",
+                        "hgl-test-programs-complete 1\n"
+                    ),
+                )
+                .unwrap();
+                StepRun {
+                    exit: Some(1),
+                    ..Default::default()
+                }
+            }
+            "pass" => {
+                std::fs::write(log, []).unwrap();
+                pass()
+            }
+            "absent" => StepRun {
+                absent: true,
+                error: Some("missing".into()),
+                ..Default::default()
+            },
+            _ => panic!("unselected step"),
+        }
+    });
+    let done = build.run::<1>(&exec, &Cancel::default(), |_| {});
+    assert_eq!(
+        statuses(&done.summary),
+        [StepStatus::Fail, StepStatus::Pass, StepStatus::NotRun]
+    );
+    assert_eq!(calls.into_inner().unwrap().len(), 3);
+}

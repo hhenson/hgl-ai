@@ -27,6 +27,8 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg_attr(windows, path = "lane/windows_cleanup.rs")]
 pub(crate) mod cleanup;
 mod followed;
+mod programs;
+pub(crate) use programs::MissingPack;
 #[cfg(unix)]
 mod local;
 #[cfg(any(target_os = "macos", all(unix, test)))]
@@ -136,6 +138,7 @@ pub struct Lane {
     step_times: Arc<Mutex<driver::times::StepTimes>>,
     // Those that this program was built with.
     contracts: Mutex<Contracts>,
+    packs: programs::Packs,
     followed: Arc<Followed>,
     /// Looked up at the start, for every run.
     #[cfg(unix)]
@@ -743,6 +746,7 @@ impl Lane {
             admission,
             step_times: Arc::new(Mutex::new(driver::times::StepTimes::default())),
             contracts: Mutex::new(build_contracts()?),
+            packs: Default::default(),
         })
     }
     /// Only after takeover. Even the write probe makes a temporary file.
@@ -768,6 +772,9 @@ impl Lane {
     /// Remove the scratch outside `root` of the run `id`, or of every run. After a cap
     /// that ended without its result a command may still use it, so it stays.
     pub(crate) fn clear_scratch(&self, id: Option<&str>) {
+        if id.is_none() && !self.launcher.fenced() {
+            let _ = fs::remove_dir_all(self.cfg.root.join("programs"));
+        }
         #[cfg(unix)]
         if id.is_none() && !self.launcher.fenced() {
             let _ = fs::remove_dir_all(self.cfg.root.join(resource::STORE));
@@ -929,7 +936,14 @@ impl Lane {
     }
     /// What the builder's contract has against `record`.
     fn build_errors(&self, record: &Value) -> Vec<String> {
-        self.contracts.lock().unwrap().check(BUILD_CONTRACT, record)
+        let schema = if record.get("reservation_ended").is_some()
+            || record["compile_only"].get("keep").is_some()
+        {
+            "doc.builder.build.v4"
+        } else {
+            BUILD_CONTRACT
+        };
+        self.contracts.lock().unwrap().check(schema, record)
     }
     /// Another unit wrote this document. Nothing in it selects, names or
     /// judges a run until the whole of it fits the builder's contract. The
@@ -1286,7 +1300,6 @@ impl Lane {
         cancel: &Cancel,
         progress: tokio::sync::watch::Sender<Value>,
     ) -> Result<Prepared> {
-        let id = field(r, "id")?;
         let b = self.build(h, field(r, "build")?).await?;
         ensure!(
             b["unit"] == r["unit"]
@@ -1304,7 +1317,25 @@ impl Lane {
         crate::plan::same_plan(r, &b)?;
         crate::plan::check_plan(r, &b)?;
         self.in_force(h, &b).await?;
-        let under_test = self.under_test(h, r).await?;
+        self.prepare_pack(h, r, &b, dir, cancel, progress).await
+    }
+
+    pub(crate) async fn prepare_pack(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        b: &Value,
+        dir: PathBuf,
+        cancel: &Cancel,
+        progress: tokio::sync::watch::Sender<Value>,
+    ) -> Result<Prepared> {
+        let id = field(r, "id")?;
+        let diagnostic = r["kind"] == "programs";
+        let under_test = if diagnostic {
+            None
+        } else {
+            self.under_test(h, r).await?
+        };
         let place = self.place(id)?;
         let base = place.as_ref().map_or(&dir, |place| &place.dir);
         #[cfg(windows)]
@@ -1314,10 +1345,15 @@ impl Lane {
         let out = base.join("output");
         let mut inputs = BTreeMap::new();
         let pieces = Pieces {
-            local_only: crate::plan::placed_ready(r, &b),
-            ..Pieces::of(h, self, &b)
+            local_only: crate::plan::placed_ready(r, b),
+            ..Pieces::of(h, self, b)
         };
-        let pack_left = fetch(pieces, &root, &mut inputs, cancel, &progress).await?;
+        let pack_left = if diagnostic {
+            self.program_pack(pieces, &root, &mut inputs, cancel, &progress)
+                .await?
+        } else {
+            fetch(pieces, &root, &mut inputs, cancel, &progress).await?
+        };
         let pack = root.join("artifacts/pack");
         // Keep the step's pack path for notes published after scratch cleanup or restart.
         if place.is_some()
@@ -1380,9 +1416,20 @@ impl Lane {
         }
         #[cfg(windows)]
         let _recipe = pack_pin.read("tests.toml")?;
-        let text =
-            crate::recipe::read(&pack.join("tests.toml")).context("unusable packed tests.toml")?;
-        let mut recipe = Recipe::parse(&text)?;
+        // Some compile-only packs contain just tests/ entry points.
+        // An advertised recipe must always parse and own this build.
+        let manifest = pack.join("tests.toml");
+        let (text, mut recipe) =
+            if diagnostic && !inputs.contains_key(&manifest) && !manifest.try_exists()? {
+                (
+                    String::new(),
+                    serde_json::from_value(json!({"repo":b["repo"],"unit":b["unit"],"step":[]}))?,
+                )
+            } else {
+                let text = crate::recipe::read(&manifest).context("unusable packed tests.toml")?;
+                let recipe = Recipe::parse(&text)?;
+                (text, recipe)
+            };
         check_owner(&recipe, r)?;
         #[cfg(windows)]
         for step in &recipe.steps {
@@ -1390,8 +1437,22 @@ impl Lane {
             hgl_ai_kit::windows::validate(Path::new(&step.name))?;
             hgl_ai_kit::windows::validate(Path::new(&step.cwd))?;
         }
+        let mut program_ids = BTreeMap::new();
+        let only = if diagnostic {
+            let names: Vec<String> = serde_json::from_value(r["programs"].clone())?;
+            Some(programs::select(
+                &mut recipe,
+                &pack,
+                &names,
+                &mut program_ids,
+            )?)
+        } else {
+            crate::plan::selectors(r)?
+        };
+        if diagnostic && let Some(selected) = &only {
+            recipe.steps.retain(|s| selected.contains(&s.name));
+        }
         self.check_jobs(&recipe)?;
-        let only = crate::plan::selectors(r)?;
         let mut build_only = BTreeSet::new();
         if let Some(names) = &only {
             for name in names {
@@ -1447,6 +1508,7 @@ impl Lane {
         let after_failure = Some(self.after_failure(r));
         let step_usual_ms = self.step_usual_ms(r, &recipe, &build_only, times);
         let opts = driver::Options {
+            program_ids: diagnostic.then_some(program_ids),
             admission: self
                 .admission
                 .as_ref()
@@ -1458,7 +1520,7 @@ impl Lane {
             train: r["purpose"] == "gate",
             times,
             only,
-            plan: crate::plan::test_plan(r, &b)
+            plan: crate::plan::test_plan(r, b)
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()?,
@@ -1472,7 +1534,7 @@ impl Lane {
                 || r["asked"]["request"]["body"]["keep_going"] == true,
             after_failure,
             step_usual_ms,
-            step_times: Some(self.step_times.clone()),
+            step_times: (!diagnostic).then(|| self.step_times.clone()),
             time_scope: driver::times::scope(r),
             env,
             artifact_limit: figures.step_artifacts(),
@@ -1488,9 +1550,9 @@ impl Lane {
                 self.cfg.reuse_seconds,
                 &recipe.repo,
                 r,
-                &b,
+                b,
             ));
-            let tested = under_test.as_ref().unwrap_or(&b);
+            let tested = under_test.as_ref().unwrap_or(b);
             let mut resources = Pieces {
                 once: true,
                 local_only: crate::plan::placed_ready(r, tested),
@@ -2250,6 +2312,51 @@ mod piece_tests {
                 dir,
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kept_pack_is_transferred_once_and_each_workspace_is_private() {
+        let Scripted {
+            builder,
+            h,
+            lane,
+            mut build,
+            mut asks,
+            dir,
+            ..
+        } = Scripted::new().await;
+        build["compile_only"] = json!({"keep":{"until":"20261219T164000Z","stack":"stack-42"}});
+        let serve = async {
+            let d = asks.next().await.unwrap().unwrap();
+            let m = d.message.clone().unwrap();
+            let value = json!({"size":4,"mode":0o644,"data":STANDARD.encode("pack")});
+            builder
+                .answer(&m, Reply::value(value).body(&m.env.id))
+                .await
+                .unwrap();
+            d.ack().await.unwrap();
+            assert!(asks.next().await.is_none(), "second transfer");
+        };
+        let read = async {
+            let (send, _) = tokio::sync::watch::channel(Value::Null);
+            for name in ["first", "second"] {
+                let dest = dir.path().join(name);
+                let mut inputs = BTreeMap::new();
+                lane.program_pack(
+                    Pieces::of(&h, &lane, &build),
+                    &dest,
+                    &mut inputs,
+                    &Cancel::default(),
+                    &send,
+                )
+                .await
+                .unwrap();
+                let file = dest.join(PATH);
+                assert_eq!(fs::read(&file).unwrap(), b"pack");
+                fs::write(file, b"modified").unwrap();
+            }
+        };
+        tokio::select! { () = read => {}, () = serve => panic!("builder stopped") }
     }
 
     /// hgl-ai#3940
