@@ -564,43 +564,6 @@ impl Trees {
         }
     }
 
-    /// A cached object can belong to an earlier origin. Require a current
-    /// advertisement or an independent fetch into an empty repository.
-    pub(super) fn require_resume_head(
-        &self,
-        clone: &Path,
-        dir: &Path,
-        repo: &str,
-        head: &str,
-    ) -> Result<()> {
-        let unavailable = || {
-            TreeError::Refused(
-                "not-at-head",
-                format!("cannot verify last pushed commit {head} on origin for {repo}"),
-            )
-        };
-        let (_, tips) = self
-            .pushed_heads(clone, repo, "")
-            .map_err(|_| unavailable())?;
-        if self.commit_object(clone, head)? && self.is_pushed(clone, head, &tips)? {
-            return Ok(());
-        }
-        let url = self.remote.clone_url_for(repo);
-        let commits = [head.to_owned()];
-        if !self
-            .served(dir, &url, &commits)
-            .map_err(|_| unavailable())?
-        {
-            return Err(unavailable());
-        }
-        self.fetch_commits(clone, &url, &commits)
-            .map_err(|_| unavailable())?;
-        if !self.commit_object(clone, head)? {
-            return Err(unavailable());
-        }
-        Ok(())
-    }
-
     fn worker(
         &self,
         p: &Place,
@@ -635,36 +598,13 @@ impl Trees {
                 )));
             }
         }
-        let resume = create["head"]
-            .as_str()
-            .filter(|_| matches!(what, Create::Implement { .. }) && ask.recover.is_none());
-        let source = match resume {
-            Some(head) => ImplementBranch::Resume {
-                branch: &branch,
-                head,
-            },
-            None => ImplementBranch::Named(&branch),
-        };
         let made = self.create_for_checked(
             &Seat::default(),
             task,
             what,
             delivery.map(|d| (d.stream_created, d.seq)),
-            source,
+            ImplementBranch::Named(&branch),
         )?;
-        if let Some(head) = resume {
-            // Never refresh a pinned checkout onto another remote tip or
-            // reset an existing writer's work to make the check pass.
-            let src = made.dir.join("src");
-            let actual = self.rev(&src, "HEAD")?;
-            if actual != head {
-                return Err(TreeError::Refused(
-                    "not-at-head",
-                    format!("expected last pushed commit {head}, checkout is at {actual}"),
-                ));
-            }
-            return Ok(made);
-        }
         if made.reused
             && matches!(what, Create::Implement { .. })
             && let Refresh::Blocked {

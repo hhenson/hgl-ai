@@ -185,7 +185,7 @@
               "required": [
                 "title"
               ],
-              "description": "An implementor tree at the task head on origin, else at base. With head for a reassigned turn (hgl-ai#6984), require that exact commit from the task repository on origin. No fallback or reset of existing work."
+              "description": "An implementor tree at the task head on origin, else at base."
             },
             {
               "properties": {

@@ -387,14 +387,6 @@ impl Order<'_> {
         if worker {
             target = json!({"kind":"tree","repo":task["repo"],"issue":task["issue"]});
             start["target"] = target.clone();
-            // Recovery owns its checkout until the unpaid round end is settled.
-            if matches!(role, "impl" | "pin")
-                && !last
-                && self.owing.is_none()
-                && let Some(head) = resume_head(value, host)
-            {
-                target["resume_head"] = json!(head);
-            }
             if matches!(role, "debug" | "test") {
                 target["tree"] = json!(seat::tree(&seat, host));
             }
@@ -482,6 +474,24 @@ impl Order<'_> {
             if !notes.is_empty() {
                 request["history"] = json!(notes);
             }
+        }
+        // Keep the writable task checkout. A review's "at" would require a
+        // clean detached checkout. Recovery needs the original tree as is.
+        if matches!(role, "impl" | "pin")
+            && !last
+            && self.owing.is_none()
+            && let Some(head) = resume_head(value, host)
+        {
+            let title = request["thread"]["text"]["issue"]["title"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| self.note?.0.body["text"].as_str()?.lines().next())
+                .unwrap_or_default();
+            let seq = self.note.map_or(0, |(msg, _)| msg.place.seq);
+            // Explicit create requires a v2 delivery stamp. V3 has no
+            // HGL_NOTES generation. Keep the sequence and use epoch zero.
+            request["create"] = json!({"kind":"implement","title":title,"base":head,
+                "delivery":{"stream_created":0,"seq":seq}});
         }
         if let Some((control, topics)) = &self.control {
             request["seat"] = control.seat();
@@ -2421,9 +2431,9 @@ mod tests {
             "forge_has":true,"end_head":H1});
         let mut value = json!({"bindings":[{"number":1,"host":"previous"},cfg.binding],
             "turns":[{"body":body},{"body":{"can_write":false,"host":host,"end_head":H3}}]});
-        for done_only in [false, true] {
-            if done_only {
-                value["turns"][0]["body"]["forge_has"] = json!(false);
+        for expected in [None, Some(H1), Some(H2)] {
+            value["turns"][0]["body"]["forge_has"] = json!(expected == Some(H1));
+            if expected == Some(H2) {
                 value["turns"][0]["owed"]["done"]["body"] = json!({"forge_has":true,"end_head":H2});
             }
             let order = Order {
@@ -2439,16 +2449,19 @@ mod tests {
             };
             let job = order.job(&bus).await.unwrap().unwrap();
             assert_eq!(job.request["target"]["repo"], "demo");
-            assert_eq!(
-                job.request["target"]["resume_head"],
-                if done_only { H2 } else { H1 }
-            );
+            let Some(head) = expected else {
+                assert!(job.request.get("create").is_none());
+                continue;
+            };
+            assert_eq!(job.request["create"]["base"], head);
+            assert_eq!(job.request["create"]["kind"], "implement");
+            assert_eq!(job.request["create"]["delivery"]["seq"], msg.place.seq);
             let recovery = Order {
                 owing: Some(&value["turns"][0]),
                 ..order
             };
             let job = recovery.job(&bus).await.unwrap().unwrap();
-            assert!(job.request["target"].get("resume_head").is_none());
+            assert!(job.request.get("create").is_none());
         }
         assert_eq!(resume_head(&value, "previous"), None);
         value["bindings"][1]["again"] = json!(true);

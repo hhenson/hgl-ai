@@ -229,15 +229,6 @@ impl Job {
                     && j.issue() > 0,
             "expected the worker's own task tree"
         );
-        if let Some(head) = j.target.get("resume_head") {
-            ensure!(
-                (j.role == "implementor" || pins)
-                    && j.owed.is_none()
-                    && j.create.is_none()
-                    && head.as_str().is_some_and(|h| crate::check_head(h).is_ok()),
-                "invalid reassignment head"
-            );
-        }
         let runs = if pins {
             crate::pin::host_alone(&v["binding"])
         } else {
@@ -775,7 +766,7 @@ impl Job {
         }
         // An implementor takes the existing tree, even with an unpaid push. "at"
         // would ask for a clean review checkout and make recovery impossible.
-        let mut create = self.create.clone().unwrap_or_else(|| {
+        let create = self.create.clone().unwrap_or_else(|| {
             let mut d = json!({"seq":self.items().first().map_or(0,|i|i.seq)});
             if let Some(stream) = self.notes_stream {
                 d["stream_created"] = json!(stream);
@@ -795,9 +786,6 @@ impl Job {
                 .unwrap_or_default();
             json!({"kind":"implement","title":title,"delivery":d})
         });
-        if let Some(head) = self.target.get("resume_head") {
-            create["head"] = head.clone();
-        }
         json!({"kind":"task","task":self.task(),"user":user,"create":create})
     }
 }
@@ -971,21 +959,6 @@ mod tests {
             let why = stale(&bad, head).unwrap();
             assert!(why.contains(part), "{path}: {why}");
         }
-    }
-
-    #[test]
-    fn a_reassignment_keeps_the_task_and_delivery_and_requires_its_pushed_head() {
-        let mut v = example("assign");
-        v.as_object_mut().unwrap().remove("create");
-        let first = Job::parse(&v).unwrap().make();
-        assert!(first["create"].get("head").is_none());
-        let mut expected = first;
-        let head = "a".repeat(40);
-        v["target"]["resume_head"] = json!(head);
-        expected["create"]["head"] = json!(head);
-        assert_eq!(Job::parse(&v).unwrap().make(), expected);
-        v["target"]["resume_head"] = json!("main");
-        assert!(Job::parse(&v).is_err());
     }
 
     #[test]

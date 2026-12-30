@@ -1236,6 +1236,7 @@ impl Bound {
                 document: &state.rules,
             };
             let mut job = order.job(bus).await?.context("no job")?;
+            repositories::resume(bus, opts, state.tuning, &mut job.request).await?;
             let Some(held) = admission.hold(bus).await else {
                 return Ok(());
             };
@@ -1340,6 +1341,7 @@ impl Bound {
                 self.known.because(&id, why);
                 return Ok(());
             };
+            repositories::resume(bus, opts, state.tuning, &mut job.request).await?;
             job.with_account(account.as_deref());
             job.delivered = held || (barred && !last && !ready);
             job.ready = ready;

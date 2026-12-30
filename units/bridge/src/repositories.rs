@@ -70,6 +70,8 @@ struct Roles {
 #[derive(Default, Deserialize)]
 struct Tree {
     clone_url: Option<String>,
+    #[serde(default)]
+    branch_prefix: String,
 }
 
 /// What health says: all is well, or what is wrong and how to mend it.
@@ -144,36 +146,153 @@ impl Drop for Group {
     }
 }
 
+/// Keep Git diagnostics and addresses, which can hold credentials, private.
+async fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let run = async {
+        let mut child = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut group = Group(child.id().and_then(|id| id.try_into().ok()));
+        let mut out = Vec::new();
+        let pipe = child.stdout.take().unwrap();
+        pipe.take(MOST_OUTPUT + 1).read_to_end(&mut out).await?;
+        let status = child.wait().await?;
+        group.0 = None;
+        std::io::Result::Ok((status.success() && out.len() <= MOST_OUTPUT as usize).then_some(out))
+    };
+    run.await.ok().flatten()
+}
+
 #[async_trait::async_trait]
 impl Forge for Git {
     async fn reads(&self, url: &str) -> bool {
-        let run = async {
-            // As `roles` calls it (its git.rs), and outside every repository.
-            let mut child = Command::new("git")
-                .args(["ls-remote", "--", url, "refs/heads/main"])
-                .current_dir("/")
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_COMMON_DIR")
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("LC_ALL", "C")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .process_group(0)
-                .kill_on_drop(true)
-                .spawn()?;
-            let mut group = Group(child.id().and_then(|id| id.try_into().ok()));
-            let mut out = Vec::new();
-            let pipe = child.stdout.take().unwrap();
-            pipe.take(MOST_OUTPUT).read_to_end(&mut out).await?;
-            let status = child.wait().await?;
-            group.0 = None;
-            // A repository without a main lists nothing, and Git calls that a success.
-            std::io::Result::Ok(status.success() && !out.is_empty())
-        };
-        run.await.unwrap_or(false)
+        git(Path::new("/"), &["ls-remote", "--", url, "refs/heads/main"])
+            .await
+            .is_some_and(|out| !out.is_empty())
     }
+}
+
+/// Tree takes its origin from [tree], even where context layers have a
+/// different address in [roles]. Only the bound seat selects the repository.
+fn origin(file: &Path, repo: &str) -> Result<(String, String)> {
+    ensure!(is_name(repo), "invalid task repository");
+    let tree: Tree = kit::settings::load_from(file, "tree")
+        .ok()
+        .context("cannot read [tree] of the host file")?;
+    let url = tree
+        .clone_url
+        .filter(|url| url.contains("{repo}"))
+        .context("expected [tree] clone_url with a repository placeholder")?;
+    Ok((url.replace("{repo}", repo), tree.branch_prefix))
+}
+
+/// Find the task branch even if its title changed since the push.
+async fn pushed(url: &str, prefix: &str, issue: u64, head: &str) -> Result<Option<String>> {
+    ensure!(
+        head.len() == 40
+            && head
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "invalid pushed commit"
+    );
+    let names = [format!("{prefix}q{issue}-"), format!("{prefix}{issue}-")];
+    let refs = names.each_ref().map(|s| format!("refs/heads/{s}*"));
+    let listed = git(
+        Path::new("/"),
+        &["ls-remote", "--heads", "--", url, &refs[0], &refs[1]],
+    )
+    .await;
+    if let Some(bytes) = listed {
+        for line in bytes.split(|b| *b == b'\n') {
+            let Some((id, name)) = std::str::from_utf8(line)
+                .ok()
+                .and_then(|s| s.split_once('\t'))
+            else {
+                continue;
+            };
+            if id == head
+                && let Some(branch) = name.strip_prefix("refs/heads/")
+                && names.iter().any(|s| branch.starts_with(s.as_str()))
+            {
+                return Ok(Some(branch.to_owned()));
+            }
+        }
+    }
+    // A renamed or deleted branch can still leave the commit available.
+    // A shared clone's cached objects would make this fetch inconclusive.
+    let empty = tempfile::tempdir()?;
+    let dir = empty.path();
+    git(dir, &["init", "--quiet", "--bare", "--template="])
+        .await
+        .context("cannot prepare an empty repository")?;
+    git(
+        dir,
+        &[
+            "fetch",
+            "--quiet",
+            "--depth=1",
+            "--filter=tree:0",
+            "--no-tags",
+            "--",
+            url,
+            head,
+        ],
+    )
+    .await
+    .context("origin did not supply the commit")?;
+    let kind = git(dir, &["--no-replace-objects", "cat-file", "-t", head]).await;
+    ensure!(
+        kind.as_deref() == Some(&b"commit\n"[..]),
+        "expected a commit on origin"
+    );
+    Ok(None)
+}
+
+/// Before admission, so a missing commit leaves the note and checkout
+/// alone. Preparation checks the actual HEAD again after checkout.
+pub(super) async fn resume(
+    bus: &Bus,
+    opts: &Options,
+    tuning: Tuning,
+    request: &mut Value,
+) -> Result<()> {
+    let Some(head) = request["create"]["base"].as_str() else {
+        return Ok(());
+    };
+    let repo = request["seat"]["repo"]
+        .as_str()
+        .context("no task repository")?;
+    let issue = request["seat"]["issue"].as_u64().context("no task issue")?;
+    let check = async {
+        let file = opts.file.as_deref().context("missing host file")?;
+        let (url, prefix) = origin(file, repo)?;
+        let clock = bus.hub.clock();
+        let until = clock.now() + chrono::Duration::seconds(tuning.repositories_wait_s.into());
+        tokio::select! {
+            branch = pushed(&url, &prefix, issue, head) => branch,
+            () = clock.until(until) => anyhow::bail!("origin did not answer in time"),
+        }
+    };
+    let branch = check
+        .await
+        .with_context(|| format!("cannot resume {repo}#{issue} at pushed commit {head}"))?;
+    if let Some(branch) = branch {
+        request["create"]["branch"] = json!(branch);
+    }
+    Ok(())
 }
 
 /// For health.
