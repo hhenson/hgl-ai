@@ -11,7 +11,7 @@ fn landed(seq: u64, issue: Option<u64>, pr: Option<u64>) -> Message {
     m
 }
 
-fn issue(seq: u64, kind: &str) -> Message {
+pub(super) fn issue(seq: u64, kind: &str) -> Message {
     let mut m = event("forge/evt.forge.issue.v1.examples/ok/labelled", seq);
     m.env.about.as_mut().unwrap().repo = Some("demo".into());
     m.body = json!({"kind":kind,"number":12});
