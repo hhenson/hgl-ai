@@ -1,0 +1,115 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json",
+    "--prepared-v1"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261222T090000Z-host-a-impl-demo-33-1-2",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 33
+    },
+    "role": "implementor",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-b",
+      "session": "claude-opus-5-5-[impl-demo#33]"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 33
+    },
+    "notes": [
+      {
+        "seq": 117133,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "note-3301-7c1e",
+            "kind": "note.said",
+            "v": 1,
+            "time": "20261222T085900Z",
+            "sender": "owner",
+            "about": {
+              "repo": "demo",
+              "issue": 33
+            },
+            "to_parts": {
+              "kind": "worker",
+              "role": "impl",
+              "repo": "demo",
+              "issue": 33
+            }
+          },
+          "body": {
+            "text": "Carry on with the retry test.\n"
+          }
+        }
+      }
+    ],
+    "layers": {
+      "core": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+      "project": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+      "role": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f"
+    },
+    "owed": {
+      "turn": "evt-3301-7c1e",
+      "writer": "20261222T080000Z-host-a-impl-demo-33-1-1",
+      "committed": "45cc88374bb7b42f8303f5d3a0e31e3b830dc46f"
+    }
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": [],
+    "handoff": {
+      "model": {
+        "turn": "20261222T090000Z-host-a-impl-demo-33-1-2",
+        "done": "Retry tested.",
+        "next": "Ready build.",
+        "open": "",
+        "found": "",
+        "layer": []
+      },
+      "role": {
+        "turn": "20261222T090000Z-host-a-impl-demo-33-1-2",
+        "head": "eb9bb6b22e0bb743cc9f9d8ec88c64d0f17eb0c4",
+        "commits": [
+          "eb9bb6b22e0bb743cc9f9d8ec88c64d0f17eb0c4"
+        ],
+        "asked": []
+      }
+    },
+    "round_end": {
+      "head": "eb9bb6b22e0bb743cc9f9d8ec88c64d0f17eb0c4",
+      "branch": "task",
+      "pushed": true,
+      "commits": [
+        "eb9bb6b22e0bb743cc9f9d8ec88c64d0f17eb0c4"
+      ]
+    },
+    "owed_end": {
+      "turn": "evt-3301-7c1e",
+      "head": "45cc88374bb7b42f8303f5d3a0e31e3b830dc46f",
+      "committed": "45cc88374bb7b42f8303f5d3a0e31e3b830dc46f",
+      "commits": [
+        "45cc88374bb7b42f8303f5d3a0e31e3b830dc46f"
+      ],
+      "pushed": true
+    },
+    "run": {
+      "session": "claude-opus-5-5-[impl-demo#33]",
+      "result_ok": true
+    }
+  }
+}

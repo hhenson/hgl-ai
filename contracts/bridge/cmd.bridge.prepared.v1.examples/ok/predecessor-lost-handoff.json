@@ -1,0 +1,42 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "prepared": {
+      "turn_id": "20261222T090000Z-host-a-impl-demo-33-1-2",
+      "binding": 1,
+      "writes": true,
+      "start_head": "45cc88374bb7b42f8303f5d3a0e31e3b830dc46f",
+      "session": "resume",
+      "checkpoint": {
+        "turn": "evt-3301-7c1e",
+        "head": "45cc88374bb7b42f8303f5d3a0e31e3b830dc46f",
+        "committed": "45cc88374bb7b42f8303f5d3a0e31e3b830dc46f",
+        "commits": [
+          "45cc88374bb7b42f8303f5d3a0e31e3b830dc46f"
+        ],
+        "pushed": true,
+        "handoff": {
+          "role": {
+            "turn": "20261222T080000Z-host-a-impl-demo-33-1-1",
+            "head": "45cc88374bb7b42f8303f5d3a0e31e3b830dc46f",
+            "commits": [
+              "45cc88374bb7b42f8303f5d3a0e31e3b830dc46f"
+            ],
+            "asked": []
+          }
+        }
+      }
+    }
+  },
+  "reply": {
+    "accepted": {
+      "turn_id": "20261222T090000Z-host-a-impl-demo-33-1-2",
+      "binding": 1,
+      "writes": true,
+      "start_head": "45cc88374bb7b42f8303f5d3a0e31e3b830dc46f",
+      "session": "resume",
+      "start": "20261222T090000Z-host-a-impl-demo-33-1-2",
+      "repeat": false
+    }
+  }
+}
