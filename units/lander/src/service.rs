@@ -1539,6 +1539,18 @@ impl Lander {
             }
             self.save_seats().await;
             let figures = self.settings.current().figures;
+            {
+                let mut history = self.history.lock().await;
+                if history.recovery_pending() {
+                    history.configure(&figures);
+                    if let Err(e) = history.try_recovery().await {
+                        if e.is::<Remade>() {
+                            return Err(e);
+                        }
+                        tracing::warn!(why = %redact(&e.to_string()), "writer decision recovery failed");
+                    }
+                }
+            }
             let again = self.now() + seconds(figures.recheck_seconds);
             let clock = self.hub.clock();
             tokio::select! {
@@ -4632,6 +4644,13 @@ impl Unit for Front {
         }];
         let history = {
             let history = lander.history.lock().await;
+            if history.recovery_pending() {
+                checks.push(Check::warn(
+                    "writer_decisions",
+                    "writer decision recovery deferred, new landings wait for the evidence upgrade",
+                    "retries automatically when the other writer stops",
+                ));
+            }
             (history.made(), history.through(), history.lost())
         };
         let tail = lander.tail.load(Ordering::Relaxed);
@@ -4697,18 +4716,11 @@ impl Unit for Front {
         let mut taken = history.take(msg, &figures).await;
         if taken.is_err() {
             // Another instance wrote first, or the write's outcome is lost.
-            match History::reload(lander.hub.clone(), &figures).await {
-                Ok(saved) if saved.made() == history.made() => {
-                    if let Some((name, how)) = saved.mended() {
-                        lander.mended.add(name, how);
-                    }
-                    *history = saved;
-                }
-                Ok(_) => {
-                    lander.remade.notify_one();
-                    return Handled::Stuck("another lander began a new copy of the events".into());
-                }
-                Err(e) => return Handled::Stuck(redact(&e.to_string())),
+            if let Err(e) = lander.of_evt(history.refresh(&figures).await) {
+                return Handled::Stuck(redact(&e.to_string()));
+            }
+            if let Some((name, how)) = history.mended() {
+                lander.mended.add(name, how);
             }
             taken = history.take(msg, &figures).await;
         }

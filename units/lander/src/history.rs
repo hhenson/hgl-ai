@@ -26,6 +26,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+mod decisions;
 mod index;
 mod mend;
 use index::{Changes, Index, Lately, Old, Ref};
@@ -591,10 +592,8 @@ pub struct History {
     head: Head,
     head_revision: Revision,
     index: Index,
-    /// How many pages the head names itself before they move into the index.
-    listed: usize,
-    /// Page size for a deferred upgrade on the first landing view.
-    page_bytes: usize,
+    figures: Figures,
+    recovery: decisions::Recovery,
     /// The facts of the pages that the head names, each with its page.
     recent: BTreeMap<u64, (String, Message)>,
     /// The last page: its revision and its rows.
@@ -676,8 +675,7 @@ fn pull_rows(changes: &mut Changes, (repo, pr): &Name, pull: &Pull) {
 impl History {
     /// Apply live figure updates for inline head pages, index fanout and caches.
     pub fn configure(&mut self, figures: &Figures) {
-        self.listed = figures.evidence_head_pages.max(1);
-        self.page_bytes = figures.page_bytes;
+        self.figures.clone_from(figures);
         self.index
             .configure(figures.evidence_index_rows, figures.evidence_index_cache);
         self.read.resize(figures.evidence_page_cache);
@@ -734,7 +732,7 @@ impl History {
     /// no later page can be put away.
     async fn whole(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
         loop {
-            let mut history = Self::load(hub.clone(), figures).await?;
+            let mut history = Self::saved(hub.clone(), figures).await?;
             let root = history.head.root.clone();
             let Err(e) = history.index.check(root.as_ref()).await else {
                 return Ok(history);
@@ -756,6 +754,12 @@ impl History {
     /// [Self::load], where a head that cannot be read, or a page or a part of the index
     /// that it rests on, is made anew first.
     pub async fn reload(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
+        let mut history = Self::checked(hub, figures).await?;
+        history.try_recovery().await?;
+        Ok(history)
+    }
+
+    async fn checked(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
         let why = match Self::whole(hub.clone(), figures).await {
             Err(e) if e.is::<Remade>() => return Err(e),
             Err(why) if unread::is_unreadable(&why) => why,
@@ -767,7 +771,7 @@ impl History {
             Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => None,
             Err(e) => return Err(e.context(format!("{why:#}, and it is not rebuilt"))),
         };
-        let mut history = Self::load(hub, figures).await?;
+        let mut history = Self::saved(hub, figures).await?;
         history.mended = mended;
         Ok(history)
     }
@@ -781,88 +785,17 @@ impl History {
     /// not count yet is delivered again. A counted one that is gone is an
     /// error: its place would read as passed.
     pub async fn load(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
-        loop {
-            let mut history = Self::saved(hub.clone(), figures).await?;
-            if !history.head.writer_decisions {
-                match Box::pin(history.recover_decisions()).await {
-                    Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => {
-                        continue;
-                    }
-                    // A readable copy still lets the journal settle a previous
-                    // push. No landing view may pass the pending upgrade.
-                    Err(e) if e.is::<NotNow>() && e.is::<HubError>() => {
-                        let why = crate::redact::redact(&e.to_string());
-                        tracing::warn!(%why, "writer decision recovery deferred");
-                    }
-                    result => result?,
-                }
-            }
-            return Ok(history);
-        }
+        let mut history = Self::saved(hub, figures).await?;
+        history.try_recovery().await?;
+        Ok(history)
     }
 
-    /// Acknowledged decisions will not come again. Scan only through the
-    /// saved cursor and discard the entire read if EVT changes underneath it.
-    async fn retained_decisions(&mut self) -> Result<BTreeMap<u64, Message>> {
-        let head = &self.head;
-        same_evt(self.hub.as_ref(), head.made).await?;
-        let mut tail = self.hub.events_tail().await?;
-        tail.seq = tail.seq.min(head.through);
-        let mut at = Place::new(hub::EVENTS, 0);
-        let filters = [DECISION.to_owned()];
-        let mut found = BTreeMap::new();
-        while at.seq < tail.seq {
-            let step = self.hub.event_next(&filters, &at, &tail).await?;
-            let Some(place) = step.place() else { break };
-            at = place.clone();
-            if let EventStep::Event(m) = step
-                && writer_decision(&m)
-                && !head.lacks(at.seq)
-                && !self.recent.contains_key(&at.seq)
-            {
-                // A previous reader may already have indexed this place.
-                let key = fact_key(&subjects(&m)[0], at.seq);
-                if self.index.get(head.root.as_ref(), &key).await?.is_none() {
-                    found.insert(at.seq, *m);
-                }
-            }
-        }
-        same_evt(self.hub.as_ref(), head.made).await?;
-        Ok(found)
-    }
-
-    /// Add previously passed places to the index, leaving the cursor, losses
-    /// and writable page alone. Publish the root and marker in one update.
-    async fn recover_decisions(&mut self) -> Result<()> {
-        let found = self
-            .retained_decisions()
-            .await
-            .context(NotNow("cannot read retained writer decisions"))?;
-        let mut head = self.head.clone();
-        let mut old = Old::new();
-        if !found.is_empty() {
-            let pages = mend::write_pages(
-                self.hub.as_ref(),
-                head.made,
-                found.values().collect(),
-                self.page_bytes,
-            )
-            .await?;
-            let rows = pages.iter().flat_map(|(id, places)| {
-                let facts = &found;
-                places.iter().map(move |seq| (id.as_str(), &facts[seq]))
-            });
-            (head.root, old) = self
-                .index
-                .update(head.root.as_ref(), fact_rows(rows))
-                .await?;
-            head.indexed += found.len() as u64;
-            head.facts += found.len() as u64;
-        }
-        head.writer_decisions = true;
-        self.save_head(head).await?;
-        self.index.forget(old).await;
-        Ok(())
+    /// A racing delivery also reloads the copy. Keep the retained read across
+    /// that replacement, just as for a conflict on the marker itself.
+    pub(crate) async fn refresh(&mut self, figures: &Figures) -> Result<()> {
+        let saved = Self::checked(self.hub.clone(), figures).await?;
+        self.adopt(saved)?;
+        self.try_recovery().await
     }
 
     async fn saved(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
@@ -906,8 +839,8 @@ impl History {
                 figures.evidence_index_rows,
                 figures.evidence_index_cache,
             ),
-            listed: figures.evidence_head_pages.max(1),
-            page_bytes: figures.page_bytes,
+            figures: figures.clone(),
+            recovery: Default::default(),
             hub,
             head,
             head_revision: saved.revision,
@@ -1117,7 +1050,7 @@ impl History {
             let mut away = BTreeSet::new();
             let mut old = Old::new();
             if head.pages.is_empty() || !fits {
-                if head.pages.len() >= self.listed {
+                if head.pages.len() >= self.figures.evidence_head_pages.max(1) {
                     (away, old) = self.put_away(&mut head).await?;
                 }
                 // Under a new id, so that two readers never write one page
@@ -1146,7 +1079,11 @@ impl History {
     /// Move the first pages that this next head names into its index. A head
     /// from before there was one can name many: some go each time.
     async fn put_away(&mut self, head: &mut Head) -> Result<(BTreeSet<String>, Old)> {
-        let count = self.listed.min(head.pages.len());
+        let count = self
+            .figures
+            .evidence_head_pages
+            .max(1)
+            .min(head.pages.len());
         let away: BTreeSet<String> = head.pages.drain(..count).collect();
         let of = |(page, _): &&(String, Message)| away.contains(page);
         let facts = self.recent.values().filter(of);

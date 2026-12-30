@@ -1,0 +1,194 @@
+//! Acknowledged places will not be delivered again. Keep the EVT read separate
+//! from the head revision used to publish its result.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Recovery {
+    through: u64,
+    // Include gaps: another reader can fill one without advancing the head.
+    candidates: BTreeMap<u64, Message>,
+}
+
+impl History {
+    pub(crate) fn recovery_pending(&self) -> bool {
+        !self.head.writer_decisions
+    }
+
+    /// Operator command against an existing copy. Never create or mend a head
+    /// here, and report failure if the marker could not be published.
+    pub async fn upgrade_decisions(hub: Arc<dyn Hub>, figures: &Figures) -> Result<()> {
+        ensure!(hub.identity() == "lander", "requires lander identity");
+        let mut history = Self::saved(hub, figures).await?;
+        history.recover_decisions().await
+    }
+
+    pub(super) fn adopt(&mut self, mut saved: Self) -> Result<()> {
+        let saved_evt = self.made();
+        let now = saved.made();
+        ensure!(
+            now == saved_evt,
+            Remade {
+                saved: saved_evt,
+                now
+            }
+        );
+        if saved.recovery_pending() {
+            saved.recovery = std::mem::take(&mut self.recovery);
+        }
+        *self = saved;
+        Ok(())
+    }
+
+    /// A readable copy still lets the journal settle an earlier push. Only
+    /// startup and maintenance can defer. A landing view needs the marker.
+    pub(crate) async fn try_recovery(&mut self) -> Result<()> {
+        match Box::pin(self.recover_decisions()).await {
+            Err(e) if e.is::<NotNow>() && e.is::<HubError>() => {
+                let why = crate::redact::redact(&e.to_string());
+                tracing::warn!(%why, "writer decision recovery deferred");
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    pub(super) async fn recover_decisions(&mut self) -> Result<()> {
+        let tries = self.figures.decision_recovery_tries.max(1);
+        for attempt in 1..=tries {
+            if !self.recovery_pending() {
+                return Ok(());
+            }
+            self.retained_decisions()
+                .await
+                .context(NotNow("cannot read retained writer decisions"))?;
+            let error = match self.publish_decisions().await {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
+            };
+            // A concurrent index rotation can remove a node of the old root
+            // before we even reach the conditional write.
+            let conflict = matches!(error.downcast_ref(), Some(HubError::Conflict { .. }));
+            if !conflict && !unread::is_unreadable(&error) {
+                return Err(error);
+            }
+            let saved = Self::saved(self.hub.clone(), &self.figures).await?;
+            if !conflict && saved.head_revision == self.head_revision {
+                return Err(error);
+            }
+            let expected = self.head_revision.0;
+            self.adopt(saved)?;
+            if !self.recovery_pending() {
+                return Ok(());
+            }
+            if attempt == tries {
+                return Err(HubError::Conflict {
+                    key: HEAD.into(),
+                    expected,
+                })
+                .context(NotNow("writer decision recovery still pending"));
+            }
+        }
+        unreachable!()
+    }
+
+    async fn retained_decisions(&mut self) -> Result<()> {
+        same_evt(self.hub.as_ref(), self.made()).await?;
+        let mut tail = self.hub.events_tail().await?;
+        tail.seq = tail.seq.min(self.head.through);
+        let read = &mut self.recovery;
+        if read.through >= tail.seq {
+            return Ok(());
+        }
+        let mut at = Place::new(hub::EVENTS, read.through);
+        let filters = [DECISION.to_owned()];
+        let start = tokio::time::Instant::now();
+        let mut events = 0_u64;
+        tracing::warn!(
+            after = at.seq,
+            through = tail.seq,
+            "reading retained writer decisions"
+        );
+        let result = async {
+            while at.seq < tail.seq {
+                let step = self.hub.event_next(&filters, &at, &tail).await?;
+                #[cfg(test)]
+                super::tests::decision_read(at.seq).await;
+                let Some(place) = step.place() else { break };
+                at = place.clone();
+                if !matches!(&step, EventStep::Gap { .. }) {
+                    events += 1;
+                }
+                if let EventStep::Event(m) = step
+                    && writer_decision(&m)
+                {
+                    read.candidates.insert(at.seq, *m);
+                }
+                read.through = at.seq;
+            }
+            same_evt(self.hub.as_ref(), self.head.made).await
+        }
+        .await;
+        tracing::warn!(
+            events,
+            seconds = start.elapsed().as_secs_f64(),
+            through = read.through,
+            complete = result.is_ok(),
+            "finished reading retained writer decisions"
+        );
+        result
+    }
+
+    /// Reconcile with this revision's pages and index before adding rows.
+    /// Publish the root, counts and marker together, leaving gaps untouched.
+    async fn publish_decisions(&mut self) -> Result<()> {
+        let mut head = self.head.clone();
+        let mut found = BTreeMap::new();
+        let mut known = Vec::new();
+        for (&seq, m) in &self.recovery.candidates {
+            if head.lacks(seq) {
+                continue;
+            }
+            let key = fact_key(&subjects(m)[0], seq);
+            if self.recent.contains_key(&seq)
+                || self
+                    .index
+                    .get(head.root.as_ref(), &key)
+                    .await
+                    .context(NotNow("cannot check indexed writer decisions"))?
+                    .is_some()
+            {
+                known.push(seq);
+            } else {
+                found.insert(seq, m);
+            }
+        }
+        let mut old = Old::new();
+        if !found.is_empty() {
+            let pages = mend::write_pages(
+                self.hub.as_ref(),
+                head.made,
+                found.values().copied().collect(),
+                self.figures.page_bytes,
+            )
+            .await?;
+            let rows = pages.iter().flat_map(|(id, places)| {
+                let facts = &found;
+                places.iter().map(move |seq| (id.as_str(), facts[seq]))
+            });
+            (head.root, old) = self
+                .index
+                .update(head.root.as_ref(), fact_rows(rows))
+                .await?;
+            head.indexed += found.len() as u64;
+            head.facts += found.len() as u64;
+        }
+        for seq in known {
+            self.recovery.candidates.remove(&seq);
+        }
+        head.writer_decisions = true;
+        self.save_head(head).await?;
+        self.recovery = Recovery::default();
+        self.index.forget(old).await;
+        Ok(())
+    }
+}
