@@ -2297,3 +2297,51 @@ fn diagnostic_selection_does_not_retry_or_accept_unreported_programs() {
     );
     assert_eq!(calls.into_inner().unwrap().len(), 4);
 }
+
+#[test]
+fn diagnostic_requires_the_requested_report_and_the_final_program_start() {
+    use crate::driver::test_retry::{IDS, MODE};
+    let mut build = Build::new(&[("first", &[]), ("second", &[]), ("inline", &[])]);
+    for step in &mut build.recipe.steps[..2] {
+        step.env.insert(MODE.into(), "1".into());
+    }
+    build.opts.program_ids = Some(
+        [
+            ("first".into(), vec!["suite".into()]),
+            ("second".into(), vec!["suite.exe".into()]),
+            ("inline".into(), vec!["check".into()]),
+        ]
+        .into(),
+    );
+    build.opts.keep_going = true;
+    let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+        if step.name == "inline" {
+            return StepRun {
+                exit: Some(1),
+                packed_final_missing: true,
+                ..Default::default()
+            };
+        }
+        let expected = if step.name == "first" {
+            r#"["suite"]"#
+        } else {
+            r#"["suite.exe"]"#
+        };
+        assert!(step.env.iter().any(|(k, v)| k == IDS && v == expected));
+        std::fs::write(
+            log,
+            concat!(
+                "hgl-test-programs-plan [\"suite\"]\n",
+                "hgl-test-program [\"suite\",true]\n",
+                "hgl-test-programs-complete 1\n"
+            ),
+        )
+        .unwrap();
+        pass()
+    });
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {});
+    assert_eq!(
+        statuses(&result.summary),
+        [StepStatus::Pass, StepStatus::NotRun, StepStatus::NotRun]
+    );
+}

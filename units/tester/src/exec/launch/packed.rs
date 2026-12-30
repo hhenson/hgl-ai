@@ -13,6 +13,8 @@ pub const ARG: &str = "--tester-exec-packed";
 pub(crate) const THERE: &[u8] = b"R";
 /// The program that unpacks a packed step's tests: no search of `PATH` finds it.
 pub const TAR: &str = "/usr/bin/tar";
+/// Emitted on the private evidence stream after the final spawn succeeds.
+pub(super) const FINAL_STARTED: &str = "tester-packed-final-started";
 pub(super) const EXIT: &str = "tester-packed-exit=";
 /// Why no program ran to its end, on one line.
 pub(super) const REFUSED: &str = "tester-packed-refused=";
@@ -364,7 +366,7 @@ fn execute() -> io::Result<ExitStatus> {
                 program
             }
         };
-        let status = Command::new(program)
+        let mut child = Command::new(program)
             .args(&command[1..])
             .current_dir(&cwd)
             .stdin(Stdio::null())
@@ -375,8 +377,12 @@ fn execute() -> io::Result<ExitStatus> {
                 std::env::var_os(crate::container::NONCE_ENV).unwrap_or_default(),
             )
             .stderr(Stdio::from(io::stdout().as_fd().try_clone_to_owned()?))
-            .status()
+            .spawn()
             .map_err(|e| io::Error::other(format!("{}: {e}", command[0])))?;
+        if index + 1 == commands.len() {
+            eprintln!("{FINAL_STARTED}");
+        }
+        let status = child.wait()?;
         if !status.success() {
             if command[0] == "tar" {
                 return Err(io::Error::other("could not unpack tests"));

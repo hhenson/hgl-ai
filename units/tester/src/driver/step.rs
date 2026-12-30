@@ -467,11 +467,12 @@ impl StepContext<'_> {
         let mut spec = spec;
         spec.env
             .retain(|(k, _)| !k.eq_ignore_ascii_case(test_retry::IDS));
-        if let Some(id) = self
+        if let Some([id]) = self
             .opts
             .program_ids
             .as_ref()
-            .and_then(|ids| ids.get(&step.name)?.first())
+            .and_then(|ids| ids.get(&step.name))
+            .map(Vec::as_slice)
             .filter(|_| step.env.get(test_retry::MODE).is_some_and(|v| v == "1"))
         {
             spec.env
@@ -543,13 +544,19 @@ impl StepContext<'_> {
             Err(run) => (Attempt::shared(self.ws, spec), *run),
         };
         let absent = run.absent;
+        let final_missing = run.packed_final_missing;
         let mut first = self.finish(step, &at, st.clone(), cancel, &mut versions, run, 1);
         if let Some(ids) = &self.opts.program_ids {
-            if absent {
+            if absent || (final_missing && ids.contains_key(&step.name)) {
                 first.summary.status = StepStatus::NotRun;
-            } else if let Some(id) = ids.get(&step.name).and_then(|names| names.first())
+            } else if let Some(names) = ids.get(&step.name)
                 && step.env.get(test_retry::MODE).is_some_and(|v| v == "1")
             {
+                // A report can only establish the exact ID sent to this runner.
+                let [id] = names.as_slice() else {
+                    first.summary.status = StepStatus::NotRun;
+                    return first;
+                };
                 let log = read_log(&self.log(step));
                 let report = first
                     .child_ranges

@@ -220,6 +220,32 @@ pub(super) fn select(
     select_for(recipe, pack, names, ids, platform)
 }
 
+fn reports_ids(step: &crate::recipe::Step) -> bool {
+    step.env
+        .get(driver::test_retry::MODE)
+        .is_some_and(|v| v == "1")
+}
+
+fn add_entry(recipe: &mut Recipe, mut entry: crate::recipe::Step, i: usize) -> String {
+    let mut step = format!("program-{i}");
+    let mut suffix = 0;
+    while recipe.steps.iter().any(|s| s.name == step) {
+        suffix += 1;
+        step = format!("program-{i}-{suffix}");
+    }
+    entry.name.clone_from(&step);
+    recipe.steps.push(entry);
+    step
+}
+
+fn windows_key(name: &str) -> String {
+    let mut key = name.to_ascii_lowercase();
+    if key.ends_with(".exe") {
+        key.truncate(key.len() - 4);
+    }
+    key
+}
+
 fn select_for(
     recipe: &mut Recipe,
     pack: &Path,
@@ -240,22 +266,32 @@ fn select_for(
         s.applies(platform)
             && (!windows || s.run_for(platform).and_then(windows_call).is_some())
             && s.on_arch(Some(std::env::consts::ARCH))
-            && s.env
-                .get(driver::test_retry::MODE)
-                .is_some_and(|v| v == "1")
+            && reports_ids(s)
     });
     let runner = runners.next().cloned().filter(|_| runners.next().is_none());
     for (i, name) in names.iter().enumerate() {
         // Only an executable or a runner's explicit report identifies a
         // program. A step name is just an edge in the dependency graph.
         let key = if windows {
-            name.strip_suffix(".exe").unwrap_or(name)
+            windows_key(name)
         } else {
-            name.as_str()
+            name.clone()
         };
-        let step = if let Some(matches) = binaries.get(key) {
+        let step = if let Some(matches) = binaries.get(&key) {
             let [one] = matches.as_slice() else { continue };
-            one.clone()
+            // File aliases share an exit status. Runner IDs each need a
+            // separate invocation with that exact ID and its own report.
+            if ids.contains_key(one)
+                && let Some(entry) = recipe
+                    .steps
+                    .iter()
+                    .find(|s| &s.name == one && reports_ids(s))
+                    .cloned()
+            {
+                add_entry(recipe, entry, i)
+            } else {
+                one.clone()
+            }
         } else {
             let path = format!("tests/{key}");
             let literal = name
@@ -267,7 +303,7 @@ fn select_for(
                 path
             };
             let raw = literal && pack.join(&path).is_file();
-            let mut entry = if raw {
+            let entry = if raw {
                 let run = if windows { format!("& ./{path}") } else { path };
                 serde_json::from_value(json!({"name":"entry","run":run}))?
             } else if let Some(suite) = runner.clone() {
@@ -275,17 +311,10 @@ fn select_for(
             } else {
                 continue;
             };
-            let mut step = format!("program-{i}");
-            let mut suffix = 0;
-            while recipe.steps.iter().any(|s| s.name == step) {
-                suffix += 1;
-                step = format!("program-{i}-{suffix}");
-            }
+            let step = add_entry(recipe, entry, i);
             if raw && windows {
-                binaries.insert(key.into(), vec![step.clone()]);
+                binaries.insert(key, vec![step.clone()]);
             }
-            entry.name.clone_from(&step);
-            recipe.steps.push(entry);
             step
         };
         let mut needed = BTreeSet::new();
@@ -366,11 +395,13 @@ fn windows_programs(recipe: &Recipe) -> BTreeMap<String, Vec<String>> {
             continue;
         }
         let script = step.run_for(platform).unwrap();
-        let cwd = PathBuf::from(step.cwd.replace('\\', "/"));
+        let cwd = PathBuf::from(step.cwd.replace('\\', "/").to_ascii_lowercase());
         if let Some(token) = windows_call(script) {
-            if let Some(name) = binary_name(&cwd.join(token.replace('\\', "/"))) {
+            if let Some(name) =
+                binary_name(&cwd.join(token.replace('\\', "/").to_ascii_lowercase()))
+            {
                 index
-                    .entry(name.strip_suffix(".exe").unwrap_or(name).into())
+                    .entry(windows_key(name))
                     .or_default()
                     .push(step.name.clone());
             }
@@ -378,10 +409,10 @@ fn windows_programs(recipe: &Recipe) -> BTreeMap<String, Vec<String>> {
             // Never bypass a compound declaration via the bare-file fallback.
             for token in script.split(|c: char| !c.is_ascii_alphanumeric() && !"._-/\\".contains(c))
             {
-                if let Some(name) = binary_name(&cwd.join(token.replace('\\', "/"))) {
-                    index
-                        .entry(name.strip_suffix(".exe").unwrap_or(name).into())
-                        .or_default();
+                if let Some(name) =
+                    binary_name(&cwd.join(token.replace('\\', "/").to_ascii_lowercase()))
+                {
+                    index.entry(windows_key(name)).or_default();
                 }
             }
         }
@@ -519,53 +550,28 @@ fn index_programs(
         if !layout.archives.is_empty() && !layout.commands.iter().any(|(a, _)| a[0] == "tar") {
             step.needs.retain(|n| n != "tool:tar");
         }
-        let mut dirs = Vec::new();
-        let mut setup = Vec::new();
-        let mut setup_dirs = 0;
+        // Keep setup, changes of directory and late extraction in the
+        // same launcher as the selected program. Only sibling tests are
+        // omitted. The launcher confirms whether the last command ran.
+        let mut prefix = Vec::new();
         let mut members = Vec::new();
         let mut commands = layout.commands.into_iter().peekable();
         while let Some((args, binary)) = commands.next() {
             let command = shlex::try_join(args.iter().map(String::as_str))?;
-            if args[0] == "cd" {
-                dirs.push(command);
+            if binary.is_none() && commands.peek().is_some() {
+                prefix.push(command);
                 continue;
-            }
-            if binary.is_none() {
-                // Keep setup commands in order and in the same workspace.
-                setup.extend(dirs.iter().skip(setup_dirs).cloned());
-                setup_dirs = dirs.len();
-                setup.push(command.clone());
-                if commands.peek().is_some() {
-                    continue;
-                }
-            } else if !setup.is_empty() {
-                // Only the program's exit can judge it. Failed setup blocks
-                // the dependent step and never contributes a finding.
-                let mut prerequisite = step.clone();
-                prerequisite.name = fresh();
-                prerequisite.run = crate::recipe::Run::One(setup.join(" && "));
-                prerequisite.env.remove(driver::test_retry::MODE);
-                prerequisite.parser = crate::recipe::ParserKind::Lines;
-                prerequisite.patterns = None;
-                prerequisite.artifacts.clear();
-                step.needs.push(format!("step:{}", prerequisite.name));
-                recipe.steps.push(prerequisite);
-                setup.clear();
-                setup_dirs = 0;
             }
             let mut program = step.clone();
             if !members.is_empty() {
-                program.name = fresh()
+                program.name = fresh();
             }
-            let script = if binary.is_some() {
-                dirs.iter()
-                    .cloned()
-                    .chain([command])
-                    .collect::<Vec<_>>()
-                    .join(" && ")
-            } else {
-                setup.join(" && ")
-            };
+            let script = prefix
+                .iter()
+                .cloned()
+                .chain([command])
+                .collect::<Vec<_>>()
+                .join(" && ");
             program.run = crate::recipe::Run::One(script);
             if let Some(name) = binary {
                 index.entry(name).or_default().push(program.name.clone());
@@ -733,7 +739,7 @@ name = "prepare"
 run = "bin/setup"
 [[step]]
 name = "suite"
-run.windows = "& ./tests/example.exe --flag"
+run.windows = "& ./Tests/Example.EXE --flag"
 needs = ["step:prepare"]
 "#,
     )
@@ -745,16 +751,16 @@ needs = ["step:prepare"]
     let selected = select_for(
         &mut recipe,
         dir.path(),
-        &["example.exe".into(), "example".into()],
+        &["EXAMPLE.exe".into(), "example".into()],
         &mut ids,
         crate::build::Platform::Windows,
     )
     .unwrap();
     assert_eq!(selected, ["prepare", "suite"]);
-    assert_eq!(ids["suite"], ["example.exe", "example"]);
+    assert_eq!(ids["suite"], ["EXAMPLE.exe", "example"]);
     assert_eq!(
         recipe.steps[1].run_for(crate::build::Platform::Windows),
-        Some("& ./tests/example.exe --flag")
+        Some("& ./Tests/Example.EXE --flag")
     );
 }
 
@@ -826,13 +832,13 @@ run = "cd {cwd} && tar -xf {archive} && tests/a && tests/b"
 
 #[cfg(unix)]
 #[test]
-fn inline_setup_is_one_prerequisite_with_no_program_result() {
+fn selected_program_keeps_inline_setup_and_extraction_in_its_workspace() {
     let mut recipe = Recipe::parse(
         r#"
 repo = "demo"
 [[step]]
 name = "suite"
-run = "bin/seed && bin/prepare && cd tests && ./check && ./other"
+run = "bin/prepare && tar -xf artifacts/build/tests.tar && cd tests && ./check && ./other"
 "#,
     )
     .unwrap();
@@ -845,23 +851,19 @@ run = "bin/seed && bin/prepare && cd tests && ./check && ./other"
         &mut ids,
     )
     .unwrap();
-    assert_eq!(only.len(), 3);
-    let setup = &recipe.steps[0];
-    assert!(!ids.contains_key(&setup.name));
-    let commands = |s: &crate::recipe::Step| {
-        crate::exec::local::packed_command(
-            s.run_for(crate::build::Platform::current().unwrap())
+    assert_eq!(only.len(), 2);
+    assert_eq!(recipe.steps.len(), 2);
+    for test in &recipe.steps {
+        let args = crate::exec::local::packed_command(
+            test.run_for(crate::build::Platform::current().unwrap())
                 .unwrap(),
         )
-        .unwrap()
-    };
-    assert_eq!(commands(setup), [vec!["bin/seed"], vec!["bin/prepare"]]);
-    for test in &recipe.steps[1..] {
-        assert!(test.needs().contains(&Need::Step(setup.name.clone())));
-        let args = commands(test);
-        assert_eq!(args.len(), 2);
-        assert_eq!(args[0], ["cd", "tests"]);
-        assert_eq!(args[1][0], format!("./{}", ids[&test.name][0]));
+        .unwrap();
+        assert_eq!(args.len(), 4);
+        assert_eq!(args[0], ["bin/prepare"]);
+        assert_eq!(args[1], ["tar", "-xf", "artifacts/build/tests.tar"]);
+        assert_eq!(args[2], ["cd", "tests"]);
+        assert_eq!(args[3][0], format!("./{}", ids[&test.name][0]));
     }
 }
 
@@ -872,7 +874,7 @@ fn windows_never_attributes_a_script_or_a_string_to_one_program() {
     fs::write(dir.path().join("tests/a.exe"), []).unwrap();
     for script in [
         "& ./tests/a.exe --flag\n& ./tests/b.exe",
-        "& ./tests/a.exe; exit 0",
+        "& ./TESTS/A.EXE; exit 0",
         "'./tests/a.exe'",
         "& ./tests/a.exe $(other)",
     ] {
@@ -893,5 +895,53 @@ fn windows_never_attributes_a_script_or_a_string_to_one_program() {
         .unwrap();
         assert!(only.is_empty(), "{script}");
         assert!(ids.is_empty());
+    }
+}
+
+#[test]
+fn windows_runner_ids_are_exact_even_when_they_look_like_aliases() {
+    let recipe = Recipe::parse(
+        r#"
+repo = "demo"
+[[step]]
+name = "prepare"
+run = "bin/setup"
+[[step]]
+name = "runner"
+run.windows = "& ./tests/suite.exe --flag"
+needs = ["step:prepare"]
+env = { HGL_AI_RETRY_PROGRAMS = "1" }
+"#,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for names in [
+        ["suite", "suite.exe", "SUITE"],
+        ["SUITE", "suite.exe", "suite"],
+    ] {
+        let mut recipe = recipe.clone();
+        let mut ids = BTreeMap::new();
+        let selected = select_for(
+            &mut recipe,
+            dir.path(),
+            &names.map(String::from),
+            &mut ids,
+            crate::build::Platform::Windows,
+        )
+        .unwrap();
+        assert_eq!(selected.len(), 4);
+        assert_eq!(ids.len(), 3);
+        for name in names {
+            let step = recipe
+                .steps
+                .iter()
+                .find(|s| ids.get(&s.name).is_some_and(|v| v.as_slice() == [name]))
+                .unwrap();
+            assert!(step.needs().contains(&Need::Step("prepare".into())));
+            assert_eq!(
+                step.run_for(crate::build::Platform::Windows),
+                Some("& ./tests/suite.exe --flag")
+            );
+        }
     }
 }

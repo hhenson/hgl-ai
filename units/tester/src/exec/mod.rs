@@ -296,6 +296,9 @@ pub struct StepRun {
     /// It could not start because `run` names what the pack does not have. That is the
     /// change's own fault, and the same on every host and at every try.
     pub absent: bool,
+    /// The packed launcher did not confirm starting the last command.
+    /// Earlier commands can still have an exit status for ordinary runs.
+    pub packed_final_missing: bool,
     /// It did not start because this host lacks a program that it needs, which `error`
     /// names. As with a blocked tool, that stops no other step.
     pub blocked: bool,
