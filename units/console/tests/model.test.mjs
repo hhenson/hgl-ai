@@ -456,6 +456,19 @@ test("a service runs, or is silent, by its own sign of life", () => {
   assert.deepEqual([rows[2].version, rows[2].started], ["3.0.1", "20261223T100000Z"]);
 });
 
+test("a service and a machine are silent after as many beats as their own record states", () => {
+  const silent = (at, more) => {
+    const beat = { host: "host-a", at, every_s: 60, ...more };
+    const docs = { "doc.usage.alive.host-a": { ...beat, unit: "usage", version: "3.0.1", id: "usage-1", started_at: at }, "doc.bridge.load.host-a": beat };
+    return [model.services(docs, NOW)[0].silent !== null, model.machines(docs, NOW)[0].silent];
+  };
+  // 180 s ago, and 181 s.
+  const [three, over] = ["20261223T115700Z", "20261223T115659Z"];
+  assert.deepEqual([silent(three), silent(over)], [[false, false], [true, true]]);
+  assert.deepEqual([silent(three, { silent_after: 2 }), silent(over, { silent_after: 5 })], [[true, true], [false, false]]);
+  assert.deepEqual([silent("20261223T115500Z", { silent_after: 5 }), silent("20261223T115459Z", { silent_after: 5 })], [[false, false], [true, true]]);
+});
+
 test("an account has its windows, each with its reset and its forecast", () => {
   const account = { runtime: "codex", account: "0a1b2c3d4e5f", host: "host-b", observed_at: at, login: "codex-b" };
   const rows = model.accounts({
@@ -1305,10 +1318,13 @@ test("each row of what wakes the deputy is in words", () => {
   const { wakes, gather } = model.deputy(deputyWith({ wakes: { rows } }));
   assert.equal(gather, 5);
   assert.equal(model.deputy(deputyWith({ wakes: { rows, gather_minutes: 0 } })).gather, 0);
-  // Notifier takes a day at most.
-  const long = model.deputy(deputyWith({ wakes: { rows: [{ ...rows[2], minutes: 2880 }], gather_minutes: 2880 } }));
-  assert.equal(long.gather, 1440);
-  assert.match(long.wakes[0].does, /waits up to 1440 min/);
+  // Notifier takes at most what its record states, and a day where it states nothing.
+  const rules = deputyWith({ wakes: { rows: [{ ...rows[2], minutes: 4000 }], gather_minutes: 3000 } });
+  for (const [record, gather, waits] of [[undefined, 1440, 1440], [{ days: {} }, 1440, 1440], [{ days: {}, most_minutes: 60 }, 60, 60], [{ days: {}, most_minutes: 3600 }, 3000, 3600]]) {
+    const long = model.deputy({ ...rules, "doc.notifier.wakes": record });
+    assert.equal(long.gather, gather);
+    assert.ok(long.wakes[0].does.includes(`waits up to ${waits} min`), long.wakes[0].does);
+  }
   assert.deepEqual(wakes.map((w) => w.when), ["", 'kind is "x" or "y", and host is "h"', ""]);
   assert.match(wakes[0].does, /starts nothing/);
   assert.match(wakes[1].does, /Can send the deputy a note for a wake, at most 10 notes a day/);
