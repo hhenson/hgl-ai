@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use futures::StreamExt;
 use hgl_ai_kit::{
-    EventStep, Hub, Message, Place, Seat,
+    EventStep, Hub, HubError, Message, Place, Seat,
     clock::utc_stamp,
     command::{self, Done},
     hub::{EVENTS, is_repo},
@@ -58,7 +58,63 @@ pub fn message_asked(ctx: &command::Ctx) -> Result<Option<u64>> {
     }
 }
 
-/// Read the report or recorded summary directly from shared EVT.
+const TURN_MESSAGE: &str = "doc.bridge.turn-message";
+/// The contract's bound of a part. Its schema counts characters, not bytes.
+const PART_BYTES: usize = 65_536;
+
+/// What the hub has of the complete message that a worker's end names.
+enum Shared {
+    /// The end names none, as each older one.
+    Unnamed,
+    Whole(String),
+    /// Why it cannot be shown.
+    Broken(String),
+}
+
+/// Join the parts that the bridge stored before it published the end. One
+/// that is absent or is not this end's gives up the whole. A hub that does
+/// not answer is an error, as it says nothing of the parts.
+async fn shared_message(hub: &dyn Hub, event: &Message) -> Result<Shared> {
+    let count = match event.body.get("last_message_parts") {
+        Some(count) if event.env.v == 3 => count,
+        _ => return Ok(Shared::Unnamed),
+    };
+    let Some(count) = count.as_u64().filter(|n| *n > 0) else {
+        return Ok(Shared::Broken(
+            "the count of the complete message's parts is invalid".into(),
+        ));
+    };
+    let mut whole = String::new();
+    for part in 0..count {
+        let broken = |what: &str| {
+            Shared::Broken(format!(
+                "part {} of {count} of the complete message {what}",
+                part + 1
+            ))
+        };
+        let key = format!("{TURN_MESSAGE}.{}.{part}", event.env.id);
+        let value = match hub.doc_get(&key).await {
+            Ok(Some(doc)) => doc.value,
+            Ok(None) => return Ok(broken("is missing")),
+            Err(HubError::Invalid(_)) => return Ok(broken("is invalid")),
+            Err(error) => return Err(error.into()),
+        };
+        let text = value["text"].as_str().unwrap_or_default();
+        if !crate::schema::accepts("doc.bridge.turn-message.v1", &value)
+            || value["end"] != event.env.id
+            || value["turn"] != event.body["id"]
+            || value["part"] != part
+            || text.len() > PART_BYTES
+        {
+            return Ok(broken("is invalid"));
+        }
+        whole.push_str(text);
+    }
+    Ok(Shared::Whole(whole))
+}
+
+/// Read a worker's report, or the message that ended its turn, from the shared
+/// hub: the complete one where the end names it, else the recorded summary.
 pub async fn turn_message(hub: &dyn Hub, place: u64) -> Result<Done> {
     let event = hub
         .read_at(&Place::new(EVENTS, place))
@@ -77,7 +133,19 @@ pub async fn turn_message(hub: &dyn Hub, place: u64) -> Result<Done> {
             if event.body["seat"]["kind"] == "worker"
                 && matches!(event.body["phase"].as_str(), Some("ended" | "failed")) =>
         {
-            crate::redact::turn_summary(&event.body)
+            let summary = crate::redact::turn_summary(&event.body);
+            match shared_message(hub, &event).await? {
+                Shared::Unnamed => summary,
+                Shared::Whole(text) => Some(text),
+                Shared::Broken(why) => {
+                    let summary = summary.with_context(|| {
+                        format!("EVT {place}: {why}, and the turn record has no summary")
+                    })?;
+                    Some(format!(
+                        "{summary}\n… ({why}; this is the summary in the turn record)"
+                    ))
+                }
+            }
         }
         _ => None,
     }

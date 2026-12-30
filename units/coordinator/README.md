@@ -2076,8 +2076,16 @@ it writes nothing. A task is its issue: the PR is shown apart from it.
 Worker-stop decisions include a bounded quotation of the worker's message.
 To read the retained message, run `hgl-ai coordinator turn-message EVT`, using the
 trigger number shown by `why`. It reads the complete blocked report or the
-closing summary kept in the turn record. Both come from the shared hub,
-including for turns on another host. The trigger event must still be retained.
+message that ended the turn. Both come from the shared hub, including for turns
+on another host. The trigger event must still be retained.
+
+Where the turn's end names the parts of its complete message
+(`doc.bridge.turn-message.<end>.<part>`), the command checks each part and joins
+them. If one is missing or invalid, it shows the summary in the turn record and
+a last line that names the part. An older end, or one whose message could not be
+stored, has the summary alone. A last line marks a summary that was cut. For an
+end that does not say whether it was, the command judges by the length. If the
+hub cannot be reached or refuses the read, the command fails.
 
 For each Ready build with a recorded placement, `why` also shows its ID,
 current host and reason. It reads these together from the builder's record
