@@ -890,11 +890,19 @@ mod tests {
     }
 
     /// The published end has the refused Ready whole, though `error` is cut, at the head
-    /// that its reader checks it against. A plain crash states none.
+    /// that its reader checks it against, also where a message of the turn is not sent.
+    /// A plain crash states none.
     #[tokio::test(start_paused = true)]
     async fn the_end_of_a_turn_states_its_refused_ready_whole() {
         let reason = format!("Ready refused: {}", "é".repeat(4000));
-        for (writes, head, refused) in [(true, H2, true), (false, H1, true), (true, H2, false)] {
+        for (writes, refused, lost) in [
+            (true, true, false),
+            (true, true, true),
+            (false, true, false),
+            (true, false, false),
+            (true, false, true),
+        ] {
+            let head = if writes { H2 } else { H1 };
             let (p, handler) = begun("impl", None).await;
             let session = if writes { "new" } else { "none" };
             let good = line(&says(writes, Some(H1), session));
@@ -902,17 +910,24 @@ mod tests {
             assert!(reply["accepted"].is_object(), "{reply}");
             let mut result = json!({"outcome":"failed","messages":[],
                 "failure":{"turn_id":T2,"why":reason,"ending":{"kind":"crashed","why":"why"}}});
+            // Roles states a pushed round end for a kept Ready too, with no commit.
+            let commits = if writes { json!([H2]) } else { json!([]) };
+            result["round_end"] =
+                json!({"head":head,"branch":"task","pushed":true,"commits":commits});
             if writes {
                 result["run"] = json!({"session":"new","result_ok":true});
-                result["round_end"] =
-                    json!({"head":H2,"branch":"task","pushed":true,"commits":[H2]});
+            }
+            if lost {
+                result["messages"] = json!([{"kind":"evt.roles.done","body":{"text":"Finished."}}]);
+                p.hub.cut("evt.roles.done", 0);
             }
             let stated = json!({"head":head,"reason":reason});
             if refused {
                 result["failure"]["ready_refused"] = stated.clone();
             }
             let job = job(&handler).await;
-            let (out, _) = role_service::take(&job, &handler, &result).await.unwrap();
+            let out = role_service::finish_result(&job, &handler, result).await;
+            let out = out.unwrap();
             let done = work::finish(&handler.bus, &handler.doc, T2, &out, false).await;
             assert!(done.unwrap());
             let halves = turns(&p);
@@ -920,10 +935,16 @@ mod tests {
             let end = &halves[1].body;
             assert_eq!(end["phase"], "failed");
             assert_eq!(end["role"], "implementor");
-            assert_eq!(end["error"].as_str().unwrap().chars().count(), 512);
+            assert_eq!(end["can_write"], writes);
+            // The crash of a lost message has no reason of its own.
+            let error = end
+                .get("error")
+                .map(|e| e.as_str().unwrap().chars().count());
+            assert_eq!(error, (!lost).then_some(512));
             assert_eq!(end.get("ready_refused"), refused.then_some(&stated));
-            let at = end.get("end_head").unwrap_or(&end["start_head"]);
-            assert_eq!(at, head, "{end}");
+            let at = if writes { "end_head" } else { "start_head" };
+            assert_eq!(end[at], head, "{end}");
+            assert_eq!(end.get("end_head").is_some(), writes, "{end}");
         }
     }
 
