@@ -7874,13 +7874,47 @@ async fn default_rules_keep_review_and_landing_waits_with_independent_times() {
     apply(&p, &c, receipt, 6).await;
     let task = get(&c, key).await;
     assert_eq!(task["state"]["for"], "queue");
-    assert_eq!(task["waits"], queue);
+    assert_eq!(task["waits"]["on"], queue["on"]);
+    assert_eq!(task["waits"]["since"], task["state"]["since"]);
+    assert_ne!(task["waits"]["since"], queue["since"]);
     assert_eq!(task["open_waits"], json!([queue]));
 
     let mut removed = labelled(&[]);
     removed["body"]["number"] = json!(17);
     apply(&p, &c, removed, 7).await;
     assert_eq!(get(&c, key).await["labels"], json!([]));
+}
+
+#[tokio::test]
+async fn a_task_keeps_each_gate_platform_wait_at_its_own_start() {
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let p = Projector::default();
+    let mut gate = example("evt.builder.not_run.v1", "no-builder");
+    let mut pr = example("evt.forge.pr.v1", "opened");
+    pr["env"]["about"] = gate["env"]["about"].clone();
+    pr["env"]["about"]["issue"] = json!(17);
+    apply(&p, &c, pr, 1).await;
+    gate["body"]["base_sha"] = json!("b".repeat(40));
+    apply(&p, &c, gate.clone(), 2).await;
+    let key = "task.hgl-ai.17";
+    let first = get(&c, key).await;
+    let linux = first["open_waits"][0].clone();
+    assert_eq!(linux["on"], "build");
+    clock.advance(chrono::Duration::minutes(1));
+    gate["body"]["id"] = json!("20261218-172959-aaaaaa");
+    gate["body"]["platform"] = json!("macos");
+    gate["body"]["reason"] = json!("no macOS builder");
+    apply(&p, &c, gate, 3).await;
+    let task = get(&c, key).await;
+    let macos = task["open_waits"][1].clone();
+    assert_eq!(macos["detail"], "no macOS builder");
+    assert_ne!(macos["since"], linux["since"]);
+    assert_eq!(task["open_waits"], json!([linux, macos]));
+    assert_eq!(task["waits"], first["waits"]);
 }
 
 #[tokio::test]

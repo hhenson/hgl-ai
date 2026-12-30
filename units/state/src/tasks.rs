@@ -304,6 +304,8 @@ pub(super) struct Work {
     workers: BTreeMap<String, Value>,
     #[serde(with = "saved::pairs")]
     waiting: BTreeMap<Wait, OpenWait>,
+    reviews: BTreeMap<String, OpenWait>,
+    gates: Vec<OpenWait>,
     // The wait that each report of work that was not run began, by the
     // report's EVT place. The coordinator's decision names that place.
     not_run: BTreeMap<u64, Wait>,
@@ -352,6 +354,7 @@ impl Work {
         self.done = true;
         self.landing = None;
         self.waiting.clear();
+        self.reviews.clear();
         remove(&mut self.row, &["slot", "queue"]);
         self.end("all");
     }
@@ -884,6 +887,28 @@ impl Work {
         let id = text(&b["id"]).to_string();
         let current = current && self.matches_head(t, table, e.head());
         let state = turn_state(b);
+        if current && state == "REVIEWING" && b["phase"] == "started" {
+            let reviewer = note_address(&b["seat"]);
+            let wait = self
+                .waiting
+                .iter()
+                .filter(|(key, wait)| {
+                    wait.on == "review"
+                        && match key {
+                            Wait::Ready => true,
+                            Wait::Bound(to) => to == &reviewer,
+                            Wait::Note(note, to) => {
+                                to == &reviewer && e.admitted.iter().any(|n| n["id"] == *note)
+                            }
+                            _ => false,
+                        }
+                })
+                .map(|(_, wait)| wait)
+                .min_by(|a, b| a.since.cmp(&b.since));
+            if let Some(wait) = wait {
+                self.reviews.entry(reviewer).or_insert_with(|| wait.clone());
+            }
+        }
         let mut kept = Vec::new();
         if b["phase"] == "started" && state.is_empty() {
             let bound = Wait::Bound(note_address(&b["seat"]));
@@ -1262,6 +1287,9 @@ impl Work {
                     "signoff"
                 };
                 let reviewer = note_address(&b["reviewer"]);
+                if kind == "review" {
+                    self.reviews.remove(&reviewer);
+                }
                 self.waiting.retain(|key, wait| {
                     if kind == "review"
                         && b["verdict"] == "clean"
@@ -1541,6 +1569,7 @@ impl Work {
                 wait["detail"] = json!(HELD_ASSIGN);
             }
             open.push(wait.clone());
+            wait["since"] = state["since"].clone();
             legacy = Some(wait);
         }
         if !self.done {
@@ -1555,9 +1584,19 @@ impl Work {
             );
             open.extend(
                 self.open_waits()
-                    .filter(|&(key, _)| primary.is_none_or(|(first, _)| first != key))
+                    .filter(|&(key, _)| {
+                        *key != Wait::Gate && primary.is_none_or(|(first, _)| first != key)
+                    })
                     .map(|(_, wait)| wait.value()),
             );
+            let primary_gate = primary.is_some_and(|(key, _)| *key == Wait::Gate);
+            open.extend(
+                self.gates
+                    .iter()
+                    .skip(usize::from(primary_gate))
+                    .map(OpenWait::value),
+            );
+            open.extend(self.reviews.values().map(OpenWait::value));
         }
         if let Some(wait) = legacy {
             self.row["waits"] = wait;
@@ -1585,23 +1624,33 @@ impl Work {
         // The PR fold already handles replacement, held bases and fresh
         // attempts with new IDs. Follow its active platform even on the
         // same PR and head, independently of non-gate work waits.
+        let gates: Vec<_> = current
+            .into_iter()
+            .flat_map(|pr| table.gate_waits(&t.repo, pr["number"].as_u64().unwrap_or_default()))
+            .map(|item| {
+                OpenWait::new(
+                    text(&item["work"]),
+                    text(&item["reason"]),
+                    text(&item["opened"]),
+                )
+            })
+            .collect();
+        let gates_changed = self.gates != gates;
+        self.gates = gates;
         let previous = self.waiting.remove(&Wait::Gate);
         if let Some(pr) = current
-            && let Some(item) = rows(&pr["waits"]["platforms"]).first()
+            && !rows(&pr["waits"]["platforms"]).is_empty()
+            && let Some(wait) = self.gates.first()
         {
-            self.wait(
-                Wait::Gate,
-                text(&item["work"]),
-                text(&item["reason"]),
-                text(&pr["waits"]["since"]),
-            );
+            self.waiting.insert(Wait::Gate, wait.clone());
         }
         let pr = current.map(|doc| pick(doc, &["number", "head"]));
         if self.row.get("pr") == pr.as_ref() {
-            return retired || previous.as_ref() != self.waiting.get(&Wait::Gate);
+            return retired || gates_changed || previous.as_ref() != self.waiting.get(&Wait::Gate);
         }
         if self.row["pr"].is_object() {
             self.landing = None;
+            self.reviews.clear();
             self.waiting.retain(|key, wait| {
                 !matches!(
                     key,
@@ -1981,6 +2030,24 @@ mod tests {
             ..Default::default()
         };
         work.wait(Wait::Ready, "review", "", review_since);
+        let mut start: Value = serde_json::from_str(include_str!(
+            "../../../contracts/bridge/evt.bridge.turn.v2.examples/ok/started.json"
+        ))
+        .unwrap();
+        start["body"]["role"] = json!("reviewer");
+        start["body"]["seat"]["role"] = json!("review");
+        let seat = start["body"]["seat"].clone();
+        let msg =
+            Message::decode(&serde_json::to_vec(&start).unwrap(), Place::new("EVT", 1)).unwrap();
+        let event = Event::new(&msg, landing_since.into());
+        let task = Task {
+            repo: "demo".into(),
+            issue: 12,
+        };
+        let fleet = Fleet::default();
+        let table = Table::default();
+        work.turn(&task, &event, true, &fleet, &table);
+        assert!(!work.waiting.contains_key(&Wait::Ready));
         assert_eq!(work.state().0, "LANDING");
         work.publish_waits(false);
         assert!(work.row.get("waits").is_none());
@@ -1990,6 +2057,26 @@ mod tests {
                 {"on":"landing","since":landing_since},
                 {"on":"review","since":review_since}
             ])
+        );
+
+        let mut receipt: Value = serde_json::from_str(include_str!(
+            "../../../contracts/roles/evt.roles.receipt.v2.examples/ok/v3-review-final-of-x.json"
+        ))
+        .unwrap();
+        receipt["body"]["reviewer"] = seat;
+        let msg =
+            Message::decode(&serde_json::to_vec(&receipt).unwrap(), Place::new("EVT", 2)).unwrap();
+        work.read(
+            &task,
+            &Event::new(&msg, landing_since.into()),
+            &fleet,
+            true,
+            &table,
+        );
+        work.publish_waits(false);
+        assert_eq!(
+            work.row["open_waits"],
+            json!([{"on":"landing","since":landing_since}])
         );
 
         work.finish();
