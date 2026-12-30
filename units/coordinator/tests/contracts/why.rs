@@ -1,6 +1,6 @@
 //! `coordinator why` on the kit's hub in memory: the contract's examples as
 //! the hub would hold them, and what a read may not do.
-use super::*;
+use super::{faulty_read_hub::FaultyReadHub, *};
 use hgl_ai_coordinator::why;
 use hgl_ai_kit::{HubError, command};
 
@@ -169,6 +169,165 @@ fn why_shows_paragraphs_and_turn_message_reads_a_remote_turn_record() {
     assert_eq!(code, 0, "{err}");
     let value: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(value["message"], words);
+}
+
+/// The end of a turn on another host, under an id of its own.
+fn remote_end(id: &str) -> Value {
+    let mut end = example("bridge/evt.bridge.turn.v3.examples/ok/ended-with-shared-message.json");
+    end["env"]["id"] = json!(id);
+    end["env"]["sender"] = json!("bridge.host-b");
+    end["body"]["id"] = json!("20261219T083000Z-host-b-impl-demo-12-1-2");
+    end["body"]["host"] = json!("host-b");
+    end
+}
+
+impl Rig {
+    /// One part of an end's message, as the bridge of the other host stores it.
+    fn part(&self, end: &Value, part: usize, text: &str, change: impl FnOnce(&mut Value)) {
+        let id = end["env"]["id"].as_str().unwrap();
+        let mut value = json!({"end":id,"turn":end["body"]["id"],"part":part,"text":text});
+        change(&mut value);
+        let key = format!("doc.bridge.turn-message.{id}.{part}");
+        self.doc("bridge.host-b", &key, value);
+    }
+
+    fn turn_message(&self, end: &Value) -> (i32, String, String) {
+        let bytes = serde_json::to_vec(end).unwrap();
+        let place = self.player.hub.inject("evt.bridge.turn", bytes);
+        self.ask(&["turn-message", &place.seq.to_string(), "--json"])
+    }
+
+    fn message(&self, end: &Value) -> String {
+        let (code, out, err) = self.turn_message(end);
+        assert_eq!(code, 0, "{err}");
+        let value: Value = serde_json::from_str(&out).unwrap();
+        value["message"].as_str().unwrap().to_owned()
+    }
+}
+
+#[test]
+fn turn_message_reads_a_long_message_of_another_host_whole() {
+    let rig = Rig::new();
+    let mut text = String::from("First paragraph.\n\n");
+    for n in 0..5000 {
+        text.push_str(&format!("Line {n} of the répört.\n"));
+    }
+    text.push_str("\nLast paragraph.\n");
+    let mut parts = Vec::new();
+    let mut rest = text.as_str();
+    while !rest.is_empty() {
+        let mut end = rest.len().min(65_536);
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (part, after) = rest.split_at(end);
+        parts.push(part);
+        rest = after;
+    }
+    assert!(parts.len() > 1);
+
+    let mut end = remote_end("long-end");
+    end["body"]["summary"] = json!(hgl_ai_kit::redact::single_line(&text, 8192));
+    end["body"]["summary_truncated"] = json!(true);
+    end["body"]["last_message_parts"] = json!(parts.len());
+    for (n, part) in parts.iter().enumerate() {
+        rig.part(&end, n, part, |_| ());
+    }
+    assert!(rig.message(&end) == text, "the message is not whole");
+
+    // An end that names no parts has its summary alone, whatever is stored.
+    end["body"]
+        .as_object_mut()
+        .unwrap()
+        .remove("last_message_parts");
+    let shown = rig.message(&end);
+    assert!(shown.starts_with("First paragraph.\n\nLine 0 "));
+    assert!(shown.ends_with("\n… (cut in the turn record)"));
+    assert!(!shown.contains("Last paragraph."));
+}
+
+#[test]
+fn turn_message_marks_a_missing_or_invalid_part_and_shows_the_summary() {
+    let rig = Rig::new();
+    let mark = |what: &str| {
+        format!(
+            "Worked through both cases.\n… (part 2 of 2 of the complete message {what}; \
+             this is the summary in the turn record)"
+        )
+    };
+    let end = remote_end("missing-part");
+    rig.part(&end, 0, "Worked through ", |_| ());
+    assert_eq!(rig.message(&end), mark("is missing"));
+
+    // Of fewer characters than the bound, and of more bytes.
+    let long = "é".repeat(40_000);
+    let bad = [
+        ("another-end", "end", json!("missing-part")),
+        (
+            "another-turn",
+            "turn",
+            json!("20261219T083000Z-host-b-impl-demo-12-1-3"),
+        ),
+        ("another-part", "part", json!(0)),
+        ("empty-text", "text", json!("")),
+        ("long-text", "text", json!(long)),
+    ];
+    for (id, field, value) in bad {
+        let end = remote_end(id);
+        rig.part(&end, 0, "Worked through ", |_| ());
+        rig.part(&end, 1, "both cases.\n", |part| part[field] = value);
+        assert_eq!(rig.message(&end), mark("is invalid"), "{id}");
+    }
+
+    let mut end = remote_end("no-summary");
+    end["body"].as_object_mut().unwrap().remove("summary");
+    let (code, _, err) = rig.turn_message(&end);
+    assert_ne!(code, 0);
+    assert!(err.contains("part 1 of 2"), "{err}");
+    assert!(err.contains("has no summary"), "{err}");
+}
+
+/// The kit has one kind of error for a value that is no JSON and for a request
+/// that the hub failed.
+#[test]
+fn turn_message_does_not_take_a_failed_read_for_an_invalid_part() {
+    let rig = Rig::new();
+    let end = remote_end("faulty-end");
+    rig.part(&end, 0, "Worked through ", |_| ());
+    let bytes = serde_json::to_vec(&end).unwrap();
+    let place = rig.player.hub.inject("evt.bridge.turn", bytes);
+    let key = "doc.bridge.turn-message.faulty-end.1";
+    let read = |error: HubError| {
+        let hub = FaultyReadHub {
+            inner: rig.cmd.hub.clone(),
+            list_error: None,
+            extra_keys: Vec::new(),
+            faults: [(key.to_owned(), error)].into(),
+        };
+        let read = why::turn_message(&hub, place.seq);
+        rig.cmd.runtime.block_on(read)
+    };
+    let stored = format!("{key} at 7 is not JSON: expected value at line 1 column 1");
+    let shown = read(HubError::Invalid(stored)).unwrap().text;
+    assert!(
+        shown.contains("part 2 of 2 of the complete message is invalid"),
+        "{shown}"
+    );
+    for failed in [
+        HubError::Invalid(format!("reading {key}: insufficient resources")),
+        HubError::Invalid("opening bucket doc_bridge: stream not found".into()),
+        HubError::Denied {
+            subject: key.into(),
+            who: "coordinator".into(),
+        },
+        HubError::Unreachable {
+            url: "nats://hub:4222".into(),
+            reason: "no answer".into(),
+        },
+    ] {
+        let error = read(failed.clone()).unwrap_err();
+        assert_eq!(error.downcast_ref::<HubError>(), Some(&failed));
+    }
 }
 
 #[test]
