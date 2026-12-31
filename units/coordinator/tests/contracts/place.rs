@@ -930,7 +930,8 @@ async fn a_move_is_told_after_its_row_is_gone() {
 
 #[tokio::test]
 async fn a_list_with_a_fault_leaves_its_role_where_it_is() {
-    let faults: [(fn(&mut Value), &str); 3] = [
+    type Edit = fn(&mut Value);
+    let faults: [(Edit, &str); 3] = [
         (
             |r| r["seat"][0]["account"] = json!("gone"),
             "no such account",
