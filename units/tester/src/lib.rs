@@ -72,6 +72,7 @@ crate::integration_items! {
 pub mod lane;
 mod plan;
 mod reason;
+mod report_text;
 pub mod service;
 
 include!("../../../ci/v3-unit.rs");

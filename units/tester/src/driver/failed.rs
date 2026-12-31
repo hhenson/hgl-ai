@@ -105,19 +105,15 @@ fn show(
         .iter()
         .flat_map(|c| c.reasons.iter().chain(&c.last).cloned())
         .collect();
-    let Ok(masked) = crate::log::redacted_lines(text, &wanted, None) else {
+    let width = limits.failed_line_bytes as usize;
+    let Ok(shown) = reason::show(text, &wanted, None, width) else {
         return;
     };
-    let width = limits.failed_line_bytes as usize;
-    let mut masked = masked.as_slice();
-    let mut next = |count: usize| {
-        let (these, others) = masked.split_at(count);
-        masked = others;
-        reason::render(these, report, width)
-    };
+    let mut shown = shown.into_iter();
     for (test, choice) in tests.into_iter().zip(choices) {
         let first = reason::plain(test.message.lines().next().unwrap_or_default());
         let first = crate::redact::cut(first, width);
+        let mut next = |count: usize| shown.by_ref().take(count).flatten().collect();
         let (reasons, last) = (next(choice.reasons.len()), next(choice.last.len()));
         let command = reason::command(run, file, test.start..test.end);
         test.message = choice.message(first, reasons, last, &command);

@@ -1,15 +1,18 @@
 //! Which lines of a failed test's output say why it failed (hgl-ai#7234). It chooses byte
-//! ranges in one pass that keeps no more lines than can be shown. The caller masks those
-//! ranges in their log, and [`render`] lays out what is left.
-use std::collections::VecDeque;
+//! ranges in one pass that keeps no more lines than can be shown. [`show`] masks those ranges
+//! in their log and lays out what is left.
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Read};
 use std::ops::Range;
 use std::sync::LazyLock;
 
+use hgl_ai_kit::failure_log::CheckoutPaths;
 use regex::Regex;
 
 use crate::config::Failed;
 use crate::parse::{self, CARGO_ECHO, HGL_PROGRESS};
+use crate::redact::cut;
+use crate::report_text::{self, Said, Scanner};
 
 /// The most lines of one block, its first included.
 const BLOCK: usize = 8;
@@ -17,7 +20,7 @@ const BLOCK: usize = 8;
 const FIRST: usize = 2;
 /// The most that one test shows, and one range of a log reply.
 const MAX: u64 = crate::log::MAX;
-/// What is read of a line to tell what it is. In a report also the ends of its texts count.
+/// What is read of a line to tell what it is. Of a report all counts, as markup can end there.
 const READ: u64 = 64 << 10;
 const READ_REPORT: u64 = crate::log::MAX_REDACTION_LINE;
 const LAST: &str = "[the last lines]";
@@ -52,27 +55,6 @@ static START: LazyLock<Regex> = LazyLock::new(|| {
 static ERROR: LazyLock<Regex> = LazyLock::new(|| regex(r"^error(?:\[[^\]]+\])?: (?P<msg>.+)$"));
 static ASSERTION: LazyLock<Regex> = LazyLock::new(|| regex(r"^assertion (?:failed|`)"));
 static PYTHON: LazyLock<Regex> = LazyLock::new(|| regex(r"^[\w.]*(?:Error|Exception)(?:: .*)?$"));
-/// The elements of JUnit and Catch2 reports. Another tag is text, as in a `CDATA` section.
-const NAMES: &str = "testsuites?|testcase|failure|error|skipped|system-out|system-err|\
-    properties|property|Catch2TestRun|TestCase|Section|Expression|Original|Expanded|Info|\
-    Warning|Failure|Exception|FatalErrorCondition|OverallResults?|OverallResultsCases";
-const ATTRIBUTES: &str = r#"(?:[^<>"']|"[^"]*"|'[^']*')*"#;
-/// The start tag of a failure. Without its `>` it goes on in the next line.
-static ELEMENT: LazyLock<Regex> = LazyLock::new(|| {
-    regex(&format!(
-        r#"<(?:(?i:failure|error)|(?P<whole>Expression success="false")|Exception|FatalErrorCondition)(?:(?:[\s/]{ATTRIBUTES})?(?P<end>>)|\s)"#
-    ))
-});
-static MESSAGE: LazyLock<Regex> =
-    LazyLock::new(|| regex(r#"\smessage=(?:"(?P<a>[^"]*)|'(?P<b>[^']*))"#));
-/// What is before and after the text of a report's line.
-static BEFORE: LazyLock<Regex> = LazyLock::new(|| {
-    regex(&format!(
-        r"^(?:\s*<(?:!\[CDATA\[|\?xml{ATTRIBUTES}>|/?(?:{NAMES})(?:[\s/]{ATTRIBUTES})?>))+"
-    ))
-});
-static AFTER: LazyLock<Regex> = LazyLock::new(|| regex(&format!(r"\]\]>|</(?:{NAMES})\s*>")));
-static FAILURE_END: LazyLock<Regex> = LazyLock::new(|| regex(r"</(?i:failure|error)\s*>"));
 /// What stands between two tracebacks, where the later one has the reason.
 static CHAINED: LazyLock<Regex> = LazyLock::new(|| {
     regex("^(?:During handling of the above exception|The above exception was the direct cause)")
@@ -189,6 +171,8 @@ struct Line {
     at: usize,
     /// With its line break, or the text that it has in a report.
     range: Range<u64>,
+    /// Whether it has the entities of XML.
+    xml: bool,
     start: Option<Start>,
 }
 
@@ -289,8 +273,9 @@ impl Part {
         // A part ends before the line break of its last line, which one more byte shows.
         let length = part.end.saturating_sub(part.start).saturating_add(1);
         let mut input = input.take(length);
-        // Whether a failure has begun whose text is still to come.
-        let mut begun = false;
+        let mut scanner = Scanner::default();
+        // The start tag of a failure, until it is known whether to show it.
+        let mut tag: Vec<Line> = Vec::new();
         let (mut at, mut raw) = (part.start, Vec::new());
         let read = if report { READ_REPORT } else { READ };
         while at < part.end {
@@ -299,10 +284,13 @@ impl Part {
             };
             raw.truncate((part.end - at).min(raw.len() as u64) as usize);
             let end = if ended { next } else { next.min(part.end) };
-            let raw = raw.strip_suffix(b"\n").unwrap_or(&raw);
+            let whole = ended || next - at <= raw.len() as u64;
+            let length = raw.len() - usize::from(raw.ends_with(b"\n"));
+            let raw = &mut raw[..length];
             let line = Line {
                 at: out.lines,
                 range: at..end,
+                xml: false,
                 start: None,
             };
             out.lines += 1;
@@ -312,26 +300,36 @@ impl Part {
                 out.blank(line);
                 continue;
             }
-            let Some(xml) = report.then(|| std::str::from_utf8(raw).ok()).flatten() else {
+            if !report {
                 out.take(&text, line, false);
                 continue;
-            };
-            let said = Said::of(xml);
-            for (span, first) in said.texts {
-                let end = match span.end == xml.len() {
+            }
+            let text = crate::log::utf8(raw);
+            let of = |span: Range<usize>, xml| Line {
+                range: from + span.start as u64..match span.end == text.len() {
                     true => end,
                     false => from + span.end as u64,
-                };
-                let line = Line {
-                    range: from + span.start as u64..end,
-                    ..line
-                };
-                let text = parse::xml::unescape(&xml[span]);
-                out.take(&text, line, first || std::mem::take(&mut begun));
-            }
-            begun |= said.begins;
-            if FAILURE_END.is_match(xml) {
-                (out.open, begun) = (None, false);
+                },
+                xml,
+                ..line
+            };
+            let reason = |t: &str| Start::of(t).is_some();
+            scanner.line(text, reason, |said| match said {
+                Said::Text { span, xml, first } => {
+                    let t = report_text::head(&text[span.clone()], xml);
+                    out.take(&t, of(span, xml), first);
+                }
+                Said::Piece(span) if tag.len() < BLOCK => tag.push(of(span, true)),
+                Said::Piece(_) => {}
+                Said::Tag(shown) => {
+                    for (n, piece) in tag.drain(..).enumerate().filter(|_| shown) {
+                        out.take("", piece, n == 0);
+                    }
+                }
+                Said::End => out.open = None,
+            });
+            if !whole {
+                scanner.lost();
             }
         }
         Ok(out)
@@ -418,63 +416,6 @@ impl Part {
     }
 }
 
-/// What a line of a report says, without its tags.
-struct Said {
-    /// Each text, and whether a failure begins with it.
-    texts: Vec<(Range<usize>, bool)>,
-    /// A failure begins, and says nothing in this line.
-    begins: bool,
-}
-
-impl Said {
-    fn of(line: &str) -> Self {
-        let text = |from: usize| {
-            let from = from + BEFORE.find(&line[from..]).map_or(0, |m| m.end());
-            let end = AFTER
-                .find(&line[from..])
-                .map_or(line.len(), |m| from + m.start());
-            (!line[from..end].trim().is_empty()).then_some(from..end)
-        };
-        let Some(element) = ELEMENT.captures(line) else {
-            let texts = text(0).into_iter().map(|t| (t, false)).collect();
-            return Self {
-                texts,
-                begins: false,
-            };
-        };
-        let tag = element.get(0).expect("the whole match").range();
-        let closed = element.name("end").is_some();
-        let empty = line[..tag.end].ends_with("/>");
-        let attributes = if closed { tag.end } else { line.len() };
-        let message = MESSAGE
-            .captures(&line[tag.start..attributes])
-            .and_then(|c| c.name("a").or(c.name("b")))
-            .map(|m| tag.start + m.start()..tag.start + m.end())
-            .filter(|m| !line[m.clone()].trim().is_empty());
-        let body = (closed && !empty).then(|| text(tag.end)).flatten();
-        // A body that has the reason itself needs no message above it.
-        let alone = |body: &Range<usize>| {
-            let said = parse::xml::unescape(&line[body.clone()]);
-            Start::of(&said).is_some()
-                || message.as_ref().is_none_or(|m| {
-                    let message = parse::xml::unescape(&line[m.clone()]);
-                    said.trim_start().starts_with(message.trim())
-                })
-        };
-        let texts = match (&message, body) {
-            (_, Some(body)) if alone(&body) => vec![(body, true)],
-            (Some(message), body) => std::iter::once((message.clone(), true))
-                .chain(body.map(|b| (b, false)))
-                .collect(),
-            // A check of Catch2 has its place in its attributes.
-            _ if empty || element.name("whole").is_some() => vec![(tag, true)],
-            _ => Vec::new(),
-        };
-        let begins = texts.is_empty();
-        Self { texts, begins }
-    }
-}
-
 /// Read the line at `at`: its first `most` bytes into `raw`. Where the next one starts, and
 /// whether a line break is before it.
 fn read_line(
@@ -497,49 +438,114 @@ fn read_line(
     Ok((end > at).then_some((end, ended)))
 }
 
-/// A range to mask, and the most masked bytes to keep of each of its lines.
-#[derive(Clone, Debug)]
-pub(crate) struct Wanted {
-    pub range: Range<u64>,
-    pub line: usize,
+/// What to show of a log, by its ranges there.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Wanted {
+    Lines {
+        range: Range<u64>,
+        xml: bool,
+    },
+    /// The sides of a comparison that is too long to show, and whether each is XML.
+    Pair([(Range<u64>, bool); 2]),
 }
 
-/// Join lines that follow each other, up to what one log reply has. A longer line is alone,
-/// and so is each side of a comparison that is too long to show: it is kept whole.
+/// Join lines that follow each other, up to what one log reply has. A longer line is alone.
 fn join<'a>(lines: impl IntoIterator<Item = &'a Line>, limits: &Failed) -> Vec<Wanted> {
-    let lines: Vec<_> = lines.into_iter().collect();
-    let width = limits.failed_line_bytes as usize;
-    let long = |l: &Line| l.range.end - l.range.start > width as u64;
-    let pair = |i: usize| {
-        lines.get(i).zip(lines.get(i + 1)).is_some_and(|(l, r)| {
-            (l.start, r.start) == (Some(Start::Left), Some(Start::Right))
-                && r.at == l.at + 1
-                && (long(l) || long(r))
-        })
-    };
+    let long = |l: &Line| l.range.end - l.range.start > limits.failed_line_bytes.into();
+    let mut lines = lines.into_iter().peekable();
     let mut out: Vec<Wanted> = Vec::new();
-    for (i, Line { range, .. }) in lines.iter().enumerate() {
-        if pair(i) || i > 0 && pair(i - 1) {
-            out.push(Wanted {
-                range: range.clone(),
-                line: usize::MAX,
-            });
+    while let Some(line) = lines.next() {
+        let right = lines.next_if(|r| {
+            (line.start, r.start) == (Some(Start::Left), Some(Start::Right))
+                && r.at == line.at + 1
+                && (long(line) || long(r))
+        });
+        if let Some(right) = right {
+            out.push(Wanted::Pair(
+                [line, right].map(|l| (l.range.clone(), l.xml)),
+            ));
             continue;
         }
+        let next = &line.range;
         match out.last_mut() {
-            Some(Wanted { range: r, line })
-                if *line != usize::MAX && r.end == range.start && range.end - r.start <= MAX =>
+            Some(Wanted::Lines { range, xml })
+                if *xml == line.xml && range.end == next.start && next.end - range.start <= MAX =>
             {
-                r.end = range.end;
+                range.end = next.end;
             }
-            // Colours and entities take more bytes than they show.
-            _ => out.push(Wanted {
-                range: range.clone(),
-                line: width * 4,
+            _ => out.push(Wanted::Lines {
+                range: next.clone(),
+                xml: line.xml,
             }),
         }
     }
     out
+}
+
+/// The masked lines of each of `wanted`, none longer than `width` bytes. What is the same is
+/// read once, and of the long comparisons only one is held at a time.
+pub(crate) fn show(
+    input: impl Read,
+    wanted: &[Wanted],
+    checkout: Option<&CheckoutPaths<'_>>,
+    width: usize,
+) -> io::Result<Vec<Vec<String>>> {
+    let mut known = HashMap::new();
+    let places: Vec<usize> = wanted
+        .iter()
+        .map(|w| {
+            let next = known.len();
+            *known.entry(w).or_insert(next)
+        })
+        .collect();
+    let mut parts = Vec::new();
+    for (wanted, &place) in &known {
+        match wanted {
+            // Colours and entities take more bytes than they show.
+            Wanted::Lines { range, xml } => parts.push((range.clone(), width * 4, place, *xml)),
+            Wanted::Pair(sides) => {
+                for (range, xml) in sides {
+                    parts.push((range.clone(), usize::MAX, place, *xml));
+                }
+            }
+        }
+    }
+    parts.sort_by_key(|(range, _, place, _)| (range.start, range.end, *place));
+    let ranges: Vec<_> = parts.iter().map(|p| (p.0.clone(), p.1)).collect();
+    let mut shown = vec![Vec::new(); known.len()];
+    let mut lefts: HashMap<usize, String> = HashMap::new();
+    crate::log::redacted_lines(input, &ranges, checkout, |n, masked| {
+        let (_, most, place, xml) = parts[n];
+        let masked = String::from_utf8_lossy(&masked);
+        if most != usize::MAX {
+            let lines = masked.lines().map(|l| short(laid_out(l, xml), width));
+            shown[place].extend(lines);
+            return;
+        }
+        let side = laid_out(&masked, xml);
+        let Some(left) = lefts.remove(&place) else {
+            lefts.insert(place, side);
+            return;
+        };
+        let (left, right) = difference(&left, &side, width).unwrap_or((left, side));
+        shown[place].extend([left, right].map(|l| short(l, width)));
+    })?;
+    Ok(places.into_iter().map(|p| shown[p].clone()).collect())
+}
+
+/// The start of a line, without the memory of its rest.
+fn short(line: String, width: usize) -> String {
+    let mut line = cut(line, width);
+    line.shrink_to_fit();
+    line
+}
+
+fn laid_out(line: &str, xml: bool) -> String {
+    match xml {
+        // An attribute has its line breaks as entities.
+        true => plain(&parse::xml::unescape(line).replace(['\r', '\n'], " ")),
+        false => plain(line),
+    }
 }
 
 /// How many lines each block shows.
@@ -759,32 +765,6 @@ pub(crate) fn shorten(message: &str) -> Option<String> {
 /// A message without all but its first line. None if it has no other.
 pub(crate) fn first_line(message: &str) -> Option<String> {
     message.split_once('\n').map(|(first, _)| first.to_owned())
-}
-
-/// Lay out the masked bytes of ranges: plain lines, each at most `width` bytes. `report`
-/// says that they are from an XML report.
-pub(crate) fn render(masked: &[Vec<u8>], report: bool, width: usize) -> Vec<String> {
-    let line = |line: &str| match report {
-        // An attribute has its line breaks as entities.
-        true => plain(&parse::xml::unescape(line).replace(['\r', '\n'], " ")),
-        false => plain(line),
-    };
-    let mut lines: Vec<String> = masked
-        .iter()
-        .flat_map(|part| {
-            let part = String::from_utf8_lossy(part);
-            part.lines().map(line).collect::<Vec<_>>()
-        })
-        .collect();
-    for i in 1..lines.len() {
-        if let Some((left, right)) = difference(&lines[i - 1], &lines[i], width) {
-            (lines[i - 1], lines[i]) = (left, right);
-        }
-    }
-    lines
-        .into_iter()
-        .map(|l| crate::redact::cut(l, width))
-        .collect()
 }
 
 pub(crate) fn plain(line: &str) -> String {

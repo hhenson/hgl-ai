@@ -1,7 +1,7 @@
 use crate::build::Summary;
 use crate::config::Failed;
 use crate::parse::xml;
-use crate::reason::{self, Wanted};
+use crate::reason;
 use crate::redact::{redact_range, sensitive_ranges};
 use anyhow::Context;
 use hgl_ai_kit::failure_log::{self, CheckoutPaths, StepExcerpt};
@@ -221,10 +221,10 @@ fn reasons(
         for (n, wanted) in pool.wanted(files.len()).into_iter().enumerate() {
             if !wanted.is_empty()
                 && let Some(file) = open(n)
-                && let Ok(masked) = redacted_lines(file, &wanted, checkout)
+                && let Ok(shown) =
+                    reason::show(file, &wanted, checkout, limits.failed_line_bytes as usize)
             {
-                let width = limits.failed_line_bytes as usize;
-                lines.extend(reason::render(&masked, files[n].0.is_some(), width));
+                lines.extend(shown.concat());
             }
         }
         (!lines.is_empty()).then(|| lines.join("\n"))
@@ -361,9 +361,18 @@ fn read_in(
     };
     if let Some((checkout, keep)) = redaction {
         let input = f.take(len);
-        let mut one =
-            read_redacted_ranges(input, &[range], checkout, keep).map_err(|e| e.to_string())?;
-        return Ok(one.swap_remove(0));
+        let mut data = Vec::new();
+        read_redacted_ranges(
+            input,
+            &[(range, MAX as usize)],
+            checkout,
+            keep,
+            |_, part| {
+                data = part;
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(data);
     }
     f.seek(SeekFrom::Start(range.start))
         .map_err(|e| e.to_string())?;
@@ -448,24 +457,37 @@ fn open_named(dir: &LogDir, summary: &Summary, step: &str) -> Result<(std::fs::F
 }
 
 /// What stays of a range that is longer than a reader takes.
-#[derive(Clone, Copy)]
-enum Keep<'a> {
-    /// Its first [`MAX`] bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// Its first bytes.
     Head,
-    /// Its last [`MAX`] bytes.
+    /// Its last bytes.
     Tail,
-    /// Of each line of a range its first bytes, as many as these say.
-    Lines(&'a [Wanted]),
+    /// The first bytes of each of its lines.
+    Lines,
 }
 
-/// Several parts of one input, in one pass. Each line is shortened once it is masked.
+/// Several parts of one input, in one pass. They are sorted by their starts, each with the
+/// most masked bytes to keep of one of its lines. `done` takes each as soon as it is read.
 pub(crate) fn redacted_lines(
     input: impl Read,
-    wanted: &[Wanted],
+    parts: &[(Range<u64>, usize)],
     checkout: Option<&CheckoutPaths<'_>>,
-) -> io::Result<Vec<Vec<u8>>> {
-    let ranges: Vec<_> = wanted.iter().map(|w| w.range.clone()).collect();
-    read_redacted_ranges(input, &ranges, checkout, Keep::Lines(wanted))
+    done: impl FnMut(usize, Vec<u8>),
+) -> io::Result<()> {
+    read_redacted_ranges(input, parts, checkout, Keep::Lines, done)
+}
+
+/// A line as text with the same offsets, also where a compiler emits a non-UTF-8 diagnostic.
+pub(crate) fn utf8(line: &mut [u8]) -> &str {
+    let mut at = 0;
+    while let Err(e) = std::str::from_utf8(&line[at..]) {
+        at += e.valid_up_to();
+        let count = e.error_len().unwrap_or(line.len() - at);
+        line[at..at + count].fill(b'?');
+        at += count;
+    }
+    std::str::from_utf8(line).unwrap()
 }
 
 // Snapshot length bounds a live read. A private-key block can start far
@@ -473,20 +495,20 @@ pub(crate) fn redacted_lines(
 // A line too large to inspect safely is masked, even across buffers.
 fn read_redacted_ranges(
     input: impl Read,
-    ranges: &[Range<u64>],
+    parts: &[(Range<u64>, usize)],
     checkout: Option<&CheckoutPaths<'_>>,
-    keep: Keep<'_>,
-) -> io::Result<Vec<Vec<u8>>> {
+    keep: Keep,
+    mut done: impl FnMut(usize, Vec<u8>),
+) -> io::Result<()> {
     let mut reader = BufReader::new(input);
     let mut offset = 0u64;
-    let mut outputs = vec![Vec::new(); ranges.len()];
+    let mut outputs: Vec<Option<Vec<u8>>> = vec![Some(Vec::new()); parts.len()];
+    // Each part before this one is done.
+    let mut next = 0;
     let mut line = Vec::new();
     let mut private = false;
     let mut long = false;
-    let open = |range: &Range<u64>, output: &Vec<u8>, offset: u64| {
-        offset < range.end && (!matches!(keep, Keep::Head) || output.len() < MAX as usize)
-    };
-    while std::iter::zip(ranges, &outputs).any(|(r, o)| open(r, o, offset)) {
+    while next < parts.len() {
         line.clear();
         let n = (&mut reader)
             .take(MAX_REDACTION_LINE)
@@ -495,16 +517,9 @@ fn read_redacted_ranges(
             break;
         }
         let end = offset + n as u64;
-        let continued = n as u64 == MAX_REDACTION_LINE && !line.ends_with(b"\n");
-        // Preserve byte offsets when a compiler emits a non-UTF-8 diagnostic.
-        let mut at = 0;
-        while let Err(e) = std::str::from_utf8(&line[at..]) {
-            at += e.valid_up_to();
-            let count = e.error_len().unwrap_or(line.len() - at);
-            line[at..at + count].fill(b'?');
-            at += count;
-        }
-        let text = std::str::from_utf8(&line).unwrap();
+        let ends_line = line.ends_with(b"\n");
+        let continued = n as u64 == MAX_REDACTION_LINE && !ends_line;
+        let text = utf8(&mut line);
         let decoded = xml::unescape(text);
         let upper = decoded.to_ascii_uppercase();
         let began = upper.rfind("-----BEGIN ");
@@ -522,18 +537,29 @@ fn read_redacted_ranges(
                 private = false;
             }
         }
-        for (i, (range, output)) in std::iter::zip(ranges, &mut outputs).enumerate() {
+        for (i, (range, most)) in parts.iter().enumerate().skip(next) {
+            if range.start >= end {
+                break;
+            }
+            let Some(output) = &mut outputs[i] else {
+                continue;
+            };
             let start = (range.start.saturating_sub(offset) as usize).min(n);
             let stop = range.end.min(end).saturating_sub(offset) as usize;
-            if start >= stop || !open(range, output, offset) {
+            if start >= stop {
+                if range.end <= end {
+                    done(i, std::mem::take(output));
+                    outputs[i] = None;
+                }
                 continue;
             }
+            let line_end = stop == n && ends_line;
             let before = output.len();
             if long || continued || was_private {
                 if !output.ends_with(b"[redacted]") {
                     output.extend_from_slice(b"[redacted]");
                 }
-                if !private && line[stop - 1] == b'\n' {
+                if !private && line_end {
                     output.push(b'\n');
                 }
             } else if let Some(relative) = checkout.and_then(|paths| {
@@ -547,7 +573,7 @@ fn read_redacted_ranges(
                 let clean = credentials(text) == text && credentials(&decoded) == decoded.as_ref();
                 if clean && start == 0 && stop == n {
                     output.extend(redacted_excerpt(&relative, 0..relative.len()));
-                } else if clean && matches!(keep, Keep::Lines(_)) {
+                } else if clean && keep == Keep::Lines {
                     // One text of a report's line: it cuts no path.
                     let part = &text[start..stop];
                     let relative = checkout.and_then(|paths| {
@@ -560,7 +586,7 @@ fn read_redacted_ranges(
                     });
                 } else {
                     output.extend_from_slice(b"[redacted]");
-                    if line[stop - 1] == b'\n' {
+                    if line_end {
                         output.push(b'\n');
                     }
                 }
@@ -569,22 +595,36 @@ fn read_redacted_ranges(
             }
             // Compact in batches so expansion cannot crowd out the end of the log.
             match keep {
-                Keep::Tail if output.len() > 2 * MAX as usize => retain_tail(output),
-                Keep::Lines(wanted) => shorten_line(output, before, wanted[i].line),
+                Keep::Tail if output.len() > 2 * most => retain_tail(output),
+                Keep::Lines => shorten_line(output, before, *most),
                 _ => {}
             }
+            if range.end <= end || keep == Keep::Head && output.len() >= *most {
+                done(i, kept(std::mem::take(output), *most, keep));
+                outputs[i] = None;
+            }
+        }
+        while outputs.get(next).is_some_and(Option::is_none) {
+            next += 1;
         }
         long = continued;
         offset = end;
     }
-    for output in &mut outputs {
-        match keep {
-            Keep::Head => output.truncate(MAX as usize),
-            Keep::Tail => retain_tail(output),
-            Keep::Lines(_) => {}
+    for (i, output) in outputs.into_iter().enumerate() {
+        if let Some(output) = output {
+            done(i, kept(output, parts[i].1, keep));
         }
     }
-    Ok(outputs)
+    Ok(())
+}
+
+fn kept(mut output: Vec<u8>, most: usize, keep: Keep) -> Vec<u8> {
+    match keep {
+        Keep::Head => output.truncate(most),
+        Keep::Tail => retain_tail(&mut output),
+        Keep::Lines => {}
+    }
+    output
 }
 
 /// Keep the first `most` bytes of the line that starts at `start`, and its line break.
@@ -951,17 +991,45 @@ mod tests {
         let line = format!("<failure file=\"{checkout}/b.cpp\" message=\"{text}\"/>\n");
         let of = |line: &str, text: &str| {
             let start = line.find(text).unwrap() as u64;
-            let wanted = Wanted {
-                range: start..start + text.len() as u64,
-                line: 300,
-            };
-            let masked = redacted_lines(line.as_bytes(), &[wanted], Some(&paths)).unwrap();
-            String::from_utf8(masked.concat()).unwrap()
+            let part = (start..start + text.len() as u64, 300);
+            let mut masked = Vec::new();
+            redacted_lines(line.as_bytes(), &[part], Some(&paths), |_, m| masked = m).unwrap();
+            String::from_utf8(masked).unwrap()
         };
         assert_eq!(of(&line, &text), "a.cpp:3: no x");
         let secret = line.replace("no x", "password=hunter2");
         let text = text.replace("no x", "password=hunter2");
         assert_eq!(of(&secret, &text), "[redacted]");
+    }
+
+    /// hgl-ai#7234: so that what takes it holds no more than it needs.
+    #[test]
+    fn a_part_is_given_away_before_the_next_one_is_read() {
+        struct Counted<'a>(&'a [u8], &'a std::cell::Cell<usize>);
+        impl Read for Counted<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                let n = self.0.read(out)?;
+                self.1.set(self.1.get() + n);
+                Ok(n)
+            }
+        }
+        let line = format!("{}\n", "x".repeat(100 << 10));
+        let log = line.repeat(5);
+        let of = |n: usize| {
+            let start = (n * line.len()) as u64;
+            (start..start + line.len() as u64, usize::MAX)
+        };
+        // The second part starts in the first one and goes on after it.
+        let all = 0..2 * line.len() as u64;
+        let parts = [of(0), (all, 10), of(3)];
+        let read = std::cell::Cell::new(0);
+        let mut seen = Vec::new();
+        redacted_lines(Counted(log.as_bytes(), &read), &parts, None, |n, masked| {
+            seen.push((n, masked.len(), read.get().div_ceil(line.len())));
+        })
+        .unwrap();
+        let long = line.len();
+        assert_eq!(seen, [(0, long, 2), (1, 2 * 14, 3), (2, long, 5)]);
     }
 
     #[test]

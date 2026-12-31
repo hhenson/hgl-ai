@@ -7,8 +7,8 @@ fn told_by(log: &str, limits: &Failed) -> String {
 fn told_of(log: &str, first: String, report: bool, limits: &Failed) -> String {
     let choice = choose(log.as_bytes(), 0..log.len() as u64, report, limits);
     let shown = |wanted: &[Wanted]| {
-        let masked = crate::log::redacted_lines(log.as_bytes(), wanted, None).unwrap();
-        render(&masked, report, limits.failed_line_bytes as usize)
+        let width = limits.failed_line_bytes as usize;
+        show(log.as_bytes(), wanted, None, width).unwrap().concat()
     };
     let (reasons, last) = (shown(&choice.reasons), shown(&choice.last));
     choice.message(first, reasons, last, "LOG")
@@ -267,10 +267,12 @@ fn the_reasons_of_several_tests_share_one_tests_lines() {
     let wanted = pool.wanted(20).concat();
     let lines: usize = wanted
         .iter()
-        .map(|w| {
-            one[w.range.start as usize..w.range.end as usize]
-                .lines()
-                .count()
+        .map(|w| match w {
+            Wanted::Lines { range, .. } => {
+                let text = &one[range.start as usize..range.end as usize];
+                text.lines().count()
+            }
+            Wanted::Pair(_) => 2,
         })
         .sum();
     assert_eq!((wanted.len(), lines), (15, 30));
@@ -397,8 +399,21 @@ fn a_report_shows_its_texts_without_their_tags() {
         ),
         // The text begins in the next line, or the start tag goes on there.
         ("<failure type=\"x\">\n\nit is so\n  1 == 2\n</failure>\nother".into(), &["it is so", "  1 == 2"], 1),
-        ("<failure message=\"it is\nso\" type=\"x\"/>".into(), &["it is", "so\" type=\"x\"/>"], 1),
+        ("<failure message=\"it is\nso\" type=\"x\"/>".into(), &["it is", "so"], 1),
         ("<failure/>".into(), &["<failure/>"], 1),
+        // Attributes over several lines, and one that reads as if it held another.
+        ("<failure\n  type=\"x\"\n\n  message = \"the actual reason\"/>".into(), &["the actual reason"], 1),
+        ("<testcase\n  name=\"error: no\">\n<failure type='a message=\"no\" > b' message='yes'\n>\nthe body\n</failure\n></testcase>".into(), &["yes", "the body"], 1),
+        ("<failure message=\"\nit is\">\nerror: so</failure>".into(), &["it is", "error: so"], 2),
+        ("<failure data-message=\"no\">it is so</failure>".into(), &["it is so"], 1),
+        ("<Expression success=\"false\"\n  filename=\"a.cpp\" line=\"3\">\n<Original>\n a == b\n</Original>".into(), &["<Expression success=\"false\"", "  filename=\"a.cpp\" line=\"3\">", " a == b"], 1),
+        ("<Expression success=\"true\" filename=\"a.cpp\">\n</Expression>\n<error/>".into(), &["<error/>"], 1),
+        // A section has its tags and entities as they are, also over several lines.
+        ("<failure><![CDATA[error: expected </testcase> before end]]></failure>".into(), &["error: expected </testcase> before end"], 1),
+        ("<failure><![CDATA[error: no </failure> &lt;\n<failure message=\"x\"> -->\n]]></failure><system-out>x</system-out>".into(), &["error: no </failure> &lt;", "<failure message=\"x\"> -->"], 1),
+        ("<failure>error: a &lt; b<!-- error: c\nerror: d --></failure>".into(), &["error: a < b"], 1),
+        // What a broken tag leaves open ends at the next one.
+        ("<failure message=\"m\"\n<error>error: e</error>".into(), &["m", "error: e"], 2),
     ] {
         assert_eq!(reported(&log), (want.iter().map(|l| l.to_string()).collect(), blocks), "{log}");
     }
@@ -434,9 +449,9 @@ fn a_secret_in_a_report_is_masked_before_its_text_is_read() {
     );
 }
 
-/// Only a comparison keeps its lines whole until they are shown.
+/// All others are shortened when they are masked.
 #[test]
-fn long_ordinary_lines_are_shortened_when_they_are_masked() {
+fn only_a_long_comparison_is_kept_whole() {
     let long = "x".repeat(200 << 10);
     let log =
         format!("error: {long}\n{long}\n\n  left: {long}1\n right: {long}2\n\n{long}\n{long}\n");
@@ -446,13 +461,43 @@ fn long_ordinary_lines_are_shortened_when_they_are_masked() {
         false,
         &Failed::default(),
     );
-    let masked = |wanted: &[Wanted]| -> Vec<usize> {
-        let all = crate::log::redacted_lines(log.as_bytes(), wanted, None).unwrap();
-        all.iter().map(Vec::len).collect()
+    let kinds = |wanted: &[Wanted]| -> Vec<bool> {
+        let pair = |w| matches!(w, &Wanted::Pair(_));
+        wanted.iter().map(pair).collect()
     };
-    let whole = long.len() + "  left: 1\n".len();
-    assert_eq!(masked(&choice.reasons), [1204, 1204, whole, whole]);
-    assert_eq!(masked(&choice.last), [1204, 1204]);
+    assert_eq!(kinds(&choice.reasons), [false, false, true]);
+    assert_eq!(kinds(&choice.last), [false, false]);
+}
+
+/// Two long sides that are the same, as of `assert_ne!`, are cut and not compared.
+#[test]
+fn a_line_that_is_cut_frees_its_rest() {
+    let line = short("x".repeat(1 << 20), 300);
+    assert!(line.len() <= 300 && line.capacity() < 1000);
+}
+
+/// Several tests can have the same output, or outputs that overlap.
+#[test]
+fn what_is_shown_twice_is_the_same_for_each() {
+    let same = "s".repeat(1000);
+    let log = format!("  left: {same}1\n right: {same}2\nend\n");
+    let choice = choose(
+        log.as_bytes(),
+        0..log.len() as u64,
+        false,
+        &Failed::default(),
+    );
+    let end = log.len() as u64;
+    let last = Wanted::Lines {
+        range: end - 4..end,
+        xml: false,
+    };
+    let pair = choice.reasons[0].clone();
+    let wanted = [last.clone(), pair.clone(), last, pair];
+    let shown = show(log.as_bytes(), &wanted, None, 300).unwrap();
+    assert_eq!((&shown[0], &shown[1]), (&shown[2], &shown[3]));
+    assert_eq!(shown[0], ["end"]);
+    assert!(shown[1][0].ends_with("s1") && shown[1][1].ends_with("s2"));
 }
 
 #[test]
