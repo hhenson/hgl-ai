@@ -22,6 +22,7 @@ async fn fleet() -> (Fleet, hgl_ai_kit::Running) {
     f.opts.agent = Some(hgl_ai_deploy::local::Config {
         platform: "linux-x86_64".into(),
         units: Default::default(),
+        observed: Default::default(),
         reboot: "/reboot".into(),
         lock: "/lock".into(),
     });

@@ -1,31 +1,46 @@
 //! Run this executable as the agent, the installed command and the installer. Give the
 //! agent a private environment so the test never changes the runner's own.
 use anyhow::Result;
+use futures::StreamExt;
 use hgl_ai_deploy::{
     Options,
     limits::Limits,
     local::Helper,
     rights::{Installer, Program},
+    serve,
 };
-use hgl_ai_kit::settings::{self, HOST_FILE_ENV};
+use hgl_ai_kit::{
+    Hub,
+    hub::memory::MemoryHub,
+    settings::{self, HOST_FILE_ENV},
+};
 use serde_json::json;
-use std::{env, path::PathBuf, process::Command};
+use std::{env, path::PathBuf, process::Command, sync::Arc};
+
+const COMMIT: &str = "1111111111111111111111111111111111111111";
+
+#[derive(serde::Deserialize)]
+struct Probe {
+    directory: PathBuf,
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
         [flag, verb] if flag == "--json" && verb == "health" => {
-            #[derive(serde::Deserialize)]
-            struct Probe {
-                directory: PathBuf,
-            }
             let probe: Probe = settings::load("probe")?;
             for key in ["HOME", "XDG_CONFIG_HOME", "PATH"] {
                 assert_eq!(env::var_os(key).unwrap(), probe.directory.as_os_str());
             }
             assert!(env::var_os("DEPLOY_TEST_PRIVATE").is_none());
-            println!("{}", hgl_ai_kit::way::health("probe", "1", &[]));
+            let mut health = hgl_ai_kit::way::health("probe", "1", &[]);
+            health["running_commit"] = COMMIT.into();
+            println!("{health}");
+            // As with a failed check, which the agent asks nothing about.
+            if probe.directory.join("fail").exists() {
+                std::process::exit(1);
+            }
         }
         // As units/install answers: a refusal is on stdout too.
         [flag, group, verb] if flag == "--json" && group == "install" && verb == "rights" => {
@@ -39,11 +54,40 @@ async fn main() -> Result<()> {
             println!("{}", json!({"ok":true,"messages":[],"left_out":[left]}));
         }
         [flag, file] if flag == "--agent" => {
-            let options = Options::load(file.as_ref())?;
-            let health = options.agent.unwrap().units["probe"]
-                .command_health()
-                .await?;
+            let mut options = Options::load(file.as_ref())?;
+            let agent = options.agent.as_mut().unwrap();
+            let health = agent.units["probe"].command_health().await?;
             assert_eq!(health["unit"], "probe");
+            // From now on it only observes that program.
+            agent.units.clear();
+            let probe: Probe = settings::load_from(file.as_ref(), "probe")?;
+            std::fs::write(probe.directory.join("fail"), "")?;
+            let (memory, _) = MemoryHub::scripted();
+            // The agent has a pass once one of the documents is there.
+            let rules = memory.connect("rules");
+            rules.doc_create("doc.rules.rules", json!({})).await?;
+            let hub = Arc::new(memory.connect("deploy"));
+            let mut reports = hub.doc_watch("doc.deploy.host.demo").await?;
+            let boot = "20261218T020000Z".to_owned().into();
+            let seen = async {
+                loop {
+                    let report = reports.next().await.unwrap().unwrap().value;
+                    if !report["observed"].is_null() {
+                        return report;
+                    }
+                }
+            };
+            let report = tokio::select! {
+                ended = serve(hub.clone(), &options, &boot) => panic!("the agent ended: {ended:?}"),
+                report = seen => report,
+            };
+            let place = format!(
+                "program {}",
+                env::current_exe()?.file_name().unwrap().display()
+            );
+            let want = json!({"probe": {"version": COMMIT, "where": place}});
+            assert_eq!(report["observed"], want);
+            assert_eq!(report["units"], json!({}));
         }
         _ => {
             let dir = tempfile::tempdir()?;
@@ -55,7 +99,8 @@ async fn main() -> Result<()> {
                     "repo":"hgl-ai", "host":"demo", "contracts":"unused",
                     "hub":"unused", "credential":"unused",
                     "agent": {
-                        "platform":"linux-x86_64", "reboot":"unused", "lock":"unused",
+                        "platform":"linux-x86_64", "reboot":"unused", "lock":dir.path().join("lock"),
+                        "observed":{"probe":{"binary":exe}},
                         "units":{"probe":{
                             "binary":exe, "service":false, "helper":"unused",
                             "stage":dir.path(), "artifact":"unused"

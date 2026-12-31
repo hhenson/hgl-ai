@@ -328,6 +328,7 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
     let clock = h.clock();
     let mut ready = std::pin::pin!(tell_ready(clock.as_ref()));
     let mut told = false;
+    let mut observer = Observer::default();
     // The same for the guard that runs this agent on a Mac.
     crate::mac::guard::tell_ready();
     loop {
@@ -346,6 +347,8 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
         // Each turn without an order for this host saves the report.
         let held = |unit: &str| cfg.units.contains_key(unit);
         store.host.forget_left(held, &options.host, &p);
+        let limits = store.host.limits.values;
+        store.host.observed = observer.look(cfg, &p, &limits).await;
         let turn = store.turn(&p, options, &schemas, |unit| {
             cfg.units.get(unit).map(|local| local as &dyn Helper)
         });
