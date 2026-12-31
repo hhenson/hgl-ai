@@ -118,6 +118,7 @@
       "page_bytes": 131072,
       "decision_recovery_tries": 3,
       "evidence_head_pages": 16,
+      "evidence_batch": 1,
       "evidence_page_cache": 32,
       "evidence_index_rows": 256,
       "evidence_index_cache": 64,

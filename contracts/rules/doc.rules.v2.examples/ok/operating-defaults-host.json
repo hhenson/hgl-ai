@@ -8,6 +8,8 @@
     "pull_for": {"host-a": 2}
   },
   "builder": {
+    "source_cache_bytes": {"host-a": 8589934592},
+    "cxx_history_rows": {"host-a": 1024},
     "waits": {
       "host-a": {
         "ready_ask": 30,
@@ -49,6 +51,7 @@
     "probe_ms": {"host-a": 800}
   },
   "tester": {
+    "progress_per_minute": {"host-a": 4},
     "program_slots": {"host-a": 2},
     "program_names": {"host-a": 32},
     "artifact_wait_seconds": {"host-a": 300},
@@ -85,6 +88,7 @@
     "census_retries": {"host-a": 8}
   },
   "bridge": {
+    "note_readers_per_minute": {"host-a": 50},
     "close_again_s": {"host-a": 30},
     "quiet_beats": {"host-a": 10},
     "state_beats": {"host-a": 20},
@@ -139,6 +143,10 @@
         }
       }
     }
+  },
+  "seat_codex": {
+    "max_prompt": {"host-a": 16777216},
+    "max_prompt_chars": {"host-a": 1048576}
   },
   "tree": {"stale_after": {"host-a": 259200}}
 }

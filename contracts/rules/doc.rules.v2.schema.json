@@ -1332,6 +1332,16 @@
             "maximum": 1024
           }
         },
+        "source_cache_bytes": {
+          "type": "object",
+          "description": "Bytes for retained source archives and trees by host. Default 8589934592. Zero keeps only active trees.",
+          "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+        },
+        "cxx_history_rows": {
+          "type": "object",
+          "description": "First-parent commits per seed lookup page by host. Default 1024.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 65535}
+        },
         "waits": {
           "type": "object",
           "description": "By host. Waits are whole seconds. Zero kept_bytes stops new charges, zero build_limit uses the historical limit, zero absent_for disables takeover and zero artifact_copy tries once. alive_for must cover two alive_every periods.",
@@ -1567,6 +1577,11 @@
         "program_names": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 256}},
         "artifact_wait_seconds": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 3600}},
         "artifact_tries": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 100}},
+        "progress_per_minute": {
+          "type": "object",
+          "description": "Ordinary progress events per minute for each run by host. Default 4. The tester refuses zero. builder.waits.progress_per_minute allows zero.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}
+        },
         "progress_wait_seconds": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 600}},
         "step_artifacts_mib": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 1048576}},
         "build_artifacts_gib": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}},
@@ -3908,6 +3923,7 @@
             "page_bytes": {"type": "integer", "minimum": 1, "maximum": 1114112},
             "decision_recovery_tries": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "evidence_head_pages": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "evidence_batch": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Maximum consecutive event places saved per delivery. Default 1."},
             "evidence_page_cache": {"type": "integer", "minimum": 0, "maximum": 4294967295},
             "evidence_index_rows": {"type": "integer", "minimum": 2, "maximum": 2048},
             "evidence_index_cache": {"type": "integer", "minimum": 0, "maximum": 4294967295},
@@ -4185,6 +4201,11 @@
         "late_note_s": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
         "hub_retry_s": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 30}},
         "seat_lease_s": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 120, "maximum": 4294967295}},
+        "note_readers_per_minute": {
+          "type": "object",
+          "description": "Note readers the sweep checks each minute by host. Overrides per_minute in [bridge_note_readers]. Default 50.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}
+        },
         "usage_every_s": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
         "usage_min_s": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
         "usage_limit_s": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
@@ -4672,6 +4693,16 @@
       "type": "object",
       "description": "By host. Line limit in bytes, timeouts and transcript retention in seconds. Login identity and program stay local.",
       "properties": {
+        "max_prompt": {
+          "type": "object",
+          "description": "Maximum prompt size in bytes by host. Default 16777216.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 16777216}
+        },
+        "max_prompt_chars": {
+          "type": "object",
+          "description": "Maximum prompt length in characters by host. Default 1048576.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 16777216}
+        },
         "max_line": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
         "usage_timeout": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
         "login_timeout": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
