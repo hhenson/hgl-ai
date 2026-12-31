@@ -205,9 +205,11 @@ fn read_link(path: &Path) -> io::Result<PathBuf> {
     let start = start.find(|p| p.as_os_str().len() < SHORT);
     let start = start.unwrap_or(Path::new("/"));
     let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    // Only to pass through, so it needs no right to list.
+    // Only to pass through: as for a path, the right to search is enough.
     #[cfg(target_os = "linux")]
     let flags = flags | OFlags::PATH;
+    #[cfg(target_os = "macos")]
+    let flags = flags | OFlags::from_bits_retain(libc::O_SEARCH as _);
     let mut dir = open(start, flags, Mode::empty())?;
     for part in parent.strip_prefix(start).map_err(io::Error::other)? {
         dir = openat(&dir, part, flags, Mode::empty())?;
@@ -695,7 +697,10 @@ fn a_link_is_inside_by_the_identity_of_the_workspace() {
 
 #[test]
 fn a_link_is_followed_past_the_longest_path_of_the_system() {
-    use std::{fs, os::unix::fs::symlink};
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
 
     let limit = libc::PATH_MAX as usize;
     let tmp = tempfile::tempdir().unwrap();
@@ -720,13 +725,36 @@ fn a_link_is_followed_past_the_longest_path_of_the_system() {
     symlink(at.join("outside"), at.join(&lower).join("out")).unwrap();
     symlink(&root, at.join(&lower).join("in")).unwrap();
     let top = "l".repeat(100);
-    fs::rename(at.join(&top), root.join(&upper).join(&top)).unwrap();
+    let (short, deep) = (at.join(&top), root.join(&upper).join(&top));
     symlink(&upper, root.join("upper")).unwrap();
-    for (name, inside) in [("in", true), ("out", false), ("none", true)] {
-        let link = root.join(name);
-        symlink(format!("upper/{lower}/{name}"), &link).unwrap();
-        let got = boundary.check_link(&link, &mut Ends::new());
-        assert_eq!(got.is_ok(), inside, "{name}: {got:?}");
+    let cases = [("in", true), ("out", false), ("none", true)];
+    for (name, _) in cases {
+        symlink(format!("upper/{lower}/{name}"), root.join(name)).unwrap();
+    }
+    // A path leads through a directory that can be searched and not listed.
+    let set =
+        |dir: &Path, mode| fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    let below: Vec<_> = at.join(&lower).ancestors().map(Path::to_owned).collect();
+    let below = below.iter().take_while(|dir| **dir != short);
+    let below: Vec<_> = below.collect();
+    let mut got = Vec::new();
+    for mode in [0o700, 0o100] {
+        below.iter().for_each(|dir| set(dir, mode));
+        fs::rename(&short, &deep).unwrap();
+        set(&deep, mode);
+        set(deep.parent().unwrap(), mode);
+        for (name, inside) in cases {
+            let ends = boundary.check_link(&root.join(name), &mut Ends::new());
+            got.push((mode, name, inside, ends));
+        }
+        // Back to where each path is short, and open, so that all can be removed.
+        set(deep.parent().unwrap(), 0o700);
+        set(&deep, 0o700);
+        fs::rename(&deep, &short).unwrap();
+        below.iter().rev().for_each(|dir| set(dir, 0o700));
+    }
+    for (mode, name, inside, ends) in got {
+        assert_eq!(ends.is_ok(), inside, "{mode:o} {name}: {ends:?}");
     }
 }
 

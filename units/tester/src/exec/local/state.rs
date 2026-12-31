@@ -830,7 +830,7 @@ mod tests {
             assert_eq!(by(name).as_deref(), Some("a"), "{name}");
         }
         assert_eq!(by("packed"), None);
-        // One that is closed to its owner stops no step either.
+        // A directory that is closed to its owner is restored, and its step is known.
         let shut = Path::new(&a.src).join("shut");
         let a = run.attempt(0, "a", &[]);
         assert_eq!(Path::new(&a.src).join("shut"), shut);

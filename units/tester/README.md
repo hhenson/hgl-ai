@@ -85,6 +85,12 @@ head, as a probe on top of it. An event that does not, that names a test
 twice or none, whose build record is missing or invalid, or that leaves no
 space for a result in a hub message, is refused: it starts no run and holds
 up no later event.
+A Ready merged onto main comes as `evt.builder.built.v4`. The run and
+`evt.tester.verdict.v2` keep its `head`, `base_sha` and `tree`. A Ready of the
+head alone, and every other purpose, keeps verdict v1.
+Keep the builder's `waits.ready_mode` at `head` until the readers that
+contracts/README.md names under "Ready on current main" are deployed: this
+tester, state (hgl-ai#7392), release and deploy (hgl-ai#7506).
 While the build record cannot be reached, the kit gives the event again
 and takes requests. The start event names the asker. A completed run
 sends `note.test` once, as `test-RUN` with the original ask in
@@ -242,8 +248,9 @@ joined by `&&`, and the last one is a program:
 - `tar -xf artifacts/PATH`, which unpacks the whole archive. Names of members after the
   path are not accepted: put what a step needs alone into an archive of its own.
   A link in the workspace that leads out of it, or would if its target were there, is
-  refused before and after. The reason names the path, the cause and the prerequisite that
-  left it. Any other link stops no step, also one that leads nowhere (hgl-ai#7509).
+  refused before and after. The reason names the path and the cause, and the prerequisite
+  where one left it: a link of the pack or of the archive has none. Any other link stops no
+  step, also one that leads nowhere (hgl-ai#7509).
 - a program with a slash in its name, such as `tests/check` or `./check`, with its
   arguments. Quotes work as in a shell, but the word `&&` always joins two parts, also in
   quotes: no argument can be `&&`. Variables, patterns and pipes do not work.
