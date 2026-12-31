@@ -18,6 +18,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `ready` | Match platform alternatives and check the asking seat and notification target of a Ready build. |
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
+| `session` | Linux and macOS. Keep the child unreaped until `Session::cleanup` verifies its session empty. Dropping the guard also runs bounded cleanup. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
 | `tuning` | `[bridge.tuning]` of the host file, for the bridge and install: the defaults, the rules and their constants. `Tuning::from_table` reads and checks it; an error names the key and no value. |
 | `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM. |
@@ -48,6 +49,28 @@ after `Place::new(EVENTS, 0)` or a place kept earlier, and go on after each step
 one `Passed` by the filters, or a `Gap` that names the places whose events the stream no
 longer holds, as past its 14 days. A read that met a gap does not cover its range. Each
 step is one call to the hub.
+
+`Hub::event_batch(filters, &after, &through, limit)` returns up to `limit` steps in
+the same order. Use a nonzero step count. Resume after the last returned place,
+retry from the same cursor on error and stop on an empty batch. On a contiguous
+stream JetStream seeks the next match per filter and checks coverage with stream
+info. A quiet filter costs one subject lookup per batch. With interior deletions
+or a batch beyond the current tail the kit reads individual places to distinguish
+gaps. Neither API creates a reader.
+
+To reuse the first retained copy of each ID after a client restart, save
+`NatsHub::checkpoint_ids(&credential)` after fetching and pass the bytes to
+`NatsHub::with_id_checkpoint` on the new connection. Choose the checkpoint
+interval and keep the bytes private. They contain signed EVT and NOTE IDs and
+places. A stream is saved and reused only with read access to all its subjects.
+Otherwise the first lookup scans its headers again so a denied ID stays denied.
+Reuse requires the same key, server process and stream creation time. Fetch
+checks retention, the storage timestamp at the indexed boundary and whether
+a restore filled any gaps. One deletion list covers all gaps in a stream.
+Fetch reads new headers through a captured tail on a miss and checks the subject
+of the stored message. If the reader skips a missing header or loses a known
+copy while the tail advances, fetch checks the new suffix before reporting a miss.
+Reconnecting invalidates the in-memory index.
 
 `Hub::stream_state(of)` gives a stream as the hub has it at that call, in one answer:
 its name, `of` as that stream stores it, when the hub made it and its last sequence. `of`
