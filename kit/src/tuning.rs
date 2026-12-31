@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 
 use crate::hub::nats::ACK_WAIT;
+use crate::redact::single_line;
 use crate::service::alive::BEATS;
 use crate::settings::{ConfigError, Result, table_fault};
 use crate::way::Alive;
@@ -26,6 +27,10 @@ pub const MOST_RECEIPTS: u32 = 64;
 pub const MOST_VOLUMES: u32 = 64;
 
 const HOUR_S: u32 = 3600;
+/// The key that is taken and is no figure.
+const NO_EFFECT: &str = "held_notes";
+/// The most of an unknown key that an error shows.
+const MOST_KEY_BYTES: usize = 64;
 
 /// Whole seconds, or beats of [`BEAT_S`]. None may be 0. Reading it by serde alone does
 /// not check the rules: [`Tuning::from_table`] does, or [`Tuning::valid`] after it.
@@ -158,8 +163,15 @@ impl Tuning {
         let Some(table) = table else {
             return Ok(Self::default());
         };
-        if !table.is_table() {
+        let Some(keys) = table.as_table() else {
             return Err(invalid("is not a table"));
+        };
+        // From the table itself: the parser quotes a key so that its end is not certain.
+        let rows = Self::default().rows();
+        let known = |key: &str| key == NO_EFFECT || rows.iter().any(|(name, _)| *name == key);
+        if let Some(key) = keys.keys().find(|key| !known(key)) {
+            let key = single_line(key, MOST_KEY_BYTES);
+            return Err(invalid(&format!("unknown key \"{key}\"")));
         }
         let read: std::result::Result<Self, toml::de::Error> = table.clone().try_into();
         read.map_err(|error| invalid(&table_fault(&error)))?.valid()
@@ -302,7 +314,7 @@ mod tests {
         let error = toml::from_str::<Tuning>("other = 1").unwrap_err();
         let quoted = error.message().split('`').skip(1).step_by(2);
         let keys: Vec<&str> = quoted
-            .filter(|key| !["other", "held_notes"].contains(key))
+            .filter(|key| !["other", NO_EFFECT].contains(key))
             .collect();
         assert_eq!(keys, Tuning::default().rows().map(|(key, _)| key));
         let shown = Tuning::default().to_string();
@@ -365,6 +377,31 @@ mod tests {
             let why = format!("[bridge.tuning] {why}");
             assert!(said.contains(&why), "{bad}: {said}");
         }
+    }
+
+    #[test]
+    fn an_unknown_key_is_named_whole_on_one_line() {
+        for (key, shown) in [
+            ("quite_beats", "quite_beats"),
+            ("\"bad key\"", "bad key"),
+            ("\"quiet_beats`x\"", "quiet_beats`x"),
+            ("\"a.b\"", "a.b"),
+            ("\"\"", ""),
+            (r#""a\"b""#, r#"a\"b"#),
+            (r#""a\nb""#, r"a\nb"),
+        ] {
+            // Also beside a known key with a bad value.
+            for rest in ["", "\nquiet_beats = \"SECRETMARK\""] {
+                let error = read(&format!("{key} = \"SECRETMARK\"{rest}")).unwrap_err();
+                let said = error.to_string();
+                let why = format!("invalid settings: [bridge.tuning] unknown key \"{shown}\"");
+                assert_eq!(said, why);
+            }
+        }
+        let long = "k".repeat(1000);
+        let said = read(&format!("{long} = 1")).unwrap_err().to_string();
+        assert!(said.contains("unknown key \"kkk"), "{said}");
+        assert!(said.len() < 200, "{said}");
     }
 
     #[test]
