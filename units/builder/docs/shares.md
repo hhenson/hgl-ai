@@ -1,0 +1,92 @@
+# Shares of the processors, and gates first
+
+## Shares of the processors
+
+While more work wants the processors than there are, `build_cpu_weight` and
+`gate_cpu_weight` say who gets how much of them (#6634). They are weights of systemd: they
+count only against what runs beside, and idle processors go to whoever asks. Nothing is
+counted, reserved or queued, and admission does not look at them.
+
+On Linux the running steps of one build share a slice, `<start>-build_<n>.slice`, inside
+the slice of the builder start. It has the weight of a gate if the build is one or if a
+gate has joined it, and else that of a build. A gate that joins a running build, or leaves
+it, changes the weight of that slice, and no step starts again. The slice of the start has
+the sum of the weights of the builds in it, as it alone competes with what is outside. So
+each build has its own weight there, however many run: by default 100, and a gate 400,
+against the 25 that all author runs together have from cap (`author_cpu_weight`, #6632).
+systemd takes at most 10000, so with a higher sum the builds share that. A new build takes
+the number of one without running steps. The next start that runs alone drops the slices
+and their weights, also those of a start that ended before its first step.
+
+A changed setting counts at once, for running steps too:
+
+    hgl-ai rules set builder.gate_cpu_weight.HOST 800 --reason TEXT
+
+That command needs the setting in `doc.rules.v2` (#6637). Without it the host file sets both.
+
+The figures are not compared with each other, so a gate can be given less than a build.
+Outside these slices, with systemd's 100 each inside the slice of the start, are the
+commands that the pool does not admit: Git, fetches and the preparation of a checkout. A
+lane without a step pool, a step on an SSH remote and a Linux host without systemd scopes
+have no weights. Nor has a host whose user manager was not given the `cpu` controller:
+systemd takes the setting there, and it does nothing. A weight that systemd refuses is
+logged, and tried again at the next change; the step runs all the same.
+
+On macOS both settings are read, checked and shown, and do nothing. There are no such
+groups there. A process can only be made to yield, and an ordinary user cannot take that
+back, so a running build could not get the weight of a gate that joins it.
+
+## Gates go first
+
+The operator can ask for one pushed change with
+`build run --purpose iterate --repo REPO --issue N --head SHA --unit UNIT --steps A,B`.
+This runs the named recipe steps with the manual trigger. No gate or automatic
+release tests follow. A bridge request may instead name `test.steps` for the
+tester. An empty selection is refused. List, status and log show `TEST`.
+Where a worker relay denies the build document, log still returns the bytes
+without a label.
+
+`rules set builder.test_slots.HOST.REPO N --reason TEXT` limits these builds
+within the host's slots. Missing or zero holds them in the queue. Raising
+the number wakes waiters and lowering it lets running builds finish.
+The debugger's `roles run-build` keeps its usual host slot with or without
+`--tests`. It needs no TEST slot. No iterate build can supply a gate.
+
+A build gets its checkout and its place on the host together, so a waiting build holds
+neither. Among builds that can start, gates go before ordinary builds. Each free place
+goes to the gate whose repository has the fewest gates running on this host.
+Ties and ordinary builds follow arrival order.
+A gate whose checkout is in use changes the order of no other build.
+Within a step pool gates also pass ordinary requests, even after their
+backfill window expires.
+
+Artifact and release builds take turns by repository, unit, platform and
+architecture across hosts. Each host records its intent before checking for
+running builds and earlier intents in hub revision order. A waiting peer
+returns its slot and names the build it waits for.
+Different units can run together. Each borrows the first free detached task
+checkout from 9300000000000000000 upwards, above the signed forge issue
+range. These numbers appear in `tree list`. Tree owns the claim as for Ready,
+and the builder verifies the exact head and its ancestry on main. The real
+landing keeps its own task number for cleanup.
+
+Before starting a queued artifact the builder checks for a later landing of
+that unit for the same platform and architecture. A queued submission in the
+ownership record counts even before its build record exists. The older build ends as
+`not-run` and names the newer build. Explicit retries keep their turn.
+Recipe activation uses the dedicated main checkout. Builds arriving during
+the refresh wait without a slot until the recipe has been checked.
+
+Local builds of one gate can use up to `resources.concurrency` places. Once
+the first unit verifies the merge and starts execution, units with the same
+repository, task, life, head and base can read that checkout together. Each
+verifies the source and has its own scratch, logs and output. Additional
+readers use cold build directories. Tree keeps the first build as its user
+until the last reader finishes cleanup. Remote builders and explicit role
+trees keep exclusive access. A queued build waiting for a known holder says
+`waits for the checkout of BUILD` with its build ID.
+
+Each reader checks for unresolved writers before using the checkout. A
+failed check withdraws the offer and sends pending readers back to the queue.
+On restart the builder uses the checkout key in `gate-readers/<build>` to
+reclaim that reader's scratch once the writers have settled.

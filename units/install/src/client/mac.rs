@@ -177,9 +177,10 @@ impl Role {
                     && s.manifests.is_empty()
                     && s.limits.is_none()
                     && s.load.is_none()
+                    && s.bridge.is_none()
                     && s.worker.is_none()
                     && !shared,
-            "landing, the workers' login, skills, manifests, limits, load and shared places do not belong in the home of the build role"
+            "landing, the workers' login, skills, manifests, limits, load, the bridge's figures and shared places do not belong in the home of the build role"
         );
         let mut units = s.program.keys().filter_map(|role| role.split('.').next());
         ensure!(
