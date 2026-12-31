@@ -85,14 +85,31 @@ impl Lander {
     pub(super) async fn keep(&self, name: String) {
         let mut news = self.repo(&name).news.subscribe();
         let mut lane = Lane::new(name);
+        let mut blocked = BTreeMap::new();
         loop {
             news.borrow_and_update();
             let figures = self.settings.current().figures;
             let result = self.round(&mut lane).await;
+            let now = self.now();
+            let alarm = operator_alarm(
+                &lane.told,
+                &mut blocked,
+                now,
+                figures.operator_alarm_seconds,
+            );
             let retry = lane.retry_delay(&figures);
             let held = result.as_ref().is_err_and(held_elsewhere);
             let (wait, why) = match result {
-                Ok((true, _)) => continue,
+                Ok((true, why)) => {
+                    if let Some(alarm) = alarm {
+                        let why = match why {
+                            Some(why) => beside(&alarm, &why),
+                            None => alarm,
+                        };
+                        self.note(&lane.repo, Some(why));
+                    }
+                    continue;
+                }
                 // Refresh the lease well inside its time.
                 Ok((false, None)) => {
                     let most = (figures.lease_seconds / figures.lease_refreshes).max(1);
@@ -106,8 +123,12 @@ impl Lander {
                 (Some(wait), Some(other)) => Some(beside(&wait, &other)),
                 (wait, other) => wait.or(other),
             };
+            let why = match (alarm, why) {
+                (Some(alarm), Some(other)) => Some(beside(&alarm, &other)),
+                (alarm, other) => alarm.or(other),
+            };
             self.note(&lane.repo, why);
-            let next = self.now() + seconds(wait);
+            let next = now + seconds(wait);
             let next = lane.train_recheck_at.map_or(next, |due| next.min(due));
             if !self.pause(&lane.repo, &mut news, next, held).await {
                 return;
@@ -167,6 +188,7 @@ impl Lander {
         if followed {
             let file = file?;
             lane.served = false;
+            lane.told.clear();
             // Held during the look, so that no merge event is set aside in the middle of it.
             let mut slot = r.slot.lock().await;
             let hub = self.hub.as_ref();
@@ -925,5 +947,63 @@ impl Lander {
             }
         }
         Ok(false)
+    }
+}
+
+/// Report reasons that have continuously required intervention across looks.
+fn operator_alarm(
+    told: &BTreeMap<String, Value>,
+    blocked: &mut BTreeMap<String, (String, Time)>,
+    now: Time,
+    seconds_before_alarm: u32,
+) -> Option<String> {
+    blocked.retain(|request, (reason, _)| {
+        told.get(request)
+            .and_then(|body| body["operator_action"].as_str())
+            == Some(reason)
+    });
+    let mut alarm = None;
+    for (request, body) in told {
+        let Some(reason) = body["operator_action"].as_str() else {
+            continue;
+        };
+        let (_, since) = blocked
+            .entry(request.clone())
+            .or_insert_with(|| (reason.into(), now));
+        if alarm.is_none() && now >= *since + seconds(seconds_before_alarm) {
+            alarm = Some(format!(
+                "{}#{} needs operator action: {reason}",
+                body["repo"].as_str().unwrap_or_default(),
+                body["pr"]
+            ));
+        }
+    }
+    alarm
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_alarm_waits_for_a_persistent_operator_block() {
+        let mut told = BTreeMap::from([(
+            "ask".to_owned(),
+            json!({
+                "repo": "demo", "pr": 40, "operator_action": "request a new read"
+            }),
+        )]);
+        let mut blocked = BTreeMap::new();
+        let at = Time::from_timestamp(1_000, 0).unwrap();
+        let elapsed = |n| at + seconds(n);
+        assert!(operator_alarm(&told, &mut blocked, at, 60).is_none());
+        assert!(operator_alarm(&told, &mut blocked, elapsed(59), 60).is_none());
+        assert_eq!(
+            operator_alarm(&told, &mut blocked, elapsed(60), 60).as_deref(),
+            Some("demo#40 needs operator action: request a new read")
+        );
+        told.clear();
+        assert!(operator_alarm(&told, &mut blocked, elapsed(61), 60).is_none());
+        assert!(blocked.is_empty());
     }
 }

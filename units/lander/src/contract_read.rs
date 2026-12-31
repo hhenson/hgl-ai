@@ -57,6 +57,19 @@ impl Present {
     }
 }
 
+/// An existing request cannot count for this visit. An operator must arrange
+/// another request if the head is to land on this visit.
+#[derive(Debug)]
+pub(crate) struct StaleRequest(String);
+
+impl std::fmt::Display for StaleRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StaleRequest {}
+
 /// The host of a bridge that sent an event of this kind and version.
 fn bridge<'a>(m: &'a Message, kind: &str, v: u32) -> Option<&'a str> {
     let ok = m.place.stream == hub::EVENTS
@@ -197,7 +210,7 @@ pub(crate) fn check(
     };
     let requests = || present().filter_map(move |m| request(m, t));
     let asked = requests().rfind(|asked| asked.trigger >= began);
-    let asked = asked.with_context(|| {
+    let asked = asked.ok_or_else(|| {
         let mut why = format!(
             "missing: the coordinator's request for the designer's read of the {what} at this head"
         );
@@ -206,10 +219,12 @@ pub(crate) fn check(
                 ": the one at EVT {} answers EVT {}, and this visit is proved only from EVT {began}",
                 old.m.place.seq, old.trigger
             );
+            return anyhow::Error::new(StaleRequest(why));
         } else if let Some(old) = originals.iter().rev().find_map(|m| request(m, t)) {
             why += &format!(": the one at EVT {} is {}", old.m.place.seq, earlier(after));
+            return anyhow::Error::new(StaleRequest(why));
         }
-        why
+        anyhow::Error::msg(why)
     })?;
     let designer = designer.context("missing: the rules name no single designer")?;
     ensure!(
@@ -877,6 +892,7 @@ mod tests {
         let events = read(&head);
         let originals = sorted(&events);
         let seen = |after| Seen {
+            raised: Default::default(),
             high: crate::risk::Issues::new(),
             stay: crate::risk::Stay::Opened,
             after,
@@ -903,7 +919,9 @@ mod tests {
         // On a later visit the same request before `after` is refused.
         let later = Present::of(&seen(0), Some(&visit(12, false)));
         assert_eq!((later.after, later.began), (12, 13));
-        let e = run(later).unwrap_err().to_string();
+        let error = run(later).unwrap_err();
+        assert!(error.is::<StaleRequest>());
+        let e = error.to_string();
         let want = "the one at EVT 7 is from before the branch's present visit, \
                     which counts after EVT 12";
         assert!(e.contains(want), "{e}");

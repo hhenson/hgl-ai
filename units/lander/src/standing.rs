@@ -230,6 +230,8 @@ struct Row {
 pub struct Standing {
     pub(crate) flow: Option<crate::flow::Flow>,
     join_failed: bool,
+    pub(crate) minimum_tier: Option<u8>,
+    operator_action: Option<String>,
     rows: BTreeMap<usize, Row>,
     /// In the order judged, for a caller that needs every item to hold.
     pub(crate) first: Option<anyhow::Error>,
@@ -281,6 +283,12 @@ impl Standing {
         } else if let Some(conflict) = e.downcast_ref::<WriterConflict>() {
             self.review = Some(json!(conflict));
         }
+        if e.is::<crate::contract_read::StaleRequest>()
+            || (row.status == Status::Missing && row.end.is_some())
+        {
+            self.operator_action
+                .get_or_insert_with(|| row.record.clone());
+        }
         let item = unmet.and_then(|u| u.item).unwrap_or(item);
         let old = self.rows.get(&item);
         if old.is_none_or(|old| old.status < row.status) {
@@ -316,6 +324,10 @@ impl Standing {
                     .is_some_and(|u| u.status == Status::Fails);
             self.join_failed |= join || veto;
             if join && !land {
+                if e.is::<crate::contract_read::StaleRequest>() {
+                    self.operator_action
+                        .get_or_insert_with(|| line(&e.to_string()));
+                }
                 self.record::<()>(9, Err(on(9, format!("cannot join: {e}"))));
             }
         }
@@ -540,6 +552,14 @@ impl Standing {
             "request":ask.request,
             "queue":{"place":place.0,"of":place.1}
         });
+        if outcome == "not_ready"
+            && let Some(why) = &self.operator_action
+        {
+            body["operator_action"] = json!(why);
+        }
+        if let Some(minimum) = self.minimum_tier {
+            body["minimum_tier"] = json!(minimum);
+        }
         if !units.is_empty() {
             body["units"] = json!(units);
         }

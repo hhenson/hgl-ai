@@ -94,6 +94,24 @@ pub(crate) fn owner_questions(settings: &Value, repo: &str, labels: &Labels) -> 
     Gate::read(settings, repo)?.check_questions(labels)
 }
 
+#[derive(Debug)]
+pub(crate) struct TierBelowMinimum {
+    pub minimum: u8,
+    labelled: Option<u8>,
+}
+
+impl std::fmt::Display for TierBelowMinimum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let minimum = self.minimum;
+        match self.labelled {
+            Some(tier) => write!(f, "PR tier {tier} below minimum {minimum}"),
+            None => write!(f, "missing PR tier (minimum {minimum})"),
+        }
+    }
+}
+
+impl std::error::Error for TierBelowMinimum {}
+
 impl Gate {
     fn read(settings: &Value, repo: &str) -> Result<Self> {
         ensure!(
@@ -152,13 +170,17 @@ impl Gate {
             || [&labels.issue, &labels.pr]
                 .into_iter()
                 .chain(&labels.closing)
-                .any(|s| s.high)
-            || touches(files, tier3_paths);
-        let floor = if high { 3 } else { 2 };
-        let minimum = floor.max(highest_tier(issue).unwrap_or(0));
-        let tier =
-            highest_tier(pr).with_context(|| format!("missing PR tier (minimum {minimum})"))?;
-        ensure!(tier >= minimum, "PR tier {tier} below minimum {minimum}");
+                .any(|s| {
+                    s.high
+                        || s.current
+                            .iter()
+                            .any(|name| hgl_ai_kit::landing::raises_tier(name))
+                });
+        let minimum = hgl_ai_kit::landing::minimum_tier(files, tier3_paths, high);
+        let labelled = highest_tier(pr);
+        let tier = labelled
+            .filter(|tier| *tier >= minimum)
+            .ok_or(TierBelowMinimum { minimum, labelled })?;
         let bar = (self.owner_bar
             && (self.bar == Bar::Owner
                 || self.signoff_paths.is_empty()
@@ -378,12 +400,15 @@ impl Remotes {
         let settings =
             toml::from_str::<Value>(&text).map_err(|_| anyhow::anyhow!("invalid landing TOML"))?;
         let gate = Gate::read(&settings, t.repo)?;
-        let result = gate.assess(&files, labels)?;
         ensure!(
             self.verify_target(t, mark, stage).await? == merge,
             "staged merge moved"
         );
-        Ok((result, text, gate.check_questions(labels)))
+        Ok((
+            gate.assess(&files, labels)?,
+            text,
+            gate.check_questions(labels),
+        ))
     }
 }
 

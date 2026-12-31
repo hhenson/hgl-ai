@@ -981,6 +981,7 @@ impl Handling<'_> {
                 let now = row.review.visit();
                 row.refusals.dropped(&a, now.as_ref());
                 row.refusals.hear(&a, now.as_ref());
+                row.review.lander_tier(&a);
                 row.routing.answered(&a);
                 false
             }

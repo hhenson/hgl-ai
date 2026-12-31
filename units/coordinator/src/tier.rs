@@ -319,32 +319,16 @@ pub(crate) fn pr_floors(labels: &[String]) -> Vec<String> {
     TIER_LABELS
         .into_iter()
         .map(|(_, name)| name)
-        .chain(["risk-high"])
+        .chain(["risk-high", "risk:sensitive"])
         .filter(|name| has_label(labels, name))
         .map(str::to_owned)
         .collect()
-}
-
-fn highest_tier(labels: &[String]) -> Option<u8> {
-    TIER_LABELS
-        .into_iter()
-        .find_map(|(tier, name)| has_label(labels, name).then_some(tier))
 }
 
 fn touches(files: &[String], prefixes: &[String]) -> bool {
     files
         .iter()
         .any(|path| prefixes.iter().any(|prefix| path.starts_with(prefix)))
-}
-
-// The v1 comparison has paths but no line counts. No small-fix discount.
-// Path lists belong to the landing file, never to a particular repository here.
-fn classify_diff(prefixes: &[String], files: &[String], risk_high: bool) -> u8 {
-    if risk_high || touches(files, prefixes) {
-        3
-    } else {
-        2
-    }
 }
 
 impl LandingSettings {
@@ -414,16 +398,12 @@ impl LandingSettings {
         class: Requirement,
     ) -> Result<Assessment, &'static str> {
         let gate = self.github.gate.get(repo).ok_or(NO_SETTINGS)?;
-        let risk_high = [issue, pr]
-            .iter()
-            .any(|labels| has_label(labels, "risk-high"));
+        let high = class.risk == Risk::Sensitive
+            || issue.iter().chain(pr).any(|name| {
+                name.eq_ignore_ascii_case("risk-high") || hgl_ai_kit::landing::raises_tier(name)
+            });
         let prefixes = gate.tier3_paths.as_deref().ok_or(NO_PATHS)?;
-        let mut tier = classify_diff(prefixes, files, risk_high)
-            .max(highest_tier(pr).unwrap_or(0))
-            .max(highest_tier(issue).unwrap_or(0));
-        if class.risk == Risk::Sensitive {
-            tier = tier.max(3);
-        }
+        let tier = hgl_ai_kit::landing::minimum_tier(files, prefixes, high);
         let bar = (gate.owner_bar
             && (gate.bar == Bar::Owner
                 || gate.signoff_paths.is_empty()

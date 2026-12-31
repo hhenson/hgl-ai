@@ -47,6 +47,7 @@ fn all_issues() -> Issues {
 fn judged(doc: &Value, stay: Stay, high: &[(&str, u64)], events: &[Message]) -> Result<Labels> {
     let high = high.iter().map(|(repo, n)| (short(repo), *n)).collect();
     let seen = Seen {
+        raised: Default::default(),
         high,
         stay,
         after: 0,
@@ -350,6 +351,7 @@ fn a_document_that_fails_a_readers_check_gives_no_credit() {
         assert_eq!(plain(&doc).unwrap_err().to_string(), why);
     }
     let seen = Seen {
+        raised: Default::default(),
         high: Issues::new(),
         stay: Stay::Opened,
         after: 0,
@@ -407,6 +409,7 @@ fn a_moved_issue_keeps_what_was_seen_under_its_first_name() {
 fn a_moved_issue_needs_the_events_under_both_names() {
     let doc = example("closing-issue-was-moved");
     let seen = Seen {
+        raised: Default::default(),
         high: Issues::new(),
         stay: Stay::Opened,
         after: 0,
@@ -446,6 +449,7 @@ fn the_pull_request_is_never_its_own_task() {
     doc["read"]["task"] = Value::Null;
     doc["read"]["complete"] = json!(false);
     let seen = Seen {
+        raised: Default::default(),
         high: Issues::new(),
         stay: Stay::Opened,
         after: 0,
@@ -623,6 +627,7 @@ async fn a_document_of_another_refresh_or_revision_is_no_proof() -> Result<()> {
     let doc = example("asked-for-a-landing");
     let name = "doc.forge.risk.demo.40";
     let seen = Seen {
+        raised: Default::default(),
         high: Issues::new(),
         stay: Stay::Opened,
         after: 0,

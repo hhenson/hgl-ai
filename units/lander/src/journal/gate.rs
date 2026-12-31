@@ -697,6 +697,11 @@ impl Gate<'_> {
             ),
             _ => None,
         };
+        let minimum_tier = tier
+            .as_ref()
+            .and_then(|result| result.as_ref().err())
+            .and_then(|error| error.downcast_ref::<crate::tier::TierBelowMinimum>())
+            .map(|error| error.minimum);
         // Where the tier is unknown, the review is required.
         let waived = match &tier {
             Some(Ok((tier, read, _))) if !tier.review_receipt && *read == settings => {
@@ -820,7 +825,11 @@ impl Gate<'_> {
         };
         let current =
             async { crate::tier::require_current(self.events, self.passed, current_evt().await?) };
-        st.take(1, current.await);
+        let current = current.await;
+        if current.is_ok() {
+            st.minimum_tier = minimum_tier;
+        }
+        st.take(1, current);
         if let Some((tier, tier_settings)) = &tier {
             if *tier_settings != settings {
                 st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));

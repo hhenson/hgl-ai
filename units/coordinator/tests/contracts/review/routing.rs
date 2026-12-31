@@ -26,6 +26,26 @@ fn status(seq: u64, main: &str) -> Message {
     m.body["main"] = json!(main);
     m
 }
+#[tokio::test]
+async fn a_lander_minimum_raises_the_candidate_after_the_landing_ask() {
+    let (p, ctx, _a) = regressions::joined().await;
+    assert_eq!(one(&ctx).await.choice.unwrap().assessment.tier, 2);
+    let mut raised = status(7, MAIN);
+    raised.body["minimum_tier"] = json!(3);
+    raised.body["outcome"] = json!("not_ready");
+    play(&ctx, &raised).await;
+    play(&ctx, &raised).await;
+    let told: Vec<_> = all(&p, "evt.coordinator.decision")
+        .into_iter()
+        .filter(|m| m.body["action"] == "candidate")
+        .map(|m| m.body["tier"].clone())
+        .collect();
+    assert_eq!(told, [2, 3]);
+    let assessment = one(&ctx).await.choice.unwrap().assessment;
+    assert_eq!(assessment.tier, 3);
+    assert!(assessment.review_receipt);
+}
+
 fn changed(seq: u64) -> Message {
     event("rules/evt.rules.changed.v1.examples/ok/set", seq)
 }
