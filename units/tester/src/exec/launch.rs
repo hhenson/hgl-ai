@@ -825,7 +825,8 @@ impl Launch {
                 r.launched = None;
                 r.exit = None;
                 r.error = Some(match refused {
-                    Some(Refused { why, mark }) => {
+                    Some(Refused { why, mark, unfit }) => {
+                        r.unfit = unfit;
                         r.absent = mark == packed::ABSENT;
                         r.blocked = mark == packed::BLOCKED;
                         let why = crate::redact::single_line(&why, 240);
@@ -994,6 +995,8 @@ struct Refused {
     why: String,
     /// What kind of reason it is, as the launcher marks its line.
     mark: &'static str,
+    /// The path of the workspace that is the reason, and the cause.
+    unfit: Option<(String, String)>,
 }
 #[derive(serde::Deserialize)]
 struct Outcome {
@@ -1075,6 +1078,7 @@ fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result
     let mut packed_exit = None;
     let mut packed_final_started = false;
     let mut packed_refused = None;
+    let mut unfit = None;
     let mut invalid = false;
     let mut diagnostic = None;
     let mut long_line = false;
@@ -1093,13 +1097,20 @@ fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result
                 } else if !long_line && let Some(code) = line.strip_prefix(packed::EXIT.as_bytes())
                 {
                     packed_exit = std::str::from_utf8(code).ok().and_then(|s| s.parse().ok());
+                } else if !long_line && let Some(path) = line.strip_prefix(packed::UNFIT.as_bytes())
+                {
+                    unfit = serde_json::from_slice(path).ok();
                 } else if !long_line
                     && let Some((why, mark)) = [packed::REFUSED, packed::ABSENT, packed::BLOCKED]
                         .into_iter()
                         .find_map(|mark| Some((line.strip_prefix(mark.as_bytes())?, mark)))
                 {
                     let why = String::from_utf8_lossy(why).into_owned();
-                    packed_refused = Some(Refused { why, mark });
+                    packed_refused = Some(Refused {
+                        why,
+                        mark,
+                        unfit: unfit.take(),
+                    });
                 } else if !long_line
                     && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line)
                     && value["cap"] == "result"
@@ -1305,6 +1316,22 @@ mod tests {
             assert_eq!(out.packed_final_started, started);
             assert!(log.is_empty());
         }
+    }
+
+    #[test]
+    fn a_refused_path_comes_with_its_cause() {
+        let result = serde_json::json!({"cap":"result","status":125,"command_status":125,
+            "memory_limit":false,"time_limit":false,"stopped":false});
+        let pair = ("a: b\n".to_owned(), "leads out".to_owned());
+        let line = serde_json::to_string(&pair).unwrap();
+        let (unfit, refused) = (packed::UNFIT, packed::REFUSED);
+        let evidence = format!("{unfit}{line}\n{refused}a: b: leads out\n{result}\n");
+        let mut log = Vec::new();
+        let CapReply::Result(out) = cap_output(evidence.as_bytes(), &mut log).unwrap() else {
+            panic!("missing cap result")
+        };
+        assert_eq!(out.packed_refused.unwrap().unfit, Some(pair));
+        assert!(log.is_empty());
     }
 
     #[test]

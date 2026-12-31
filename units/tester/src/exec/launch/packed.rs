@@ -25,6 +25,9 @@ pub(super) const REFUSED: &str = "tester-packed-refused=";
 /// The same, where `run` names what the pack does not have. No host can start it.
 pub(super) const ABSENT: &str = "tester-packed-absent=";
 
+/// The path of the workspace that it was refused for and the cause, as JSON, before that line.
+pub(super) const UNFIT: &str = "tester-packed-unfit=";
+
 /// The need whose compiler neither this host nor the step has.
 pub(super) const BLOCKED: &str = "tester-packed-blocked=";
 
@@ -37,6 +40,19 @@ impl std::fmt::Display for Blocked {
     }
 }
 impl std::error::Error for Blocked {}
+
+/// A path of the workspace, relative to it, that keeps the tests from being unpacked.
+#[derive(Debug)]
+struct Unfit {
+    path: String,
+    cause: String,
+}
+impl std::fmt::Display for Unfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path, self.cause)
+    }
+}
+impl std::error::Error for Unfit {}
 
 /// What `run` names and the pack does not have.
 #[derive(Debug)]
@@ -195,7 +211,8 @@ impl Boundary {
 
     /// Refuse a link that leads out. One already there would redirect an
     /// entry about to be unpacked, and one just unpacked would redirect a
-    /// later use. A dangling link counts by where its target would be.
+    /// later use. A dangling link counts by where its target would be, and one
+    /// that can lead nowhere is no danger.
     fn check_links(&self) -> io::Result<()> {
         self.walk_links(|_| {})
     }
@@ -246,7 +263,9 @@ impl Boundary {
         } else {
             relative
         };
-        io::Error::new(error.kind(), format!("{}: {error}", name.display()))
+        let path = name.display().to_string();
+        let cause = error.to_string();
+        io::Error::new(error.kind(), Unfit { path, cause })
     }
 
     fn open_dir(&self, dir: &Path, ends: &mut Ends) -> io::Result<Option<rustix::fs::Dir>> {
@@ -287,17 +306,11 @@ impl Boundary {
         Ok(metadata.is_dir())
     }
 
-    fn check_link(&self, path: &Path, ends: &mut Ends) -> io::Result<()> {
-        match self.resolve(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => self.check_dangling(path, ends),
-            other => other.map(drop),
-        }
-    }
-
-    /// Follow `link` by hand. A name that does not exist yet stands for a
-    /// file or directory that can still be made there. Each link is followed
-    /// once, and one that needs its own end has none, so no count is needed.
-    fn check_dangling(&self, link: &Path, ends: &mut Ends) -> io::Result<()> {
+    /// Read where `link` leads, name by name, so that the system follows no link. A
+    /// name that does not exist yet, or is below a file, stands for a file or directory
+    /// that can still be made there. Each link is read once, and one that needs its own
+    /// end leads nowhere, so no count is needed.
+    fn check_link(&self, link: &Path, ends: &mut Ends) -> io::Result<()> {
         use std::path::Component;
         let mut at = PathBuf::new();
         // What is left of each path, and the link whose target it is.
@@ -322,7 +335,8 @@ impl Boundary {
             match std::fs::read_link(&at) {
                 Ok(target) => match ends.get(&at) {
                     Some(Some(end)) => at = end.clone(),
-                    Some(None) => return Err(io::Error::other("link leads to itself")),
+                    // Without an end, neither has any link that is still open here.
+                    Some(None) => return Ok(()),
                     None => {
                         ends.insert(at.clone(), None);
                         let link = at.clone();
@@ -333,8 +347,17 @@ impl Boundary {
                 Err(e)
                     if matches!(
                         e.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::NotADirectory
+                            | io::ErrorKind::InvalidInput
                     ) => {}
+                // No file system here can hold this name.
+                Err(e)
+                    if e.raw_os_error() == Some(libc::ENAMETOOLONG)
+                        && part.as_os_str().len() > 255 =>
+                {
+                    return Ok(());
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -512,6 +535,9 @@ pub fn run() -> ExitCode {
                 Some(e) if e.is::<Blocked>() => BLOCKED,
                 _ => REFUSED,
             };
+            if let Some(Unfit { path, cause }) = e.get_ref().and_then(|e| e.downcast_ref()) {
+                eprintln!("{UNFIT}{}", serde_json::json!([path, cause]));
+            }
             eprintln!("{mark}{}", crate::redact::single_line(&e.to_string(), 240));
             ExitCode::from(125)
         }
@@ -546,7 +572,7 @@ fn walk_rechecks_a_listed_directory_before_opening_it() {
             Some("../../..") => {
                 assert_eq!(
                     result.unwrap_err().to_string(),
-                    "parent/work: path leaves the test workspace"
+                    "parent/work: link leaves the test workspace"
                 );
                 fs::remove_file(&dir).unwrap();
             }
@@ -555,6 +581,43 @@ fn walk_rechecks_a_listed_directory_before_opening_it() {
                 fs::remove_file(&dir).unwrap();
             }
         }
+    }
+}
+
+/// hgl-ai#7509: a link through a file, which a test had left, stopped the next step.
+#[test]
+fn a_link_that_leads_nowhere_stops_no_step_and_one_that_leads_out_is_named() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("pack");
+    fs::create_dir_all(root.join("left")).unwrap();
+    fs::create_dir(tmp.path().join("outside")).unwrap();
+    fs::write(root.join("left/file"), []).unwrap();
+    let boundary = Boundary::new(&root).unwrap();
+    let long = "x".repeat(300);
+    for (name, target) in [
+        ("nothing", "none"),
+        ("through", "file/none"),
+        ("through-up", "file/../none"),
+        ("self", "self"),
+        ("one", "two/more"),
+        ("two", "./one"),
+        ("to-loop", "one/../../.."),
+        ("long", &long),
+        ("inside", ".."),
+    ] {
+        symlink(target, root.join("left").join(name)).unwrap();
+    }
+    boundary.check_links().unwrap();
+    let link = root.join("left/away");
+    for target in ["../../outside", "../../none", "file/../../../none"] {
+        symlink(target, &link).unwrap();
+        let error = boundary.check_links().unwrap_err();
+        let Unfit { path, cause } = error.get_ref().unwrap().downcast_ref().unwrap();
+        assert_eq!(path, "left/away", "{target}");
+        assert_eq!(cause, "link leaves the test workspace", "{target}");
+        fs::remove_file(&link).unwrap();
     }
 }
 

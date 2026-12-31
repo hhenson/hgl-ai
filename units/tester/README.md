@@ -241,6 +241,9 @@ joined by `&&`, and the last one is a program:
 - `cd DIR`
 - `tar -xf artifacts/PATH`, which unpacks the whole archive. Names of members after the
   path are not accepted: put what a step needs alone into an archive of its own.
+  A link in the workspace that leads out of it, or would if its target were there, is
+  refused before and after. The reason names the path, the cause and the prerequisite that
+  left it. Any other link stops no step, also one that leads nowhere (hgl-ai#7509).
 - a program with a slash in its name, such as `tests/check` or `./check`, with its
   arguments. Quotes work as in a shell, but the word `&&` always joins two parts, also in
   quotes: no argument can be `&&`. Variables, patterns and pipes do not work.
