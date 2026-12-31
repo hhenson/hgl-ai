@@ -64,6 +64,8 @@ async fn a_backlog_round_writes_the_queue_and_survives_a_restart() {
     .unwrap();
     let command = || {
         let mut c = Command::new(binary());
+        // This fixture owns a private JetStream server and its own credentials.
+        c.env_remove("HGL_AI_RELAY");
         c.env("HGL_AI_HOST_FILE", &settings);
         c
     };
@@ -98,6 +100,14 @@ async fn a_backlog_round_writes_the_queue_and_survives_a_restart() {
     let store = live.admin().get_key_value("doc_state").await.unwrap();
     store.delete("task.hgl-ai.2385").await.unwrap();
     assert!(state.doc_get(key).await.unwrap().is_none());
+    // Observe just this index key from the hub account. One read restores
+    // the tail and one verifies the redelivery before acknowledgement.
+    let subject = format!(
+        "$JS.API.DIRECT.GET.KV_doc_state.$KV.doc_state.event.{:020}",
+        sent.place.seq
+    );
+    let mut reads = live.admin_client().subscribe(subject).await.unwrap();
+    live.admin_client().flush().await.unwrap();
     let _daemon = Daemon(command().arg("serve").spawn().unwrap());
     // Startup restores the deleted row before the next
     // issue event. Its original position and since time must survive.
@@ -106,6 +116,8 @@ async fn a_backlog_round_writes_the_queue_and_survives_a_restart() {
     forge.publish(publish("unlabelled")).await.unwrap();
     let second = writes.next().await.unwrap().unwrap();
     assert!(second.value.get("queue").is_none());
+    reads.drain().await.unwrap();
+    assert_eq!(reads.count().await, 2);
     let run = |args: &[&str]| {
         let o = command().args(args).arg("--json").output().unwrap();
         assert!(o.status.success(), "{:?}", o);

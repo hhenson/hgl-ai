@@ -380,7 +380,7 @@ impl Worker {
             r["reason"] = "incomplete compilation or pack".into();
             return self.save(h, d).await;
         }
-        let _guard = self.pack_changes.lock().await;
+        let _guard = deadline::waiting(self.pack_changes.lock()).await;
         let (bytes, digest) = match self.verify_pack(h, &d.value).await {
             Ok(bytes) => bytes,
             Err(error) if error.is::<HubError>() => return Err(error),

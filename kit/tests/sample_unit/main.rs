@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use hgl_ai_kit::command::{self, Command, Done};
 use hgl_ai_kit::hub::memory::{Ev, MemoryHub};
 use hgl_ai_kit::testing::contract;
 use hgl_ai_kit::testing::player::Player;
@@ -49,6 +50,38 @@ fn host_file(text: &str) -> HostFile {
 const LATE_REASON: &str = "late: received after its until";
 
 const HOST: &str = "[sample]\ngreeting = \"hello\"\n\n[other]\nkey = 1\n";
+
+/// The sample unit's command.
+struct SampleCommand;
+
+impl Command for SampleCommand {
+    fn unit(&self) -> &str {
+        "sample"
+    }
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+    fn checks(&self, _: &command::Ctx) -> Vec<hgl_ai_kit::Check> {
+        vec![hgl_ai_kit::Check::ok("greeting", "set")]
+    }
+    fn run(&self, _: &command::Ctx) -> anyhow::Result<Done> {
+        anyhow::bail!("no such verb")
+    }
+}
+
+/// The same commit as a service's `up` has, and in a build without a stamp none.
+#[test]
+fn a_commands_health_states_the_commit_of_its_build() {
+    let args = ["--json".to_owned(), "health".to_owned()];
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let stdin = &mut std::io::empty();
+    let code = command::run(&SampleCommand, &args, stdin, &mut out, &mut err);
+    assert_eq!(code, 0);
+    let health: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(health["unit"], "sample");
+    let stamp = option_env!("HGL_AI_BUILD_COMMIT").map(Value::from);
+    assert_eq!(health.get("running_commit"), stamp.as_ref());
+}
 
 async fn ask(player: &mut Player, running: &mut Running, what: &str, body: Value) -> Reply {
     let id = player.ask("sample", what, body).unwrap();
