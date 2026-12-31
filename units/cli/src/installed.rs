@@ -106,6 +106,19 @@ impl Installed {
         self.0.get(group).map_or(&[], Vec::as_slice)
     }
 
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The groups that more than one unit names, the front's own included.
+    pub fn conflicts(&self) -> Vec<&str> {
+        let contested = self
+            .0
+            .iter()
+            .filter(|(group, owners)| owners.len() > 1 || built_in(group));
+        contested.map(|(group, _)| group.as_str()).collect()
+    }
+
     pub fn help(&self, json: bool) -> super::Reply {
         use clap::CommandFactory as _;
         use hgl_ai_kit::command::{EXIT_FAIL, EXIT_OK};
@@ -117,7 +130,7 @@ impl Installed {
         text.push_str("\nInstalled groups:\n");
         for (group, owners) in &self.0 {
             if let [unit] = owners.as_slice()
-                && group != "help"
+                && !built_in(group)
             {
                 let mut row = json!({"group": group, "unit": unit.name, "job": unit.job});
                 if let Some(toml::Value::String(version)) = &unit.version {
@@ -127,8 +140,8 @@ impl Installed {
                 groups.push(row);
             } else {
                 let mut units = names(owners);
-                // The built-in owns help even without a CLI manifest.
-                if group == "help" {
+                // The front owns its built-ins even without a CLI manifest.
+                if built_in(group) {
                     units.push("cli");
                     units.sort_unstable();
                     units.dedup();
@@ -151,6 +164,10 @@ impl Installed {
             stderr: String::new(),
         }
     }
+}
+
+fn built_in(group: &str) -> bool {
+    super::BUILT_IN.contains(&group)
 }
 
 pub(crate) fn names(owners: &[Rc<Unit>]) -> Vec<&str> {

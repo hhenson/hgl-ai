@@ -230,3 +230,58 @@ fn nested_help_goes_to_the_group_owner() {
         assert_eq!(run["argv"], json!(args));
     }
 }
+
+fn health(root: &Path, args: &[&str]) -> (i32, Value) {
+    let words: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let reply = dispatch(root, &words, |_| panic!("health ran a unit")).unwrap();
+    let value: Value = serde_json::from_str(&reply.stdout).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let findings = contract::check(&examples(dir.path()), "health.v1", &value);
+    assert!(findings.is_empty(), "{value}: {findings:?}");
+    assert_eq!(value["unit"], "cli");
+    assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+    (reply.code, value["checks"][0].clone())
+}
+
+#[test]
+fn health_answers_with_and_without_a_command_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // Where deploy starts it, nothing is beside the program.
+    let (code, check) = health(root, &["--json", "health"]);
+    assert_eq!((code, &check["level"]), (0, &json!("ok")));
+
+    install(root, "owner", &["thread"]);
+    install(root, "deploy", &["deploy", "restart"]);
+    for args in [["--json", "health"], ["health", "--json"]] {
+        let (code, check) = health(root, &args);
+        assert_eq!((code, &check["level"]), (0, &json!("ok")));
+        assert_eq!(check["detail"], "3 installed");
+    }
+    let plain = dispatch(root, &["health".into()], |_| panic!("health ran a unit")).unwrap();
+    assert_eq!(plain.code, 0);
+    assert!(plain.stdout.starts_with("cli "), "{}", plain.stdout);
+    assert!(plain.stdout.contains("groups: 3 installed"));
+}
+
+#[test]
+fn health_names_a_contested_group_and_fails_on_an_unreadable_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // No unit can take the front's own health.
+    install(root, "owner", &["health", "thread"]);
+    let (code, check) = health(root, &["--json", "health"]);
+    assert_eq!((code, &check["level"]), (0, &json!("warn")));
+    assert!(check["detail"].as_str().unwrap().contains("health"));
+    let mut contracts = Contracts::open(&examples(root)).unwrap();
+    let help = record(&mut contracts, root, HELP, &["help", "--json"], None);
+    assert_eq!(
+        help["result"]["conflicts"],
+        json!([{"group":"health","units":["cli","owner"]}])
+    );
+
+    std::fs::write(root.join("units/owner/unit.toml"), "name = [").unwrap();
+    let (code, check) = health(root, &["--json", "health"]);
+    assert_eq!((code, &check["level"]), (1, &json!("fail")));
+    assert!(check["detail"].as_str().unwrap().contains("unit.toml"));
+}
