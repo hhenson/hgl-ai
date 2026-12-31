@@ -447,10 +447,7 @@ pub(crate) fn pack(
             archived,
         )?;
     }
-    let resources = match staged {
-        Some(staged) => staged.publish(tmp.path())?,
-        None => crate::exec::resource::prepare(lane, job, tmp.path(), cancel),
-    };
+    let resources = crate::exec::resource::finish(lane, job, tmp.path(), cancel, staged)?;
     if !resources.is_empty() {
         s.wall_ms = s
             .wall_ms

@@ -112,11 +112,15 @@ On a miss the builder checks out the full commit under `HGL_AI_RESOURCE_SRC`, in
 The repository and each resolved submodule URL must be configured on the host.
 Git metadata stays out of the producer's tree.
 For Cargo, name the pinned tree's workspace lock with `lock`.
+The builder checks the workspace root with Cargo and verifies the locked packages after fetching.
+Both phases use the same Rust toolchain, including a pin in the workspace or its ancestors inside the checkout.
+Read fetch failures with `build log BUILD --step @fetch-NAME-MODE.log`.
 The builder runs a locked fetch against the adjacent manifest in a separate sandbox and gives the producer a private Cargo home and target directory.
 The producer runs without network from the recipe directory with the default memory and time limits.
 Build needs stage resources before steps start and set `HGL_AI_RESOURCE_<NAME>` to a read-only directory on success.
 Omitting the mode selects `plain`.
-Without build needs, packing starts the producers.
+Only steps selected to run trigger early production.
+Packing reuses their archives and prepares the remaining resources.
 Only the tracked files
 matched by the checkout-relative globs are copied to its read-only source
 tree. Include the producer scripts and any generated sources there. The

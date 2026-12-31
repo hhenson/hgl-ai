@@ -7,7 +7,7 @@ use std::path::PathBuf;
 pub(super) struct Input {
     pub tree: PathBuf,
     pub cargo: Option<PathBuf>,
-    pub rustup: Option<PathBuf>,
+    pub rust: fetch_env::Rust,
     pub tools: Vec<PathBuf>,
 }
 
@@ -25,8 +25,11 @@ impl Input {
                 home.join("target").display().to_string(),
             ));
         }
-        if let Some(home) = &self.rustup {
+        if let Some(home) = &self.rust.rustup_home {
             env.push(("RUSTUP_HOME".into(), home.display().to_string()));
+        }
+        if let Some(channel) = &self.rust.toolchain {
+            env.push(("RUSTUP_TOOLCHAIN".into(), channel.clone()));
         }
     }
 }
@@ -39,74 +42,129 @@ impl Producer<'_> {
         let mut input = Input {
             tree,
             cargo: None,
-            rustup: self.lane.exec.resource_rustup()?,
+            rust: fetch_env::Rust::default(),
             tools: Vec::new(),
         };
         if let Some(lock) = &self.r.lock {
-            let root = crate::log::open_dir(&input.tree)?;
-            let lock = Path::new(lock);
-            let manifest = lock.with_file_name("Cargo.toml");
-            for path in [lock, &manifest] {
-                ensure!(
-                    crate::log::open_file(&root, path)?.metadata()?.is_file(),
-                    "invalid Cargo input"
-                );
-            }
-            // Cargo searches for configuration from cwd. Keep that directory
-            // empty and separate from both the checkout and producer scratch.
-            let run = base.join("fetch");
-            let cargo = base.join("cargo");
-            fs::create_dir(&run)?;
-            fs::create_dir(&cargo)?;
-            let home = crate::cache::service_home()?;
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            let program = fetch_env::find_on_path(&path, "cargo").context("cargo not found")?;
-            if fetch_env::rustup_proxy(&program, &path).is_none() {
-                input.tools = super::super::toolchain::distribution(&program, &home);
-            }
-            if let Ok(bin) = home.join(".cargo/bin").canonicalize() {
-                input.tools.push(bin);
-            }
-            let mut reads = vec![input.tree.as_path()];
-            reads.extend(input.tools.iter().map(PathBuf::as_path));
-            reads.extend(input.rustup.as_deref());
-            let launcher = self
-                .lane
-                .exec
-                .unit_launcher()
-                .context("missing resource launcher")?;
-            let launch = launcher.start("fetch", &[&run, &cargo], &reads)?;
-            let mut vars = vec![
-                ("HOME", run.as_os_str().to_owned()),
-                ("TMPDIR", run.as_os_str().to_owned()),
-                ("CARGO_HOME", cargo.as_os_str().to_owned()),
-            ];
-            if let Some(home) = &input.rustup {
-                vars.push(("RUSTUP_HOME", home.as_os_str().to_owned()));
-            }
-            let mut cmd = fetch_env::command(&program, &run, &vars);
-            cmd.args(["fetch", "--locked", "--manifest-path"])
-                .arg(input.tree.join(manifest));
             let log = self
                 .job
                 .opts
                 .log_dir
                 .join(format!("@fetch-{}-{}.log", self.r.name, self.r.mode));
+            if let Err(error) = self.fetch_locked(&mut input, base, Path::new(lock), &log) {
+                use std::io::Write;
+                if let Ok(mut file) = File::options().append(true).create(true).open(&log) {
+                    let _ = writeln!(file, "{error}");
+                }
+                return Err(error);
+            }
+        }
+        Ok(input)
+    }
+
+    fn fetch_locked(&self, input: &mut Input, base: &Path, lock: &Path, log: &Path) -> Result<()> {
+        let root = crate::log::open_dir(&input.tree)?;
+        let manifest = lock.with_file_name("Cargo.toml");
+        for path in [lock, &manifest] {
+            ensure!(
+                crate::log::open_file(&root, path)?.metadata()?.is_file(),
+                "invalid Cargo input"
+            );
+        }
+        let manifest = input.tree.join(manifest);
+        let lock = String::from_utf8(
+            super::super::fetch::bounded_read(&input.tree.join(lock))
+                .map_err(anyhow::Error::msg)?,
+        )?;
+        let cargo = base.join("cargo");
+        fs::create_dir(&cargo)?;
+        let gaps = || crate::cache::deps::cargo_gaps(&cargo, &lock).map_err(anyhow::Error::msg);
+        // Validate sources before any online Cargo command.
+        gaps()?;
+        let home = crate::cache::service_home()?;
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let program = fetch_env::find_on_path(&path, "cargo").context("cargo not found")?;
+        input.rust = self
+            .lane
+            .exec
+            .resource_rust(
+                &input.tree,
+                &manifest,
+                &program,
+                &self.job.opts.log_dir,
+                self.cancel,
+            )
+            .map_err(anyhow::Error::msg)?;
+        if fetch_env::rustup_proxy(&program, &path).is_none() {
+            input.tools = super::super::toolchain::distribution(&program, &home);
+        }
+        if let Ok(bin) = home.join(".cargo/bin").canonicalize() {
+            input.tools.push(bin);
+        }
+        let mut reads = vec![input.tree.as_path()];
+        reads.extend(input.tools.iter().map(PathBuf::as_path));
+        reads.extend(input.rust.rustup_home.as_deref());
+        let launcher = self
+            .lane
+            .exec
+            .unit_launcher()
+            .context("missing resource launcher")?;
+        // Each invocation searches for configuration from a fresh neutral cwd.
+        let invoke = |action: &str, args: &[&str]| -> Result<()> {
+            let run = base.join(action);
+            fs::create_dir_all(run.join("home"))?;
+            let mut vars = fetch_env::base(&run);
+            if !cfg!(target_os = "macos") {
+                // The explicit Homebrew CA bundle is specific to macOS.
+                vars.retain(|(key, _)| !matches!(*key, "SSL_CERT_FILE" | "NODE_EXTRA_CA_CERTS"));
+            }
+            vars.extend(fetch_env::cargo(&cargo, &input.rust));
+            let mut cmd = fetch_env::command(&program, &run, &vars);
+            cmd.arg(action)
+                .args(args)
+                .arg("--manifest-path")
+                .arg(&manifest);
             let spec = crate::cap::CapSpec::new(recipe::DEFAULT_MEMCAP_GB << 30)
                 .with_address_limit(false)
                 .with_time(crate::config::parse_duration(recipe::DEFAULT_TIME).unwrap());
-            let result = launch.run_piped(&cmd, spec, &log, self.cancel);
+            let result = launcher.start("fetch", &[&run, &cargo], &reads)?.run_piped(
+                &cmd,
+                spec,
+                log,
+                self.cancel,
+            );
             ensure!(
                 result.exit == Some(0)
                     && result.error.is_none()
                     && result.limit.is_none()
                     && !result.stopped
                     && !result.unreachable,
-                "locked Cargo fetch failed"
+                "cargo {action} failed"
             );
-            input.cargo = Some(cargo);
-        }
-        Ok(input)
+            Ok(())
+        };
+        // A member may have a stale sibling lock. Ask Cargo which manifest
+        // owns the workspace before allowing fetch to contact a registry.
+        invoke("locate-project", &["--workspace", "--offline"])?;
+        let located = fs::read_to_string(log)?;
+        let workspace = located.lines().find_map(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .and_then(|v| v["root"].as_str().map(PathBuf::from))
+        });
+        ensure!(
+            workspace.as_ref() == Some(&manifest),
+            "declared Cargo.lock is not the workspace lock"
+        );
+        invoke("fetch", &["--locked"])?;
+        let remaining = gaps()?;
+        ensure!(
+            remaining.is_empty(),
+            "{} locked packages missing or corrupt after fetch",
+            remaining.missing.len()
+        );
+        input.cargo = Some(cargo);
+        Ok(())
     }
 
     fn checkout(&self, dir: &Path, url: &str, rev: &str, depth: usize) -> Result<()> {

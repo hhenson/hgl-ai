@@ -259,7 +259,12 @@ impl Following {
                         *lane.serial_jobs.write().unwrap() = rules;
                     }
                     lane.artifact_limit.set(artifacts);
-                    lane.resource_limit.set(figures::resource_store(&cfg));
+                    let limit = figures::resource_store(&cfg);
+                    let previous = lane.resource_limit.get();
+                    lane.resource_limit.set(limit);
+                    if limit < previous && let Err(error) = crate::exec::resource::store::reduce(&lane.cfg.root.join("resource-store"),limit) {
+                        tracing::warn!(%error,"could not fully trim resource store after limit change");
+                    }
                     slots.resize(cfg.slots.unwrap_or(cfg.concurrency.max(1)), tests);
                     Ok(unknown)
                 },
@@ -420,4 +425,31 @@ async fn resource_budget_changes_live_independently_of_step_artifacts() {
         .unwrap();
     assert!(refused.is_err());
     assert_eq!(budget.get(), u64::MAX);
+    let store = root.path().join("resource-store");
+    let idle = store.join("a".repeat(64));
+    let busy = store.join("b".repeat(64));
+    for entry in [&idle, &busy] {
+        std::fs::create_dir_all(entry).unwrap();
+        std::fs::File::create(entry.join("payload"))
+            .unwrap()
+            .set_len(2 << 20)
+            .unwrap();
+    }
+    let held = crate::lock::FileLock::lock(&store.join("bb")).unwrap();
+    following
+        .apply(json!({"resource_store_mib":{"build-a":2}}))
+        .await
+        .unwrap()
+        .0
+        .unwrap();
+    assert!(!idle.exists());
+    assert!(busy.exists());
+    drop(held);
+    following
+        .apply(json!({"resource_store_mib":{"build-a":1}}))
+        .await
+        .unwrap()
+        .0
+        .unwrap();
+    assert!(!busy.exists());
 }

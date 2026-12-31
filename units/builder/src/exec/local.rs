@@ -1401,6 +1401,7 @@ impl Local {
     /// checkout or a removal, until the lock is dropped.
     pub(super) fn lock_clone(&self, clone: &str) -> Result<crate::lock::FileLock, HostError> {
         // A file beside the clone: across processes (a builder and `build shell`).
+        let _idle = crate::service::suspend_budget();
         crate::lock::FileLock::lock(Path::new(&format!("{clone}.lock")))
             .map_err(|e| HostError::Failed(format!("locking {clone}: {e}")))
     }
@@ -1713,8 +1714,56 @@ impl Executor for Local {
         self.sdk.keys().cloned().collect()
     }
 
-    fn resource_rustup(&self) -> std::io::Result<Option<PathBuf>> {
-        Ok(self.children_rustup_home(&crate::cache::service_home()?))
+    fn resource_rust(
+        &self,
+        checkout: &Path,
+        manifest: &Path,
+        cargo: &Path,
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<crate::cache::fetch_env::Rust, String> {
+        use super::toolchain;
+        use crate::cache::fetch_env;
+        let home = crate::cache::service_home().map_err(|e| e.to_string())?;
+        let rustup_home = self.children_rustup_home(&home);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let layout = self.fetch_layout()?;
+        let lock = match self.toolchain_dir() {
+            Some(dir) => dir.join(toolchain::INSTALL_LOCK),
+            None => layout.root.join("rustup-toolchain.lock"),
+        };
+        let src = toolchain::pin_dir(manifest.parent().unwrap(), checkout);
+        let selection = toolchain::Ensure {
+            src,
+            cargo: Some(cargo),
+            home: &home,
+            rustup_home: rustup_home.as_deref(),
+            path: &path,
+            root: &layout.root,
+            lock: &lock,
+            log_dir,
+            launcher: &self.launcher,
+        };
+        toolchain::ensure(&selection, cancel)?;
+        // Resolve a proxy outside the sandbox. A checkout pin overrides the
+        // host default for both the neutral fetch cwd and the producer.
+        if fetch_env::rustup_proxy(cargo, &path).is_some()
+            && let Some(pin) = toolchain::read_pin(src)?
+        {
+            return Ok(fetch_env::Rust {
+                rustup_home,
+                toolchain: Some(pin.channel),
+            });
+        }
+        fetch_env::resolve_rust(
+            &home,
+            rustup_home,
+            cargo,
+            &path,
+            &layout.root,
+            fetch_env::RESOLVE_LIMIT,
+        )
+        .map_err(|e| e.to_string())
     }
     fn resource_git(
         &self,

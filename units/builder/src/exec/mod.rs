@@ -274,6 +274,7 @@ impl ResourceWait {
 
     #[cfg(test)]
     pub(crate) fn notified(&self) {
+        let _idle = crate::service::suspend_budget();
         self.rx.recv().expect("the wait owns a sender");
     }
 
@@ -295,6 +296,7 @@ impl ResourceWait {
     }
 
     pub fn again(&self) -> Result<(), String> {
+        let _idle = crate::service::suspend_budget();
         let _ = self.rx.recv_timeout(Duration::from_millis(250));
         self.check()
     }
@@ -805,8 +807,15 @@ pub trait Executor: Send + Sync {
     /// Every SDK configured on the executor's host, by name: steps see them all
     /// (`HGL_SDK_<NAME>`); `needs` only requires one.
     fn sdk_names(&self) -> Vec<String>;
-    fn resource_rustup(&self) -> std::io::Result<Option<PathBuf>> {
-        Ok(None)
+    fn resource_rust(
+        &self,
+        _checkout: &Path,
+        _manifest: &Path,
+        _cargo: &Path,
+        _log_dir: &Path,
+        _cancel: &Cancel,
+    ) -> Result<crate::cache::fetch_env::Rust, String> {
+        Err("no local Rust toolchain".into())
     }
     fn resource_git(
         &self,

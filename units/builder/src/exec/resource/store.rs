@@ -14,7 +14,17 @@ pub(super) fn digest(path: &Path) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
-fn trim(root: &Path, key: &str, limit: u64) -> Result<()> {
+pub(crate) fn reduce(root: &Path, limit: u64) -> Result<()> {
+    if !root.try_exists()? {
+        return Ok(());
+    }
+    ensure!(root.symlink_metadata()?.is_dir(), "invalid resource store");
+    let _index = FileLock::lock(&root.join("index"))?;
+    trim(root, None, limit)
+}
+
+// A publisher already owns its shard. A live reduction owns no shard.
+fn trim(root: &Path, key: Option<&str>, limit: u64) -> Result<()> {
     let mut entries = Vec::new();
     let mut total = 0u128;
     for item in fs::read_dir(root)? {
@@ -39,10 +49,10 @@ fn trim(root: &Path, key: &str, limit: u64) -> Result<()> {
         if total <= u128::from(limit) {
             break;
         }
-        if id == key {
+        if Some(id.as_str()) == key {
             continue;
         }
-        let _lock = if shard(&id) == shard(key) {
+        let _lock = if Some(shard(&id)) == key.map(shard) {
             None
         } else {
             let Some(held) = FileLock::try_lock(&root.join(shard(&id)))? else {
@@ -103,7 +113,7 @@ pub(super) fn obtain(
         match take(&entry, key, dest, budget.get()) {
             Ok(sum) => {
                 let _index = index()?;
-                if let Err(error) = trim(root, key, budget.get()) {
+                if let Err(error) = trim(root, Some(key), budget.get()) {
                     tracing::warn!(%key, %error, "could not trim resource cache after reuse");
                 }
                 return Ok((false, sum));
@@ -136,7 +146,7 @@ pub(super) fn obtain(
         let _index = index()?;
         trim(
             root,
-            key,
+            Some(key),
             budget
                 .get()
                 .checked_sub(size)

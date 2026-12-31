@@ -194,7 +194,7 @@ pub struct Resource {
     pub output: String,
 }
 
-fn resource_name(name: &str) -> bool {
+pub(crate) fn resource_name(name: &str) -> bool {
     source_name_ok(name) && !name.contains('-')
 }
 

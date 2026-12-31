@@ -20,7 +20,13 @@ mod archive;
 #[cfg(target_os = "linux")]
 pub(super) mod offline;
 mod pinned;
-mod store;
+pub(crate) mod store;
+
+pub(crate) struct Build<'a> {
+    pub lane: &'a Lane,
+    pub job: &'a Prepared,
+    pub staged: Option<Staged>,
+}
 
 pub(crate) struct Staged {
     dir: tempfile::TempDir,
@@ -39,54 +45,85 @@ impl Staged {
 
 // Keep the verified tars outside step grants until packing. Only the
 // unpacked copies go beside the job's other read-only Git inputs.
-pub(crate) fn stage(
-    lane: &Lane,
-    job: &Prepared,
-    opts: &mut crate::driver::Options,
-    cancel: &Cancel,
-) -> Result<Option<Staged>> {
-    let needs: std::collections::BTreeSet<_> = job
-        .recipe
-        .steps
-        .iter()
-        .flat_map(|step| step.needs())
-        .filter_map(|need| match need {
-            recipe::Need::Resource(name, mode) => Some((name, mode)),
-            _ => None,
-        })
-        .collect();
-    if needs.is_empty() {
-        return Ok(None);
-    }
-    let root = lane.cfg.root.join("artifacts");
-    fs::create_dir_all(&root)?;
-    let dir = tempfile::tempdir_in(root)?;
-    let rows = prepare(lane, job, dir.path(), cancel);
-    for row in &rows {
-        let pair = (row.name.clone(), row.mode.clone());
-        if !needs.contains(&pair) || matches!(row.result, ResourceResult::Missing) {
-            continue;
+impl Build<'_> {
+    pub(crate) fn stage(
+        &mut self,
+        steps: &[&crate::Step],
+        opts: &mut crate::driver::Options,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        let (lane, job) = (self.lane, self.job);
+        let needs: std::collections::BTreeSet<_> = steps
+            .iter()
+            .flat_map(|step| step.needs())
+            .filter_map(|need| match need {
+                recipe::Need::Resource(name, mode) => Some((name, mode)),
+                _ => None,
+            })
+            .collect();
+        if needs.is_empty() {
+            return Ok(());
         }
-        let relative = format!("@resource/{}/{}", row.name, row.mode);
-        let tar = dir.path().join(format!("{relative}.tar"));
-        let target = Path::new(&job.ws.git_dependency_dir()).join(relative);
-        archive::unpack(&tar, &target)?;
-        opts.resources
-            .insert(pair, target.canonicalize()?.display().to_string());
+        let root = lane.cfg.root.join("artifacts");
+        fs::create_dir_all(&root)?;
+        let dir = tempfile::tempdir_in(root)?;
+        let rows = prepare(lane, job, dir.path(), cancel, |r| {
+            needs.contains(&(r.name.clone(), r.mode.clone()))
+        });
+        for row in &rows {
+            let pair = (row.name.clone(), row.mode.clone());
+            if matches!(row.result, ResourceResult::Missing) {
+                continue;
+            }
+            let relative = format!("@resource/{}/{}", row.name, row.mode);
+            let tar = dir.path().join(format!("{relative}.tar"));
+            let target = Path::new(&job.ws.git_dependency_dir()).join(relative);
+            archive::unpack(&tar, &target)?;
+            opts.resources
+                .insert(pair, target.canonicalize()?.display().to_string());
+        }
+        self.staged = Some(Staged { dir, rows });
+        Ok(())
     }
-    Ok(Some(Staged { dir, rows }))
 }
 
-pub(crate) fn prepare(
+pub(crate) fn finish(
     lane: &Lane,
     job: &Prepared,
     pack: &Path,
     cancel: &Cancel,
+    staged: Option<Staged>,
+) -> Result<Vec<ResourceRow>> {
+    let mut rows = match staged {
+        Some(staged) => staged.publish(pack)?,
+        None => Vec::new(),
+    };
+    let rest = prepare(lane, job, pack, cancel, |r| {
+        !rows
+            .iter()
+            .any(|row| row.name == r.name && row.mode == r.mode)
+    });
+    rows.extend(rest);
+    rows.sort_by_key(|row| {
+        job.recipe
+            .resources
+            .iter()
+            .position(|r| r.name == row.name && r.mode == row.mode)
+    });
+    Ok(rows)
+}
+
+fn prepare(
+    lane: &Lane,
+    job: &Prepared,
+    pack: &Path,
+    cancel: &Cancel,
+    selected: impl Fn(&Resource) -> bool,
 ) -> Vec<ResourceRow> {
     let platform = lane.exec.platform();
     let mut rows = Vec::new();
     for r in &job.recipe.resources {
-        if !r.platforms.contains(&platform) {
+        if !r.platforms.contains(&platform) || !selected(r) {
             continue;
         }
         let Some(script) = r.run.command(platform) else {
@@ -224,7 +261,7 @@ impl Producer<'_> {
         let identity = serde_json::to_vec(&(
             // The immutable commit covers the lock blob and every recursive
             // gitlink. No checkout or dependency fetch on a hit.
-            "resource.v2",
+            "resource.v3",
             pin.map(|dep| (dep, &lane.cfg.git_urls, &lane.cfg.rust_default)),
             &job.recipe.repo,
             &cwd,
@@ -275,7 +312,7 @@ impl Producer<'_> {
             let mut writable = vec![build.as_path(), tmp.as_path()];
             if let Some(input) = &pinned {
                 reads.push(&input.tree);
-                reads.extend(input.rustup.as_deref());
+                reads.extend(input.rust.rustup_home.as_deref());
                 reads.extend(input.tools.iter().map(|p| p.as_path()));
                 writable.extend(input.cargo.as_deref());
             }
