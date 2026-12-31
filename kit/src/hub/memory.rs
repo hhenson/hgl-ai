@@ -1848,6 +1848,42 @@ impl Hub for MemoryClient {
         Ok(self.hub.deliveries(name, filters.to_vec(), None))
     }
 
+    async fn note_readers(&self) -> Result<Vec<(String, Vec<String>)>> {
+        let own = format!("{}\0", self.identity);
+        let state = self.hub.lock();
+        Ok(state
+            .consumers
+            .iter()
+            .filter_map(|(key, consumer)| {
+                let durable = key.strip_prefix(&own)?;
+                let reader = consumer.readers.get(NOTES)?;
+                Some((durable.into(), reader.filters.clone()))
+            })
+            .collect())
+    }
+
+    async fn remove_note_reader(&self, durable: &str, empty_only: bool) -> Result<bool> {
+        check_durable(durable)?;
+        let name = format!("{}\0{durable}", self.identity);
+        let exists = {
+            let state = self.hub.lock();
+            state.consumers.get(&name).is_some_and(|c| {
+                c.readers.get(NOTES).is_some_and(|reader| {
+                    !empty_only
+                        || (c.pending_notes.is_empty()
+                            && !state
+                                .messages
+                                .iter()
+                                .any(|m| m.place.stream == NOTES && c.waiting(reader, m)))
+                })
+            })
+        };
+        if exists {
+            self.hub.remove_reader(&self.identity, durable, NOTES);
+        }
+        Ok(exists)
+    }
+
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<NoteInbox> {
         self.inbox(durable, seat.note_filters().map_err(HubError::Invalid)?)
     }

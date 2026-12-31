@@ -79,7 +79,8 @@ fn check_inbox_filters(durable: &str, existing: &[String], wanted: &[String]) ->
 }
 
 /// The note subjects of a control seat and of all its topics.
-fn control_inbox_filters(name: &str) -> Result<Vec<String>> {
+/// The note subjects of a control seat and all of its topics.
+pub fn control_inbox_filters(name: &str) -> Result<Vec<String>> {
     let seat = Seat::Control { name: name.into() };
     let mut filters = seat.note_filters().map_err(HubError::Invalid)?;
     let token = key_token(name).map_err(HubError::Invalid)?;
@@ -1227,6 +1228,36 @@ pub trait Hub: Send + Sync {
     /// three subjects is upgraded in the same way.
     async fn control_inbox(&self, _durable: &str, _name: &str) -> Result<NoteInbox> {
         Err(HubError::Invalid("note inboxes are unsupported".into()))
+    }
+
+    /// Open a worker inbox with a server-side inactivity limit.
+    async fn expiring_note_inbox(
+        &self,
+        durable: &str,
+        seat: &Seat,
+        _idle: std::time::Duration,
+    ) -> Result<NoteInbox> {
+        self.note_inbox(durable, seat).await
+    }
+
+    /// Open a control seat's inbox with a server-side inactivity limit.
+    async fn expiring_control_inbox(
+        &self,
+        durable: &str,
+        name: &str,
+        _idle: std::time::Duration,
+    ) -> Result<NoteInbox> {
+        self.control_inbox(durable, name).await
+    }
+
+    /// List this identity's durable note readers and their filters.
+    async fn note_readers(&self) -> Result<Vec<(String, Vec<String>)>> {
+        Ok(Vec::new())
+    }
+
+    /// Delete this identity's note reader while the caller holds its seat lock.
+    async fn remove_note_reader(&self, _durable: &str, _empty_only: bool) -> Result<bool> {
+        Ok(false)
     }
 
     /// The event or note with the id `id`; `None`: there is none. An identity that writes

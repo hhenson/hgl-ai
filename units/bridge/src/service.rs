@@ -64,6 +64,24 @@ impl Unit for Inbox {
             self.waiting
                 .check_seats(self.bus.host().unwrap_or_default()),
         ];
+        let seats = self.waiting.seat_count();
+        match self.bus.hub.note_readers().await {
+            Ok(readers) => {
+                let readers = readers
+                    .iter()
+                    .filter(|(reader, filter)| bound::reader_seat(reader, filter).is_some())
+                    .count();
+                checks.push(Check::ok(
+                    "note-readers",
+                    format!("{readers} seat note readers, {seats} seats"),
+                ));
+            }
+            Err(error) => checks.push(Check::warn(
+                "note-readers",
+                format!("{seats} seats, reader count unavailable: {error}"),
+                "check access to the note stream",
+            )),
+        }
         checks.extend(self.programs.formatter().await);
         match follow::health(&self.bus.direct()).await {
             Ok(check) => checks.extend(check),
@@ -388,7 +406,19 @@ pub(super) async fn start(
         if started.await.is_err() {
             return false;
         }
+        let sweep_bus = bridge.bus.clone();
+        let sweep_data = bridge.opts.data_dir.clone();
+        let sweep = async move {
+            let clock = sweep_bus.hub.clock();
+            loop {
+                if let Err(error) = bound::sweep_readers(&sweep_bus, &sweep_data).await {
+                    tracing::warn!(%error, "could not sweep note readers");
+                }
+                clock.until(clock.now() + chrono::Duration::days(1)).await;
+            }
+        };
         let served = tokio::select! {
+            _ = sweep => unreachable!("the note reader sweep runs until the bridge stops"),
             served = bridge.serve_inbox(rules, rx, stopped) => served,
             replayed = requests::serve_replays(replay_bus) => replayed.map(|()| None),
         };
@@ -869,6 +899,7 @@ impl Bridge {
         doc.revision = Some(live.revision);
         doc.writing = None;
         drop(doc);
+        bound::remove_reader(&bus, name, &format!("control-{name}"), true).await;
         self.retire(seat.doc, seat._lock).await
     }
 

@@ -44,6 +44,8 @@ pub struct Tuning {
     pub debt_retry_s: u32,
     /// A cleared worker's inbox closes after this many beats with no note.
     pub quiet_beats: u32,
+    /// How long a seat's note reader may have no bridge pulling from it.
+    pub note_reader_idle_s: u32,
     /// What a bound worker does now is stated at once when it changes, and
     /// again after this many beats without a change. Every reader of the event
     /// pays for each.
@@ -126,6 +128,7 @@ impl Default for Tuning {
             close_again_s: 30,
             debt_retry_s: HOUR_S,
             quiet_beats: 10,
+            note_reader_idle_s: 14 * 86_400,
             state_beats: 20,
             late_note_s: 30,
             hub_retry_s: 2,
@@ -182,6 +185,8 @@ impl Tuning {
         let zero = self.rows().into_iter().find(|(_, value)| *value == 0);
         let wrong = if let Some((key, _)) = zero {
             format!("{key} is 0")
+        } else if self.note_reader_idle_s < 14 * 86_400 {
+            "note_reader_idle_s is under 14 days".into()
         } else if self.hub_retry_s > BEAT_S {
             format!("hub_retry_s is over {BEAT_S}, the beat")
         } else if self.seat_lease_s < LEAST_LEASE_S {
@@ -212,11 +217,12 @@ impl Tuning {
         Err(invalid(&wrong))
     }
 
-    fn rows(&self) -> [(&'static str, u32); 28] {
+    fn rows(&self) -> [(&'static str, u32); 29] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
             ("quiet_beats", self.quiet_beats),
+            ("note_reader_idle_s", self.note_reader_idle_s),
             ("state_beats", self.state_beats),
             ("late_note_s", self.late_note_s),
             ("hub_retry_s", self.hub_retry_s),

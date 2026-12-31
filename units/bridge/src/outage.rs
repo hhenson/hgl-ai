@@ -384,6 +384,25 @@ impl Hub for Link {
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
         self.wait(id, |_| self.hub.fetch(id)).await
     }
+    async fn expiring_control_inbox(
+        &self,
+        durable: &str,
+        name: &str,
+        idle: std::time::Duration,
+    ) -> Result<NoteInbox> {
+        let mut inbox = self
+            .wait(durable, |_| {
+                self.hub.expiring_control_inbox(durable, name, idle)
+            })
+            .await?;
+        let link = self.clone();
+        inbox.deliveries = inbox
+            .deliveries
+            .map(move |d| d.map(|d| link.held(d)))
+            .boxed();
+        Ok(inbox)
+    }
+
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.wait(durable, |_| self.hub.settled(identity, durable, place))
             .await

@@ -570,7 +570,11 @@ impl SeatRt {
         }
         let inbox = bus
             .hub
-            .control_inbox(&format!("control-{}", cfg.name), &cfg.name)
+            .expiring_control_inbox(
+                &format!("control-{}", cfg.name),
+                &cfg.name,
+                std::time::Duration::from_secs(opts.tuning.note_reader_idle_s.into()),
+            )
             .await?;
         let owed = held::Owed::open(&inbox, bus.hub.clock().now());
         let gather = gather::Gather::open(bus.hub.clock().now(), inbox.opened_through);

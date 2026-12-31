@@ -16,6 +16,12 @@ access = "w"
 target = { kind = "subjects", subject = "note.>" }
 access = "w"
 
+# Release a seat's NOTE reader. JetStream's delete subject uses one token
+# for the whole durable name, and the bridge restricts it to its own identity.
+[[access]]
+target = { kind = "subjects", subject = "$JS.API.CONSUMER.DELETE.NOTE.*" }
+access = "w"
+
 # Who may send each req.bridge.<name> (page 3, "Who may ask what").
 [[request]]
 name = "req.bridge.run"

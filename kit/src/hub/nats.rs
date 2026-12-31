@@ -429,9 +429,8 @@ impl Conn {
         .await
     }
 
-    /// Strict creation also binds an identical durable atomically. Only the
-    /// one-time upgrade from a capped inbox needs an update. Never rewrite
-    /// an already upgraded durable, even on a reconnect.
+    /// Strict creation also binds an identical durable atomically. Upgrade
+    /// an older cap or inactivity limit in place to preserve delivery state.
     async fn open_inbox(&self, name: &str, config: pull::Config) -> Result<PullConsumer> {
         let subject = format!("{API_PREFIX}.CONSUMER.CREATE.{NOTES}.{name}");
         let what = format!("opening {NOTES}/{name}");
@@ -492,12 +491,18 @@ impl Conn {
                 "{what}: incompatible note consumer"
             )));
         }
-        if current.max_ack_pending == UNCAPPED {
+        if current.max_ack_pending == UNCAPPED
+            && (config.inactive_threshold.is_zero()
+                || current.inactive_threshold == config.inactive_threshold)
+        {
             return Ok(Some(PullConsumer::new(current, info, self.js.clone())));
         }
         // Preserve the original subjects and other settings. JetStream
         // updates by name. Refuse to bind if the generation changed.
         current.max_ack_pending = UNCAPPED;
+        if !config.inactive_threshold.is_zero() {
+            current.inactive_threshold = config.inactive_threshold;
+        }
         match stream.update_consumer(current).await {
             Ok(c) if c.cached_info().created == info.created => Ok(Some(c)),
             Ok(_) => Err(HubError::Invalid(format!(
@@ -649,12 +654,18 @@ impl NatsHub {
     }
 
     /// The inbox `durable` on the note subjects `filters`.
-    async fn inbox(&self, durable: &str, filters: Vec<String>) -> Result<NoteInbox> {
+    async fn inbox(
+        &self,
+        durable: &str,
+        filters: Vec<String>,
+        idle: Duration,
+    ) -> Result<NoteInbox> {
         check_durable(durable)?;
         let mut config = self.durable(durable, filters);
         // Any finite cap could hide the answer behind that many held notes.
         // Reader still pulls just one message on demand, including on reopen.
         config.max_ack_pending = UNCAPPED;
+        config.inactive_threshold = idle;
         let reader = self.reader(NOTES, config).await?;
         let info = reader.consumer.cached_info();
         Ok(NoteInbox {
@@ -2111,11 +2122,87 @@ impl Hub for NatsHub {
 
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<NoteInbox> {
         let filters = seat.note_filters().map_err(HubError::Invalid)?;
-        self.inbox(durable, filters).await
+        self.inbox(durable, filters, Duration::ZERO).await
     }
 
     async fn control_inbox(&self, durable: &str, name: &str) -> Result<NoteInbox> {
-        self.inbox(durable, control_inbox_filters(name)?).await
+        self.inbox(durable, control_inbox_filters(name)?, Duration::ZERO)
+            .await
+    }
+
+    async fn expiring_note_inbox(
+        &self,
+        durable: &str,
+        seat: &Seat,
+        idle: Duration,
+    ) -> Result<NoteInbox> {
+        let filters = seat.note_filters().map_err(HubError::Invalid)?;
+        self.inbox(durable, filters, idle).await
+    }
+
+    async fn expiring_control_inbox(
+        &self,
+        durable: &str,
+        name: &str,
+        idle: Duration,
+    ) -> Result<NoteInbox> {
+        self.inbox(durable, control_inbox_filters(name)?, idle)
+            .await
+    }
+
+    async fn note_readers(&self) -> Result<Vec<(String, Vec<String>)>> {
+        let stream = self.conn.stream(NOTES).await?;
+        let subject = format!("{API_PREFIX}.CONSUMER.LIST.{NOTES}");
+        let prefix = consumer_name(self.identity(), "");
+        self.conn
+            .guarded(&subject, async {
+                let mut consumers = stream.consumers();
+                let mut readers = Vec::new();
+                while let Some(info) = consumers
+                    .try_next()
+                    .await
+                    .map_err(|error| self.conn.failed("listing note readers", error))?
+                {
+                    let Some(durable) = info
+                        .config
+                        .durable_name
+                        .as_deref()
+                        .and_then(|name| name.strip_prefix(&prefix))
+                    else {
+                        continue;
+                    };
+                    let mut filters = info.config.filter_subjects;
+                    if !info.config.filter_subject.is_empty() {
+                        filters.push(info.config.filter_subject);
+                    }
+                    readers.push((durable.into(), filters));
+                }
+                Ok(readers)
+            })
+            .await
+    }
+
+    async fn remove_note_reader(&self, durable: &str, empty_only: bool) -> Result<bool> {
+        check_durable(durable)?;
+        let name = consumer_name(self.identity(), durable);
+        let stream = self.conn.stream(NOTES).await?;
+        if empty_only {
+            let Some(info) = self.conn.consumer_info(NOTES, &name).await? else {
+                return Ok(false);
+            };
+            if info.num_ack_pending != 0 || info.num_pending != 0 {
+                return Ok(false);
+            }
+        }
+        let subject = format!("{API_PREFIX}.CONSUMER.DELETE.{NOTES}.{name}");
+        self.conn.guarded(&subject, async {
+            match stream.delete_consumer(&name).await {
+                Ok(status) => Ok(status.success),
+                Err(error) if matches!(error.kind(), jetstream::stream::ConsumerErrorKind::JetStream(api)
+                    if api.error_code() == ErrorCode::CONSUMER_NOT_FOUND) => Ok(false),
+                Err(error) => Err(self.conn.failed("deleting a note reader", error)),
+            }
+        }).await
     }
 
     /// An identity that reads no note is not told of one. Where it writes notes, the id may
@@ -2790,6 +2877,58 @@ mod tests {
         assert_eq!(info(of).await.num_ack_pending, 1);
         assert_eq!(former.until().await.unwrap(), None);
         mine.ack().await.unwrap();
+    }
+
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn bridge_removes_only_its_reader_and_recreation_can_replay_a_waiting_note() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let server = LaidOut::start(&layout, &["bridge.host-a", "bridge.host-b"]).await;
+        let clock = Arc::new(crate::UtcClock);
+        let hub = server
+            .connect("bridge.host-a", clock.clone())
+            .await
+            .unwrap();
+        let other = server.connect("bridge.host-b", clock).await.unwrap();
+        let stream = server.admin().get_stream(NOTES).await.unwrap();
+        let seat = Seat::from_key("worker.impl.demo.12").unwrap();
+        let durable = "seat";
+        drop(hub.note_inbox(durable, &seat).await.unwrap());
+        drop(other.note_inbox(durable, &seat).await.unwrap());
+        let name = consumer_name(hub.identity(), durable);
+        let before = stream.consumer_info(&name).await.unwrap();
+        let idle = Duration::from_secs(14 * 86_400);
+        drop(hub.expiring_note_inbox(durable, &seat, idle).await.unwrap());
+        let upgraded = stream.consumer_info(&name).await.unwrap();
+        assert_eq!(upgraded.created, before.created);
+        assert_eq!(upgraded.config.inactive_threshold, idle);
+        assert_eq!(
+            hub.note_readers().await.unwrap(),
+            [(durable.into(), seat.note_filters().unwrap())]
+        );
+        let receipt = hub
+            .send_note_to(
+                &seat,
+                Draft::new("note.assign", serde_json::json!({"text":"work"})),
+            )
+            .await
+            .unwrap();
+        assert!(!hub.remove_note_reader(durable, true).await.unwrap());
+        assert!(hub.remove_note_reader(durable, false).await.unwrap());
+        assert!(!hub.remove_note_reader(durable, false).await.unwrap());
+        assert!(
+            stream
+                .consumer_info(&consumer_name(other.identity(), durable))
+                .await
+                .is_ok()
+        );
+        let mut inbox = hub.expiring_note_inbox(durable, &seat, idle).await.unwrap();
+        let next = inbox.deliveries.next().await.unwrap().unwrap();
+        assert_eq!(next.place(), &receipt.place);
+        next.ack().await.unwrap();
+        drop(inbox);
+        assert!(hub.remove_note_reader(durable, true).await.unwrap());
     }
 
     #[cfg(feature = "integration")]
