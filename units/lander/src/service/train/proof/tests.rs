@@ -1527,3 +1527,38 @@ fn a_probe_without_units_proves_the_failed_platform_and_what_was_asked_for() -> 
     );
     Ok(())
 }
+
+/// #7313: nobody waits for a search that is given up, so its stop is there also for a build
+/// that the builder is still admitting.
+#[tokio::test(start_paused = true)]
+async fn a_job_that_is_given_up_before_its_record_has_its_stop() -> Result<()> {
+    let gate = whole(2)?;
+    let (mut ask, _) = crate::plan::tests::staged_ask()?;
+    ask.request = gate.request()?;
+    ask.head = gate.tip().merge.clone();
+    ask.pr = gate.tip().pr;
+    let draft = plan::builder_request(
+        &ask,
+        (gate.after(), None),
+        &gate.members[0].staged.main,
+        plan::REPOSITORY,
+        "linux-x86_64",
+        "",
+        true,
+    )?;
+    let mut saved = job(&draft);
+    saved.unit = None;
+    let mark = format!("doc.lander.cancel.{}", saved.build);
+    let jobs = TrainJobs::from([(draft.id.clone().unwrap(), saved)]);
+    let (hub, _) = MemoryHub::scripted();
+    let lander = hub.connect("lander");
+    let work = cancel::Work::default();
+    let answers = plan::Asked::new();
+    let reason = format!("ended: replaced by {}", "e".repeat(40));
+    let stop = (reason.as_str(), seconds(30));
+    work.give_up(&lander, "demo", &gate, (&jobs, &answers), stop)
+        .await?;
+    let found = lander.doc_get(&mark).await?.unwrap();
+    assert_eq!(found.value["reason"], stop.0);
+    Ok(())
+}

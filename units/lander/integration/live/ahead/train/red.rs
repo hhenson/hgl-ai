@@ -1,6 +1,7 @@
 //! A red stack goes on without a person (#6557): the service loop of the lander, live
 //! settings files and real Git. The played builder decides by the members that a tip holds.
 use super::super::super::queue_renew::{edit, held_at, last_of};
+use super::super::super::risk::pull_labelled;
 use super::live::{enable, idle};
 use super::trial::{accepted, forge_list, in_order, main_is_built, pushes, requests};
 use super::units::asked_for;
@@ -1179,4 +1180,141 @@ async fn a_probe_at_fault_is_named_to_a_person() -> Result<()> {
 
     stack::leaves(&play.run, 35).await?;
     play.restarted().await?.lands(&[34, 36]).await?.stop().await
+}
+
+/// The label `hold` on this pull request, as the operator puts it.
+async fn is_held(play: &Play, pr: u64) -> Result<()> {
+    let fleet = &play.run.fleet;
+    let on = pull_labelled(&fleet.facts().await?, "held", &["tier-2", "hold"]);
+    let head = fleet.on(&format!("refs/pull/{pr}/head")).await?;
+    let on = for_other(&[on], &fleet.rig.staged.head, &head, pr - 34);
+    fleet.publish(&on).await
+}
+
+/// Whether the lander gave this work up.
+async fn is_given_up(play: &Play, job: &Message) -> Result<bool> {
+    let key = format!("doc.lander.cancel.{}", job.body["id"].as_str().unwrap());
+    Ok(play.run.fleet.hub("lander").doc_get(&key).await?.is_some())
+}
+
+fn waited_for_a_gate(play: &Play) -> bool {
+    (34..38).any(|pr| {
+        let all = told(&play.run.hub, pr);
+        all.iter().any(|m| row(m, 5).1.contains("earlier gate"))
+    })
+}
+
+const FOUR: [&str; 4] = ["src/a", "src/b", "src/c", "src/d"];
+
+/// #7313: the ask stays under a hold, and is gone after a drop. The probe never ends here.
+#[tokio::test]
+async fn a_search_that_a_member_left_is_given_up_and_the_rest_has_its_gate_at_once() -> Result<()> {
+    for held in [true, false] {
+        let red: Rule = |prs, _| prs.contains(&35);
+        let mut play = whole_stack_of(&FOUR, Work::BuildFails, 24, red).await?;
+        assert!(!play.step(|_| false).await?);
+        let before = requests(&play.run);
+        let probe = before.last().unwrap().clone();
+        assert_eq!(play.members(&probe).await?, BTreeSet::from([34, 35]));
+        assert!(!is_given_up(&play, &probe).await?);
+
+        play.done.insert(probe.env.id.clone());
+        match held {
+            true => is_held(&play, 35).await?,
+            false => stack::leaves(&play.run, 35).await?,
+        }
+        play.run
+            .until(|hub| gates(hub).len() == before.len() + 2)
+            .await?;
+        let rest = row_of(&["repository", "repository"], &[34, 36, 37]);
+        assert_eq!(play.asked().await?.pop().unwrap(), rest, "{held}");
+        assert!(is_given_up(&play, &probe).await?);
+        let play = play.lands(&[34, 36, 37]).await?;
+        assert!(!waited_for_a_gate(&play) && play.back().is_empty());
+        play.stop().await?;
+    }
+    Ok(())
+}
+
+/// The red tip is below the one that left, so the search is still of use.
+#[tokio::test]
+async fn a_search_goes_on_when_a_member_above_its_red_tip_leaves() -> Result<()> {
+    let red: Rule = |prs, _| prs.contains(&35);
+    let mut play = whole_stack_of(&FOUR, Work::BuildFails, 24, red).await?;
+    for _ in 0..2 {
+        assert!(!play.step(|_| false).await?);
+    }
+    let before = play.asked().await?;
+    let probe = requests(&play.run).pop().unwrap();
+    assert_eq!(before.last().unwrap().1, [34]);
+    is_held(&play, 37).await?;
+    let three = |hub: &MemoryHub| {
+        let gate = &last_of(hub, KEY)["train_gate"];
+        gate["members"].as_array().is_some_and(|m| m.len() == 3)
+    };
+    play.run.until(three).await?;
+    let mut play = play.restarted().await?;
+    idle(&play.run).await;
+    assert_eq!(play.asked().await?, before);
+    assert!(!is_given_up(&play, &probe).await?);
+    assert!(!play.step(|_| false).await?);
+    let back: Vec<_> = play.back().into_iter().map(|(pr, _)| pr).collect();
+    assert_eq!(back, [35]);
+    play.lands(&[34, 36]).await?.stop().await
+}
+
+/// What the probe builds is all that is left, so its work is a part of the new gate.
+#[tokio::test]
+async fn a_probe_of_all_that_is_left_is_kept_for_the_new_gate() -> Result<()> {
+    let red: Rule = |prs, _| prs.contains(&35);
+    for units in [false, true] {
+        let mut play = match units {
+            true => stack_of(&UNITS[..2], Work::BuildFails, 24, red).await?,
+            false => whole_stack_of(&FOUR[..2], Work::BuildFails, 24, red).await?,
+        };
+        assert!(!play.step(|_| false).await?);
+        let before = requests(&play.run);
+        let probe = before.last().unwrap().clone();
+        assert_eq!(play.members(&probe).await?, BTreeSet::from([34]));
+        stack::leaves(&play.run, 35).await?;
+        let whole = |hub: &MemoryHub| {
+            let gate = &last_of(hub, KEY)["train_gate"];
+            gate["members"].as_array().is_some_and(|m| m.len() == 1) && gate["search"].is_null()
+        };
+        play.run.until(whole).await?;
+        let mut play = play.restarted().await?;
+        idle(&play.run).await;
+        let after = requests(&play.run);
+        // The other platform, which the probe did not have.
+        assert_eq!(after.len(), before.len() + usize::from(!units), "{units}");
+        for job in &after[before.len()..] {
+            assert_eq!(job.body["head"], probe.body["head"]);
+            assert_ne!(job.body["platform"], probe.body["platform"]);
+        }
+        assert!(!is_given_up(&play, &probe).await?);
+        assert!(play.step(|hub| landings(hub) == [34]).await?);
+        assert_eq!(requests(&play.run).len(), after.len());
+        play.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_search_goes_on_when_a_member_joins_behind_it() -> Result<()> {
+    let red: Rule = |prs, unit| unit == "next" && prs.contains(&35);
+    let files = [UNITS[0], UNITS[1], UNITS[2], "units/demo/src/b"];
+    let (mut play, later) = stack_with_waiting(&files, 3, Work::BuildFails, 24, red).await?;
+    assert!(!play.step(|_| false).await?);
+    let before = requests(&play.run);
+    let gate = last_of(&play.run.hub, KEY)["train_gate"].clone();
+    assert!(gate["search"].is_object());
+    for ask in later {
+        accepted(&play.run, ask).await?;
+    }
+    play.run.until(|hub| !told(hub, 37).is_empty()).await?;
+    idle(&play.run).await;
+    assert_eq!(last_of(&play.run.hub, KEY)["train_gate"], gate);
+    assert_eq!(requests(&play.run).len(), before.len());
+    assert!(!is_given_up(&play, before.last().unwrap()).await?);
+    play.stop().await
 }

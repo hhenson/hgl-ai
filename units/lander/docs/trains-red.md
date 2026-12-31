@@ -13,6 +13,13 @@ the same `main`, passed. For the first member that is its own build.
 - **One member goes back for each search**, with `build_failed`: the failed step, what the
   record of the build or test says of it, and the earlier changes, with which alone the same
   passes. If the fault takes two changes together, it is the later one.
+- **A member that leaves ends the search** (#7313), by a drop, a new head, a hold or another
+  line that fails. The probe is stopped and not waited for: the rest gets its gate in the same
+  round. A line that is only missing can be back at the next look, so that waits for the
+  probe. The probe is kept where it is also the next step of the rest: all members up to the
+  red tip are still there and the search goes on, or the probe's own stack is all that is
+  left and its build counts for the whole gate. A member that joins changes no search, and a
+  gate that is no search is still waited for.
 - **Nothing lands from a probe.** What is left always gets a whole gate at its own tip.
 - **Once for each Ready.** `doc.lander.aside.<repo>.<pr>.<visit digest>` follows from the
   decision in the dispatch document, which the lease fences. It is written before the refusal

@@ -507,6 +507,7 @@ impl Lander {
             platforms: plan.platforms.clone(),
             search: None,
             restart: None,
+            sent: None,
         });
         // Keep gate-free membership in memory only. A previous job must
         // drain before the queue can be dispatched without its gate.
@@ -530,32 +531,53 @@ impl Lander {
             }
         }
         let without_gate = if untested { gate.take() } else { None };
-        // Rejudge the entire group. Any changed visit, parent, plan or
-        // member discards the search once the running work has finished.
+        let gone = |m: &Admission| {
+            refused_visits.contains(&m.staged.pr)
+                || !asks.iter().any(|(ask, _)| ask.request == m.request)
+                || lane.visits.as_ref().is_some_and(|v| {
+                    v.began(m.staged.pr).is_some() && !v.same_visit(m.staged.pr, &m.visit)
+                })
+        };
+        // A search is for its members. One that is known to be out ends it at once, also where
+        // the ask stays, as under a hold. One that only waits can be back at the next look.
+        let left = active.as_ref().is_some_and(|old| {
+            let kept_out = |m: &Admission| {
+                statuses.iter().any(|(ask, _, judged)| {
+                    ask.request == m.request && judged.standing.is_kept_out()
+                }) && !candidates.iter().any(|c| c.ask.request == m.request)
+            };
+            old.search.is_some() && old.members.iter().any(|m| gone(m) || kept_out(m))
+        });
+        // Rejudge the entire group. Any changed visit, parent, plan or member discards the
+        // search: at once if a member left, and else once the running work has finished.
         if let (Some(old), Some(next)) = (&active, &mut gate)
             && old.members == next.members
             && old.platforms == next.platforms
         {
             next.restart = old.restart.clone();
+            next.sent = old.sent.clone();
             if let Some(search) = &old.search {
                 if search.current(self.hub.as_ref()).await? {
                     next.search = Some(search.clone());
-                    if !later {
-                        train.isolating = Some(format!(
-                            "isolating {}: testing the first {} of {} members",
-                            search.failure,
-                            old.width(),
-                            old.members.len()
-                        ));
-                    }
                 } else {
                     next.restart();
                 }
             }
         } else if let Some(next) = &mut gate {
             // A drained gate left its events behind but no longer owns
-            // their jobs. Only an unchanged, saved gate keeps its ID.
-            next.restart();
+            // their jobs. Only an unchanged, saved gate keeps its ID, or
+            // one that takes over the probe under way.
+            let mut taken = false;
+            if left
+                && let Some(old) = &active
+                && let Some(search) = &old.search
+            {
+                let current = search.current(self.hub.as_ref()).await?;
+                taken = next.take_probe(old, &jobs, current)?;
+            }
+            if !taken {
+                next.restart();
+            }
         }
         if let Some(old) = active.as_ref().filter(|old| gate.as_ref() != Some(*old)) {
             train.isolating = None;
@@ -564,13 +586,7 @@ impl Lander {
             if let Some(batch) = train.live {
                 self.check_train_enabled(&lane.repo, batch)?;
             }
-            let withdrawn = old.members.iter().any(|m| {
-                refused_visits.contains(&m.staged.pr)
-                    || !asks.iter().any(|(ask, _)| ask.request == m.request)
-                    || lane.visits.as_ref().is_some_and(|v| {
-                        v.began(m.staged.pr).is_some() && !v.same_visit(m.staged.pr, &m.visit)
-                    })
-            });
+            let withdrawn = old.members.iter().any(gone);
             if let Some(batch) = train.live
                 && let Some(next) = &gate
             {
@@ -590,22 +606,40 @@ impl Lander {
             let replacement = gate
                 .as_ref()
                 .map_or(&old.members[0].staged.main, |g| &g.tip().merge);
-            if withdrawn {
+            let carried = match &gate {
+                Some(next) => next.keeps_work_of(Some(old))?,
+                None => false,
+            };
+            let stops = (withdrawn || left) && !carried;
+            if stops {
                 self.keep_lease(&lane.repo, r, s).await?;
             }
             let reason = format!("ended: replaced by {replacement}");
-            let stop = withdrawn.then(|| (reason.as_str(), seconds(s.figures.ask_seconds)));
-            if self
-                .cancellations
-                .train_ended(self.hub.as_ref(), &lane.repo, old, &jobs, &answers, stop)
-                .await?
-                .is_none()
+            let stop = stops.then(|| (reason.as_str(), seconds(s.figures.ask_seconds)));
+            let h = self.hub.as_ref();
+            let drains = if carried {
+                false
+            } else if left
+                && gate.is_some()
+                && let Some(stop) = stop
             {
+                let ends = self
+                    .cancellations
+                    .give_up(h, &lane.repo, old, (&jobs, &answers), stop);
+                Box::pin(ends).await?;
+                false
+            } else {
+                let ended = self
+                    .cancellations
+                    .train_ended(h, &lane.repo, old, &jobs, &answers, stop);
+                Box::pin(ended).await?.is_none()
+            };
+            if drains {
                 train.draining = Some(old.tip().merge.clone());
                 plans.clear();
             } else {
                 train.draining = None;
-                if !train.plan_only {
+                if !carried && !train.plan_only {
                     // From here on nothing says what the old gate cost.
                     answers = self.mended(s, r, &lane.repo, old).await?;
                 }
@@ -613,6 +647,14 @@ impl Lander {
         }
         if let Some(gate) = &gate {
             train.active = gate.members.len();
+            if let Some(search) = gate.search.as_ref().filter(|_| !later) {
+                train.isolating = Some(format!(
+                    "isolating {}: testing the first {} of {} members",
+                    search.failure,
+                    gate.width(),
+                    gate.members.len()
+                ));
+            }
         }
         if let Some(gate) = gate.as_ref().filter(|g| g.unit_train())
             && let Some(tip) = plans.get(gate.width() - 1)

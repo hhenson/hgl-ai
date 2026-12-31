@@ -350,6 +350,27 @@ impl Work {
         Ok((!pending && tests == finished).then_some(failed))
     }
 
+    /// Stop the work of a search that has no purpose any more. Unlike [Self::train_ended] this
+    /// is not waited for: each job has its durable stop, also one still being admitted.
+    pub(super) async fn give_up(
+        &self,
+        h: &dyn Hub,
+        repo: &str,
+        gate: &TrainGate,
+        (jobs, answers): (&TrainJobs, &plan::Asked),
+        stop: (&str, chrono::Duration),
+    ) -> Result<()> {
+        // Before the scan, so that each is either stopped here or in its snapshot.
+        for job in jobs.values() {
+            if !plan::recorded(h, &job.build).await? {
+                mark(h, &job.build, stop.0).await?;
+            }
+        }
+        self.train_ended(h, repo, gate, jobs, answers, Some(stop))
+            .await?;
+        Ok(())
+    }
+
     // Read each bucket once, then its changes. A gate failure concerns every
     // target, including builds whose replies were lost before a restart.
     async fn stop(
