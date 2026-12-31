@@ -282,6 +282,10 @@ pub struct Record {
     /// deploy's own roll is still to be removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancelling: Option<String>,
+    /// Path-free helper failure for the current order while its install
+    /// reservation can still outlive the command. Only inspection decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_failure: Option<String>,
     #[serde(default)]
     pub switch_seq: u64,
     /// When the helper last said that work goes on in a roll-back, Unix microseconds. The

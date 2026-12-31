@@ -186,6 +186,15 @@ async fn standby_reads_each_place_once_across_conflicts_and_deferred_views() -> 
 
 #[tokio::test(start_paused = true)]
 async fn index_rotation_during_each_traversal_defers_the_upgrade() -> Result<()> {
+    rotating_index(false).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_current_head_also_bounds_index_verification() -> Result<()> {
+    rotating_index(true).await
+}
+
+async fn rotating_index(current: bool) -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let mut active = load(&hub).await;
     let own = Arc::new(hub.connect("lander"));
@@ -201,7 +210,7 @@ async fn index_rotation_during_each_traversal_defers_the_upgrade() -> Result<()>
         active.take(&m, &figures).await?;
     }
     let mut legacy = active.head.clone();
-    legacy.writer_decisions = false;
+    legacy.writer_decisions = current;
     active.save_head(legacy).await?;
     let writer = async {
         for _ in 0..figures.decision_recovery_tries {
@@ -217,7 +226,10 @@ async fn index_rotation_during_each_traversal_defers_the_upgrade() -> Result<()>
         Ok::<_, anyhow::Error>(())
     };
     let ((), mut standby) = tokio::try_join!(biased; writer, History::open(own, &figures))?;
-    assert!(standby.recovery_pending());
+    assert!(standby.verify_index);
+    assert_eq!(standby.recovery_pending(), !current);
+    standby.maintain(&figures).await?;
+    assert!(!standby.verify_index);
     assert!(standby.mended().is_none());
     assert_eq!(standby.through(), 6);
     assert_eq!(seen(&mut standby, 1).await.0, [1, 2, 3, 4, 5, 6]);
@@ -253,6 +265,52 @@ async fn passed_decisions(hub: &MemoryHub) -> Result<(History, Vec<Message>)> {
     legacy.through = decisions.last().unwrap().place.seq;
     active.save_head(legacy).await?;
     Ok((active, decisions))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_wildcard_page_cannot_delay_retained_decisions_until_a_view() -> Result<()> {
+    for startup in [true, false] {
+        let (hub, _) = MemoryHub::scripted();
+        let (mut active, decisions) = passed_decisions(&hub).await?;
+        let own = Arc::new(hub.connect("lander"));
+        let place = hub
+            .connect("forge")
+            .publish(Draft::new("evt.forge.comment", json!({})))
+            .await?
+            .place;
+        let rows = Changes::from([(fact_key("*#*", place.seq), Some(json!("missing")))]);
+        let (root, _) = active.index.update(None, rows).await?;
+        spoil(&hub, HEAD, |head| {
+            head["through"] = json!(place.seq);
+            head["root"] = json!(root);
+            head["facts"] = json!(1);
+            head["indexed"] = json!(1);
+            let fields = head.as_object_mut().unwrap();
+            fields.remove("writer_decisions");
+            fields.remove("archived");
+        })
+        .await;
+        let figures = Figures::default();
+        let standby = if startup {
+            History::open(own.clone(), &figures).await?
+        } else {
+            let mut reader = History::saved(own.clone(), &figures).await?;
+            reader.maintain(&figures).await?;
+            reader
+        };
+        assert!(standby.verify_index && !standby.head.archived);
+        for m in &decisions {
+            hub.remove(&m.place);
+        }
+        let mut saved = History::saved(own, &figures).await?;
+        assert!(!saved.recovery_pending());
+        let wanted = BTreeSet::from([subject(Some("demo"), Some(101))]);
+        assert_eq!(
+            saved.find(&wanted).await?.into_values().collect::<Vec<_>>(),
+            decisions
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -2123,4 +2181,127 @@ async fn whole_through_stops_before_a_missing_range_and_is_none_after_a_remake()
     h.take(&second, &page(BIG)).await.unwrap();
     assert_eq!(h.missing(), [(1, 1)]);
     assert_eq!(h.whole_through(), Some((made, 0)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_control_turn_stays_archived_without_a_page_read_for_a_judgement() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let figures = Figures {
+        page_bytes: 1,
+        evidence_head_pages: 1,
+        ..Figures::default()
+    };
+    let mut h = History::open(Arc::new(hub.connect("lander")), &figures).await?;
+    let bridge = hub.connect("bridge");
+    let body = json!({"seat":{"kind":"control","name":"controller"}});
+    let place = bridge
+        .publish(Draft::new("evt.bridge.turn", body))
+        .await?
+        .place;
+    let control = bridge.read_at(&place).await?.unwrap();
+    assert!(h.take(&control, &figures).await?);
+    h.take(&event(&hub, "evt.forge.comment", 1).await, &figures)
+        .await?;
+    assert_eq!(h.head.indexed, 1);
+    assert_eq!(seen(&mut h, 1).await.0, [2]);
+    assert_eq!(h.read.len(), 0);
+
+    // Reopen with the former wildcard mapping, then with its migration saved.
+    let mut legacy = h.head.clone();
+    legacy.archived = false;
+    let archive = fact_key("archive", 1);
+    let page = h.index.get(legacy.root.as_ref(), &archive).await?.unwrap();
+    let changes = Changes::from([
+        (archive.clone(), None),
+        (fact_key("*#*", 1), Some(page.clone())),
+    ]);
+    let (root, old) = h.index.update(legacy.root.as_ref(), changes).await?;
+    legacy.root = root;
+    h.save_head(legacy).await?;
+    h.index.forget(old).await;
+    let mut standby = History::saved(Arc::new(hub.connect("lander")), &figures).await?;
+    assert!(load(&hub).await.head.archived);
+    // One reader cached the retired node and loses the head write.
+    // The other has to read the node and finds it gone.
+    for reader in [&mut h, &mut standby] {
+        reader.maintain(&figures).await?;
+        assert!(reader.verify_index);
+        reader.maintain(&figures).await?;
+        assert!(reader.head.archived && !reader.verify_index);
+    }
+    let mut reopened = load(&hub).await;
+    assert_eq!(
+        reopened
+            .index
+            .get(reopened.head.root.as_ref(), &archive)
+            .await?,
+        Some(page)
+    );
+    assert_eq!(seen(&mut reopened, 1).await.0, [2]);
+    assert_eq!(reopened.read.len(), 0);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_losing_rollover_leaves_only_the_winners_index() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let own = Arc::new(hub.connect("lander"));
+    let figures = Figures {
+        page_bytes: 1,
+        evidence_head_pages: 1,
+        ..Figures::default()
+    };
+    let mut winner = History::open(own.clone(), &figures).await?;
+    winner
+        .take(&event(&hub, "evt.forge.comment", 1).await, &figures)
+        .await?;
+    let mut loser = History::load(own.clone(), &figures).await?;
+    let next = event(&hub, "evt.forge.comment", 1).await;
+    winner.take(&next, &figures).await?;
+    let nodes = own.doc_keys(index::NODES).await?;
+    let err = loser.take(&next, &figures).await.unwrap_err();
+    assert!(matches!(
+        err.downcast_ref(),
+        Some(HubError::Conflict { .. })
+    ));
+    assert_eq!(own.doc_keys(index::NODES).await?, nodes);
+    assert_eq!(seen(&mut load(&hub).await, 1).await.0, [1, 2]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn deferred_check_survives_read_failure_and_reports_a_rebuild_once() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let own = hub.connect("lander");
+    let figures = Figures {
+        page_bytes: 1,
+        evidence_head_pages: 1,
+        ..Figures::default()
+    };
+    let mut active = load(&hub).await;
+    for _ in 0..2 {
+        active
+            .take(&event(&hub, "evt.forge.comment", 1).await, &figures)
+            .await?;
+    }
+    let key = own.doc_keys(index::NODES).await?.pop().unwrap();
+    hub.reads("reader", &[HEAD.into(), format!("{PAGES}>")]);
+    let mut standby = History::saved(Arc::new(hub.connect("reader")), &figures).await?;
+    standby.verify_index = true;
+    standby.maintain(&figures).await?;
+    assert!(standby.verify_index);
+    assert!(
+        hub.refused_reads()
+            .contains(&("reader".into(), key.clone()))
+    );
+    let rev = own.doc_get(&key).await?.unwrap().revision;
+    own.doc_delete(&key, rev).await?;
+    standby.hub = Arc::new(own);
+    standby.maintain(&figures).await?;
+    assert!(!standby.verify_index);
+    let registry = unread::Mended::default();
+    standby.report_mend(&registry);
+    assert!(standby.mended().is_none());
+    assert!(registry.lines().iter().any(|line| line.contains(HEAD)));
+    Ok(())
 }
