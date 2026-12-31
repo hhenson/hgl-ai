@@ -53,6 +53,17 @@ without a label.
 `rules set builder.test_slots.HOST.REPO N --reason TEXT` limits these builds
 within the host's slots. Missing or zero holds them in the queue. Raising
 the number wakes waiters and lowering it lets running builds finish.
+
+A task has at most one `iterate` build of its implementor. Taking one at another head
+ends the older one of the same task and life, queued or running, on whichever host. It ends
+as `not-run`, and its reason and `superseded_by` name the newer build. If its host is away for
+`waits.absent_for`, any peer that takes work ends it. The hub's order of the first requests
+tells which is newer (`asked_order`), not a clock or an ID, so a late delivery or a retry of
+the older ask ends too, and `again` of it is refused with the same reason. A record
+from before `asked_order` goes by the kit's record of its request. Where that is missing too,
+neither build ends the other. A build with `measurement` and the
+operator's `fresh` stay, as do a gate, a Ready and the builds of other roles.
+
 The debugger's `roles run-build` keeps its usual host slot with or without
 `--tests`. It needs no TEST slot. No iterate build can supply a gate.
 
