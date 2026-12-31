@@ -2,7 +2,7 @@
 use super::*;
 use hgl_ai_kit::clock::ScriptedClock;
 use hgl_ai_state::{BesideReads, Round, Shown};
-use saved::{entries, example_events, issue, overwrite, saved_folds, usable};
+use saved::{entries, example_events, issue, lists, overwrite, saved_folds, usable};
 use std::collections::BTreeSet;
 
 /// The writer, and one that reads beside it on a connection of its own name.
@@ -342,6 +342,29 @@ async fn a_writer_of_the_same_fold_saves_its_own_picture() {
     assert!(first.read_beside(old.hub.as_ref()).await.is_err());
 }
 
+#[tokio::test]
+async fn the_writer_lists_the_parts_again_only_after_a_save_beside_it() {
+    let (_, old, new, _) = pair();
+    let counted = rejection::RejectOnce::new(old.hub.clone());
+    let held = Ctx {
+        unit: "state".into(),
+        hub: counted.clone(),
+    };
+    let (first, second) = (of("old"), of("new"));
+    apply(&first, &held, issue(101), 1).await;
+    for seq in [2, 4] {
+        // The second round leaves parts of the first that no head names.
+        round(&second, &new).await;
+        lists(&counted);
+        apply(&first, &held, issue(100 + seq), seq).await;
+        assert_eq!(lists(&counted), ["list:doc.state.picture."]);
+        assert_eq!(saved_folds(&old).await, ["new", "old"]);
+        apply(&first, &held, issue(101 + seq), seq + 1).await;
+        assert_eq!(lists(&counted), [""; 0]);
+        assert_eq!(saved_folds(&old).await, ["new", "old"]);
+    }
+}
+
 // The writer lists the parts, then the other names one of them.
 #[tokio::test]
 async fn the_writer_removes_no_part_that_a_picture_saved_beside_it_names() {
@@ -373,6 +396,8 @@ async fn the_writer_removes_no_part_that_a_picture_saved_beside_it_names() {
     let stray = "doc.state.picture.0";
     old.hub.doc_create(stray, json!({"text":""})).await.unwrap();
 
+    // The list is made before the first save after a start.
+    let first = of("old");
     let removing = bus.gate(&format!("get:{stray}"));
     let ((), ()) = tokio::join!(apply(&first, &old, issue(103), 3), async {
         removing.reached().await;

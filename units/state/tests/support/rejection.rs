@@ -14,6 +14,7 @@ pub struct RejectOnce {
     reads: Arc<Mutex<Vec<String>>>,
     removal: Mutex<Option<(String, Arc<Removal>)>>,
     always: Mutex<Option<String>>,
+    part: Mutex<Option<(usize, bool)>>,
 }
 
 /// A removal that is held until it is let go.
@@ -31,6 +32,7 @@ impl RejectOnce {
             reads: Arc::default(),
             removal: Mutex::default(),
             always: Mutex::default(),
+            part: Mutex::default(),
         })
     }
 
@@ -50,13 +52,35 @@ impl RejectOnce {
         *self.always.lock().unwrap() = point.map(Into::into);
     }
 
+    /// Fail the making of one part of a saved picture, after `n` more of them. With
+    /// `written` only its answer is lost.
+    pub fn fail_part(&self, n: usize, written: bool) {
+        *self.part.lock().unwrap() = Some((n, written));
+    }
+
+    pub fn part_failed(&self) -> bool {
+        self.part.lock().unwrap().is_none()
+    }
+
+    /// Some: the making of `name` fails, and whether it is written.
+    fn fails(&self, name: &str) -> Option<bool> {
+        let part = name.strip_prefix("doc.state.picture.")?;
+        if part.starts_with("head.") {
+            return None;
+        }
+        let mut next = self.part.lock().unwrap();
+        let (n, written) = (*next)?;
+        *next = n.checked_sub(1).map(|n| (n, written));
+        (n == 0).then_some(written)
+    }
+
     pub fn fired(&self) -> bool {
         self.point.lock().unwrap().is_none()
     }
 
     /// The names of the documents read since the last call. Among them, in order:
     /// `consume:<durable>` as it is opened, `given` for each delivery of it and
-    /// `publish:<kind>`.
+    /// `publish:<kind>`, and `list:<prefix>`.
     pub fn take_reads(&self) -> Vec<String> {
         std::mem::take(&mut self.reads.lock().unwrap())
     }
@@ -131,7 +155,14 @@ impl Hub for RejectOnce {
         self.hub.doc_get_at(name, revision).await
     }
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
-        self.hub.doc_create(name, value).await
+        let fails = self.fails(name);
+        if fails != Some(false) {
+            let made = self.hub.doc_create(name, value).await;
+            if fails.is_none() {
+                return made;
+            }
+        }
+        Err(HubError::Invalid(format!("no answer for {name}")))
     }
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
         self.check(name)?;
@@ -158,6 +189,7 @@ impl Hub for RejectOnce {
                 reason: "opening the listing timed out".into(),
             });
         }
+        self.reads.lock().unwrap().push(format!("list:{prefix}"));
         self.check(prefix)?;
         self.hub.doc_keys(prefix).await
     }

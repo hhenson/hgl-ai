@@ -8,11 +8,14 @@
 //! change is not written again, also where two folds share it, and the head
 //! always names whole parts of one save.
 use super::*;
+use hgl_ai_kit::Revision;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 const HEADS: &str = "doc.state.picture.head.";
 const PARTS: &str = "doc.state.picture.";
+/// Written by each save beside the writer, so that the writer lists again only then.
+const BESIDE: &str = "doc.state.picture.beside";
 // As a string in JSON a part can take twice its size, below the hub's limit.
 const PART_BYTES: usize = 500 * 1024;
 /// The issues whose tasks are saved together. Work is mostly on issues with
@@ -62,6 +65,42 @@ impl Head {
 struct Section {
     name: String,
     parts: Vec<String>,
+}
+
+/// What the writer knows of the saved pictures in the hub. A list makes the hub look
+/// through its whole store, so there is one before the first save, and then only after
+/// a save beside the writer (`BESIDE`). It lasts as long as the claim.
+#[derive(Clone, Default)]
+pub(super) struct Listed {
+    /// `BESIDE` as it was before the list.
+    beside: Option<Revision>,
+    /// Of the other folds.
+    heads: BTreeSet<String>,
+    parts: BTreeSet<String>,
+    /// Parts whose write or removal may have failed. Each is looked at by its key.
+    unsure: BTreeSet<String>,
+}
+impl Listed {
+    async fn read(hub: &dyn Hub, own: &str, beside: Option<Revision>) -> Result<Self> {
+        let mut keys = hub.doc_keys(PARTS).await?;
+        keys.retain(|key| key != own && key != BESIDE);
+        let (heads, parts) = keys.into_iter().partition(|key| key.starts_with(HEADS));
+        Ok(Self {
+            beside,
+            heads,
+            parts,
+            unsure: BTreeSet::new(),
+        })
+    }
+    fn gone(&mut self, key: &str) {
+        self.heads.remove(key);
+        self.parts.remove(key);
+        self.unsure.remove(key);
+    }
+}
+
+async fn beside_mark(hub: &dyn Hub) -> Result<Option<Revision>> {
+    Ok(hub.doc_get(BESIDE).await?.map(|doc| doc.revision))
 }
 
 /// The saved picture with the entries after it, up to `before`, or why the
@@ -220,7 +259,20 @@ async fn load(hub: &dyn Hub, head: &Head, reading: &Reading) -> Result<Option<Pi
 
 /// Write `picture`, whose documents and index entries are all written. Of the
 /// other folds' pictures, the one that reaches furthest stays.
-pub(super) async fn save(hub: &dyn Hub, picture: &Picture, reading: &Reading) -> Result<()> {
+pub(super) async fn save(hub: &dyn Hub, picture: &mut Picture, reading: &Reading) -> Result<()> {
+    // Kept also where the save fails: it says what is not known to be written.
+    let mut listed = picture.listed.take();
+    let done = save_listed(hub, picture, &mut listed, reading).await;
+    picture.listed = listed;
+    done
+}
+
+async fn save_listed(
+    hub: &dyn Hub,
+    picture: &Picture,
+    listed: &mut Option<Listed>,
+    reading: &Reading,
+) -> Result<()> {
     // Read before the check of the writer, and there from then on. A writer that
     // takes over later and discards the head makes the write below fail.
     let own = reading.fold.head();
@@ -236,14 +288,13 @@ pub(super) async fn save(hub: &dyn Hub, picture: &Picture, reading: &Reading) ->
     // removes them, it removes this head first: that or the write below fails.
     let kept: BTreeSet<_> = old.into_iter().flat_map(Head::parts).collect();
     check_writer(hub, picture.writer).await?;
-    let (mut heads, there): (BTreeSet<String>, BTreeSet<_>) = hub
-        .doc_keys(PARTS)
-        .await?
-        .into_iter()
-        .partition(|key| key.starts_with(HEADS));
-    heads.remove(&own);
-    let kept = kept.intersection(&there).cloned().collect();
-    let (sections, used) = put_parts(hub, picture, &kept, reading).await?;
+    let beside = beside_mark(hub).await?;
+    let listed = match listed {
+        Some(known) if known.beside == beside => known,
+        _ => listed.insert(Listed::read(hub, &own, beside).await?),
+    };
+    let kept = kept.intersection(&listed.parts).cloned().collect();
+    let (sections, used) = put_parts(hub, picture, &kept, listed, reading).await?;
     let head = serde_json::to_value(Head {
         epoch: picture.epoch.clone(),
         through: picture.through,
@@ -256,7 +307,7 @@ pub(super) async fn save(hub: &dyn Hub, picture: &Picture, reading: &Reading) ->
     if !owns(hub, picture.writer).await? {
         return discard(hub, &reading.fold).await;
     }
-    match reclaim(hub, picture, &own, heads, there, used).await {
+    match reclaim(hub, picture, listed, used).await {
         // Another writer took over and uses it. The next save removes the rest.
         Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => Ok(()),
         done => done,
@@ -270,6 +321,7 @@ pub(super) async fn save(hub: &dyn Hub, picture: &Picture, reading: &Reading) ->
 /// The writer goes on saving its own picture, and removes each part that no head
 /// names. So this one's head is set aside first: a removal of parts that began before
 /// the last write here removes that head first, or finds it changed (`reclaim`).
+/// `BESIDE` is written after that and before any part: it has the writer list again.
 /// Nothing is removed here.
 pub(super) async fn save_beside(
     hub: &dyn Hub,
@@ -290,7 +342,9 @@ pub(super) async fn save_beside(
         Err(HubError::Conflict { .. }) => return Ok(false),
         written => written?,
     };
-    let (sections, _) = put_parts(hub, picture, &BTreeSet::new(), reading).await?;
+    write_again(hub, BESIDE, || json!({})).await?;
+    let (kept, mut listed) = (BTreeSet::new(), Listed::default());
+    let (sections, _) = put_parts(hub, picture, &kept, &mut listed, reading).await?;
     if !is_beside(hub, picture, reading).await? {
         return Ok(false);
     }
@@ -319,11 +373,12 @@ async fn is_beside(hub: &dyn Hub, picture: &Picture, reading: &Reading) -> Resul
 }
 
 /// Write the parts of `picture` but those in `kept`. Gives what its head says of
-/// them, and their keys.
+/// them, and their keys. `listed` has each from before its write.
 async fn put_parts(
     hub: &dyn Hub,
     picture: &Picture,
     kept: &BTreeSet<String>,
+    listed: &mut Listed,
     reading: &Reading,
 ) -> Result<(Vec<Section>, BTreeSet<String>)> {
     let mut used = BTreeSet::new();
@@ -339,7 +394,10 @@ async fn put_parts(
             let part = digest(piece);
             let key = format!("{PARTS}{part}");
             if !used.contains(&key) && !kept.contains(&key) {
-                put_part(hub, &key, piece).await?;
+                listed.unsure.insert(key.clone());
+                write_again(hub, &key, || json!({"text":piece})).await?;
+                listed.unsure.remove(&key);
+                listed.parts.insert(key.clone());
             }
             used.insert(key);
             parts.push(part);
@@ -350,12 +408,13 @@ async fn put_parts(
 }
 
 /// Write a part that this fold's head does not name yet, also over an equal one:
-/// a writer from before can be about to remove that, by its revision.
-async fn put_part(hub: &dyn Hub, key: &str, piece: &str) -> Result<()> {
+/// a writer from before can be about to remove that, by its revision. `value` is for
+/// one that is not there.
+async fn write_again(hub: &dyn Hub, key: &str, value: impl Fn() -> Value) -> Result<()> {
     loop {
         let written = match hub.doc_get(key).await? {
             Some(doc) => hub.doc_update(key, doc.value, doc.revision).await,
-            None => hub.doc_create(key, json!({"text":piece})).await,
+            None => hub.doc_create(key, value()).await,
         };
         match written {
             Err(HubError::Conflict { .. }) => {}
@@ -367,60 +426,59 @@ async fn put_part(hub: &dyn Hub, key: &str, piece: &str) -> Result<()> {
 /// Remove what neither this picture nor the furthest of the others names. The
 /// revisions are read before the check of the writer. So one that takes over
 /// later and uses a part has changed its revision, and the removal fails. One that
-/// saves beside this writer (`save_beside`) changes its head before it uses a part. So
-/// the heads are looked at again after the revisions.
+/// saves beside this writer (`save_beside`) changes its head and then `BESIDE` before it
+/// uses a part. So `BESIDE` is looked at again after the revisions.
 async fn reclaim(
     hub: &dyn Hub,
     picture: &Picture,
-    own: &str,
-    heads: BTreeSet<String>,
-    there: BTreeSet<String>,
+    listed: &mut Listed,
     mut used: BTreeSet<String>,
 ) -> Result<()> {
     let mut others = Vec::new();
-    let mut seen = BTreeMap::new();
-    for key in heads {
-        if let Some(doc) = hub.doc_get(&key).await? {
-            seen.insert(key.clone(), doc.revision);
-            // None: it was discarded, or no longer holds.
-            let head = serde_json::from_value::<Head>(doc.value)
-                .ok()
-                .filter(|head| head.epoch == picture.epoch);
-            let through = head.as_ref().map(|head| head.through);
-            others.push((through, doc.revision, key, head));
-        }
+    for key in listed.heads.clone() {
+        let Some(doc) = hub.doc_get(&key).await? else {
+            listed.gone(&key);
+            continue;
+        };
+        // None: it was discarded, or no longer holds.
+        let head = serde_json::from_value::<Head>(doc.value)
+            .ok()
+            .filter(|head| head.epoch == picture.epoch);
+        let through = head.as_ref().map(|head| head.through);
+        others.push((through, doc.revision, key, head));
     }
     others.sort_by_key(|(through, revision, ..)| (*through, revision.0));
     if let Some((.., head)) = others.pop_if(|(through, ..)| through.is_some()) {
-        used.extend(head.into_iter().flat_map(Head::parts));
+        let parts: Vec<_> = head.into_iter().flat_map(Head::parts).collect();
+        // A save beside this one can have written some after the list.
+        listed.unsure.extend(parts.iter().cloned());
+        used.extend(parts);
     }
     // A head goes before its parts, so that none is left without them.
     let mut gone: Vec<_> = others
         .into_iter()
         .map(|(_, at, key, _)| (key, at))
         .collect();
+    let there: BTreeSet<_> = listed.parts.union(&listed.unsure).cloned().collect();
     for key in there.difference(&used) {
-        if let Some(doc) = hub.doc_get(key).await? {
-            gone.push((key.clone(), doc.revision));
+        match hub.doc_get(key).await? {
+            Some(doc) => gone.push((key.clone(), doc.revision)),
+            None => listed.gone(key),
         }
     }
-    let mut now = BTreeMap::new();
-    for key in hub.doc_keys(HEADS).await? {
-        if key != own
-            && let Some(doc) = hub.doc_get(&key).await?
-        {
-            now.insert(key, doc.revision);
-        }
-    }
-    if now != seen {
-        // The next save removes the rest.
+    if beside_mark(hub).await? != listed.beside {
+        // The next save lists again and removes the rest.
         return Ok(());
     }
     if !owns(hub, picture.writer).await? {
         return Ok(());
     }
     for (key, revision) in gone {
+        if listed.parts.remove(&key) {
+            listed.unsure.insert(key.clone());
+        }
         hub.doc_delete(&key, revision).await?;
+        listed.gone(&key);
     }
     Ok(())
 }

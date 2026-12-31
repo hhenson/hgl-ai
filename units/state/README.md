@@ -293,7 +293,10 @@ decides how a build folds: its fold sources, the schemas and the kit's `hub`,
 alone. A save keeps that one and, of the others, the one that reaches furthest, and
 removes the rest. So a way back to the build before resumes that build's picture and
 folds what came since. A fold that has no picture reads everything. A part that both
-pictures name stays until neither does. A `skip`, an `unskip`, an event given again by
+pictures name stays until neither does. State lists the stored parts once, before its
+first save, and then keeps the names itself: the hub looks through its whole store for a
+list. It lists again only after another build saved beside it, which writes
+`doc.state.picture.beside` (hgl-ai#7517). A `skip`, an `unskip`, an event given again by
 one, and a `rebuild` end the pictures of every fold: each begins an `epoch` in the
 writer's document, `doc.state.event.writer`, and a picture holds only in the epoch in
 which it was saved. A build that knows no epoch drops it, which ends them too.
@@ -365,8 +368,9 @@ Where an event that state did not finish is the reason, it names the place.
 A build whose fold has no picture can read the history while another state goes on
 writing (hgl-ai#7283). `Projector::read_beside` does one round: it folds what the index
 has, and the next round adds what came since. It does not claim the writer, and the
-only documents that it writes are those of its own fold's saved picture. So the writer
-notices nothing, and its picture stays for a way back. No command calls it yet: that is
+only documents that it writes are those of its own fold's saved picture, and
+`doc.state.picture.beside`. So the writer only lists the stored parts again, and its
+picture stays for a way back. No command calls it yet: that is
 the pair of hgl-ai#7284.
 
 - It reads at most `beside_reads_per_second` entries of the index a second, from 1 to
