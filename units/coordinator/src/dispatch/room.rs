@@ -616,16 +616,11 @@ impl Handling<'_> {
         let (signed_out, waiting, changes) = allowance::admission_state(hub).await?;
         s.waiting_offers = waiting;
         let revision = |binding: &Binding| {
-            let login = allowance::Login {
-                host: binding.host.clone(),
-                login: binding.account.clone().unwrap_or_default(),
-            };
-            (
-                doc.revision,
-                changes.get(&login).copied().unwrap_or_default(),
-            )
+            let login = allowance::Login::from(binding);
+            let change = changes.get(&login).copied().unwrap_or_default();
+            crate::events::OfferRevision(doc.revision, change.seq, change.origin)
         };
-        refused.retain(|offer| offer.revision == revision(&offer.binding));
+        refused.retain(|offer| offer.revision.matches(revision(&offer.binding)));
         let now = hub.clock().now();
         let pool = Pool {
             rules: &rules,
