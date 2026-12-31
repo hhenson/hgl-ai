@@ -1637,11 +1637,10 @@ impl Work {
             .filter(|_| labelled)
             .map(|note| &note.text)
     }
-    /// Whether a note or a binding of the task waits for the seat.
+    /// Whether a note or a binding that the task waits for is the seat's.
     fn awaits(&self, inbox: &str) -> bool {
-        self.waiting
-            .keys()
-            .any(|key| matches!(key, Wait::Note(_, to) | Wait::Bound(to) if to == inbox))
+        self.open_waits()
+            .any(|(key, _)| matches!(key, Wait::Note(_, to) | Wait::Bound(to) if to == inbox))
     }
     // A seat can be held while it has nothing to run for this task, such as
     // after its turn. That changes nothing about what the task waits for.

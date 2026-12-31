@@ -132,7 +132,8 @@ When a landing is refused for a clash with main (kind `CONFLICT`),
 gives its `failure` (hgl-ai#4447).
 
 A `park` that states its cause in `for` gives that word to `state.for` and to
-`change.for` in the timeline. Without it the task waits for the owner. The
+`change.for` in the timeline. Without it the task waits for the owner, and so it
+does with `for: review` while it has had no Ready (below, hgl-ai#7498). The
 same events end the wait whatever its cause (hgl-ai#3880). An automatic
 `queue-assign` park also ends when the labels remove the issue from the
 queue. On re-entry a park must come from the current stay in the queue.
@@ -371,6 +372,14 @@ one after another instance took over the writer. Only the log tells of those.
 A stop does not wait for a full read: the event comes again.
 A picture that cannot be saved is the warning `saved picture`.
 Where an event that state did not finish is the reason, it names the place.
+
+A rebuild tries at most `rebuild_attempts` times per delivery (1 to 255 in
+`[state]`, default 8). If hub errors persist, state logs the request, operation
+and cause. The kit delays redelivery while other requests proceed. The same
+request resumes from its journal. A new writer can keep the finished result
+in its own document and project events while the copy is unavailable.
+The kit receives no final answer until the result
+copy is safe.
 
 ### Beside a running state
 
