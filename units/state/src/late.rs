@@ -4,11 +4,6 @@
 //! then need folding again. The result is that of a full fold.
 use super::*;
 
-/// Number of unresolved links for which a copy is kept.
-const POINTS: usize = 8;
-/// How near its end a full read keeps copies.
-pub(super) const NEAR: usize = 1_000;
-
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) enum Link {
     Pr(String, u64),
@@ -49,10 +44,10 @@ pub(super) fn rewind(old: &Picture, entries: &[Entry], delivering: Option<u64>) 
 
 impl Picture {
     /// Before the fold of `e`: keep a copy if a later link can change it.
-    pub(super) fn keep_point(&mut self, e: &Event) {
+    pub(super) fn keep_point(&mut self, e: &Event, limit: usize) {
         if let Some(id) = self.fleet.requests.missing_source(e) {
             if !self.far {
-                self.keep_link(e, Link::Build(id.into()));
+                self.keep_link(e, Link::Build(id.into()), limit);
             }
             self.fleet.requests.defer(id);
             return;
@@ -64,18 +59,17 @@ impl Picture {
         if !self.table.unseen(&pr) || self.table.link(&pr).is_some() {
             return;
         }
-        self.keep_link(e, Link::Pr(pr.0, pr.1));
+        self.keep_link(e, Link::Pr(pr.0, pr.1), limit);
     }
 
-    fn keep_link(&mut self, e: &Event, link: Link) {
+    fn keep_link(&mut self, e: &Event, link: Link, limit: usize) {
         let ids = std::mem::take(&mut self.ids);
         let dirty = std::mem::take(&mut self.dirty);
         let stored = std::mem::take(&mut self.stored);
         let listed = self.listed.take();
         let mut points = std::mem::take(&mut self.points);
-        if points.len() == POINTS {
-            points.remove(0);
-        }
+        let excess = points.len().saturating_sub(limit - 1);
+        points.drain(..excess);
         points.push(Point {
             link,
             place: e.msg.place.seq,
@@ -136,7 +130,7 @@ impl Picture {
                 return Ok(Some(format!("{named} contradicts earlier NOTE evidence")));
             }
         }
-        self.publish_summaries(reading.shown)?;
+        self.publish_summaries(reading.policy)?;
         Ok(None)
     }
 }
@@ -230,7 +224,10 @@ pub(super) async fn refold(
     // As a full read does with them (`repair_partial`).
     for (key, doc) in gone {
         let kind = key.split('.').nth(2).unwrap_or_default().to_owned();
-        if new.retires(&kind) && doc["withdrawn"] != true && !days::past(&key, hub.clock().now()) {
+        if new.retires(&kind)
+            && doc["withdrawn"] != true
+            && !days::past(&key, hub.clock().now(), reading.policy.event_keep_days)
+        {
             new.withdraw(key, &kind, &doc, None);
         }
     }

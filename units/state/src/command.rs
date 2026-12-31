@@ -475,7 +475,7 @@ fn override_request(args: &[&str]) -> Result<Draft> {
     let other = if id.starts_with("doc.state.usual.") || id.starts_with("doc.state.day.") {
         " by its key: `hgl-ai state override rebuild` of another document, such as a task's, \
          has the next event fold this one again too, if events give it, but no day that began \
-         more than 14 days ago. One that no event gives stays (hgl-ai#4777)"
+         before the configured event history window. One that no event gives stays (hgl-ai#4777)"
     } else {
         ""
     };

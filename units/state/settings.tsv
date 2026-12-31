@@ -1,0 +1,15 @@
+# unit	name	default	source	live	reason	reader
+state	state.beside_reads_per_second	250	rules	yes	rules: doc.rules.v2	doc.rules.v2#state.beside_reads_per_second
+state	state.day_bytes	524288	rules	yes	rules: doc.rules.v2	doc.rules.v2#state.day_bytes
+state	state.day_lines	2000	rules	yes	rules: doc.rules.v2	doc.rules.v2#state.day_lines
+state	state.event_keep_days	14	rules	yes	rules: doc.rules.v2	doc.rules.v2#state.event_keep_days
+state	state.index_reads	64	rules	yes	rules: doc.rules.v2	doc.rules.v2#state.index_reads
+state	state.lag_ms	100	rules	yes	rules: doc.rules.v2	doc.rules.v2#state.lag_ms
+state	state.near	1000	rules	yes	rules: doc.rules.v2	doc.rules.v2#state.near
+state	state.part_bytes	512000	rules	yes	rules: doc.rules.v2	doc.rules.v2#state.part_bytes
+state	state.points	8	rules	yes	rules: doc.rules.v2	doc.rules.v2#state.points
+state	state.rebuild_attempts	8	rules	yes	rules: doc.rules.v2	doc.rules.v2#state.rebuild_attempts
+state	state.text_chars	300	rules	yes	rules: doc.rules.v2	doc.rules.v2#state.text_chars
+state	state.turn	64	rules	yes	rules: doc.rules.v2	doc.rules.v2#state.turn
+state	state.usual_bytes	524288	rules	yes	rules: doc.rules.v2	doc.rules.v2#state.usual_bytes
+state	state.usual_durations	50	rules	yes	rules: doc.rules.v2	doc.rules.v2#state.usual_durations

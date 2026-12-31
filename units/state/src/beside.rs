@@ -30,7 +30,8 @@ impl Projector {
     /// instance then handles claims it, and begins at the saved picture.
     pub async fn read_beside(&self, hub: &dyn Hub) -> Result<Round> {
         let mut slot = self.0.slot.lock().await;
-        let reading = &self.0.reading;
+        let reading = self.limits(hub, true).await;
+        let reading = &reading;
         ensure!(
             slot.as_ref().is_none_or(|p| p.writer == 0),
             "this instance is the writer, and reads nothing beside itself"
@@ -83,14 +84,13 @@ impl Projector {
         if picture.unsettled.is_none() {
             picture.unsettled = given_again(hub, &picture, reading).await?;
         }
-        self.save_beside(hub, &mut picture).await;
+        self.save_beside(hub, &mut picture, reading).await;
         let round = picture.round(picture.entries - before);
         *slot = Some(picture);
         Ok(round)
     }
 
-    async fn save_beside(&self, hub: &dyn Hub, picture: &mut Picture) {
-        let reading = &self.0.reading;
+    async fn save_beside(&self, hub: &dyn Hub, picture: &mut Picture, reading: &Reading) {
         let first = picture.saved == 0 && picture.entries > 0;
         let due = first || picture.resave || picture.entries >= picture.saved + self.0.every.0;
         reading.unsettled(picture.unsettled);

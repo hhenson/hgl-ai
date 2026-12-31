@@ -5,27 +5,26 @@ use super::*;
 use hgl_ai_kit::{clock::parse_stamp, redact::redact};
 use serde::{Deserialize, Serialize};
 
-/// How long the hub keeps an event. A day that began before that cannot be
-/// folded again from the stream.
-const KEPT_DAYS: i64 = 14;
 // The bound of the contract. HEAD is room for the fields beside the lines.
+#[cfg(test)]
 const LINES: usize = 2_000;
+#[cfg(test)]
 const BYTES: usize = 512 * 1024;
 const HEAD: usize = 1024;
 const TEXT_CHARS: usize = 300;
 pub const PREFIX: &str = "doc.state.day.";
 
 /// Whether `key` is of a day that began before the oldest event kept.
-pub fn past(key: &str, now: hgl_ai_kit::Time) -> bool {
+pub fn past(key: &str, now: hgl_ai_kit::Time, keep_days: i64) -> bool {
     key.strip_prefix(PREFIX)
         .and_then(|day| parse_stamp(&format!("{}T000000Z", day.replace('-', ""))))
-        .is_some_and(|start| start < now - chrono::Duration::days(KEPT_DAYS))
+        .is_some_and(|start| start < now - chrono::Duration::days(keep_days))
 }
 
 /// Why a rebuild leaves such a day alone, in words for the operator.
-pub fn left_alone(key: &str) -> String {
+pub fn left_alone(key: &str, keep_days: i64) -> String {
     format!(
-        "the hub keeps events for {KEPT_DAYS} days, so {} cannot be folded again; it is left as it is",
+        "state uses at most {keep_days} days of event history, so {} cannot be folded again; it is left as it is",
         key.strip_prefix(PREFIX).unwrap_or(key)
     )
 }
@@ -93,10 +92,15 @@ impl Days {
     }
 
     /// The documents that changed since the last call. A replay asks once.
-    pub fn documents(&mut self) -> Vec<(String, Value)> {
+    pub fn documents(&mut self, policy: Policy) -> Vec<(String, Value)> {
         std::mem::take(&mut self.changed)
             .into_iter()
-            .map(|date| (format!("{PREFIX}{date}"), self.days[&date].document(&date)))
+            .map(|date| {
+                (
+                    format!("{PREFIX}{date}"),
+                    self.days[&date].document(&date, policy),
+                )
+            })
             .collect()
     }
 }
@@ -149,9 +153,22 @@ impl Day {
     }
 
     // Landings are left out first, then any other, each the oldest first.
-    fn document(&self, date: &str) -> Value {
-        let sizes: Vec<_> = self
+    fn document(&self, date: &str, policy: Policy) -> Value {
+        let lines: Vec<_> = self
             .lines
+            .iter()
+            .map(|line| {
+                let mut line = std::borrow::Cow::Borrowed(line);
+                if let Some(text) = line["text"].as_str()
+                    && text.chars().count() > policy.text_chars
+                {
+                    let shortened = cut_text(text, policy.text_chars);
+                    line.to_mut()["text"] = json!(shortened);
+                }
+                line
+            })
+            .collect();
+        let sizes: Vec<_> = lines
             .iter()
             .map(|l| serde_json::to_vec(l).unwrap().len() + 1)
             .collect();
@@ -160,14 +177,13 @@ impl Day {
             (0..self.lines.len()).partition(|&i| self.lines[i]["kind"] == "landing");
         let mut cut = BTreeSet::new();
         for i in landings.into_iter().chain(others) {
-            if self.lines.len() - cut.len() <= LINES && bytes <= BYTES {
+            if lines.len() - cut.len() <= policy.day_lines && bytes <= policy.day_bytes {
                 break;
             }
             bytes -= sizes[i];
             cut.insert(i);
         }
-        let shown: Vec<_> = self
-            .lines
+        let shown: Vec<_> = lines
             .iter()
             .enumerate()
             .filter(|(i, _)| !cut.contains(i))
@@ -267,7 +283,11 @@ fn line(s: &str) -> String {
     if s.chars().count() <= TEXT_CHARS {
         return s;
     }
-    let mut cut: String = s.chars().take(TEXT_CHARS - 1).collect();
+    cut_text(&s, TEXT_CHARS)
+}
+
+fn cut_text(s: &str, limit: usize) -> String {
+    let mut cut: String = s.chars().take(limit - 1).collect();
     cut.push('…');
     cut
 }
@@ -295,10 +315,14 @@ mod tests {
         };
         day.lines.push(row("rule", 0, 5));
         day.lines.extend((1..LINES).map(|n| row("landing", n, 5)));
-        assert!(day.document("2026-12-22").get("cut").is_none());
+        assert!(
+            day.document("2026-12-22", Policy::default())
+                .get("cut")
+                .is_none()
+        );
         day.lines.push(row("deploy", LINES, 5));
         day.lines.push(row("landing", LINES + 1, 5));
-        let doc = day.document("2026-12-22");
+        let doc = day.document("2026-12-22", Policy::default());
         assert_eq!(doc["cut"], 2);
         let shown = numbers(&doc);
         assert_eq!(shown.len(), LINES);
@@ -309,7 +333,7 @@ mod tests {
         // With no landing left, the oldest of the others go.
         day.lines = (0..LINES + 3).map(|n| row("rule", n, 5)).collect();
         day.lines[1]["kind"] = json!("landing");
-        let doc = day.document("2026-12-22");
+        let doc = day.document("2026-12-22", Policy::default());
         assert_eq!(doc["cut"], 3);
         assert_eq!(numbers(&doc)[0], 3);
     }
@@ -321,7 +345,7 @@ mod tests {
             ..Default::default()
         };
         day.lines = (0..1_000).map(|n| row("landing", n, 1_000)).collect();
-        let doc = day.document("2026-12-22");
+        let doc = day.document("2026-12-22", Policy::default());
         let size = serde_json::to_vec(&doc).unwrap().len();
         assert!(size <= BYTES && size > BYTES - 4_096, "{size}");
         let cut = doc["cut"].as_u64().unwrap();
@@ -341,11 +365,12 @@ mod tests {
     #[test]
     fn a_day_is_past_once_its_first_event_can_be_gone() {
         let now = parse_stamp("20261222T000000Z").unwrap();
-        assert!(!past("doc.state.day.2026-12-08", now));
+        assert!(!past("doc.state.day.2026-12-08", now, 14));
         assert!(past(
             "doc.state.day.2026-12-08",
-            now + chrono::Duration::seconds(1)
+            now + chrono::Duration::seconds(1),
+            14
         ));
-        assert!(!past("doc.state.task.2026-12-01", now));
+        assert!(!past("doc.state.task.2026-12-01", now, 14));
     }
 }
