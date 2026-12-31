@@ -24,7 +24,6 @@ pub(super) struct Scratch {
     dir: PathBuf,
     /// The directory in it that is this tester's alone. Another `root` has another.
     own: String,
-    /// What must be free when a run starts.
     /// The log has said that runs use the default.
     told: AtomicBool,
     /// Each name that the system had for `dir` so far. A run can still have an earlier one.

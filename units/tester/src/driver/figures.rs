@@ -69,7 +69,6 @@ operating_figures! {
     progress_wait_seconds => "progress_wait_seconds", 0, 600;
     step_artifacts_mib => "step_artifacts_mib", 0, 1 << 20;
     build_artifacts_gib => "build_artifacts_gib", 1, 1024;
-    standby_return_seconds => "standby_return_seconds", 1, 300;
     rules_retry_seconds => "rules_retry_seconds", 1, 3600;
     cpu_weight => "cpu_weight", 1, 10_000;
     peer_grace_seconds => "peer_grace_seconds", 1, 86_400;
@@ -606,6 +605,18 @@ mod tests {
         let usual = Rules::of(RAM);
         assert_eq!(usual.above(20 << 30), 22 << 30);
         assert_eq!(usual.above(100 << 20), 356 << 20);
+    }
+
+    #[test]
+    fn standby_delay_uses_the_host_file() {
+        let section = json!({"standby_return_seconds":{"h":20}});
+        let (set, unknown) = of_host(Some(&section), "h").unwrap();
+        assert_eq!(set, json!({}));
+        assert_eq!(unknown, ["standby_return_seconds"]);
+
+        let file: Figures = toml::from_str("standby_return_seconds = 7").unwrap();
+        let restored = over_figures(&file, &json!({"standby_return_seconds":20})).unwrap();
+        assert_eq!(restored.standby_return_seconds, 7);
     }
 
     #[test]

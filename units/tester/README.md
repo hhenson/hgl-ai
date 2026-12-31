@@ -339,10 +339,10 @@ every 10 seconds. After 30 seconds without a refresh, the commands show
 the run's own queue reason again.
 
 The host row records when a queue first has a free place and resets that
-time on a step start. It also reports the threshold for the queue alert.
-The default is 180 seconds. Set `tester.queue_stall_seconds.HOST` in rules
-to change it live, or use `[tester]` for the host fallback. The watcher work in #6292 covers raising and clearing the
-alert and treating zero as disabled.
+time on a step start. Its `queue_stall_seconds` field carries the effective
+alert threshold. The tester uses `tester.queue_stall_seconds.HOST` from rules
+when set, then `[tester]` on the host, then the default of 180 seconds.
+Zero disables the alert.
 
 Each step starts by the tester's own program, inside cap. The tester keeps a copy of itself
 for that, in `program` of its `root`, from its start to its end. So a roll that replaces the
@@ -893,7 +893,7 @@ in the host resource document's `in_force.figures`.
 | Scratch and queue | `scratch_memory_gib`, `scratch_free_gib`, `queue_stall_seconds`, `reuse_seconds` |
 | Diagnostics and failure reports | `program_names`, `failed_tests`, `failed_lines`, `failed_line_bytes` |
 | Artifact reads and sizes | `artifact_wait_seconds`, `artifact_tries`, `build_artifacts_gib`, `step_artifacts_mib` |
-| Progress and service timing | `progress_per_minute`, `progress_wait_seconds`, `standby_return_seconds`, `rules_retry_seconds`, `peer_grace_seconds` |
+| Progress and service timing | `progress_per_minute`, `progress_wait_seconds`, `rules_retry_seconds`, `peer_grace_seconds` |
 | CPU sharing | `cpu_weight` |
 
 Rules may set these bounded numbers. Filesystem paths, step environment access,
@@ -1024,7 +1024,8 @@ once a second and recalculates when a pending update can be sent.
 files that one test step leaves may take together. `build_artifacts_gib` (1 to
 1024, default 16) is what a run takes of one build. `standby_return_seconds` (1
 to 300, default 2) is after how long a request that a standby gave back is given
-again. `rules_retry_seconds` (1 to 3600, default 30) is how long before the rules document
+again. Standby reads this delay from `[tester]` because it starts following
+rules only after taking the tester lock. `rules_retry_seconds` (1 to 3600, default 30) is how long before the rules document
 is watched again after its watch ended. `failed_tests` (1 to 20, default 10) is how many failed tests of a step show
 their output, `failed_lines` (1 to 1000, default 40) how many lines each, a quarter of them the last ones, and
 `failed_line_bytes` (40 to 4096, default 300) how much of a line. One test shows at most

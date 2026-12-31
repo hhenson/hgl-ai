@@ -34,8 +34,6 @@ tester	tester.scratch_free_gib	2	rules	yes	rules: doc.rules.v2	doc.rules.v2#test
 tester	tester.scratch_free_gib.*	2	rules	yes	rules: by host	doc.rules.v2#tester.scratch_free_gib.*
 tester	tester.scratch_memory_gib	0	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.scratch_memory_gib
 tester	tester.scratch_memory_gib.*	0	rules	yes	rules: by host	doc.rules.v2#tester.scratch_memory_gib.*
-tester	tester.standby_return_seconds	2	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.standby_return_seconds
-tester	tester.standby_return_seconds.*	2	rules	yes	rules: by host	doc.rules.v2#tester.standby_return_seconds.*
 tester	tester.step_artifacts_mib	256	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.step_artifacts_mib
 tester	tester.step_artifacts_mib.*	256	rules	yes	rules: by host	doc.rules.v2#tester.step_artifacts_mib.*
 tester	tester.step_poll_ms	1000	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.step_poll_ms
