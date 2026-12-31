@@ -354,13 +354,19 @@ After the push the role sends one `req.builder.run` with purpose `iterate` for t
 It is no Ready: no Ready follows from its result, and `note.build` or `note.test` starts the next turn of the model.
 
 - `--unit` and `--platform` choose as for a Ready. Of the platforms one is asked for, without alternatives.
-- `--tests` names steps of the unit's `tests.toml`. A name that is not there is refused, as the tester would give no result for it. For `kit` and `contracts` the builder has that list, and the names go as they are.
-- Without `--tests` the request names each step of the unit's `recipe.toml` that runs on the platform: the builder refuses an author's `iterate` build that names nothing. `kit` and `contracts` have no recipe in their directory, so they need `--tests`.
+- `--tests` names steps of the unit's `tests.toml`. A name that is not there, or whose step does not run on the platform and processor asked for, is refused, as the tester would give no result for it.
+- Without `--tests` the request names each step of the unit's `recipe.toml` that runs on the platform: the builder refuses an author's `iterate` build that names nothing. Both files of `kit`, `contracts` and a unit that has none yet are those of its plan, `units/builder/plans/REPO/UNIT/`, as the checkout has it.
+- For the unit `repository` the builder chooses the host. The request names this host's platform where it names build steps or the steps differ by platform, and a processor where they differ by that. So it never has steps for two processors.
 - The command looks in the checkout, so that a wrong name can be corrected, and the round end again at the pushed commit, which decides.
 - A refused push, or a run that failed, asks for nothing.
-- The journal has the last ask in `build`: its ID, head, request and, once a turn brought it, the status. The same ask at the same head sends nothing again while it has no answer or once it has one, and says so. Where the seat waits for nothing and no answer came, the builder refused the ask, so it goes again.
+- The journal has the last ask in `build`: its ID, head, request and turn and, once a turn brought it, the status. An answer is matched by the turn that asked, since a build that is made again has another ID.
+- A task has one such build at a time. While the seat waits for one, no other is asked for, also not at a new head. To end the older one for the newer is the builder's (#7372).
+- The same ask at the same head is refused once it is answered. Where the seat waits for nothing and no answer came, the builder refused the ask or the wait was ended, so it goes again.
+- Where the rules give no builder a place for the repository (`builder.test_slots.HOST.REPO`), the command is refused, since the build would stay in the queue. The prompt says so. Rules that could not be read refuse nothing.
 
-A build that did not run gives no note (`evt.builder.not_run`): the coordinator asks for it again, as for a Ready build.
+A build that did not run gives no note (`evt.builder.not_run`, note.build.v1), so the author goes on waiting.
+The coordinator asks for it again a number of times, or not at all where the request is invalid, and then tells the controller.
+#7373 is to give the author the reason.
 
 `[roles] author_cargo` switches a repository of a host from compiling in the turn to these builds:
 
@@ -369,9 +375,9 @@ A build that did not run gives no note (`evt.builder.not_run`): the coordinator 
 author_cargo = { hgl-ai = false }
 ```
 
-It is read at each turn's start.
-Then the author gets no Cargo directories, and its prompt has `skills/build-and-test.md` in place of the local checks below.
-Set `builder.test_slots.HOST.REPO` of the rules first: without a slot the builder holds these builds in its queue (units/builder/docs/shares.md).
+It is read once for each turn, for the prompt and the sandbox alike.
+Then the author gets no Cargo directories, and its prompt does not have the local checks below. Each implementor's prompt has `skills/build-and-test.md`.
+Set `builder.test_slots.HOST.REPO` of the rules first (units/builder/docs/shares.md).
 Directories that a task has already stay until tree removes the task.
 
 ## Local checks before Ready

@@ -227,6 +227,39 @@ fn an_author_of_a_repository_that_is_switched_off_gets_no_cargo_directory() {
 }
 
 #[test]
+fn a_switch_during_the_turn_leaves_the_sandbox_as_the_prompt_said() {
+    let p = Place::new();
+    let host = p.task.parent().unwrap().join("host.toml");
+    let job = Job::parse(&example("assign")).unwrap();
+    assert!(job.author_cargo(&Limits::read(&p.env)));
+    fs::write(&host, "[roles]\nauthor_cargo = { demo = false }\n").unwrap();
+    let cmd = p.plan_of(&job).unwrap();
+    assert!(counted(&cmd).iter().all(Option::is_some));
+    assert_eq!(counted(&p.plan("implementor").unwrap()), [None, None]);
+}
+
+#[tokio::test]
+async fn the_rules_say_whether_a_builder_has_a_place_for_the_author_s_builds() {
+    let p = Place::new();
+    let slots = |of: Value| Ok(json!({"builder":{"test_slots":of}}));
+    for (rules, places) in [
+        (Ok(json!({})), Some(false)),
+        (slots(json!({"host-a":{"demo":0,"other":2}})), Some(false)),
+        (
+            slots(json!({"host-a":{"demo":0},"host-b":{"demo":1}})),
+            Some(true),
+        ),
+        (Err("denied".to_owned()), None),
+    ] {
+        let job = Job::parse(&example("assign")).unwrap();
+        let (_replies, rx) = tokio::sync::mpsc::channel(1);
+        let mut control = Control::new(&job, rx);
+        base::load(&p.env, &job, rules, &[], &mut control).await;
+        assert_eq!(job.build_places(), places);
+    }
+}
+
+#[test]
 fn every_link_in_the_cargo_path_is_refused_before_launch() {
     for rel in [
         "tmp",

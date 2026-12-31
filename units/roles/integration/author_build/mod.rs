@@ -90,7 +90,7 @@ if hgl-ai note send --kind ready --headline Sooner. --body done >no-ready 2>&1; 
     // The repository is switched off.
     assert!(!said("run-env").contains("CARGO_"));
     assert!(!f.root.join("work/demo-12/tmp/author-cargo").exists());
-    assert!(said("prompt").contains("hgl-ai roles run-build --unit UNIT"));
+    assert!(said("prompt").contains("hgl-ai roles run-build --tests unit"));
 
     // Its answer starts a turn of the model. The same ask at that commit sends nothing.
     let id = body["id"].clone();

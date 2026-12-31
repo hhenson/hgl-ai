@@ -153,8 +153,10 @@ pub fn build(c: Context<'_>) -> String {
     skills(
         &mut s,
         j.installed(),
-        (!j.ready_on_push()).then_some(c.ready),
-        c.limits.author_cargo(j.repo()),
+        c.ready,
+        j.ready_on_push(),
+        (j.build_places() == Some(false)).then(|| crate::run_build::no_place(j.repo())),
+        j.author_cargo(c.limits),
         c.relay,
         &crate::open::told(j, c.limits),
     );
@@ -174,11 +176,15 @@ pub fn build(c: Context<'_>) -> String {
 
 /// What a worker can ask of the builder, the tester and the helpers. It comes with the
 /// role, so nothing is read from a home and v2's skill is not needed.
-/// `cargo`: the author has a compiler of its own in the turn. Else it asks for its builds.
+/// `on_push`: the Ready goes out with no build of its own. `no_place`: why no build of the author's could start now. `cargo`: the author has a
+/// compiler of its own in the turn too.
+#[allow(clippy::too_many_arguments)]
 fn skills(
     s: &mut String,
     groups: &Groups,
-    ready: Option<&Ask>,
+    ready: &Ask,
+    on_push: bool,
+    no_place: Option<String>,
     cargo: bool,
     relay: bool,
     record: &str,
@@ -191,14 +197,20 @@ fn skills(
         // Without a relay the replies below name the help of these two alone.
         groups.told(&["build", "test"])
     };
-    if !cargo {
-        let _ = write!(
+    let (unit, which) = ready.unit_option();
+    let skill = include_str!("../skills/build-and-test.md");
+    let skill = skill.replace("{unit}", &unit).replace("{which}", which);
+    let _ = write!(s, "Build and test\n{}", groups.named(&skill));
+    if let Some(why) = no_place {
+        let _ = writeln!(
             s,
-            "Build and test\n{}",
-            groups.named(include_str!("../skills/build-and-test.md"))
+            "- `hgl-ai roles run-build` is refused in this turn: {why}."
         );
     }
-    if let Some(ready) = ready {
+    if cargo {
+        s.push_str("This repository still gives you a compiler in the turn, so a check can also run there. Use one of the two ways for a check, not both.\n");
+    }
+    if !on_push {
         if cargo {
             let _ = write!(
                 s,
@@ -215,7 +227,7 @@ fn skills(
     } else {
         s.push_str("Ask for Ready\n");
         s.push_str(if cargo {
-            "Ready goes out after the push and the landing stack runs the build and tests, so compile the change and run the tests it touches in this turn before asking for Ready.\n"
+            "Ready goes out after the push and the landing stack runs the build and tests, so compile the change and run the tests it touches, in this turn or by a build, before asking for Ready.\n"
         } else {
             "Ready goes out after the push and the landing stack runs the build and tests, so ask for a build with the tests that the change touches first, and for Ready once they passed.\n"
         });
@@ -1768,32 +1780,58 @@ mod tests {
 
     #[test]
     fn an_author_is_offered_a_compiler_in_its_turn_or_the_build_system() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("host.toml");
-        let env: crate::Env = [
-            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
-            ("XDG_STATE_HOME".into(), dir.path().into()),
-        ]
-        .into();
+        let host = crate::limits::HostFile::new();
         let local = [
             "Run Cargo here",
             "tmp/author-cargo",
-            "in this turn before asking",
+            "gives you a compiler in the turn",
         ];
         for stacked in [false, true] {
             let mut v = example("assign");
             if stacked {
                 v["flow"] = json!({"id":"stack","rev":8,"needs":[]});
             }
-            std::fs::write(&file, "[roles]\n").unwrap();
-            let on = told(&v, &Limits::read(&env));
+            let on = told(&v, &host.roles(""));
             assert!(local.iter().any(|part| on.contains(part)), "{on}");
-            assert!(!on.contains("run-build"), "{on}");
-            std::fs::write(&file, "[roles]\nauthor_cargo = { demo = false }\n").unwrap();
-            let off = told(&v, &Limits::read(&env));
-            assert!(off.contains("hgl-ai roles run-build --unit"), "{off}");
+            let off = told(&v, &host.roles("author_cargo = { demo = false }"));
+            for s in [&on, &off] {
+                assert!(
+                    s.contains("`hgl-ai roles run-build --tests unit,contracts`"),
+                    "{s}"
+                );
+                assert!(!s.contains("is refused in this turn"), "{s}");
+            }
             assert!(off.contains("--kind ready"), "{off}");
             assert!(!local.iter().any(|part| off.contains(part)), "{off}");
+        }
+    }
+
+    #[test]
+    fn the_example_of_a_build_names_the_unit_that_the_branch_changes() {
+        let job = Job::parse(&example("assign")).unwrap();
+        let local = || crate::target::Platform::local();
+        for (ready, option, which) in [
+            (Ask::Plain, "", false),
+            (Ask::Units(local()), " --unit UNIT", true),
+            (Ask::Unit("cap".into(), local()), " --unit cap", false),
+            (Ask::Area("kit", local()), " --unit kit", false),
+            (Ask::Repository, " --unit repository", false),
+        ] {
+            let mut s = String::new();
+            skills(
+                &mut s,
+                job.installed(),
+                &ready,
+                true,
+                None,
+                false,
+                false,
+                "",
+            );
+            let command = format!("`hgl-ai roles run-build{option} --tests unit,contracts`");
+            assert!(s.contains(&command), "{s}");
+            assert_eq!(s.contains("UNIT is the directory"), which, "{s}");
+            assert!(!s.contains("{unit}") && !s.contains("{which}"), "{s}");
         }
     }
 

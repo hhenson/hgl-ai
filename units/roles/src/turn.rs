@@ -521,7 +521,8 @@ impl Checkout {
     ) -> Result<Option<Value>> {
         let kept = work::read_work(&self.dir)?.build;
         let id = note_send::new_build_id();
-        let target = |choice: &Choice, tests: &[String]| choice.trial_at(&self.trees, head, tests);
+        let target =
+            |choice: &Choice, tests: &[String]| choice.trial_at(&self.trees, head, j.repo(), tests);
         let made = crate::run_build::request(j, kept.as_ref(), wanted, head, id, target)?;
         let Some((message, asked)) = made else {
             return Ok(None);
@@ -1438,11 +1439,7 @@ async fn run_held(
             record::reset_audit(&ck.dir);
             ck.forget_given(j)?;
             let main = work::read_work(&ck.dir)?.main;
-            let ready = if j.ready_on_push() {
-                Ask::Plain
-            } else {
-                Ask::of(&ck.trees, main.as_deref())?
-            };
+            let ready = Ask::of(&ck.trees, main.as_deref())?;
             let task = prompt::build(prompt::Context {
                 job: j,
                 file: &ck.meta,
