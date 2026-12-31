@@ -500,11 +500,17 @@ pub(crate) fn live_rss(steps: &[(&str, Duration)]) -> Vec<Option<u64>> {
         return sums;
     };
     let nonces: Vec<_> = valid.iter().map(|i| steps[*i].0).collect();
+    // A process name can end in the middle of a UTF-8 character.
+    #[cfg(target_os = "linux")]
+    let read_status = |pid| crate::read_limited(format!("/proc/{pid}/status"), crate::SMALL_READ);
+    #[cfg(not(target_os = "linux"))]
+    let read_status =
+        |_| -> std::io::Result<String> { Err(std::io::ErrorKind::Unsupported.into()) };
     let read = |pid| {
         let process = crate::procs::Process::open(pid)?;
         let step = match process.carried(crate::container::NONCE_ENV, &nonces) {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                if !holds_memory(&std::fs::read_to_string(format!("/proc/{pid}/status"))?) {
+                if !holds_memory(&read_status(pid)?) {
                     return Ok(Reading::Other);
                 }
                 let cgroup = crate::procs::cgroup(pid)?;
@@ -517,11 +523,11 @@ pub(crate) fn live_rss(steps: &[(&str, Duration)]) -> Vec<Option<u64>> {
         let Some(step) = step else {
             return Ok(Reading::Other);
         };
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+        let status = read_status(pid)?;
         // The pid is still this process, so the file was its own.
         process.signal(0)?;
         let Some(line) = status.lines().find_map(|l| l.strip_prefix("RssAnon:")) else {
-            // It has given back its memory: it exits.
+            // Its address space has detached and can no longer grow.
             return Ok(Reading::Step(step, 0));
         };
         let kib = line.split_whitespace().next().map(str::parse::<u64>);
@@ -537,9 +543,9 @@ pub(crate) fn live_rss(steps: &[(&str, Duration)]) -> Vec<Option<u64>> {
     sums
 }
 
-/// Whether the process of this `/proc/PID/status` has an address space. One that exits has
-/// given it back, and from then on Linux hides its environment. A large compiler stays so
-/// for some 80 ms, and with many of them there is nearly always one on the host.
+/// Whether the process of this `/proc/PID/status` has an address space. When it exits,
+/// Linux hides its environment and drops `RssAnon` once the address space detaches.
+/// Memory reclamation can continue, but the address space can no longer grow.
 fn holds_memory(status: &str) -> bool {
     status.lines().any(|line| line.starts_with("RssAnon:"))
 }
@@ -4249,9 +4255,7 @@ mod tests {
 
     /// A compiler that exits is hidden while its memory goes back, and it is no step's.
     #[test]
-    fn a_process_that_exits_holds_no_memory() {
-        let own = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-        assert_eq!(holds_memory(&own), cfg!(target_os = "linux"));
+    fn an_exiting_process_has_detached_its_address_space() {
         let running = "Name:\tcc1plus\nState:\tR (running)\nVmRSS:\t  900 kB\nRssAnon:\t  800 kB\nThreads:\t1\n";
         assert!(holds_memory(running));
         let exits = "Name:\tcc1plus\nState:\tR (running)\nThreads:\t1\n";

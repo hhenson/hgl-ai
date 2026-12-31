@@ -240,10 +240,10 @@ async fn a_wrong_test_name_ends_the_run_as_an_invalid_request_that_names_it() {
             let record = h.doc_get(&name).await.unwrap().unwrap().value;
             let (told, whole) = reason.split_once("…; the whole reason has ").unwrap();
             assert!(want.starts_with(told), "{count} of {steps}");
-            let (bytes, command) = whole.split_once(" bytes: ").unwrap();
+            let (bytes, command) = whole.split_once(" bytes, read 65536 at a time: ").unwrap();
             assert_eq!(
                 command,
-                format!("`hgl-ai test log {id} --bytes 0-65536` and on")
+                format!("`hgl-ai test log {id} --bytes 0-65536`, then 65536-131072 and so on")
             );
             let bytes: usize = bytes.parse().unwrap();
             let mut log = Vec::new();

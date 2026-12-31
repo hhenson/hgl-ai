@@ -1161,13 +1161,17 @@ impl Worker {
         }
         let id = field(r, "id")?;
         let rest = match self.lane.keep_refusal(r, why) {
-            Ok(bytes) => format!(
-                "; the whole reason has {bytes} bytes: `hgl-ai test log {id} --bytes 0-{}` and on",
-                crate::log::MAX
-            ),
+            Ok(bytes) => {
+                let part = crate::log::MAX;
+                format!(
+                    "; the whole reason has {bytes} bytes, read {part} at a time: \
+                     `hgl-ai test log {id} --bytes 0-{part}`, then {part}-{} and so on",
+                    2 * part
+                )
+            }
             Err(e) => {
                 tracing::warn!(%id, %e, "could not keep the whole reason");
-                String::new()
+                "; the rest of the reason could not be saved".into()
             }
         };
         Ok(self.shared(why, room.saturating_sub(rest.len())) + &rest)
@@ -2503,6 +2507,22 @@ mod tests {
             doc = writes.next() => assert_eq!(doc.unwrap().unwrap().value["id"], ask.body["id"]),
         }
         assert_eq!(DERIVATIONS.with(|count| count.get()), 1);
+    }
+
+    /// hgl-ai#7431
+    #[test]
+    fn a_refusal_whose_rest_cannot_be_saved_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = serde_json::from_value(json!({"host":"test-a","root":dir.path()})).unwrap();
+        let w = Worker::new(Lane::new(cfg).unwrap());
+        // The run has no directory for a log.
+        let r = json!({"id":"20261218-181500-6e7f80"});
+        assert_eq!(w.refusal(&r, "no step a").unwrap(), "no step a");
+        let why = format!("no step {}", "a, ".repeat(RUN_LIMIT / 3));
+        let told = w.refusal(&r, &why).unwrap();
+        assert!(told.starts_with("no step a, a, "));
+        assert!(told.ends_with("…; the rest of the reason could not be saved"));
+        assert!(told.len() <= reason_room(&r).unwrap());
     }
 
     #[tokio::test(start_paused = true)]

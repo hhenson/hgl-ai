@@ -103,9 +103,14 @@ A run whose named tests cannot run ends as not run with the cause
 step is for another platform or processor, or if the run's trigger leaves out
 every named step. The reason names each step that gets no run and why, and
 lists the steps of this platform and processor. Where the run's record has no
-room for all of it, the reason is cut and ends with the `hgl-ai test log`
-command that shows the whole, one name on each line. The tester reads the recipe
-first, so a run with a wrong name fetches no other file.
+room for all of it, the reason is cut and the run's log has the whole, one name
+on each line. The reason then ends with the length of the whole and the first
+command to read it. One command shows at most 65,536 bytes, so ask for each
+further part by its range, up to that length:
+`hgl-ai test log RUN --bytes 0-65536`, then `--bytes 65536-131072` and so on.
+If the log could not be saved, the reason ends by saying so, and the rest is
+lost. The tester reads the recipe first, so a run with a wrong name fetches no
+other file.
 
 Failed test notes carry redacted excerpts from available failed step logs.
 Set `HGL_AI_FAILURE_LOG_BYTES` in the tester service environment to change
