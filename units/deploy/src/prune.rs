@@ -1118,6 +1118,9 @@ impl Proof<'_> {
             });
         }
         p.heads.retain(|_, versions| !versions.is_empty());
+        let used = live.iter().map(|(unit, version)| p.head(unit, version));
+        let used = used.map(String::from).collect();
+        p.line.prune(&used);
         let places = p.places.get_or_insert_default();
         for (unit, versions) in &mut places.landings {
             versions.retain(|version, _| known.contains(&(unit.clone(), version.clone())));

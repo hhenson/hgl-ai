@@ -2,6 +2,8 @@
 use super::*;
 
 const NEXT: &str = "3333333333333333333333333333333333333333";
+// `main` before the landing that is before that of OLD.
+const BEFORE: &str = "8888888888888888888888888888888888888888";
 const PACKED: &str = "20261218-160001-123456";
 const PACKED_RUN: &str = "20261218-170001-123456";
 const NEXT_BUILD: &str = "20261218-180001-123456";
@@ -11,6 +13,10 @@ pub(super) async fn land(f: &Fleet, id: &str, version: &str, unit: &str) {
     let mut m = example("lander/evt.lander.landed.v1.examples/ok/by-rules");
     m["body"]["merge"]["resulting_main"] = json!(version);
     m["body"]["merge"]["merge_commit"] = json!(version);
+    m["body"]["merge"]["previous_main"] = json!(match version {
+        OLD => FIRST_MAIN,
+        _ => BEFORE,
+    });
     m["body"]["units"] = json!([{"unit":unit,"platforms":["linux-x86_64"]}]);
     f.check("evt.lander.landed.v1", &m["body"]);
     let event = Draft::new("evt.lander.landed", m["body"].clone())

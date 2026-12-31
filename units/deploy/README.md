@@ -300,13 +300,17 @@ An ordinary round never orders a version that landed before the installed one.
 Only a request takes a unit back: a rollback, a signed order or an override.
 What such a request rolled is still wanted on the unit's other hosts.
 
-Which one landed first is told by places in the event stream, never by times.
-The hub must still have the wanted landing at the place at which the builder took it (`landing_seq` of the build record).
-A copy at a later place does not count, nor does another event at that place in a stream that was made again.
-The installed version is the older one where its own landing has a lower place, by the set, its build record or the hub.
-Else nobody can tell, and the unit waits: `stalled` says `cannot tell` with the reason, and no way is named.
-So a unit waits for a request if the hub dropped the wanted landing before it was rolled, or if the event stream was made again and the place of the installed one is not lower.
-Each tick reads again, and a request goes all the same.
+Which one landed first is told by the landings themselves: each names `main` before it and after it.
+The set keeps these steps for the versions in use and the latest landings.
+A time, a place in the event stream or an ID proves nothing here, as a copy of a landing or a stream that was made again changes them.
+Where no steps connect the two versions nobody can tell, and the unit waits: `stalled` says `cannot tell` with the reason, and no way is named.
+A request goes all the same, and one for each such unit is enough until the next gap.
+There is a gap:
+
+- after a merge by the owner's own hand, or by another lander, whose landing does not name `main` before it, and after a push that no landing tells of;
+- where a landing was set aside;
+- where the hub had dropped the installed version's landing before this set read it: it keeps events for 14 days, so at a first start each unit that landed earlier than that waits once;
+- in a set that an older version of deploy left, unless one of the two landings directly follows the other and the hub still has it.
 
 ### Rights on the hub
 

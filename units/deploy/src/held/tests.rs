@@ -1,7 +1,6 @@
 //! A service on a hub in memory, with a history that was there before it started.
 use super::*;
 use futures::{FutureExt, StreamExt};
-use hgl_ai_kit::clock::Clock;
 use hgl_ai_kit::{
     Running,
     clock::parse_stamp,
@@ -51,6 +50,8 @@ struct Farm {
     clock: hgl_ai_kit::clock::ScriptedClock,
     dir: tempfile::TempDir,
     installer: Arc<Asked>,
+    /// `main` after each landing. One that is given again is where it was.
+    main: Mutex<Vec<String>>,
 }
 
 impl Farm {
@@ -61,6 +62,7 @@ impl Farm {
             clock,
             dir: tempfile::tempdir().unwrap(),
             installer: Arc::default(),
+            main: Mutex::new(vec!["f".repeat(40)]),
         };
         for (request, who) in [
             ("req.deploy.roll", "operator"),
@@ -175,9 +177,41 @@ impl Farm {
     async fn landing(&self, unit: &str, n: u32) -> String {
         self.landing_at(unit, n).await.id
     }
+    /// The owner merges by hand, and the lander does not know what `main` was before.
+    async fn gap(&self, n: u32) {
+        let mut body = example("lander/evt.lander.landed.v1.examples/ok/by-rules");
+        let head = version(n);
+        let mut landed = body["body"].take();
+        landed["mark"] = json!("owner");
+        landed["units"] = json!([]);
+        landed["merge"] = json!({"merge_commit":head,"resulting_main":head});
+        let schemas = Schemas::built().unwrap();
+        schemas.check("evt.lander.landed.v1", &landed).unwrap();
+        let draft = Draft::new("evt.lander.landed", landed);
+        let draft = draft.about(serde_json::from_value(body["env"]["about"].take()).unwrap());
+        self.as_("lander").publish(draft).await.unwrap();
+        self.main.lock().unwrap().push(head);
+    }
+    /// The hub gives this event once more, with its ID and body.
+    async fn again(&self, m: &Message) -> u64 {
+        let copy = Draft::new("evt.lander.landed", m.body.clone());
+        let copy = copy.id(&m.env.id).about(m.env.about.clone().unwrap());
+        let place = self.as_("lander").publish(copy).await.unwrap().place;
+        assert_ne!(place, m.place);
+        place.seq
+    }
     async fn landing_at(&self, unit: &str, n: u32) -> hgl_ai_kit::SendReceipt {
         let rows = json!([{"unit":unit,"platforms":[PLATFORM]}]);
-        let (body, about) = results::landed(&version(n), rows);
+        let previous = {
+            let (mut main, head) = (self.main.lock().unwrap(), version(n));
+            let at = main.iter().position(|known| *known == head);
+            let at = at.unwrap_or_else(|| {
+                main.push(head);
+                main.len() - 1
+            });
+            main[at - 1].clone()
+        };
+        let (body, about) = results::landed(&previous, &version(n), rows);
         let draft = Draft::new("evt.lander.landed", body);
         let draft = draft.about(serde_json::from_value(about).unwrap());
         self.as_("lander").publish(draft).await.unwrap()
@@ -493,70 +527,59 @@ async fn an_unknown_manifest_holds_only_who_needs_what_its_unit_is_known_to_prov
     }
 }
 
-/// Every event but the landings.
-fn no_landings() -> Vec<String> {
-    let units = ["builder", "tester", "scheduler", "bridge", "deploy"];
-    let events = units.map(|unit| format!("evt.{unit}.>"));
-    let docs = ["deploy", "builder", "tester", "rules"].map(|unit| format!("doc.{unit}.>"));
-    events.into_iter().chain(docs).collect()
-}
-
 #[tokio::test(start_paused = true)]
-async fn an_order_waits_until_the_installed_versions_landing_can_be_read() {
-    let farm = Farm::new(false).await;
-    let start = farm.clock.now();
-    // The clock was put right between the two: the later landing has the earlier time, and
-    // the ID of its build is from before the other landing.
-    farm.clock.advance(chrono::Duration::days(2));
-    farm.land("builder", 1).await;
-    farm.clock.set(start);
-    farm.land("builder", 2).await;
-    farm.installed(&[("builder", 2)]).await;
-    let running = farm.start().await;
-    farm.tick().await;
-    running.stop().await.unwrap();
-    without_the_landing(&farm).await;
+async fn a_gap_in_the_landings_waits_for_a_request() {
+    // Neither the older version goes, nor the newer one.
+    for (installed, wanted) in [(1, 2), (2, 1)] {
+        let farm = Farm::new(false).await;
+        farm.land("builder", 1).await;
+        farm.gap(7).await;
+        farm.land("builder", 2).await;
+        farm.installed(&[("builder", installed)]).await;
+        let running = farm.start().await;
+        farm.tick().await;
+        running.stop().await.unwrap();
+        if wanted == 1 {
+            without_the_landing(&farm).await;
+        }
 
-    let running = farm.start().await;
-    // The hub gives the build's record, and not the event that asked for it.
-    farm.hub.reads("deploy", &no_landings());
-    let waits = |p: Plan| {
-        assert!(p.flight.is_none() && p.ways.is_empty());
+        let running = farm.start().await;
+        let p = farm.tick().await;
+        assert_eq!(p.wanted["builder"], version(wanted));
+        assert!(p.flight.is_none() && p.ways.is_empty(), "{:?}", p.ways);
         let why = &p.stalled["builder"];
         assert!(why.starts_with("cannot tell if "), "{why}");
-    };
-    waits(farm.tick().await);
-    waits(farm.tick().await);
-    assert!(!farm.hub.refused_reads().is_empty());
-    farm.hub.reads("deploy", &["evt.lander.>".into()]);
-    let p = farm.tick().await;
-    assert!(p.flight.is_none());
-    let why = &p.stalled["builder"];
-    assert!(why.starts_with("installed is newer: "), "{why}");
-    running.stop().await.unwrap();
+        assert!(why.contains("do not connect the two"), "{why}");
+        let line = format!(
+            "deploy override roll builder@{} --reason now",
+            version(wanted)
+        );
+        farm.command(&line).await.unwrap();
+        assert_eq!(ordered(&farm.tick().await).1, version(wanted));
+        running.stop().await.unwrap();
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_installed_build_without_a_record_waits_for_one_or_for_a_request() {
     for recorded in [true, false] {
         let farm = Farm::new(false).await;
+        // The version is an earlier commit than its landing, and only its build says so.
         let event = farm.landing("builder", 3).await;
         farm.land("builder", 2).await;
-        // Its landing is an earlier one, and the ID of its build does not say so.
-        farm.installed(&[("builder", 3)]).await;
-        farm.manifest("builder", 3, "");
-        let running = farm.start().await;
-        farm.tick().await;
-        running.stop().await.unwrap();
-        forget_landing(&farm, 3).await;
-
+        farm.installed(&[("builder", 9)]).await;
+        farm.manifest("builder", 9, "");
         let running = farm.start().await;
         let p = farm.tick().await;
         let why = &p.stalled["builder"];
         assert!(p.flight.is_none() && why.contains("missing doc.builder.build."));
         if recorded {
-            let record = results::built("builder", &version(3), &build("builder", 3), &event);
-            farm.result(record).await;
+            let id = build("builder", 9);
+            let mut record = results::built("builder", &version(3), &id, &event);
+            record["version"] = json!(version(9));
+            let hub = farm.as_("builder");
+            let key = format!("doc.builder.build.{id}");
+            hub.doc_create(&key, record).await.unwrap();
         } else {
             let line = format!("deploy override roll builder@{} --reason now", version(2));
             farm.command(&line).await.unwrap();
@@ -564,19 +587,6 @@ async fn an_installed_build_without_a_record_waits_for_one_or_for_a_request() {
         assert_eq!(ordered(&farm.tick().await).1, version(2));
         running.stop().await.unwrap();
     }
-}
-
-/// The set no longer knows that this version of builder landed.
-async fn forget_landing(farm: &Farm, n: u32) {
-    let hub = farm.as_("deploy");
-    let doc = hub.doc_get(SET).await.unwrap().unwrap();
-    let mut set = doc.value;
-    for map in ["/landed/builder", "/places/landings/builder"] {
-        let map = set.pointer_mut(map).unwrap().as_object_mut().unwrap();
-        assert!(map.remove(&version(n)).is_some());
-    }
-    set["flight"] = Value::Null;
-    hub.doc_update(SET, set, doc.revision).await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -693,68 +703,133 @@ async fn the_pin_of_the_readme_takes_a_unit_out_of_the_first_orders() {
     running.stop().await.unwrap();
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Left {
-    /// The hub still has the wanted landing.
-    Wanted,
-    Neither,
-    /// Only a later copy of the wanted one, and the set does not know its place.
-    Copy,
-    /// The same, and still the installed one.
-    CopyAndInstalled,
+async fn stays_newer(farm: &Farm, built: bool) {
+    let running = farm.start().await;
+    let p = farm.tick().await;
+    // By its place, the older one landed last.
+    assert_eq!(p.wanted["builder"], version(1));
+    assert!(p.landing("builder", &version(1)) > p.landing("builder", &version(2)));
+    assert!(
+        p.flight.is_none() && p.ways.is_empty(),
+        "{built} {:?}",
+        p.ways
+    );
+    let why = &p.stalled["builder"];
+    assert!(why.starts_with("installed is newer: "), "{built} {why}");
+    assert_eq!(json!(p.health)["behind"], json!({}), "{built}");
+    running.stop().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_a_wanted_landing_at_its_first_place_can_be_the_later_one() {
-    for left in [
-        Left::Wanted,
-        Left::Neither,
-        Left::Copy,
-        Left::CopyAndInstalled,
-    ] {
+async fn a_builder_that_first_takes_a_copy_makes_no_version_newer() {
+    for built in [true, false] {
         let farm = Farm::new(false).await;
-        farm.land("builder", 1).await;
+        farm.manifest("builder", 1, "");
+        let first = farm.landing_at("builder", 1).await;
         farm.land("builder", 2).await;
         farm.installed(&[("builder", 2)]).await;
-        let running = farm.start().await;
-        let p = farm.tick().await;
-        running.stop().await.unwrap();
-        without_the_landing(&farm).await;
-        let place = |n| hgl_ai_kit::Place::new("EVT", p.landing("builder", &version(n)).unwrap());
-        let wanted = farm.hub.connect("deploy").read_at(&place(1)).await;
-        let wanted = wanted.unwrap().unwrap();
-        if left != Left::CopyAndInstalled {
-            farm.hub.remove(&place(2));
+        let hub = farm.as_("deploy");
+        let landed = hub.read_at(&first.place).await.unwrap().unwrap();
+        // The builder missed that one. The hub takes an ID again after a day.
+        farm.hub.remove(&first.place);
+        farm.clock.advance(chrono::Duration::days(2));
+        let copy = farm.again(&landed).await;
+        if built {
+            let id = build("builder", 1);
+            let mut record = results::built("builder", &version(1), &id, &first.id);
+            record["landing_seq"] = json!(copy);
+            // As the builder does, its event leaves the place out.
+            let event = results::sent(&record).body;
+            assert!(event["landing_seq"].is_null());
+            let hub = farm.as_("builder");
+            let key = format!("doc.builder.build.{id}");
+            hub.doc_create(&key, record).await.unwrap();
+            let event = Draft::new("evt.builder.built", event);
+            hub.publish(event).await.unwrap();
         }
-        if left != Left::Wanted {
-            farm.hub.remove(&place(1));
-        }
-        if matches!(left, Left::Copy | Left::CopyAndInstalled) {
-            forget_landing(&farm, 1).await;
-            // The hub takes an ID again after a day.
-            farm.clock.advance(chrono::Duration::days(2));
-            let copy = Draft::new("evt.lander.landed", wanted.body.clone());
-            let copy = copy
-                .id(&wanted.env.id)
-                .about(wanted.env.about.clone().unwrap());
-            let copy = farm.as_("lander").publish(copy).await.unwrap();
-            assert!(copy.place.seq > place(2).seq);
-        }
-        let running = farm.start().await;
-        let p = farm.tick().await;
-        let why = p.stalled.get("builder");
-        assert!(p.flight.is_none() && p.ways.is_empty(), "{left:?}");
-        let why = why.unwrap_or_else(|| panic!("{left:?}"));
-        let said = match left {
-            Left::Wanted => "the hub no longer has the installed landing at its first place",
-            Left::Neither | Left::Copy => {
-                "the hub does not have the wanted landing at its first place"
-            }
-            Left::CopyAndInstalled => "installed is newer: ",
-        };
-        assert!(why.contains(said), "{left:?} {why}");
-        running.stop().await.unwrap();
+        stays_newer(&farm, built).await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_at_its_old_place_in_a_new_stream_makes_no_version_newer() {
+    for built in [true, false] {
+        let farm = Farm::new(false).await;
+        for _ in 0..10 {
+            farm.landing("tester", 3).await;
+        }
+        farm.manifest("builder", 1, "");
+        let first = farm.landing_at("builder", 1).await;
+        if built {
+            let id = build("builder", 1);
+            let record = results::built("builder", &version(1), &id, &first.id);
+            farm.result(record).await;
+        }
+        farm.installed(&[("builder", 1)]).await;
+        let landed = farm.as_("deploy").read_at(&first.place).await;
+        let landed = landed.unwrap().unwrap();
+        let running = farm.start().await;
+        let old = farm.tick().await;
+        running.stop().await.unwrap();
+
+        farm.hub.remake_stream("EVT");
+        farm.land("builder", 2).await;
+        farm.installed(&[("builder", 2)]).await;
+        let mut next = farm.landing_at("tester", 3).await.place.seq + 1;
+        while next < first.place.seq {
+            next = farm.landing_at("tester", 3).await.place.seq + 1;
+        }
+        let copy = Draft::new("evt.lander.landed", landed.body.clone());
+        let copy = copy
+            .id(&landed.env.id)
+            .about(landed.env.about.clone().unwrap());
+        let copy = farm.as_("lander").publish(copy).await.unwrap();
+        assert_eq!(copy.place, first.place);
+        // A tick counts from a later place than that of the last one.
+        for _ in 0..old.seq {
+            farm.landing("tester", 3).await;
+        }
+        stays_newer(&farm, built).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unbuilt_version_of_unknown_age_makes_no_installed_one_newer() {
+    let farm = Farm::new(false).await;
+    for _ in 0..10 {
+        farm.landing("tester", 3).await;
+    }
+    farm.land("builder", 1).await;
+    farm.gap(7).await;
+    farm.installed(&[("builder", 1)]).await;
+    let running = farm.start().await;
+    let p = farm.tick().await;
+    running.stop().await.unwrap();
+
+    // Only the record of a package gave its place, so it is not wanted by itself.
+    let hub = farm.as_("deploy");
+    let mut set = hub.doc_get(SET).await.unwrap().unwrap();
+    set.value["places"]["found"] = json!({"builder":[version(1)]});
+    set.value["landed"]["builder"] = json!({});
+    hub.doc_update(SET, set.value, set.revision).await.unwrap();
+
+    // The later landing has a lower place, in a new stream.
+    farm.hub.remake_stream("EVT");
+    let new = farm.landing_at("builder", 2).await.place.seq;
+    assert!(new < p.landing("builder", &version(1)).unwrap());
+    // A tick counts from a later place than that of the last one.
+    for _ in 0..p.seq {
+        farm.landing("tester", 3).await;
+    }
+    let running = farm.start().await;
+    let p = farm.tick().await;
+    assert_eq!(p.wanted["builder"], version(2));
+    assert!(p.flight.is_none());
+    let said = json!([p.stalled, p.blocked]).to_string();
+    assert!(!said.contains("installed is newer"), "{said}");
+    // It still counts as behind.
+    assert_ne!(json!(p.health)["behind"], json!({}));
+    running.stop().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -951,51 +1026,55 @@ async fn a_place_in_an_earlier_event_stream_makes_no_version_newer() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn another_attempt_at_a_build_has_the_place_of_the_first_one() {
-    for named in [true, false] {
-        let farm = Farm::new(false).await;
-        farm.land("builder", 1).await;
-        farm.manifest("builder", 2, "");
-        let landing = farm.landing("builder", 2).await;
-        // As the builder writes it: only the first attempt has the place. The set does not
-        // know that one.
-        let hub = farm.as_("builder");
-        let key = |build: &str| format!("doc.builder.build.{build}");
-        let first = build("builder", 2);
-        let mut record = results::built("builder", &version(2), &first, &landing);
-        results::take(&farm.as_("lander"), &mut record).await;
-        hub.doc_create(&key(&first), record).await.unwrap();
-        let mut doc = hub.doc_get(&key(&first)).await.unwrap().unwrap();
-        let again = "20261218-190000-2b3c4d";
-        let mut retry = doc.value.clone();
-        retry["id"] = json!(again);
-        retry["retry_of"] = json!(first);
-        retry.as_object_mut().unwrap().remove("landing_seq");
-        let sent = results::sent(&retry);
-        hub.doc_create(&key(again), retry).await.unwrap();
-        let draft = Draft::new("evt.builder.built", sent.body);
-        hub.publish(draft).await.unwrap();
-        let run = results::tested("builder", &version(2), again, "20261218-191000-9c04ee");
-        farm.result(run).await;
-        if !named {
-            // An older builder recorded no place at all.
-            doc.value.as_object_mut().unwrap().remove("landing_seq");
-            hub.doc_update(&key(&first), doc.value, doc.revision)
-                .await
-                .unwrap();
-        }
-        farm.installed(&[("builder", 1)]).await;
-        let running = farm.start().await;
-        let p = farm.tick().await;
-        if named {
-            assert_eq!(ordered(&p).3, again);
-        } else {
-            let why = &p.stalled["builder"];
-            assert!(
-                p.flight.is_none() && why.starts_with("cannot tell if "),
-                "{why}"
-            );
-        }
-        running.stop().await.unwrap();
+async fn a_retry_of_a_build_that_did_not_run_rolls() {
+    let farm = Farm::new(false).await;
+    farm.land("builder", 1).await;
+    farm.installed(&[("builder", 1)]).await;
+    farm.manifest("builder", 2, "");
+    let landing = farm.landing("builder", 2).await;
+    // As the builder writes it where no builder could take it: no version is known.
+    let first = build("builder", 2);
+    let passed = results::built("builder", &version(2), &first, &landing);
+    let mut missed = json!({"status":"not-run","not_run_cause":"no-builder",
+        "reason":"no eligible builder","steps":[],"log_dir":"","builder_job":true});
+    for key in [
+        "v",
+        "repo",
+        "id",
+        "unit",
+        "purpose",
+        "host",
+        "platform",
+        "arch",
+        "executor",
+        "head",
+        "started_at",
+        "ended_at",
+        "asked",
+    ] {
+        missed[key] = passed[key].clone();
     }
+    results::take(&farm.as_("lander"), &mut missed).await;
+    assert!(missed["landing_seq"].is_u64() && missed["version"].is_null());
+    let schemas = Schemas::built().unwrap();
+    schemas.check("doc.builder.build.v2", &missed).unwrap();
+    let hub = farm.as_("builder");
+    let event = Draft::new("evt.builder.not_run", results::sent(&missed).body);
+    let key = |id: &str| format!("doc.builder.build.{id}");
+    hub.doc_create(&key(&first), missed).await.unwrap();
+    hub.publish(event).await.unwrap();
+
+    // The other attempt has no place.
+    let again = "20261218-190000-2b3c4d";
+    let mut retry = results::built("builder", &version(2), again, &landing);
+    retry["retry_of"] = json!(first);
+    let event = Draft::new("evt.builder.built", results::sent(&retry).body);
+    schemas.check("doc.builder.build.v2", &retry).unwrap();
+    hub.doc_create(&key(again), retry).await.unwrap();
+    hub.publish(event).await.unwrap();
+    let run = results::tested("builder", &version(2), again, "20261218-191000-9c04ee");
+    farm.result(run).await;
+    let running = farm.start().await;
+    assert_eq!(ordered(&farm.tick().await).3, again);
+    running.stop().await.unwrap();
 }

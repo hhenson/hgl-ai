@@ -1,7 +1,8 @@
 //! A unit is taken out of the agent's settings, and comes back.
 use super::*;
 
-const OTHER: &str = "3333333333333333333333333333333333333333";
+// It landed before OLD.
+const OTHER: &str = FIRST_MAIN;
 const OTHER_BUILD: &str = "20261218-162000-333333";
 
 fn image(version: &str, build: &str) -> Image {

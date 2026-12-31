@@ -48,7 +48,15 @@ impl History {
         self.n += 1;
         let version = format!("{:040x}", self.n);
         let id = |k: u64| format!("20261217-{:06}-{:06x}", self.n, k);
-        self.landed["body"]["merge"]["resulting_main"] = json!(version);
+        let merge = &mut self.landed["body"]["merge"];
+        // The one before it, in this history.
+        merge["previous_main"] = match self.n {
+            1 => json!(MAIN),
+            _ => merge["resulting_main"].take(),
+        };
+        for key in ["merge_commit", "resulting_main"] {
+            merge[key] = json!(version);
+        }
         self.landed["body"]["units"] = json!([{"unit":unit,"platforms":["linux-x86_64"]}]);
         Self::feed(p, &self.landed);
         for m in [&mut self.built, &mut self.missing] {
@@ -159,6 +167,8 @@ pub(super) async fn land_next(f: &Fleet, unit: &str, build: &str, run: &str) {
     .unwrap();
     let mut landed = example("lander/evt.lander.landed.v1.examples/ok/by-rules");
     landed["body"]["merge"]["resulting_main"] = json!(NEXT);
+    landed["body"]["merge"]["merge_commit"] = json!(NEXT);
+    landed["body"]["merge"]["previous_main"] = json!(MAIN);
     landed["body"]["units"] = json!([{"unit":unit,"platforms":["linux-x86_64"]}]);
     f.hub("lander")
         .publish(

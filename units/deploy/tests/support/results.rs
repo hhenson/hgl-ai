@@ -8,12 +8,14 @@ pub fn example(file: &str) -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
-/// `evt.lander.landed` with these rows of units: its body, and what it is about.
-pub fn landed(head: &str, units: Value) -> (Value, Value) {
+/// `evt.lander.landed` with these rows of units, on this `main`: its body, and what it is
+/// about.
+pub fn landed(previous: &str, head: &str, units: Value) -> (Value, Value) {
     let mut landed = example("lander/evt.lander.landed.v1.examples/ok/by-rules");
     for key in ["resulting_main", "merge_commit"] {
         landed["body"]["merge"][key] = json!(head);
     }
+    landed["body"]["merge"]["previous_main"] = json!(previous);
     landed["body"]["units"] = units;
     (landed["body"].take(), landed["env"]["about"].take())
 }
@@ -87,7 +89,7 @@ pub fn sent(doc: &Value) -> Sent {
         ("builder", "built", "build", "doc.builder.build.v2")
     };
     let mut body = doc.clone();
-    for key in ["asked", "files"] {
+    for key in ["asked", "files", "landing_seq"] {
         body.as_object_mut().unwrap().remove(key);
     }
     if unit == "tester" {

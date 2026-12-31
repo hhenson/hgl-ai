@@ -86,6 +86,8 @@ mod versions;
 #[path = "roll/ways.rs"]
 mod ways;
 
+// `main` before OLD landed.
+const FIRST_MAIN: &str = "9999999999999999999999999999999999999999";
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
 const BASE: &str = "20261218-160000-000000";
@@ -283,8 +285,8 @@ impl Fleet {
             .doc_create(HOST, json!(host))
             .await
             .unwrap();
-        for (version, id) in [(OLD, LANDED_OLD), (MAIN, LANDED)] {
-            let (landed, about) = results::landed(version, json!(rows));
+        for (previous, version, id) in [(FIRST_MAIN, OLD, LANDED_OLD), (OLD, MAIN, LANDED)] {
+            let (landed, about) = results::landed(previous, version, json!(rows));
             self.check("evt.lander.landed.v1", &landed);
             self.hub("lander")
                 .publish(
@@ -319,13 +321,6 @@ impl Fleet {
         self.check("doc.builder.build.v2", &doc);
         let key = format!("doc.builder.build.{build}");
         self.hub("builder").doc_create(&key, doc).await.unwrap();
-    }
-    /// The builder has taken the landing of a record that came before it.
-    async fn take(&self, build: &str) {
-        let (h, key) = (self.hub("builder"), format!("doc.builder.build.{build}"));
-        let mut doc = h.doc_get(&key).await.unwrap().unwrap();
-        results::take(self.hub("lander"), &mut doc.value).await;
-        h.doc_update(&key, doc.value, doc.revision).await.unwrap();
     }
     async fn work(&self, unit: &str, kind: &str, id: &str) -> Value {
         self.hub(unit)
@@ -1306,6 +1301,7 @@ async fn replaced_release_run_prevents_an_order() {
 
 async fn land_during_roll(f: &Fleet, unit: &str) {
     let mut landed = example("lander/evt.lander.landed.v1.examples/ok/by-rules");
+    landed["body"]["merge"]["previous_main"] = json!(MAIN);
     landed["body"]["units"][0] = json!({"unit":unit,"platforms":["linux-x86_64"]});
     let seq = f
         .hub("lander")
@@ -3247,12 +3243,7 @@ async fn a_legacy_report_cannot_supply_an_unknown_rollback_build() {
         h.doc_update(HOST, d.value, d.revision).await.unwrap();
         let p = f.tick().await;
         assert!(p.flight.is_none());
-        if landing_known {
-            assert!(p.blocked.unwrap().contains("prior build"));
-        } else {
-            // Without its build nobody can tell its age either.
-            assert!(p.stalled["builder"].starts_with("cannot tell if "));
-        }
+        assert!(p.blocked.unwrap().contains("prior build"));
         running.stop().await.unwrap();
     }
 }

@@ -23,6 +23,7 @@ pub(super) async fn land(f: &Fleet, units: &[&str]) {
     let body = &mut landed["body"];
     body["merge"]["resulting_main"] = json!(NEXT);
     body["merge"]["merge_commit"] = json!(NEXT);
+    body["merge"]["previous_main"] = json!(MAIN);
     body["units"] = units
         .iter()
         .map(|unit| json!({"unit":unit,"platforms":["linux-x86_64"]}))
@@ -148,7 +149,6 @@ async fn a_build_of_no_landing_or_of_a_second_version_is_never_rolled() {
 
     // The landing comes after its build, which then counts.
     land(&f, &["builder"]).await;
-    f.take(early).await;
     let p = f.tick().await;
     assert_eq!(p.heads["builder"][VERSION], NEXT);
     assert_eq!(p.wanted["builder"], VERSION);
