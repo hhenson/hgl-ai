@@ -235,11 +235,10 @@ pub(super) fn resolve_git_executables(
     Ok((direct_git, path_git))
 }
 
-/// Prepend `bin_dir` to the current `PATH`.
-pub(super) fn prepend_path(bin_dir: &Path) -> io::Result<OsString> {
-    let current = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+/// Prepend `bin_dir` to `path`.
+pub(super) fn prepend_path(bin_dir: &Path, path: &OsStr) -> io::Result<OsString> {
     let mut dirs = vec![bin_dir.to_path_buf()];
-    dirs.extend(std::env::split_paths(&current));
+    dirs.extend(std::env::split_paths(path));
     std::env::join_paths(dirs).map_err(|e| io::Error::other(format!("invalid PATH: {e}")))
 }
 
