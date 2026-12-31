@@ -91,6 +91,7 @@ impl Lander {
             let figures = self.settings.current().figures;
             let result = self.round(&mut lane).await;
             let retry = lane.retry_delay(&figures);
+            let held = result.as_ref().is_err_and(held_elsewhere);
             let (wait, why) = match result {
                 Ok((true, _)) => continue,
                 // Refresh the lease well inside its time.
@@ -104,11 +105,26 @@ impl Lander {
             self.note(&lane.repo, why);
             let next = self.now() + seconds(wait);
             let next = lane.train_recheck_at.map_or(next, |due| next.min(due));
-            let clock = self.hub.clock();
-            tokio::select! {
-                changed = news.changed() => if changed.is_err() { return },
-                () = clock.until(next) => {}
+            if !self.pause(&lane.repo, &mut news, next, held).await {
+                return;
             }
+        }
+    }
+
+    /// Until the next look: at `next`, at news, or where another lander has the lease (`held`)
+    /// as soon as that one gives it back. `false`: no news can come any more.
+    pub(super) async fn pause(
+        &self,
+        repo: &str,
+        news: &mut watch::Receiver<u64>,
+        next: Time,
+        held: bool,
+    ) -> bool {
+        let clock = self.hub.clock();
+        tokio::select! {
+            changed = news.changed() => changed.is_ok(),
+            () = clock.until(next) => true,
+            () = Journal::given_back(self.hub.as_ref(), repo), if held => true,
         }
     }
 
