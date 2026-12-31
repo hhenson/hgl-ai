@@ -645,6 +645,7 @@ pub struct History {
 }
 
 type Page = Arc<BTreeMap<u64, Message>>;
+type PendingPages = BTreeMap<String, std::sync::Weak<tokio::sync::OnceCell<Page>>>;
 
 /// The read side has no append buffer, recovery state or write revision.
 #[derive(Clone)]
@@ -657,7 +658,8 @@ pub struct Snapshot {
     lookup: Arc<RecentLookup>,
     #[cfg(test)]
     page_reads: usize,
-    read: Lately<Arc<tokio::sync::OnceCell<Page>>>,
+    read: Lately<Page>,
+    pending: Arc<std::sync::Mutex<PendingPages>>,
 }
 
 impl std::ops::Deref for History {
@@ -988,6 +990,7 @@ impl History {
                 lookup: Arc::new(lookup),
                 recent: Arc::new(recent),
                 read: Lately::new(figures.evidence_page_cache),
+                pending: Default::default(),
             },
             readers: Default::default(),
             figures: figures.clone(),
@@ -1006,11 +1009,30 @@ impl Snapshot {
     /// The rows of an earlier page. One that the index does not name can be
     /// among them, but no place has two different ones.
     async fn page(&mut self, id: &str) -> Result<Page> {
-        let cell = self
-            .read
-            .entry(id, || Some(Arc::default()))
-            .expect("page slot");
-        cell.get_or_try_init(|| self.load_page(id)).await.cloned()
+        // Eviction and live resizing affect only completed pages. Each
+        // waiter holds the cell, so cancellation leaves no abandoned load.
+        let cell = {
+            let mut pending = self.pending.lock().expect("pending evidence pages");
+            if let Some(page) = self.read.get(id) {
+                return Ok(page);
+            }
+            pending.retain(|_, cell| cell.strong_count() > 0);
+            match pending.get(id).and_then(std::sync::Weak::upgrade) {
+                Some(cell) => cell,
+                None => {
+                    let cell = Arc::new(tokio::sync::OnceCell::new());
+                    pending.insert(id.into(), Arc::downgrade(&cell));
+                    cell
+                }
+            }
+        };
+        cell.get_or_try_init(|| async {
+            let page = self.load_page(id).await?;
+            self.read.put(id, page.clone());
+            Ok(page)
+        })
+        .await
+        .cloned()
     }
 
     async fn load_page(&mut self, id: &str) -> Result<Page> {

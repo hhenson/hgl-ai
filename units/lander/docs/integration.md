@@ -10,7 +10,9 @@ of each attempt. It does not read the hub, so the tests check the bound places
 against the hub themselves. The lander is stopped at each write of a landing in
 turn: the dispatch journal, the public queue, the status, the landed event
 and the gate request. A cold evidence page holds one repository while another
-pushes. A restart before the landed event checks that it lands once. Each write of a refusal fails in turn. Interrupted
+pushes. Restarting with the journal still at `Dispatched` checks for one push
+and one landed event. A held lease leaves the only round free for another
+repository. Each write of a refusal fails in turn. Interrupted
 evidence writes are unit tests of `history.rs`. `loss.rs` has the changes that land
 past a loss and those that wait.
 

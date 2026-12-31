@@ -1,0 +1,40 @@
+{
+  "env": {
+    "kind": "evt.builder.not_run",
+    "v": 2,
+    "sender": "builder.build-a",
+    "id": "main-missing-builder",
+    "time": "20261231T192000Z"
+  },
+  "body": {
+    "purpose": "main",
+    "batch": "main-20261231-01",
+    "repo": "demo",
+    "head": "1111111111111111111111111111111111111111",
+    "unit": "cli",
+    "platform": "linux",
+    "arch": "aarch64",
+    "id": "20261231-192000-aa0003",
+    "host": "build-a",
+    "ask": "ask-main-arm",
+    "main_head": "1111111111111111111111111111111111111111",
+    "steps": [],
+    "status": "not-run",
+    "reason": "no builder for the platform",
+    "not_run_cause": "no-builder",
+    "handoff": {
+      "run": "20261231-193000-bb0001",
+      "test_plan": [
+        {
+          "name": "unit",
+          "status": "planned"
+        },
+        {
+          "name": "nightly",
+          "status": "skipped",
+          "reason": "requires nightly trigger"
+        }
+      ]
+    }
+  }
+}

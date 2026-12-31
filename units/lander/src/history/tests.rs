@@ -2462,3 +2462,45 @@ async fn a_cold_page_pins_the_old_root_while_the_writer_and_other_readers_advanc
     assert!(own.doc_get(&name).await?.is_none());
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_page_is_shared_even_after_eviction_or_with_caching_disabled() -> Result<()> {
+    for capacity in [1, 0] {
+        let (hub, _) = MemoryHub::scripted();
+        let mut writer = load(&hub).await;
+        let figures = Figures {
+            evidence_head_pages: 1,
+            evidence_page_cache: capacity,
+            ..page(1)
+        };
+        let first = event(&hub, "evt.forge.pr", 1).await;
+        writer.take(&first, &figures).await?;
+        let id = writer.head.pages[0].clone();
+        for pr in [2, 3] {
+            writer
+                .take(&event(&hub, "evt.forge.pr", pr).await, &figures)
+                .await?;
+        }
+        let published = writer.publish();
+        let cold = hub.gate(&format!("get:{PAGES}{id}"));
+        let mut a = published.read();
+        let mut b = published.read();
+        let mut again = published.read();
+        let mut read = std::pin::pin!(a.of_pull("demo", 1));
+        assert!(futures::poll!(&mut read).is_pending());
+        cold.reached().await;
+        assert_eq!(b.of_pull("demo", 2).await?.len(), 1);
+        assert_eq!(b.read.len(), capacity);
+        {
+            let mut shared = std::pin::pin!(again.of_pull("demo", 1));
+            assert!(futures::poll!(&mut shared).is_pending());
+            cold.open();
+            let (one, two) = tokio::try_join!(read, shared)?;
+            assert_eq!(one, two);
+            assert_eq!(one, [first]);
+        }
+        assert_eq!(again.page_reads, 0);
+        assert_eq!(b.read.len(), capacity);
+    }
+    Ok(())
+}

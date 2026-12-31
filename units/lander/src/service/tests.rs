@@ -362,7 +362,7 @@ impl Roll {
         };
         let (old, new) = (open().await?, open().await?);
         let figures = Figures::default();
-        drop(old.open_slot(&old.repo("demo"), "demo", &figures).await?);
+        drop(old.free_slot(&old.repo("demo"), "demo", &figures).await?);
         Ok(Self {
             memory,
             clock,
@@ -392,7 +392,7 @@ async fn an_orderly_stop_ends_its_write_and_the_next_lander_has_the_lease_at_onc
     assert!(end.is_some());
     // The next lander has seen the lease before the stop, and waits for it.
     let next = roll.new.repo("demo");
-    let mut taken = std::pin::pin!(roll.new.open_slot(&next, "demo", &roll.figures));
+    let mut taken = std::pin::pin!(roll.new.wait_lease("demo"));
     assert!(futures::poll!(&mut taken).is_pending());
 
     let ask = roll.ask()?;
@@ -428,7 +428,8 @@ async fn an_orderly_stop_ends_its_write_and_the_next_lander_has_the_lease_at_onc
     };
     written?;
     stopped?;
-    let slot = taken?;
+    taken?;
+    let slot = roll.new.free_slot(&next, "demo", &roll.figures).await?;
     let journal = slot.journal.as_ref().context("no journal")?;
     assert_eq!(journal.queue().asks().len(), 1);
     assert_eq!(roll.clock.now(), start);
@@ -439,7 +440,7 @@ async fn an_orderly_stop_ends_its_write_and_the_next_lander_has_the_lease_at_onc
     roll.new.give_back().await;
     assert_eq!(roll.until().await?, None);
     assert!(futures::poll!(&mut queued).is_pending());
-    let mut again = std::pin::pin!(roll.old.open_slot(&used, "demo", &roll.figures));
+    let mut again = std::pin::pin!(roll.old.free_slot(&used, "demo", &roll.figures));
     assert!(futures::poll!(&mut again).is_pending());
     assert_eq!(roll.until().await?, None);
     Ok(())
@@ -457,13 +458,19 @@ async fn the_lease_of_a_lander_that_was_killed_is_left_to_its_time() -> Result<(
         ..
     } = roll;
     let next = new.repo("demo");
-    let mut taken = std::pin::pin!(new.open_slot(&next, "demo", &figures));
+    let mut taken = std::pin::pin!(new.wait_lease("demo"));
     assert!(futures::poll!(&mut taken).is_pending());
     drop(old);
     clock.set(end - seconds(1));
     assert!(futures::poll!(&mut taken).is_pending());
     clock.set(end);
-    assert!(taken.await?.journal.is_some());
+    taken.await?;
+    assert!(
+        new.free_slot(&next, "demo", &figures)
+            .await?
+            .journal
+            .is_some()
+    );
     Ok(())
 }
 
@@ -490,8 +497,7 @@ async fn a_save_of_a_running_lander_is_no_release() -> Result<()> {
     let mut slot = used.slot.lock().await;
     let journal = slot.journal.as_mut().context("no journal")?;
     journal.enqueue(&roll.ask()?, start).await?;
-    let next = roll.new.repo("demo");
-    let mut taken = std::pin::pin!(roll.new.open_slot(&next, "demo", &roll.figures));
+    let mut taken = std::pin::pin!(roll.new.wait_lease("demo"));
     assert!(futures::poll!(&mut taken).is_pending());
 
     // The drop is saved, and the new lease is not taken yet.
@@ -517,7 +523,7 @@ async fn a_release_is_seen_also_after_the_lease_was_refreshed() -> Result<()> {
     let roll = Roll::begin().await?;
     let first = roll.until().await?.context("no lease")?;
     let next = roll.new.repo("demo");
-    let mut taken = std::pin::pin!(roll.new.open_slot(&next, "demo", &roll.figures));
+    let mut taken = std::pin::pin!(roll.new.wait_lease("demo"));
     assert!(futures::poll!(&mut taken).is_pending());
     roll.clock.set(first - seconds(1));
     let used = roll.old.repo("demo");
@@ -529,15 +535,15 @@ async fn a_release_is_seen_also_after_the_lease_was_refreshed() -> Result<()> {
         .await?;
     drop(slot);
     roll.clock.set(first);
-    assert!(taken.await.is_err_and(|e| held_elsewhere(&e)));
+    taken.await?;
+    let attempt = roll.new.free_slot(&next, "demo", &roll.figures).await;
+    assert!(attempt.is_err_and(|e| held_elsewhere(&e)));
 
-    let mut news = next.news.subscribe();
-    let retry = first + seconds(roll.figures.retry_seconds);
-    let mut pause = std::pin::pin!(roll.new.pause("demo", &mut news, retry, true));
+    let mut pause = std::pin::pin!(roll.new.wait_lease("demo"));
     assert!(futures::poll!(&mut pause).is_pending());
     roll.old.give_back().await;
-    assert!(pause.await);
-    let slot = roll.new.open_slot(&next, "demo", &roll.figures).await?;
+    pause.await?;
+    let slot = roll.new.free_slot(&next, "demo", &roll.figures).await?;
     assert!(slot.journal.is_some());
     assert_eq!(roll.clock.now(), first);
     Ok(())

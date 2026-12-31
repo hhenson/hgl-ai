@@ -919,19 +919,9 @@ impl Lander {
         }
     }
 
-    /// The slot with its journal. The lease of another lander is waited for once: until that
-    /// one gives it back, or else to the end that it has now. If it was refreshed by then, the
-    /// loop goes on waiting ([Self::pause]). The slot is free meanwhile.
-    async fn open_slot<'a>(
-        &self,
-        r: &'a Repo,
-        repo: &str,
-        figures: &Figures,
-    ) -> Result<MutexGuard<'a, Slot>> {
-        match self.free_slot(r, repo, figures).await {
-            Err(e) if held_elsewhere(&e) => {}
-            done => return done,
-        }
+    /// Wait outside round admission. A release before the watch starts
+    /// is visible in its initial document.
+    async fn wait_lease(&self, repo: &str) -> Result<()> {
         let hub = self.hub.as_ref();
         if let Some(until) = Journal::held_until(hub, repo).await? {
             tracing::info!(repo, "waiting for the previous lease");
@@ -941,7 +931,7 @@ impl Lander {
                 () = Journal::given_back(hub, repo) => {}
             }
         }
-        self.free_slot(r, repo, figures).await
+        Ok(())
     }
 
     /// The slot with its journal, if no other holder has the lease.

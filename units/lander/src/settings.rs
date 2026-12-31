@@ -675,6 +675,7 @@ impl Settings {
 }
 
 pub struct Live {
+    more_rounds: tokio::sync::Notify,
     path: PathBuf,
     state: Mutex<(Settings, Option<String>)>,
 }
@@ -685,13 +686,24 @@ impl Live {
         Ok(Self {
             path: path.into(),
             state: Mutex::new((Settings::read(path)?, None)),
+            more_rounds: Default::default(),
         })
+    }
+
+    /// Only the first waiter for round admission needs waking.
+    pub(crate) async fn more_rounds(&self) {
+        self.more_rounds.notified().await;
     }
 
     pub fn current(&self) -> Settings {
         let mut state = self.state.lock().expect("settings");
         match Settings::read(&self.path) {
-            Ok(settings) => *state = (settings, None),
+            Ok(settings) => {
+                if settings.figures.repository_rounds > state.0.figures.repository_rounds {
+                    self.more_rounds.notify_one();
+                }
+                *state = (settings, None);
+            }
             Err(e) => {
                 let why = crate::redact::redact(&format!("{e:#}"));
                 if state.1.as_ref() != Some(&why) {

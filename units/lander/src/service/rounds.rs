@@ -80,9 +80,6 @@ impl Lander {
         let mut known = BTreeSet::new();
         loop {
             let s = self.settings.current();
-            rounds
-                .state
-                .send_modify(|(_, max)| *max = s.figures.repository_rounds);
             match self.served(&s).await {
                 Ok(names) => {
                     self.note("", None);
@@ -109,13 +106,22 @@ impl Lander {
         let mut news = self.repo(&name).news.subscribe();
         let mut lane = Lane::new(name);
         loop {
-            let permit = rounds.enter().await;
+            let permit = rounds.enter(&self.settings).await;
             news.borrow_and_update();
             let figures = self.settings.current().figures;
             let result = self.round(&mut lane).await;
             drop(permit);
+            // A busy lease consumes neither a slot nor a round permit.
+            // Re-enter the queue with fresh settings after release or expiry.
+            let result = if result.as_ref().is_err_and(held_elsewhere) {
+                match self.wait_lease(&lane.repo).await {
+                    Ok(()) => continue,
+                    Err(e) => Err(e),
+                }
+            } else {
+                result
+            };
             let retry = lane.retry_delay(&figures);
-            let held = result.as_ref().is_err_and(held_elsewhere);
             let (wait, why) = match result {
                 Ok((true, _)) => continue,
                 // Refresh the lease well inside its time.
@@ -134,26 +140,11 @@ impl Lander {
             self.note(&lane.repo, why);
             let next = self.now() + seconds(wait);
             let next = lane.train_recheck_at.map_or(next, |due| next.min(due));
-            if !self.pause(&lane.repo, &mut news, next, held).await {
-                return;
+            let clock = self.hub.clock();
+            tokio::select! {
+                changed = news.changed() => if changed.is_err() { return; },
+                () = clock.until(next) => {}
             }
-        }
-    }
-
-    /// Until the next look: at `next`, at news, or where another lander has the lease (`held`)
-    /// as soon as that one gives it back. `false`: no news can come any more.
-    pub(super) async fn pause(
-        &self,
-        repo: &str,
-        news: &mut watch::Receiver<u64>,
-        next: Time,
-        held: bool,
-    ) -> bool {
-        let clock = self.hub.clock();
-        tokio::select! {
-            changed = news.changed() => changed.is_ok(),
-            () = clock.until(next) => true,
-            () = Journal::given_back(self.hub.as_ref(), repo), if held => true,
         }
     }
 
@@ -227,7 +218,7 @@ impl Lander {
                     self.let_go(&lane.repo, &mut slot).await;
                 }
             }
-            let mut slot = match self.open_slot(&r, &lane.repo, &s.figures).await {
+            let mut slot = match self.free_slot(&r, &lane.repo, &s.figures).await {
                 Ok(slot) => slot,
                 Err(e) => {
                     return Err(
@@ -955,28 +946,25 @@ impl Lander {
 #[derive(Default)]
 struct Rounds {
     queue: Mutex<()>,
-    state: watch::Sender<(u32, u32)>,
+    used: watch::Sender<u32>,
 }
 
 struct Permit<'a>(&'a Rounds);
 
 impl Rounds {
-    async fn enter(&self) -> Permit<'_> {
+    async fn enter(&self, settings: &Live) -> Permit<'_> {
         let _turn = self.queue.lock().await;
-        let mut changes = self.state.subscribe();
+        let mut used = self.used.subscribe();
         loop {
-            changes
-                .wait_for(|(used, max)| used < max)
-                .await
-                .expect("sender held");
-            if self.state.send_if_modified(|(used, max)| {
-                if *used >= *max {
-                    return false;
-                }
-                *used += 1;
-                true
-            }) {
+            let max = settings.current().figures.repository_rounds;
+            // Only the front waiter can increment. Drops can only free places.
+            if *used.borrow_and_update() < max {
+                self.used.send_modify(|count| *count += 1);
                 return Permit(self);
+            }
+            tokio::select! {
+                changed = used.changed() => changed.expect("sender held"),
+                () = settings.more_rounds() => {}
             }
         }
     }
@@ -984,28 +972,43 @@ impl Rounds {
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        self.0.state.send_modify(|(used, _)| *used -= 1);
+        self.0.used.send_modify(|count| *count -= 1);
     }
 }
 
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
-async fn a_live_limit_admits_waiters_in_order_and_drains_excess_rounds() {
+async fn admission_reads_the_live_limit_even_between_discovery_passes() -> Result<()> {
+    let file = tempfile::NamedTempFile::new()?;
+    let set = |limit| {
+        std::fs::write(
+            file.path(),
+            format!(
+                "[lander]\nlanding='landing.toml'\nfull_name='Acme/{{repo}}'\n\
+         hub={{url='nats://hub',credential='seed'}}\nforge={{url='https://forge/{{repo}}.git'}}\n\
+         mirror={{url='https://second/{{repo}}.git'}}\n[lander.figures]\nrepository_rounds={limit}\n"
+            ),
+        )
+    };
+    set(4)?;
+    let settings = Live::open(file.path())?;
     let rounds = Rounds::default();
-    rounds.state.send_modify(|(_, max)| *max = 1);
-    let first = rounds.enter().await;
-    let mut second = std::pin::pin!(rounds.enter());
-    assert!(futures::poll!(&mut second).is_pending());
-    rounds.state.send_modify(|(_, max)| *max = 2);
-    let second = second.await;
-    rounds.state.send_modify(|(_, max)| *max = 1);
-    let mut third = std::pin::pin!(rounds.enter());
-    let mut fourth = std::pin::pin!(rounds.enter());
-    drop(first);
+    let first = rounds.enter(&settings).await;
+    let second = rounds.enter(&settings).await;
+    set(1)?;
+    let mut third = std::pin::pin!(rounds.enter(&settings));
+    let mut fourth = std::pin::pin!(rounds.enter(&settings));
     assert!(futures::poll!(&mut third).is_pending());
     assert!(futures::poll!(&mut fourth).is_pending());
-    drop(second);
+    drop(first);
+    assert!(futures::poll!(&mut third).is_pending());
+    set(2)?;
+    // Health can observe an increase while the first waiter is asleep.
+    assert!(settings.shown().0.contains("repository_rounds 2"));
+    let third = third.await;
     assert!(futures::poll!(&mut fourth).is_pending());
-    drop(third.await);
+    drop(second);
     drop(fourth.await);
+    drop(third);
+    Ok(())
 }

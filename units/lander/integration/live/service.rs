@@ -1059,6 +1059,24 @@ async fn a_lander_stopped_at_any_other_write_still_lands_once() -> Result<()> {
     Ok(())
 }
 
+/// Hold the first dispatch document write after Git moved main. Arm
+/// the next barrier before resuming a worker on another runtime thread.
+async fn after_push(fleet: &Fleet, hub: &MemoryHub) -> Result<()> {
+    let point = format!("put:{KEY}");
+    let mut refresh = hub.gate(&point);
+    loop {
+        refresh.reached().await;
+        if saved(hub) && fleet.on(MAIN).await? != fleet.rig.staged.main {
+            let latest = fleet.hub("lander").doc_get(KEY).await?.unwrap();
+            assert_eq!(latest.value["attempt"]["state"], "Dispatched");
+            return Ok(());
+        }
+        let next = hub.gate(&point);
+        refresh.open();
+        refresh = next;
+    }
+}
+
 /// The lander is gone after the push, before it saved that it landed, and
 /// again before the outcome is stated.
 #[tokio::test]
@@ -1069,18 +1087,7 @@ async fn a_push_whose_answer_or_outcome_was_lost_is_settled_from_git() -> Result
     fleet.ask("coordinator", fleet.landing()).await?;
     tokio::select! {
         biased;
-        done = async {
-            hub.until(saved).await;
-            // The first lease refresh after the push.
-            loop {
-                let refresh = hub.gate(&format!("put:{KEY}"));
-                refresh.reached().await;
-                if fleet.on(MAIN).await? != fleet.rig.staged.main {
-                    return Ok::<_, anyhow::Error>(());
-                }
-                refresh.open();
-            }
-        } => done?,
+        done = after_push(&fleet, &hub) => done?,
         ended = lander.work() => panic!("{ended:?}"),
     }
     let merge = fleet.on(MAIN).await?;
@@ -3723,13 +3730,14 @@ async fn a_cold_repository_does_not_delay_a_push_and_restart_settles_it_once() -
     fleet.publish(&fleet.facts().await?).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
     let cold = hub.gate(&format!("get:doc.lander.evidence.page.{id}"));
-    let pushed = hub.gate(&format!("publish:{LANDED}"));
     let act = async {
         cold.reached().await;
-        let reply = fleet.ask("coordinator", fleet.landing()).await?;
+        // Arm the first barrier before the request can trigger dispatch.
+        let ((), reply) = tokio::try_join!(biased;
+            after_push(&fleet, &hub),
+            fleet.ask("coordinator", fleet.landing()),
+        )?;
         assert_eq!(reply.state, Said::Accepted);
-        pushed.reached().await;
-        assert!(saved(&hub));
         assert_eq!(attempts(&fleet.rig.primary).len(), 1);
         assert!(stated(&hub, LANDED).is_empty());
         Ok::<_, anyhow::Error>(())
@@ -3751,5 +3759,54 @@ async fn a_cold_repository_does_not_delay_a_push_and_restart_settles_it_once() -
         fleet.on(MAIN).await?,
         events[0].body["merge"]["merge_commit"]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_held_lease_leaves_the_only_round_free_for_another_repository() -> Result<()> {
+    let clock = ScriptedClock::at_epoch();
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    // Only the other holder's lease expires at this instant.
+    let ttl = seconds(197);
+    let hub = memory(Watched(clock.clone(), ttl, waiting.clone()));
+    let of = hub.clone();
+    let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
+    let fleet = Fleet::new(connect, clock, Work::Pass).await?;
+    Fleet::rows(
+        fleet.dir.path(),
+        "[github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n[github.gate.busy]\ntier3_paths=[]\n",
+    )?;
+    fleet.figures("repository_rounds=1")?;
+    let held = hgl_ai_kit::lock_acquire(
+        fleet.hub("lander"),
+        "doc.lander.dispatch.busy",
+        "other",
+        ttl,
+    )
+    .await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let act = async {
+        waiting.notified().await;
+        let reply = fleet.ask("coordinator", fleet.landing()).await?;
+        assert_eq!(reply.state, Said::Accepted);
+        hub.until(landed).await;
+        assert!(held.release().await?);
+        hub.until(|h| {
+            h.writes().iter().any(|w| {
+                w.name == "doc.lander.dispatch.busy"
+                    && w.value["_lease"]["holder"]
+                        .as_str()
+                        .is_some_and(|holder| holder != "other")
+            })
+        })
+        .await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = act => result?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    running.stop().await?;
     Ok(())
 }

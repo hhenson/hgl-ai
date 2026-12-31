@@ -55,9 +55,7 @@ impl<T: Clone> Lately<T> {
         self.entry(id, || None)
     }
 
-    // Install a page's shared read before starting I/O. Concurrent misses
-    // for the same page then wait on that page alone.
-    pub fn entry(&self, id: &str, new: impl FnOnce() -> Option<T>) -> Option<T> {
+    fn entry(&self, id: &str, new: impl FnOnce() -> Option<T>) -> Option<T> {
         let mut cache = self.0.lock().expect("cache");
         let found = match cache.all.iter().position(|(known, _)| known == id) {
             Some(at) => cache.all.remove(at)?,
