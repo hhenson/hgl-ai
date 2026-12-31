@@ -3,7 +3,7 @@
 //! A process that creates a new session is outside this boundary.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io,
     time::{Duration, Instant},
 };
@@ -12,6 +12,12 @@ use std::{
 #[cfg_attr(target_os = "macos", path = "session/macos.rs")]
 mod imp;
 
+/// Process IDs visible to this caller. Bind a fresh handle before signalling.
+pub use imp::pids;
+#[cfg(target_os = "macos")]
+pub use imp::{bsd, task_info};
+
+// new-copy: exception: cap #7669 will use pids and its bounded libproc reader here.
 /// Bound on the macOS pid list: far above `kern.maxproc`.
 #[cfg(any(target_os = "macos", test))]
 const MAX_PIDS: usize = 1 << 20;
@@ -113,8 +119,8 @@ impl Session {
         })
     }
 
-    /// TERM once, then repeatedly KILL after grace. Only a complete scan
-    /// with no live members succeeds. The budgets exclude a final scan.
+    /// TERM once per process, then repeatedly KILL after grace. Two complete
+    /// empty scans verify exit. The budgets exclude a final verification.
     pub fn cleanup(mut self, grace: Duration) -> io::Result<()> {
         self.finish(grace)
     }
@@ -125,10 +131,35 @@ impl Session {
         };
         let start = Instant::now();
         let mut known = HashSet::new();
+        let mut sent = HashMap::new();
         drain(
             grace,
             self.wait,
-            |sig| sweep(&leader, sig, &mut known),
+            |sig| {
+                if sig != Some(libc::SIGTERM) {
+                    sent.clear();
+                }
+                let result = census(
+                    leader.pid,
+                    &mut known,
+                    pids,
+                    member,
+                    || leader.handle.held(leader.pid),
+                    |p| match sig {
+                        Some(libc::SIGTERM) => term_once(
+                            &mut sent,
+                            p.pid,
+                            p,
+                            |old, new| old.handle.same_process(&new.handle),
+                            |target| target.signal(libc::SIGTERM),
+                        ),
+                        Some(s) => p.signal(s),
+                        None => Ok(()),
+                    },
+                );
+                sent.retain(|pid, _| known.contains(pid));
+                result
+            },
             || start.elapsed(),
             std::thread::sleep,
         )
@@ -158,18 +189,23 @@ fn member(pid: u32, sid: u32) -> io::Result<Option<Process>> {
     Ok(Some(p))
 }
 
-fn sweep(leader: &Process, sig: Option<i32>, known: &mut HashSet<u32>) -> io::Result<bool> {
-    census(
-        leader.pid,
-        known,
-        imp::pids,
-        member,
-        || leader.handle.held(leader.pid),
-        |p| match sig {
-            Some(s) => p.signal(s),
-            None => Ok(()),
-        },
-    )
+// Retain the actual handle only after delivery. An unsuccessful scan or send
+// leaves the next sweep free to try again within the original grace.
+fn term_once<P>(
+    sent: &mut HashMap<u32, P>,
+    pid: u32,
+    current: P,
+    same: impl FnOnce(&P, &P) -> io::Result<bool>,
+    send: impl FnOnce(&P) -> io::Result<()>,
+) -> io::Result<()> {
+    if let Some(old) = sent.get(&pid)
+        && same(old, &current)?
+    {
+        return Ok(());
+    }
+    send(&current)?;
+    sent.insert(pid, current);
+    Ok(())
 }
 
 fn census<P>(
@@ -178,47 +214,52 @@ fn census<P>(
     mut list: impl FnMut() -> io::Result<Vec<u32>>,
     mut bind: impl FnMut(u32, u32) -> io::Result<Option<P>>,
     held: impl FnOnce() -> io::Result<()>,
-    mut send: impl FnMut(&P) -> io::Result<()>,
+    mut send: impl FnMut(P) -> io::Result<()>,
 ) -> io::Result<bool> {
-    let mut pids: HashSet<_> = list()?.into_iter().collect();
-    if !pids.contains(&sid) {
-        return Err(io::Error::other("session leader missing from process list"));
-    }
-    // Recheck previously seen members even if a later list omits them.
-    // These PIDs are hints only. Bind every signal target afresh.
-    pids.extend(known.drain());
     let mut members = Vec::new();
     let mut gap = None;
-    for &pid in &pids {
-        match bind(pid, sid) {
-            Ok(Some(p)) => {
-                known.insert(pid);
-                members.push(p);
-            }
-            Ok(None) => {}
-            Err(e) => {
-                known.insert(pid);
-                gap = Some(e);
+    // A parent can fork into a PID already inspected and exit before we
+    // reach it. After an empty pass, bind again from scratch, even for
+    // unchanged numbers. A new unrelated process is harmless.
+    for _ in 0..2 {
+        let mut ids = list()?;
+        if !ids.contains(&sid) {
+            return Err(io::Error::other("session leader missing from process list"));
+        }
+        // Also check members omitted by the listing. Never trust a cached PID.
+        for pid in &ids {
+            known.remove(pid);
+        }
+        ids.extend(known.drain());
+        for pid in ids {
+            match bind(pid, sid) {
+                Ok(Some(p)) => {
+                    known.insert(pid);
+                    members.push(p);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    known.insert(pid);
+                    gap = Some(e);
+                }
             }
         }
-    }
-    // A parent could have forked and exited during the scan.
-    if members.is_empty() && gap.is_none() && list()?.iter().any(|pid| !pids.contains(pid)) {
-        return Err(io::Error::other(
-            "process list changed during session cleanup",
-        ));
+        if !members.is_empty() || gap.is_some() {
+            break;
+        }
     }
     // Only after all targets are pinned can the leader prove whose SID
     // they had. Never signal by numeric PID, even after a failed scan.
     held()?;
-    for p in &members {
+    let empty = members.is_empty();
+    for p in members {
         if let Err(e) = send(p) {
             gap = Some(e);
         }
     }
     match gap {
         Some(e) => Err(e),
-        None => Ok(members.is_empty()),
+        None => Ok(empty),
     }
 }
 
@@ -230,12 +271,10 @@ fn drain(
     mut pause: impl FnMut(Duration),
 ) -> io::Result<()> {
     const POLL: Duration = Duration::from_millis(50);
-    let mut term = true;
     while elapsed() < grace {
-        if matches!(sweep(term.then_some(libc::SIGTERM)), Ok(true)) {
+        if matches!(sweep(Some(libc::SIGTERM)), Ok(true)) {
             return Ok(());
         }
-        term = false;
         pause(POLL.min(grace.saturating_sub(elapsed())));
     }
     let since = elapsed();
@@ -258,6 +297,7 @@ fn drain(
     }
 }
 
+// new-copy: exception: cap #7669 will retire its pid_list tests with the reader.
 #[cfg(test)]
 mod pid_list {
     use super::*;
@@ -344,7 +384,7 @@ mod tests {
             },
             || Ok(()),
             |p| {
-                sent.push(*p);
+                sent.push(p);
                 Ok(())
             },
         );
@@ -365,6 +405,124 @@ mod tests {
         )
         .unwrap();
         assert!(!empty);
+    }
+
+    #[test]
+    fn child_reuses_an_unrelated_pid_before_its_parent_is_checked() {
+        let mut lists = [vec![7, 8, 9], vec![7, 8]].into_iter();
+        let mut child = false;
+        let mut sent = Vec::new();
+        let empty = census(
+            7,
+            &mut HashSet::new(),
+            || Ok(lists.next().unwrap()),
+            |pid, _| {
+                match pid {
+                    8 if child => return Ok(Some("new child")),
+                    8 => {
+                        // The unrelated process exits and 9 forks into 8.
+                        child = true;
+                    }
+                    9 => assert!(child), // The parent has now exited too.
+                    _ => {}
+                }
+                Ok(None)
+            },
+            || Ok(()),
+            |p| {
+                sent.push(p);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!empty);
+        assert_eq!(sent, ["new child"]);
+    }
+
+    #[test]
+    fn unrelated_launches_do_not_block_verification() {
+        let mut lists = [vec![7, 8], vec![7, 9]].into_iter();
+        let mut checked = Vec::new();
+        let empty = census(
+            7,
+            &mut HashSet::new(),
+            || Ok(lists.next().unwrap()),
+            |pid, _| {
+                checked.push(pid);
+                Ok(None::<()>)
+            },
+            || Ok(()),
+            |_| panic!("unrelated process"),
+        )
+        .unwrap();
+        assert!(empty);
+        assert_eq!(checked, [7, 8, 7, 9]);
+    }
+
+    #[test]
+    fn grace_retries_failed_scans_and_sends_once_per_identity() {
+        let now = Cell::new(Duration::ZERO);
+        let mut known = HashSet::new();
+        let mut sent = HashMap::new();
+        let mut attempts = Vec::new();
+        let mut round = 0;
+        drain(
+            Duration::from_secs(1),
+            Duration::ZERO,
+            |sig| {
+                assert_eq!(sig, Some(libc::SIGTERM));
+                round += 1;
+                census(
+                    7,
+                    &mut known,
+                    || {
+                        if round == 1 {
+                            Err(io::Error::other("list"))
+                        } else {
+                            Ok(vec![7, 8, 9])
+                        }
+                    },
+                    |pid, _| {
+                        Ok(match pid {
+                            8 if round < 6 => Some((pid, 1)),
+                            9 if round < 5 => Some((pid, 2)),
+                            9 if round == 5 => Some((pid, 3)),
+                            _ => None,
+                        })
+                    },
+                    || {
+                        if round == 2 {
+                            Err(io::Error::other("leader"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    |p| {
+                        term_once(
+                            &mut sent,
+                            p.0,
+                            p,
+                            |a, b| Ok(a == b),
+                            |p| {
+                                attempts.push((round, *p));
+                                if round == 3 && p.0 == 9 {
+                                    Err(io::Error::other("signal"))
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                        )
+                    },
+                )
+            },
+            || now.get(),
+            |d| now.set(now.get() + d),
+        )
+        .unwrap();
+        assert_eq!(
+            attempts,
+            [(3, (8, 1)), (3, (9, 2)), (4, (9, 2)), (5, (9, 3))]
+        );
     }
 
     #[test]

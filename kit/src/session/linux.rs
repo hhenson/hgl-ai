@@ -1,6 +1,7 @@
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
+// new-copy: exception: cap #7669 will use the kit's process listing.
 pub fn pids() -> io::Result<Vec<u32>> {
     let mut pids = Vec::new();
     for entry in std::fs::read_dir("/proc")? {
@@ -14,10 +15,12 @@ pub fn pids() -> io::Result<Vec<u32>> {
     Ok(pids)
 }
 
+// new-copy: exception: cap #7669 will use Process::open for pidfds.
 /// A pidfd.
 pub struct Handle(OwnedFd);
 
 impl Handle {
+    // new-copy: exception: cap #7669 will use this pidfd constructor via Process::open.
     pub fn open(pid: u32) -> io::Result<Handle> {
         // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
@@ -36,6 +39,12 @@ impl Handle {
     // new-copy: exception: cap #7669 and tester #7671 move to this pidfd check separately.
     pub fn still(&self, _pid: u32) -> io::Result<()> {
         self.signal(0)
+    }
+
+    // The newer handle was opened for the same PID. If the old pidfd
+    // still has a live process, the PID could not have been reassigned.
+    pub fn same_process(&self, _new: &Self) -> io::Result<bool> {
+        Ok(!self.exited()?)
     }
 
     // new-copy: exception: builder #7670 moves to this pidfd signal separately.

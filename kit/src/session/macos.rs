@@ -1,5 +1,6 @@
 use std::{ffi::c_int, io};
 
+// new-copy: exception: cap #7669 will use the kit's libproc listing.
 pub fn pids() -> io::Result<Vec<u32>> {
     super::read_pids(|buf| {
         let bytes = c_int::try_from(size_of_val(buf)).unwrap_or(c_int::MAX);
@@ -14,6 +15,7 @@ pub fn pids() -> io::Result<Vec<u32>> {
     })
 }
 
+// new-copy: exception: cap #7669 will use bsd and task_info for these libproc reads.
 fn pidinfo<T>(pid: c_int, flavor: c_int, arg: u64) -> Option<T> {
     let size = c_int::try_from(size_of::<T>()).ok()?;
     let mut v = std::mem::MaybeUninit::<T>::zeroed();
@@ -99,6 +101,10 @@ impl Handle {
         Ok(bsd(self.pid)?.pbi_status == libc::SZOMB)
     }
 
+    pub fn same_process(&self, new: &Self) -> io::Result<bool> {
+        Ok(self.uniqueid == new.uniqueid)
+    }
+
     pub fn signal(&self, sig: c_int) -> io::Result<()> {
         let mut t = AuditToken { val: [0; 8] };
         t.val[5] = self.pid;
@@ -111,10 +117,17 @@ impl Handle {
     }
 }
 
-fn bsd(pid: u32) -> io::Result<libc::proc_bsdinfo> {
+/// Darwin process state, including unreaped zombies, sampled by PID.
+pub fn bsd(pid: u32) -> io::Result<libc::proc_bsdinfo> {
     pidinfo::<libc::proc_bsdinfo>(pid as c_int, libc::PROC_PIDTBSDINFO, 1)
         .filter(|b| b.pbi_pid == pid)
         .ok_or_else(|| io::Error::other("cannot verify process state"))
+}
+
+/// Darwin process and memory statistics from one read of a live process.
+pub fn task_info(pid: u32) -> Option<libc::proc_taskallinfo> {
+    pidinfo::<libc::proc_taskallinfo>(c_int::try_from(pid).ok()?, libc::PROC_PIDTASKALLINFO, 0)
+        .filter(|info| info.pbsd.pbi_pid == pid)
 }
 
 impl Handle {
