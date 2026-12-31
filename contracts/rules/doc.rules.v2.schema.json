@@ -3740,7 +3740,7 @@
     },
     "lander": {
       "type": "object",
-      "description": "Added (hgl-ai#6694): figures of the lander by repository, that replace those of its host's file. One is set by `lander.<figure>.<repo>`. Only the owner's channel, after a tap, and the operator set it.",
+      "description": "Added (hgl-ai#6694, hgl-ai#7605). Only the operator and the owner's channel after a tap may set these keys. The lander reads overrides at its next look. Each absent key inherits the service setting, including after a null removes an override. Rules validates each repository key with is_repo (1 to 100 ASCII letters, digits, underscores or hyphens, with dots also allowed after the first character). Before publishing a change to these settings or a revert affecting them, rules resolves the resulting settings together against the active service defaults, including inherited entries. For each repository with compile ahead enabled or compile proof, require membership in train_repositories. For each such group's target and platform, use the builder's compile-only selection on the active landed recipe, including prerequisites and requested checks. Require a test executable producer in the selected steps. A build of binaries alone or a tests.toml entry is insufficient. Check even at zero concurrency. Refuse the write with the repository and reason if the combination cannot run or the required settings or plans cannot be verified. Deploy the validating writer and lander readers before setting these overrides.",
       "properties": {
         "review_wait": {
           "type": "object",
@@ -3755,6 +3755,35 @@
             "minimum": 0,
             "maximum": 64
           }
+        },
+        "compile_ahead": {
+          "type": "object",
+          "description": "Set lander.compile_ahead.REPO to one complete entry or off. Off stops compiling ahead and returns to ordinary group builds under the effective group proof. Without a service entry the default is off. Zero at_once holds new compiles. Length limits the number of members, subject to batch. keep_seconds sets pack retention and timeout_seconds bounds the wait for compilation. checks selects the built-in checks. Rules rejects partial entries and unknown fields.",
+          "additionalProperties": {
+            "oneOf": [
+              {"const": "off"},
+              {
+                "type": "object",
+                "required": ["at_once", "length", "keep_seconds", "timeout_seconds", "checks"],
+                "properties": {
+                  "at_once": {"type": "integer", "minimum": 0},
+                  "length": {"type": "integer", "minimum": 1},
+                  "keep_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+                  "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                  "checks": {"type": "boolean"}
+                }
+              }
+            ]
+          }
+        },
+        "group_proof": {
+          "type": "object",
+          "description": "Set lander.group_proof.REPO to full for the ordinary group gate or compile for the compile steps alone, without editing the recipes. Without a service setting the default is full. Compile proof needs a test executable producer even when compile ahead is off.",
+          "additionalProperties": {"enum": ["full", "compile"]}
+        },
+        "write_scoped": {
+          "type": "boolean",
+          "description": "Set lander.write_scoped for all repositories. True enables scoped landing marks once all readers support them. False disables them. Without a service setting the default is false."
         }
       }
     }

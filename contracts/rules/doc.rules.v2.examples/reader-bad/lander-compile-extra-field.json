@@ -1,0 +1,14 @@
+{
+  "lander": {
+    "compile_ahead": {
+      "demo": {
+        "at_once": 0,
+        "length": 1,
+        "keep_seconds": 1,
+        "timeout_seconds": 1,
+        "checks": false,
+        "extra": true
+      }
+    }
+  }
+}
