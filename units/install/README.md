@@ -1984,9 +1984,9 @@ drop-in, since it could change anything there. Only a CPU weight passes, see bel
 
 ## The CPU weight of a service
 
-`install prepare` and `apply` take one kind of drop-in on the hub and on the single services:
-one that sets `CPUWeight` in `[Service]` and nothing else (#6636). To give the bridge a
-weight, do this as the service login:
+`install prepare` and `apply` take one kind of drop-in on the hub and on the single services,
+and `install pair` on the services of a pair: one that sets `CPUWeight` in `[Service]` and
+nothing else (#6636). To give the bridge a weight, do this as the service login:
 
 1. Create the directory `hgl-v3-bridge.service.d` beside `hgl-v3-bridge.service`.
 2. Create the file `weight.conf` in it, with the text below.
@@ -2000,8 +2000,17 @@ CPUWeight=200
 The value is 1 to 10000, `idle`, or nothing for the default. The directory may hold only such
 files, plain ones of the login that nobody else can write. A name ends in `.conf` and has only
 letters, digits, `.`, `_` and `-`. A drop-in in any other place is refused,
-also one that `systemctl --user set-property` made. `install pair` takes none on the services
-of a pair.
+also one that `systemctl --user set-property` made.
+
+**A pair** has the files beside each slot, such as `hgl-v3-bridge-a.service.d/weight.conf` and
+`hgl-v3-bridge-b.service.d/weight.conf`. Both slots need the same names with the same text, else
+`install pair` refuses before it changes anything. Once it has written the services and reloaded
+the user manager, it asks that one which drop-ins each slot has, and refuses any in another place
+before it starts or stops a service. Remove that one and repeat the command. Nothing looks for
+one that is made later, until `install pair` runs again. Deploy itself has slot a alone, and its
+two services may differ. A roll and `install pair UNIT --back` leave the files as they are, and a
+later move to the pair uses them again. The single service has its own file: neither direction
+copies a weight to the other side.
 
 ## A service and its pair
 

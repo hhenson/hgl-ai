@@ -545,15 +545,37 @@ impl Unit {
         Ok(files)
     }
 
+    /// The operator's CPU weights are the only drop-ins that the services may have. They are
+    /// read and never written, so they outlast a roll and the way back.
+    fn weights(&self, host: &Host) -> Result<()> {
+        for app in &self.apps {
+            let path = |s: &&str| unit_dir(&self.home).join(slot(app, s));
+            let slots: Vec<_> = self.slots().iter().map(path).collect();
+            crate::weight::same(&host.managed, &slots)?;
+        }
+        Ok(())
+    }
+
+    /// Have the user manager read the services again. One that is new has no drop-ins for it
+    /// before that, so only now is it known that each slot has its own files and no others.
+    fn reload(&self, host: &Host, io: &impl Io) -> Result<()> {
+        io.control(&["daemon-reload"], None)?;
+        for app in &self.apps {
+            for service in self.slots().iter().map(|s| slot(app, s)) {
+                let loaded =
+                    io.control(&["show", "-p", "DropInPaths", "--value", &service], None)?;
+                let path = unit_dir(&self.home).join(&service);
+                crate::weight::only_own(&host.managed, &path, &loaded)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Write what differs. True if anything did.
     fn write(&self, host: &Host, limits: &Limits) -> Result<bool> {
         let mut changed = false;
         for (name, text) in self.files(host, limits)? {
             let path = unit_dir(&self.home).join(&name);
-            ensure!(
-                !there(path.with_extension("service.d")),
-                "{name} has overrides, which this command does not know"
-            );
             let old = host.managed.read(&path)?;
             if old.as_ref() != Some(&text) {
                 host.managed.write(&path, &text, old.as_deref())?;
@@ -959,6 +981,7 @@ pub fn switch(
     );
     let unit = Unit::open(root, host, name)?;
     unit.no_order(host, io)?;
+    unit.weights(host)?;
     let limits = host.limits().pair;
     report!("{name}: {}", limits.shown());
     let home = &host.home;
@@ -979,8 +1002,9 @@ pub fn switch(
             "{name} runs as a pair already. Deploy rolls its program"
         );
         unit.same_release(io, release)?;
-        if unit.write(host, &limits)? {
-            io.control(&["daemon-reload"], None)?;
+        let changed = unit.write(host, &limits)?;
+        unit.reload(host, io)?;
+        if changed {
             report!("{name}: its services have the new settings, without a restart");
         }
         report!("{name} runs as a pair already");
@@ -1033,7 +1057,7 @@ pub fn switch(
          first, or repeat the release that it has"
     );
     unit.write(host, &limits)?;
-    io.control(&["daemon-reload"], None)?;
+    unit.reload(host, io)?;
     // From here on a boot has the single services, and a failure starts them again.
     unit.enable(io, &ran)?;
     if let Some(newer) = newer {

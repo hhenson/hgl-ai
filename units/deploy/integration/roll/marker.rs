@@ -15,6 +15,7 @@ fn agent(f: &Fleet) -> hgl_ai_deploy::local::Config {
     hgl_ai_deploy::local::Config {
         platform: "linux-x86_64".into(),
         units: Default::default(),
+        observed: Default::default(),
         reboot: "disabled".into(),
         lock: f.dir.path().join("agent.lock"),
     }
