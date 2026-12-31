@@ -13,16 +13,20 @@ use async_trait::async_trait;
 use chrono::Duration;
 use hgl_ai_kit::{
     Clock as _, Ctx, Hub, Message, Reply, Running, Service, Time, Unit,
+    adaptor::stamp::sha256_hex,
     clock::ScriptedClock,
     hub::memory::{MemoryClient, MemoryHub},
     testing::hub_process::OwnedDir,
 };
 use hgl_ai_release::{
     List,
+    assets::Asset,
     figures::Live,
     installed::Installed,
     intake::Intake,
+    list::Entry,
     prepare::{Act, Asked, Preparer, Started},
+    published::{self, IndexFile, Indexed, Page, PageFile, Sum},
     revoked::Rules,
     run, schema, service,
     sources::{
@@ -30,6 +34,7 @@ use hgl_ai_release::{
         Unanswered, WorkflowRun, wrong, wrong_by,
     },
     sync::Syncer,
+    tap::{Changed, Checked, Pull},
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
@@ -47,6 +52,8 @@ struct Commit {
 struct Repo {
     line: Vec<Commit>,
     tags: Vec<String>,
+    /// The commit of each tag of the forge that was put there with it.
+    forge_tags: BTreeMap<String, String>,
     public: BTreeMap<String, Tagged>,
     /// The commits that GitHub's `main` has.
     pushed: BTreeSet<String>,
@@ -168,6 +175,25 @@ pub struct Out {
     pub deleted: BTreeSet<u64>,
     /// The next start, or the next run of failed jobs, is taken and nothing comes of it.
     pub drops: bool,
+    /// The files of the release page by their name: the text of each, and whether GitHub gives
+    /// another checksum for it than that of the text.
+    pub files: BTreeMap<String, (String, bool)>,
+    /// The package index by package, for any version: the name and the text of each file.
+    pub index: BTreeMap<String, Vec<(String, String)>>,
+    /// The versions that the Marketplace has.
+    pub market: BTreeSet<String>,
+    /// Of a tap: its pull requests, the files that each changes, the text of each file by the
+    /// commit, or `main`, and its path, and the checks.
+    pub pulls: Vec<Pull>,
+    pub changed: Vec<Changed>,
+    /// The first commit of each pull request. `None`: its head.
+    pub first_commit: Option<String>,
+    pub texts: BTreeMap<(String, String), String>,
+    pub checks: Vec<Checked>,
+    /// At the look at the release page after so many more, the tap of this name gets this check.
+    pub starts_at_page: Option<(usize, &'static str, Checked)>,
+    /// After so many more looks at the tag GitHub has it no more.
+    pub tag_goes: Option<usize>,
 }
 
 impl Out {
@@ -344,6 +370,14 @@ impl World {
         let mut state = self.lock();
         let repo = state.repos.entry(repo.into()).or_default();
         repo.tags.push(tag.into());
+    }
+
+    /// The forge has the tag on this commit.
+    pub fn forge_tag_at(&self, repo: &str, tag: &str, commit: &str) {
+        self.forge_tag(repo, tag);
+        let mut state = self.lock();
+        let tags = &mut state.repos.get_mut(repo).unwrap().forge_tags;
+        tags.insert(tag.into(), commit.into());
     }
 
     /// GitHub's `main` gets the commit.
@@ -546,6 +580,7 @@ impl Forge for World {
         repo: &str,
         files: &[(&str, &str)],
     ) -> anyhow::Result<Vec<Option<String>>> {
+        self.copied(repo)?;
         self.of(repo, |r| {
             let text = |(at, path): &(&str, &str)| {
                 let commit = r.line.iter().find(|c| c.landing.commit == *at);
@@ -560,6 +595,21 @@ impl Forge for World {
             let at = r.line.iter().find(|c| c.landing.commit == commit);
             at.unwrap().pins.clone()
         })
+    }
+    async fn own_tag(&self, repo: &str, tag: &str) -> anyhow::Result<Option<String>> {
+        self.of(repo, |r| r.forge_tags.get(tag).cloned())
+    }
+    async fn push_tag(&self, repo: &str, tag: &str, commit: &str) -> anyhow::Result<()> {
+        self.up(repo)?;
+        let mut state = self.lock();
+        let of = state.repos.get_mut(repo).unwrap();
+        let old = of.forge_tags.insert(tag.into(), commit.into());
+        assert!(old.is_none(), "a tag on the forge was pushed over");
+        of.tags.push(tag.into());
+        let answer = of.out.answers();
+        // In the order of all that came to the forge.
+        state.synced.push(format!("{repo} {tag} {commit}"));
+        answer
     }
     async fn title(&self, repo: &str, pr: u64) -> anyhow::Result<String> {
         let title = self.of(repo, |r| r.titles.get(&pr).cloned())?;
@@ -714,6 +764,15 @@ impl Github for World {
 #[async_trait]
 impl Publisher for World {
     async fn tag_at(&self, repo: &str, tag: &str) -> anyhow::Result<Option<String>> {
+        self.of(repo, |_| ())?;
+        let is_gone = self.out(repo, |out| {
+            let is_gone = out.tag_goes == Some(0);
+            out.tag_goes = out.tag_goes.map(|looks| looks.saturating_sub(1));
+            is_gone
+        });
+        if is_gone {
+            return Ok(None);
+        }
         self.of(repo, |r| r.public.get(tag).map(|t| t.commit.clone()))
     }
     async fn put_tag(&self, repo: &str, tag: &str, commit: &str) -> anyhow::Result<()> {
@@ -821,6 +880,137 @@ impl Publisher for World {
             }
             out.answers()
         })
+    }
+    fn can_check(&self, r: &Entry) -> anyhow::Result<()> {
+        published::can_check(r)
+    }
+    async fn released(&self, repo: &str, tag: &str) -> anyhow::Result<Option<Page>> {
+        self.of(repo, |_| ())?;
+        match self.out(repo, |out| out.starts_at_page.take()) {
+            Some((0, tap, check)) => self.out(tap, |out| out.checks.push(check)),
+            Some((looks, tap, check)) => self.out(repo, |out| {
+                out.starts_at_page = Some((looks - 1, tap, check));
+            }),
+            None => {}
+        }
+        self.of(repo, |r| {
+            let files = r.out.files.iter().enumerate();
+            let files = files.map(|(at, (name, (text, is_other)))| {
+                let sum = match is_other {
+                    true => sha256_hex(b"another"),
+                    false => sha256_hex(text.as_bytes()),
+                };
+                PageFile {
+                    asset: Asset {
+                        id: at as u64 + 1,
+                        name: name.clone(),
+                        state: "uploaded".into(),
+                        size: text.len() as u64,
+                        digest: Some(format!("sha256:{sum}")),
+                    },
+                    url: format!(
+                        "https://pages.example/some/{repo}/releases/download/{tag}/{name}"
+                    ),
+                }
+            });
+            let files: Vec<_> = files.collect();
+            let is_there = !files.is_empty() || r.out.pages.contains_key(tag);
+            is_there.then(|| Page {
+                url: format!("https://pages.example/some/{repo}/releases/tag/{tag}"),
+                slug: format!("some/{repo}"),
+                files,
+            })
+        })
+    }
+    async fn file(&self, repo: &str, id: u64) -> anyhow::Result<Sum> {
+        self.of(repo, |r| {
+            let text = r.out.files.values().nth(id as usize - 1);
+            sum(&text.unwrap().0)
+        })
+    }
+    async fn indexed(&self, package: &str, version: &str) -> anyhow::Result<Option<Indexed>> {
+        let files = self.of("hgraph", |r| r.out.index.get(package).cloned())?;
+        Ok(files.map(|files| Indexed {
+            page: format!("https://index.example/{package}/{version}"),
+            files: files
+                .into_iter()
+                .map(|(name, text)| IndexFile {
+                    url: format!("https://files.example/{package}/{name}"),
+                    name,
+                    size: text.len() as u64,
+                    sha256: sha256_hex(text.as_bytes()),
+                    yanked: false,
+                })
+                .collect(),
+        }))
+    }
+    async fn index_file(&self, file: &IndexFile) -> anyhow::Result<Sum> {
+        self.of("hgraph", |r| {
+            let mut all = r.out.index.values().flatten();
+            sum(&all.find(|(name, _)| *name == file.name).unwrap().1)
+        })
+    }
+    async fn marketed(&self, plugin: &str, version: &str) -> anyhow::Result<Option<String>> {
+        self.of("hgl_jetbrains_plugin", |r| {
+            let has = r.out.market.contains(version);
+            has.then(|| format!("https://market.example/plugin/{plugin}"))
+        })
+    }
+    async fn pulls(&self, tap: &str, _: &str) -> anyhow::Result<Vec<Pull>> {
+        self.of(tap, |r| r.out.pulls.clone())
+    }
+    async fn changed(&self, tap: &str, _: &Pull) -> anyhow::Result<Vec<Changed>> {
+        self.of(tap, |r| r.out.changed.clone())
+    }
+    async fn first_commit(&self, tap: &str, number: u64) -> anyhow::Result<String> {
+        self.of(tap, |r| {
+            let pull = r.out.pulls.iter().find(|p| p.number == number).unwrap();
+            let first = r.out.first_commit.as_ref();
+            first.unwrap_or(&pull.head).clone()
+        })
+    }
+    async fn text(&self, tap: &str, path: &str, at: &str) -> anyhow::Result<Option<String>> {
+        let key = (at.to_owned(), path.to_owned());
+        self.of(tap, |r| r.out.texts.get(&key).cloned())
+    }
+    async fn checked(&self, tap: &str, _: &str) -> anyhow::Result<Vec<Checked>> {
+        self.of(tap, |r| r.out.checks.clone())
+    }
+    async fn merge(&self, tap: &str, number: u64, head: &str) -> anyhow::Result<()> {
+        self.of(tap, |_| ())?;
+        let mut state = self.lock();
+        let of = state.repos.get_mut(tap).unwrap();
+        let out = &mut of.out;
+        let at = out.pulls.iter().position(|p| p.number == number).unwrap();
+        if out.pulls[at].merged.is_some() {
+            return Ok(());
+        }
+        if out.pulls[at].head != head {
+            return Err(wrong("the pull request is at another head"));
+        }
+        out.takes(format!("merge {number} {head}"))?;
+        let merge = "e".repeat(40);
+        out.pulls[at].merged = Some(merge.clone());
+        for ((at, path), text) in out.texts.clone() {
+            if at == head {
+                out.texts
+                    .insert((merge.clone(), path.clone()), text.clone());
+                out.texts.insert(("main".into(), path), text);
+            }
+        }
+        let answer = out.answers();
+        of.first = Some(merge.clone());
+        of.pushed.insert(merge);
+        answer
+    }
+}
+
+/// What the unit finds when it reads a file with this text.
+fn sum(text: &str) -> Sum {
+    Sum {
+        sha256: sha256_hex(text.as_bytes()),
+        size: text.len() as u64,
+        text: Some(text.into()),
     }
 }
 

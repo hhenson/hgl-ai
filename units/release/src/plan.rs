@@ -9,7 +9,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::list::{
-    AdapterTargetKind, Cut, Entry, From, How, List, Names, Next, Prepare, Rehearsal, Sync, Target,
+    AdapterTargetKind, Cut, Entry, From, How, List, Names, Next, Prepare, Rehearsal, SHA256, Sync,
+    Target,
 };
 
 /// One step of a run, by its name in `doc.release.run.v1`.
@@ -231,21 +232,15 @@ fn targets(r: &Entry) -> Vec<Published<'_>> {
 fn target(target: &Target) -> Published<'_> {
     let name = target.name();
     match target {
-        Target::GithubRelease {
-            assets,
-            companions,
-            targets,
-            ..
-        } => {
-            let mut files = Vec::new();
-            for asset in assets {
-                match asset.contains("{target}") {
-                    true => files.extend(targets.iter().map(|t| asset.replace("{target}", t))),
-                    false => files.push(asset.clone()),
-                }
-            }
-            let mut beside = vec!["its checksum".to_owned()];
-            beside.extend(companions.iter().map(|c| format!("its .{c}")));
+        Target::GithubRelease { .. } => {
+            let archives = target.archives();
+            let files: Vec<_> = archives.iter().map(|archive| &*archive.name).collect();
+            let beside = archives.iter().take(1).flat_map(|archive| &archive.beside);
+            let beside = beside.map(|extension| match extension.as_str() {
+                SHA256 => "its checksum".to_owned(),
+                other => format!("its .{other}"),
+            });
+            let beside: Vec<_> = beside.collect();
             let what = format!(
                 "on the GitHub release, each with {}: {}",
                 all(&beside),
