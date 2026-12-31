@@ -1507,13 +1507,17 @@ lander	write_scoped	false	service	file	move: landing modes #7597	lander/settings
 lander	write_v5	false	service	file	move: service policy #7621	lander/settings:Settings
 notifier	build_speed.LOOKBACK	Duration::days(1)	constant	no	move: operating limit #7622	notifier/build_speed:LOOKBACK
 notifier	build_speed.PATIENCE	Duration::hours(6)	constant	no	move: operating limit #7622	notifier/build_speed:PATIENCE
+notifier	build_speed.TARGET_MS	15 * 60 * 1_000	constant	no	move: operating limit #7622	notifier/build_speed:TARGET_MS
 notifier	console_url	none	service	file	rights: link destination	notifier/settings:Settings
 notifier	digest.LEAST_CHARS	100	constant	no	move: operating limit #7622	notifier/digest:LEAST_CHARS
 notifier	digest.LINK_BYTES	1000	constant	no	move: operating limit #7622	notifier/digest:LINK_BYTES
+notifier	digest.LISTED	10	constant	no	move: operating limit #7622	notifier/digest:LISTED
 notifier	digest.MAX_UNIT_RETRIES	3	constant	no	move: operating limit #7622	notifier/digest:MAX_UNIT_RETRIES
 notifier	digest.OVERFLOW_PART_BYTES	512 * 1024	constant	no	move: operating limit #7622	notifier/digest:OVERFLOW_PART_BYTES
+notifier	digest.QUESTIONS	8	constant	no	move: operating limit #7622	notifier/digest:QUESTIONS
 notifier	digest.SUMMARY_BYTES	512 * 1024	constant	no	move: operating limit #7622	notifier/digest:SUMMARY_BYTES
-notifier	gate_speed	empty	service	file	rules: doc.rules.v2#notifier.gate_speed	notifier/settings:Settings
+notifier	gate_speed	empty	service	file	move: service policy #7622	notifier/settings:Settings
+notifier	gate_speed.KEPT	24	constant	no	move: operating limit #7622	notifier/gate_speed:KEPT
 notifier	gate_speed.RETRY	Duration::seconds(60)	constant	no	move: operating limit #7622	notifier/gate_speed:RETRY
 notifier	hub	common hub table	service	file	hub: command connection	notifier/program:Reader
 notifier	hub	required	service	no	hub: bootstrap address and credential	notifier/program:Settings
@@ -1536,6 +1540,7 @@ notifier	notify/http.REASON_TEXT	200	constant	no	move: operating limit #7622	not
 notifier	notify/secret.MAX	64 << 10	constant	no	move: operating limit #7622	notifier/notify/secret:MAX
 notifier	release.LEAST_CHARS	100	constant	no	move: operating limit #7622	notifier/release:LEAST_CHARS
 notifier	release.LINK_BYTES	1000	constant	no	move: operating limit #7622	notifier/release:LINK_BYTES
+notifier	release.LISTED	10	constant	no	move: operating limit #7622	notifier/release:LISTED
 notifier	release.MOST_BYTES	4000	constant	no	rights: input or resource ceiling	notifier/release:MOST_BYTES
 notifier	report.BODY_BYTES	64 << 10	constant	no	rights: input or resource ceiling	notifier/report:BODY_BYTES
 notifier	report.DECISIONS	50	constant	no	move: operating limit #7622	notifier/report:DECISIONS
@@ -1566,18 +1571,18 @@ notifier	stall.KEPT	256	constant	no	move: operating limit #7622	notifier/stall:K
 notifier	stall.MAX_FIELDS_BYTES	1024	constant	no	rights: input or resource ceiling	notifier/stall:MAX_FIELDS_BYTES
 notifier	stall.MAX_IDS	64	constant	no	rights: input or resource ceiling	notifier/stall:MAX_IDS
 notifier	stall.MOST_BYTES	MAX_MESSAGE_BYTES	constant	no	rights: input or resource ceiling	notifier/stall:MOST_BYTES
-notifier	tuning	type default	service	file	rules: doc.rules.v2#notifier	notifier/settings:Settings
-notifier	tuning.attempt_seconds	10	service	file	rules: doc.rules.v2#notifier.attempt_seconds	notifier/settings:Tuning
-notifier	tuning.first_start_minutes	60	service	file	rules: doc.rules.v2#notifier.first_start_minutes	notifier/settings:Tuning
-notifier	tuning.keep_days	30	service	file	rules: doc.rules.v2#notifier.keep_days	notifier/settings:Tuning
-notifier	tuning.release_headlines	5	service	file	rules: doc.rules.v2#notifier.release_headlines	notifier/settings:Tuning
-notifier	tuning.retry_max_seconds	1800	service	file	rules: doc.rules.v2#notifier.retry_max_seconds	notifier/settings:Tuning
-notifier	tuning.retry_min_seconds	30	service	file	rules: doc.rules.v2#notifier.retry_min_seconds	notifier/settings:Tuning
-notifier	tuning.stall_repeat_max_seconds	28800	service	file	rules: doc.rules.v2#notifier.stall_repeat_max_seconds	notifier/settings:Tuning
-notifier	tuning.stall_repeat_min_seconds	3600	service	file	rules: doc.rules.v2#notifier.stall_repeat_min_seconds	notifier/settings:Tuning
-notifier	tuning.title_chars	200	service	file	rules: doc.rules.v2#notifier.title_chars	notifier/settings:Tuning
-notifier	tuning.wake_most_minutes	1440	service	file	rules: doc.rules.v2#notifier.wake_most_minutes	notifier/settings:Tuning
-notifier	tuning.wake_row_bytes	1024	service	file	rules: doc.rules.v2#notifier.wake_row_bytes	notifier/settings:Tuning
+notifier	tuning	type default	service	file	move: service policy #7622	notifier/settings:Settings
+notifier	tuning.attempt_seconds	10	service	file	move: service policy #7622	notifier/settings:Tuning
+notifier	tuning.first_start_minutes	60	service	file	move: service policy #7622	notifier/settings:Tuning
+notifier	tuning.keep_days	30	service	file	move: service policy #7622	notifier/settings:Tuning
+notifier	tuning.release_headlines	5	service	file	move: service policy #7622	notifier/settings:Tuning
+notifier	tuning.retry_max_seconds	1800	service	file	move: service policy #7622	notifier/settings:Tuning
+notifier	tuning.retry_min_seconds	30	service	file	move: service policy #7622	notifier/settings:Tuning
+notifier	tuning.stall_repeat_max_seconds	28800	service	file	move: service policy #7622	notifier/settings:Tuning
+notifier	tuning.stall_repeat_min_seconds	3600	service	file	move: service policy #7622	notifier/settings:Tuning
+notifier	tuning.title_chars	200	service	file	move: service policy #7622	notifier/settings:Tuning
+notifier	tuning.wake_most_minutes	1440	service	file	move: service policy #7622	notifier/settings:Tuning
+notifier	tuning.wake_row_bytes	1024	service	file	move: service policy #7622	notifier/settings:Tuning
 notifier	urgent	seed list	rules	yes	rules: doc.rules.v2	doc.rules.v2#urgent
 notifier	urgent.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#urgent.*
 notifier	urgent.*.event	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#urgent.*.event
