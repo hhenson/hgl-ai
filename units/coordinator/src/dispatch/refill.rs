@@ -804,7 +804,12 @@ impl Refiller {
             hub,
             tuning,
             names: &[RULES, KEY, DOC, allowance::WAITS, BIND.doc],
-            prefixes: &[allowance::ACCOUNTS, accounts::SEATS, triage::DOCS],
+            prefixes: &[
+                allowance::ACCOUNTS,
+                accounts::SEATS,
+                triage::DOCS,
+                crate::place::PREFIX,
+            ],
             failed: "the look for free places failed",
         };
         let look = || -> Look<'_> { Box::pin(self.look(hub, kept, tuning)) };

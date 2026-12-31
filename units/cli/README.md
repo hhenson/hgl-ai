@@ -4,18 +4,22 @@
 the directory containing `hgl-ai`, overridable with `HGL_AI_ROOT`. Each
 `units/<unit>/unit.toml` supplies its groups. A unique match replaces the
 front with `units/<unit>/bin/hgl-ai-<unit>` and the original arguments.
-Unknown and contested groups exit 1. The CLI owns `help` and reports any
-unit that also claims it as a conflict. It passes `help <group> ...` intact
+Unknown and contested groups exit 1. The CLI owns `help` and `health` and
+reports any unit that also claims one as a conflict. It passes `help <group> ...` intact
 to the group's owner. An unreadable or invalid manifest stops dispatch
 because it could hide a second owner.
+
+`hgl-ai health [--json]` is the front's own too. It reports `health.v1` of the
+unit `cli`, with `running_commit` in a stamped build. Its check `groups` is ok
+without a command tree, since deploy starts the program where none is beside
+it. It warns of a contested group and fails on a manifest that stops dispatch.
 
 ## Source
 
 Copied from v2 at `f1bda8ff330f6c1a0c6f23c702de3f5c74a38267` for #2396.
 
 - `crates/hgl-ai/src/main.rs` supplies the parser, globals, version and exit
-  path. The build stamp and its check come from `crates/bus/src/upgrade.rs`
-  and `crates/proto/src/turns.rs`. The installed lookup and help replace the
+  path. The build stamp is the kit's. The installed lookup and help replace the
   compiled group list.
 - The kit's `command` module carries `crates/hgl-ai/src/cmd/mod.rs`'s exit
   codes and error mapping and `crates/output/src/lib.rs`'s stdout handling.

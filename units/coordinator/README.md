@@ -679,6 +679,63 @@ clearly and returns `{"at": null, "accounts": []}` under `--json`. `--family` re
 an error when `doc.rules.rules` cannot be read. Untrusted text and decode errors are
 redacted and escaped with `redact::line`.
 
+### Where each standing role serves
+
+A standing role (controller, architect, designer, triage or any later one) has an ordered
+list of places in its row of the rules: the row's own `account`, `model` and `effort`, and
+then its `then` (#7216). The coordinator chooses the one that serves, by one rule for every
+role with a v3 row, and by the figures and stops that hold a worker. The rule is in
+`contracts/README.md`, "The places of a standing role", and in `src/place.rs`.
+
+A watcher (`watch_places` in `src/place/serve.rs`, by the loop in `src/watcher.rs`) writes
+`doc.coordinator.place.<seat>`. It looks when what `doc.coordinator.accounts` goes by
+changes, when time alone changes it, and when a place is written. It needs the account of
+no role, so it moves the controller while that cannot run.
+
+| When | The role |
+| --- | --- |
+| A window has `standing.leave_pct` (5) or less of its stop left | goes to the first place with room and more than that left, else serves on |
+| The place is spent, at its stop, signed out, held, reserved or over its limit | goes to the first such place, else to the first with room |
+| No place has room | waits. The document and the event name the place that has room first and the time |
+| An earlier place has room and `standing.return_pct` (20) left in each window | goes back, unless the controller asked for the place where it is |
+
+- Both margins are settings of the rules. Between them nothing moves.
+- The document names the place of the next turn. The coordinator stops no turn and sends no
+  waiting note again: a note is addressed to the role, and the bridge of the new place
+  takes it. That the bridge reads the document is its own part.
+- A reading that is missing or too old is no room to go to, and no reason to leave. A role
+  that is pinned waits for one.
+- A pin or the controller's ask is one write, also where the rule had a move to make: no
+  bridge sees a place in between. A pin to a place with no room, or with no reading, waits,
+  also where the role is already. Where the account of that place has another host by then, the
+  write follows it too, with the cause `rules`.
+- A document that newer rules decided is not judged by older ones. They are read again.
+- Each role counts in the limits of `accounts` where it serves, also for the workers. Its
+  own place is not counted against it.
+- Of the holds, one on the account or its host takes the room. Any other holds the role at
+  each of its places, so it moves nothing.
+- Each move, each wait and each end of a wait is one `evt.coordinator.place` and, but for
+  the controller's own, one `note.place` to the controller. `untold` in the document names
+  those that may not be out yet. After a restart they are looked up by their IDs, also of a role whose row is gone. Without one controller in
+  the rules its note stays owed, and the role does not move until it is out.
+- A list with a fault (an account or a model with no row, a place that stands twice) holds
+  up its own role alone, where it is. The log names it.
+
+`hgl-ai coordinator why --seat SEAT [--json]` shows where a role serves and why, its wait
+and its pin, with the document's revision. No contract has its JSON yet: it is
+`{"revision", "place"}`, where `place` is the document.
+
+The operator pins a role to one of its places, with room or without, and releases it
+(`override.coordinator.v3`, `src/place/asks.rs`):
+
+    hgl-ai coordinator override pin-seat SEAT --account ACCOUNT --model MODEL --reason TEXT
+    hgl-ai coordinator override release-seat SEAT --at REVISION --reason TEXT
+
+`REVISION` is the one that `why --seat` shows. A release for another is refused, so a late
+one cannot end a newer pin. While the outcome of either is not known the kit asks again, and
+no refusal is given for it. The controller asks for a place by `req.coordinator.move`. Its
+answer is kept in `doc.coordinator.move.<id>`, so the same request moves the role once. It too gets no answer while its outcome is not known.
+
 ## Live figures
 
 `[coordinator.tuning]` of the host file. Every key is optional.
@@ -701,7 +758,7 @@ redacted and escaped with `redact::line`.
 | `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
 | `not_run_tries` | 3 | 0 to 20 | How often work that was not run is asked for again before the controller is told, where the rules have no `stall_limits.not_run_tries`. The wait is the rules' or `not_run_wait_seconds` (see "Work that was not run") |
 | `failed_turn_tries` | 3 | 0 to 20 | How often in a row a worker's failed turn is run again before the controller is told (see "A turn that failed") |
-| `accounts_look_seconds` | 5 | 1 to 3600 | Seconds from one look at the accounts' state to the next, at least (see "The state of each account"), and the same for the free places |
+| `accounts_look_seconds` | 5 | 1 to 3600 | Seconds from one look at the accounts' state to the next, at least (see "The state of each account"), and the same for the free places and the places of the standing roles |
 | `account_wait_seconds` | 1800 | 60 to 604800 | Seconds that an implementor's note may still wait for its spent account. Where the stated end is further off, the worker goes to an account with room |
 | `refill_files` | 200 | 0 to 10000 | Paths of one task in hand that a request for more work names, at most (see "Asking triage for more work") |
 | `forge_conflicts` | 0 | 0 to 1 | 1: the forge's word that a head does not merge sends it back by itself. Only with an adaptor that says so after the forge's check alone (see "Send-backs") |
@@ -1285,7 +1342,12 @@ the task's newest Ready and the task is not over:
 
 Both have the rule `ready-refused` and go by the task, since there is often no
 pull request yet. What to say is saved in the task's row before anything goes
-out. Until it is out, a newer Ready or the task's end takes it back. A pending
+out. Until it is out, a newer Ready or the task's end takes it back. So does,
+for the cause `moved`, Ready work of the branch's present head: a Ready build whose
+ask is open at the bridge, or a release run that passed at any time and still counts
+(#7316). A fence on any run of its build voids such a pass. The present head is the
+last one whose push a writing turn proves. A build or run whose newest attempt was
+stopped, or that the coordinator has given up, does not count. A pending
 controller escalation whose decision is already out (as before #3677) is also
 dropped with no note if a later turn of the implementor has started or the
 rules no longer name that single controller seat; a worker send-back is not
@@ -1963,6 +2025,7 @@ override merge REPO#PR HEAD`.
 | The task's document in state is behind or wrong | `hgl-ai state override rebuild KEY` |
 | A seat document cannot be read | none here: it is the bridge's. It holds its own task alone, and `seat-documents` names it |
 | The issue was opened again and the bridge does not clear the earlier worker | none here: the bridge clears it |
+| A standing role has to stay at one place, or waits at the one that it is pinned to | `hgl-ai coordinator override pin-seat SEAT`, or `release-seat SEAT --at REVISION` |
 | An event that the coordinator cannot get past, which stops every task | `hgl-ai coordinator override skip MESSAGE` |
 | `blocked` with `unblock` | nothing writes this state, so nothing waits in it |
 
@@ -1981,7 +2044,8 @@ step is taken. `--id` names the request: the same one twice is one step.
 `assign`, `land`, `review` and `closed` are served. Every other step, the way
 `unblock`, and an `assign` with `to`, `carried` or `wrote` are refused as not
 served yet. Nothing writes the state that `unblock` clears.
-So `unit.toml` does not list the contract in `provides`.
+So `unit.toml` does not list the contract in `provides`. Of v3 the ways of v2 are taken as
+they were, and those of a standing role (see "Where each standing role serves").
 
 | The task | The step |
 | --- | --- |
@@ -2125,6 +2189,7 @@ of all the writers, including those on the detached line.
 
 `hgl-ai coordinator why REPO#N [--json]` shows a task's decisions as they were
 published (`cmd.coordinator.why.v1`): trigger, rule, reason and candidates.
+For a standing role it is `why --seat SEAT` (see "Where each standing role serves").
 The command reads no rules and no task row, so nothing is decided again, and
 it writes nothing. A task is its issue: the PR is shown apart from it.
 

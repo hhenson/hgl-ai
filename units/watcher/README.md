@@ -55,6 +55,19 @@ Advancing the acknowledgement floor, draining the backlog, or recreating the dur
 ends that wait. A stall reports the service, the current count of unsettled events,
 and when the wait was first observed.
 
+## Two instances
+
+Two instances may run at once, as when one takes over from another. A tick goes to one of
+them, and to the other if the first ends before it is done. Both keep the deadline on the
+heartbeat. Each round writes the ledger by its revision before it publishes, so one incident
+gives one event. An instance whose write is overtaken starts its round again at once from the
+ledger as it is then, and is not stuck. What one leaves owed the other sends, under the same
+id.
+
+Both need a program that knows the outbox (below), and the same `[watcher.placements]`. The
+restart at once needs a program with hgl-ai#7298 on both. An older one that is overtaken is
+stuck on its tick, or does not watch the heartbeat, for 30 seconds, and then goes on.
+
 ## The ledger
 
 `doc.watcher.ledger` holds the active incidents and an `outbox`: each event whole, with
