@@ -149,21 +149,27 @@ async fn genuine_results_still_replay_on_both_readers() {
     assert_eq!(bus.stored().len(), 1);
 }
 
+async fn interrupted_publication(
+    lands: bool,
+) -> (MemoryHub, ScriptedClock, Arc<fault::FailOnce>, Message) {
+    let (bus, clock) = MemoryHub::scripted();
+    let cut = fault::FailOnce::new(context(&bus).hub);
+    let edit = set("change", "tasks_in_hand", json!(2));
+    cut.arm("evt.rules.changed", 0, lands);
+    assert!(
+        store::apply(cut.as_ref(), store::Input::Request(&edit))
+            .await
+            .is_err()
+    );
+    assert!(cut.fired());
+    assert_eq!(bus.stored().len(), usize::from(lands));
+    (bus, clock, cut, edit)
+}
+
 #[tokio::test]
 async fn recent_publication_retries_without_a_history_lookup() {
     for landed in [true, false] {
-        let (bus, ctx) = fixture();
-        let cut = fault::FailOnce::new(ctx.hub);
-        let edit = set("change", "tasks_in_hand", json!(2));
-        cut.arm("evt.rules.changed", 0, landed);
-        assert!(
-            store::apply(cut.as_ref(), store::Input::Request(&edit))
-                .await
-                .is_err()
-        );
-        assert!(cut.fired());
-        assert_eq!(bus.stored().len(), usize::from(landed));
-
+        let (bus, _, cut, edit) = interrupted_publication(landed).await;
         cut.arm("fetch:rules-rev-", 0, false);
         let reply = store::apply(cut.as_ref(), store::Input::Request(&edit))
             .await
@@ -174,20 +180,47 @@ async fn recent_publication_retries_without_a_history_lookup() {
     }
 }
 
+fn duplicate_window() -> chrono::Duration {
+    chrono::Duration::from_std(hgl_ai_kit::testing::layout::DUPLICATE_WINDOW).unwrap()
+}
+
+#[tokio::test]
+async fn a_retry_held_past_the_duplicate_window_cannot_append_again() {
+    let (bus, clock, cut, edit) = interrupted_publication(true).await;
+    let second = chrono::Duration::seconds(1);
+    clock.advance(duplicate_window() - second);
+    let gate = bus.gate("publish:evt.rules.changed");
+    let (reply, ()) = tokio::join!(
+        store::apply(cut.as_ref(), store::Input::Request(&edit)),
+        async {
+            gate.reached().await;
+            clock.advance(second + second);
+            gate.open();
+        }
+    );
+    assert!(reply.unwrap().repeated);
+    assert_eq!(bus.stored().len(), 1);
+}
+
+#[tokio::test]
+async fn another_event_can_take_the_reserved_place_before_recovery() {
+    let (bus, _, cut, edit) = interrupted_publication(false).await;
+    cut.publish(Draft::new("evt.rules.changed", json!({})).id("other"))
+        .await
+        .unwrap();
+    cut.arm("fetch:rules-rev-", 0, false);
+    let reply = store::apply(cut.as_ref(), store::Input::Request(&edit))
+        .await
+        .unwrap();
+    assert!(reply.repeated);
+    assert!(!cut.fired());
+    assert_eq!(bus.stored().len(), 2);
+}
+
 #[tokio::test]
 async fn recovery_checks_history_at_the_window_boundary_or_on_clock_reversal() {
-    let (bus, clock) = MemoryHub::scripted();
-    let cut = fault::FailOnce::new(context(&bus).hub);
-    let edit = set("change", "tasks_in_hand", json!(2));
-    cut.arm("evt.rules.changed", 0, true);
-    assert!(
-        store::apply(cut.as_ref(), store::Input::Request(&edit))
-            .await
-            .is_err()
-    );
-    assert!(cut.fired());
-    assert_eq!(bus.stored().len(), 1);
-    let window = chrono::Duration::from_std(hgl_ai_kit::testing::layout::DUPLICATE_WINDOW).unwrap();
+    let (bus, clock, cut, _) = interrupted_publication(true).await;
+    let window = duplicate_window();
     let written = clock.now();
     for age in [-window, window] {
         clock.set(written + age);
@@ -203,4 +236,27 @@ async fn recovery_checks_history_at_the_window_boundary_or_on_clock_reversal() {
         .await
         .unwrap();
     assert_eq!(bus.stored().len(), 1);
+}
+
+#[tokio::test]
+async fn a_legacy_journal_requires_lookup_before_reserving_a_place() {
+    for landed in [true, false] {
+        let (bus, _, cut, edit) = interrupted_publication(landed).await;
+        let mut journal = cut.doc_get(JOURNAL).await.unwrap().unwrap();
+        journal
+            .value
+            .as_object_mut()
+            .unwrap()
+            .remove("tail")
+            .unwrap();
+        cut.doc_update(JOURNAL, journal.value, journal.revision)
+            .await
+            .unwrap();
+        cut.arm("fetch:rules-rev-", 0, false);
+        let retry = || store::apply(cut.as_ref(), store::Input::Request(&edit));
+        assert!(retry().await.is_err());
+        assert!(cut.fired());
+        assert!(retry().await.unwrap().repeated);
+        assert_eq!(bus.stored().len(), 1);
+    }
 }

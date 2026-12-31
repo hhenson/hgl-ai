@@ -414,23 +414,14 @@ async fn an_untagged_push_can_end_a_waiver_when_the_pr_itself_is_the_task() {
                 .await
                 .unwrap();
         }
-        let found = forge
-            .publish(
-                Draft::new(
-                    "evt.forge.pr",
-                    json!({"kind":"pull-request-synchronized","push":n}),
-                )
-                .id(format!("pr-task-push-{n}"))
-                .about(hgl_ai_kit::hub::About {
-                    repo: Some("demo".into()),
-                    pr: Some(12),
-                    head: Some(head),
-                    ..Default::default()
-                }),
-            )
-            .await
-            .unwrap();
-        let event = forge.read_at(&found.place).await.unwrap().unwrap();
+        let event = forge_pr(
+            &forge,
+            &format!("pr-task-push-{n}"),
+            json!({"kind":"pull-request-synchronized","push":n}),
+            None,
+            head,
+        )
+        .await;
         handle_with_reader(&ctx, &event).await;
     }
     assert!(current(&ctx).await.get("waivers").is_none());
@@ -469,23 +460,33 @@ async fn no_waiver_history_when_no_service_reads_waivers() {
             None,
         ),
     ] {
-        let sent = forge
-            .publish(
-                Draft::new("evt.forge.pr", body)
-                    .id(id)
-                    .about(hgl_ai_kit::hub::About {
-                        repo: Some("demo".into()),
-                        issue,
-                        pr: Some(12),
-                        head: Some("c".repeat(40)),
-                        ..Default::default()
-                    }),
-            )
-            .await
-            .unwrap();
-        let event = forge.read_at(&sent.place).await.unwrap().unwrap();
+        let event = forge_pr(&forge, id, body, issue, "c".repeat(40)).await;
         assert_eq!(Rules.handle(&ctx, &event).await, Handled::Done);
     }
     let keys: Vec<_> = bus.writes().into_iter().map(|w| w.name).collect();
     assert!(keys.is_empty(), "{keys:?}");
+}
+
+async fn forge_pr(
+    forge: &dyn Hub,
+    id: &str,
+    body: Value,
+    issue: Option<u64>,
+    head: String,
+) -> Message {
+    let sent = forge
+        .publish(
+            Draft::new("evt.forge.pr", body)
+                .id(id)
+                .about(hgl_ai_kit::hub::About {
+                    repo: Some("demo".into()),
+                    issue,
+                    pr: Some(12),
+                    head: Some(head),
+                    ..Default::default()
+                }),
+        )
+        .await
+        .unwrap();
+    forge.read_at(&sent.place).await.unwrap().unwrap()
 }

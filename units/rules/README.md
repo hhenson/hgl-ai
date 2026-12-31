@@ -150,9 +150,11 @@ pauses of up to a minute, also past its `until`: the write may have landed.
 A refusal is final. `doc.rules.archive.rN` retains the document and event
 beyond the bucket history. Login reports are ordered by event position.
 
-On recovery the writer republishes under the same event ID while the archive
-is younger than the hub duplicate window. At the deadline or later, or if
-the archive appears to be in the future, it checks for the event first.
+The journal reserves the next event position. The hub checks the position
+when storing the event, even if a retry outlives the duplicate window.
+If another event took that position, the writer checks it before reserving
+another. Older journals without a reservation, expired duplicate windows
+and future-dated archives require an event lookup before retrying.
 
 While no service reads task waivers, PR events leave no waiver history.
 Before enabling the first proof, define when to remove push receipts,
