@@ -66,6 +66,8 @@ pub(super) struct Cache {
 #[derive(Debug, Default)]
 pub(super) struct Unknown {
     pub faults: BTreeMap<String, String>,
+    // PR and head for which the current task join cannot be established.
+    uncertain_reviews: BTreeSet<String>,
 }
 
 impl Unknown {
@@ -77,17 +79,74 @@ impl Unknown {
         self.faults.contains_key(prefix) || self.faults.contains_key(&format!("{prefix}{name}"))
     }
 
-    pub fn ready_known(&self, pr: &Value) -> bool {
-        if !self.any(TASK_PREFIX) {
-            return true;
+    fn task_known(&self, reference: &str) -> bool {
+        let Some((repo, issue)) = reference.rsplit_once('#') else {
+            return !self.any(TASK_PREFIX);
+        };
+        key_token(repo).is_ok_and(|token| !self.row(TASK_PREFIX, &format!("{token}.{issue}")))
+    }
+
+    pub fn seat_known(&self, seat: &str) -> bool {
+        // Structured seats already carry their canonical key. Legacy names
+        // can contain underscores, escaped in the document key.
+        if seat.contains('.') {
+            !self.row(SEAT_PREFIX, seat)
+        } else {
+            key_token(seat).is_ok_and(|token| !self.row(SEAT_PREFIX, &token))
         }
-        let Some(issue) = pr["task"]["issue"].as_u64() else {
-            return !self.faults.contains_key(TASK_PREFIX);
+    }
+
+    fn worker_known(&self, worker: &str) -> bool {
+        let Ok(hgl_ai_kit::Seat::Worker { repo, issue, .. }) = hgl_ai_kit::Seat::from_key(worker)
+        else {
+            return !self.any(TASK_PREFIX) && !self.any(SEAT_PREFIX);
         };
-        let Ok(repo) = key_token(pr["repo"].as_str().unwrap_or_default()) else {
-            return false;
-        };
-        !self.row(TASK_PREFIX, &format!("{repo}.{issue}"))
+        self.seat_known(worker) && self.task_known(&format!("{repo}#{issue}"))
+    }
+
+    fn review_id(pr: &Value) -> Option<String> {
+        Some(format!(
+            "{}#{}:{}",
+            pr["repo"].as_str()?,
+            pr["number"].as_u64()?,
+            pr["head"].as_str()?
+        ))
+    }
+
+    fn index_reviews(&mut self, prs: &[Value]) {
+        self.uncertain_reviews.clear();
+        if !self.any(TASK_PREFIX) {
+            return;
+        }
+        for pr in prs {
+            if pr["draft"] == true {
+                continue;
+            }
+            let Some(id) = Self::review_id(pr) else {
+                continue;
+            };
+            let Ok(repo) = key_token(pr["repo"].as_str().unwrap_or_default()) else {
+                self.uncertain_reviews.insert(id);
+                continue;
+            };
+            // Without an issue, any rejected task in the repo could carry
+            // this PR number and head, including an open gate.
+            let unknown = match pr["task"]["issue"].as_u64() {
+                Some(issue) => self.row(TASK_PREFIX, &format!("{repo}.{issue}")),
+                None => {
+                    self.faults.contains_key(TASK_PREFIX)
+                        || self.any(&format!("{TASK_PREFIX}{repo}."))
+                }
+            };
+            if unknown {
+                self.uncertain_reviews.insert(id);
+            }
+        }
+    }
+
+    pub fn ready_known(&self, pr: &Value) -> bool {
+        self.uncertain_reviews.is_empty()
+            || Self::review_id(pr).is_some_and(|id| !self.uncertain_reviews.contains(&id))
     }
 
     fn pr_known(&self, tail: &str) -> bool {
@@ -97,8 +156,8 @@ impl Unknown {
         key_token(repo).is_ok_and(|token| !self.row(PR_PREFIX, &format!("{token}.{number}")))
     }
 
-    // Only negative observations need this guard. Positive observations from
-    // valid siblings still enter the ledger. Joins can depend on a whole set.
+    // Can absence of this incident be trusted? Use the same scope when
+    // a check infers a stall from missing data or available capacity.
     pub fn reconciles(&self, key: &str) -> bool {
         if self.faults.is_empty() {
             return true;
@@ -110,13 +169,43 @@ impl Unknown {
                 key_token(host).is_ok_and(|token| !self.row(HOST_PREFIX, &token))
                     && (kind == "disk" || kind == "reboot-pending" || !self.any(SEAT_PREFIX))
             }
-            "ready-stalled" | "ready-review-gate" => self.pr_known(tail) && !self.any(TASK_PREFIX),
+            "ready-stalled" | "ready-review-gate" => {
+                self.pr_known(tail)
+                    && tail
+                        .rsplit_once(':')
+                        .is_some_and(|(id, _)| !self.uncertain_reviews.contains(id))
+            }
             "not-run-wait" if tail.starts_with("gate:") => self.pr_known(&tail["gate:".len()..]),
-            "not-run-wait" => !self.any(SEAT_PREFIX),
+            "not-run-wait" => tail
+                .split(':')
+                .nth(1)
+                .is_some_and(|seat| self.seat_known(seat)),
             "forge-aside" => !self.any("doc.state.unit.forge"),
-            "unread-inbox" | "unbound-work" | "bound-after-task" | "handover-open"
-            | "round-end-owed" => !self.any(SEAT_PREFIX) && !self.any(TASK_PREFIX),
-            "dispatch-idle" | "assigned-idle" | "priority-evidence" => {
+            "unread-inbox" => self.seat_known(tail) && !self.any(TASK_PREFIX),
+            "unbound-work" => tail.rsplit_once(':').is_some_and(|(task, role)| {
+                !self.any(SEAT_PREFIX)
+                    && if role == "impl" {
+                        !self.any(TASK_PREFIX)
+                    } else {
+                        self.task_known(task)
+                    }
+            }),
+            "bound-after-task" | "handover-open" | "round-end-owed" => tail
+                .split(':')
+                .next()
+                .is_some_and(|worker| self.worker_known(worker)),
+            "priority-evidence" => self.task_known(tail),
+            "assigned-idle" => {
+                !self.any(HOST_PREFIX)
+                    && tail.split_once(':').is_some_and(|(seat, rest)| {
+                        self.seat_known(seat)
+                            && rest
+                                .split(':')
+                                .next()
+                                .is_some_and(|task| self.task_known(task))
+                    })
+            }
+            "dispatch-idle" => {
                 !self.any(HOST_PREFIX) && !self.any(SEAT_PREFIX) && !self.any(TASK_PREFIX)
             }
             _ => true,
@@ -164,6 +253,7 @@ impl Cache {
                 None
             }
         };
+        p.unknown.index_reviews(&p.prs);
     }
 }
 

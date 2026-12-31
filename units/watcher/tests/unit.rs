@@ -2919,3 +2919,202 @@ async fn unknown_task_cannot_clear_or_reopen_a_linked_review() {
     }
     running.stop().await.unwrap();
 }
+
+#[path = "support/inputs.rs"]
+mod inputs;
+
+fn state_example(path: &str) -> Value {
+    serde_json::from_str(&inputs::CONTRACTS[path]).unwrap()
+}
+
+impl Pair {
+    async fn checked_tick(&self, running: &mut hgl_ai_kit::Running, id: &str) -> Ledger {
+        self.tick(id, "watch").await;
+        handled(running, id).await;
+        self.ledger().await
+    }
+}
+
+#[tokio::test]
+async fn partial_implicit_task_join_keeps_the_gate_until_repair() {
+    let pair = Pair::new().await;
+    let state = pair.mem.connect("state");
+    let name = "doc.state.task.demo.42";
+    let task = json!({
+        "repo":"demo","issue":42,"pr":{"number":5,"head":WAITING_HEAD},
+        "open_waits":[{"on":"review","since":"20261220T110000Z"},
+                      {"on":"gate","since":"20261220T110100Z"}],
+        "folded":{"place":2,"id":"task"}
+    });
+    let rev = state.doc_create(name, task.clone()).await.unwrap();
+    let mut running = pair.start().await;
+    let first = pair.checked_tick(&mut running, "gated").await;
+    assert!(first.first_seen.values().any(|value| value == "gate"));
+    let bad = state.doc_update(name, json!({}), rev).await.unwrap();
+    let during = pair.checked_tick(&mut running, "broken").await;
+    assert!(during.active.is_empty());
+    assert_eq!(during.first_seen, first.first_seen);
+    state.doc_update(name, task, bad).await.unwrap();
+    let after = pair.checked_tick(&mut running, "fixed").await;
+    assert_eq!(after.first_seen, first.first_seen);
+    assert!(pair.kinds().is_empty());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn partial_siblings_do_not_freeze_review_timers_or_build_waits() {
+    let pair = Pair::new().await;
+    pair.mem
+        .connect("rules")
+        .doc_update(
+            "doc.rules.rules",
+            json!({"stall_limits":{"ready_stalled":"15m","not_run_wait":"5m"}}),
+            pair.rules,
+        )
+        .await
+        .unwrap();
+    let state = pair.mem.connect("state");
+    let mut pr = state.doc_get("doc.state.pr.demo.5").await.unwrap().unwrap();
+    pr.value["task"] = json!({"repo":"demo","issue":42});
+    let rev = state
+        .doc_update(&pr.name, pr.value.clone(), pr.revision)
+        .await
+        .unwrap();
+    let task = "doc.state.task.demo.42";
+    let mut row = json!({
+        "repo":"demo","issue":42,"pr":{"number":5,"head":WAITING_HEAD},
+        "open_waits":[{"on":"review","since":"20261220T110000Z"},
+                      {"on":"gate","since":"20261220T110100Z"}],
+        "folded":{"place":2,"id":"t42"}
+    });
+    let task_rev = state.doc_create(task, row.clone()).await.unwrap();
+    let seat = "doc.state.seat.impl-1";
+    let wait = state_example("state/doc.state.seat.v2.examples/ok/waits-build-not-run.json");
+    let seat_rev = state.doc_create(seat, wait.clone()).await.unwrap();
+    let mut running = pair.start().await;
+    let gated = pair.checked_tick(&mut running, "gated").await;
+    assert!(gated.first_seen.values().any(|v| v == "gate"));
+    row["open_waits"].as_array_mut().unwrap().pop();
+    state.doc_update(task, row, task_rev).await.unwrap();
+    pair.checked_tick(&mut running, "ungated").await;
+    pair.clock.advance(TimeDelta::minutes(16));
+    let first = pair.checked_tick(&mut running, "stalls").await;
+    assert_eq!(first.active.len(), 2);
+    assert!(
+        first
+            .first_seen
+            .keys()
+            .any(|k| k.starts_with("ready-review-gate:"))
+    );
+    state
+        .doc_create("doc.state.task.demo.43", json!({}))
+        .await
+        .unwrap();
+    state
+        .doc_create("doc.state.seat.impl-2", json!({}))
+        .await
+        .unwrap();
+    pr.value["draft"] = json!(true);
+    let rev = state
+        .doc_update(&pr.name, pr.value.clone(), rev)
+        .await
+        .unwrap();
+    state.doc_delete(seat, seat_rev).await.unwrap();
+    let cleared = pair.checked_tick(&mut running, "cleared").await;
+    assert!(cleared.active.is_empty());
+    assert!(
+        !cleared
+            .first_seen
+            .keys()
+            .any(|k| k.starts_with("ready-review-gate:"))
+    );
+    pr.value["draft"] = json!(false);
+    state.doc_update(&pr.name, pr.value, rev).await.unwrap();
+    state.doc_create(seat, wait).await.unwrap();
+    let again = pair.checked_tick(&mut running, "again").await;
+    for (key, old) in first.active {
+        assert_ne!(again.active[&key].event_id, old.event_id);
+    }
+    assert_eq!(pair.kinds().len(), 4);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn partial_task_set_keeps_inline_worker_and_priority_checks_live() {
+    let pair = Pair::new().await;
+    pair.mem
+        .connect("rules")
+        .doc_update(
+            "doc.rules.rules",
+            json!({"stall_limits":{"round_end_owed":"15m","handover":"15m"},
+                   "fleet":{"priority_idle_minutes":30}}),
+            pair.rules,
+        )
+        .await
+        .unwrap();
+    let state = pair.mem.connect("state");
+    let bad = "doc.state.task.demo.43";
+    let rev = state.doc_create(bad, json!({})).await.unwrap();
+    // The inline binding proves the round is overdue. A broken seat does
+    // not prove that the handover to that binding is still open.
+    let worker = "doc.state.seat.worker.impl.demo.20";
+    let seat_rev = state.doc_create(worker, json!({})).await.unwrap();
+    let task = "doc.state.task.demo.20";
+    let mut row = json!({
+        "repo":"demo","issue":20,"priority":true,
+        "state":{"name":"WAITING","for":"push","since":"20261220T110000Z","place":3},
+        "workers":[{"worker":{"kind":"worker","role":"impl","repo":"demo","issue":20},
+                    "number":2,"host":"host-b","account":"acct-a","model":"model-a"}],
+        "trees":[{"host":"host-b","seat":"impl-3","review":false,"created_at":"20261220T110000Z"}],
+        "folded":{"place":3,"id":"t3"}
+    });
+    assert!(schema::accepts("doc.state.task.v1", &row));
+    let task_rev = state.doc_create(task, row.clone()).await.unwrap();
+    let mut host = state_example("state/doc.state.host.v1.examples/ok/draining.json");
+    host["host"] = json!("host-b");
+    host["updated_at"] = json!("20261220T120000Z");
+    host["seats"][0]["seat"] = json!("impl-3");
+    host["seats"][0].as_object_mut().unwrap().remove("held");
+    for field in ["bridge", "drain"] {
+        host.as_object_mut().unwrap().remove(field);
+    }
+    assert!(schema::accepts("doc.state.host.v1", &host));
+    state
+        .doc_create("doc.state.host.host-b", host)
+        .await
+        .unwrap();
+    let mut running = pair.start().await;
+    let first = pair.checked_tick(&mut running, "sibling").await;
+    assert_eq!(pair.kinds(), ["idle_priority_seat", "round_end_owed"]);
+    state
+        .doc_update(
+            bad,
+            json!({"repo":"demo","issue":43,"folded":{"place":1,"id":"t43"}}),
+            rev,
+        )
+        .await
+        .unwrap();
+    let mut seat = state_example("state/doc.state.seat.v2.examples/ok/v3-worker-bound.json");
+    seat["parts"] = row["workers"][0]["worker"].clone();
+    seat["task"] = json!({"repo":"demo","issue":20});
+    seat["binding"]["number"] = json!(2);
+    assert!(schema::accepts("doc.state.seat.v2", &seat));
+    state.doc_update(worker, seat, seat_rev).await.unwrap();
+    let repaired = pair.checked_tick(&mut running, "repair").await;
+    assert_eq!(first.active, repaired.active);
+    assert_eq!(pair.kinds().len(), 2);
+    state
+        .doc_create("doc.state.task.demo.44", json!({}))
+        .await
+        .unwrap();
+    row["priority"] = json!(false);
+    row["state"]["for"] = json!("review");
+    state.doc_update(task, row, task_rev).await.unwrap();
+    assert!(
+        pair.checked_tick(&mut running, "resolved")
+            .await
+            .active
+            .is_empty()
+    );
+    running.stop().await.unwrap();
+}

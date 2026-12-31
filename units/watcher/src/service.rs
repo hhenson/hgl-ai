@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::checks::{
     self, check_forge_aside, check_not_run_wait, check_ready_stalled, check_restart_and_reboot,
-    check_scheduler_stale, check_schedules_missed, check_unread_inbox, check_v3_workers, idle,
+    check_scheduler_stale, check_schedules_missed, check_unread_inbox, check_workers_scoped, idle,
 };
 use crate::disk::{self, HostTree};
 use crate::fleet_health::{self, HealthLimits};
@@ -93,8 +93,8 @@ pub fn evaluate_picture(picture: &Picture, ledger: &mut Ledger, now: DateTime<Ut
     let limits = picture.rules.limits();
     let health_limits = HealthLimits::from(&limits);
     let unknown = &picture.unknown;
-    let workers_known = !unknown.any(TASK_PREFIX) && !unknown.any(SEAT_PREFIX);
-    let idle_known = workers_known && !unknown.any(HOST_PREFIX);
+    let idle_known =
+        !unknown.any(TASK_PREFIX) && !unknown.any(SEAT_PREFIX) && !unknown.any(HOST_PREFIX);
     let before = (!unknown.faults.is_empty()).then(|| ledger.first_seen.clone());
     let mut snapshot = fleet_health::snapshot_from_state(
         &picture.hosts,
@@ -102,10 +102,11 @@ pub fn evaluate_picture(picture: &Picture, ledger: &mut Ledger, now: DateTime<Ut
         &picture.seats,
         &picture.rules,
     );
-    if !idle_known {
-        snapshot.priority.clear();
-        snapshot.priority_gaps.clear();
-    }
+    // Any host could serve the assignment. Other tasks cannot change
+    // its activity, and only the assigned seat can supply missing fields.
+    snapshot
+        .priority
+        .retain(|a| !unknown.any(HOST_PREFIX) && unknown.seat_known(&a.seat));
     let mut stalls = Vec::new();
     for finding in fleet_health::evaluate(&picture.rules.fleet, &health_limits, &snapshot, now) {
         // A missing input cannot establish that a bridge is missing.
@@ -164,16 +165,15 @@ pub fn evaluate_picture(picture: &Picture, ledger: &mut Ledger, now: DateTime<Ut
         &limits,
         now,
     ));
-    if workers_known {
-        stalls.extend(check_v3_workers(
-            &picture.tasks,
-            &picture.seats,
-            &picture.rules,
-            &limits,
-            now,
-            &mut ledger.first_seen,
-        ));
-    }
+    stalls.extend(check_workers_scoped(
+        &picture.tasks,
+        &picture.seats,
+        &picture.rules,
+        &limits,
+        now,
+        &mut ledger.first_seen,
+        |key| unknown.reconciles(key),
+    ));
     if idle_known {
         stalls.extend(idle::check_dispatch_idle(
             &mut ledger.idle,

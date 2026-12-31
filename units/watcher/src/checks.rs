@@ -926,6 +926,20 @@ pub fn check_v3_workers(
     now: DateTime<Utc>,
     first_seen: &mut FirstSeen,
 ) -> Vec<Stall> {
+    check_workers_scoped(tasks, seats, rules, limits, now, first_seen, |_| true)
+}
+
+// A capacity decision or a missing seat requires complete evidence. Positive
+// observations such as a task's inline binding need no such inference.
+pub(crate) fn check_workers_scoped(
+    tasks: &[Value],
+    seats: &[Value],
+    rules: &Rules,
+    limits: &Limits,
+    now: DateTime<Utc>,
+    first_seen: &mut FirstSeen,
+    known: impl Fn(&str) -> bool,
+) -> Vec<Stall> {
     let mut stalls = Vec::new();
     let task_by_key: BTreeMap<(String, u64), &Value> = tasks
         .iter()
@@ -1050,6 +1064,10 @@ pub fn check_v3_workers(
                     })
                 })
             };
+            let unbound_key = |role: &str| {
+                let key = format!("unbound-work:{repo}#{issue}:{role}");
+                known(&key).then_some(key)
+            };
             // Ready task waiting for impl.
             let queued = t["queue"].is_object()
                 && t["slot"].is_null()
@@ -1068,8 +1086,8 @@ pub fn check_v3_workers(
                     .dispatch_hold
                     .holding_work(&task_ref, "impl")
                     .is_none()
+                && let Some(key) = unbound_key("impl")
             {
-                let key = format!("unbound-work:{repo}#{issue}:impl");
                 active_v3_keys.insert(key.clone());
                 let since = t["state"]["since"]
                     .as_str()
@@ -1108,8 +1126,8 @@ pub fn check_v3_workers(
                     .dispatch_hold
                     .holding_work(&task_ref, "review")
                     .is_none()
+                && let Some(key) = unbound_key("review")
             {
-                let key = format!("unbound-work:{repo}#{issue}:review");
                 active_v3_keys.insert(key.clone());
                 let since = t["state"]["since"]
                     .as_str()
@@ -1242,6 +1260,9 @@ pub fn check_v3_workers(
                     continue;
                 }
                 let key = format!("handover-open:{wkey}:{to}");
+                if seat.is_none() && !known(&key) {
+                    continue;
+                }
                 active_v3_keys.insert(key.clone());
                 let since = t["state"]["since"]
                     .as_str()
