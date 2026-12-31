@@ -1,6 +1,6 @@
 //! The pins of the commit that is built (hgl-ai#4140). A gate and a Ready build take the
 //! `rev` of a `[[git]]` entry from it, as they do its source, and the rest of
-//! `recipe.toml` from main (README.md, "The pins of a build").
+//! `recipe.toml` from main (docs/recipes.md, "The pins of a build").
 use super::Lane;
 use crate::{
     Recipe,

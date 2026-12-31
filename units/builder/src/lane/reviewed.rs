@@ -1,7 +1,7 @@
 //! What a gate or Ready build of hgl-ai is for, and by which plan (hgl-ai#2688). The
 //! target follows from the change itself, before any recipe is read. A unit on main has
 //! the recipe there. The kit, the contracts and a unit that main does not have yet get
-//! the plan that main holds for them in `units/builder/plans/` (README.md).
+//! the plan that main holds for them in `units/builder/plans/` (docs/recipes.md).
 use super::Lane;
 use crate::{
     Recipe,
