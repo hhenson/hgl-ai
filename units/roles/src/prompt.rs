@@ -470,7 +470,7 @@ fn comments(which: &str, kind: Kind, said: Vec<Value>, limits: &Limits, s: &mut 
     }
     let _ = writeln!(
         s,
-        "{} of {} {}s are left out, as they do not fit ({}): {named}. `hgl-ai roles text NAME` prints one whole by its name, such as `{}-12`, and without NAME it lists all of them.",
+        "{} of {} {}s are left out, as they do not fit ({}): {named}. `hgl-ai roles text NAME` prints one by its name, such as `{}-12`, and without NAME it lists all of them. It has what this turn knows: a text with `cut` or `wire_cut` is not whole there either, and its original is on the forge alone.",
         left_out.len(),
         all,
         kind.word(),

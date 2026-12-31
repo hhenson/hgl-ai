@@ -382,7 +382,9 @@ the journal (`passed`, #7200): head, tree, base, the run and the build with thei
 hosts, each step with its result and wall time, and why a step was skipped. The
 times of the build and its steps are from `doc.builder.build.<id>`, and all else is
 from the note and the bridge's match. If that document cannot be read or is of
-another build, they are left out. Nothing is cut. Each later prompt of the author at
+another build, they are left out. Where the bridge had no room for the result in its
+match, the build's host, status and steps are from the document too, without the
+free text of a `reason`. Nothing is cut. Each later prompt of the author at
 that head shows the record, so a send-back for missing evidence can be answered.
 It is as it was at the pass: a run that was replaced since is still in it.
 
@@ -694,9 +696,11 @@ own, and a finding is apart from its review, so long findings hide no review. Th
 thread does not say which comment is on the pull request, so the prompt says that
 some are.
 
-`hgl-ai roles text NAME` prints one of these texts whole, by the name that the
-prompt gives it: `comment-ID`, `review-ID` or `finding-ID`. Without a name it lists
+`hgl-ai roles text NAME` prints one of these texts, by the name that the prompt
+gives it: `comment-ID`, `review-ID` or `finding-ID`. Without a name it lists
 them all. It reads the thread that the turn was started with, so it needs no relay.
+It gives no more than state has: for a text with `cut` or `wire_cut` it says that
+this is not the whole, and that the original is on the forge alone.
 `hgl-ai issues show` (#5160) has the comments as they are now, and no review.
 
 Triage's rule on bundles is `skills/triage.md` (#4061), from ROLE-28 of

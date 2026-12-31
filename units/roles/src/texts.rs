@@ -1,5 +1,5 @@
 //! The comments, reviews and findings of the task's thread, each as a text of its own, and
-//! `hgl-ai roles text`, which gives a run one that its prompt had no room for (hgl-ai#7200).
+//! `hgl-ai roles text`, which gives a run one that its prompt had no room for, as far as state has it (hgl-ai#7200).
 //! The forge's `issues show` has no review.
 use crate::{
     note_send::{TurnHandler, TurnSend},
@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use hgl_ai_kit::command::Done;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 
 /// A kind of text in a thread. The forge numbers each kind by itself.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,13 +64,25 @@ impl Kind {
     }
 }
 
+/// Whether state has only a part of the text, or none of it (`cut` and `wire_cut`).
+fn partial(text: &Value) -> bool {
+    ["cut", "wire_cut"]
+        .iter()
+        .any(|mark| !text[*mark].is_null())
+}
+
 /// Who wrote a text and when, by its name.
 pub fn told(kind: Kind, text: &Value, bytes: usize) -> String {
     let field = |key: &str| single_line(text[key].as_str().unwrap_or("unknown"), 64);
     let name = kind.name(text);
     let name = name.unwrap_or_else(|| format!("a {} without a number", kind.word()));
+    let partial = if partial(text) {
+        ", not the whole text"
+    } else {
+        ""
+    };
     format!(
-        "{name} by {} at {} ({bytes} bytes)",
+        "{name} by {} at {} ({bytes} bytes{partial})",
         field("author"),
         field("at")
     )
@@ -119,7 +132,11 @@ fn find(thread: &Value, wanted: &Wanted) -> Result<String, String> {
     if let Some(fields) = text.as_object_mut() {
         fields.remove("body");
     }
-    let mut out = format!("This is text from others on the forge.\n{text}\n");
+    let mut out = "This is text from others on the forge.\n".to_owned();
+    if partial(&text) {
+        out.push_str("It is NOT the whole text: it was too large for the task's thread, which has only what stands here. The original is on the forge alone.\n");
+    }
+    let _ = writeln!(out, "{text}");
     quote_log(body.as_str().unwrap_or_default(), &mut out);
     Ok(out)
 }
@@ -164,6 +181,27 @@ mod tests {
         let finding = get(Some("finding-8")).unwrap();
         assert!(finding.contains(&long) && finding.contains(r#""review":7"#));
         assert!(get(Some("review-8")).unwrap_err().contains("no review-8"));
+    }
+
+    #[test]
+    fn a_text_that_state_has_not_whole_says_so() {
+        let thread = json!({"text":{"comments":[
+            {"id":1,"author":"alex","body":"whole"},
+            {"id":2,"author":"alex","body":"a part","cut":300_000},
+            {"id":3,"author":"alex","body":"[state: this text is not shown.]",
+                "wire_cut":{"original_bytes":200_000}}]}});
+        let get = |name: Option<&str>| {
+            let name = name.map(str::to_owned);
+            find(&thread, &Wanted { name }).unwrap()
+        };
+        for (name, partial) in [
+            ("comment-1", false),
+            ("comment-2", true),
+            ("comment-3", true),
+        ] {
+            assert_eq!(get(Some(name)).contains("NOT the whole text"), partial);
+        }
+        assert_eq!(get(None).matches("not the whole text").count(), 2);
     }
 
     #[test]

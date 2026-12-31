@@ -755,10 +755,30 @@ pub(crate) fn work_result(item: &Item) -> String {
     text
 }
 
+/// What a build's document may show where the bridge's match has no result. A free-form
+/// `reason` can hold private text, so it stays out.
+fn displayed(build: &Value) -> Value {
+    let picked = |from: &Value, keys: &[&str]| {
+        let mut out = json!({});
+        for key in keys {
+            if let Some(value) = from.get(*key) {
+                out[*key] = value.clone();
+            }
+        }
+        out
+    };
+    let mut out = picked(build, &["id", "platform", "arch", "host", "status"]);
+    if let Some(steps) = build["steps"].as_array() {
+        let keys = ["name", "status", "selection", "trigger_skip", "left_for"];
+        out["steps"] = steps.iter().map(|step| picked(step, &keys)).collect();
+    }
+    out
+}
+
 /// The record of a passing run for the author's later turns (hgl-ai#7200). It is as whole as
 /// the note that it is from. The bridge's match states no time of the build, so that comes
 /// from `build`, the builder's document, if it is the build that was tested. Every other
-/// field stays the match's.
+/// field stays the match's, unless the bridge had no room for the result in it.
 pub(crate) fn passed(pass: &Item, build: &Value) -> String {
     let run = &pass.note["body"];
     let same = |key: &str| run[key] == build[key];
@@ -767,6 +787,9 @@ pub(crate) fn passed(pass: &Item, build: &Value) -> String {
         && ["repo", "head", "base_sha"].into_iter().all(same)
         && (run["tree"].is_null() || same("tree"));
     let mut matched = pass.matched.clone().unwrap_or_default();
+    if tested && !matched["result"]["build"].is_object() {
+        matched["result"]["build"] = displayed(build);
+    }
     if tested && let Some(own) = matched.pointer_mut("/result/build") {
         for key in ["wall_ms", "tree", "base_sha"] {
             own[key] = build[key].clone();
@@ -964,6 +987,21 @@ mod tests {
             assert!(text.contains(&part), "{part}: {text}");
         }
         assert!(!text.contains("private"), "{text}");
+
+        // The bridge leaves the result out where its own document has no room for it.
+        for matched in [Some(json!({"id":"ask-1","kind":"build"})), None] {
+            let bare = Item {
+                seq: 1,
+                delivery: 1,
+                note: pass.note.clone(),
+                matched,
+            };
+            let text = passed(&bare, &build);
+            assert!(text.contains("Build build-1 (pass) on linux, host builder-a, 1 min 1 s."));
+            assert!(text.contains("- compile pass, 900 ms\n"), "{text}");
+            assert!(text.contains("- docs skipped (reason unknown)\n"), "{text}");
+            assert!(!text.contains("private"), "{text}");
+        }
 
         // A row that the record lacks stays, and a long build hides nothing of the run.
         let mut long = pass.matched.clone().unwrap();
