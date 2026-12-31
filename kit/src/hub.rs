@@ -1276,6 +1276,19 @@ pub trait Hub: Send + Sync {
         Err(HubError::Invalid("bounded reads are unsupported".into()))
     }
 
+    /// Up to `limit` ordered steps with the same coverage as [Self::event_next].
+    /// Resume after the final place. An empty batch means end. On error retry
+    /// from the previous cursor. No durable reader or acknowledgement is involved.
+    async fn event_batch(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<Vec<EventStep>> {
+        individual_steps(self, filters, after, through, limit).await
+    }
+
     /// Inspect a durable on EVT or NOTE without opening or changing it. Only a
     /// missing reader gives None. A failed or refused observation is an error.
     async fn reader_state(
@@ -1382,6 +1395,27 @@ pub struct StreamState {
     /// The last sequence that the stream gave, of any subject and also of a record that
     /// it no longer holds; zero before the first.
     pub last: u64,
+}
+
+async fn individual_steps<H: Hub + ?Sized>(
+    hub: &H,
+    filters: &[String],
+    after: &Place,
+    through: &Place,
+    limit: std::num::NonZeroUsize,
+) -> Result<Vec<EventStep>> {
+    let mut at = after.clone();
+    let mut steps = Vec::new();
+    for _ in 0..limit.get() {
+        let step = hub.event_next(filters, &at, through).await?;
+        let Some(place) = step.place() else { break };
+        at = place.clone();
+        steps.push(step);
+        if at == *through {
+            break;
+        }
+    }
+    Ok(steps)
 }
 
 /// One step of a bounded read of the events ([`Hub::event_next`]).

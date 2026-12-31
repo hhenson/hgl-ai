@@ -190,16 +190,22 @@ pub struct NatsHub {
     nkey: String,
     clock: Arc<dyn Clock>,
     stores: tokio::sync::Mutex<HashMap<String, kv::Store>>,
+    #[cfg(feature = "integration")]
+    subject_reads: AtomicU64,
+    #[cfg(feature = "integration")]
+    header_reads: [AtomicU64; 2],
     /// What [`NatsHub::find`] has read of [`EVENTS`] and of [`NOTES`].
     ids: [tokio::sync::Mutex<Ids>; 2],
 }
 
 /// The message ids of a stream, read once: a stream of many messages is not read from
 /// its start for each fetch (hgl-ai#4308).
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Ids {
+    #[serde(skip)]
+    line: u64,
     /// When the stream was made: one made again has other messages at its places.
-    made: Option<time::OffsetDateTime>,
+    made: Option<i128>,
     /// Every message through this sequence has been read.
     through: u64,
     /// The stream's first sequence, below which no place is kept.
@@ -320,6 +326,10 @@ impl Denials {
 }
 
 impl Conn {
+    fn connects(&self) -> u64 {
+        self.client.statistics().connects.load(Ordering::SeqCst)
+    }
+
     fn denial(&self, subject: &str) -> HubError {
         HubError::Denied {
             subject: subject.to_owned(),
@@ -604,8 +614,86 @@ impl NatsHub {
             nkey: cred.public_key(),
             clock,
             stores: tokio::sync::Mutex::default(),
+            #[cfg(feature = "integration")]
+            subject_reads: Default::default(),
+            #[cfg(feature = "integration")]
+            header_reads: Default::default(),
             ids: Default::default(),
         })
+    }
+
+    /// Raw subject requests, EVT headers and NOTE headers read on this connection.
+    #[cfg(feature = "integration")]
+    pub fn read_counts(&self) -> (u64, u64, u64) {
+        (
+            self.subject_reads.load(Ordering::Relaxed),
+            self.header_reads[0].load(Ordering::Relaxed),
+            self.header_reads[1].load(Ordering::Relaxed),
+        )
+    }
+
+    /// A private, signed snapshot for the same credential and running server.
+    /// The caller controls checkpoint frequency and storage. No payloads are saved.
+    pub async fn checkpoint_ids(&self, credential: &Credential) -> Result<Vec<u8>> {
+        if credential.public_key() != self.nkey {
+            return Err(HubError::Invalid("wrong checkpoint credential".into()));
+        }
+        let events = self.ids[0].lock().await;
+        let notes = self.ids[1].lock().await;
+        let line = self.conn.connects();
+        let server = self.conn.client.server_info().server_id;
+        let current = |ids: &Ids| ids.line == line && ids.made.is_some();
+        let data = (
+            "kit.ids.v1",
+            &server,
+            current(&events).then_some(&*events),
+            current(&notes).then_some(&*notes),
+        );
+        let data = serde_json::to_vec(&data).map_err(|e| HubError::Invalid(e.to_string()))?;
+        let signature = credential
+            .keypair()
+            .sign(&data)
+            .map_err(|e| HubError::Invalid(e.to_string()))?;
+        if server.is_empty() || line != self.conn.connects() {
+            return Err(self
+                .conn
+                .away("connection changed during checkpoint".into()));
+        }
+        let mut bytes = signature;
+        bytes.extend(data);
+        Ok(bytes)
+    }
+
+    /// Install a checkpoint before the first fetch. Ignore stale or damaged
+    /// bytes. Each stream is checked against live INFO before any lookup.
+    pub fn with_id_checkpoint(mut self, bytes: &[u8]) -> Self {
+        // Ed25519 signatures are 64 bytes.
+        let Some((signature, data)) = bytes.split_at_checked(64) else {
+            return self;
+        };
+        let Ok(key) = nkeys::KeyPair::from_public_key(&self.nkey) else {
+            return self;
+        };
+        if key.verify(data, signature).is_err() {
+            return self;
+        }
+        type Snapshot = (String, String, Option<Ids>, Option<Ids>);
+        let Ok((version, server, events, notes)) = serde_json::from_slice::<Snapshot>(data) else {
+            return self;
+        };
+        let line = self.conn.connects();
+        if version == "kit.ids.v1"
+            && !server.is_empty()
+            && server == self.conn.client.server_info().server_id
+        {
+            for (slot, saved) in self.ids.iter_mut().zip([events, notes]) {
+                if let Some(mut ids) = saved {
+                    ids.line = line;
+                    *slot.get_mut() = ids;
+                }
+            }
+        }
+        self
     }
 
     /// A reader of the consumer `config` on `stream`, made again where the hub loses it.
@@ -939,6 +1027,24 @@ impl NatsHub {
         conn.guarded(&subject, read).await
     }
 
+    async fn next_subject(&self, filter: &str, first: u64) -> Result<Option<StreamMessage>> {
+        #[cfg(feature = "integration")]
+        self.subject_reads.fetch_add(1, Ordering::Relaxed);
+        let subject = format!("{API_PREFIX}.STREAM.MSG.GET.{EVENTS}");
+        let conn = &self.conn;
+        let stream = conn.stream(EVENTS).await?;
+        let found = conn.guarded(&subject, async {
+            match stream.get_first_raw_message_by_subject(filter, first).await {
+                Ok(raw) => Ok(Some(raw)),
+                Err(e) if e.kind() == jetstream::stream::RawMessageErrorKind::NoMessageFound => {
+                    Ok(None)
+                }
+                Err(e) => Err(conn.failed(&format!("reading {EVENTS}/{first}"), e)),
+            }
+        });
+        found.await
+    }
+
     /// The first message of `stream` whose `Nats-Msg-Id` is `id`, fetched whole
     /// (`event_find`). Each header is read once and its id kept. One whose subject the key
     /// does not read is refused.
@@ -947,27 +1053,46 @@ impl NatsHub {
         for _ in 0..=REOPENS {
             // Check the stream's lifetime even for a hit: the same id may be at
             // the same sequence in a new stream, with an earlier copy there too.
+            let line = self.conn.connects();
             let info = self.conn.stream_info(stream).await?;
             let last = info.state.last_sequence;
-            if ids.made != Some(info.created) || last < ids.through {
+            let made = Some(info.created.unix_timestamp_nanos());
+            if ids.line != line
+                || ids.made != made
+                || last < ids.through
+                || info.state.first_sequence < ids.from
+            {
                 *ids = Ids {
-                    made: Some(info.created),
+                    line,
+                    made,
                     ..Ids::default()
                 };
             }
             ids.drop_below(info.state.first_sequence);
-            if ids.first(id).is_none() {
+            let reading = ids.first(id).is_none() && last > ids.through;
+            if reading {
                 self.read_ids(stream, last, &mut ids).await?;
             }
-            let Some(seq) = ids.first(id) else {
-                return Ok(None);
+            let seq = ids.first(id);
+            let raw = match seq {
+                Some(seq) => self.raw(stream, seq).await?,
+                None => None,
             };
-            match self.raw(stream, seq).await? {
-                Some(raw) if msg_id(&raw.headers) == Some(id) => return self.found(stream, raw),
-                // It expired between the header and body reads. Check for a
-                // later copy, including any appended since the last read.
-                None => ids.lost_first(id, seq),
-                Some(_) => *ids = Ids::default(),
+            // A replacement can reuse even a matching (id, sequence) pair.
+            if (reading || seq.is_some())
+                && self.conn.stream_info(stream).await?.created != info.created
+                || line != self.conn.connects()
+            {
+                *ids = Ids::default();
+                continue;
+            }
+            match (seq, raw) {
+                (None, _) => return Ok(None),
+                (_, Some(raw)) if msg_id(&raw.headers) == Some(id) => {
+                    return self.found(stream, raw);
+                }
+                (Some(seq), None) => ids.lost_first(id, seq),
+                (_, Some(_)) => *ids = Ids::default(),
             }
         }
         Err(self
@@ -1038,7 +1163,16 @@ impl NatsHub {
             match m.info() {
                 Ok(i) if i.consumer_sequence == read + 1 => {
                     read += 1;
+                    #[cfg(feature = "integration")]
+                    self.header_reads[usize::from(stream == NOTES)].fetch_add(1, Ordering::Relaxed);
+                    if i.stream_sequence > last {
+                        ids.through = last;
+                        return true;
+                    }
                     ids.add(m.headers.as_ref().and_then(msg_id), i.stream_sequence);
+                    if ids.through == last {
+                        return true;
+                    }
                 }
                 _ => lost = true,
             }
@@ -1049,7 +1183,11 @@ impl NatsHub {
             true => Err(self
                 .conn
                 .away(format!("{what}: a message after {} was lost", ids.through))),
-            false => Ok(read >= due),
+            false if ids.through == last || read >= due => {
+                ids.through = last;
+                Ok(true)
+            }
+            false => Ok(false),
         }
     }
 
@@ -2190,24 +2328,7 @@ impl Hub for NatsHub {
         let Some(first) = first_after(after, through)? else {
             return Ok(EventStep::End);
         };
-        let subject = format!("{API_PREFIX}.STREAM.MSG.GET.{EVENTS}");
-        let conn = &self.conn;
-        let stream = conn.stream(EVENTS).await?;
-        // Every subject of the stream, so that a place with no event is told from one
-        // whose event the filters pass by.
-        let found = conn.guarded(&subject, async {
-            match stream
-                .get_first_raw_message_by_subject("evt.>", first)
-                .await
-            {
-                Ok(raw) => Ok(Some(raw)),
-                Err(e) if e.kind() == jetstream::stream::RawMessageErrorKind::NoMessageFound => {
-                    Ok(None)
-                }
-                Err(e) => Err(conn.failed(&format!("reading {EVENTS}/{first}"), e)),
-            }
-        });
-        let found = found.await?;
+        let found = self.next_subject("evt.>", first).await?;
         if let Some(gap) = gap_before(first, found.as_ref().map(|raw| raw.sequence), through) {
             return Ok(gap);
         }
@@ -2218,6 +2339,75 @@ impl Hub for NatsHub {
             return Ok(EventStep::Passed(place));
         }
         Ok(event_step(subject, &raw.payload, place))
+    }
+
+    async fn event_batch(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<Vec<EventStep>> {
+        check_event_filters(filters)?;
+        for f in filters {
+            self.conn.check_read(f)?;
+        }
+        let Some(first) = first_after(after, through)? else {
+            return Ok(Vec::new());
+        };
+        let line = self.conn.connects();
+        let before = self.conn.stream_info(EVENTS).await?;
+        let dense = |s: &jetstream::stream::State| {
+            s.messages > 0 && s.last_sequence.checked_sub(s.first_sequence) == Some(s.messages - 1)
+        };
+        if !dense(&before.state) || filters.is_empty() || first < before.state.first_sequence {
+            // A filtered GET alone cannot locate interior deletions.
+            let steps = super::individual_steps(self, filters, after, through, limit).await?;
+            let now = self.conn.stream_info(EVENTS).await?;
+            if line != self.conn.connects() || before.created != now.created {
+                return Err(self.conn.away("EVT changed during batch".into()));
+            }
+            return Ok(steps);
+        }
+        let end = through
+            .seq
+            .min(first.saturating_add(limit.get() as u64 - 1));
+        // Merge the next match of each filter. Overlapping filters advance
+        // together, and a quiet filter is queried only once.
+        let mut next = Vec::new();
+        for f in filters {
+            next.push(self.next_subject(f, first).await?);
+        }
+        let mut steps = Vec::new();
+        for seq in first..=end {
+            let mut matched = None;
+            for (f, head) in filters.iter().zip(&mut next) {
+                if head.as_ref().is_some_and(|m| m.sequence == seq) {
+                    matched = head.take();
+                    if seq < end {
+                        *head = self.next_subject(f, seq + 1).await?;
+                    }
+                }
+            }
+            steps.push(if let Some(raw) = matched {
+                self.conn.check_read(raw.subject.as_str())?;
+                let place = stored_place(EVENTS, seq, raw.time)?;
+                event_step(raw.subject.as_str(), &raw.payload, place)
+            } else {
+                EventStep::Passed(Place::new(EVENTS, seq))
+            });
+        }
+        // A deletion during the merge could otherwise look like a passed event.
+        let now = self.conn.stream_info(EVENTS).await?;
+        if line != self.conn.connects()
+            || before.created != now.created
+            || !dense(&now.state)
+            || now.state.first_sequence > first
+            || now.state.last_sequence < end
+        {
+            return Err(self.conn.away("EVT changed during batch".into()));
+        }
+        Ok(steps)
     }
 
     async fn reader_state(
@@ -2522,6 +2712,8 @@ mod tests {
         assert_eq!(ids.first("a"), Some(2));
         ids.add(Some("a"), 3);
         ids.add(Some("a"), 4);
+        let bytes = serde_json::to_vec(&ids).unwrap();
+        let mut ids: Ids = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(ids.first("a"), Some(2));
         ids.lost_first("a", 2);
         assert_eq!(ids.first("a"), Some(3));

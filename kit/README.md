@@ -49,6 +49,22 @@ one `Passed` by the filters, or a `Gap` that names the places whose events the s
 longer holds, as past its 14 days. A read that met a gap does not cover its range. Each
 step is one call to the hub.
 
+`Hub::event_batch(filters, &after, &through, limit)` returns up to `limit` steps in
+the same order. Use a nonzero step count. Resume after the last returned place,
+retry from the same cursor on error and stop on an empty batch. On a contiguous
+stream JetStream seeks the next match per filter and checks coverage with stream
+info. A quiet filter costs one subject lookup per batch. With interior deletions
+the kit reads individual places to distinguish gaps. Neither API creates a reader.
+
+To reuse the first retained copy of each ID after a client restart, save
+`NatsHub::checkpoint_ids(&credential)` after fetching and pass the bytes to
+`NatsHub::with_id_checkpoint` on the new connection. Choose the checkpoint
+interval and keep the bytes private. They contain signed EVT and NOTE IDs and
+places. A missing or invalid checkpoint costs a fresh header scan. Reuse requires
+the same key, server process and stream creation time. Fetch checks retention,
+reads new headers through a captured tail on a miss and checks the subject of
+the stored message. Reconnecting invalidates the in-memory index.
+
 `Hub::stream_state(of)` gives a stream as the hub has it at that call, in one answer:
 its name, `of` as that stream stores it, when the hub made it and its last sequence. `of`
 is an event filter, a document or a filter over one unit's documents, so no unit builds a

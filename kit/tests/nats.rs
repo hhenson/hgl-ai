@@ -346,6 +346,134 @@ async fn a_fetch_reads_a_stream_from_its_start_only_once() {
     assert_eq!(place("c").await, Some(c.seq));
 }
 
+#[tokio::test]
+async fn a_quiet_filter_reads_once_per_batch() {
+    let f = Nats::start().await;
+    let hub = f
+        .hub
+        .connect("bounds", Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    for n in 0..8 {
+        hub.publish(Draft::new("evt.bounds.other", json!(n)))
+            .await
+            .unwrap();
+    }
+    let start = Place::new("EVT", 0);
+    let through = hub.events_tail().await.unwrap();
+    let filters = ["evt.bounds.quiet".into()];
+    let mut at = start.clone();
+    for _ in 0..8 {
+        let step = hub.event_next(&filters, &at, &through).await.unwrap();
+        at = step.place().unwrap().clone();
+    }
+    assert_eq!(hub.read_counts().0, 8);
+    let limit = std::num::NonZeroUsize::new(8).unwrap();
+    let steps = hub
+        .event_batch(&filters, &start, &through, limit)
+        .await
+        .unwrap();
+    assert_eq!(steps.len(), 8);
+    assert!(
+        steps
+            .iter()
+            .all(|s| matches!(s, hgl_ai_kit::EventStep::Passed(_)))
+    );
+    assert_eq!(hub.read_counts().0, 9);
+}
+
+#[tokio::test]
+async fn a_new_connection_reads_only_headers_after_its_checkpoint() {
+    let f = Nats::start().await;
+    let connect = async || {
+        f.hub
+            .connect("seat-host", Arc::new(f.clock.clone()))
+            .await
+            .unwrap()
+    };
+    let hub = connect().await;
+    let sender = f.connect("noter").await;
+    let event = |id: &str| Draft::new("evt.seat-host.x", json!({})).id(id);
+    let first = hub.publish(event("first")).await.unwrap();
+    let mut reader = hub
+        .consume("warm", &["evt.seat-host.>".into()])
+        .await
+        .unwrap();
+    let delivery = reader.next().await.unwrap().unwrap();
+    delivery.nak(std::time::Duration::ZERO).await.unwrap();
+    let note = sender
+        .send_note("desk", Draft::new("note.assign", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(
+        hub.fetch(&note.id).await.unwrap().unwrap().place,
+        note.place
+    );
+    assert_eq!(hub.read_counts(), (0, 1, 1));
+    let mut bytes = hub
+        .checkpoint_ids(f.hub.credential("seat-host"))
+        .await
+        .unwrap();
+    drop(reader);
+    drop(hub);
+    let resumed = connect().await.with_id_checkpoint(&bytes);
+    let mut reader = resumed
+        .consume("warm", &["evt.seat-host.>".into()])
+        .await
+        .unwrap();
+    let again = reader.next().await.unwrap().unwrap();
+    assert_eq!(again.place(), &first.place);
+    assert_eq!(
+        resumed.fetch(&first.id).await.unwrap().unwrap().place,
+        first.place
+    );
+    again.ack().await.unwrap();
+    assert_eq!(
+        resumed.fetch(&note.id).await.unwrap().unwrap().place,
+        note.place
+    );
+    assert_eq!(resumed.fetch("missing").await.unwrap(), None);
+    assert_eq!(resumed.read_counts(), (0, 0, 0));
+    resumed.publish(event("second")).await.unwrap();
+    let other = sender
+        .send_note("desk", Draft::new("note.assign", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed.fetch(&other.id).await.unwrap().unwrap().place,
+        other.place
+    );
+    assert_eq!(resumed.read_counts(), (0, 1, 1));
+    f.remove(&first.place).await;
+    assert_eq!(
+        connect()
+            .await
+            .with_id_checkpoint(&bytes)
+            .fetch("first")
+            .await
+            .unwrap(),
+        None
+    );
+    f.remake("EVT").await;
+    let new = resumed.publish(event("new")).await.unwrap();
+    assert_eq!(new.place, first.place);
+    assert_eq!(
+        connect()
+            .await
+            .with_id_checkpoint(&bytes)
+            .fetch("new")
+            .await
+            .unwrap()
+            .unwrap()
+            .place,
+        new.place
+    );
+    bytes[0] ^= 1;
+    let cold = connect().await.with_id_checkpoint(&bytes);
+    assert_eq!(cold.fetch("missing").await.unwrap(), None);
+    assert_eq!(cold.read_counts(), (0, 1, 2));
+}
+
 /// Where each reader of `stream` starts, the oldest reader first.
 async fn starts(stream: &Stream) -> Vec<DeliverPolicy> {
     let mut all: Vec<_> = stream.consumers().try_collect().await.unwrap();
@@ -491,6 +619,14 @@ async fn a_fetch_after_a_broken_read_goes_on_from_the_lost_message() {
         matches!(broken, Err(HubError::Unreachable { .. })),
         "{broken:?}"
     );
+    // A checkpoint taken after the interruption covers only the intact prefix.
+    let bytes = hub.checkpoint_ids(key).await.unwrap();
+    let hub = f
+        .hub
+        .connect("fetch", Arc::new(f.clock.clone()))
+        .await
+        .unwrap()
+        .with_id_checkpoint(&bytes);
     for (id, seq) in ["b", "c", "a"].into_iter().zip([seqs[1], seqs[2], seqs[0]]) {
         let found = hub.fetch(id).await.unwrap();
         assert_eq!(found.map(|m| m.place.seq), Some(seq), "{id}");
@@ -741,6 +877,43 @@ fn copy_all(from: &Path, to: &Path) {
         } else {
             std::fs::copy(entry.path(), to).unwrap();
         }
+    }
+}
+
+#[tokio::test]
+async fn restored_files_invalidate_live_and_saved_ids_even_at_the_same_tail() {
+    let mut f = Nats::start().await;
+    let event = |id: &str| Draft::new("evt.fetch.x", json!({})).id(id);
+    let hub = f
+        .hub
+        .connect("fetch", Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    hub.publish(event("base")).await.unwrap();
+    let kept = OwnedDir::new("kit-index").unwrap();
+    f.hub
+        .while_stopped(|store| copy_all(store, kept.path()))
+        .await;
+    let old = hub.publish(event("old")).await.unwrap();
+    assert_eq!(hub.fetch("old").await.unwrap().unwrap().place, old.place);
+    let saved = hub.checkpoint_ids(f.hub.credential("fetch")).await.unwrap();
+    f.hub
+        .while_stopped(|store| {
+            std::fs::remove_dir_all(store).unwrap();
+            copy_all(kept.path(), store);
+        })
+        .await;
+    let new = hub.publish(event("new")).await.unwrap();
+    assert_eq!(new.place, old.place);
+    let resumed = f
+        .hub
+        .connect("fetch", Arc::new(f.clock.clone()))
+        .await
+        .unwrap()
+        .with_id_checkpoint(&saved);
+    for reader in [&hub, &resumed] {
+        assert_eq!(reader.fetch("new").await.unwrap().unwrap().place, new.place);
+        assert_eq!(reader.fetch("old").await.unwrap(), None);
     }
 }
 
