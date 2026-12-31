@@ -382,7 +382,7 @@ impl Receiver {
         }
         let listener = listener.into_std()?;
         // The address stays this adaptor's until it ends, also once it takes no webhook.
-        let _held = listener.try_clone()?;
+        let held = TcpListener::from_std(listener.try_clone()?)?;
         let listener = TcpListener::from_std(listener)?;
         let (close, closed) = oneshot::channel::<()>();
         let mut served = std::pin::pin!(serve(listener, ingress.clone(), closed));
@@ -392,13 +392,14 @@ impl Receiver {
         }
         // Forgejo does not send a webhook again, so those that have begun are answered. All
         // else goes on from the documents at the next start.
-        tracing::info!("stopping: no new webhook, and those that run are answered");
         let _ = close.send(());
+        tracing::info!("stopping: no new webhook, and those that run are answered");
         let (clock, drain_s) = (ingress.hub.clock(), ingress.standby.now().0.drain_s);
         let end = clock.now() + Duration::from_secs(drain_s.into());
         tokio::select! {
             biased;
             result = served => result?,
+            result = refuse(held) => result?,
             () = clock.until(end) => {
                 tracing::warn!("a webhook is not answered in {drain_s}s: it is cut");
             }
@@ -421,6 +422,12 @@ async fn serve(
     axum::serve(listener, router)
         .with_graceful_shutdown(async { drop(closed.await) })
         .await
+}
+
+/// Answer each new webhook at once, so that its sender does not wait for this one's end.
+async fn refuse(listener: TcpListener) -> std::io::Result<()> {
+    let router = Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE });
+    axum::serve(listener, router).await
 }
 
 /// What a stop left, and what came since.

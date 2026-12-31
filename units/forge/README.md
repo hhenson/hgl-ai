@@ -1481,16 +1481,18 @@ and comes again after `return_after_s`.
    If the first one still reads such a kind itself, the place that is saved first counts for
    both.
 2. Then `standby` is ok, and the first one can be stopped. At SIGTERM that one finishes its
-   message or request within `[kit] stop_for`, and takes webhooks meanwhile. Then it takes no
-   new one and answers those that have begun, within `drain_s`. It has the address until it
-   ends. Its workers are cut where they are: what they do is in documents, and the next one
-   goes on from there. Keep `stop_for` and `drain_s` together under `TimeoutStopSec`.
+   message or request within `[kit] stop_for`, and takes webhooks meanwhile. Then it answers
+   each new one with 503 at once, and has `drain_s` for those that have begun. It has the
+   address until it ends. Its workers are cut where they are: what they do is in documents,
+   and the next one goes on from there. Keep `stop_for` and `drain_s` together under
+   `TimeoutStopSec`.
 3. The standby binds the address, reads what came since, publishes `up` again with a new ID
    and takes the queue.
 
-A webhook that comes while the first one ends, or before the bind, is refused, and one that
-comes before the read is done waits. The scan of the open items then states what such a webhook
-told, but for an inline review comment and a comment on a closed item.
+A webhook that comes in that drain gets 503. One between the end of the first one and the
+bind finds no listener. One that comes before the read is done waits. The scan of the open
+items then states what such a webhook told, but for an inline review comment and a comment on a
+closed item.
 
 SIGTERM ends a standby at once. If the address cannot be bound for another reason than that
 it is in use, the adaptor ends with the error. If another program has it, the adaptor waits

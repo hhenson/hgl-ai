@@ -42,15 +42,15 @@ fn issue() -> Value {
 }
 
 /// SIGTERM, as a service manager sends it.
-fn term(child: &Child) {
-    let pid = child.id().unwrap().try_into().unwrap();
-    // SAFETY: the child is not waited for yet, so the ID is its own.
+fn term(pid: u32) {
+    let pid = pid.try_into().unwrap();
+    // SAFETY: the caller has yet to see the end of this child, so the ID is its own.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
 }
 
 /// The program ends without an error.
 async fn stop(mut child: Child) {
-    term(&child);
+    term(child.id().unwrap());
     let ended = child.wait().await.unwrap();
     assert!(ended.success(), "{ended:?}");
 }
@@ -71,10 +71,13 @@ async fn a_second_program_stands_by_and_takes_the_webhooks_once_the_first_one_en
     let (config, url) = host_file(&hub, dir.path(), &base, &["issue_comment"], json!([]));
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::new();
+    let comment = |id: u64| {
+        json!({"repository":{"full_name":"owner/demo"},"action":"created",
+            "issue":issue(),"comment":{"id":id,"body":"one"}})
+    };
     let told = async |id: u64| {
-        let told = json!({"repository":{"full_name":"owner/demo"},"action":"created",
-            "issue":issue(),"comment":{"id":id,"body":"one"}});
-        assert_eq!(post(&client, &url, "issue_comment", told, true).await, 204);
+        let status = post(&client, &url, "issue_comment", comment(id), true).await;
+        assert_eq!(status, 204);
     };
     let commented = async |id: u64, events: &mut Deliveries| {
         told(id).await;
@@ -97,22 +100,43 @@ async fn a_second_program_stands_by_and_takes_the_webhooks_once_the_first_one_en
     let mut second = adaptor(&config);
     up(&mut second, &mut events).await;
     beside(&mut first, commented(5, &mut events)).await;
-    // The first one is stopped while it answers a webhook. It still does, and only then the
-    // second one has the address.
+    // The first one is stopped while it answers a webhook. It still does, and refuses a new
+    // one at once. Only then the second one has the address.
     let mut log = BufReader::new(first.stderr.take().unwrap()).lines();
+    let pid = first.id().unwrap();
     let ending = async {
         asked.notified().await;
-        term(&first);
-        while let Some(line) = log.next_line().await.unwrap() {
+        term(pid);
+        loop {
+            let line = log.next_line().await.unwrap();
+            let line = line.expect("the program ended before it drained");
             if line.contains("those that run are answered") {
                 break;
             }
         }
+        // By a connection of its own, as from another sender.
+        let other = reqwest::Client::new();
+        let refused = post(&other, &url, "issue_comment", comment(7), true).await;
+        assert_eq!(refused, 503);
         answer.notify_one();
     };
-    tokio::join!(told(6), ending);
-    assert_eq!(next(&mut events, "comment").await.body["comment"], 6);
-    assert!(first.wait().await.unwrap().success());
+    let story = async {
+        tokio::join!(told(6), ending);
+        assert_eq!(next(&mut events, "comment").await.body["comment"], 6);
+    };
+    let mut story = Box::pin(story);
+    let ended = tokio::select! {
+        biased;
+        () = &mut story => first.wait().await,
+        // Its answer can still be on the way here. Without one the story fails.
+        ended = first.wait() => {
+            assert!(ended.as_ref().unwrap().success(), "{ended:?}");
+            story.as_mut().await;
+            ended
+        }
+    };
+    drop(story);
+    assert!(ended.unwrap().success());
     // It comes up again once it serves.
     up(&mut second, &mut events).await;
     beside(&mut second, commented(7, &mut events)).await;
