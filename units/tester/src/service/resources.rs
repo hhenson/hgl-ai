@@ -410,7 +410,10 @@ impl Following {
             self.line.send_if_modified(|line| line.resize(limits));
         }
         let before = &self.good;
-        if before["figures"] == figures && before["set"] == set {
+        if before["figures"] == figures
+            && before["set"] == set
+            && before["pool_bytes"] == json!(pool_bytes)
+        {
             return;
         }
         for (name, value) in figures.as_object().into_iter().flatten() {

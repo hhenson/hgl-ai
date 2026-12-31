@@ -1494,6 +1494,25 @@ impl Worker {
             r["kind"] != "release" || r["full"].is_null() || r["full"] == plan::full(r, &b),
             "build leaves out other steps than its event says"
         );
+        let ready = plan::placed_ready(r, &b);
+        let budget = async {
+            let required = self.lane.required_step_budget(h.as_ref(), r, &b).await;
+            self.wait_for_budget(
+                h.as_ref(),
+                r,
+                required,
+                !ready && !kept::handed(h.as_ref(), r).await?,
+            )
+            .await
+        };
+        let fits = tokio::select! {
+            biased;
+            () = cancelled(cancel) => bail!("ended"),
+            fits = budget => fits?,
+        };
+        if !fits {
+            return Ok(());
+        }
         if r["kind"] == "release" && r["purpose"] != "nightly" {
             let name = crate::admit::identity(r, &b)?;
             d = advance(h.as_ref(), id, self.claim(), |r| {

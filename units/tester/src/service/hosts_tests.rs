@@ -4,6 +4,7 @@ use super::*;
 use crate::{config::Peer, examples::Examples};
 use hgl_ai_kit::{State, testing::player::Player};
 
+mod budgets;
 mod gates;
 mod intents;
 mod kept;
@@ -46,12 +47,21 @@ impl Two {
         }
     }
     fn tester(&mut self, host: &str, here: Peer, peers: &[(&str, Peer)]) -> (Bus, Tester) {
+        self.tester_with_resources(host, here, peers, json!({}))
+    }
+    fn tester_with_resources(
+        &mut self,
+        host: &str,
+        here: Peer,
+        peers: &[(&str, Peer)],
+        resources: Value,
+    ) -> (Bus, Tester) {
         let dir = tempfile::tempdir().unwrap();
         let peers: serde_json::Map<_, _> = peers
             .iter()
             .map(|(host, p)| ((*host).into(), json!({"platform":p.platform,"arch":p.arch})))
             .collect();
-        let cfg = json!({"host":host,"root":dir.path(),"peers":peers});
+        let cfg = json!({"host":host,"root":dir.path(),"peers":peers,"resources":resources});
         let mut lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
         lane.here = here;
         self._dirs.push(dir);

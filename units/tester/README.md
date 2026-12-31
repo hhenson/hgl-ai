@@ -837,13 +837,17 @@ On Linux and macOS, eligible `parallel_safe` steps in different Cargo groups
 can run together when their reservations fit. Dependencies and steps that require
 serial execution still govern when a step can start.
 
-- Before its first measured run a step reserves its recipe's `memcap_gb`, and without
-  one `step_unmeasured_gib`. If the recipe has `memory_per_job_mib`, that times the
-  jobs is reserved instead (Linux).
+- Before its first measured run a step reserves its recipe's `memcap_gb`, or
+  `step_unmeasured_gib` capped at the pool size when the recipe omits the limit.
+  If the recipe has `memory_per_job_mib`, that times the jobs is reserved instead (Linux).
 - A peak counts with the jobs that its run had. With `memory_per_job_mib` each job more
   than those adds that much (hgl-ai#4461), and the step waits for that reservation.
-- The limit that ends a step stays `memcap_gb` (32 GiB without it). A step that uses
-  more than it reserved goes on, and its new peak counts from the next run.
+- The enforced limit defaults to 32 GiB or the pool size, whichever is smaller.
+  A step that uses more than it reserved goes on up to its limit, and its new
+  peak counts from the next run.
+- Placement skips hosts whose pool is smaller than an explicit `memcap_gb` of a
+  selected step. A run waits in the queue when every eligible host is too small.
+  A retry after a host budget refusal goes to another eligible host.
 - The peaks come from the hub's records of the runs, read at the start, and then from
   each step that ends. So a restart or a closed task loses none.
 

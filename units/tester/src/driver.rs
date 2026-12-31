@@ -112,6 +112,8 @@ impl std::fmt::Debug for FailureSource {
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    /// Processor of the candidate host when planning placement.
+    pub arch: Option<String>,
     /// A finding runs each selected step once. Map internal step names
     /// to requested binaries or to identifiers in an opted-in runner.
     pub(crate) program_ids: Option<BTreeMap<String, Vec<String>>>,
@@ -219,15 +221,16 @@ pub struct Driven {
     pub unreachable: bool,
 }
 /// Why no run on this host has the step.
-fn elsewhere(step: &Step, platform: Platform) -> Option<&'static str> {
+fn elsewhere(step: &Step, platform: Platform, opts: &Options) -> Option<&'static str> {
     if !step.applies(platform) {
         return Some("does not run on this platform");
     }
-    (!step.on_arch(Some(std::env::consts::ARCH))).then_some("does not run on this processor")
+    (!step.on_arch(Some(opts.arch.as_deref().unwrap_or(std::env::consts::ARCH))))
+        .then_some("does not run on this processor")
 }
 /// Why the run's scope leaves out a step, whoever named it.
 fn scope_exclusion(step: &Step, platform: Platform, opts: &Options) -> Option<&'static str> {
-    if let Some(why) = elsewhere(step, platform) {
+    if let Some(why) = elsewhere(step, platform, opts) {
         return Some(why);
     }
     let selected = match (opts.release, &opts.trigger) {
@@ -287,7 +290,7 @@ pub(crate) fn plan<'a>(
         None => None,
         Some(rows) => {
             let mut here = steps.clone();
-            here.retain(|step| elsewhere(step, platform).is_none());
+            here.retain(|step| elsewhere(step, platform, opts).is_none());
             Some(selection::by_step(
                 rows,
                 &here,
@@ -304,7 +307,7 @@ pub(crate) fn plan<'a>(
             && opts.ready
             && opts.only.is_none()
             && opts.trigger != Trigger::Nightly
-            && elsewhere(step, platform).is_none()
+            && elsewhere(step, platform, opts).is_none()
             && step.waits_for_train()
     };
     let left_out = |step: &Step| match row(step) {

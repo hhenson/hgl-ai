@@ -137,6 +137,16 @@ impl Worker {
         } else if !claims {
             return Ok(());
         }
+        let order = if !placed && h.host().is_some() {
+            let required = self.lane.required_step_budget(h, &r, b).await;
+            let order = self.run_order(h, &r, required, None).await;
+            if !order.is_empty() && !order.contains(&self.lane.cfg.host) {
+                return Ok(());
+            }
+            order
+        } else {
+            Vec::new()
+        };
         // `unskip` gives the event once, so a lost answer is no refusal.
         retry_unreachable(h, &candidate, || self.note_gate(h, &r)).await?;
         // An event that is published again has a later time. Its run keeps the first.
@@ -145,7 +155,7 @@ impl Worker {
         r["id"] = id.clone().into();
         if !placed
             && h.host().is_some()
-            && let Some(saved) = self.existing_or_peer_claim(h, &key(&id), b).await?
+            && let Some(saved) = self.claim_in_order(h, &key(&id), &order).await?
             && !self.owns(&saved.value)
         {
             Self::check_replay(&saved.value, &r)?;

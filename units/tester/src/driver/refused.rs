@@ -40,7 +40,7 @@ pub(crate) fn check_names(
     for name in names {
         match steps.get(name).copied() {
             None => unknown.push(name.as_str()),
-            Some(step) if elsewhere(step, platform).is_some() => {
+            Some(step) if elsewhere(step, platform, opts).is_some() => {
                 let places = places(step, platform);
                 elsewhere_only.entry(places).or_default().push(name);
             }
@@ -65,7 +65,7 @@ pub(crate) fn check_names(
     }
     let mut here = Groups::new();
     for step in &recipe.steps {
-        if elsewhere(step, platform).is_none() {
+        if elsewhere(step, platform, opts).is_none() {
             here.entry(triggers(step)).or_default().push(&step.name);
         }
     }

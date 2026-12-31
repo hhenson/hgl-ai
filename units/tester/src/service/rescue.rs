@@ -11,6 +11,19 @@ pub(super) fn claim(r: &Value) -> (&str, usize) {
     )
 }
 
+pub(super) fn append_claim(row: &mut Value, previous: Value) -> Result<()> {
+    let claims = row
+        .as_object_mut()
+        .context("invalid claim")?
+        .entry("claims")
+        .or_insert_with(|| json!([]));
+    claims
+        .as_array_mut()
+        .context("invalid claim history")?
+        .push(previous);
+    Ok(())
+}
+
 fn open(name: &str, row: &Value) -> bool {
     if name.starts_with(nightly::PLANS) {
         nightly::open(row)
@@ -300,13 +313,7 @@ impl Worker {
                 "state":d.value[state]
             });
             let mut next = d.value;
-            let history = next
-                .as_object_mut()
-                .context("invalid claim")?
-                .entry("claims")
-                .or_insert_with(|| json!([]));
-            let claims = history.as_array_mut().context("invalid claim history")?;
-            claims.push(previous);
+            append_claim(&mut next, previous)?;
             next["host"] = self.lane.cfg.host.clone().into();
             if night {
                 nightly::compact(h, &mut next).await?;

@@ -1355,6 +1355,14 @@ pub struct Permit {
 }
 
 impl Permit {
+    pub(super) fn step_limit(&self, step: &Step) -> u64 {
+        if step.memcap_gb.is_none() {
+            step.memcap_bytes().min(self.pool)
+        } else {
+            self.session_limit(step.memcap_bytes())
+        }
+    }
+
     pub(super) fn session_limit(&self, cap: u64) -> u64 {
         if self.host.reserves_limit() {
             cap.min(self.pool)
@@ -1969,6 +1977,19 @@ mod tests {
         assert!(next().is_none());
         at(120 + 2 * REACH_WATCH.as_secs());
         assert!(b.admit(0, "other", &small, 1).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_implicit_cap_is_reserved_and_enforced_up_to_each_hosts_budget() {
+        let mut work = step("");
+        work.memcap_gb = None;
+        for (budget, limit) in [(24, 24), (48, 32)] {
+            let host = Host::new(budget << 30, 8, false);
+            let client = host.build().client(|| {});
+            let grant = client.admit(0, "demo", &work, 1).unwrap().unwrap();
+            assert_eq!(grant.reserved, limit << 30);
+            assert_eq!(grant.step_limit(&work), limit << 30);
+        }
     }
 
     /// The figures are read again at each request, also at the one that ends a watch.

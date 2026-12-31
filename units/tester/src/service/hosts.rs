@@ -56,34 +56,55 @@ impl Worker {
     }
 
     pub(super) async fn place(&self, h: &dyn Hub, v: &Value) -> Result<Option<String>> {
-        Ok(self.ranked(h, v).await.into_iter().next())
+        Ok(self.ranked(h, v, 0, None, false).await.into_iter().next())
     }
 
     /// Include the local tester in the same comparison as eligible peers.
-    async fn ranked(&self, h: &dyn Hub, v: &Value) -> Vec<String> {
+    async fn ranked(
+        &self,
+        h: &dyn Hub,
+        v: &Value,
+        required: u64,
+        excluded: Option<&str>,
+        known_budget: bool,
+    ) -> Vec<String> {
         let mut able = self.peers(h);
         able.insert(self.lane.cfg.host.clone(), self.lane.here.clone());
-        able.retain(|_, p| p.runs(v));
-        if able.len() <= 1 {
+        able.retain(|host, p| p.runs(v) && Some(host.as_str()) != excluded);
+        if able.len() <= 1 && required == 0 {
             return able.into_keys().collect();
         }
         let mut saved = None;
         let mut choices = Vec::new();
         for host in able.into_keys() {
             let here = host == self.lane.cfg.host;
+            let row = if here {
+                None
+            } else {
+                let name = format!("{}{host}", resources::IN_FORCE);
+                h.doc_get(&name).await.ok().flatten().map(|doc| doc.value)
+            };
+            if required != 0 {
+                let report = row.as_ref().and_then(|r| r["in_force"].get("pool_bytes"));
+                let fits = if here {
+                    self.lane
+                        .step_budget()
+                        .is_none_or(|bytes| bytes >= required)
+                } else {
+                    report.map_or(!known_budget, |b| {
+                        b.as_u64().is_none_or(|bytes| bytes >= required)
+                    })
+                };
+                if !fits {
+                    continue;
+                }
+            }
             let live = here || self.seen(h, &host).await;
             let (slots, used) = if here {
                 let line = self.line.borrow();
                 (line.limit(), line.counts().0 as u64)
             } else {
-                let name = format!("{}{host}", resources::IN_FORCE);
-                let row = h
-                    .doc_get(&name)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|doc| doc.value)
-                    .unwrap_or_default();
+                let row = row.unwrap_or_default();
                 let slots = row["in_force"]["figures"]["slots"].as_u64().unwrap_or(1);
                 let used = match row["used"].as_u64() {
                     Some(used) => used,
@@ -112,6 +133,22 @@ impl Worker {
             .collect()
     }
 
+    /// If every compatible host is too small, keep a queued owner to report
+    /// the wait and reconsider placement when budgets change.
+    pub(super) async fn run_order(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        required: u64,
+        excluded: Option<&str>,
+    ) -> Vec<String> {
+        let order = self.ranked(h, r, required, excluded, false).await;
+        if order.is_empty() && (required != 0 || excluded.is_some()) {
+            return self.ranked(h, r, 0, None, false).await;
+        }
+        order
+    }
+
     /// Each better-placed tester gets one interval to claim the work itself.
     /// A saved claim ends every wait, even if the owner is still selecting builds.
     pub(super) async fn existing_or_peer_claim(
@@ -120,10 +157,19 @@ impl Worker {
         name: &str,
         platform: &Value,
     ) -> Result<Option<Doc>> {
+        let order = self.ranked(h, platform, 0, None, false).await;
+        self.claim_in_order(h, name, &order).await
+    }
+
+    pub(super) async fn claim_in_order(
+        &self,
+        h: &dyn Hub,
+        name: &str,
+        order: &[String],
+    ) -> Result<Option<Doc>> {
         if let Some(saved) = h.doc_get(name).await? {
             return Ok(Some(saved));
         }
-        let order = self.ranked(h, platform).await;
         let rank = order
             .iter()
             .position(|host| host == &self.lane.cfg.host)
@@ -169,18 +215,44 @@ impl Worker {
                     return Ok(None);
                 }
                 let build = self.lane.build(h, field(&m.body, "build")?).await?;
-                self.place(h, &build).await
+                let required = match plan::request_on_build(h, &self.lane.cfg.host, m, &build) {
+                    Ok(r) => self.lane.required_step_budget(h, &r, &build).await,
+                    Err(_) => 0,
+                };
+                Ok(self
+                    .run_order(h, &build, required, None)
+                    .await
+                    .into_iter()
+                    .next())
             }
             "req.tester.again" => {
                 let old = get(h, id).await?.value;
                 if let Some(build) = self.repeat_build(h, &old).await? {
                     return Ok(installed(&build));
                 }
-                match installed(&old) {
-                    Some(host) if self.runs_on(h, &host, &old) => Ok(Some(host)),
-                    // No tester could run it then, or its tester is gone.
-                    _ => self.place(h, &old).await,
+                let excluded = budget_refusal(&old).then(|| old["host"].as_str()).flatten();
+                let required = match old["build"].as_str() {
+                    Some(id) => match self.lane.build(h, id).await {
+                        Ok(build) => self.lane.required_step_budget(h, &old, &build).await,
+                        Err(_) => 0,
+                    },
+                    None => 0,
+                };
+                if required == 0
+                    && excluded.is_none()
+                    && let Some(host) = installed(&old)
+                    && self.runs_on(h, &host, &old)
+                {
+                    return Ok(Some(host));
                 }
+                let order = self.run_order(h, &old, required, excluded).await;
+                if let Some(host) = installed(&old)
+                    && excluded.is_none()
+                    && order.contains(&host)
+                {
+                    return Ok(Some(host));
+                }
+                Ok(order.into_iter().next())
             }
             "req.tester.log" => {
                 let run = get(h, id).await?.value;
@@ -195,6 +267,96 @@ impl Worker {
             return self.lane.here.runs(v);
         }
         self.peers(h).get(host).is_some_and(|p| p.runs(v))
+    }
+
+    /// Wait in the queued state until this host can start the run or a peer
+    /// with enough memory can take its claim.
+    pub(super) async fn wait_for_budget(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        required: u64,
+        movable: bool,
+    ) -> Result<bool> {
+        let id = field(r, "id")?;
+        let excluded = if movable && let Some(old) = r["retry_of"].as_str() {
+            h.doc_get(&key(old))
+                .await?
+                .filter(|doc| budget_refusal(&doc.value))
+                .and_then(|doc| doc.value["host"].as_str().map(str::to_owned))
+        } else {
+            None
+        };
+        let here = self.lane.cfg.host.as_str();
+        let fits = || {
+            excluded.as_deref() != Some(here)
+                && self
+                    .lane
+                    .step_budget()
+                    .is_none_or(|bytes| bytes >= required)
+        };
+        let mut local = self.lane.step_figure_changes();
+        if fits() {
+            return Ok(true);
+        }
+        let why = format!("waiting for a tester with a step budget of {required} bytes");
+        amend(h, id, |row| {
+            ensure!(
+                self.current(row) && row["status"] == "queued" && row["closed"] != true,
+                "ended"
+            );
+            if row["reason"] == why {
+                return Ok(false);
+            }
+            line::clear(row);
+            row["reason"] = why.clone().into();
+            Ok(true)
+        })
+        .await?;
+        let mut peers = if movable && !self.peers(h).is_empty() {
+            Some(h.doc_watch_all(resources::IN_FORCE).await?)
+        } else {
+            None
+        };
+        loop {
+            if fits() {
+                return Ok(true);
+            }
+            if peers.is_some()
+                && let Some(host) = self
+                    .ranked(h, r, required, excluded.as_deref(), true)
+                    .await
+                    .into_iter()
+                    .next()
+            {
+                if host == here {
+                    return Ok(true);
+                }
+                let mut doc = get(h, id).await?;
+                let row = &mut doc.value;
+                if !self.current(row) || row["status"] != "queued" || row["closed"] == true {
+                    return Ok(false);
+                }
+                let previous = json!({
+                    "host":here,"revision":doc.revision,"until":utc_stamp(h.clock().now()),
+                    "state":"queued"
+                });
+                rescue::append_claim(row, previous)?;
+                row["host"] = host.into();
+                line::clear(row);
+                match h.doc_update(&doc.name, doc.value, doc.revision).await {
+                    Ok(_) => return Ok(false),
+                    Err(HubError::Conflict { .. }) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            tokio::select! {
+                changed = local.changed() => changed?,
+                item = async { peers.as_mut().unwrap().next().await }, if peers.is_some() => {
+                    item.context("tester resources watch ended")??;
+                }
+            }
+        }
     }
 
     /// A request can name a host that cannot run it, or the settings can
@@ -213,4 +375,20 @@ impl Worker {
         );
         Ok(())
     }
+}
+
+/// Older testers recorded a budget refusal in the step or run reason.
+fn budget_refusal(r: &Value) -> bool {
+    let budget = |reason: &Value| {
+        reason
+            .as_str()
+            .is_some_and(|s| s.contains("bytes, host step budget is "))
+    };
+    r["status"] == "not-run"
+        && (budget(&r["reason"])
+            || r["steps"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|step| budget(&step["reason"])))
 }

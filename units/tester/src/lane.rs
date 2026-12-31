@@ -605,7 +605,7 @@ fn check_listed(r: &Value, b: &Value, names: &[String], path: &Path, any_case: b
     Ok(driver::check_names(&recipe, platform, &opts)?)
 }
 
-fn trigger(r: &Value) -> Result<driver::Trigger> {
+pub(crate) fn trigger(r: &Value) -> Result<driver::Trigger> {
     let asked = r.get("worktree_trigger").cloned();
     Ok(asked
         .map(serde_json::from_value)
@@ -955,6 +955,12 @@ impl Lane {
         let pool = self.admission.as_ref().map(|_| now.rules.total);
         (report, pool)
     }
+    pub(crate) fn step_budget(&self) -> Option<u64> {
+        self.admission
+            .as_ref()
+            .map(|_| self.in_force_now().rules.total)
+    }
+
     /// Whether all steps are below one slice, whose weight [`Lane::weigh`] sets.
     #[cfg(unix)]
     pub(crate) fn has_slice(&self) -> bool {
@@ -1111,6 +1117,47 @@ impl Lane {
     pub async fn recipe(&self, h: &dyn Hub, b: &Value) -> Result<Recipe> {
         Ok(self.read_recipe(h, b).await?.0)
     }
+    /// Explicit memory needed by the steps selected for this run.
+    pub(crate) async fn required_step_budget(&self, h: &dyn Hub, r: &Value, b: &Value) -> u64 {
+        // A missing recipe or invalid selection is diagnosed by preparation.
+        if !b["steps"].as_array().into_iter().flatten().any(|row| {
+            row["status"] == "pass"
+                && row["artifacts"]
+                    .as_array()
+                    .is_some_and(|paths| paths.iter().any(|p| p == TESTS))
+        }) {
+            return 0;
+        }
+        async {
+            let recipe = self.recipe(h, b).await?;
+            let platform = field(b, "platform")?.parse()?;
+            let opts = driver::Options {
+                arch: b["arch"].as_str().map(str::to_owned),
+                release: r["kind"] == "release",
+                ready: r["purpose"] == "ready",
+                train: r["purpose"] == "gate",
+                only: crate::plan::selectors(r)?,
+                plan: crate::plan::test_plan(r, b)
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?,
+                trigger: trigger(r)?,
+                ..Default::default()
+            };
+            Ok::<_, anyhow::Error>(
+                driver::plan(&recipe, platform, &opts)?
+                    .rows
+                    .into_iter()
+                    .filter(|(step, row)| step.memcap_gb.is_some() && !row.is_skipped())
+                    .map(|(step, _)| step.memcap_bytes())
+                    .max()
+                    .unwrap_or(0),
+            )
+        }
+        .await
+        .unwrap_or(0)
+    }
+
     /// The `recipe_rev` that a run of the build `b` will have.
     pub(crate) async fn recipe_rev(&self, h: &dyn Hub, b: &Value) -> Result<u64> {
         Ok(self.read_recipe(h, b).await?.1)

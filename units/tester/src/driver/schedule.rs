@@ -336,7 +336,7 @@ impl<'a> Schedule<'a> {
             st.jobs = Some(permit.jobs);
             st.reserved_bytes = Some(permit.reserved);
             st.cmake_jobs = (cmake < permit.jobs).then_some(cmake);
-            spec.mem_bytes = permit.session_limit(spec.mem_bytes);
+            spec.mem_bytes = permit.step_limit(slot.step);
             spec.track_profile = permit.track_profile;
             spec.slice = Some(permit.registration());
         } else {
