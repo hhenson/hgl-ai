@@ -309,6 +309,21 @@ impl Fixture {
         )
     }
 
+    /// Stage these tables of settings, with no program.
+    fn stage_tables(&self, tables: &str) -> Output {
+        let text = format!(
+            "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n{tables}",
+            self.user,
+            identity("uname", "-n")
+        );
+        run(&self.home, &["install", "stage"], &text)
+    }
+
+    /// The host file as it is.
+    fn host_tables(&self) -> toml::Table {
+        toml::from_str(&fs::read_to_string(&self.file).unwrap()).unwrap()
+    }
+
     fn adaptor(&self, runtime: &str) {
         let json = if runtime == "agy" {
             include_str!(
@@ -637,14 +652,7 @@ fn the_adaptor_limit_is_staged_alone_and_a_bad_one_keeps_the_last() {
         row.unwrap()["detail"].as_str().unwrap().to_owned()
     };
     let shown = || row("adaptor limit");
-    let stage = |limits: &str| {
-        let text = format!(
-            "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n{limits}",
-            f.user,
-            identity("uname", "-n")
-        );
-        run(&f.home, &["install", "stage"], &text)
-    };
+    let stage = |limits: &str| f.stage_tables(limits);
     assert_eq!(shown(), "300 s (limits.adaptor_seconds)");
     ok(&stage("[limits]\nadaptor_seconds=600\n"));
     assert_eq!(shown(), "600 s (limits.adaptor_seconds)");
@@ -718,14 +726,7 @@ fn the_adaptor_limit_is_staged_alone_and_a_bad_one_keeps_the_last() {
 fn a_stage_of_the_limits_alone_changes_the_hubs_store_in_the_host_file() {
     let f = Fixture::new();
     f.adaptor("codex");
-    let stage = |limits: &str| {
-        let text = format!(
-            "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n[limits]\n{limits}",
-            f.user,
-            identity("uname", "-n")
-        );
-        run(&f.home, &["install", "stage"], &text)
-    };
+    let stage = |limits: &str| f.stage_tables(&format!("[limits]\n{limits}"));
     let store = || {
         let own: toml::Table = toml::from_str(&fs::read_to_string(&f.file).unwrap()).unwrap();
         own.get("hub_store").map(|t| {
@@ -753,18 +754,8 @@ fn a_stage_of_the_limits_alone_changes_the_hubs_store_in_the_host_file() {
 fn a_stage_writes_the_volumes_and_every_later_one_keeps_them() {
     let f = Fixture::new();
     f.adaptor("codex");
-    let stage = |tables: &str| {
-        let text = format!(
-            "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n{tables}",
-            f.user,
-            identity("uname", "-n")
-        );
-        run(&f.home, &["install", "stage"], &text)
-    };
-    let load = || {
-        let own: toml::Table = toml::from_str(&fs::read_to_string(&f.file).unwrap()).unwrap();
-        own.get("load").cloned()
-    };
+    let stage = |tables: &str| f.stage_tables(tables);
+    let load = || f.host_tables().get("load").cloned();
     assert_eq!(load(), None);
     let given = "[load]\nvolumes = [{ name = 'system', path = '/' }, \
                  { name = 'builds', path = '~/builds' }]\n";
@@ -825,18 +816,8 @@ fn a_stage_writes_the_volumes_and_every_later_one_keeps_them() {
 fn a_stage_sets_the_bridges_figures_and_every_later_one_keeps_them() {
     let f = Fixture::new();
     f.adaptor("codex");
-    let stage = |tables: &str| {
-        let text = format!(
-            "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n{tables}",
-            f.user,
-            identity("uname", "-n")
-        );
-        run(&f.home, &["install", "stage"], &text)
-    };
-    let bridge = || {
-        let own: toml::Table = toml::from_str(&fs::read_to_string(&f.file).unwrap()).unwrap();
-        own["bridge"].as_table().unwrap().clone()
-    };
+    let stage = |tables: &str| f.stage_tables(tables);
+    let bridge = || f.host_tables()["bridge"].as_table().unwrap().clone();
     let first = bridge();
     assert!(!first.contains_key("tuning"));
     let wanted = |tuning: &str| {

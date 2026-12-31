@@ -252,6 +252,8 @@ mod tests {
         assert!(why.contains("more than 8 volumes"), "{why}");
         configure(&(set(8) + &list(8)), &host).unwrap();
         configure("[bridge.tuning]\nquiet_beats = 3\n", &host).unwrap();
+        // The bridge takes a table without the list for no volumes.
+        configure(&set(1), "[load]\n").unwrap();
         // Without the tables nothing changes.
         let none = configure("", &host).unwrap();
         assert!(none.load.is_none() && none.tuning.is_none());

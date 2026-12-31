@@ -117,8 +117,8 @@ the command line.
    the list in force. A stage without the table keeps the list, `volumes = []`
    empties it, and a refused one leaves the last.
 
-   `[bridge.tuning]` sets figures of this host's bridge, on the hub's host and in a
-   seat home (#7210):
+   `[bridge.tuning]` sets figures of this host's bridge, on the hub's host, in a
+   seat home and on one person's own Mac (#7210):
 
    ```toml
    [bridge.tuning]
@@ -134,7 +134,9 @@ the command line.
    same stage gives a shorter list.
    Do not edit the host file by hand: each later stage refuses it as `unexplained host
    file drift`. A bridge from before a figure does not start with it, so stage the newer
-   bridge first, and before going back to an older one see that it knows each figure set.
+   bridge first. **A figure once set cannot be taken out again:** its default is written
+   too, and a stage that leaves it out keeps it. So this host cannot go back to a bridge
+   that does not know it. Before you set a new figure, be sure that you need no such bridge.
 4. The base is `.local/share/hgl-v3` under the Linux service home, or the
    Mac seat home. Service managers call `bin/<role>` with zero arguments.
    The Linux bridge uses `bin/bridge` for `bridge.<host>` and the bootstrap
@@ -633,7 +635,7 @@ session. No Mac has run this yet: its tests play launchd, the account records an
 | Command, each with `--single-user` | Does |
 | --- | --- |
 | `install prepare` | Makes the private directories. What is there stays |
-| `install stage < FILE` | As step 3, for `bridge.<host>`, `builder.<host>`, `tester.<host>`, roles, seat adaptors and commands. Put `credentials/<role>.<host>.cred` there first, 0600. For `scheduler` see "One scheduler for the fleet". The workers also need `toolchain`, `[tree]`, `[contracts]` and their tools, as in "The build home of a Mac". `[landing]`, `[manifests]`, the workers' forge login, shared places and every other service are refused |
+| `install stage < FILE` | As step 3, for `bridge.<host>`, `builder.<host>`, `tester.<host>`, roles, seat adaptors and commands. Put `credentials/<role>.<host>.cred` there first, 0600. For `scheduler` see "One scheduler for the fleet". `[load]` and `[bridge.tuning]` are taken as there. The workers also need `toolchain`, `[tree]`, `[contracts]` and their tools, as in "The build home of a Mac". `[landing]`, `[manifests]`, the workers' forge login, shared places and every other service are refused |
 | `install login ACCOUNT --runtime RUNTIME [--pasted] [--reauth]` | Signs an account in. A runtime whose CLI has no login directory of its own on macOS (Claude, AGY) is refused: it could replace your own sign-in |
 | `install login ACCOUNT --remove` | Takes the registration away, see step 5. The CLI keeps its own sign-in |
 | `install apply [--bridge-exit-seconds N]` | Writes and loads a LaunchAgent for each staged service, now and for each login. One that runs with the same definition is left alone, one that ended is started again, and one that was disabled is enabled. `N` is how long the bridge may end its running turns before launchd kills it: 86400, or what an earlier run set |

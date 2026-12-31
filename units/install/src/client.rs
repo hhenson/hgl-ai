@@ -663,7 +663,8 @@ impl Stage {
         let load = self.load.as_ref().map(|l| l.table(set)).transpose()?;
         if load.is_none()
             && self.bridge.as_ref().is_some_and(|b| b.sets_volumes())
-            && let Some(now) = tables.get("load")
+            // The bridge takes a table without the list for no volumes.
+            && let Some(now) = tables.get("load").filter(|l| l.get("volumes").is_some())
         {
             let now: load::Load = now
                 .clone()
