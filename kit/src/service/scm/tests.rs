@@ -5,6 +5,30 @@ use futures::FutureExt;
 use std::sync::Mutex;
 
 #[test]
+fn a_worker_failure_reports_its_chain_once_before_stopped() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let status = tx.clone();
+    let (mut host, _) = Host::start(
+        Box::new(move |s| {
+            if s.dwCurrentState == SERVICE_STOPPED {
+                status.send("stopped".to_owned()).unwrap();
+            }
+            Ok(())
+        }),
+        None,
+    )
+    .unwrap();
+    let failure = anyhow::anyhow!("missing field").context("loading settings");
+    let success = worker_success(Err(failure), |line| tx.send(line.to_owned()).unwrap());
+    assert!(!success);
+    host.finish(success).unwrap();
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        ["loading settings: missing field", "stopped"]
+    );
+}
+
+#[test]
 fn healthy_standby_reports_running_then_drains_exactly_once() {
     let (tx, rx) = std::sync::mpsc::channel();
     let (host, stop) = Host::start(

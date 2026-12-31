@@ -81,7 +81,8 @@ unsafe extern "system" fn main(argc: u32, argv: *mut *mut u16) {
     if HOST.set(host.clone()).is_err() {
         std::process::exit(1);
     }
-    let success = RUN.get().expect("dispatcher registered")(stop).is_ok();
+    let result = RUN.get().expect("dispatcher registered")(stop);
+    let success = worker_success(result, |_| {});
     if host
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

@@ -2846,6 +2846,10 @@ mod tests {
             async fn request(&self, _: &Ctx, msg: &Message) -> Reply {
                 Reply::value(msg.env.id.clone().into())
             }
+
+            fn late_request(&self, _: &Message) -> Option<Reply> {
+                Some(Reply::value("late hook".into()))
+            }
         }
 
         let (hub, clock) = MemoryHub::scripted();
@@ -2900,6 +2904,11 @@ mod tests {
             clock.advance(chrono::Duration::milliseconds(100));
         }
         assert!(clock.now() < deadline);
+        let (expired, subject) =
+            inject_request(&hub, &clock, "req.worker.artifact", "expired", clock.now());
+        hub.until(|m| !m.events(&expired).is_empty()).await;
+        assert_eq!(hub.events(&expired), [Ev::Ack]);
+        assert_eq!(hub.take_reply(&subject).unwrap().body["value"], "late hook");
         if let Some(gate) = returning {
             assert!(hub.events(&extra).is_empty());
             gate.open();

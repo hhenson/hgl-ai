@@ -40,6 +40,10 @@ impl Stop {
 
 type Report = Box<dyn Fn(&SERVICE_STATUS) -> io::Result<()> + Send>;
 
+fn worker_success(result: anyhow::Result<()>, _record: impl FnOnce(&str)) -> bool {
+    result.is_ok()
+}
+
 pub(super) struct Host {
     status: SERVICE_STATUS,
     report: Report,

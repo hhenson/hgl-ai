@@ -1154,6 +1154,84 @@ async fn a_skip_is_not_done_while_its_delivery_is_terminated() {
     assert_eq!(held.value["hold"], "termed");
 }
 
+#[tokio::test]
+async fn skip_of_an_interrupted_retry_outlives_the_source_event() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let (id, place) = player.give(&say_example("jam"), false).unwrap();
+    let hub = player.connect("sample");
+    let message = player
+        .hub
+        .stored()
+        .into_iter()
+        .find(|s| s.place == place)
+        .unwrap();
+    let held = json!({ "message": message.decode().unwrap().to_json(),
+        "place": place, "why": "jammed", "hold": "trying", "consumer": "sample" });
+    let name = format!("doc.sample.stuck.{id}");
+    hub.doc_create(&name, held.clone()).await.unwrap();
+    player.hub.remove(&place);
+    let (mut running, _host) = started(&player, Sample::default()).await;
+    let request = override_request("s1", "20261218T010000Z", skip_of(&id));
+    let skip = player.hub.inject("req.sample.override", request);
+    let first = running
+        .wait(|s| !s.deferred.is_empty() || !s.answered.is_empty())
+        .await;
+    if first.answered.is_empty() {
+        player
+            .hub
+            .until(|h| h.events(&skip).iter().any(|e| matches!(e, Ev::Nak(_))))
+            .await;
+        player.clock.advance(chrono::Duration::hours(2));
+        running
+            .wait(|s| s.deferred.len() > first.deferred.len() || !s.answered.is_empty())
+            .await;
+    }
+    let reply = reply_of(&player.reply("s1").expect("skip must finish").body);
+    assert_eq!(reply.state, State::Refused);
+    assert!(reply.reason.unwrap().contains("retry"));
+    assert_eq!(records(&player)[0]["outcome"], "refused");
+    assert_eq!(
+        hub.doc_get(&name).await.unwrap().unwrap().value["message"],
+        held["message"]
+    );
+}
+
+#[tokio::test]
+async fn a_settled_retry_keeps_only_the_whole_past_revision() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let (id, place) = player.give(&say_example("slow"), false).unwrap();
+    let hub = player.connect("sample");
+    let message = player
+        .hub
+        .stored()
+        .into_iter()
+        .find(|s| s.place == place)
+        .unwrap();
+    let held = json!({ "message": message.decode().unwrap().to_json(),
+        "place": place, "why": "jammed", "hold": "stuck", "consumer": "sample" });
+    let name = format!("doc.sample.stuck.{id}");
+    let stuck = hub.doc_create(&name, held.clone()).await.unwrap();
+    let gate = player.hub.gate("get:doc.sample.slow");
+    let mut running = slow(&player, Slow::default()).await;
+    gate.reached().await;
+    let trying = hub.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(trying.value["hold"], "trying");
+    gate.open();
+    running
+        .wait(|s| s.handled.iter().any(|(p, _, _)| *p == place))
+        .await;
+    assert!(player.hub.events(&place).contains(&Ev::Ack));
+    let past = hub.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(past.value["hold"], "past");
+    assert_eq!(past.value["message"], held["message"]);
+    for old in [stuck, trying.revision] {
+        assert!(
+            hub.doc_get_at(&name, old).await.unwrap().is_none(),
+            "{old:?}"
+        );
+    }
+}
+
 /// A try of a stuck message whose stuck document another instance took meanwhile, given
 /// again, does not acknowledge it: the delivery comes again, and is acknowledged once
 /// the document says it is past.
@@ -2482,6 +2560,40 @@ async fn an_override_over_a_bound_is_refused_with_a_record_that_fits() {
         let claim = player.hub.writes().remove(0);
         assert!(claim.value["body"] == body, "{field}");
     }
+}
+
+#[tokio::test]
+async fn a_long_stuck_reason_leaves_room_for_the_whole_event_and_skip() {
+    struct Wordy;
+    #[async_trait::async_trait]
+    impl Unit for Wordy {
+        async fn handle(&self, _: &Ctx, _: &Message) -> Handled {
+            Handled::Stuck("x".repeat(80_000))
+        }
+    }
+    let mut player = Player::new(&contracts()).unwrap();
+    let hub = player.connect("sample");
+    let mut running = Service::new("sample", "v1", hub.clone())
+        .boot(chrono::DateTime::UNIX_EPOCH, None)
+        .consume(&["evt.feed.say"])
+        .start(Wordy)
+        .await
+        .unwrap();
+    let text = "t".repeat(1_040_000);
+    let id = say(&mut player, &text);
+    let status = running.wait(|s| s.stuck.is_some()).await;
+    all_fits(&mut player);
+    let name = format!("doc.sample.stuck.{id}");
+    let held = hub.doc_get(&name).await.unwrap().unwrap();
+    assert!(held.value["message"]["body"]["text"] == text);
+    let why = "x".repeat(4096);
+    assert!(held.value["why"] == why);
+    assert!(status.stuck == Some((id.clone(), why)));
+    assert_eq!(
+        override_reply(&player, &mut running, "s1", skip_of(&id)).await,
+        Reply::done()
+    );
+    all_fits(&mut player);
 }
 
 /// A message that the unit refuses at any length stays aside, and its `unskip` is answered.
