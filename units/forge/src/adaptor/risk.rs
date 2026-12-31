@@ -36,6 +36,7 @@ type Target = (String, u64);
 
 /// Every issue and pull request that a risk document watches, by the full names
 /// of their repositories. The receiver reads the same ones (#7131).
+#[cfg(target_os = "linux")]
 pub(crate) fn watched(doc: &Value) -> impl Iterator<Item = Target> {
     let known = memory::known(doc).into_iter();
     known.map(|issue| (issue.full_repo, issue.number))

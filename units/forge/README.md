@@ -36,6 +36,10 @@ Only `serve`, or no words at all, starts the adaptor, and it takes no `--json`.
 `--host-file FILE` and `--json` can stand before `forge`, `issues` or `help`. Any other flag
 there, also the front's `--config`, is a usage error.
 
+**On a Mac** the program is the client of a seat's turn alone. `hgl-ai issues` goes by the
+turn's relay and needs no credential; outside a turn it is refused. `serve`, `receive` and
+`hgl-ai forge` are refused there, and Git's hook is not compiled in.
+
 ## Ways out
 
 ```

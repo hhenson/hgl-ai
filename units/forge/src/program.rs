@@ -8,9 +8,10 @@ use crate::{
 use hgl_ai_kit::{
     UtcClock,
     command::{Command, Ctx, Done, Usage},
-    hub::nats::NatsHub,
+    hub::{nats::NatsHub, relay::RELAY_ENV},
     settings,
 };
+use std::ffi::OsStr;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -36,7 +37,34 @@ fn route(ctx: &Ctx) -> anyhow::Result<Target> {
     }
 }
 
-pub struct Program;
+/// Why the client of a Mac does not do this. There only what goes by the relay of a seat's
+/// turn works: no credential of the forge or of the hub is read.
+fn refusal(ctx: &Ctx) -> Option<&'static str> {
+    let args: Vec<&str> = ctx.args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["receive", ..] => Some("the forge's hook runs on Linux only"),
+        [] | ["serve"] => Some("the adaptor runs on Linux only: here is the client of a turn"),
+        ["forge", ..] => Some("`hgl-ai forge` runs on Linux only: no turn's relay takes it"),
+        ["issues", ..] if !ctx.env.contains_key(OsStr::new(RELAY_ENV)) => {
+            Some("on a Mac `hgl-ai issues` works in a seat's turn only, by its relay")
+        }
+        _ => None,
+    }
+}
+
+pub struct Program {
+    /// Whether this is the client alone, as on a Mac.
+    client: bool,
+}
+
+impl Program {
+    /// The program as this platform has it.
+    pub fn here() -> Self {
+        Self {
+            client: cfg!(target_os = "macos"),
+        }
+    }
+}
 
 impl Command for Program {
     fn unit(&self) -> &str {
@@ -57,6 +85,11 @@ impl Command for Program {
         stdin: &mut dyn BufRead,
         out: &mut dyn Write,
     ) -> anyhow::Result<Done> {
+        if self.client
+            && let Some(why) = refusal(ctx)
+        {
+            anyhow::bail!(why);
+        }
         match route(ctx)? {
             Target::Issues => Issues.run_with_io(ctx, stdin, out),
             Target::Forge => Forge.run_with_io(ctx, stdin, out),
@@ -104,13 +137,19 @@ async fn asked_to_stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hgl_ai_kit::command::{EXIT_OK, EXIT_USAGE, parse, run};
+    use hgl_ai_kit::command::{EXIT_FAIL, EXIT_OK, EXIT_USAGE, parse, run};
     use std::io;
 
     fn call(args: &[&str], stdin: &str) -> (i32, String, String) {
         let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run(&Program, &args, &mut stdin.as_bytes(), &mut out, &mut err);
+        let code = run(
+            &Program { client: false },
+            &args,
+            &mut stdin.as_bytes(),
+            &mut out,
+            &mut err,
+        );
         (
             code,
             String::from_utf8(out).unwrap(),
@@ -160,6 +199,45 @@ mod tests {
         let (code, out, err) = call(&["health"], "");
         assert_eq!((code, err.as_str()), (EXIT_OK, ""));
         assert!(out.starts_with("forge "), "{out}");
+    }
+
+    #[test]
+    fn the_client_of_a_mac_has_only_what_goes_by_the_relay() {
+        let client = Program { client: true };
+        let call = |args: &[&str], turn: bool| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let mut ctx = parse(&args, &mut io::empty()).unwrap();
+            ctx.env.clear();
+            if turn {
+                ctx.env.insert(RELAY_ENV.into(), "127.0.0.1:1".into());
+            }
+            client.run(&ctx).unwrap_err()
+        };
+        // Refused in a turn too, and before any file is read.
+        for args in [
+            &[][..],
+            &["serve"],
+            &["--host-file", "f.toml", "serve"],
+            &["receive", "state"],
+            &["forge", "override"],
+        ] {
+            for turn in [false, true] {
+                let why = call(args, turn);
+                assert!(why.to_string().contains("on Linux only"), "{args:?}: {why}");
+                assert!(!why.is::<Usage>(), "{args:?}");
+            }
+        }
+        // The command itself answers in a turn alone.
+        let find = ["issues", "find"];
+        assert!(call(&find, true).to_string().contains("find needs a word"));
+        let why = call(&find, false).to_string();
+        assert!(why.contains("in a seat's turn only"), "{why}");
+        assert!(call(&["help", "issues"], false).is::<Usage>());
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let args = ["serve".to_owned()];
+        let code = run(&client, &args, &mut io::empty(), &mut out, &mut err);
+        assert_eq!((code, out.len()), (EXIT_FAIL, 0));
     }
 
     #[test]
