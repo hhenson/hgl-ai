@@ -1941,8 +1941,9 @@ impl Trees {
         Ok(clone)
     }
 
-    /// A worktree can fetch outside the clone lock. Git runs with LC_ALL=C and
-    /// reports a ref moved or locked by the other fetch on stderr.
+    /// A worktree can fetch or push outside the clone lock, which a sandboxed turn cannot take.
+    /// Git runs with LC_ALL=C and reports a ref moved or locked by the other command on
+    /// stderr alone: its exit code and `--porcelain` give no reason.
     fn fetch_origin(&self, clone: &Path, refspec: Option<&str>) -> Result<()> {
         let mut retries = 3;
         loop {
@@ -1950,11 +1951,7 @@ impl Trees {
             match self.git.run(clone, args) {
                 Ok(_) => return Ok(()),
                 Err(TreeError::Git { stderr, .. })
-                    if retries > 0
-                        && stderr.lines().any(|line| {
-                            line.starts_with("error: cannot lock ref ")
-                                || line.starts_with("fatal: cannot lock ref ")
-                        }) =>
+                    if retries > 0 && stderr.lines().any(ref_contended) =>
                 {
                     retries -= 1;
                     #[cfg(not(test))]
@@ -2060,6 +2057,15 @@ impl Trees {
     fn remove_dir(&self, dir: &Path) -> Result<()> {
         remove::remove_dir(&self.layout, dir)
     }
+}
+
+/// Whether this line of a fetch says that another command moved or holds a ref here. The
+/// wording depends on Git's version. A line of the remote starts with `remote: ` and is no match.
+fn ref_contended(line: &str) -> bool {
+    line.starts_with("error: cannot lock ref ")
+        || line.starts_with("fatal: cannot lock ref ")
+        || (line.starts_with("error: fetching ref ")
+            && line.ends_with(" failed: incorrect old value provided"))
 }
 
 /// Explicit unlock also releases the lock when a child inherited the open file description.
