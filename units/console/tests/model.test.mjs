@@ -1476,31 +1476,50 @@ test("a task has the time of its present turn and the limit, not of its whole st
   const all = {
     ...docs(task(1, coding), task(2, coding), task(12, coding), task(3, { name: "DONE", since: "20261223T110000Z" }, { landed: { place: 9 } })),
     "doc.state.seat.worker.review-x.demo.1": seat("20261223T115000Z"),
+    "doc.state.seat.worker.review-y.demo.1": seat("20261223T115500Z"),
     "doc.state.seat.worker.impl.demo.1": seat("20261223T111300Z"),
     "doc.state.seat.worker.impl.demo.3": seat("20261223T111300Z"),
     "doc.state.seat.worker.impl.demo.12": seat("not a time"),
   };
   const status = { ...STATUS, turn_minutes: 120 };
   const { active, landed } = model.tasks(all, status, NOW);
-  const says = Object.fromEntries([...active, ...landed].map((r) => [r.name, r.turns.map((t) => [t.who, t.says])]));
+  const says = Object.fromEntries([...active, ...landed].map((r) => [r.name, r.turns.map((t) => [t.who, t.says, t.most])]));
   assert.deepEqual(says, {
-    "demo#1": [["writes", "47 min of at most 2 h"], ["reviews", "10 min of at most 2 h"]],
+    "demo#1": [["writes", "47 min", "2 h"], ["reviews (x)", "10 min", "2 h"], ["reviews (y)", "5 min", "2 h"]],
     "demo#2": [],
     "demo#12": [],
     "demo#3": [],
   });
   assert.deepEqual(model.task(all, "demo.1", status, [], NOW).turns, active.find((r) => r.name === "demo#1").turns);
   // A console from before the setting states no limit.
-  assert.equal(model.task(all, "demo.1", STATUS, [], NOW).turns[0].says, "47 min");
+  assert.equal(model.task(all, "demo.1", STATUS, [], NOW).turns[0].most, "");
 });
 
 test("a task says how many of its turns ended at the time limit", () => {
-  const says = (turns, no_turns = null) => model.limited({ turns, no_turns });
+  const says = (told, why) => model.limited("demo.1", { key: "demo.1", told, why });
   assert.deepEqual(says({ ended: 5, limited: 2, unread: 0 }), { says: "2 of 5", bad: true, more: "" });
-  assert.deepEqual(says({ ended: 5, limited: 0, unread: 1 }), { says: "none of 5", bad: false, more: "1 record of a turn is no longer there" });
-  assert.equal(says({ ended: 0, limited: 0, unread: 0 }), null);
-  assert.deepEqual(says(null, "refused"), { says: "not known", bad: false, more: "refused" });
-  assert.equal(model.limited({}), null);
+  assert.deepEqual(says({ ended: 5, limited: 0, unread: 1 }),
+    { says: "0 of the 5 that can be read", bad: false, more: "1 record of a turn cannot be read" });
+  assert.deepEqual(says({ ended: 0, limited: 0, unread: 0 }), { says: "0, no turn has ended yet", bad: false, more: "" });
+  assert.deepEqual(says({ ended: 0, limited: 0, unread: 2 }), { says: "not known", bad: false, more: "2 records of turns cannot be read" });
+  assert.deepEqual(says(undefined, "refused"), { says: "not known", bad: false, more: "refused" });
+  assert.equal(says(undefined), null);
+  assert.equal(model.limited("demo.2", { key: "demo.1", told: { ended: 1, limited: 1, unread: 0 } }), null);
+});
+
+test("turns are counted again for a new turn event or after a failure, and for nothing else", () => {
+  const turn = { kind: "evt.bridge.turn", place: 4 };
+  const build = { kind: "evt.builder.progress", place: 5 };
+  const told = { ended: 1, limited: 0, unread: 0 };
+  const held = { key: "demo.1", place: 4, told, again: NOW };
+  assert.deepEqual(model.recount(null, "demo.1", [turn], NOW), { key: "demo.1", place: 4, told: undefined });
+  assert.equal(model.recount(held, "demo.1", [turn, build], NOW + 9), null);
+  // The last count stands until the new one is there.
+  assert.deepEqual(model.recount(held, "demo.1", [turn, build, { ...turn, place: 6 }], NOW), { key: "demo.1", place: 6, told });
+  assert.deepEqual(model.recount(held, "demo.2", [], NOW), { key: "demo.2", place: 0, told: undefined });
+  const failed = { ...held, why: "offline" };
+  assert.equal(model.recount(failed, "demo.1", [turn], NOW), null);
+  assert.deepEqual(model.recount(failed, "demo.1", [turn], NOW + 1), { key: "demo.1", place: 4, told });
 });
 
 test("missing or empty doc.state.usual leaves active tasks unmarked, and repo names are tokenised", () => {

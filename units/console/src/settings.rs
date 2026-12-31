@@ -50,8 +50,8 @@ pub struct Tuning {
     /// Minutes for which unit owner may still take a message of the chat, as after a stop. The
     /// page itself is told after `answer_seconds` that no reply has come.
     pub message_minutes: u32,
-    /// Minutes after which a turn is ended, as unit roles has it. No document states that
-    /// limit, so the page has it from here and only shows it.
+    /// Minutes that the model of a turn may run, as unit roles has it. No document states that
+    /// limit, so the page has it from here, only shows it, and names it as a setting.
     pub turn_minutes: u32,
 }
 

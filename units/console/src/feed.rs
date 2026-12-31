@@ -3,7 +3,7 @@
 //! was the first of a task ([`crate::first`]).
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
 };
 
@@ -762,47 +762,92 @@ pub async fn reviews(hub: &dyn Hub, key: &str) -> Result<Vec<Value>, HubError> {
 /// How many events are asked of the hub at a time.
 const READS: usize = 16;
 
-/// How many turns of the task with the timeline `rows` ended, and how many of them at their
-/// time limit. Each is known by its ID, so an event that came twice counts once. A turn in
-/// which no model ran is none. `unread`: the events that the hub no longer has.
-pub async fn turns(hub: &dyn Hub, rows: &[Value]) -> Result<Value, HubError> {
-    let named: Vec<(u64, String)> = (rows.iter())
-        .filter(|r| r["kind"] == TURN)
-        .map(|r| {
-            let id = r["id"].as_str().unwrap_or_default().to_owned();
-            (r["place"].as_u64().unwrap_or_default(), id)
-        })
-        .collect();
-    let events = named.into_iter().map(|(seq, id)| async move {
-        let found = hub.read_at(&Place::new(EVENTS, seq)).await?;
-        // The stream can have been made again, with another event at that place.
-        Ok::<_, HubError>(found.filter(|m| {
-            m.env.id == id
-                && m.env.kind == TURN
-                && schema::accepts(&format!("{TURN}.v{}", m.env.v), &m.body)
-        }))
-    });
-    let mut events = futures::stream::iter(events).buffered(READS);
-    let (mut ended, mut limited, mut unread) = (BTreeSet::new(), BTreeSet::new(), 0);
-    while let Some(event) = events.next().await {
-        let Some(event) = event? else {
-            unread += 1;
-            continue;
-        };
-        let turn = &event.body;
+/// How many events are kept as read. One more, and all are read anew when asked for.
+const KEPT: usize = 20_000;
+
+/// What the events of turns say, by their place and ID. An event does not change, so each is
+/// read once.
+#[derive(Default)]
+pub struct Turns(Mutex<HashMap<(u64, String), Option<Ended>>>);
+
+/// The end of a turn in which a model ran.
+#[derive(Clone)]
+struct Ended {
+    turn: String,
+    /// The time limit ended it.
+    limited: bool,
+}
+
+impl Ended {
+    fn of(turn: &Value) -> Option<Self> {
         let over = matches!(turn["phase"].as_str(), Some("ended" | "failed"));
-        let Some(id) = turn["id"].as_str().filter(|_| over) else {
-            continue;
-        };
-        if turn["family"].is_string() {
-            ended.insert(id.to_owned());
-        }
-        if turn["ending"]["kind"] == "limit" && turn["ending"]["limit"] == "time" {
-            ended.insert(id.to_owned());
-            limited.insert(id.to_owned());
-        }
+        let ending = &turn["ending"];
+        (over && turn["family"].is_string()).then(|| Self {
+            turn: turn["id"].as_str().unwrap_or_default().to_owned(),
+            limited: ending["kind"] == "limit" && ending["limit"] == "time",
+        })
     }
-    Ok(json!({ "ended": ended.len(), "limited": limited.len(), "unread": unread }))
+}
+
+impl Turns {
+    fn kept(&self) -> MutexGuard<'_, HashMap<(u64, String), Option<Ended>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many turns of the task with the timeline `rows` ended, and how many of them at
+    /// their time limit. Each is known by its ID, so an event that came twice counts once. A
+    /// turn in which no model ran is none. `unread`: the events that the hub does not give.
+    /// These are asked for again the next time, and so is what a failed read left over.
+    pub async fn count(&self, hub: &dyn Hub, rows: &[Value]) -> Result<Value, HubError> {
+        let named: BTreeSet<(u64, String)> = (rows.iter())
+            .filter(|r| r["kind"] == TURN)
+            .map(|r| {
+                let id = r["id"].as_str().unwrap_or_default().to_owned();
+                (r["place"].as_u64().unwrap_or_default(), id)
+            })
+            .collect();
+        let (mut ends, mut new) = (Vec::new(), Vec::new());
+        {
+            let kept = self.kept();
+            for at in named {
+                match kept.get(&at) {
+                    Some(end) => ends.push(end.clone()),
+                    None => new.push(at),
+                }
+            }
+        }
+        let events = new.into_iter().map(|(seq, id)| async move {
+            let found = hub.read_at(&Place::new(EVENTS, seq)).await?;
+            // The stream can have been made again, with another event at that place.
+            let found = found.filter(|m| {
+                m.env.id == id
+                    && m.env.kind == TURN
+                    && schema::accepts(&format!("{TURN}.v{}", m.env.v), &m.body)
+            });
+            Ok::<_, HubError>(found.map(|m| ((seq, id), Ended::of(&m.body))))
+        });
+        let mut events = futures::stream::iter(events).buffered(READS);
+        let mut unread = 0;
+        while let Some(event) = events.next().await {
+            let Some((at, end)) = event? else {
+                unread += 1;
+                continue;
+            };
+            ends.push(end.clone());
+            let mut kept = self.kept();
+            if kept.len() >= KEPT {
+                kept.clear();
+            }
+            kept.insert(at, end);
+        }
+        let ids = |limited: bool| -> BTreeSet<&str> {
+            (ends.iter().flatten())
+                .filter(|e| e.limited || !limited)
+                .map(|e| e.turn.as_str())
+                .collect()
+        };
+        Ok(json!({ "ended": ids(false).len(), "limited": ids(true).len(), "unread": unread }))
+    }
 }
 
 /// The list `field` of a document that can have several parts, over all of them.

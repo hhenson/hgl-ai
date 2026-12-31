@@ -29,7 +29,7 @@ function bar(used, pace, full) {
   return e;
 }
 
-const state = { docs: {}, firsts: null, status: null, offset: 0, heard: 0, lost: null, timeline: null, past: null, words: "", box: "", thread: null, aim: null, next: null, sought: "", listAt: 0 };
+const state = { docs: {}, firsts: null, status: null, offset: 0, heard: 0, lost: null, timeline: null, turns: null, past: null, words: "", box: "", thread: null, aim: null, next: null, sought: "", listAt: 0 };
 const now = () => Date.now() + state.offset;
 const { list, some } = model;
 const timed = (ms, from) => model.clock(ms, from, state.status?.weekday_days ?? 6);
@@ -168,7 +168,7 @@ const taskRow = (row) =>
     h("span", { title: clock(row.since) },
       row.late ? "▲ " : "", model.ago(row.since, now(), LEAST),
       row.usual ? h("small", null, row.late ? `late, usually ${row.usual}` : `usually ${row.usual}`) : null,
-      row.turns.length ? h("small", { title: clock(row.turns[0].since) }, `this turn ${row.turns[0].says}`) : null));
+      row.turns.length ? h("small", { title: clock(row.turns[0].since) }, `this turn ${row.turns[0].says}${row.turns[0].most ? `, limit set for its model ${row.turns[0].most}` : ""}`) : null));
 
 const activeList = (rows, kind) =>
   rows.length
@@ -985,6 +985,24 @@ async function readTimeline(key) {
   draw();
 }
 
+/** The count of a task's turns is read beside its timeline, which does not wait for it. */
+async function readTurns(key) {
+  const rows = model.taskTimeline(state.docs, key, state.timeline)?.told?.rows;
+  const wanted = rows && model.recount(state.turns, key, rows, Date.now());
+  if (!wanted) return;
+  state.turns = wanted;
+  try {
+    const answer = await fetch(`api/turns/${encodeURIComponent(key)}`);
+    const body = await answer.json();
+    if (!answer.ok) throw new Error(body.why);
+    wanted.told = body;
+  } catch (e) {
+    wanted.why = String(e.message ?? e);
+  }
+  wanted.again = Date.now() + 5_000;
+  draw();
+}
+
 const findingView = (f) =>
   h("li", { class: f.resolved ? "quiet" : null }, prose(f.says), f.where ? h("small", null, f.where, f.resolved ? ", resolved" : "") : null);
 
@@ -1033,7 +1051,8 @@ function taskView(key) {
   const row = model.task(state.docs, key, state.status, [], now());
   const { told, why } = model.taskTimeline(state.docs, key, state.timeline) ?? {};
   const fact = (name, ...value) => h("div", null, h("dt", null, name), h("dd", null, ...value));
-  const cut = told && model.limited(told);
+  const cut = model.limited(key, state.turns);
+  const cutFact = cut ? fact("Turns ended at the time limit", h("span", { class: cut.bad ? "warn" : null }, cut.says), cut.more ? h("small", null, cut.more) : null) : null;
   return [
     back(),
     row ? [
@@ -1042,13 +1061,14 @@ function taskView(key) {
         fact("Step", way(row), h("b", null, row.step), asksFor(row), row.detail ? h("small", null, row.detail) : null),
         row.since ? fact("Since", clock(row.since),
           row.usual ? h("small", { class: row.late ? "warn" : null }, row.late ? `▲ late, usually ${row.usual}` : `usually ${row.usual}`) : null) : null,
-        row.turns.length ? fact("Present turn", row.turns.map((t) => h("div", { title: clock(t.since) }, t.says, " ", h("small", null, t.who)))) : null,
-        cut ? fact("Turns ended at the time limit", h("span", { class: cut.bad ? "warn" : null }, cut.says), cut.more ? h("small", null, cut.more) : null) : null,
+        row.turns.length ? fact("Present turn", row.turns.map((t) => h("div", { title: clock(t.since) }, t.says, " ", h("small", null, t.who))),
+          row.turns[0].most ? h("small", null, `Limit set for the model’s run: ${row.turns[0].most}. That run begins a little after the turn.`) : null) : null,
+        cutFact,
         row.workers.length ? fact("Who", workers(row)) : null,
         row.cost ? fact("Cost", row.cost.says, row.cost.money && row.cost.tokens ? h("small", null, row.cost.tokens) : null) : null,
         row.round ? fact("Rounds of review", String(row.round)) : null,
         row.pr ? fact("Pull request", a(row.pr.url, row.pr.name)) : null),
-    ] : h("h2", null, key),
+    ] : [h("h2", null, key), cutFact ? h("dl", { class: "facts" }, cutFact) : null],
     why ? h("p", { class: "empty card" }, `The timeline cannot be shown: ${why}`) : null,
     told ? storyView(key, told, row) : null,
     !told && !why ? h("p", { class: "quiet" }, "Reading the timeline…") : null,
@@ -1596,6 +1616,7 @@ function view(hash) {
   const key = /^#task\/(.+)$/.exec(hash)?.[1];
   if (key) {
     readTimeline(decodeURIComponent(key));
+    readTurns(decodeURIComponent(key));
     return taskView(decodeURIComponent(key));
   }
   const place = threads.addressed(hash);

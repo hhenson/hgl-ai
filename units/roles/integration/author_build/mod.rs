@@ -1,0 +1,143 @@
+//! hgl-ai#7356: an implementor asks for a build of its change before the work is done.
+use super::*;
+
+const RECIPE: &str = "[[step]]\nname = \"fmt\"\nrun = \"true\"\n\
+    [[step]]\nname = \"compile\"\nrun = \"true\"\n";
+const TESTS: &str = "[[step]]\nname = \"unit\"\nrun = \"true\"\n";
+
+/// Each request for a build in the result.
+fn builds(r: &Value) -> Vec<&Value> {
+    let all = r["messages"].as_array().unwrap().iter();
+    all.filter(|m| m["kind"] == "req.builder.run").collect()
+}
+
+impl Fixture {
+    /// An implementor that runs `text`, with the edit of `file` where there is a file `edits`.
+    fn author(&self, text: &str) {
+        fs::write(self.src.join("recipe.toml"), RECIPE).unwrap();
+        fs::write(self.src.join("tests.toml"), TESTS).unwrap();
+        fs::write(self.root.join("edits"), "").unwrap();
+        self.author_text(text);
+    }
+
+    fn author_text(&self, text: &str) {
+        script(
+            &self.root.join("bin/seat-claude"),
+            &format!(
+                r#"
+if [ "$1" = where ]; then exec location/program "$@"; fi
+cat >prompt
+if [ -f edits ]; then echo change >>"$9/file"; fi
+env >run-env
+{text}
+exec run/program "$@"
+"#
+            ),
+        );
+    }
+
+    /// The turn that brings the failed tests of `build`, which the author asked for.
+    fn failed_tests(&self, build: &Value) -> Value {
+        let mut j = self.ready_pass(
+            &json!({"role":{"turn":assign()["turn_id"],
+            "head":self.head(),"commits":[]}}),
+            build,
+        );
+        let item = &mut j["notes"][0];
+        item["matched"]["purpose"] = json!("iterate");
+        item["matched"].as_object_mut().unwrap().remove("platform");
+        let body = &mut item["note"]["body"];
+        body["purpose"] = json!("iterate");
+        body["kind"] = json!("custom");
+        body["status"] = json!("fail");
+        body["steps"] = json!([{"name":"unit","status":"fail"}]);
+        j["handoff"]["record"]["role"]["asked"] = json!(["evt-ready"]);
+        j["binding"]["session"] = json!("continued");
+        j
+    }
+}
+
+#[test]
+fn an_author_s_turn_ends_with_one_build_of_the_pushed_head() {
+    let f = Fixture::new();
+    f.settings("[roles]\nauthor_cargo = { demo = false }\n");
+    f.author(
+        r#"
+if hgl-ai roles run-build --tests other >no-test 2>&1; then exit 1; fi
+hgl-ai roles run-build --tests unit --json >ack
+if hgl-ai roles run-build >no-second 2>&1; then exit 1; fi
+if hgl-ai note send --kind ready --headline Sooner. --body done >no-ready 2>&1; then exit 1; fi
+"#,
+    );
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    let [build] = builds(&r)[..] else {
+        panic!("{r}");
+    };
+    let body = &build["body"];
+    assert_eq!(body["purpose"], "iterate");
+    assert_eq!(body["head"], f.head());
+    assert_eq!(body["test"], json!({"steps":["unit"],"times":1}));
+    assert_eq!(build["about"]["head"], f.head());
+    assert!(find(&r, "evt.roles.ready").is_none(), "{r}");
+    assert_eq!(read(f.root.join("ack"))["deferred"], true);
+    let said = |file: &str| fs::read_to_string(f.root.join(file)).unwrap();
+    assert!(said("no-test").contains("no step other"));
+    for file in ["no-second", "no-ready"] {
+        assert!(said(file).contains("asked for its build already"), "{file}");
+    }
+    // The repository is switched off.
+    assert!(!said("run-env").contains("CARGO_"));
+    assert!(!f.root.join("work/demo-12/tmp/author-cargo").exists());
+    assert!(said("prompt").contains("hgl-ai roles run-build --tests A,B"));
+
+    // Its answer starts a turn of the model. The same ask at that commit sends nothing.
+    let id = body["id"].clone();
+    let req = f.failed_tests(&id);
+    fs::remove_file(f.root.join("edits")).unwrap();
+    f.author_text("if hgl-ai roles run-build --tests unit >again 2>&1; then exit 1; fi");
+    let r = f.turn(&req);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(builds(&r).is_empty(), "{r}");
+    let id = id.as_str().unwrap();
+    let again = said("again");
+    assert!(again.contains(id) && again.contains("fail"), "{again}");
+    let prompt = said("prompt");
+    assert!(prompt.contains(&format!("run-build` is {id}")), "{prompt}");
+    // Without tests it is another ask, of the build steps alone.
+    f.author_text("hgl-ai roles run-build >ack");
+    let mut req = req;
+    req["turn_id"] = json!("20261219T120000Z-host-a-impl-demo-12-1-3");
+    let r = f.turn(&req);
+    let [build] = builds(&r)[..] else {
+        panic!("{r}");
+    };
+    assert_eq!(build["body"]["steps"], json!(["fmt", "compile"]));
+    assert!(build["body"].get("test").is_none());
+}
+
+#[test]
+fn a_refused_push_asks_for_no_build() {
+    let f = Fixture::new();
+    f.author("hgl-ai roles run-build --tests unit >ack");
+    let hook = f.forge.join("hooks/pre-receive");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    script(&hook, "exit 1");
+    let r = f.turn(&assign());
+    assert_eq!(r["round_end"]["pushed"], false, "{r}");
+    names(&r, "push refused", &[]);
+    assert!(builds(&r).is_empty(), "{r}");
+}
+
+#[test]
+fn a_failed_run_asks_for_no_build() {
+    let f = Fixture::new();
+    f.author("hgl-ai roles run-build --tests unit >ack\nexit 3");
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "failed", "{r}");
+    assert_eq!(r["round_end"]["pushed"], true, "{r}");
+    let ack = fs::read_to_string(f.root.join("ack")).unwrap();
+    assert!(ack.contains("deferred"), "{ack}");
+    assert!(builds(&r).is_empty(), "{r}");
+}

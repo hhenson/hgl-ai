@@ -5,7 +5,7 @@ mod inputs;
 use std::{pin::pin, sync::Arc};
 
 use hgl_ai_console::{
-    feed::{self, Feed},
+    feed::{self, Feed, Turns},
     settings::{Live, Settings},
 };
 use hgl_ai_kit::{
@@ -522,6 +522,8 @@ async fn the_turns_that_ended_at_the_time_limit_are_counted_once_each() {
         body
     };
     let time = json!({ "kind": "limit", "limit": "time" });
+    let mut no_model = ended(5, time.clone());
+    no_model["family"] = Value::Null;
     let mut rows = vec![
         turn(&bridge, "e-0", of("started")).await,
         turn(&bridge, "e-1", ended(1, time.clone())).await,
@@ -540,20 +542,28 @@ async fn the_turns_that_ended_at_the_time_limit_are_counted_once_each() {
             ended(4, json!({ "kind": "crashed", "exit": 1 })),
         )
         .await,
-        // It ran no model.
+        // These ran no model.
         turn(&bridge, "e-6", of("no-model-round-end-alone")).await,
+        turn(&bridge, "e-10", no_model).await,
         json!({ "kind": "evt.forge.issue", "id": "e-7", "place": 1 }),
     ];
-    let read = feed::turns(&console, &rows).await.unwrap();
+    let turns = Turns::default();
+    let read = turns.count(&console, &rows).await.unwrap();
     assert_eq!(read, json!({ "ended": 4, "limited": 2, "unread": 0 }));
+
+    // An event that was read is not asked for again: this hub has none of them.
+    let empty = MemoryHub::scripted().0.connect("console");
+    assert_eq!(turns.count(&empty, &rows).await.unwrap(), read);
+    let anew = Turns::default().count(&empty, &rows).await.unwrap();
+    assert_eq!(anew, json!({ "ended": 0, "limited": 0, "unread": 8 }));
 
     // One that the hub no longer has, and one whose place has another event now.
     rows.push(json!({ "kind": "evt.bridge.turn", "id": "e-8", "place": 900 }));
     rows[1]["id"] = json!("e-9");
     rows[2]["id"] = json!("e-9");
-    let read = feed::turns(&console, &rows).await.unwrap();
+    let read = turns.count(&console, &rows).await.unwrap();
     assert_eq!(read, json!({ "ended": 3, "limited": 1, "unread": 3 }));
-    let none = feed::turns(&console, &[]).await.unwrap();
+    let none = turns.count(&console, &[]).await.unwrap();
     assert_eq!(none, json!({ "ended": 0, "limited": 0, "unread": 0 }));
 }
 

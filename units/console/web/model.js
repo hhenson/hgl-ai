@@ -266,30 +266,44 @@ function usualFor(docs, t, unit) {
 export function turning(docs) {
   const of = new Map();
   for (const [seat, { turn }] of under(docs, WORKER)) {
-    const [role, key] = [seat.slice(0, seat.indexOf(".")), seat.slice(seat.indexOf(".") + 1)];
+    const [by, key] = [seat.slice(0, seat.indexOf(".")), seat.slice(seat.indexOf(".") + 1)];
     if (time(turn?.started_at) === null) continue;
-    of.set(key, [...(of.get(key) ?? []), { role, since: turn.started_at }].sort((a, b) => time(a.since) - time(b.since)));
+    of.set(key, [...(of.get(key) ?? []), { by, since: turn.started_at }].sort((a, b) => time(a.since) - time(b.since)));
   }
   return of;
 }
 
-/** Each turn with how long it has run, and the limit at which it is ended. */
-const lasting = (turns, { turn_minutes: most }, now) => (now === null ? [] : turns).map(({ role, since: at }) => ({
-  who: ROLES[role.replace(/^review-.*/, "review")] ?? role,
+/**
+ * Each turn with how long it has run. `most` is the limit of its model's run as the console's
+ * setting has it. That run begins after the turn, so the two are not one clock.
+ */
+const lasting = (turns, { turn_minutes: most }, now) => (now === null ? [] : turns).map(({ by, since: at }) => ({
+  who: role(by),
   since: at,
-  says: `${ago(at, now)}${most ? ` of at most ${length(most * 60_000)}` : ""}`,
+  says: ago(at, now),
+  most: most ? length(most * 60_000) : "",
 }));
 
-/** How many of a task's turns ended at the time limit, from the answer to its timeline. */
-export function limited({ turns, no_turns: why }) {
-  if (why || !turns) return why ? { says: "not known", bad: false, more: why } : null;
-  const { ended, limited: n, unread } = turns;
-  if (!ended && !unread) return null;
-  return {
-    says: `${n || "none"} of ${ended}`,
-    bad: n > 0,
-    more: unread ? `${unread} ${unread === 1 ? "record of a turn is" : "records of turns are"} no longer there` : "",
-  };
+/**
+ * What to hold while the turns of a task are counted, or `null`: `held` still stands. The count
+ * is asked for again when `rows` has another turn event, and some time after it failed.
+ */
+export function recount(held, key, rows, now) {
+  const place = rows.findLast((r) => r.kind === "evt.bridge.turn")?.place ?? 0;
+  const same = held?.key === key;
+  if (same && held.place === place && !(held.why && now > held.again)) return null;
+  return { key, place, told: same ? held.told : undefined };
+}
+
+/** How many of the task's turns ended at the time limit, from what is held of its count. */
+export function limited(key, held) {
+  if (held?.key !== key) return null;
+  if (held.why) return { says: "not known", bad: false, more: held.why };
+  if (!held.told) return null;
+  const { ended, limited: n, unread } = held.told;
+  const more = unread ? `${unread} ${unread === 1 ? "record of a turn" : "records of turns"} cannot be read` : "";
+  if (!ended) return { says: unread ? "not known" : "0, no turn has ended yet", bad: false, more };
+  return { says: `${n} of ${unread ? `the ${ended} that can be read` : ended}`, bad: n > 0, more };
 }
 
 /** `title` is the issue's, from the task's thread. `asked`: a question about it is open. `busy`: `turning`. */
