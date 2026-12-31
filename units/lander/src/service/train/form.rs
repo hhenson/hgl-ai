@@ -718,7 +718,8 @@ impl Lander {
         if let Some(first) = train.members.first() {
             let remote = lane.remotes.as_ref().context("no Git remotes")?;
             ensure!(
-                remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() == Some(&first.main),
+                remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref()
+                    == Some(&first.staged.main),
                 "main moved during train formation"
             );
         }
@@ -1115,7 +1116,7 @@ impl Lander {
             let body = judged.status(ask, place)?;
             if lane.told.get(&ask.request) != Some(&body) {
                 if let Some(note) = train.notes.get(&ask.pr) {
-                    tracing::info!(repo=%ask.repo,pr=ask.pr,position=?train.members.iter().position(|m|m.pr==ask.pr).map(|i|i+1),work=%note,"stack progress");
+                    tracing::info!(repo=%ask.repo,pr=ask.pr,position=?train.members.iter().position(|m|m.staged.pr==ask.pr).map(|i|i+1),work=%note,"stack progress");
                 }
                 self.tell(ask, &body).await?;
                 lane.told.insert(ask.request.clone(), body);
