@@ -2,7 +2,10 @@
 //! one instance is exchanged for the next there are two, so what is held in memory never goes by
 //! this one's writes alone.
 
-use hgl_ai_kit::{Held, HeldDocs, Hub, HubError, hub};
+use std::{collections::BTreeSet, sync::Arc};
+
+use hgl_ai_kit::{Doc, Held, HeldDocs, Hub, HubError, Revision, hub};
+use serde_json::Value;
 use tokio::sync::OnceCell;
 
 use crate::{gate::PROPOSED, store::THREAD};
@@ -45,12 +48,21 @@ impl Kept {
             // One that is no JSON hides what else was written, so each is read again.
             Err(HubError::Invalid(why)) => {
                 tracing::warn!(%why, "every document under {} is read again", self.prefix);
-                let mut names = hub.doc_keys(self.prefix).await?;
-                // One that is gone is not listed.
-                names.extend(seen.keys().cloned());
-                names.sort_unstable();
-                names.dedup();
-                return Ok(names.iter().filter_map(key).collect());
+                let names = hub.doc_keys(self.prefix).await?;
+                // They are remembered with no revision: gone, or read again, they are news later.
+                let created = hub.clock().now();
+                let listed = names.into_iter().map(|name| {
+                    let doc = Doc {
+                        name: name.clone(),
+                        value: Value::Null,
+                        revision: Revision(0),
+                        created,
+                    };
+                    (name, Arc::new(doc))
+                });
+                let before = std::mem::replace(seen, Arc::new(listed.collect()));
+                let all: BTreeSet<_> = before.keys().chain(seen.keys()).collect();
+                return Ok(all.into_iter().filter_map(key).collect());
             }
             Err(e) => return Err(e),
         };
@@ -88,6 +100,18 @@ mod tests {
         let dry = Dry::new(&hub);
         let news = Records::default().threads.news(&dry, &mut seen).await;
         assert_eq!(news.unwrap(), ["c-1", "c-2", "c-3"]);
-        assert_eq!(seen.len(), 2);
+
+        // One that no whole copy ever had, and then all can be read again.
+        let there = hub.doc_get(&name("c-3")).await.unwrap().unwrap();
+        hub.doc_delete(&name("c-3"), there.revision).await.unwrap();
+        let mut whole = seen.clone();
+        for hub in [&dry as &dyn Hub, &hub] {
+            let mut seen = seen.clone();
+            let news = Records::default().threads.news(hub, &mut seen).await;
+            assert_eq!(news.unwrap(), ["c-2", "c-3"]);
+            whole = seen;
+        }
+        let news = Records::default().threads.news(&hub, &mut whole).await;
+        assert!(news.unwrap().is_empty());
     }
 }

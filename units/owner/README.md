@@ -66,6 +66,8 @@ comes to either only once the one before is settled.
 - **Each has one result,** whichever instance has it: one record, one event, one note, one act.
   Every step has an id made from the first message's, or is written by revision, so a step that both
   do is done once. The first reply to a request stays, also where the request is given again.
+  The same id asked again later is another request: its reply takes the place of one that said it was
+  not done (`doc.owner.not-done`).
 - **What is held in memory follows the hub** (`src/kept.rs`), not this instance's own writes: the
   texts that a search reads, and the cards that are counted. Of two counts the older one is not
   written over the newer: `doc.owner.acts` is written anew also where only the records under it are
@@ -78,9 +80,11 @@ comes to either only once the one before is settled.
   at. A search that goes on (`next`) and comes to the other instance is refused, as after a restart,
   and begins anew.
 - `tests/support/pair.rs` holds one instance before each write of each kind of event and request
-  (documents and their deletion, events, notes, requests and the reply) and before it acknowledges.
-  There it ends, or the other does the same work and it then goes on. The outcome documents must have
-  the same values in the same order as with one instance.
+  (documents and their deletion, events, notes, requests and the reply), and before it acknowledges
+  that or its own `evt.owner.answer` or `evt.owner.said`. There it ends, or the other does the same work
+  and it then goes on. The outcome must be that of one instance: each message, and each value of the
+  documents in order, those that a proposal gets from two tasks in any order. The question whether a
+  tapped rule needed its tap is left out, and so is the count of the cards, which has its own tests.
 
 ## The question of a release
 
@@ -499,6 +503,7 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.decision.<thread>.<decision>` | A decision that the record dropped, and the revision that had it |
 | `doc.owner.change.<thread>.<change>` | A change that the record dropped |
 | `doc.owner.pending.<request>` | An input that is not finished, and for a decision what its event says and the last event's place before it |
+| `doc.owner.not-done.<kind>.<request>` | The place of a request whose reply was not `done`. It goes once the same id is asked again and done |
 | `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, the proposal that passed it on, and the last event's place before the message's own event. An answer to unit release has one too, though no note |
 | `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; what its cards are counted by; its last state once the record has dropped it |
 | `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, the last event's place before a decision's event, and what its events said so far |

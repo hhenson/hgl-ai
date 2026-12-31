@@ -8,6 +8,7 @@ use hgl_ai_kit::{
     clock::utc_stamp,
     hub::memory::{self, Ev, Stored},
 };
+use hgl_ai_owner::over::Over;
 use tokio::sync::watch;
 
 use super::{
@@ -64,22 +65,28 @@ enum At {
     Step(String, usize),
     /// With all done, before the hub knows that.
     Acknowledges,
+    /// The same with this event of the unit's own.
+    AcknowledgesOwn(&'static str),
 }
+
+/// What the unit says of the owner's words, and reads itself.
+const OWN: [&str; 2] = ["evt.owner.answer", "evt.owner.said"];
 
 /// One that is held.
 enum Point {
     Step(Stopped),
-    Acknowledges(memory::Gate),
+    /// Before the acknowledgement of the message at this place.
+    Acknowledges(memory::Gate, Place),
 }
 
 impl Point {
     /// Which of the two it is.
-    async fn reached(&self) -> usize {
+    async fn reached(&self, steps: &Steps) -> usize {
         match self {
             Self::Step(step) => step.reached().await,
-            Self::Acknowledges(gate) => {
+            Self::Acknowledges(gate, place) => {
                 gate.reached().await;
-                0
+                steps.given(place)
             }
         }
     }
@@ -87,7 +94,7 @@ impl Point {
     fn open(&self) {
         match self {
             Self::Step(step) => step.open(),
-            Self::Acknowledges(gate) => gate.open(),
+            Self::Acknowledges(gate, _) => gate.open(),
         }
     }
 }
@@ -113,7 +120,7 @@ impl Pair {
             hears: self.hears[by].clone(),
         };
         let live = Arc::new(Live::fixed(tuning));
-        service::start(Arc::new(twin), live).await.unwrap()
+        service::start(Arc::new(Over(twin)), live).await.unwrap()
     }
 
     /// What comes from here on is given to this one of the two.
@@ -386,7 +393,8 @@ fn beside(name: &str) -> bool {
 /// the act is not offered.
 const UNTAPPED: &str = "-untapped";
 
-/// What each value has that the one before had not, in the order of their text.
+/// What each value has that the one before had not, and what it has no more, in the order of their
+/// text; then the last value.
 fn changes(values: &[Value]) -> Vec<Value> {
     let fields = |value: &Value| {
         let mut fields = value.as_object().unwrap().clone();
@@ -395,18 +403,26 @@ fn changes(values: &[Value]) -> Vec<Value> {
         fields
     };
     let mut before = serde_json::Map::new();
+    let mut free = None;
     let mut all = Vec::new();
     for value in values {
-        let now = fields(value);
+        let mut now = fields(value);
+        // [`UNTAPPED`]
+        let asked = now.remove("free") != free;
+        free = value["since"].get("free").cloned();
         let mut new = now.clone();
         new.retain(|field, value| before.get(field) != Some(value));
-        before = now;
-        // [`UNTAPPED`]
-        if new.keys().ne(["free"]) {
-            all.push(new.into());
+        let gone: Vec<_> = before
+            .keys()
+            .filter(|field| !now.contains_key(*field))
+            .collect();
+        if !(asked && new.is_empty() && gone.is_empty()) {
+            all.push(json!({ "new": new, "gone": gone }));
         }
+        before = now;
     }
     all.sort_by_key(Value::to_string);
+    all.push(before.into());
     all
 }
 
@@ -469,7 +485,7 @@ fn results(bus: &MemoryHub) -> Vec<(String, Value)> {
 fn unsettled(bus: &MemoryHub) -> Vec<Place> {
     let mut all = bus.stored();
     all.retain(|m| {
-        let own = ["evt.owner.answer", "evt.owner.said"].contains(&m.subject.as_str());
+        let own = OWN.contains(&m.subject.as_str());
         let v: Value = serde_json::from_slice(&m.bytes).unwrap();
         let mut done = bus.events(&m.place).into_iter();
         (own || v["env"]["id"] == "x-1") && !done.any(|e| matches!(e, Ev::Ack | Ev::Term))
@@ -508,7 +524,13 @@ async fn alone(comes: Comes) -> (Vec<(String, Value)>, Vec<At>) {
         points[..n].iter().filter(same).count()
     };
     let at = (0..points.len()).map(|n| At::Step(points[n].name.clone(), passed(n)));
-    (results(&bus), at.chain([At::Acknowledges]).collect())
+    let said = |subject: &&str| {
+        let name = format!("publish {subject}");
+        points.iter().any(|step| step.name == name)
+    };
+    let own = OWN.into_iter().filter(said).map(At::AcknowledgesOwn);
+    let all = at.chain([At::Acknowledges]).chain(own).collect();
+    (results(&bus), all)
 }
 
 /// One of two instances is held there, with both up since before the first write.
@@ -516,35 +538,53 @@ async fn both(comes: Comes, all: &[At], held: usize, then: Then, want: &[(String
     let case = format!("{comes:?}, {:?}, {then:?}", all[held]);
     let scene = Scene::of(comes).await;
     let fleet = &scene.gate.fleet;
+    let steps = &scene.pair.steps;
     // A stream has one count of its places, so the next one is known.
+    let next = |stream: &str| {
+        let mut stored = fleet.bus.stored();
+        stored.retain(|m| m.place.stream == stream);
+        let last = stored.iter().map(|m| m.place.seq).max();
+        Place::new(stream, last.unwrap_or_default() + 1)
+    };
     let request = scene.draft.kind.starts_with("req.");
-    let stream = if request { "REQ" } else { "EVT" };
-    let stored = fleet.bus.stored();
-    let last = stored
-        .iter()
-        .filter(|m| m.place.stream == stream)
-        .map(|m| m.place.seq);
-    let own = Place::new(stream, last.max().unwrap_or_default() + 1);
+    let own = next(if request { "REQ" } else { "EVT" });
+    let acknowledges = |place: &Place| {
+        let gate = fleet.bus.gate(&format!("ack:{place}"));
+        Point::Acknowledges(gate, place.clone())
+    };
     let hold = |at: &At| match at {
-        At::Step(name, passed) => Point::Step(scene.pair.steps.hold(nth(name, *passed))),
-        At::Acknowledges => Point::Acknowledges(fleet.bus.gate(&format!("ack:{own}"))),
+        At::Step(name, passed) => Point::Step(steps.hold(nth(name, *passed))),
+        At::Acknowledges => acknowledges(&own),
+        // Its place is known once it is about to go out.
+        At::AcknowledgesOwn(subject) => {
+            Point::Step(steps.hold(nth(&format!("publish {subject}"), 0)))
+        }
     };
     // The first has it, and has written nothing yet, as the second comes up.
     let begins = hold(&all[0]);
     let gate = (held > 0).then(|| hold(&all[held]));
     let (place, asker) = scene.comes().await;
     assert_eq!(place, own, "{case}");
-    begins.reached().await;
+    begins.reached(steps).await;
     let second = scene.pair.start(fleet, 1, Tuning::default()).await;
-    let gate = match gate {
+    let mut gate = match gate {
         Some(gate) => {
             begins.open();
             gate
         }
         None => begins,
     };
+    if let At::AcknowledgesOwn(subject) = &all[held] {
+        gate.reached(steps).await;
+        let place = next("EVT");
+        let said = std::mem::replace(&mut gate, acknowledges(&place));
+        said.open();
+        gate.reached(steps).await;
+        let mut stored = fleet.bus.stored().into_iter();
+        assert!(stored.any(|m| m.place == place && m.subject == *subject));
+    }
     // The second can have an event that came of it, and be the one that is held.
-    let by = gate.reached().await;
+    let by = gate.reached(steps).await;
     let mut two = [Some(scene.gate.up), Some(second)];
     match then {
         Then::Ends => {
@@ -836,4 +876,46 @@ async fn an_accepted_answer_is_finished_by_the_other() {
         second.stop().await.unwrap();
         answered_once(&fleet, &name).await;
     }
+}
+
+/// A request that came too late was refused. The same id asked again, while that refusal is still
+/// there, is another request: its reply takes the refusal's place, once.
+#[tokio::test]
+async fn a_request_that_was_late_is_answered_when_it_is_asked_again() {
+    let mut gate = Gate::new().await;
+    let (pair, second) = two(&mut gate, Tuning::default()).await;
+    let bus = gate.fleet.bus.clone();
+    let now = gate.fleet.clock.now();
+    // The hub in memory would give the later one a subject of its own, which NATS does not.
+    let asks = |until| {
+        let env = json!({ "id": "r-9", "kind": "req.owner.answer", "v": 1, "sender": "console",
+            "time": utc_stamp(now), "until": utc_stamp(until), "reply": "_INBOX.console.r-9" });
+        let msg = json!({ "env": env, "body": say(&gate.thread, "And now?") });
+        bus.inject("req.owner.answer", msg.to_string().into_bytes())
+    };
+    let states = |h: &MemoryHub| {
+        let mut all = h.replies();
+        all.retain(|(subject, _)| subject == "_INBOX.console.r-9");
+        let state = |(_, m): &(String, Message)| Reply::of(&m.body).unwrap().1.state;
+        all.iter().map(state).collect::<Vec<_>>()
+    };
+    let late = asks(now - Duration::minutes(1));
+    bus.until(|h| h.events(&late).contains(&Ev::Ack)).await;
+    assert_eq!(states(&bus), [State::Refused]);
+
+    let place = Place::new("REQ", late.seq + 1);
+    let held = bus.gate(&format!("ack:{place}"));
+    assert_eq!(asks(now + Duration::hours(1)), place);
+    held.reached().await;
+    assert_eq!(states(&bus), [State::Refused, State::Done]);
+    // The other is given it too, and leaves the reply as it is.
+    pair.only(1);
+    bus.redeliver(&place);
+    bus.until(|h| h.events(&place).contains(&Ev::Ack)).await;
+    held.open();
+    gate.up.stop().await.unwrap();
+    second.stop().await.unwrap();
+    assert_eq!(states(&bus), [State::Refused, State::Done]);
+    let texts = gate.fleet.texts(&gate.thread).await;
+    assert_eq!(texts.iter().filter(|text| *text == "And now?").count(), 1);
 }

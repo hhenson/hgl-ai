@@ -1,15 +1,12 @@
 //! The hub as each of two instances of the unit has it: what they write goes through [`Steps`],
 //! where a test sees it and holds one of them, and a test says which of them is given anything.
 
-use std::{future::Future, sync::Arc};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt as _;
-use hgl_ai_kit::{
-    Answer, Clock, Deliveries, Doc, Draft, EventStep, Held, Hub, HubError, Message, Place,
-    Revision, Revisions, Seat, SendReceipt, Time,
-    hub::{Result, memory::MemoryClient},
-};
+use hgl_ai_kit::{Deliveries, Hub, Place, hub::memory::MemoryClient};
+use hgl_ai_owner::over::Layer;
 use serde_json::Value;
 use tokio::sync::{Notify, watch};
 
@@ -38,6 +35,8 @@ struct Hold {
 struct State {
     steps: Vec<Step>,
     holds: Vec<Hold>,
+    /// The place of each message that one was given, and which.
+    given: Vec<(Place, usize)>,
 }
 
 /// The writes of both, in the order in which they were begun.
@@ -75,13 +74,15 @@ impl Steps {
         Stopped { steps, n }
     }
 
-    async fn step<T>(
-        &self,
-        by: usize,
-        name: String,
-        value: Value,
-        write: impl Future<Output = Result<T>>,
-    ) -> Result<T> {
+    /// Which of the two was given the message at `place` last.
+    pub(super) fn given(&self, place: &Place) -> usize {
+        let state = self.0.borrow();
+        let mut given = state.given.iter();
+        given.rfind(|(at, _)| at == place).unwrap().1
+    }
+
+    /// A step begins, once a test that holds it lets it go: its number.
+    async fn begin(&self, by: usize, name: String, value: Value) -> usize {
         let mut n = 0;
         let mut held = None;
         self.0.send_modify(|state| {
@@ -103,10 +104,7 @@ impl Steps {
         if let Some(open) = held {
             open.notified().await;
         }
-        let done = write.await;
-        self.0
-            .send_modify(|state| state.steps[n].done = Some(done.is_ok()));
-        done
+        n
     }
 }
 
@@ -140,9 +138,25 @@ pub(super) struct Twin {
     pub(super) hears: Arc<watch::Sender<bool>>,
 }
 
-impl Twin {
+#[async_trait]
+impl Layer for Twin {
+    fn hub(&self) -> &dyn Hub {
+        &self.hub
+    }
+
+    async fn before(&self, what: &str, name: &str, value: &Value) -> usize {
+        let name = format!("{what} {name}");
+        self.steps.begin(self.by, name, value.clone()).await
+    }
+
+    fn after(&self, write: usize, _name: &str, done: bool) {
+        let over = |state: &mut State| state.steps[write].done = Some(done);
+        self.steps.0.send_modify(over);
+    }
+
     fn given(&self, all: Deliveries) -> Deliveries {
         let from = (all, self.hears.subscribe());
+        let (steps, by) = (self.steps.clone(), self.by);
         futures::stream::unfold(from, |(mut all, mut hears)| async move {
             loop {
                 hears.wait_for(|hears| *hears).await.ok()?;
@@ -156,143 +170,14 @@ impl Twin {
                 }
             }
         })
+        .inspect(move |next| {
+            if let Ok(d) = next
+                && let Ok(m) = &d.message
+            {
+                let place = m.place.clone();
+                steps.0.send_modify(|state| state.given.push((place, by)));
+            }
+        })
         .boxed()
-    }
-
-    async fn writes<T>(
-        &self,
-        what: &str,
-        name: &str,
-        value: &Value,
-        write: impl Future<Output = Result<T>>,
-    ) -> Result<T> {
-        let name = format!("{what} {name}");
-        self.steps.step(self.by, name, value.clone(), write).await
-    }
-}
-
-#[async_trait]
-impl Hub for Twin {
-    fn identity(&self) -> &str {
-        self.hub.identity()
-    }
-
-    fn host(&self) -> Option<&str> {
-        self.hub.host()
-    }
-
-    fn clock(&self) -> Arc<dyn Clock> {
-        self.hub.clock()
-    }
-
-    async fn publish(&self, event: Draft) -> Result<SendReceipt> {
-        let (kind, body) = (event.kind.clone(), event.body.clone());
-        self.writes("publish", &kind, &body, self.hub.publish(event))
-            .await
-    }
-
-    async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
-        let (kind, body) = (note.kind.clone(), note.body.clone());
-        self.writes("note", &kind, &body, self.hub.send_note(seat, note))
-            .await
-    }
-
-    async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
-        let (kind, body) = (note.kind.clone(), note.body.clone());
-        self.writes("note", &kind, &body, self.hub.send_note_to(seat, note))
-            .await
-    }
-
-    async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
-        let (kind, body) = (request.kind.clone(), request.body.clone());
-        self.writes("ask", &kind, &body, self.hub.request(request, until))
-            .await
-    }
-
-    async fn requests(&self, unit: &str) -> Result<Deliveries> {
-        Ok(self.given(self.hub.requests(unit).await?))
-    }
-
-    async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
-        self.hub.pass(request, host).await
-    }
-
-    async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        let write = self.hub.answer(request, body.clone());
-        self.writes("reply", &request.env.id, &body, write).await
-    }
-
-    async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
-        let write = self.hub.answer_if_empty(request, body.clone());
-        self.writes("reply", &request.env.id, &body, write).await
-    }
-
-    async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
-        Ok(self.given(self.hub.consume(durable, filters).await?))
-    }
-
-    async fn fetch(&self, id: &str) -> Result<Option<Message>> {
-        self.hub.fetch(id).await
-    }
-
-    async fn events_tail(&self) -> Result<Place> {
-        self.hub.events_tail().await
-    }
-
-    async fn event_next(
-        &self,
-        filters: &[String],
-        after: &Place,
-        through: &Place,
-    ) -> Result<EventStep> {
-        self.hub.event_next(filters, after, through).await
-    }
-
-    async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
-        self.hub.settled(identity, durable, place).await
-    }
-
-    async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
-        self.hub.doc_get(name).await
-    }
-
-    async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
-        self.hub.doc_get_at(name, revision).await
-    }
-
-    async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
-        let write = self.hub.doc_create(name, value.clone());
-        self.writes("create", name, &value, write).await
-    }
-
-    async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
-        let write = self.hub.doc_update(name, value.clone(), revision);
-        self.writes("put", name, &value, write).await
-    }
-
-    async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
-        let write = self.hub.doc_delete(name, revision);
-        self.writes("delete", name, &Value::Null, write).await
-    }
-
-    async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-        self.hub.doc_watch(name).await
-    }
-
-    async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
-        self.hub.doc_watch_all(prefix).await
-    }
-
-    async fn doc_hold(&self, prefix: &str) -> Result<Held> {
-        self.hub.doc_hold(prefix).await
-    }
-
-    async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        self.hub.doc_keys(prefix).await
-    }
-
-    // The kit asks these of a unit on more than one host, or of one that serves notes.
-    async fn addressed_requests(&self, unit: &str) -> Result<Deliveries> {
-        Err(HubError::Invalid(format!("{unit} is on one host")))
     }
 }

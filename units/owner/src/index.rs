@@ -15,16 +15,14 @@ use std::{
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use hgl_ai_kit::{
-    Answer, Check, Clock, Deliveries, Doc, Draft, EventStep, Held as HeldSet, HeldDocs, Hub,
-    HubError, Message, Place, Revision, Seat, SendReceipt, Time, hub,
-};
+use hgl_ai_kit::{Check, Doc, HeldDocs, Hub, HubError, Time, hub};
 use serde_json::{Value, json};
 
 use crate::{
     acts::Acts,
     kept::Records,
     model::{Thread, check_id, day_title, derived, message_id},
+    over::{Layer, Over},
     schema,
     settings::Live,
     store::{self, Error},
@@ -362,143 +360,38 @@ impl Index {
 /// the next search. It is noted before the write, whose outcome can stay unknown. The cards
 /// are counted again at once, so for them it is noted after the write.
 pub struct Noted<'a> {
-    pub hub: &'a dyn Hub,
-    pub index: &'a Arc<Index>,
+    hub: &'a dyn Hub,
+    index: &'a Arc<Index>,
 }
 
 /// `doc.owner.<kind>.<thread>`, and more tokens for what is kept beside a record.
 fn thread_of(name: &str) -> Option<&str> {
-    name.split('.').nth(3).filter(|id| check_id(id).is_ok())
+    let key = name.strip_prefix("doc.owner.")?;
+    key.split('.').nth(1).filter(|id| check_id(id).is_ok())
 }
 
-impl Noted<'_> {
-    fn note(&self, name: &str) {
-        if let Some(id) = thread_of(name) {
-            self.index.held().touched.insert(id.to_owned());
-        }
-    }
-
-    fn wrote(&self, name: &str) {
-        if let Some(id) = thread_of(name) {
-            self.index.acts.touch(id);
-        }
+impl<'a> Noted<'a> {
+    pub fn over(hub: &'a dyn Hub, index: &'a Arc<Index>) -> Over<Self> {
+        Over(Self { hub, index })
     }
 }
 
 #[async_trait]
-impl Hub for Noted<'_> {
-    fn identity(&self) -> &str {
-        self.hub.identity()
+impl Layer for Noted<'_> {
+    fn hub(&self) -> &dyn Hub {
+        self.hub
     }
 
-    fn host(&self) -> Option<&str> {
-        self.hub.host()
+    async fn before(&self, _what: &str, name: &str, _value: &Value) -> usize {
+        if let Some(id) = thread_of(name) {
+            self.index.held().touched.insert(id.to_owned());
+        }
+        0
     }
 
-    fn clock(&self) -> Arc<dyn Clock> {
-        self.hub.clock()
-    }
-
-    async fn publish(&self, event: Draft) -> hub::Result<SendReceipt> {
-        self.hub.publish(event).await
-    }
-
-    async fn send_note(&self, seat: &str, note: Draft) -> hub::Result<SendReceipt> {
-        self.hub.send_note(seat, note).await
-    }
-
-    async fn send_note_to(&self, seat: &Seat, note: Draft) -> hub::Result<SendReceipt> {
-        self.hub.send_note_to(seat, note).await
-    }
-
-    async fn request(&self, request: Draft, until: Time) -> hub::Result<Answer> {
-        self.hub.request(request, until).await
-    }
-
-    async fn requests(&self, unit: &str) -> hub::Result<Deliveries> {
-        self.hub.requests(unit).await
-    }
-
-    async fn pass(&self, request: &Message, host: &str) -> hub::Result<SendReceipt> {
-        self.hub.pass(request, host).await
-    }
-
-    async fn answer(&self, request: &Message, body: Value) -> hub::Result<()> {
-        self.hub.answer(request, body).await
-    }
-
-    async fn consume(&self, durable: &str, filters: &[String]) -> hub::Result<Deliveries> {
-        self.hub.consume(durable, filters).await
-    }
-
-    async fn fetch(&self, id: &str) -> hub::Result<Option<Message>> {
-        self.hub.fetch(id).await
-    }
-
-    async fn events_tail(&self) -> hub::Result<Place> {
-        self.hub.events_tail().await
-    }
-
-    async fn event_next(
-        &self,
-        filters: &[String],
-        after: &Place,
-        through: &Place,
-    ) -> hub::Result<EventStep> {
-        self.hub.event_next(filters, after, through).await
-    }
-
-    async fn settled(&self, identity: &str, durable: &str, place: &Place) -> hub::Result<bool> {
-        self.hub.settled(identity, durable, place).await
-    }
-
-    async fn doc_get(&self, name: &str) -> hub::Result<Option<Doc>> {
-        self.hub.doc_get(name).await
-    }
-
-    async fn doc_get_at(&self, name: &str, revision: Revision) -> hub::Result<Option<Doc>> {
-        self.hub.doc_get_at(name, revision).await
-    }
-
-    async fn doc_create(&self, name: &str, value: Value) -> hub::Result<Revision> {
-        self.note(name);
-        let done = self.hub.doc_create(name, value).await;
-        self.wrote(name);
-        done
-    }
-
-    async fn doc_update(
-        &self,
-        name: &str,
-        value: Value,
-        revision: Revision,
-    ) -> hub::Result<Revision> {
-        self.note(name);
-        let done = self.hub.doc_update(name, value, revision).await;
-        self.wrote(name);
-        done
-    }
-
-    async fn doc_delete(&self, name: &str, revision: Revision) -> hub::Result<()> {
-        self.note(name);
-        let done = self.hub.doc_delete(name, revision).await;
-        self.wrote(name);
-        done
-    }
-
-    async fn doc_watch(&self, name: &str) -> hub::Result<hgl_ai_kit::Revisions> {
-        self.hub.doc_watch(name).await
-    }
-
-    async fn doc_watch_all(&self, prefix: &str) -> hub::Result<hgl_ai_kit::Revisions> {
-        self.hub.doc_watch_all(prefix).await
-    }
-
-    async fn doc_hold(&self, prefix: &str) -> hub::Result<HeldSet> {
-        self.hub.doc_hold(prefix).await
-    }
-
-    async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
-        self.hub.doc_keys(prefix).await
+    fn after(&self, _write: usize, name: &str, _done: bool) {
+        if let Some(id) = thread_of(name) {
+            self.index.acts.touch(id);
+        }
     }
 }
