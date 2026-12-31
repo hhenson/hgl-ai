@@ -147,6 +147,10 @@ pub struct WorkRecord {
     /// program before this field and the one after read each other's journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headline: Option<(String, String)>,
+    /// The last passing Ready run by its head, as the author's later turns are shown it
+    /// (hgl-ai#7200). The turn that the pass starts runs no model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed: Option<(String, String)>,
     /// The newest assign or send-back that a writer began with ([`crate::job::Job::order`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<String>,
@@ -190,6 +194,12 @@ impl WorkRecord {
             .as_ref()
             .filter(|(at, _)| at == head)
             .map(|(_, text)| text.as_str())
+    }
+
+    /// The record of the passing Ready run at `head`.
+    pub(crate) fn passed(&self, head: &str) -> Option<&str> {
+        let kept = self.passed.as_ref().filter(|(at, _)| at == head);
+        kept.map(|(_, text)| text.as_str())
     }
 
     pub fn activate(&mut self, next: Successor) {
