@@ -13,6 +13,7 @@ dir=$work/units/coordinator
 mkdir -p "$dir/tests"
 # The service is the release build. The tests have Cargo's test profile, as the gate's
 # `cargo test` has: optimised, they would hide a stack overflow (hgl-ai#3833).
+# Only the dependencies are optimised in it, by `Cargo.toml`.
 build() {
     cargo "$@" --locked --message-format=json > "$work/built" || { cat "$work/built"; exit 1; }
 }
