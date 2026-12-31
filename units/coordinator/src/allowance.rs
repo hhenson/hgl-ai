@@ -194,6 +194,12 @@ impl Known {
             let mut saved = Saved::deserialize(&d.value)?;
             let mut revision = d.revision;
             if saved.logins.iter().any(|k| k.signed.undated()) {
+                // The watcher and dispatch can see the same revision at
+                // different EVT tails. Serialize from the first tail read
+                // through its CAS so a later inference cannot win the race.
+                // Already dated documents never take this lock.
+                static MIGRATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+                let _migration = MIGRATION.lock().await;
                 let state = hub.stream_state("evt.forge.pr").await?;
                 for (i, kept) in saved.logins.iter_mut().enumerate() {
                     if kept.signed.undated() {

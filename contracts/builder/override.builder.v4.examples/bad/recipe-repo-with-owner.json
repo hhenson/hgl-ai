@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000607",
+    "kind": "req.builder.override",
+    "v": 4,
+    "time": "20261231T150000Z",
+    "sender": "operator",
+    "until": "20261231T150500Z",
+    "reply": "_INBOX.operator.607"
+  },
+  "body": {
+    "way": "recipe",
+    "item": {
+      "id": "repository",
+      "repo": "example-owner/hgl_std"
+    },
+    "reason": "the landed recipe was not taken"
+  }
+}

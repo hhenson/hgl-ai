@@ -796,6 +796,15 @@ async fn a_legacy_login_is_dated_by_its_document_before_evt_replacement() {
 
 #[tokio::test]
 async fn a_rewritten_legacy_list_can_still_hold_places_beyond_the_new_evt() {
+    rewritten_list(false).await;
+}
+
+#[tokio::test]
+async fn dispatch_keeps_the_old_places_seen_by_a_watcher_still_writing() {
+    rewritten_list(true).await;
+}
+
+async fn rewritten_list(overlap: bool) {
     let (p, _, ctx, _) = setup().await;
     ctx.hub
         .doc_create(
@@ -820,12 +829,40 @@ async fn a_rewritten_legacy_list_can_still_hold_places_beyond_the_new_evt() {
     // The watcher sees the old places beyond the tail. By the time the
     // queued sign-ins reach dispatch, unrelated traffic has hidden that fact.
     let (watching, idle) = idling(&ctx, WAITS);
-    tokio::select! {
-        never = hgl_ai_coordinator::watch(watching.hub, Live::default(), Default::default()) => match never {},
-        () = idle.notified() => (),
+    let watch = hgl_ai_coordinator::watch(watching.hub, Live::default(), Default::default());
+    tokio::pin!(watch);
+    let mut readings = [3, 4, 2].into_iter().zip(LOGINS);
+    if overlap {
+        let gate = p.hub.gate(&format!("put:{WAITS}"));
+        tokio::select! {
+            never = &mut watch => match never {},
+            () = gate.reached() => (),
+        }
+        super::review::routing::upgrade(&p, 100);
+        let (seq, (host, login)) = readings.next().unwrap();
+        let m = read_login(seq, host, login, true);
+        let d = dispatch();
+        let read = p.hub.gate(&format!("get:{WAITS}"));
+        let handling = d.handle(&ctx, &m);
+        tokio::pin!(handling);
+        tokio::select! {
+            result = &mut handling => panic!("dispatch skipped the login list: {result:?}"),
+            () = read.reached() => read.open(),
+        }
+        // Give dispatch the first chance to migrate the same revision.
+        tokio::select! {
+            biased;
+            result = handling => assert_eq!(result, Handled::Done),
+            never = async { gate.open(); watch.await } => match never {},
+        }
+    } else {
+        tokio::select! {
+            never = watch => match never {},
+            () = idle.notified() => (),
+        }
+        super::review::routing::upgrade(&p, 100);
     }
-    super::review::routing::upgrade(&p, 100);
-    for (seq, (host, login)) in [3, 4, 2].into_iter().zip(LOGINS) {
+    for (seq, (host, login)) in readings {
         let m = read_login(seq, host, login, true);
         assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
     }

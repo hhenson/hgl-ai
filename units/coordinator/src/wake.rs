@@ -16,7 +16,7 @@ use futures::{
 use hgl_ai_kit::{About, Check, Doc, Draft, Hub, HubError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, convert::Infallible, sync::Arc};
 
 pub(crate) const WAITS: &str = "doc.coordinator.waits";
 const TIMELINE_RULE: &str = "timeline-caught-up";
@@ -302,7 +302,7 @@ async fn behind(hub: &dyn Hub) -> Result<Vec<String>> {
 
 /// Wake each parked row, each ask, bind and operator's step that is due again,
 /// and the tasks that wait for an allowance or for the owner.
-pub async fn watch(hub: Arc<dyn Hub>, tuning: Live, kept: Kept) -> std::convert::Infallible {
+pub async fn watch(hub: Arc<dyn Hub>, tuning: Live, kept: Kept) -> Infallible {
     use crate::{again, allowance, question, watcher::supervise};
     let shared = hub.as_ref();
     let retry = |list: &'static again::List| {

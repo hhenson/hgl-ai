@@ -1461,3 +1461,140 @@ mod effort_offers;
 
 #[path = "routing/watch_faults.rs"]
 mod watch_faults;
+
+#[tokio::test]
+async fn five_moves_for_sixty_waiting_changes() {
+    let (p, _, ctx, _answering) = answered().await;
+    let d = service();
+    for n in 0..60 {
+        let issue = 100 + n;
+        let base = 10 + 6 * n;
+        labels(&p, &ctx, base, "demo", issue, "ordinary").await;
+        let mut end = writer(base + 1);
+        for key in ["seat", "task"] {
+            end.body[key]["issue"] = json!(issue);
+        }
+        let mut r = ready(base + 2, HEAD, None);
+        r.body = json!({"text":"Ready"});
+        for mut m in [
+            end,
+            r,
+            pr(base + 3, "unlabelled", HEAD, None),
+            pr(base + 4, "read", HEAD, None),
+            pr(base + 5, "opened-with-files", HEAD, Some(issue)),
+        ] {
+            let a = m.env.about.as_mut().unwrap();
+            if a.issue.is_some() {
+                a.issue = Some(issue);
+            }
+            if a.pr.is_some() {
+                a.pr = Some(200 + n);
+            }
+            assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+        }
+    }
+    assert_eq!(inputs(&ctx).await.len(), 60);
+    let mut backlog = Vec::new();
+    for tip in 1..=5 {
+        for n in 0..60 {
+            let mut m = status(1000 + tip * 60 + n, &format!("{tip:040x}"));
+            m.env.about.as_mut().unwrap().pr = Some(200 + n);
+            m.body["pr"] = json!(200 + n);
+            m.body["request"] = json!(format!("land-{n}"));
+            inject(&p, &mut m);
+            backlog.push(m);
+        }
+    }
+    let (counting, calls) = altered::counted(&ctx);
+    // One read prepares the main write. Each routed task reads main again.
+    let main_reads = |calls: &[String]| {
+        calls
+            .iter()
+            .filter(|c| *c == "doc_get doc.coordinator.main.demo")
+            .count()
+    };
+    let mut total = 0;
+    for (index, m) in backlog.iter().enumerate() {
+        assert_eq!(d.handle(&counting, m).await, Handled::Done);
+        let calls = std::mem::take(&mut *calls.lock().unwrap());
+        assert!(!calls.iter().any(|c| c == "doc_keys doc.coordinator.task."));
+        match index {
+            0..240 => assert_eq!(main_reads(&calls), 1),
+            240 => assert_eq!(main_reads(&calls), 61),
+            _ => assert_eq!(main_reads(&calls), 2),
+        }
+        total += calls.len();
+    }
+    // Includes writes, lookahead and one repository pass. The first two
+    // events alone used to cost 1,517 reads each, without an archive scan.
+    assert!(total < 12_000, "{total}");
+    let main = ctx
+        .hub
+        .doc_get("doc.coordinator.main.demo")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(main.value["at"], backlog.last().unwrap().place.seq);
+    assert_eq!(main.value["main"], format!("{:040x}", 5));
+    assert!(main.value.get("reviews_due").is_none());
+    let pool = ctx
+        .hub
+        .doc_get("doc.coordinator.pool")
+        .await
+        .unwrap()
+        .unwrap();
+    for (n, m) in backlog[240..].iter().enumerate() {
+        let issue = 100 + n;
+        let key = format!("doc.coordinator.task.demo.{issue}");
+        let doc = if pool.value["row"]["task"]["issue"] == issue {
+            &pool
+        } else {
+            &ctx.hub.doc_get(&key).await.unwrap().unwrap()
+        };
+        let heard = &doc.value["row"]["refusals"]["heard"];
+        assert_eq!(heard[format!("land-{n}")]["seq"], m.place.seq);
+    }
+
+    // A fresh statement in the same words routes just its own PR.
+    let mut again = backlog.last().unwrap().clone();
+    again.env.id = "another-status".into();
+    inject(&p, &mut again);
+    assert_eq!(d.handle(&counting, &again).await, Handled::Done);
+    assert_eq!(main_reads(&std::mem::take(&mut *calls.lock().unwrap())), 2);
+
+    // Even after restart the record alone settles an old delivery.
+    assert_eq!(
+        service().handle(&counting, &backlog[0]).await,
+        Handled::Done
+    );
+    let reads = calls.lock().unwrap();
+    assert_eq!(main_reads(&reads), 1);
+    assert!(!reads.iter().any(|c| c == "event_next evt.lander.status"));
+}
+
+#[tokio::test]
+async fn a_main_change_still_needs_its_pass_after_a_cut() {
+    let (p, _, ctx, _a) = answered().await;
+    let mut first = status(10, MAIN);
+    inject(&p, &mut first);
+    let mut invalid = status(11, NEXT);
+    invalid.body["main"] = json!("bad");
+    inject(&p, &mut invalid);
+    p.hub.cut("doc.coordinator.main.demo", 1);
+    assert!(matches!(
+        service().handle(&ctx, &first).await,
+        Handled::Stuck(_)
+    ));
+    let saved = async || {
+        ctx.hub
+            .doc_get("doc.coordinator.main.demo")
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+    };
+    assert_eq!(saved().await["reviews_due"], true);
+    play(&ctx, &first).await;
+    assert!(saved().await.get("reviews_due").is_none());
+    assert_eq!(saved().await["main"], MAIN);
+}

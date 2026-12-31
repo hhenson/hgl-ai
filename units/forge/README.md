@@ -347,13 +347,25 @@ sides of it (#4545). It does not if a later row is a push to that commit, since
 the rows can be out of order. The pending batch
 saves both the timeline position and the branch update count.
 
-Each verified position also saves its place in the activity feed. A
-later read stops there, so its cost does not grow with the age of the
-PR. The rows of the newest page are read again, since a row can appear
+Each verified position saves the creation second and activity ID, in
+that order. The adaptor rebuilds older ID-only positions. A later read
+stops at the saved pair and requires the timeline to confirm any unpublished
+push. The rows of the newest page are read again, since a row can appear
 late. If the read limit comes before the saved place, the timeline must
 show no closure since then and no push that the feed rows do not explain.
-A PR that was bound before this place was saved needs one full read.
-Rows that arrive during a read do not end it. A read with no saved place ends
+Scans and deliveries queue a background read for each open local PR.
+Periodic reads refresh it. Ready waits for a queued first read even
+when the head moves. The worker saves a position before any pending
+moves so Ready can still prove them. It keeps the matching close and
+reopen evidence until the saved push passes the reopen. It spends no
+push receipt.
+The first walk catches up with a second pass and saves its place only
+if the PR cursor is unchanged. Ready reports a failed proof once, even
+if a periodic read has already queued its retry.
+When a page moves, the reader finds the last row it took and continues
+after it. A changed row at that ID contradicts the read. The warning
+names the failure and the number of pages requested.
+A read with no saved place ends
 at the PR's creation if the PR's own row is missing, and at the creation of its
 task if the branch has no earlier row. A task's branch must not be older.
 

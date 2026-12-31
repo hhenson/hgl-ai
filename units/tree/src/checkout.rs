@@ -489,8 +489,13 @@ impl Trees {
                 format!("requested {kind} is not on the forge"),
             ));
         }
-        self.fetch_commits(clone, &url, &ids)
-            .map_err(|_| TreeError::BranchBlocked(format!("could not fetch the requested {kind}")))
+        self.fetch_commits(clone, &url, &ids).map_err(|error| {
+            crate::restore::probe_failure(
+                &format!("could not fetch the requested {kind}"),
+                "fetch",
+                error,
+            )
+        })
     }
 
     pub(super) fn take_exact_head(

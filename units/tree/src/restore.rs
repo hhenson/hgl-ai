@@ -11,6 +11,52 @@ use crate::{Result, TaskFile, TreeError, Trees};
 // Bound Git's argument list even for repositories with many published branches.
 pub(crate) const TIPS_PER_COMMAND: usize = 1024;
 
+/// Git and remote helpers can echo credentials, URLs and arbitrary server text.
+/// Report only recognized diagnostics, never the command arguments or free text.
+pub(crate) fn probe_failure(what: &str, op: &str, error: TreeError) -> TreeError {
+    let detail = match error {
+        TreeError::Git { code, stderr, .. } => {
+            let lower = stderr.to_ascii_lowercase();
+            let cause = [
+                "Could not resolve host",
+                "Could not resolve hostname",
+                "Name or service not known",
+                "Temporary failure in name resolution",
+                "Authentication failed",
+                "Permission denied",
+                "could not read Username",
+                "could not read Password",
+                "Host key verification failed",
+                "No space left on device",
+                "Read-only file system",
+                "Input/output error",
+                "unable to write",
+                "insufficient permission",
+                "repository not found",
+                "Connection refused",
+                "Connection timed out",
+                "Failed to connect",
+                "SSL certificate problem",
+                "Network is unreachable",
+                "early EOF",
+                "not our ref",
+                "could not read from remote repository",
+            ]
+            .into_iter()
+            .find(|cause| lower.contains(&cause.to_ascii_lowercase()))
+            .unwrap_or("unrecognized Git error");
+            let status = code.map_or_else(|| "signal".to_owned(), |c| format!("exit {c}"));
+            format!("{status}, {cause}")
+        }
+        TreeError::Io { source, .. } if source.kind() == std::io::ErrorKind::TimedOut => {
+            "deadline expired".into()
+        }
+        TreeError::Io { source, .. } => format!("{:?}", source.kind()),
+        _ => "could not run Git".into(),
+    };
+    TreeError::BranchBlocked(format!("{what} (git {op}, {detail})"))
+}
+
 fn blocked(why: &str) -> TreeError {
     TreeError::BranchBlocked(format!("detached checkout: {why}"))
 }
@@ -56,7 +102,13 @@ impl Trees {
         let listed = self
             .git
             .run(clone, ["ls-remote", "--refs", "--", &url, main, &staged])
-            .map_err(|_| blocked("could not list the staged head on the forge"))?;
+            .map_err(|e| {
+                probe_failure(
+                    "detached checkout: could not list the staged head on the forge",
+                    "ls-remote",
+                    e,
+                )
+            })?;
         // ls-remote also matches the tail of a longer name.
         let advertised = |name: &str| {
             listed.lines().find_map(|line| {
@@ -69,7 +121,13 @@ impl Trees {
         }
         let main = advertised(main).ok_or_else(|| blocked("main is missing on the forge"))?;
         self.fetch_commits(clone, &url, &[head.to_owned(), main.to_owned()])
-            .map_err(|_| blocked("could not fetch the staged head and main"))?;
+            .map_err(|e| {
+                probe_failure(
+                    "detached checkout: could not fetch the staged head and main",
+                    "fetch",
+                    e,
+                )
+            })?;
         if !self.commit_object(clone, head)? || !self.commit_object(clone, base)? {
             return Err(blocked("expected a staged commit and a base commit"));
         }
@@ -110,7 +168,13 @@ impl Trees {
                     .chain(["--", url]),
                 &[],
             )
-            .map_err(|_| blocked("could not list branches on origin"))?;
+            .map_err(|e| {
+                probe_failure(
+                    "detached checkout: could not list branches on origin",
+                    "ls-remote",
+                    e,
+                )
+            })?;
         let tags = branch.is_none();
         let branch = branch.unwrap_or_default();
         let wanted = format!("refs/heads/{branch}");
@@ -149,8 +213,13 @@ impl Trees {
         tips.sort_unstable();
         tips.dedup();
         // The proof and checkout use this same snapshot of origin.
-        self.fetch_commits(src, url, &tips)
-            .map_err(|_| blocked("could not fetch the advertised origin commits"))?;
+        self.fetch_commits(src, url, &tips).map_err(|e| {
+            probe_failure(
+                "detached checkout: could not fetch the advertised origin commits",
+                "fetch",
+                e,
+            )
+        })?;
         Ok((target, tips))
     }
 

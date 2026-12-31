@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000616",
+    "kind": "req.builder.override",
+    "v": 4,
+    "time": "20261231T150000Z",
+    "sender": "operator",
+    "until": "20261231T150500Z",
+    "reply": "_INBOX.operator.616"
+  },
+  "body": {
+    "way": "end",
+    "item": {
+      "id": "20261231-143000-1c7be4"
+    },
+    "reason": "the build hangs in clippy"
+  }
+}
