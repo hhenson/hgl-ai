@@ -255,6 +255,19 @@ impl Ids {
         }
     }
 
+    /// A reader opened after INFO can deliver a newer record first.
+    /// Record the gap through the captured tail and leave that record for
+    /// the next bounded read.
+    fn header(&mut self, last: u64, seq: u64, time: i128, id: Option<&str>) -> bool {
+        if seq > last {
+            self.skip_to(last);
+        } else {
+            self.anchor = Some((seq, time));
+            self.add(id, seq);
+        }
+        self.through == last
+    }
+
     fn add(&mut self, id: Option<&str>, seq: u64) {
         self.skip_to(seq - 1);
         if let Some(id) = id {
@@ -318,15 +331,17 @@ impl Ids {
 struct Lookup<'a> {
     id: &'a str,
     last: u64,
-    lost: bool,
+    initial_gaps: usize,
+    lost_body: bool,
 }
 
 impl<'a> Lookup<'a> {
-    fn new(id: &'a str, last: u64) -> Self {
+    fn new(id: &'a str, last: u64, ids: &Ids) -> Self {
         Self {
             id,
             last,
-            lost: false,
+            initial_gaps: ids.gaps.len(),
+            lost_body: false,
         }
     }
 
@@ -345,15 +360,16 @@ impl<'a> Lookup<'a> {
                 return Ok(Some(value));
             }
             ids.lost_first(self.id, seq);
-            self.lost = true;
+            self.lost_body = true;
         }
         Ok(None)
     }
 
-    /// A copy may have arrived before the last known body expired.
-    /// Only this kind of miss needs a fresh tail on a busy stream.
-    fn retry_miss(&self, tail: u64) -> bool {
-        self.lost && tail > self.last
+    /// A new header gap could hide the requested ID. A duplicate may have
+    /// arrived before that header or a known body expired. Historical gaps
+    /// alone must not make an ordinary miss chase a busy stream.
+    fn retry_miss(&self, ids: &Ids, tail: u64) -> bool {
+        tail > self.last && (self.lost_body || ids.gaps.len() > self.initial_gaps)
     }
 }
 
@@ -1329,7 +1345,7 @@ impl NatsHub {
             ids.previous = None;
             ids.drop_below(info.state.first_sequence);
             let read = |seq| self.raw(stream, seq);
-            let mut lookup = Lookup::new(id, last);
+            let mut lookup = Lookup::new(id, last, &ids);
             let mut raw = lookup.retained(&mut ids, read).await?;
             if raw.is_none() && last > ids.through {
                 ids.previous = ids.anchor;
@@ -1348,9 +1364,8 @@ impl NatsHub {
             }
             ids.previous = None;
             match raw {
-                // A later copy may have arrived before the indexed body
-                // expired. Keep the prefix and take a fresh bounded tail.
-                None if lookup.retry_miss(now.state.last_sequence) => continue,
+                // Keep the prefix and take a fresh bounded tail.
+                None if lookup.retry_miss(&ids, now.state.last_sequence) => continue,
                 None => return Ok(None),
                 Some(raw) if msg_id(&raw.headers) == Some(id) => return self.found(stream, raw),
                 Some(_) => *ids = Ids::default(),
@@ -1428,15 +1443,12 @@ impl NatsHub {
                     read += 1;
                     #[cfg(feature = "integration")]
                     self.header_reads[usize::from(stream == NOTES)].fetch_add(1, Ordering::Relaxed);
-                    if i.stream_sequence > last {
-                        ids.skip_to(last);
-                        return true;
-                    }
-                    ids.anchor = Some((i.stream_sequence, i.published.unix_timestamp_nanos()));
-                    ids.add(m.headers.as_ref().and_then(msg_id), i.stream_sequence);
-                    if ids.through == last {
-                        return true;
-                    }
+                    return ids.header(
+                        last,
+                        i.stream_sequence,
+                        i.published.unix_timestamp_nanos(),
+                        m.headers.as_ref().and_then(msg_id),
+                    );
                 }
                 _ => lost = true,
             }
@@ -3100,12 +3112,46 @@ mod tests {
         assert_eq!(ids.through, 5);
     }
 
+    #[test]
+    fn a_copy_expires_before_its_header_on_a_cold_or_resumed_read() {
+        for resumed in [false, true] {
+            let mut ids = Ids::default();
+            if resumed {
+                ids.add(Some("base"), 1);
+                let bytes = serde_json::to_vec(&ids).unwrap();
+                ids = serde_json::from_slice(&bytes).unwrap();
+            }
+            ids.drop_below(1);
+            // INFO includes the first copy, still outside the index.
+            let last = ids.through + 1;
+            let lookup = Lookup::new("copy", last, &ids);
+            assert_eq!(ids.first("copy"), None);
+
+            // Append its duplicate and expire the original before opening
+            // the reader. Its first header is already beyond the bound.
+            let tail = last + 1;
+            assert!(ids.header(last, tail, 10, Some("copy")));
+            assert_eq!(ids.through, last);
+            assert_eq!(ids.first("copy"), None);
+            assert!(!lookup.retry_miss(&ids, last));
+            assert!(lookup.retry_miss(&ids, tail));
+
+            if !resumed {
+                ids.drop_below(tail);
+            }
+            let ordinary = Lookup::new("missing", tail, &ids);
+            assert!(ids.header(tail, tail, 10, Some("copy")));
+            assert_eq!(ids.first("copy"), Some(tail));
+            assert!(!ordinary.retry_miss(&ids, tail + 1));
+        }
+    }
+
     #[tokio::test]
     async fn a_copy_appended_before_expiry_is_in_the_next_bounded_read() {
         let mut ids = Ids::default();
         ids.add(Some("copy"), 1);
         let mut stream = vec![Some("copy")];
-        let mut lookup = Lookup::new("copy", ids.through);
+        let mut lookup = Lookup::new("copy", ids.through, &ids);
         let read = |seq| {
             assert_eq!(seq, 1);
             stream.push(Some("copy"));
@@ -3114,12 +3160,12 @@ mod tests {
         };
         assert_eq!(lookup.retained(&mut ids, read).await.unwrap(), None);
         let tail = stream.len() as u64;
-        assert!(lookup.retry_miss(tail));
-        assert!(!Lookup::new("missing", 1).retry_miss(tail));
+        assert!(lookup.retry_miss(&ids, tail));
+        assert!(!Lookup::new("missing", 1, &ids).retry_miss(&ids, tail));
         ids.drop_below(2);
         ids.add(stream[1], tail);
         let read = |seq| std::future::ready(Ok(stream[seq as usize - 1]));
-        let mut next = Lookup::new("copy", tail);
+        let mut next = Lookup::new("copy", tail, &ids);
         assert_eq!(next.retained(&mut ids, read).await.unwrap(), Some("copy"));
     }
 
@@ -3134,7 +3180,7 @@ mod tests {
         let mut saved: Ids = serde_json::from_slice(&bytes).unwrap();
         let read = |seq: u64| std::future::ready(Ok((seq == 6).then_some(seq)));
         assert_eq!(
-            Lookup::new("copy", 6)
+            Lookup::new("copy", 6, &saved)
                 .retained(&mut saved, read)
                 .await
                 .unwrap(),

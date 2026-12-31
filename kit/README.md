@@ -67,8 +67,8 @@ Reuse requires the same key, server process and stream creation time. Fetch
 checks retention, the storage timestamp at the indexed boundary and whether
 a restore filled any gaps. One deletion list covers all gaps in a stream.
 Fetch reads new headers through a captured tail on a miss and checks the subject
-of the stored message. If the last known copy expires during the lookup and the
-tail advances, fetch checks the new suffix before reporting a miss.
+of the stored message. If the reader skips a missing header or loses a known
+copy while the tail advances, fetch checks the new suffix before reporting a miss.
 Reconnecting invalidates the in-memory index.
 
 `Hub::stream_state(of)` gives a stream as the hub has it at that call, in one answer:
