@@ -78,7 +78,11 @@ async fn a_build_whose_process_is_gone_is_ended_without_a_restart() {
     let old = Live::new(root.path());
     assert!(old.take(FIRST).unwrap());
     save(&h, FIRST, "running").await;
+    let artifacts = root.path().join("artifacts");
+    std::fs::create_dir_all(&artifacts).unwrap();
+    let stage = crate::pack::stage(&artifacts, FIRST).unwrap().0.keep();
     let beside = begin(&worker, &h).await;
+    assert!(stage.exists());
     let row = get(h.as_ref(), FIRST).await.unwrap().value;
     assert_eq!(row["status"], "running", "{row}");
 
@@ -86,6 +90,7 @@ async fn a_build_whose_process_is_gone_is_ended_without_a_restart() {
     drop(old);
     let ended = following(&worker, &h, beside, settled.changed()).await;
     ended.unwrap();
+    assert!(!stage.exists());
     let row = get(h.as_ref(), FIRST).await.unwrap().value;
     assert_eq!(row["reason"], "builder restarted", "{row}");
     assert_eq!(worker.slots.available_permits(), 1);

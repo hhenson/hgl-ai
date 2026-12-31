@@ -820,6 +820,7 @@ impl Worker {
                 () = worker.follow_left(h.as_ref()) => unreachable!("the left places are looked at for ever"),
                 () = worker.watch_claims(&h) => unreachable!("their ages are watched for ever"),
                 () = kept => unreachable!("the kept checkouts are retried for ever"),
+                () = worker.follow_final_progress(h.as_ref()) => unreachable!("final progress is retried for ever"),
                 () = worker.tell_faults(h.as_ref()) => unreachable!("faults are told for ever"),
                 () = worker.follow_packs(h.as_ref())=>unreachable!("reservations are checked for ever"),
                 () = worker.follow_kept() => unreachable!("the kept commands are followed for ever"),
