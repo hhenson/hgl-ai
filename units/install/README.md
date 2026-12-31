@@ -2116,7 +2116,8 @@ on them: the single service ends its work with systemd's own limit.
 
    The stop signal goes to the slot's own process alone (`KillMode=mixed`) for the units of the
    first row and for the lander, whose running `git push` it would cut (#7337). A pair from
-   before has it once `install pair lander` ran again.
+   before has it once `install pair lander` ran again. The lander's slots keep systemd's 90 s,
+   so keep its `[kit] stop_for` at 70 s or less: it needs 20 s more.
 
    To end one that hangs, from another shell: `systemctl --user kill --signal=SIGKILL
    --kill-whom=all hgl-v3-UNIT-SLOT.service`. Its work is lost. The single service

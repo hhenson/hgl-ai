@@ -129,9 +129,8 @@ One loop for each repository of the landing settings, beside the kit's service:
    - It has to send the signal to the lander alone, with systemd by `KillMode=mixed`. By
      default the running `git push` gets it too and can be cut. The attempt is then settled
      from Git, as after a restart, and the ask lands with a later one. `hgl-ai install pair`
-     sets `KillMode=mixed` for the lander's slots and leaves systemd's 90 s, so keep `stop_for`
-     at 70 s or less there. The single service from before the pair has systemd's default
-     (#7337).
+     sets `KillMode=mixed` for a unit with `hands_over = true`, which is not the lander's
+     default (#7337).
 
 `evt.lander.refused` ends an ask, once for each request. The refusal is saved
 before it is stated. After an interruption that same refusal is stated, even
