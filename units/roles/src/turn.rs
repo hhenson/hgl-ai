@@ -2,7 +2,7 @@
 use crate::pin::Want;
 use crate::{
     Env, Git, TaskFile, TreeError, Trees, ask, base, check_head,
-    job::{Job, turn_id},
+    job::Job,
     launch::{self, Run},
     limits::{Limits, MERGE_MAIN},
     note_checks::check_pass,
@@ -198,28 +198,19 @@ impl Checkout {
         Ok(out)
     }
 
-    /// Settle what became of a `prepared` whose answer never came. The bridge saved it
-    /// where it now names a debt after the one that the writer followed: that debt is the
-    /// writer's own. Otherwise there is nothing of it. It never launched.
-    fn reconcile(&self, j: &Job) -> Result<WorkRecord> {
-        self.journal(|rec| {
-            if let Some(next) = rec.successor.take()
-                && let Some(owed) = &j.owed
-                && rec.checkpoint.as_ref().is_none_or(|c| c.end != owed.turn)
-            {
-                rec.activate(next);
-            }
-            rec.clone()
-        })
-    }
-
-    /// The stamp and the writer of an owed round end: the old ones, whatever this turn's
-    /// binding is.
-    fn recover(&self, j: &Job, writer: &(String, String)) -> Result<()> {
-        self.journal(|rec| {
-            rec.stamp.get_or_insert_with(|| stamp(j));
-            rec.active.get_or_insert_with(|| writer.clone());
-        })
+    /// The journal with an unanswered `prepared` settled, and who owes the round end that
+    /// the turn pays. Where the bridge and the journal name two writers for it, the journal
+    /// stays as it is.
+    fn reconcile(&self, j: &Job) -> Result<(WorkRecord, Option<(String, String)>)> {
+        let settled = self.journal(|rec| {
+            let mut next = rec.clone();
+            next.settle_successor(j.owed.as_ref());
+            let owed = j.owed.as_ref();
+            let debtor = owed.map(|o| next.debtor(o, &self.file.start)).transpose()?;
+            *rec = next.clone();
+            Ok::<_, String>((next, debtor))
+        })?;
+        settled.map_err(|why| anyhow::anyhow!(way::with(&why, &way::renew(&j.key()))))
     }
 
     /// Whether the checkout is at `head` on the task's branch.
@@ -746,6 +737,71 @@ async fn a_ready_rule_selects_what_goes_out_after_push() {
     assert!(text.contains("current turn carries rule stack (revision 8)"));
 }
 
+/// Why tree could not bring the branch to the pushed one, with the files in the way. It
+/// left the checkout as it was, for a turn that recovers alone.
+fn blocked_refresh(made: &Value, j: &Job) -> Result<Option<String>> {
+    let Some(refresh) = made.get("refresh") else {
+        return Ok(None);
+    };
+    let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let files = refresh["files"].as_array();
+    let files = files.and_then(|all| all.iter().map(text).collect::<Option<Vec<_>>>());
+    let (Some(why), Some(files), Some(_)) = (text(&refresh["blocked"]), files, j.recovers()) else {
+        anyhow::bail!("tree make gave a `refresh` that is not for this request");
+    };
+    let mut told = single_line(&why, 512);
+    if !files.is_empty() {
+        let named = files.iter().take(work::MAX_NAMED);
+        let named: Vec<_> = named.map(|f| single_line(f, 256)).collect();
+        told.push_str(". Files in the way: ");
+        told.push_str(&named.join(", "));
+        if files.len() > named.len() {
+            told.push_str(&format!(" and {} more", files.len() - named.len()));
+        }
+    }
+    Ok(Some(told))
+}
+
+#[cfg(test)]
+#[test]
+fn a_blocked_refresh_is_told_with_its_files_to_a_turn_that_recovers() {
+    let mut v = crate::job::example("recovery-lost-handoff");
+    let made =
+        crate::job::contract("tree/cmd.tree.make.v1.examples/ok/recover-refresh-blocked.json");
+    let made = &made["result"];
+    let j = Job::parse(&v).unwrap();
+    let told = blocked_refresh(made, &j).unwrap().unwrap();
+    assert_eq!(
+        told,
+        "branch q12-fix has diverged from origin/q12-fix. Files in the way: src/lib.rs"
+    );
+    let mut many = made.clone();
+    many["refresh"] = json!({"blocked":"two\nlines","files":vec!["a\nb"; work::MAX_NAMED + 2]});
+    let told = blocked_refresh(&many, &j).unwrap().unwrap();
+    assert!(
+        told.starts_with(r"two\nlines. Files in the way: a\nb, "),
+        "{told}"
+    );
+    assert!(told.ends_with(" and 2 more"), "{told}");
+    many["refresh"]["files"] = json!([]);
+    assert_eq!(blocked_refresh(&many, &j).unwrap().unwrap(), r"two\nlines");
+    for bad in [
+        Value::Null,
+        json!({"files":[]}),
+        json!({"blocked":"","files":[]}),
+        json!({"blocked":"why"}),
+        json!({"blocked":"why","files":[1]}),
+    ] {
+        many["refresh"] = bad.clone();
+        assert!(blocked_refresh(&many, &j).is_err(), "{bad}");
+    }
+    many.as_object_mut().unwrap().remove("refresh");
+    assert_eq!(blocked_refresh(&many, &j).unwrap(), None);
+    // Without `recover` tree has an error for it.
+    v["owed"].as_object_mut().unwrap().remove("writer");
+    assert!(blocked_refresh(made, &Job::parse(&v).unwrap()).is_err());
+}
+
 fn stamp(j: &Job) -> Stamp {
     Stamp {
         seat: j.serves(),
@@ -893,7 +949,8 @@ async fn execute(
     let key = j.key();
     let _claim = claim_lock(env, &key)?;
     // A role can be killed while its run goes on. End that run before tree
-    // refreshes the checkout or a round end commits what it is still writing.
+    // refreshes the checkout or a round end commits what it is still writing. Only then may
+    // `make` ask for the claim of the dead writer: tree does not look for its processes.
     let runs = RunLock::new(env, &key)?;
     let idle = runs.settle().await?;
     let make = j.make();
@@ -1019,7 +1076,8 @@ async fn run_held(
     }
     let mut draft = record::Draft::new(j);
     let mut result = json!({"outcome":"clean","messages":[]});
-    let prior = ck.reconcile(j).map_err(|e| way::unread(e, &j.key()))?;
+    let refresh = blocked_refresh(made, j)?;
+    let (prior, debtor) = ck.reconcile(j).map_err(|e| way::unread(e, &j.key()))?;
     let mut start = ck.trees.head()?;
     // A local writer id is not its bridge end envelope id. Leave the
     // durable journal alone until the bridge supplies the latter.
@@ -1057,17 +1115,8 @@ async fn run_held(
         .and_then(|o| o.refusal.clone())
         .or(prior.held);
     let mut checkpoint = None;
-    if let Some(owed) = &j.owed {
+    if let (Some(owed), Some(writer)) = (&j.owed, debtor) {
         let kept = prior.checkpoint.filter(|c| c.end == owed.turn);
-        let writer = kept
-            .as_ref()
-            .map(|c| (c.writer.clone(), c.start.clone()))
-            .or(prior.active)
-            .or(prior.wrote)
-            .unwrap_or_else(|| {
-                let start = prior.pushed.unwrap_or_else(|| ck.file.start.clone());
-                (owed.turn.clone(), start)
-            });
         let before = writer.1.as_str();
         check_head(before)?;
         let kept = kept.map(|c| c.committed);
@@ -1078,7 +1127,7 @@ async fn run_held(
                 &way::renew(&j.key())
             )
         );
-        ck.recover(j, &writer)?;
+        ck.journal(|rec| rec.recover(owed, &writer, stamp(j)))?;
         let (mut end, mut committed) = match owed.committed.as_ref().or(kept.as_ref()) {
             // Never commit over it: what the tree holds past it is the next writer's.
             Some(head) => (control.step(ck.push_end(before, head)).await, true),
@@ -1129,7 +1178,7 @@ async fn run_held(
         }
         if !stop_after_owed && control.bridge.is_some() {
             // The bridge checks whose round end this is.
-            if turn_id(&writer.0) {
+            if work::is_writer(&writer.0, owed) {
                 checkpoint = Some(ck.checkpoint(j, &writer.0, &end));
             } else {
                 stop_after_owed = true;
@@ -1356,6 +1405,7 @@ async fn run_held(
                 job: j,
                 file: &ck.meta,
                 held: held.as_deref(),
+                refresh: refresh.as_deref(),
                 formatted: kept.formatted.as_deref(),
                 format_errors: kept.format_errors(&start),
                 merge: merge.as_ref(),

@@ -259,6 +259,11 @@ impl Fixture {
         read(self.src.parent().unwrap().join("work.json"))
     }
 
+    fn keep(&self, journal: &Value) {
+        let path = self.src.parent().unwrap().join("work.json");
+        fs::write(path, journal.to_string()).unwrap();
+    }
+
     fn git(&self, args: &[&str]) -> String {
         self.git.run(&self.src, args).unwrap().trim_end().to_owned()
     }
@@ -369,12 +374,18 @@ fn a_turn_without_a_yes_runs_nothing_and_only_a_refusal_forgets_it() {
         Some(both.to_string())
     };
     type Reply<'a> = &'a dyn Fn(&Value) -> Option<String>;
-    let cases: [(Reply, bool); 8] = [
+    let broken = |p: &Value| {
+        let mut no: Value = serde_json::from_str(&refuse(p).unwrap()).unwrap();
+        no["refused"]["reason"] = json!("binding 8\ntook over");
+        Some(no.to_string())
+    };
+    let cases: [(Reply, bool); 9] = [
         (&|_| None, true),
         (&other("turn_id", json!(SECOND)), true),
         (&other("binding", json!(2)), true),
         (&other("start_head", Value::Null), true),
         (&mixed, true),
+        (&broken, true),
         (&|_| Some("{\"accepted\":".into()), true),
         (
             &|_| Some(json!({"error":"command unavailable"}).to_string()),
@@ -695,6 +706,154 @@ fn a_writer_that_died_after_its_push_is_still_named() {
     );
     assert_eq!(cp["commits"], json!([head]));
     assert_eq!(cp["handoff"]["role"]["turn"], FIRST);
+}
+
+/// hgl-ai#2976: the push went through, and the journal has lost its writer or has the end's
+/// id for it. The bridge's word is the writer, alone and with a successor.
+#[test]
+fn the_writer_that_the_bridge_names_replaces_a_lost_one_and_the_ends_id() {
+    let owed = json!({"turn":"evt-first","writer":FIRST});
+    for fallback in [false, true] {
+        for solo in [false, true] {
+            let f = Fixture::new();
+            let start = f.head();
+            f.pushed(&f.accepted(&turn(FIRST, None)).0);
+            let head = f.head();
+            let mut journal = f.journal();
+            journal.as_object_mut().unwrap().remove("wrote");
+            if fallback {
+                journal["active"] = json!(["evt-first", start]);
+                journal["checkpoint"] = json!({"end":"evt-first","writer":"evt-first",
+                    "start":start,"committed":head});
+            }
+            f.keep(&journal);
+            let mut req = turn(SECOND, Some(owed.clone()));
+            if solo {
+                let (r, p) = f.bound(&alone(req.clone()), |p| panic!("{p}"));
+                assert_eq!(p, None);
+                assert_eq!(r["outcome"], "clean", "{r}");
+                assert_eq!(r["owed_end"]["turn"], "evt-first");
+                assert_eq!(r["owed_end"]["pushed"], true);
+                assert_eq!(r["record"]["from_turn"], "evt-first");
+                assert_eq!(f.run.runs().len(), 1);
+            } else {
+                let (r, p) = f.accepted(&req);
+                f.pushed(&r);
+                let cp = &p["checkpoint"];
+                assert_eq!(
+                    (&cp["turn"], &cp["head"]),
+                    (&json!("evt-first"), &json!(head))
+                );
+                assert_eq!(cp["handoff"]["role"]["turn"], FIRST);
+                assert_eq!(r["owed_end"]["turn"], "evt-first");
+                assert_eq!(r["record"]["from_turn"], "evt-first");
+            }
+            assert_eq!(f.journal()["checkpoint"]["writer"], FIRST);
+            let make = &f.tree.runs()[1]["request"];
+            assert_eq!(make["recover"], json!({"turn":FIRST}));
+            assert_eq!(make["user"]["turn"], SECOND);
+
+            // An older bridge names nobody: the debt is paid, and nobody is prepared.
+            if fallback && !solo {
+                f.keep(&journal);
+                f.git(&["reset", "-q", "--hard", &head]);
+                req["owed"] = json!({"turn":"evt-first"});
+                let (r, p) = f.bound(&req, |p| panic!("{p}"));
+                assert_eq!(p, None);
+                assert_eq!(r["outcome"], "failed", "{r}");
+                assert_eq!(r["owed_end"]["pushed"], true);
+                names(&r, "does not name the turn", &["is paid"]);
+                let runs = f.tree.runs();
+                assert!(runs.last().unwrap()["request"].get("recover").is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_journal_that_names_another_writer_prepares_and_changes_nothing() {
+    let f = Fixture::new();
+    f.shut();
+    f.accepted(&turn(FIRST, None));
+    f.open();
+    fs::write(f.src.join("left"), "over").unwrap();
+    let (head, journal) = (f.head(), f.journal());
+    assert_eq!(journal["active"][0], FIRST);
+    let owed = json!({"turn":"evt-other","writer":THIRD});
+    let req = turn(SECOND, Some(owed));
+    for req in [req.clone(), alone(req)] {
+        let (r, p) = f.bound(&req, |p| panic!("{p}"));
+        assert_eq!(p, None);
+        f.held_back(&r, 1);
+        assert!(r.get("owed_end").is_none(), "{r}");
+        names(&r, "as the writer of the owed round end", &["tree remove"]);
+        assert_eq!((f.head(), f.journal()), (head.clone(), journal.clone()));
+        assert_eq!(fs::read_to_string(f.src.join("left")).unwrap(), "over");
+    }
+}
+
+/// hgl-ai#2990: tree gives the dead writer's checkout as it is, and the repair is told why.
+#[test]
+fn a_diverged_branch_is_recovered_as_it_is_and_shown_to_the_repair() {
+    let f = Fixture::new();
+    f.shut();
+    f.accepted(&turn(FIRST, None));
+    f.open();
+    let h1 = f.head();
+    // Another commit on the pushed branch.
+    let tree = f.git(&["rev-parse", "HEAD^^{tree}"]);
+    let theirs = f.git(&["commit-tree", &tree, "-p", "HEAD^", "-m", "theirs"]);
+    f.git(&[
+        "push",
+        "-q",
+        "origin",
+        &format!("{theirs}:refs/heads/q12-fix"),
+    ]);
+    f.tree.answer("recover-refresh-blocked.json").unwrap();
+    let owed = json!({"turn":"evt-first","writer":FIRST,"committed":h1});
+
+    let (r, p) = f.bound(&alone(turn(SECOND, Some(owed.clone()))), |p| panic!("{p}"));
+    assert_eq!(p, None);
+    assert_eq!(r["owed_end"]["pushed"], false, "{r}");
+    assert_eq!((f.head(), f.run.runs().len()), (h1.clone(), 1));
+
+    let (r, p) = f.accepted(&turn(THIRD, Some(owed)));
+    let cp = &p["checkpoint"];
+    assert_eq!(
+        (&cp["committed"], &cp["pushed"]),
+        (&json!(h1), &json!(false))
+    );
+    assert_eq!(cp["handoff"]["role"]["turn"], FIRST);
+    assert_eq!(p["start_head"], h1);
+    assert_eq!(r["round_end"]["pushed"], false, "{r}");
+    assert_eq!(f.git(&["show", &format!("{h1}:file")]), "change");
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    for part in [
+        "branch q12-fix has diverged from origin/q12-fix",
+        "Files in the way: src/lib.rs",
+    ] {
+        assert!(prompt.contains(part), "{part}: {prompt}");
+    }
+    assert_eq!(
+        f.git(&["ls-remote", "origin", "refs/heads/q12-fix"])[..40],
+        theirs
+    );
+}
+
+#[test]
+fn an_unrelated_claim_on_the_tree_stops_the_recovery() {
+    let f = Fixture::new();
+    f.shut();
+    f.accepted(&turn(FIRST, None));
+    f.open();
+    let (head, journal, freed) = (f.head(), f.journal(), f.free.runs().len());
+    f.tree.answer("recover-in-use.json").unwrap();
+    let owed = json!({"turn":"evt-first","writer":FIRST,"committed":head});
+    let (r, p) = f.bound(&turn(SECOND, Some(owed)), |p| panic!("{p}"));
+    assert_eq!(p, None);
+    assert_eq!(r["outcome"], "busy", "{r}");
+    assert_eq!((f.head(), f.journal()), (head, journal));
+    assert_eq!((f.run.runs().len(), f.free.runs().len()), (1, freed));
 }
 
 #[test]
