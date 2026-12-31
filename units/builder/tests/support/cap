@@ -17,7 +17,15 @@ stopped() {
 # two levels below the directory that names it (hgl-ai#3810).
 # A demo resource runs in a private snapshot under the fixture service root.
 resource_root=
-case "$PWD" in */service/artifacts/*/src/units/demo) resource_root=../../../../.. ;; esac
+case "$PWD" in
+  */service/artifacts/*/src/units/demo) resource_root=../../../../.. ;;
+  */service/artifacts/*/fetch|*/service/artifacts/*/locate-project)
+    resource_root=../../..
+    # Supply only the archive and index. Cargo must unpack the locked crate.
+    if [ "${PWD##*/}" = fetch ] && [ -d "$resource_root/registry-seed" ]; then
+      cp -R "$resource_root/registry-seed" ../cargo/registry || exit 1
+    fi ;;
+esac
 for dir in . ../.. $resource_root "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; do
   if [ -f "$dir/real-cap" ]; then
     real=$(cat "$dir/real-cap")
