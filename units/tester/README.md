@@ -980,7 +980,8 @@ run tells the last reason. While the hub
 is full or away a read waits for it. `progress_wait_seconds` (0 to 600, default 5) is
 how long an ended run waits for its last progress events.
 `progress_per_minute` (positive, default 4) is the live per-run rate for ordinary
-progress events, set in `[tester]` on each host.
+progress events, set in `[tester]` on each host. The service checks for edits
+once a second and recalculates when a pending update can be sent.
 `step_artifacts_mib` (0 to 1048576, default 256, 0 for no limit) is what the
 files that one test step leaves may take together. `build_artifacts_gib` (1 to
 1024, default 16) is what a run takes of one build. `standby_return_seconds` (1

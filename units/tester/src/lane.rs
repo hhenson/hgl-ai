@@ -909,6 +909,9 @@ impl Lane {
     pub fn figures(&self) -> Figures {
         self.in_force_now().figures.clone()
     }
+    pub(crate) fn progress_rate(&self) -> tokio::sync::watch::Receiver<u32> {
+        self.followed.progress_rate()
+    }
     /// The figures in force, for those who ask the running service.
     pub fn figures_check(&self) -> hgl_ai_kit::Check {
         let now = self.in_force_now();

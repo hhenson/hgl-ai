@@ -64,12 +64,28 @@ impl Worker {
         let weight = follow_weight(self.lane.clone(), h.clone());
         #[cfg(not(unix))]
         let weight = async {};
+        let refresh = refresh_progress_rate(self.lane.clone(), h.clone());
         let task = tokio::spawn(async move {
-            tokio::join!(wake, weight, following.run(h, watch));
+            tokio::join!(wake, weight, refresh, following.run(h, watch));
         });
         if let Some(former) = self.figures.lock().unwrap().replace(task) {
             former.abort();
         }
+    }
+}
+
+/// Detect host-file edits even while the driver and publisher have no work.
+async fn refresh_progress_rate(lane: Arc<Lane>, h: Bus) {
+    if lane.cfg.host_file.is_none() {
+        return;
+    }
+    let clock = h.clock();
+    loop {
+        clock
+            .until(clock.now() + chrono::Duration::seconds(1))
+            .await;
+        let lane = lane.clone();
+        let _ = tokio::task::spawn_blocking(move || lane.figures()).await;
     }
 }
 
