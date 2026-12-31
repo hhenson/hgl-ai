@@ -171,6 +171,33 @@ async fn a_draining_builder_rebuilds_nothing_and_holds_up_no_peer() {
     assert_eq!(f.now(&by).await["host"], LINUX);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_failed_successor_create_returns_to_placement() {
+    let f = Fenced::new(|_, _| {}).await;
+    let by = f.link().await;
+    offer(&f.memory, LINUX, json!(["demo"]), 0).await;
+    let cut = Faulty::at(&f.site.h, "create", &key(&by), Fault::Away, 1);
+    let name = format!("{RUNS}{}", id(&f.run));
+    let attempt = f.site.worker.rebuild_ready(&cut, &name);
+    let (result, _) = tokio::join!(attempt, answer(&f.memory, LINUX));
+    assert!(is_away(&result.unwrap_err()));
+    assert!(!f.has(&by).await);
+
+    f.site.control("draining").await;
+    assert!(!f.rebuild(&f.run).await.unwrap());
+    assert!(!f.has(&by).await);
+    let peer = Site::new(&f.memory, MAC).await;
+    peer.worker.admit();
+    let _busy = peer.worker.slots.acquire().await.unwrap();
+    offer(&f.memory, MAC, json!(["demo"]), 0).await;
+    let (result, _) = tokio::join!(
+        peer.worker.rebuild_ready(&peer.h, &name),
+        answer(&f.memory, MAC)
+    );
+    assert!(result.unwrap());
+    assert_eq!(f.now(&by).await["host"], MAC);
+}
+
 /// The ID is of the successor before the link names it.
 #[tokio::test(start_paused = true)]
 async fn no_other_build_gets_the_id_of_a_linked_successor() {
@@ -448,6 +475,39 @@ async fn a_fresh_build_that_names_a_borrower_and_its_rebuild_never_both_answer()
     assert!(own["replaced"]["ready_run"].is_null());
     assert_eq!(f.now(made.as_str().unwrap()).await["asked"], old["asked"]);
     assert_eq!(f.builds().await, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn takeover_between_borrower_and_source_marks_allows_only_one_answer() {
+    for fence in [true, false] {
+        let (f, old, run) = borrowed_here().await;
+        offer(&f.memory, LINUX, json!(["demo"]), 0).await;
+        let mark = f.memory.gate(&format!("put:{}", key(id(&f.old))));
+        let takeover = async {
+            mark.reached().await;
+            assert!(f.now(id(&old)).await["freshening"].is_string());
+            let next = Site::new(&f.memory, LINUX).await;
+            next.worker.reconcile_runs(next.h.clone()).await.unwrap();
+            if fence {
+                let name = format!("{RUNS}{}", id(&run));
+                assert!(!next.worker.rebuild_ready(&next.h, &name).await.unwrap());
+                assert_eq!(f.now(id(&old)).await["replaced"]["ready_run"], run["id"]);
+            }
+            mark.open();
+        };
+        let (made, ()) = tokio::join!(fresh(&f, id(&old)), takeover);
+        let source = f.now(id(&f.old)).await;
+        let borrower = f.now(id(&old)).await;
+        assert!(borrower["freshening"].is_null());
+        if fence {
+            made.unwrap_err();
+            assert!(source["replaced"].is_null());
+            assert_eq!(borrower["replaced"]["ready_run"], run["id"]);
+        } else {
+            assert_eq!(source["replaced"]["by"], made.unwrap()["id"]);
+            assert_eq!(borrower["replaced"], source["replaced"]);
+        }
+    }
 }
 
 /// `fresh` of the work and the link of a borrower are writes of two records. Whichever comes
@@ -1328,7 +1388,7 @@ async fn a_borrower_never_names_another_build_as_its_replacement() {
         if how == "kept" {
             let kept = json!({"for":{"ask":"another"},"held":true});
             f.site.h.doc_create(&note, kept).await.unwrap();
-        } else {
+        } else if how == "lost" {
             f.save(&other).await;
         }
         let (plain, source) = (f.site.h.clone(), key(id(&f.old)));
@@ -1356,22 +1416,36 @@ async fn a_borrower_never_names_another_build_as_its_replacement() {
                 "kept" => ("get", note),
                 _ => ("create", key(&taken)),
             };
-            f.site.h = Faulty::at(&plain, call, &of, Fault::Away, 1);
-            fresh(&f, id(&old)).await.unwrap_err();
+            let (hit, failed) = tokio::sync::oneshot::channel();
+            let hit = Mutex::new(Some(hit));
+            f.site.h = Faulty::picked(&plain, move |op, name, _| {
+                if op == call
+                    && name == of
+                    && let Some(hit) = hit.lock().unwrap().take()
+                {
+                    hit.send(()).unwrap();
+                    return Fault::Away;
+                }
+                Fault::No
+            });
+            let mut submission = Box::pin(fresh(&f, id(&old)));
+            tokio::select! {
+                result = &mut submission => panic!("answered before recovery: {result:?}"),
+                result = failed => result.unwrap(),
+            }
             assert_eq!(f.now(id(&f.old)).await["replaced"]["by"], taken);
             let row = f.now(id(&old)).await;
             assert!(row["replaced"].is_null());
             assert!(row["freshening"].is_string());
             assert!(f.rebuild(&run).await.unwrap());
-            let start = Site::new(&f.memory, LINUX).await;
-            start.worker.admit();
-            let _busy = start.worker.slots.acquire().await.unwrap();
-            start.worker.reconcile_runs(start.h.clone()).await.unwrap();
-            if how == "kept" {
-                // Its own record is there still, and is withdrawn before it can start.
-                assert!(f.now(id(&old)).await["replaced"].is_null());
-                continue;
+            if how == "not submitted" {
+                f.save(&other).await;
             }
+            f.clock.advance(
+                chrono::Duration::from_std(f.site.worker.lane.cfg.waits.get().result_retry)
+                    .unwrap(),
+            );
+            submission.await.unwrap();
         }
         let by = f.now(id(&f.old)).await["replaced"]["by"].clone();
         assert_ne!(by, taken);
@@ -1379,7 +1453,11 @@ async fn a_borrower_never_names_another_build_as_its_replacement() {
         assert_eq!(row["replaced"]["by"], by);
         assert!(row["freshening"].is_null());
         assert_eq!(f.now(by.as_str().unwrap()).await["replaces"], f.old["id"]);
-        assert_eq!(f.now(&taken).await, other);
+        if how == "kept" {
+            assert!(plain.doc_get(&key(&taken)).await.unwrap().is_none());
+        } else {
+            assert_eq!(f.now(&taken).await, other);
+        }
         assert!(f.rebuild(&run).await.unwrap());
     }
 }
