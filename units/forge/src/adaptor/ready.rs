@@ -843,8 +843,8 @@ pub(super) async fn indexed(ingress: &Ingress) -> crate::Result<Vec<(String, u64
     if let Some(bound) = ingress.claims.bindings() {
         return Ok(bound);
     }
-    claims::load(ingress).await?;
-    Ok(ingress.claims.bindings().unwrap_or_default())
+    // Risk can load independently. Only Ready starts tracking claimed branches.
+    bindings(ingress.hub.as_ref()).await
 }
 
 pub(super) async fn bound_issue(
