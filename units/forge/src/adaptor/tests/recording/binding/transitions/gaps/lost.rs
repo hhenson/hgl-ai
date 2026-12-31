@@ -422,18 +422,21 @@ async fn an_older_push_notice_leaves_a_newer_one_that_failed() {
             assert!(delivery(&ingress, again).await.is_err());
             assert_eq!(kept(), 2);
         }
-        // Each is tried again until it is taken.
+        // The newer one is tried again until it is taken.
         state.lock().unwrap().timeline_unavailable = false;
+        let key = crate::fact::digest(&("demo", None::<u64>, 40, "push"));
+        let hub = ingress.hub.clone();
+        let mut taken = hub.doc_watch(&format!("doc.forge.last.{key}")).await;
+        let taken = taken.as_mut().unwrap();
+        let newer = async { while taken.next().await.unwrap().unwrap().value != 83 {} };
         let work = resend::work(ingress.clone());
         tokio::pin!(work);
-        for _ in 0..200 {
-            assert!(futures::poll!(work.as_mut()).is_pending());
-            if kept() == 0 {
-                break;
-            }
-            clock.advance(seconds(1));
-            tokio::task::yield_now().await;
+        // Each waits for its first pause.
+        assert!(futures::poll!(work.as_mut()).is_pending());
+        clock.advance(seconds(1));
+        tokio::select! {
+            () = &mut work => unreachable!("the worker ended"),
+            () = newer => (),
         }
-        assert_eq!(kept(), 0);
     }
 }
