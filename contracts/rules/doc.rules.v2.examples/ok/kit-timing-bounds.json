@@ -1,0 +1,10 @@
+{
+  "kit": {
+    "alive_every": {"host-a": 1, "host-b": 600},
+    "silent_after": {"host-a": 2, "host-b": 100},
+    "ready_every": {"host-a": 1, "host-b": 60},
+    "stop_for": {"host-a": 1, "host-b": 3600},
+    "job_look_again": {"host-a": 1, "host-b": 60},
+    "pull_for": {"host-a": 1, "host-b": 30}
+  }
+}

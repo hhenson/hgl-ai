@@ -77,6 +77,14 @@ pub struct Plan {
     pub requests: Requests,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings_error: Option<String>,
+    // Whether the service orders nothing by itself, and what it then would order, by unit.
+    pub hold: Hold,
+    // Absent until a round of this process has looked, and while nothing is held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub would: Option<Map<String, Would>>,
+    // The newest event at the service's start, while it still reads up to there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread: Option<u64>,
     // Signed orders from elsewhere. Our own carry a sequence instead.
     pub seen: Set<String>,
     // Absent only in a set that an older service wrote. See `load`.
@@ -119,6 +127,12 @@ pub struct Plan {
     pub no_way: Set<String>,
     #[serde(skip)]
     pub turn: Option<String>,
+    // Of this round, see `stays`: the hosts with their units, installed versions and builds,
+    // and unit, version and build to what its age is beside a wanted version.
+    #[serde(skip)]
+    pub running: Vec<(String, String, Option<String>, String)>,
+    #[serde(skip)]
+    pub ages: Map<(String, String, String), (String, Age)>,
     // Of this round, too: unit to the platforms of the hosts that run it.
     #[serde(skip)]
     pub targets: Map<String, Set<String>>,
@@ -132,6 +146,9 @@ pub struct Plan {
     // Absent only in a set that an older service wrote. See `load`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub places: Option<Places>,
+    // Which landing came first on main. `places` cannot tell: see `Proof::find_installed`.
+    #[serde(skip_serializing_if = "line::Line::is_empty")]
+    pub line: line::Line,
     pub tick: String,
     pub last_round: String,
     pub main: String,
@@ -156,6 +173,14 @@ pub struct Places {
     // Unit to its last roll by request, whatever landed since.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub(crate) rolls: Map<String, (String, u64)>,
+    // Unit to the version that its last roll was to replace, where the request named one.
+    // It bounds what the roll takes back, also once the request has ended.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub(crate) priors: Map<String, String>,
+    // Unit to the place of its last roll that every host had. That roll and an earlier one
+    // take no host back any more. Absent only in a set that an older service wrote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rolled: Option<Map<String, u64>>,
     // Of `Plan::wanted` and `Plan::main_versions`. See `settle`.
     wanted: Map<String, u64>,
     main_versions: Map<String, u64>,
@@ -167,6 +192,16 @@ pub struct Places {
     // Runs that did not run. One that counts again needs its retry again.
     #[serde(skip_serializing_if = "Set::is_empty")]
     pub(crate) missed: Set<String>,
+}
+/// An installed version beside the wanted one.
+#[derive(Clone, Debug)]
+pub enum Age {
+    Older,
+    Newer,
+    /// Nobody can tell yet, and no build of the wanted one is known.
+    Unbuilt,
+    /// Nobody can tell, and why.
+    Unknown(String),
 }
 /// The landing event that an artifact's record names.
 #[derive(Serialize, Deserialize, Debug)]
@@ -256,6 +291,9 @@ pub struct Roll {
     pub instead_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instead_at: Option<u64>,
+    // What that roll was to replace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead_prior: Option<String>,
     // An order for this version has moved a host.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adopted: bool,
@@ -330,6 +368,7 @@ impl Plan {
                 let mut p: Self = serde_json::from_value(d.value)?;
                 p.fence_legacy();
                 p.place_legacy();
+                p.finish_legacy();
                 Ok((p, d.revision))
             }
             None => {
@@ -344,6 +383,14 @@ impl Plan {
     }
     pub async fn save(&self, h: &dyn Hub, rev: Revision) -> Result<Revision> {
         put(h, SET, serde_json::to_value(self)?, rev).await
+    }
+
+    // Nobody noted whether these rolls were finished. One that is still asked for goes on.
+    fn finish_legacy(&mut self) {
+        let places = self.places.get_or_insert_default();
+        let rolls = places.rolls.iter();
+        let all = || rolls.map(|(unit, (_, at))| (unit.clone(), *at)).collect();
+        places.rolled.get_or_insert_with(all);
     }
 
     // An older service kept no places. It took every event up to its cursor
@@ -366,6 +413,8 @@ impl Plan {
                 .filter(|(unit, version)| self.main_versions.get(*unit) != Some(*version))
                 .map(|(unit, version)| (unit.clone(), (version.clone(), at)))
                 .collect(),
+            priors: Map::new(),
+            rolled: None,
             wanted: all(&mut self.wanted.keys()),
             main_versions: all(&mut self.main_versions.keys()),
             builds: all(&mut self.builds.keys().chain(self.side_attempts.keys())),
@@ -376,8 +425,14 @@ impl Plan {
     }
 
     /// Record a roll by request, or that there is none. It replaces the
-    /// wanted version until a later landing or roll.
-    pub(crate) fn set_roll(&mut self, unit: &str, roll: Option<(String, u64)>) {
+    /// wanted version until a later landing or roll. `prior` is what it is to replace.
+    pub(crate) fn set_roll(
+        &mut self,
+        unit: &str,
+        roll: Option<(String, u64)>,
+        prior: Option<String>,
+    ) {
+        self.set_prior(unit, prior.filter(|_| roll.is_some()));
         let places = self.places.get_or_insert_default();
         let before = match roll {
             Some(roll) => places.rolls.insert(unit.into(), roll),
@@ -391,8 +446,51 @@ impl Plan {
         self.settle(unit);
     }
 
+    pub(crate) fn set_prior(&mut self, unit: &str, prior: Option<String>) {
+        let priors = &mut self.places.get_or_insert_default().priors;
+        match prior {
+            Some(prior) => priors.insert(unit.into(), prior),
+            None => priors.remove(unit),
+        };
+    }
+
+    pub(crate) fn prior_of(&self, unit: &str) -> Option<&String> {
+        self.places.as_ref()?.priors.get(unit)
+    }
+
     pub(crate) fn roll_of(&self, unit: &str) -> Option<&(String, u64)> {
         self.places.as_ref()?.rolls.get(unit)
+    }
+
+    /// Note the rolls that every host with the unit has now. `hosts` are all that report.
+    pub(crate) fn finish_rolls(&mut self, hosts: &Map<String, Host>) {
+        let places = self.places.get_or_insert_default();
+        for (unit, (version, at)) in &places.rolls {
+            let mut records = hosts.values().filter_map(|h| h.units.get(unit)).peekable();
+            if records.peek().is_some() && records.all(|r| r.installed.as_ref() == Some(version)) {
+                let last = places.rolled.get_or_insert_default();
+                let last = last.entry(unit.clone()).or_default();
+                *last = (*last).max(*at);
+            }
+        }
+    }
+
+    /// A roll to this version is under way, and it can take a host back from the installed
+    /// one: that is what it was to replace, or its request named none. The request set the
+    /// target and waits, or it ended before every host has had the version.
+    pub(crate) fn rolling(&self, unit: &str, version: &str, installed: &String) -> bool {
+        let Some((_, at)) = self.roll_of(unit).filter(|(v, _)| v == version) else {
+            return false;
+        };
+        let replaces = |prior: Option<&String>| prior.is_none_or(|prior| prior == installed);
+        let own = |r: &&Roll| r.unit == unit && r.version == version && r.set_at.is_some();
+        let mut asked = self.asks.values().filter(own).peekable();
+        if asked.peek().is_some() {
+            return asked.any(|r| replaces(r.prior.as_ref()));
+        }
+        let places = self.places.as_ref();
+        let last = places.and_then(|p| p.rolled.as_ref()?.get(unit));
+        last.is_none_or(|last| last < at) && replaces(self.prior_of(unit))
     }
 
     // The latest landing and what is wanted, from the landings and the last
@@ -886,6 +984,7 @@ impl Plan {
                 let head = string(&b["merge"]["resulting_main"]);
                 let time = m.env.time.timestamp();
                 places.times.insert(at, time);
+                self.line.link(&b["merge"], time);
                 let rows = b["units"].as_array().into_iter().flatten();
                 let rows: Vec<_> = rows
                     .map(|row| (string(&row["unit"]), row))
@@ -1030,11 +1129,14 @@ impl Plan {
                 if self.late_drain(host, hold) {
                     return;
                 }
-                self.drains
-                    .entry(host.into())
-                    .or_default()
-                    .entry(hold)
-                    .or_insert_with(|| b.clone());
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    self.drains.entry(host.into()).or_default().entry(hold)
+                {
+                    entry.insert(b.clone());
+                    if b["outcome"] == "stopped" {
+                        self.note_stopped(host);
+                    }
+                }
             }
             "evt.scheduler.tick" => {
                 if places.tick < at {
@@ -1044,6 +1146,9 @@ impl Plan {
             }
             k if k.ends_with(".up") => {
                 if let Some(host) = b["host"].as_str() {
+                    if self.late_up(host, at) {
+                        return;
+                    }
                     let unit = k.split('.').nth(1).unwrap();
                     let ups = self.up.entry(host.into()).or_default();
                     if ups
@@ -1774,6 +1879,100 @@ impl Proof<'_> {
                 }
             }
         }
+    }
+
+    /// Compare the landing of each installed version with that of the wanted one.
+    ///
+    /// Only what the landings say of `main` itself can do it. A place in the event stream
+    /// can be that of a copy, or of a stream that was made again since, also the one that
+    /// the builder recorded.
+    pub(crate) async fn find_installed(&self, p: &mut Plan, hosts: impl Iterator<Item = &Host>) {
+        p.ages.clear();
+        for (unit, r) in hosts.flat_map(|h| &h.units) {
+            let (Some(installed), Some(wanted)) = (&r.installed, p.wanted.get(unit).cloned())
+            else {
+                continue;
+            };
+            if wanted == *installed {
+                continue;
+            }
+            let age = self.age(p, unit, (installed, &r.build), &wanted).await;
+            let is_it = |a: &Artifact| a.unit == *unit && a.version == wanted;
+            let age = age.unwrap_or_else(|e| match p.builds.values().any(is_it) {
+                true => Age::Unknown(format!("{e:#}")),
+                false => Age::Unbuilt,
+            });
+            let of = (unit.clone(), installed.clone(), r.build.clone());
+            p.ages.insert(of, (wanted, age));
+        }
+    }
+
+    async fn age(
+        &self,
+        p: &mut Plan,
+        unit: &str,
+        (installed, build): (&str, &str),
+        wanted: &str,
+    ) -> Result<Age> {
+        let told = |p: &Plan| {
+            let (from, to) = (p.head(unit, installed), p.head(unit, wanted));
+            match (p.line.before(from, to), p.line.before(to, from)) {
+                (true, false) => Some(Age::Older),
+                (false, true) => Some(Age::Newer),
+                _ => None,
+            }
+        };
+        // Only its build says at which landing a version was built that the set does not know.
+        // The manifests go by that too, so it is read first.
+        let known = p.landing_known(unit, installed) || p.head(unit, installed) != installed;
+        if known && let Some(age) = told(p) {
+            return Ok(age);
+        }
+        // An older service kept no steps of main, and the hub can still have these landings.
+        // Each can be enough without the other.
+        let mut ends = vec![(build.to_owned(), installed)];
+        let builds = p.builds.iter();
+        let builds = builds.filter(|(_, a)| a.unit == unit && a.version == wanted && a.passed);
+        ends.extend(builds.map(|(id, _)| (id.clone(), wanted)));
+        let mut failed = None;
+        for (build, version) in ends {
+            if let Err(e) = self.link_landing(p, &build, unit, version).await {
+                failed.get_or_insert(e);
+            }
+            if let Some(age) = told(p) {
+                return Ok(age);
+            }
+        }
+        let apart = || anyhow::anyhow!("the landings that were read do not connect the two");
+        Err(failed.unwrap_or_else(apart))
+    }
+
+    // Take the landing behind this build as `ingest` does, and which version it gave.
+    async fn link_landing(
+        &self,
+        p: &mut Plan,
+        build: &str,
+        unit: &str,
+        version: &str,
+    ) -> Result<()> {
+        let key = format!("doc.builder.build.{build}");
+        let doc = self.schemas.doc(self.hub, &key, "doc.builder.build.v2");
+        let d = doc.await?.value;
+        ensure!(
+            d["id"] == build && d["unit"] == unit && d["version"] == version,
+            "build {build} is of another version"
+        );
+        let (event, head) = (asked_landing(&d, self.repo)?, string(&d["head"]));
+        if let Some(m) = self.hub.fetch(event).await?
+            && lands(&m, self.repo, unit, head, &platform(&d))
+        {
+            p.line.link(&m.body["merge"], m.env.time.timestamp());
+        }
+        ensure!(
+            p.relate(unit, head, version),
+            "build {build} names a wrong version"
+        );
+        Ok(())
     }
 
     async fn find_origin(&self, p: &mut Plan, d: &Value) {

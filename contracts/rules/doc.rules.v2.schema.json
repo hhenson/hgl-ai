@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "doc.rules: key `rules` of the bucket doc_rules, one document; its revision is the bucket's. Each section is the v2 value it names, which v2 keeps in separate hub keys or in the fleet and host files. Every section is optional. Added (#2445, #2452, decision 15; hgl-ai#2448): tasks_in_hand (N), accounts with their limits, mix, context, timeline_kept, a hold's `covers`, a control seat's `account`, the designer role, and the stall rows handover, unbound_work, bound_after_task and round_end_owed. Added (hgl-ai#3953): deputy; (hgl-ai#3964): powers; (hgl-ai#3983): ways and wakes; (hgl-ai#4061): triage. v2 (hgl-ai#2448; the designer's ruling, PR #2478 comment 88713): a seat row gains a v3 arm and the role designer, so the document takes the next major number. doc.rules.v1 stays unchanged beside it, as kit code and a file.unit.v1 example name it; both describe the one document `rules`. Added (hgl-ai#7215): a seat row's `then`, and standing. Added (hgl-ai#7611) optional operating settings for the owner and operator. Each omitted field or map entry inherits its existing service value or default. Removing an override restores that behavior. Waits without a unit are whole seconds. Before publication validate host and repository keys with is_host and is_repo, and check the effective combination including inherited values against the unit's limits. Reject changes outside installed rights and resources. These settings grant no access and cannot change bootstrap, credentials or independent receiver limits.",
+  "description": "doc.rules: key `rules` of the bucket doc_rules, one document; its revision is the bucket's. Each section is the v2 value it names, which v2 keeps in separate hub keys or in the fleet and host files. Every section is optional. Added (#2445, #2452, decision 15; hgl-ai#2448): tasks_in_hand (N), accounts with their limits, mix, context, timeline_kept, a hold's `covers`, a control seat's `account`, the designer role, and the stall rows handover, unbound_work, bound_after_task and round_end_owed. Added (hgl-ai#3953): deputy; (hgl-ai#3964): powers; (hgl-ai#3983): ways and wakes; (hgl-ai#4061): triage. v2 (hgl-ai#2448; the designer's ruling, PR #2478 comment 88713): a seat row gains a v3 arm and the role designer, so the document takes the next major number. doc.rules.v1 stays unchanged beside it, as kit code and a file.unit.v1 example name it; both describe the one document `rules`. Added (hgl-ai#7215): a seat row's `then`, and standing. Added (hgl-ai#7611) optional operating settings for the owner and operator. Every omitted section, field or map entry keeps the value the service used before live overrides, including the file setting where present and the reader's existing default otherwise. An override never supplies a missing mandatory local setting. Removing an override restores that behavior. Waits without a unit are whole seconds. Before publication validate host and repository keys with is_host and is_repo, and check the effective combination including inherited values against the unit's limits. Reject changes outside installed rights and resources. These settings grant no access and cannot change bootstrap, credentials or independent receiver limits.",
   "properties": {
     "dispatch_hold": {
       "type": "object",
@@ -1338,6 +1338,7 @@
           "additionalProperties": {
             "type": "object",
             "properties": {
+              "progress_per_minute": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "Ordinary progress events per build per rolling minute. Default 4."},
               "artifact_cache": {"type": "integer", "minimum": 1, "maximum": 4294967295},
               "kept_bytes": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
               "reply_refusals": {"type": "integer", "minimum": 1, "maximum": 4294967295},
@@ -1547,17 +1548,17 @@
         },
         "step_poll_ms": {
           "type": "object",
-          "description": "Milliseconds between admission checks by host.",
+          "description": "Milliseconds between admission checks by host. Default 1000.",
           "additionalProperties": {"type": "integer", "minimum": 100, "maximum": 60000}
         },
         "scratch_memory_gib": {
           "type": "object",
-          "description": "Memory reserved for configured scratch by host. Zero reserves none. Leave room for steps.",
+          "description": "Memory reserved for configured scratch by host. Default 0 reserves none. Leave room for steps.",
           "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 65536}
         },
         "scratch_free_gib": {
           "type": "object",
-          "description": "Minimum free scratch space by host.",
+          "description": "Minimum free scratch space by host. Default 2 GiB. Zero disables the check.",
           "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 65536}
         },
         "queue_stall_seconds": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 4294967295}},
@@ -3966,9 +3967,45 @@
         }
       }
     },
+    "kit": {
+      "type": "object",
+      "description": "Shared service timing by host. Bootstrap uses the local [kit] settings without a hub. Apply valid overrides after connecting. A bad update leaves the last usable values in force. Removal restores the local values or the defaults below.",
+      "properties": {
+        "alive_every": {
+          "type": "object",
+          "description": "Seconds between signs of life. Default 60.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 600}
+        },
+        "silent_after": {
+          "type": "object",
+          "description": "Missed beats before a service counts as silent. Default 3.",
+          "additionalProperties": {"type": "integer", "minimum": 2, "maximum": 100}
+        },
+        "ready_every": {
+          "type": "object",
+          "description": "Seconds between readiness checks. Default 5.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 60}
+        },
+        "stop_for": {
+          "type": "object",
+          "description": "Seconds allowed for running work at the stop signal. Default 60.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 3600}
+        },
+        "job_look_again": {
+          "type": "object",
+          "description": "Seconds before checking a Windows job again without a packet. Default 1.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 60}
+        },
+        "pull_for": {
+          "type": "object",
+          "description": "Seconds for a durable reader's pull. Default 2.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 30}
+        }
+      }
+    },
     "cap": {
       "type": "object",
-      "description": "By host, within installed resource and privilege limits. Durations in seconds. Zero census_limit disables the deadline.",
+      "description": "By host, within installed resource and privilege limits. The default author CPU weight is 25, checked every 30 seconds. Durations in seconds. Zero census_limit disables the deadline.",
       "properties": {
         "author_cpu_weight": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 10000}},
         "author_weight_recheck": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
@@ -3987,7 +4024,7 @@
     },
     "coordinator": {
       "type": "object",
-      "description": "Dispatch tuning, including concurrent document_reads. Search and output limits never relax review requirements.",
+      "description": "Dispatch tuning. document_reads defaults to 64 concurrent reads. bind_seconds still needs a local value. Search and output limits never relax review requirements.",
       "properties": {
         "history_reads": {"type": "integer", "minimum": 1, "maximum": 1024},
         "review_search_limit": {"type": "integer", "minimum": 1, "maximum": 10000000},
@@ -4146,6 +4183,8 @@
       "properties": {
         "close_again_s": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
         "debt_retry_s": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
+        "note_reader_idle_s": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1209600, "maximum": 4294967295}},
+        "seat_alive_s": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
         "quiet_beats": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
         "state_beats": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
         "late_note_s": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
@@ -4286,8 +4325,8 @@
               "pair": {
                 "type": "object",
                 "properties": {
-                  "start_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-                  "stop_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                  "start_seconds": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "Default 0 means no deadline."},
+                  "stop_seconds": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "Default 0 means no deadline."},
                   "agent_start_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
                   "agent_back_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
                   "wait_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
@@ -4297,8 +4336,8 @@
             }
           }
         },
-        "reload_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "reload_tries": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+        "reload_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Reload deadline. Default 30 seconds."},
+        "reload_check_ms": {"type": "integer", "minimum": 10, "maximum": 10000, "description": "Time between reload checks. Default 100 ms."},
         "reads": {
           "type": "object",
           "properties": {
@@ -4431,19 +4470,19 @@
           "additionalProperties": {
             "type": "object",
             "properties": {
-              "ask_wait": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "retry_every": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "retry_for": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "fetch_wait": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "look_every": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "status_wait": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "landed_wait": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "keep_receipts": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "stop_wait": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "watch_every": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "start_wait": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "timeout": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "reruns": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+              "ask_wait": {"type": "integer", "minimum": 1, "maximum": 2592000},
+              "retry_every": {"type": "integer", "minimum": 1, "maximum": 2592000},
+              "retry_for": {"type": "integer", "minimum": 1, "maximum": 2592000},
+              "fetch_wait": {"type": "integer", "minimum": 1, "maximum": 2592000},
+              "look_every": {"type": "integer", "minimum": 1, "maximum": 2592000},
+              "status_wait": {"type": "integer", "minimum": 1, "maximum": 2592000},
+              "landed_wait": {"type": "integer", "minimum": 1, "maximum": 2592000},
+              "keep_receipts": {"type": "integer", "minimum": 1, "maximum": 2592000},
+              "stop_wait": {"type": "integer", "minimum": 1, "maximum": 2592000},
+              "watch_every": {"type": "integer", "minimum": 1, "maximum": 2592000},
+              "start_wait": {"type": "integer", "minimum": 1, "maximum": 2592000},
+              "timeout": {"type": "integer", "minimum": 1, "maximum": 2592000},
+              "reruns": {"type": "integer", "minimum": 0, "maximum": 10},
               "every_days": {"type": "integer", "minimum": 1, "maximum": 3650},
               "max_issues": {"type": "integer", "minimum": 1, "maximum": 1000},
               "max_findings": {"type": "integer", "minimum": 1, "maximum": 60000},
@@ -4458,9 +4497,9 @@
           "additionalProperties": {
             "type": "object",
             "properties": {
-              "ask_wait": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "retry_every": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "retry_for": {"type": "integer", "minimum": 1, "maximum": 4294967295}
+              "ask_wait": {"type": "integer", "minimum": 1, "maximum": 2592000},
+              "retry_every": {"type": "integer", "minimum": 1, "maximum": 2592000},
+              "retry_for": {"type": "integer", "minimum": 1, "maximum": 2592000}
             }
           }
         },
@@ -4469,9 +4508,10 @@
           "additionalProperties": {
             "type": "object",
             "properties": {
-              "ask_wait": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "retry_every": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-              "retry_for": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+              "ask_wait": {"type": "integer", "minimum": 1, "maximum": 2592000},
+              "retry_every": {"type": "integer", "minimum": 1, "maximum": 2592000},
+              "retry_for": {"type": "integer", "minimum": 1, "maximum": 2592000},
+              "from": {"type": "string", "maxLength": 64, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$", "description": "Intake start instant. Require a valid RFC 3339 timestamp. Unset by default."},
               "max_new": {"type": "integer", "minimum": 1, "maximum": 1000},
               "max_title": {"type": "integer", "minimum": 1, "maximum": 200},
               "max_text": {"type": "integer", "minimum": 1, "maximum": 40000},
@@ -4482,10 +4522,20 @@
         "public": {
           "type": "object",
           "properties": {
-            "wait_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
-            "max_redirects": {"type": "integer", "minimum": 0, "maximum": 4294967295},
-            "max_text": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-            "max_bytes": {"type": "integer", "minimum": 1, "maximum": 4294967295}
+            "answer_wait": {"type": "integer", "minimum": 1, "maximum": 2592000, "description": "Default 30."},
+            "git_wait": {"type": "integer", "minimum": 1, "maximum": 2592000, "description": "Default 600."},
+            "renew_before": {"type": "integer", "minimum": 1, "maximum": 1800, "description": "Default 300."},
+            "min_life": {"type": "integer", "minimum": 1, "maximum": 1800, "description": "Default 60."},
+            "clock_skew": {"type": "integer", "minimum": 1, "maximum": 1800, "description": "Default 300."},
+            "poll_every": {"type": "integer", "minimum": 1, "maximum": 2592000, "description": "Default 10."},
+            "run_wait": {"type": "integer", "minimum": 1, "maximum": 2592000, "description": "Default 900."},
+            "page_size": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 100."},
+            "max_pages": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Default 100."},
+            "max_bytes": {"type": "integer", "minimum": 1, "maximum": 1073741824, "description": "Default 16777216."},
+            "max_message": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Default 300."},
+            "max_tag_depth": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 8."},
+            "file_wait": {"type": "integer", "minimum": 1, "maximum": 2592000, "description": "Default 600."},
+            "max_file": {"type": "integer", "minimum": 1, "maximum": 1099511627776, "description": "Default 2147483648."}
           }
         }
       }
@@ -4536,7 +4586,7 @@
     },
     "state": {
       "type": "object",
-      "description": "Projection history, lag, parallel reads and rebuild budgets.",
+      "description": "Projection history, lag, parallel reads and rebuild budgets. Defaults are 50 usual durations, 250 beside reads per second and 8 rebuild attempts.",
       "properties": {
         "usual_durations": {"type": "integer", "minimum": 1, "maximum": 50},
         "beside_reads_per_second": {"type": "integer", "minimum": 1, "maximum": 10000},
@@ -4557,7 +4607,7 @@
     },
     "tree": {
       "type": "object",
-      "description": "By host. Staleness and cleanup ages in seconds. Existing work roots and clone destinations only.",
+      "description": "By host. Staleness and cleanup ages in seconds. stale_after defaults to 259200. Existing work roots and clone destinations only.",
       "properties": {
         "stale_after": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
         "git_lock_age_guard": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
@@ -4580,7 +4630,7 @@
     },
     "usage": {
       "type": "object",
-      "description": "Retention and report limits within storage and message bounds.",
+      "description": "Retention and report limits within storage and message bounds. seat_days defaults to 92.",
       "properties": {
         "seat_days": {"type": "integer", "minimum": 1, "maximum": 366},
         "days": {"type": "integer", "minimum": 1, "maximum": 4294967295},

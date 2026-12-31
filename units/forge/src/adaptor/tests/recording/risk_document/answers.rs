@@ -289,3 +289,40 @@ async fn nothing_ends_well_under_a_fence_that_the_attempt_began_after() {
         assert_eq!(doc.value["read"]["refresh"]["asks"], json!(["ask-1"]));
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_lookup_releases_the_handler_at_expiry() {
+    let rig = rig().await;
+    let hub = FailReads::new(rig.ingress.hub.clone());
+    let key = format!("{KEPT}ask-1");
+    hub.reads.lock().unwrap().extend([key.clone(), key]);
+    let mut msg = rig.request("ask-1", HEAD, json!({"by":"opened"}));
+    msg.env.until = Some(hub.clock().now() + chrono::Duration::seconds(1));
+    let mut answer = std::pin::pin!(risk::answer(&rig.ingress, &hub, &msg));
+    assert!(futures::poll!(answer.as_mut()).is_pending());
+    rig.clock.advance(chrono::Duration::seconds(1));
+    let reply = futures::poll!(answer.as_mut());
+    assert!(matches!(reply, std::task::Poll::Ready(r) if r.state == ReplyState::Refused));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_create_reply_still_schedules_removal_after_the_startup_sweep() {
+    let rig = rig().await;
+    let mut hub = FailReads::new(rig.ingress.hub.clone());
+    let key = "doc.forge.refreshed.ask-1";
+    hub.lose_create = Some(key.into());
+    // Run the initial sweep before this answer exists.
+    let mut work = std::pin::pin!(later::work(rig.ingress.clone()));
+    assert!(futures::poll!(work.as_mut()).is_pending());
+    let mut msg = rig.request("ask-1", HEAD, json!({"by":"opened"}));
+    msg.env.until = Some(hub.clock().now() + chrono::Duration::minutes(1));
+    let (reply, ()) = tokio::join!(risk::answer(&rig.ingress, &hub, &msg), async {
+        hub.failed.notified().await;
+        rig.clock.advance(chrono::Duration::seconds(1));
+    });
+    assert_eq!(reply.state, ReplyState::Done);
+    assert!(hub.doc_get(key).await.unwrap().is_some());
+    rig.clock.advance(chrono::Duration::minutes(1));
+    assert!(futures::poll!(work.as_mut()).is_pending());
+    assert!(hub.doc_get(key).await.unwrap().is_none());
+}

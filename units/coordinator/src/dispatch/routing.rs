@@ -22,6 +22,24 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::ops::ControlFlow;
 
+mod deliver;
+mod mains;
+mod offers;
+mod order;
+#[allow(unused_imports)]
+use mains::*;
+#[allow(unused_imports)]
+pub(super) use mains::{MainWrite, main_key, newest_main};
+#[allow(unused_imports)]
+pub(super) use offers::review_claim_offers;
+#[allow(unused_imports)]
+use offers::*;
+#[allow(unused_imports)]
+pub(crate) use order::control;
+#[allow(unused_imports)]
+use order::*;
+#[allow(unused_imports)]
+pub(super) use order::{Order, matches_draft, published};
 mod ask_again;
 mod commit;
 mod contract_read;
@@ -376,120 +394,6 @@ impl Routing {
     }
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-struct Intent {
-    head: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    branch: Option<String>,
-    pr: u64,
-    action: String,
-    recipient: Option<Seat>,
-    reason: String,
-    // Digest of an escalation's reason before its bound, which can change.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    whole: String,
-    #[serde(default)]
-    missing: Option<Missing>,
-    // What a park waits for, if that ends with no person's help.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    waits: Option<For>,
-    // The worker this step binds or reuses: a reviewer, or the implementor
-    // that takes over a pin update.
-    reviewer: Option<(Worker, Binding)>,
-    // Whether the stage takes a reviewer by its effort. None in a review that
-    // an earlier version saved: it is not known there.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    needs_effort: Option<bool>,
-    // The rule behind a send-back, and the note's whole text. Later evidence
-    // for the same head must not change a note that may already be out.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    rule: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    text: Option<String>,
-    // The `main` that the head conflicts with, for a send-back's note.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    conflict: Option<String>,
-    // What that rests on, where the forge alone states it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    clash: Option<Box<sendback::Clash>>,
-    // The EVT place of the architect's objection that a send-back is for.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    objection: Option<u64>,
-    // The same objection, told from any other at that place.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    objected: Option<Named>,
-    // The findings that a send-back's note is for. An earlier
-    // version did not save them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    told_findings: Option<Vec<Named>>,
-    // The EVT place of the designer's edits that a send-back has.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    edits: Option<u64>,
-    // The note has less than the whole of them.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    excerpt: bool,
-    // The note has none of its text, so no Ready can dispute it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    untold: bool,
-    stamp: Option<Value>,
-    answered: Option<u64>,
-    // The author's words that go with a review request. A second Ready
-    // at the head does not make another request of it, so no plan has them and
-    // no comparison counts them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    words: Option<String>,
-    // The `main` before the landing, for the review of a landed change.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    base: Option<String>,
-}
-
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-struct Missing {
-    rule: String,
-    path: String,
-    stage: String,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Order {
-    id: String,
-    trigger: u64,
-    // The EVT of what it was made for.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    trigger_origin: Option<Origin>,
-    #[serde(default)]
-    visit: u64,
-    // The EVT that `visit` is of.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    visit_origin: Option<Origin>,
-    intent: Intent,
-    revision: Revision,
-    supersedes: Option<String>,
-    bind: bool,
-    sent: bool,
-    // It repeats the request that it supersedes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    again: Option<ask_again::Again>,
-    // The operator's step that asked for it past an open question.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    by: Option<Box<crate::events::AskedBy>>,
-}
-
-pub(crate) fn control(rules: &Rules, role: &str) -> Option<Seat> {
-    let mut seats = rules
-        .seat
-        .iter()
-        .filter(|s| s.role.as_deref() == Some(role));
-    let name = seats.next()?.name.clone();
-    seats.next().is_none().then_some(Seat::Control { name })
-}
-
-/// Why a review is escalated: as the bounds in force cut it, and whole.
-struct Why {
-    text: String,
-    whole: String,
-}
-
 impl From<String> for Why {
     fn from(text: String) -> Self {
         Self {
@@ -819,243 +723,6 @@ impl Order {
     }
 }
 
-/// Bound the text of a routing `note.escalate.v1` to the contract limit,
-/// naming the decision that holds the full reason when cut.
-fn bound_escalation(text: String, decision_id: &str) -> String {
-    if text.len() <= unserved::ESCALATION {
-        return text;
-    }
-    let tail = format!("… (cut here; decision {decision_id} has the rest)");
-    let room = unserved::ESCALATION.saturating_sub(tail.len());
-    let mut end = text.len().min(room);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{tail}", &text[..end])
-}
-
-#[allow(clippy::too_many_arguments)]
-fn plan_item(
-    row: &Row,
-    c: &Candidate,
-    doc: &PolicyDoc,
-    checked: &Checked<'_>,
-    pool: &Pool<'_>,
-    main: Option<&str>,
-    tuning: Tuning,
-    read: Option<&contract_read::Gate>,
-    kept: Option<&Order>,
-    // Set to whether the review asked for is the last of its path.
-    last: &mut bool,
-    waiting: &mut BTreeMap<String, BTreeSet<crate::allowance::Offered>>,
-) -> Result<Option<Intent>, Why> {
-    if checked.conflict {
-        return Err("conflicting evidence for review request".into());
-    }
-    if !c.assessment.review_receipt {
-        return Ok(None);
-    }
-    let held = contract_read::held(read, checked);
-    let judged = |t: &Tuning| judge_held(Ok(doc), &checked.change, &checked.receipts, t, &held);
-    let judgement = judged(&tuning);
-    let Outcome::Stage {
-        rule, path, stage, ..
-    } = &judgement.outcome
-    else {
-        let whole = match &judgement.outcome {
-            Outcome::Holds { .. } => return Ok(None),
-            // It quotes nothing that a bound cuts, so do not search again.
-            Outcome::SearchLimit { .. } => judgement.to_string(),
-            _ => judged(&tuning.uncut()).to_string(),
-        };
-        return Err(Why {
-            text: judgement.to_string(),
-            whole,
-        });
-    };
-    // The designer reads such a change before the last review is asked for.
-    let unread = read.filter(|r| !r.open());
-    if let Some(read) = unread
-        && misses_last(doc, &judgement.outcome)
-    {
-        return Ok(read.reason(c, pool.rules, &tuning));
-    }
-    let mut waits = false;
-    let mut stage_waits = BTreeMap::new();
-    let mut allowance_wait = false;
-    let mut plan = |kept: Option<&Order>| {
-        alternatives_for(
-            doc,
-            &checked.change,
-            &checked.receipts,
-            &judgement,
-            &held,
-            |path, index, refuses| {
-                let row_stage = &path.stage[index];
-                if unread.is_some() && index + 1 == path.stage.len() {
-                    waits |= kept.is_none();
-                    return Err("waits for the designer's read".into());
-                }
-                let stage = &row_stage.id;
-                // MainNeed::Any is independent of a baseline. For the other two
-                // relations the lander has refused what the checkouts showed.
-                if main.is_none()
-                    && !checked.receipts.is_empty()
-                    && row_stage.main != crate::review_policy::MainNeed::Any
-                {
-                    return Err("current main unknown".into());
-                }
-                let w = row.task.worker(&row_stage.role(index));
-                let seat = w.seat();
-                let key = seat.key()?;
-                let is_last = index + 1 == path.stage.len();
-                let needs_effort = doc.rows().is_ok_and(|p| p.needs_effort(row_stage));
-                if let Some(order) = kept {
-                    if let Some((worker, binding)) = &order.intent.reviewer
-                        && *worker == w
-                        && !(is_last
-                            && read
-                                .and_then(|r| r.through())
-                                .is_some_and(|through| row.asked_by(through)))
-                        && row
-                            .review_offer(
-                                &key,
-                                &w,
-                                binding,
-                                pool.rules,
-                                pool.snapshot,
-                                Basis::Bound,
-                                refuses,
-                            )
-                            .is_ok()
-                    {
-                        *last = is_last;
-                        let mut ask = order.intent.planned();
-                        ask.needs_effort = Some(needs_effort);
-                        return Ok(Some(ask));
-                    }
-                    return Err("the outstanding review does not fit this stage".into());
-                }
-                let b = pool.pick_reviewer_waiting(
-                    &w,
-                    c.class.complexity,
-                    &mut stage_waits,
-                    &mut allowance_wait,
-                    |b| {
-                        let (rules, snapshot) = (pool.rules, pool.snapshot);
-                        row.review_offer(&key, &w, b, rules, snapshot, Basis::Offer, refuses)
-                    },
-                )?;
-                let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
-                let family = b.model.as_deref().map(|m| pool.rules.family(m));
-                if let Some(Ok(family)) = family
-                    && c.writers.contains(family)
-                {
-                    reason += &format!("; {family} also wrote the change, which this stage allows");
-                }
-                let mut ask = Intent::new(c, "review", Some(seat.clone()), reason);
-                ask.answered = checked.latest(&seat, &c.head, &b);
-                // An answer to a last review from before the designer's read can
-                // come after the new request. It asks for no third one.
-                *last = is_last;
-                if *last && let Some(through) = read.and_then(|r| r.through()) {
-                    ask.answered = ask.answered.filter(|request| *request > through);
-                }
-                ask.reviewer = Some((w, b));
-                ask.needs_effort = Some(needs_effort);
-                ask.stamp = Some(checked.stamp(&seat, c, &row.task));
-                Ok(Some(ask))
-            },
-        )
-    };
-    // Check all paths for the outstanding review before picking a replacement.
-    if let Some(order) = kept
-        && let Ok(want) = plan(Some(order))
-    {
-        return Ok(want);
-    }
-    plan(None).or_else(|why| {
-        if waits && let Some(read) = unread {
-            return Ok(read.reason(c, pool.rules, &tuning));
-        }
-        let mut pass = Intent::refused(c, pool.rules, why, tuning.escalation_bytes);
-        if allowance_wait && matches!(pass.waits, Some(For::Room | For::Allowance)) {
-            for (role, offers) in stage_waits {
-                waiting.entry(role).or_default().extend(offers);
-            }
-        }
-        pass.missing = Some(Missing {
-            rule: rule.clone(),
-            path: path.clone(),
-            stage: stage.clone(),
-        });
-        Ok(Some(pass))
-    })
-}
-
-pub(super) fn main_key(repo: &str) -> Result<String> {
-    Ok(format!(
-        "doc.coordinator.main.{}",
-        hgl_ai_kit::key_token(repo).map_err(anyhow::Error::msg)?
-    ))
-}
-
-/// The newest `main` that a lander event named, and its place.
-fn known_main(doc: &Value) -> Option<(At, &str)> {
-    let known = doc.get("known").unwrap_or(doc);
-    let created = serde_json::from_value(doc["created"].clone()).ok();
-    let at = At {
-        seq: known["at"].as_u64()?,
-        origin: created.map(Origin::of),
-    };
-    Some((at, known["main"].as_str()?))
-}
-
-pub(super) async fn newest_main(hub: &dyn Hub, repo: &str) -> Result<Option<(At, String)>> {
-    let doc = hub.doc_get(&main_key(repo)?).await?;
-    let known = doc.as_ref().and_then(|d| known_main(&d.value));
-    Ok(known.map(|(at, main)| (at, main.to_owned())))
-}
-
-pub(super) async fn published(
-    hub: &dyn Hub,
-    draft: &Draft,
-    to: Option<&Seat>,
-) -> Result<Option<u64>> {
-    let Some(m) = hub
-        .fetch(draft.id.as_deref().context("missing routing id")?)
-        .await?
-    else {
-        return Ok(None);
-    };
-    ensure!(
-        matches_draft(hub, &m, draft, to),
-        "review routing id already used"
-    );
-    Ok(Some(m.place.seq))
-}
-
-pub(super) fn matches_draft(hub: &dyn Hub, m: &Message, draft: &Draft, to: Option<&Seat>) -> bool {
-    draft.id.as_deref() == Some(m.env.id.as_str())
-        && m.env.sender == hub.identity()
-        && m.env.kind == draft.kind
-        && m.env.v == draft.v
-        && m.env.about == draft.about
-        && to.is_none_or(|seat| m.env.recipient().as_ref() == Some(seat))
-        && m.body == draft.body
-}
-
-/// Proof inputs shared by ordinary routing and controller repeat admission.
-struct ReviewChecks<'a> {
-    row: &'a Row,
-    candidate: &'a Candidate,
-    rules: &'a Rules,
-    snapshot: &'a Snapshot,
-    landing: &'a crate::LandingSettings,
-    after: At,
-    denied: At,
-}
-
 impl<'a> ReviewChecks<'a> {
     fn check(&self, main: Option<&str>, carry: Option<At>) -> Result<Checked<'a>, String> {
         self.row.proofs.check(
@@ -1084,102 +751,6 @@ impl<'a> ReviewChecks<'a> {
     }
 }
 
-/// Collect the policy-eligible offers of each currently missing stage,
-/// including alternatives. An empty entry prevents a generic mix claim.
-pub(super) fn review_claim_offers(
-    row: &Row,
-    mut candidate: Candidate,
-    snapshot: &Snapshot,
-    (rules, landing, tuning): (&Rules, &crate::LandingSettings, Tuning),
-    doc: &PolicyDoc,
-    main: Option<&str>,
-) -> BTreeMap<String, BTreeSet<crate::allowance::Offered>> {
-    let visit = row.review.visit();
-    candidate.writers.extend(row.routing.wrote(visit.as_ref()));
-    let checks = ReviewChecks {
-        row,
-        candidate: &candidate,
-        rules,
-        snapshot,
-        landing,
-        after: row.routing.signoff_after(visit.as_ref()),
-        denied: row.routing.denied(visit.as_ref()),
-    };
-    let assumed = checks.assumed_main(main);
-    let main = main.or(assumed.as_deref());
-    let mut offers = BTreeMap::new();
-    let Ok(checked) = checks.check(main, None) else {
-        return offers;
-    };
-    let read = contract_read::claim_gate(row, &candidate, rules, landing, tuning.escalation_bytes);
-    let held = contract_read::held(read.as_ref(), &checked);
-    let judgement = judge_held(Ok(doc), &checked.change, &checked.receipts, &tuning, &held);
-    let _: Result<(), Refusal> = alternatives_for(
-        doc,
-        &checked.change,
-        &checked.receipts,
-        &judgement,
-        &held,
-        |path, index, refuses| {
-            let stage = &path.stage[index];
-            let worker = row.task.worker(&stage.role(index));
-            let eligible: &mut BTreeSet<_> = offers.entry(worker.role.clone()).or_default();
-            let key = worker.seat().key()?;
-            let last_unread =
-                index + 1 == path.stage.len() && read.as_ref().is_some_and(|g| !g.open());
-            let needs_main = main.is_none()
-                && !checked.receipts.is_empty()
-                && stage.main != crate::review_policy::MainNeed::Any;
-            if !checked.conflict && !last_unread && !needs_main {
-                for offer in rules.offers(&worker, candidate.class.complexity) {
-                    for login in &offer.accounts {
-                        let Some(account) = rules.accounts.get(login) else {
-                            continue;
-                        };
-                        let binding = Binding {
-                            number: 0,
-                            host: account.host.clone(),
-                            account: Some(login.clone()),
-                            model: Some(offer.model.clone()),
-                            effort: offer.effort.clone(),
-                        };
-                        if row
-                            .review_offer(
-                                &key,
-                                &worker,
-                                &binding,
-                                rules,
-                                snapshot,
-                                Basis::Offer,
-                                refuses,
-                            )
-                            .is_ok()
-                        {
-                            eligible.insert(crate::allowance::Offered {
-                                account: login.clone(),
-                                model: offer.model.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-            // Visit every path so an eligible alternative can still reserve.
-            Err(Refusal::plain("collect review offers"))
-        },
-    );
-    offers
-}
-
-/// Validate a landing before even staging a PR without a known task.
-/// Publish its tip and remaining members together once the task agrees.
-pub(super) struct MainWrite {
-    repo: String,
-    key: String,
-    revision: Option<Revision>,
-    before_pool: Option<Value>,
-    after_pool: Option<Value>,
-}
-
 impl MainWrite {
     pub(super) async fn prepare(hub: &dyn Hub, m: &Message, fact: &Fact) -> Result<Option<Self>> {
         let repo = m
@@ -1194,6 +765,7 @@ impl MainWrite {
             revision: None,
             before_pool: None,
             after_pool: None,
+            after_reviews: None,
         };
         let old = hub.doc_get(&write.key).await?;
         write.revision = old.as_ref().map(|doc| doc.revision);
@@ -1229,6 +801,21 @@ impl MainWrite {
                 value["known"] = json!({"at":at.seq,"main":main});
             }
         }
+        if current && matches!(fact, Fact::Lander(_)) {
+            // A newer place alone matters for ordering, but only a different
+            // tip (including losing sight of it) can affect other PRs.
+            if saved.is_none_or(|old| {
+                old["main"] != value["main"]
+                    || known_main(old).map(|(_, tip)| tip) != known_main(&value).map(|(_, tip)| tip)
+            }) {
+                value["reviews_due"] = json!(true);
+            }
+            if value["reviews_due"] == true {
+                let mut done = value.clone();
+                done.as_object_mut().unwrap().remove("reviews_due");
+                write.after_reviews = Some(done);
+            }
+        }
         if let Fact::Landed(l) = fact {
             let stream = current.then_some(created);
             match Box::pin(train::advance(hub, &mut value, m, l, stream)).await? {
@@ -1253,13 +840,29 @@ impl MainWrite {
         Ok(())
     }
 
+    pub(super) fn reviews_due(&self) -> bool {
+        self.after_reviews.is_some()
+    }
+
+    pub(super) async fn reviewed(self, hub: &dyn Hub) -> Result<()> {
+        if let Some(value) = self.after_reviews {
+            hub.doc_update(
+                &self.key,
+                value,
+                self.revision.context("missing main revision")?,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// A concurrent main write forces a retry from its newer snapshot.
-    pub(super) async fn finish(self, hub: &dyn Hub) -> Result<String> {
-        if let Some(value) = self.after_pool {
+    pub(super) async fn finish(&mut self, hub: &dyn Hub) -> Result<&str> {
+        if let Some(value) = self.after_pool.take() {
             let revision = self.revision.context("missing train revision")?;
             hub.doc_update(&self.key, value, revision).await?;
         }
-        Ok(self.repo)
+        Ok(&self.repo)
     }
 }
 
@@ -2404,255 +2007,6 @@ impl Handling<'_> {
             };
         }
         Ok(ControlFlow::Break(None))
-    }
-
-    /// Retire an order that another takes the place of. If its bind was
-    /// written, the reviewer is bound: put that on record. A send-back whose
-    /// bind won is not replaced but finished, which records it.
-    async fn supplant(&self, hub: &dyn Hub, j: &mut Journal, order: &Order) -> Result<Evidence> {
-        let evidence = self.retire(hub, j, order).await?;
-        if evidence == Evidence::Written
-            && order.step().is_some()
-            && order.intent.action != "sendback"
-        {
-            let decision = order.decision(&j.row.task);
-            if published(hub, &decision, None).await?.is_none() {
-                hub.publish(decision).await?;
-            }
-        }
-        Ok(evidence)
-    }
-
-    async fn retire(&self, hub: &dyn Hub, j: &mut Journal, order: &Order) -> Result<Evidence> {
-        let Some(step) = order.step() else {
-            return Ok(Evidence::Written);
-        };
-        let step = step.of_life(j.row.life());
-        let b = step.binding;
-        if hub.fetch(&order.id).await?.is_some() {
-            return Ok(Evidence::Written);
-        }
-        let mut evidence = reconcile((hub, &self.reading), &step, "", &mut None).await?;
-        if evidence == Evidence::Unknown {
-            let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
-            let answer = self.reading.ask(hub, step.void(), until).await?;
-            evidence = reconcile((hub, &self.reading), &step, "", &mut None).await?;
-            if evidence == Evidence::Unknown && matches!(answer, Answer::NoAnswer { .. }) {
-                return Err(Unanswered::of(&step).into());
-            }
-        }
-        ensure!(
-            evidence != Evidence::Unknown,
-            "waiting for obsolete bind or void"
-        );
-        if evidence == Evidence::Voided {
-            j.reservations
-                .retain(|(w, held)| w != step.worker || held != b);
-        }
-        Ok(evidence)
-    }
-
-    /// Whether a review that needs an effort still has its reviewer at it. A
-    /// bind that was written once can have been followed by another.
-    async fn holds_effort(&self, hub: &dyn Hub, proofs: &Proofs, order: &Order) -> Result<bool> {
-        let intent = &order.intent;
-        let Some((w, b)) = intent
-            .reviewer
-            .as_ref()
-            .filter(|_| intent.action == "review")
-        else {
-            return Ok(true);
-        };
-        let needs = match intent.needs_effort {
-            Some(needs) => needs,
-            // Its stage is not on record. Any that its reviewer could have by the
-            // rules that it was picked by counts, and so do rules that are gone.
-            None => {
-                let doc = PolicyDoc::read_at(hub, order.revision).await;
-                let rows = doc.as_ref().and_then(|d| d.rows().ok());
-                rows.is_none_or(|p| p.role_needs_effort(&w.role))
-            }
-        };
-        if !needs {
-            return Ok(true);
-        }
-        let mut now = Snapshot::default();
-        if let Some(unread) = unread_worker(hub, w).await? {
-            return Err(unread.into());
-        }
-        if let Some(doc) = hub.doc_get(&closing::doc_key(&w.seat())?).await? {
-            if !closing::is_of(&doc.value, w) {
-                // A pick goes by its bindings all the same, and would choose this
-                // one again. The task waits until the document is put right.
-                let seat = w.seat().written();
-                let why = format!("the document of {seat} names another task");
-                return Err(Unreadable(why).into());
-            }
-            now.seat(doc.value)?;
-        }
-        let holds = proofs.holds(w, b, &now);
-        if !holds {
-            // The next pick has to see what is bound now.
-            self.reading.end();
-        }
-        Ok(holds)
-    }
-
-    async fn deliver(
-        &self,
-        hub: &dyn Hub,
-        j: &mut Journal,
-        order: &Order,
-        rev: &mut Revision,
-        rules: Revision,
-        retry: bool,
-    ) -> Result<Delivery> {
-        let decision = order.decision(&j.row.task);
-        let check = async |rev: Revision| {
-            ensure!(
-                hub.doc_get(RULES)
-                    .await?
-                    .is_some_and(|d| d.revision == rules)
-                    && hub.doc_get(KEY).await?.is_some_and(|d| d.revision == rev),
-                "routing inputs changed"
-            );
-            Ok::<_, anyhow::Error>(())
-        };
-        check(*rev).await?;
-        // The author's worker or topic is there already. Its decision names
-        // the note, so the note goes first.
-        if order.told_first() {
-            self.tell(hub, &j.row.task, order).await?;
-            return Ok(Delivery::Sent);
-        }
-        if published(hub, &decision, None).await?.is_none() {
-            if let Some(step) = order.step() {
-                let step = step.of_life(j.row.life());
-                let b = step.binding;
-                match reconcile((hub, &self.reading), &step, "", &mut None).await? {
-                    Evidence::Written => (),
-                    Evidence::Voided => return Ok(Delivery::Refused(String::new())),
-                    Evidence::Unknown => {
-                        if again::waits_for_host(hub, &j.row.task, &b.host).await? {
-                            return Err(Unanswered::known(&step).into());
-                        }
-                        let until =
-                            hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
-                        let request = step.bind();
-                        let id = request.id.clone().unwrap();
-                        let answer = self.reading.ask(hub, request, until).await?;
-                        let silent = matches!(answer, Answer::NoAnswer { .. });
-                        let reply = match answer {
-                            Answer::Reply(answer) => {
-                                let (reply_id, reply) =
-                                    Reply::of(&answer.body).context("bad bind reply")?;
-                                ensure!(id == reply_id, "wrong bind reply");
-                                Some(reply)
-                            }
-                            _ => None,
-                        };
-                        if !reply.as_ref().is_some_and(|r| r.state == State::Done) {
-                            let refusal = reply.filter(|r| r.state == State::Refused);
-                            let why = refusal
-                                .as_ref()
-                                .and_then(|r| r.reason.as_deref())
-                                .unwrap_or_default();
-                            let mut evidence = reconcile(
-                                (hub, &self.reading),
-                                &step,
-                                why,
-                                &mut j.row.routing.waiting,
-                            )
-                            .await?;
-                            // Its number is gone, whatever the refusal says.
-                            let why = match evidence {
-                                Evidence::Voided => "",
-                                _ => why,
-                            };
-                            if evidence == Evidence::Unknown {
-                                if silent {
-                                    return Err(Unanswered::of(&step).into());
-                                }
-                                ensure!(refusal.is_some(), "bind not complete");
-                                if retry {
-                                    // Save the wait before the void. The first bind can
-                                    // still win, in which case delivery must continue.
-                                    if j.row.routing.waiting.is_some() {
-                                        *rev = j.save(hub, Some(*rev)).await?;
-                                    }
-                                    evidence = self.retire(hub, j, order).await?;
-                                }
-                            }
-                            if evidence != Evidence::Written {
-                                j.reservations
-                                    .retain(|(w, held)| w != step.worker || held != b);
-                                return Ok(Delivery::Refused(why.to_owned()));
-                            }
-                        } else if b.effort.is_some() {
-                            // The reply does not say what was bound. Send no
-                            // request before the document has this very effort.
-                            let evidence =
-                                reconcile((hub, &self.reading), &step, "", &mut None).await?;
-                            match evidence {
-                                Evidence::Written => (),
-                                Evidence::Voided => return Ok(Delivery::Refused(String::new())),
-                                Evidence::Unknown => bail!("the bind's effort is not acknowledged"),
-                            }
-                        }
-                    }
-                }
-            }
-            if order.bind {
-                j.row.routing.waiting = None;
-            }
-            if !self.holds_effort(hub, &j.row.proofs, order).await? {
-                return Ok(Delivery::Superseded);
-            }
-            check(*rev).await?;
-            hub.publish(decision).await?;
-        }
-        if let Some(to) = &order.intent.recipient {
-            check(*rev).await?;
-            let Some(note) = order.note(&j.row.task, self.notes.as_ref()) else {
-                return Ok(Delivery::Pending);
-            };
-            let seq = if let Some(seq) = published(hub, &note, Some(to)).await? {
-                seq
-            } else {
-                // The binding can have changed since the decision went out.
-                if !self.holds_effort(hub, &j.row.proofs, order).await? {
-                    return Ok(Delivery::Superseded);
-                }
-                self.notes.send(hub, to, note).await?
-            };
-            if order.intent.action == "signoff" {
-                j.row.proofs.requested(seq, order.cause());
-            }
-            if order.intent.action == "review"
-                && let Some((w, b)) = &order.intent.reviewer
-            {
-                j.row
-                    .proofs
-                    .sent(seq, order.cause(), &order.intent.head, order.visit(), w, b)
-            }
-        }
-        if order.intent.action == "escalate" && order.intent.waits == Some(For::Family) {
-            // Record the family wait after the alarm so it is the visible wait.
-            let park = Draft::new(
-                "evt.coordinator.decision",
-                json!({"trigger":order.trigger,"action":"park","rule":"ready-review",
-                    "state":"applied","for":"family","to":null,"candidates":[],
-                    "reason":order.intent.reason}),
-            )
-            .v(2)
-            .id(format!("family-{}", order.id))
-            .about(order.about(&j.row.task));
-            if published(hub, &park, None).await?.is_none() {
-                check(*rev).await?;
-                hub.publish(park).await?;
-            }
-        }
-        Ok(Delivery::Sent)
     }
 }
 

@@ -117,13 +117,21 @@ impl Gate {
     /// The same, and the requests that `hears` does not take get no reply.
     pub(super) fn rules_to(&self, hears: impl Fn(&Message) -> bool + Send + 'static) {
         let hub = self.fleet.bus.connect("rules");
+        let clock = self.fleet.clock.clone();
         tokio::spawn(async move {
             let mut asked = hub.requests("rules").await.unwrap();
             let mut receipts = HashMap::<String, Reply>::new();
+            // NATS keeps the reply to a request for who asks again. The hub in memory does so only
+            // until the request is settled, so a question whether a tap is needed never is.
+            let mut open = HashMap::new();
             while let Some(Ok(d)) = asked.next().await {
                 let m = d.message.clone().unwrap();
                 if !hears(&m) {
                     d.ack().await.unwrap();
+                    continue;
+                }
+                if open.contains_key(&m.env.id) {
+                    open.insert(m.env.id.clone(), d);
                     continue;
                 }
                 let reply = match receipts.get(&m.env.id) {
@@ -135,7 +143,13 @@ impl Gate {
                     receipts.insert(m.env.id.clone(), reply.clone());
                 }
                 hub.answer(&m, reply.body(&m.env.id)).await.unwrap();
-                d.ack().await.unwrap();
+                if m.env.id.ends_with("-untapped") {
+                    // What is written next is later, as on a hub whose clock runs.
+                    clock.advance(Duration::milliseconds(1));
+                    open.insert(m.env.id.clone(), d);
+                } else {
+                    d.ack().await.unwrap();
+                }
             }
         });
     }
