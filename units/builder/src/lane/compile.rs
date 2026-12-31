@@ -1,7 +1,7 @@
 //! Select producers from the landed build recipe only. tests.toml is an
 //! input to packing, never a source of steps for this build.
 use super::*;
-use crate::recipe::CompileKind;
+use crate::recipe::{CompileKind, RecipeError};
 use std::collections::BTreeSet;
 
 // Only reviewed shell commands and literal Cargo arguments. In particular
@@ -185,6 +185,10 @@ pub(super) fn select_for(
     select_steps(recipe, b, platform, whole, &request::trigger(b))
 }
 
+fn invalid(reason: impl Into<String>) -> InvalidSteps {
+    InvalidSteps(RecipeError::Invalid(reason.into()))
+}
+
 fn select_steps(
     recipe: &mut Recipe,
     b: &Value,
@@ -197,14 +201,15 @@ fn select_steps(
             .resources
             .iter()
             .any(|r| r.platforms.contains(&platform)),
-        "compile-only resource command has not been reviewed"
+        invalid("compile-only resource command has not been reviewed")
     );
     let mut quick: Vec<String> = serde_json::from_value(
         b["compile_only"]
             .get("quick_steps")
             .cloned()
             .unwrap_or_else(|| json!([])),
-    )?;
+    )
+    .map_err(|e| invalid(e.to_string()))?;
     if b["repo"] == crate::unit::HOME {
         quick.retain(|name| {
             !generated_checks("gate").any(|check| name.strip_prefix("checks-") == Some(check))
@@ -226,15 +231,16 @@ fn select_steps(
                 names.insert(s.name.clone());
             }
             None if cargo || matches!(s.name.as_str(), "compile" | "build" | "pack") => {
-                bail!(
+                return Err(invalid(format!(
                     "unknown compile producer {}: recipe step lacks compile",
                     s.name
-                );
+                ))
+                .into());
             }
             _ => (),
         }
     }
-    ensure!(suites, "no test executable producer");
+    ensure!(suites, invalid("no test executable producer"));
     // The reviewed repository guards run the checks CLI, including the
     // structure guard's base setup. Match the entire command, never a prefix.
     let guards = if kept_repository(b) && b["repo"] == crate::unit::HOME {
@@ -251,8 +257,7 @@ fn select_steps(
             }
             ensure!(
                 step.applies(platform) && !skipped(step),
-                "step {} unavailable at gate",
-                step.name
+                invalid(format!("step {} unavailable at gate", step.name))
             );
             ensure!(
                 compile_kind(step, platform).is_some()
@@ -263,8 +268,10 @@ fn select_steps(
                             "test-plans" | "layers" | "literals" | "structure"
                         ) && guard.name == step.name
                             && guard.run_for(platform) == step.run_for(platform))),
-                "unknown compile step {}: recipe step lacks compile",
-                step.name
+                invalid(format!(
+                    "unknown compile step {}: recipe step lacks compile",
+                    step.name
+                ))
             );
             for need in step.needs() {
                 if let crate::Need::Step(name) = need {
@@ -291,7 +298,7 @@ fn select_steps(
     recipe.steps.retain(|s| names.contains(&s.name));
     ensure!(
         recipe.steps.len() == names.len(),
-        "missing compile prerequisite"
+        invalid("missing compile prerequisite")
     );
     Ok(())
 }
@@ -414,7 +421,7 @@ needs = ["step:prepare"]
         let error = select(&mut recipe, &request, Platform::Linux).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "unknown compile step prepare: recipe step lacks compile"
+            "recipe: unknown compile step prepare: recipe step lacks compile"
         );
         recipe.steps[0].compile = Some(CompileKind::Build);
         select(&mut recipe, &request, Platform::Linux).unwrap();

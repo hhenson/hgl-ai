@@ -67,6 +67,28 @@ async fn kept_compile(
 }
 
 #[tokio::test(start_paused = true)]
+async fn kept_compile_without_a_test_producer_records_an_invalid_request() {
+    let site = compile_site(
+        "demo",
+        r#"
+[[step]]
+name = "build"
+run = "cargo build --locked"
+parser = "cargo"
+"#,
+        "test-programs",
+    )
+    .await;
+    let row = kept_compile(&site, FIRST, "demo", |body| body["full"] = true.into()).await;
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+    assert_eq!(
+        row["reason"], "recipe: no test executable producer",
+        "{row}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn kept_full_gates_publish_main_only_build_skips() {
     let steps = r#"
 [[step]]
@@ -218,6 +240,7 @@ run = "build-macos"
         })
         .await;
         if !activated_roles {
+            assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
             assert!(
                 row["reason"].as_str().is_some_and(|reason| reason
                     .contains("unknown compile producer clippy: recipe step lacks compile")),
