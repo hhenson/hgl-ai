@@ -36,7 +36,7 @@ pub(crate) mod predecessor;
 pub mod relay;
 pub(crate) mod returns;
 mod seat;
-pub use held::{Held, HeldDocs};
+pub use held::{Held, HeldDocs, HeldKeys};
 pub use seat::{EnvelopeSeat, Seat, SeatKind, key_token, read_key_token};
 
 /// The streams of `contracts/common/hub.toml`.
@@ -1484,6 +1484,15 @@ pub trait Hub: Send + Sync {
         Err(HubError::Invalid("document deletion is unsupported".into()))
     }
 
+    /// Discard only revisions of this key strictly before a known live revision.
+    /// Match the bucket's creation time and boundary atomically with the purge.
+    /// Adapters must forward the generation too. Refuse if this cannot be guaranteed.
+    async fn doc_purge_before(&self, _name: &str, _keep: Revision, _created: Time) -> Result<()> {
+        Err(HubError::Invalid(
+            "document history purge is unsupported".into(),
+        ))
+    }
+
     /// The current value, if any, then subsequent writes and deletions. A deletion
     /// gives [Doc::is_deleted] (revision zero, value null) and the watch stays open.
     /// A purge may discard unread revisions. A bucket that is deleted and made again
@@ -1509,6 +1518,12 @@ pub trait Hub: Send + Sync {
     /// on in the same bucket.
     async fn doc_hold(&self, _prefix: &str) -> Result<Held> {
         Err(HubError::Invalid("holding a prefix is unsupported".into()))
+    }
+
+    /// Hold the live names under a whole-token prefix with the same catch-up guarantee
+    /// as [`Self::doc_hold`]. Document bodies need not be readable.
+    async fn doc_hold_keys(&self, _prefix: &str) -> Result<HeldKeys> {
+        Err(HubError::Invalid("holding keys is unsupported".into()))
     }
 
     /// The names of the documents under `prefix` (`doc.bridge.note.`), in order

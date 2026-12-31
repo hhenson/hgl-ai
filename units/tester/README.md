@@ -128,7 +128,9 @@ verdict that `fresh` put out of force. `note.test` has no `retry_of`, and has
 The `fresh` override commits when the leader records both the replacement
 ID and its frozen submission. If the write acknowledgement is lost, the
 tester reserves the ID and retries reading the leader on the hub clock
-before answering. Failed successor creation keeps the reservation and
+before answering. If the revision is unchanged, it writes the original
+value conditionally at that revision. A refusal then rules out a late
+commit of the replacement. Failed successor creation keeps the reservation and
 retries the saved submission during service and on restart.
 
 Before `end` or `fresh` acts, the tester saves the original run under
@@ -156,14 +158,15 @@ a renewed request can replace the marker by revision.
 
 Before a binding write the tester indexes the key, host and expected
 revision in a private document. The index alone cannot start work.
-Startup discovery and retries share a limit of 16 concurrent binding
-reads. An intent can outlive its writer even if no binding was sent.
-The worker rechecks unresolved keys on the hub clock, backing off from
-one second to one minute until a write arrives or the worker stops.
-These reads need no JetStream pull consumers. Listing either fixed
-binding prefix does need a consumer, so the worker retries the listing
-on the hub clock if capacity runs out. Invalid binding contents are
-reported once per scan.
+Startup discovery and retries share a limit of 16 concurrent reads
+across bindings and their indexes. An intent can outlive its writer even if no binding was sent.
+Unresolved keys share one watch per binding prefix as discovery proceeds.
+A held queue write leaves other submissions free to start. The worker logs
+their count and oldest age. Reopening the watch recovers missed writes.
+While disconnected it also retries direct reads on the hub clock, backing
+off from one second to one minute and rotating past stalled reads.
+A newer binding revision retires the
+intent. The binding itself remains for replay.
 
 While a run create awaits acknowledgement, the tester reads the row to
 answer renewals and reject collisions. For an absent row, point reads
@@ -371,8 +374,16 @@ So `tests.failed` is never 0 in a run that failed by a step; for such a step it 
 least that failed. A result names up to 20 tests of each step. `start` and `end` say where
 the whole output is, for `hgl-ai test log`. A result too large for a hub message gives up
 these lines first: the reasons after the others, then the closing line, and the names last.
-The closing line then says `shown at most`, as it is known how many lines are left and not
-which of them begin a block.
+
+For readers of saved messages (hgl-ai#7237), the final line begins, for example,
+`[reasons 5, shown 2; parser 1; block lines 3,1; left out:`. Skip the first line if
+`parser 1` (a separate parser message), none if `parser 0`. The next three lines form
+the first block and the next one the second. The counts describe the masked lines
+still present after each reduction, including a partial last block. `shown 0` gives
+`block lines -`. Any remaining lines before the footer are the last output with its
+marker. A `[no reason found; lines before these N; parser P; left out:` footer has
+the same parser flag and only last output, without a marker. A message reduced to
+its first line alone carries no block information.
 
 The first permit starts cap. Its inner launcher reports readiness and
 waits for a second permit before starting a test. Cancellation before
@@ -519,6 +530,8 @@ does not name is unknown there: that host would end its artifacts as not run.
 - A tick has one plan for each platform, `doc.tester.nightly.<tick>.<os>-<arch>`.
   The owner saves its claim before scanning the build history. Only that
   tester selects the builds, resuming an interrupted selection on restart.
+  It refreshes a held copy of the builds for each new selection, checking
+  again for omissions and replacements.
   A tick that was planned under the one identity is not planned again.
 - A new `run` request without a host uses the same placement order. The kit
   routes `log` to the host with the log and `again` to the run's owner. If the
@@ -1062,7 +1075,11 @@ A run that began after the task was given out again keeps its output
 (hgl-ai#4642). The hub keeps the results.
 Of the runs outside a task the last 100 that passed keep their logs. A former
 owner counts its output of such a run too, once the new owner's pass is published
-and its own job has drained (hgl-ai#6353). One that ages out
+and its own job has drained (hgl-ai#6353). Shared runs that end without
+a verdict release their work and scratch after publication and drain.
+The last 100 of these retain diagnostics separately. Takeover repairs
+missing publication markers before those directories can age out.
+A directory that ages out
 is renamed to `RUN.pruned` first, so that the next prune can finish a removal that a
 stop cut short. A start removes the lock files that no process holds.
 

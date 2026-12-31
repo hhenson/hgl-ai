@@ -775,6 +775,7 @@ impl Deployer<'_, '_> {
         self.record.withdrawn = false;
         self.record.work = Some(main.version.clone());
         self.record.reason = None;
+        self.record.install_failure = None;
         self.enter(State::Checking).await?;
         if interrupted {
             // The privileged journal survived a lost report. Only repair
@@ -813,7 +814,9 @@ impl Deployer<'_, '_> {
                 .cancel(&format!("cannot note the roll: {e}"), false)
                 .await;
         }
-        let _ = self.local.install().await;
+        if let Err(error) = self.local.install().await {
+            self.record.install_failure = local::switch_cause("install", &error);
+        }
         self.reconcile(true).await
     }
 
@@ -926,6 +929,7 @@ impl Deployer<'_, '_> {
         let Ok((installed, previous)) = found else {
             return self.save().await;
         };
+        self.record.install_failure = None;
         let (main, _) = self.change();
         let main_in = installed == main;
         let fell_back = self.fell_back();
@@ -1047,6 +1051,9 @@ impl Deployer<'_, '_> {
         let (main, base) = self.change();
         if self.record.state == State::Installing && self.local.install_in_flight()? {
             if self.in_stage() < self.install_limit() {
+                if just_invoked && self.record.install_failure.is_some() {
+                    return self.save().await;
+                }
                 return Ok(());
             }
             // Broken, the operator can end the order once the helper is done or gone.
@@ -1061,6 +1068,7 @@ impl Deployer<'_, '_> {
             }
             return self.halt("install status unavailable").await;
         };
+        let install_failure = self.record.install_failure.take();
         match status {
             Inspection::Incomplete { candidate, prior } if candidate == main && prior == base => {
                 self.record.installed = None;
@@ -1179,16 +1187,12 @@ impl Deployer<'_, '_> {
                 } else {
                     self.note_images(installed, previous);
                 }
-                return self
-                    .cancel(
-                        if just_invoked {
-                            "install did not commit"
-                        } else {
-                            "interrupted ticket"
-                        },
-                        !just_invoked,
-                    )
-                    .await;
+                let reason = match install_failure {
+                    Some(cause) => format!("install did not commit: {cause}"),
+                    None if just_invoked => "install did not commit".into(),
+                    None => "interrupted ticket".into(),
+                };
+                return self.cancel(&reason, !just_invoked).await;
             }
             _ => {
                 self.record.installed = None;
@@ -1202,6 +1206,7 @@ impl Deployer<'_, '_> {
 
     async fn restore(&mut self, already_restored: bool) -> Result<()> {
         let (main, base) = self.change();
+        let mut rollback = Ok(());
         if !already_restored {
             if self.record.state != State::RollingBack {
                 self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
@@ -1214,7 +1219,7 @@ impl Deployer<'_, '_> {
                 self.enter(State::RollingBack).await?;
             }
             self.before_wait().await?;
-            let _ = self.local.rollback().await;
+            rollback = self.local.rollback().await;
         }
         let Some(Inspection::Complete {
             installed,
@@ -1222,10 +1227,12 @@ impl Deployer<'_, '_> {
         }) = self.inspect().await?
         else {
             self.record.installed = None;
-            return self.halt("rollback status failed").await;
+            let reason = local::switch_reason("rollback", "rollback status failed", rollback);
+            return self.halt(&reason).await;
         };
         if installed != base || previous.as_ref() != Some(&main) {
-            return self.halt("rollback failed").await;
+            let reason = local::switch_reason("rollback", "rollback failed", rollback);
+            return self.halt(&reason).await;
         }
         if self.record.state != State::Restoring {
             if self.record.build != base.build {

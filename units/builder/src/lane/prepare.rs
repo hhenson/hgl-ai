@@ -335,6 +335,7 @@ impl Lane {
         if !matches!(purpose, "iterate" | "custom") {
             self.check_jobs(&recipe)?;
         }
+        let landed_resources = recipe == landed && reviewed.is_none();
         let recipe_rev = digest(&serde_json::to_vec(&recipe)?);
         meta.recipe_rev = Some(recipe_rev);
         if let Some(rev) = b["recipe_rev"].as_u64() {
@@ -614,6 +615,7 @@ impl Lane {
             ..planning
         };
         Ok(Prepared {
+            landed_resources,
             gate_plan,
             compile_archived,
             checked_base: main.to_owned(),

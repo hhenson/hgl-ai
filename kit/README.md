@@ -117,7 +117,14 @@ what the wake was published for, where a plain watch can still be behind it.
 - Nothing is asked of a consumer that stands: the hub answers a write before it counts it as
   pending for its consumers, and a reader of some keys has no right to a consumer's state.
 - In a test, `MemoryHub::gate("newest:doc.state.task.")` holds the next call back, and `cut`
-  with that name fails it. A hub of a unit's own around the kit's passes `doc_hold` on.
+  with that name fails it. A hub of a unit's own around the kit's passes `doc_hold` and
+  `doc_hold_keys` on.
+
+`Hub::doc_hold_keys("doc.state.task.")` holds only live names. `HeldKeys::newest()`
+returns an `Arc<BTreeSet<String>>` with the same catch-up and rebuild guarantees.
+It reads headers and skips JSON decoding, so an unreadable value still has a name.
+Both sets count subjects, including deletion markers, with filtered `STREAM.INFO`
+before reading on. Only a fill or rebuild needs a last-per-subject reader.
 
 `Place` now has private reader metadata. Replace `Place { stream, seq }`
 literals with `Place::new(&stream, seq)` and match with `Place { stream, seq, .. }`.
@@ -213,9 +220,11 @@ neither `request-claim` nor `request-host`.
 
 Each read-only name has room for sixteen concurrent deliveries, from routing through
 acknowledgement. They may finish out of order. A full set of artifact reads leaves room
-for log reads, health and requests that write. The service returns excess deliveries
-to the hub for retry after `Service::retry`, with a minimum delay of one second. Up to sixteen
-returns can await confirmation before the service pauses request intake. A graceful
+for log reads, health and requests that write. The service warns when a name fills.
+It returns excess deliveries for retry after `Service::retry`, with a minimum delay of
+one second. Already expired reads go through routing and the usual late answer instead.
+Up to sixteen returns and late answers together can await confirmation before the
+service pauses request intake. A graceful
 stop drains admitted work. On a delivery error the service stops intake, finishes
 the active serial operation and leaves pending reads for redelivery. It reports the
 first error without waiting for those reads. Handlers share the service task, so
@@ -364,6 +373,8 @@ between progress reports for that phase. Both accept 1 to 4294967 seconds.
 These estimates do not change the worker’s deadlines.
 
 Finish cleanup before returning. Only success after a stop reports a clean exit.
+On worker error the dispatcher sends the redacted error chain to the Windows
+Application log under the service name before reporting `SERVICE_STOPPED`.
 Configure SCM restart actions and `SERVICE_CONFIG_FAILURE_ACTIONS_FLAG` so a
 reported failure also restarts the service. The dispatcher never restarts a worker.
 
@@ -519,6 +530,18 @@ The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 | `doc.<unit>.override-plan.<id>` | Which values of that rewrite are in parts, with their digests, and the attempt that writes them. An attempt takes it by revision before it writes a part, and writes only while it holds it; once it says `written`, no attempt writes a part. |
 | `doc.<unit>.aside.<id>` | A message set aside (`aside.v1`), and `accepted_at`, when the hub took it. An `unskip` takes it by revision once the `skip` that set it down has a published `done` record of it, under an attempt and a lease that it renews while the unit has the message. An attempt whose lease is taken over or ends unrenewed stops the unit's work, whose hub refuses the effects that start from then on; another takes over a retry after the lease ends. An effect started in the lease that the hub applies more than a retry later may land after the takeover: a unit keys a message's work by its id. The aside must hold the message that its key names. It writes `given` or `refused` before its record. |
 | `doc.<unit>.stuck.<id>` | A message that the unit could not get past, whole at its place, when the hub took it, and its delivery's state: `stuck`, `trying`, `past`, `aside`, `termed`. It names the consumer whose delivery it is; only that consumer's settlement moves it on. Each step is put-if-revision; `past` is written before the delivery is acknowledged, and `termed` after it is terminated. A `skip` is done once it is `termed`, or the hub says the delivery is settled. |
+
+The kit bounds the stuck reason like an override refusal and keeps the whole event.
+During a retry it renews `retry_until` halfway through the longer of the acknowledgement
+wait and two retry intervals. A failed or expired renewal stops the handler and
+closes its hub to new writes. If the event is gone and the retry has expired,
+any host can record a `skip` refusal and leave the message intact. A settled
+delivery that a unit retries in its own queue stays with that unit.
+
+After acknowledgement the memory hub purges only revisions older than `past`
+for that key, checking the bucket generation under the same lock. JetStream
+cannot bind a filtered purge to a bucket generation. The kit warns and leaves
+those revisions in place on JetStream (hgl-ai#7594).
 
 The one-call harness holds the unit to what its `unit.toml` consumes: it reads the events
 and documents named there, a note, and its own unit's names, and a read beyond that is
