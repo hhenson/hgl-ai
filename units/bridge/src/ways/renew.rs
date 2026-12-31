@@ -791,6 +791,16 @@ impl<'a> Draw<'a> {
             self.next = with;
             return Ok(true);
         }
+        // It is given back, and ended nothing. What a topic's control seat waits for again is
+        // that seat's to write, so there the turn stays for it.
+        if let Some(undo) = give_back::marked(&with)?.filter(|_| reads) {
+            if undo.parent.is_empty() {
+                give_back::reopen(self.bus, &with).await?;
+                give_back::take(&mut with)?;
+            }
+            self.next = with;
+            return Ok(true);
+        }
         self.read_events().await?;
         if reads {
             // Its binding is void, so no bridge would end it, and a bind waits for its end.
