@@ -38,9 +38,9 @@ pub fn steps(r: &Entry) -> &'static [&'static str] {
     }
 }
 
-/// A workflow is over its limit: the operator can give it another one.
+/// A workflow is over its limit, or GitHub has what a person can put right: `again` goes on.
 #[derive(Debug)]
-pub(super) struct Late(String);
+pub(super) struct Late(pub(super) String);
 
 impl std::fmt::Display for Late {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -298,7 +298,8 @@ impl Preparer {
             earlier(&mut next, now + figures.watch_every);
             earlier(&mut next, limit);
         }
-        self.show(held, passed, url, any.then(|| utc_stamp(limit)))
+        let until = any.then(|| utc_stamp(limit));
+        self.show(held, REHEARSAL, passed, url, until, false)
             .await?;
         Ok(match passed {
             true => Looked::On,
@@ -365,19 +366,22 @@ impl Preparer {
         Ok(closer.map(|at| main[at].commit.clone()))
     }
 
-    /// Write how the rehearsal stands into the run, if that has changed.
-    async fn show(
+    /// Write how a step's workflows stand into the run, if that has changed. `found`: they had
+    /// passed before the run came to them.
+    pub(super) async fn show(
         &self,
         held: &mut Held,
+        name: &str,
         passed: bool,
         url: Option<String>,
         until: Option<String>,
+        found: bool,
     ) -> Result<()> {
         let (state, word) = match passed {
             true => (StepState::Done, "done"),
             false => (StepState::Open, "open"),
         };
-        let old = held.run.step(REHEARSAL);
+        let old = held.run.step(name);
         if old.is_some_and(|s| {
             s.state == state && s.tries.is_none() && s.url == url && s.until == until
         }) {
@@ -389,7 +393,10 @@ impl Preparer {
                 step[key] = json!(value);
             }
         }
-        set_step(&mut held.value, REHEARSAL, step);
+        if found {
+            step["found"] = json!(true);
+        }
+        set_step(&mut held.value, name, step);
         self.save(held).await
     }
 }

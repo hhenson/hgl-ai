@@ -37,7 +37,7 @@ use crate::{
     git::{Git, Remote},
     list::{From, List},
     redact::line,
-    sources::{Answered, Github, Opened, Tagged, Unanswered, WorkflowRun, wrong},
+    sources::{Answered, Github, Opened, Publisher, Tagged, Unanswered, WorkflowRun, wrong},
 };
 
 /// What a token is for. The rights are those that GitHub's documentation names for the
@@ -167,10 +167,16 @@ pub enum Put {
     Made,
 }
 
+fn first() -> u64 {
+    1
+}
+
 /// One run of a workflow.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Run {
     pub id: u64,
+    #[serde(default = "first")]
+    pub run_attempt: u64,
     #[serde(default)]
     pub name: Option<String>,
     /// The workflow's file, from the root of the repository. `@` and a ref can follow.
@@ -183,6 +189,21 @@ pub struct Run {
     pub status: String,
     pub conclusion: Option<String>,
     pub html_url: String,
+    #[serde(default)]
+    pub created_at: Option<Time>,
+}
+
+/// Whether it is sure that a branch, which is not there now, was not there when a run was made: by
+/// all that GitHub has recorded of it from then on. It can only be gone if something ended it since.
+/// So with nothing on record it was not there, and else only if the first that came after was its
+/// creation. Times are of whole seconds, so nothing is read from the order within one, or from the
+/// run's own.
+fn had_no_branch(since: &[(Time, String)], made: Time) -> bool {
+    let Some(first) = since.iter().map(|(at, _)| *at).min() else {
+        return true;
+    };
+    let mut firsts = since.iter().filter(|(at, _)| *at == first);
+    first != made && firsts.all(|(_, kind)| kind == "branch_creation")
 }
 
 impl Run {
@@ -190,6 +211,31 @@ impl Run {
     fn is_of(&self, file: &str) -> bool {
         let path = self.path.split('@').next().unwrap_or_default();
         path.strip_prefix(".github/workflows/") == Some(file)
+    }
+
+    /// Whether it is of the tag, as far as it says so itself. `None`: it could be of a branch
+    /// with the same name as well.
+    fn is_of_tag(&self, tag: &str) -> Option<bool> {
+        match self.path.split_once('@') {
+            Some((_, from)) if from == format!("refs/tags/{tag}") => Some(true),
+            Some((_, from)) if from != tag && from != self.head_sha => Some(false),
+            // Only a tag has a release page.
+            _ => (self.event == "release").then_some(true),
+        }
+    }
+
+    /// As the runs of a release read it.
+    fn shown(self) -> WorkflowRun {
+        WorkflowRun {
+            id: self.id,
+            attempt: self.run_attempt,
+            url: line(&self.html_url),
+            over: match self.over() {
+                Ok(false) => None,
+                Ok(true) => Some(Ok(())),
+                Err(why) => Some(Err(why.to_string())),
+            },
+        }
     }
 
     /// Whether it is over, and with success. One that failed is an error with its address.
@@ -522,10 +568,21 @@ impl Session<'_> {
 
     async fn send(&self, method: Method, url: &str, body: Option<&Value>) -> Result<Reply> {
         let authorization = self.with_token(app::Secret::bearer).await?;
+        self.send_as(&authorization, method, url, body).await
+    }
+
+    /// Send with this header. Nothing is waited for before the request itself goes out.
+    async fn send_as(
+        &self,
+        authorization: &str,
+        method: Method,
+        url: &str,
+        body: Option<&Value>,
+    ) -> Result<Reply> {
         let request = Request {
             method,
             url,
-            authorization: &authorization,
+            authorization,
             body,
             max: self.figures.max_bytes,
             wait: limit(self.figures.answer_wait),
@@ -850,18 +907,37 @@ impl Session<'_> {
         if there.await?.is_some() {
             return Ok(Put::Was);
         }
-        self.dispatch(file, branch).await?;
+        self.dispatch(file, branch, None).await?;
         Ok(Put::Made)
     }
 
-    async fn dispatch(&self, file: &str, branch: &str) -> Result<()> {
+    async fn dispatch(&self, file: &str, branch: &str, until: Option<Time>) -> Result<()> {
         ref_parts(&format!("heads/{branch}"))?;
         let path = ["actions", "workflows", file, "dispatches"];
-        let (url, body) = (self.url(&path, &[])?, json!({ "ref": branch }));
-        // Without a token nothing is sent.
-        self.with_token(|_| ()).await?;
-        let reply = self.send(Method::POST, &url, Some(&body)).await;
-        let reply = reply.context(Unanswered)?;
+        let body = json!({ "ref": branch });
+        self.ask(&path, Some(&body), until).await
+    }
+
+    /// Run the failed jobs of a run again. It keeps its id and gets its next attempt.
+    async fn rerun_failed(&self, run: u64, until: Option<Time>) -> Result<()> {
+        let id = run.to_string();
+        let path = ["actions", "runs", &id, "rerun-failed-jobs"];
+        self.ask(&path, None, until).await
+    }
+
+    /// Ask for what GitHub shows only later. [`Unanswered`]: it may come all the same. From `until`
+    /// on it is not sent.
+    async fn ask(&self, path: &[&str], body: Option<&Value>, until: Option<Time>) -> Result<()> {
+        let url = self.url(path, &[])?;
+        // Without a token nothing is sent. A new one can take long, so the limit is looked at after
+        // it, and no other one is asked for.
+        let authorization = self.with_token(app::Secret::bearer).await?;
+        ensure!(
+            until.is_none_or(|until| self.client.now() < until),
+            "the limit is past, so GitHub is not asked"
+        );
+        let reply = self.send_as(&authorization, Method::POST, &url, body);
+        let reply = reply.await.context(Unanswered)?;
         match reply.status {
             200..300 => Ok(()),
             _ => Err(self.refused(&reply, &path.join("/"))),
@@ -891,6 +967,40 @@ impl Session<'_> {
         }
     }
 
+    /// What GitHub has recorded of a branch from `from` on. An error too where its record of the
+    /// whole repository does not go back beyond that: an empty answer alone says nothing.
+    async fn activity(&self, branch: &str, from: Time) -> Result<Vec<(Time, String)>> {
+        let what = "activity";
+        let mut pages = self.pages(&[what], &[("direction", "desc")])?;
+        let (mut found, mut last): (Vec<_>, Option<Time>) = (Vec::new(), None);
+        while let Some(reply) = self.next(&mut pages, what).await? {
+            // The whole page is looked at before any of it counts.
+            let mut page = Vec::new();
+            for entry in entries(&reply, what, None)? {
+                let at = entry["timestamp"].as_str().map(str::parse::<Time>);
+                let kind = entry["activity_type"].as_str();
+                let (Some(Ok(at)), Some(kind), Some(of)) = (at, kind, entry["ref"].as_str()) else {
+                    bail!("GitHub gave an activity that cannot be read");
+                };
+                ensure!(
+                    last.is_none_or(|last| at <= last),
+                    "GitHub's {what} is not in the order of its times"
+                );
+                last = Some(at);
+                page.push((at, kind.to_owned(), of == branch));
+            }
+            for (at, kind, is_its) in page {
+                if at < from {
+                    return Ok(found);
+                }
+                if is_its {
+                    found.push((at, kind));
+                }
+            }
+        }
+        bail!("GitHub's {what} does not go back to {from}")
+    }
+
     /// The checks at a commit, by name, each with its conclusion once it is over.
     pub async fn checks(&self, commit: &str) -> Result<Vec<(String, Option<String>)>> {
         ensure!(is_head(commit), "not a commit");
@@ -905,9 +1015,9 @@ impl Session<'_> {
     }
 
     /// The release page of a tag that is at `commit`, if there is one. One that is a draft,
-    /// or has another title or commit, is an error. The note can have been mended since, so
-    /// it is not compared.
-    async fn has_page(&self, tag: &str, commit: &str, title: &str) -> Result<bool> {
+    /// is for another commit or lacks this `title` is an error. The note can have been mended
+    /// since, so it is not compared.
+    async fn has_page(&self, tag: &str, commit: &str, title: Option<&str>) -> Result<bool> {
         let there = match self.get(&["releases", "tags", tag], &[]).await? {
             Some(page) => Some(page),
             // A draft is in the list alone.
@@ -925,7 +1035,7 @@ impl Session<'_> {
         if page["draft"] == true {
             return refuse("is a draft: publish it or take it away".into());
         }
-        if page["name"] != title {
+        if let Some(title) = title.filter(|title| page["name"] != *title) {
             let name = shown(page["name"].as_str().unwrap_or_default(), &self.figures);
             return refuse(format!("has the title `{name}`, not `{title}`"));
         }
@@ -948,7 +1058,7 @@ impl Session<'_> {
             self.repo
         );
         self.holds(&format!("tags/{tag}"), held.as_deref(), Some(commit))?;
-        if self.has_page(tag, commit, title).await? {
+        if self.has_page(tag, commit, Some(title)).await? {
             return Ok(Put::Was);
         }
         let body = json!({
@@ -956,7 +1066,7 @@ impl Session<'_> {
         });
         let made = self.write(Method::POST, &["releases"], &body).await;
         // As with a push: what counts is what is there.
-        if self.has_page(tag, commit, title).await? {
+        if self.has_page(tag, commit, Some(title)).await? {
             return Ok(Put::Made);
         }
         made?;
@@ -1059,21 +1169,13 @@ impl Github for Client {
         let watch = self.step(repo, Step::Watch).await?;
         let file = watch.file_of(workflow).await?;
         let run = watch.run(&file, commit, "workflow_dispatch", branch);
-        Ok(run.await?.map(|run| WorkflowRun {
-            id: run.id,
-            url: line(&run.html_url),
-            over: match run.over() {
-                Ok(false) => None,
-                Ok(true) => Some(Ok(())),
-                Err(why) => Some(Err(why.to_string())),
-            },
-        }))
+        Ok(run.await?.map(Run::shown))
     }
 
     async fn rehearse(&self, repo: &str, workflow: &str, branch: &str) -> Result<()> {
         let start = self.step(repo, Step::Start).await?;
         let file = start.file_of(workflow).await?;
-        start.dispatch(&file, branch).await
+        start.dispatch(&file, branch, None).await
     }
 
     async fn opened(&self, repo: &str, from: Time) -> Result<Vec<Opened>> {
@@ -1082,6 +1184,125 @@ impl Github for Client {
 
     fn check(&self) -> Option<Check> {
         Some(self.health())
+    }
+}
+
+impl Client {
+    /// GitHub takes a name for a branch or a tag, and shows a run by the name alone. So with a
+    /// branch of the tag's name nothing is started, and no run counts.
+    async fn no_such_branch(&self, repo: &str, tag: &str) -> Result<()> {
+        let read = self.step(repo, Step::Read).await?;
+        let branch = read.at(&format!("heads/{tag}")).await?;
+        ensure!(
+            branch.is_none(),
+            "GitHub's {repo} has a branch with the name of the tag {tag}, so a run of one cannot \
+             be told from a run of the other: take the branch away"
+        );
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Publisher for Client {
+    async fn tag_at(&self, repo: &str, tag: &str) -> Result<Option<String>> {
+        let read = self.step(repo, Step::Read).await?;
+        read.at(&format!("tags/{tag}")).await
+    }
+
+    async fn put_tag(&self, repo: &str, tag: &str, commit: &str) -> Result<()> {
+        let make = self.step(repo, Step::Tag).await?;
+        let name = format!("tags/{tag}");
+        make.put(&name, commit, None).await.map(drop)
+    }
+
+    async fn has_page(&self, repo: &str, tag: &str, commit: &str) -> Result<bool> {
+        let read = self.step(repo, Step::Read).await?;
+        read.has_page(tag, commit, None).await
+    }
+
+    async fn make_page(
+        &self,
+        repo: &str,
+        tag: &str,
+        commit: &str,
+        title: &str,
+        note: &str,
+    ) -> Result<()> {
+        let page = self.step(repo, Step::Page).await?;
+        page.page(tag, commit, title, note).await.map(drop)
+    }
+
+    async fn run_of(
+        &self,
+        repo: &str,
+        workflow: &str,
+        event: &str,
+        tag: &str,
+        commit: &str,
+    ) -> Result<Option<WorkflowRun>> {
+        self.no_such_branch(repo, tag).await?;
+        let watch = self.step(repo, Step::Watch).await?;
+        let file = watch.file_of(workflow).await?;
+        let its = |run: &Run| {
+            run.is_of(&file) && run.event == event && run.head_branch.as_deref() == Some(tag)
+        };
+        let runs = watch.runs(commit).await?.into_iter().filter(its);
+        let mut runs: Vec<_> = runs.collect();
+        runs.sort_by_key(|run| std::cmp::Reverse(run.id));
+        for run in runs {
+            let is_its = match run.is_of_tag(tag) {
+                Some(is_its) => is_its,
+                // A branch that is gone can have made it, and so can the tag. To pass over it could
+                // bring back an older run in the place of the tag's newest.
+                None => {
+                    let made = run.created_at;
+                    let made = made.context("GitHub gave a run without its time")?;
+                    let read = self.step(repo, Step::Read).await?;
+                    let since = read.activity(&format!("refs/heads/{tag}"), made).await;
+                    let page = line(&run.html_url);
+                    let unsure = format!("whether {page} is of the tag {tag} cannot be told");
+                    let since = since.with_context(|| unsure.clone())?;
+                    ensure!(
+                        had_no_branch(&since, made),
+                        "{unsure}: a branch had that name then. If the run is the branch's, delete \
+                         it on GitHub"
+                    );
+                    true
+                }
+            };
+            if is_its {
+                return Ok(Some(run.shown()));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn has_run(&self, repo: &str, run: u64) -> Result<bool> {
+        let watch = self.step(repo, Step::Watch).await?;
+        let held = watch
+            .get(&["actions", "runs", &run.to_string()], &[])
+            .await?;
+        let Some(held) = held else { return Ok(false) };
+        ensure!(held["id"] == run, "GitHub answered with another run");
+        Ok(true)
+    }
+
+    async fn start_on_tag(
+        &self,
+        repo: &str,
+        workflow: &str,
+        tag: &str,
+        until: Option<Time>,
+    ) -> Result<()> {
+        self.no_such_branch(repo, tag).await?;
+        let start = self.step(repo, Step::Start).await?;
+        let file = start.file_of(workflow).await?;
+        start.dispatch(&file, tag, until).await
+    }
+
+    async fn rerun_failed(&self, repo: &str, run: u64, until: Option<Time>) -> Result<()> {
+        let start = self.step(repo, Step::Start).await?;
+        start.rerun_failed(run, until).await
     }
 }
 

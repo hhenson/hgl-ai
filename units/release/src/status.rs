@@ -20,6 +20,7 @@ use crate::{
     figures::Approval,
     intake,
     list::{List, Names},
+    plan,
     prepare::{IDLE, START, waits_of},
     redact::line,
     run::{self, Doc, Need, ProofState, Run, State, StepState},
@@ -207,9 +208,10 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
                 format!("Every check held at {looked}{how}")
             };
             let what = format!(
-                "{lead}, and the run is ready to publish. This version does not tag or publish yet \
-                 (hgl-ai#4355 to hgl-ai#4356); release by hand (hgl-ai#4340) and then end the run \
-                 with the command."
+                "{lead}, and the run is ready to publish: the service makes the tag next. If the \
+                 run stays here, the service is down. The owner's own release command (hgl-ai#4340) \
+                 does it then, and the service goes on from the tag; or end the run with the \
+                 command."
             );
             let alert = Alert::Other {
                 cause: "not_served".into(),
@@ -219,6 +221,7 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
             let ends = format!("hgl-ai release withdraw {}", run.repo);
             out.push(Stall::new("tag", what, Some(ends)).alert(Some(alert)));
         }
+        out.extend(unserved(run, list).filter(|_| run.stop.is_none()));
         return out;
     }
     let none = Waits::default();
@@ -324,6 +327,29 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
         Stall::new(&note.step, &note.reason, None).alert(alert)
     }));
     out
+}
+
+/// The stop of a run whose tag is out and whose workflows passed: what follows is a later
+/// version's.
+fn unserved(run: &Run, list: &List) -> Option<Stall> {
+    let r = list.release(&run.repo)?;
+    if run.state != State::Publishing || !plan::on_tag(r).iter().all(|(step, _)| run.done(step)) {
+        return None;
+    }
+    let later = plan::after(r).into_iter().map(|step| step.name);
+    let next = later
+        .filter(|name| name != "recheck")
+        .find(|name| !run.done(name))?;
+    let what = "The tag and what this version waits for on GitHub are there. It does not check what \
+                was published, merge the tap's pull request, or bring the tag to the forge yet \
+                (hgl-ai#4356): do that by hand (hgl-ai#4340). The run stays open for the version \
+                that does it. Do not abandon it: its number would count as never released";
+    let alert = Alert::Other {
+        cause: "not_served".into(),
+        of: next.clone(),
+        kept: false,
+    };
+    Some(Stall::new(&next, format!("{what}."), None).alert(Some(alert)))
 }
 
 fn short(commit: &str) -> &str {

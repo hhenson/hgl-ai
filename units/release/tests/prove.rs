@@ -3172,7 +3172,7 @@ async fn a_second_attempt_that_is_cut_off_anywhere_is_one_attempt() {
 }
 
 /// Every check held with `approval = none`: the run enters `publishing` with `approval` `none`
-/// and `recheck` done, and `status` says this version does not tag or publish yet.
+/// and `recheck` done. Without a publisher it goes no further, and `status` says so.
 #[tokio::test]
 async fn a_run_that_is_proven_names_the_way_to_its_release() {
     let case = Case::new().await;

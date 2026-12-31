@@ -1,5 +1,5 @@
-//! `doc.release.run.<repo>` as the unit reads it. `prepare` writes it up to the proofs; the
-//! pieces that publish write the rest (hgl-ai#4353 and after).
+//! `doc.release.run.<repo>` as the unit reads it. `prepare` writes it, up to the end of the
+//! workflows that publish; what follows is hgl-ai#4356.
 
 use anyhow::{Context as _, Result, ensure};
 use hgl_ai_kit::{

@@ -145,6 +145,13 @@ pub struct State<S> {
     pub ends_of: BTreeMap<&'static str, Option<&'static str>>,
     /// Those that were started: the file, the branch and its commit.
     pub started: Vec<(String, String, String)>,
+    /// How long a token lasts, and how long each of the next ones takes to come.
+    pub life: Duration,
+    pub mint_takes: Vec<Duration>,
+    /// Each run whose failed jobs were run again.
+    pub rerun: Vec<u64>,
+    /// What GitHub has recorded of the whole repository, the newest first.
+    pub activity: Vec<Value>,
     pub pages: BTreeMap<String, Value>,
     pub pulls: Vec<Pull>,
     pub issues: Vec<bool>,
@@ -243,6 +250,10 @@ impl<S: Store> GitHub<S> {
             tag_starts: vec!["hgl-ai-proof.yml"],
             ends_of: BTreeMap::new(),
             started: Vec::new(),
+            life: Duration::hours(1),
+            mint_takes: Vec::new(),
+            rerun: Vec::new(),
+            activity: Vec::new(),
             pages: BTreeMap::new(),
             pulls: Vec::new(),
             issues: Vec::new(),
@@ -367,8 +378,11 @@ impl<S: Store> GitHub<S> {
         }
         // The App's own statement, and not a token.
         assert_eq!(who.split('.').count(), 3);
-        let now = self.clock.now();
         let mut state = self.state();
+        if mint && !state.mint_takes.is_empty() {
+            self.clock.advance(state.mint_takes.remove(0));
+        }
+        let now = self.clock.now();
         let Some(installed) = state.installed.clone() else {
             return Some(refuse(404, "Not Found"));
         };
@@ -391,7 +405,7 @@ impl<S: Store> GitHub<S> {
             return Some(refuse(422, why));
         }
         let token = format!("scripted-installation-token-{}", state.minted.len());
-        let until = now + Duration::hours(1);
+        let until = now + state.life;
         state.minted.push((repo.clone(), rights.clone()));
         let kept = (repo.clone(), rights.clone(), until);
         state.tokens.insert(token.clone(), kept);
@@ -528,6 +542,12 @@ impl<S: Store> GitHub<S> {
                 let tags: Vec<_> = tags.map(|name| json!({ "name": name })).collect();
                 self.part(repo, "tags", &tags, &asked)
             }
+            ("GET", ["activity"]) => {
+                // The next page's address is the fake's own.
+                assert!(asked("page").is_some() || asked("direction").as_deref() == Some("desc"));
+                let all = self.state().activity.clone();
+                self.part(repo, "activity", &all, &asked)
+            }
             ("GET", ["compare", range]) => {
                 let (main, commit) = range.split_once("...").unwrap();
                 match self.state().store.holds(main, commit) {
@@ -547,6 +567,13 @@ impl<S: Store> GitHub<S> {
                     200,
                     json!({ "total_count": runs.len(), "workflow_runs": runs }),
                 )
+            }
+            ("GET", ["actions", "runs", id]) => {
+                let id: u64 = id.parse().unwrap();
+                match self.state().rerun.contains(&id) {
+                    true => answer(200, json!({ "id": id })),
+                    false => none(),
+                }
             }
             ("GET", ["actions", "workflows"]) => {
                 let all = self.state().workflows.clone().into_iter();
@@ -571,9 +598,19 @@ impl<S: Store> GitHub<S> {
             ("POST", ["actions", "workflows", file, "dispatches"]) => {
                 let branch = word("ref");
                 let mut state = self.state();
-                let at = state.store.refs()[&format!("refs/heads/{branch}")].clone();
+                let refs = state.store.refs();
+                let named = ["heads", "tags"].map(|of| format!("refs/{of}/{branch}"));
+                let at = named
+                    .iter()
+                    .find_map(|name| refs.get(name))
+                    .unwrap()
+                    .clone();
                 state.started.push(((*file).to_owned(), branch, at));
                 answer(204, Value::Null)
+            }
+            ("POST", ["actions", "runs", id, "rerun-failed-jobs"]) => {
+                self.state().rerun.push(id.parse().unwrap());
+                answer(201, json!({}))
             }
             ("GET", ["commits", _, "check-runs"]) => {
                 let runs = [json!({ "name": "proof", "conclusion": self.state().ends })];

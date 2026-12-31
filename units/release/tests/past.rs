@@ -66,8 +66,7 @@ fn asked<'a>(id: &'a str, act: Act<'a>) -> Asked<'a> {
 }
 
 async fn does(bench: &Bench, id: &str, act: Act<'_>) {
-    let went = bench.preparer().act(&asked(id, act)).await;
-    assert_eq!(went.unwrap(), Started::Yes, "{id}");
+    bench.act(id, "hgraph", act).await;
 }
 
 async fn refuses(bench: &Bench, asked: &Asked<'_>) -> String {
