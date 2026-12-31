@@ -377,6 +377,9 @@ impl Worker {
         if let Some(reason) = cancel::reason(h, r).await? {
             return Ok(Some(reason));
         }
+        if let Some(by) = self.superseded(h, r).await? {
+            return Ok(Some(superseded::reason(&by)));
+        }
         // The cleanup of the task can have looked for its builds here just before this one
         // moved here. A later cleanup finds it.
         if (!r["moved"].is_null() || r["ready_placement"].is_string())

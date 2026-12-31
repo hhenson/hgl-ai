@@ -90,7 +90,13 @@ impl Worker {
 
     pub(super) async fn finish(&self, h: &dyn Hub, mut d: Doc, why: Option<&str>) -> Result<()> {
         deadline::clear(&mut d.value);
-        let stop = cancel::reason(h, &d.value).await?;
+        let mut stop = cancel::reason(h, &d.value).await?;
+        if stop.is_none()
+            && let Some(by) = self.superseded(h, &d.value).await?
+        {
+            stop = Some(superseded::reason(&by));
+            d.value["superseded_by"] = by.into();
+        }
         if let Some(reason) = stop.as_deref().or(why) {
             let r = &mut d.value;
             r["status"] = "not-run".into();

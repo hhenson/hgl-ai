@@ -235,6 +235,7 @@ impl Worker {
     /// One look at the builders that are away, and at what each of them left.
     pub(super) async fn look_absent(&self, h: &Bus, known: &mut Absent) -> Result<()> {
         self.stop_moved(h.as_ref()).await?;
+        self.stop_superseded(h.as_ref()).await?;
         for id in known.taking.clone() {
             match self.settle_taken(h, &id).await {
                 Err(error) if is_away(&error) => return Err(error),

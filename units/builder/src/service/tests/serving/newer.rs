@@ -1,0 +1,223 @@
+//! hgl-ai#7372: a build that an author asks for at a new head ends its older one.
+use super::*;
+
+const OLD: &str = "20261218-163500-4c2a19";
+const NEW: &str = "20261218-164000-1b0c33";
+const OTHER: &str = "20261218-163600-77aa10";
+const LINT: &str = "[[step]]\nname='lint'\nrun='true'\n";
+
+/// The scripted checkout stands at [`HEAD`].
+fn other_head() -> String {
+    "b".repeat(40)
+}
+
+fn ask(id: &str, head: &str, set: impl FnOnce(&mut Value)) -> Message {
+    let mut m = json!({
+        "env":{"id":format!("ask-{id}"),"kind":"req.builder.run","v":2,
+            "time":"20261218T163500Z","sender":"bridge.host-a","role":"implementor",
+            "seat_parts":{"kind":"worker","role":"impl","repo":"hgl-ai","issue":12},
+            "about":{"repo":"hgl-ai","issue":12,"head":head}},
+        "body":{"id":id,"repo":"hgl-ai","issue":12,"unit":"demo","head":head,
+            "purpose":"iterate","steps":["lint"],"worktree_trigger":"manual"}});
+    set(&mut m);
+    let place = hgl_ai_kit::Place::new("REQ", 1);
+    Message::decode(m.to_string().as_bytes(), place).unwrap()
+}
+
+fn debugger(m: &mut Value) {
+    m["env"]["role"] = "debugger".into();
+    m["env"]["seat_parts"]["role"] = "debug".into();
+}
+
+fn again(id: &str, sender: &str) -> Message {
+    let m = json!({"env":{"id":format!("again-{id}"),"kind":"req.builder.again","v":2,
+        "time":"20261218T165000Z","sender":sender},"body":{"id":id}});
+    Message::decode(m.to_string().as_bytes(), hgl_ai_kit::Place::new("REQ", 1)).unwrap()
+}
+
+impl Site {
+    /// `tests`: the TEST slots, without which no build of an author starts.
+    async fn of_authors(tests: u32) -> Self {
+        let site = Self::with(LINT, |r| r.slots = Some(2)).await;
+        site.test_slots(tests);
+        site
+    }
+
+    fn test_slots(&self, n: u32) {
+        let tests = BTreeMap::from([("hgl-ai".to_owned(), n)]);
+        self.worker.slots.resize(2, tests);
+    }
+
+    async fn take(&self, m: &Message) -> Reply {
+        self.worker.request(self.h.clone(), m).await.unwrap()
+    }
+
+    /// The build `id` has ended for [`NEW`], and its own asker alone is told so.
+    async fn replaced(&self, id: &str) {
+        let row = self.ended(id).await;
+        assert_eq!(row["status"], "not-run", "{row}");
+        assert_eq!(row["not_run_cause"], "ended", "{row}");
+        assert_eq!(row["reason"], superseded::reason(NEW), "{row}");
+        assert_eq!(row["superseded_by"], NEW, "{row}");
+    }
+
+    /// The `not_run` events of `id`, by the ask that each names.
+    fn told(&self, id: &str) -> Vec<Option<String>> {
+        let sent = self
+            .memory
+            .stored()
+            .into_iter()
+            .map(|m| m.decode().unwrap());
+        sent.filter(|m| m.env.kind == "evt.builder.not_run" && m.body["id"] == id)
+            .map(|m| m.env.about.unwrap().ask)
+            .collect()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_older_queued_build_ends_and_neither_its_replay_nor_again_brings_it_back() {
+    let site = Site::of_authors(0).await;
+    let old = ask(OLD, &other_head(), |_| {});
+    site.take(&old).await;
+    site.worker.slots.asked().await;
+    site.take(&ask(NEW, HEAD, |_| {})).await;
+    site.replaced(OLD).await;
+
+    // The same request again, as after a lost answer.
+    assert!(site.take(&old).await.repeated);
+    for sender in ["coordinator", "operator"] {
+        let again = again(OLD, sender);
+        let refused = site.worker.request(site.h.clone(), &again).await;
+        let refused = refused.unwrap_err().to_string();
+        assert_eq!(refused, superseded::reason(NEW));
+    }
+    assert_eq!(site.saved(NEW).await["status"], "queued");
+    site.test_slots(1);
+    let new = site.ended(NEW).await;
+    assert_eq!(new["status"], "pass", "{new}");
+    site.worker.drained().await;
+    assert_eq!(site.told(OLD), [Some(format!("ask-{OLD}"))]);
+    assert!(site.told(NEW).is_empty());
+    assert_eq!(records(site.h.as_ref()).await.unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_older_running_build_stops_and_frees_the_checkout() {
+    let site = Site::of_authors(1).await;
+    let (up, _go) = site.hold_step();
+    site.take(&ask(OLD, HEAD, |_| {})).await;
+    up.await.unwrap();
+    site.take(&ask(NEW, &other_head(), |_| {})).await;
+    // Nobody lets the step go on.
+    site.replaced(OLD).await;
+    // It gets the checkout next, which the script has at another head.
+    let new = site.ended(NEW).await;
+    assert!(new["superseded_by"].is_null(), "{new}");
+    site.worker.drained().await;
+    let events = site.script.tree.lock().unwrap().events.clone();
+    assert_eq!(events[0], "exited", "{events:?}");
+}
+
+/// The first delivery of the older ask comes after the newer one was taken.
+#[tokio::test(start_paused = true)]
+async fn a_late_ask_does_not_end_the_newer_build() {
+    let site = Site::of_authors(0).await;
+    site.take(&ask(NEW, HEAD, |_| {})).await;
+    site.worker.slots.asked().await;
+    site.take(&ask(OLD, &other_head(), |_| {})).await;
+    site.replaced(OLD).await;
+    assert_eq!(site.saved(NEW).await["status"], "queued");
+    site.test_slots(1);
+    assert_eq!(site.ended(NEW).await["status"], "pass");
+    site.worker.drained().await;
+}
+
+/// The builder stopped before it could end the older build, or tell that it did.
+#[tokio::test(start_paused = true)]
+async fn a_restart_ends_the_older_build() {
+    for status in ["queued", "running"] {
+        let site = Site::of_authors(0).await;
+        for (id, head, status) in [(OLD, other_head(), status), (NEW, HEAD.into(), "queued")] {
+            let asked = json!({"request":ask(id, &head, |_| {}).to_json()});
+            let mut row = site.worker.initial(site.h.as_ref(), id, asked);
+            row["status"] = status.into();
+            site.h.doc_create(&key(id), row).await.unwrap();
+        }
+        site.worker.reconcile_runs(site.h.clone()).await.unwrap();
+        site.replaced(OLD).await;
+        assert_eq!(site.saved(NEW).await["status"], "queued");
+        site.worker.quiesce();
+        site.worker.drained().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn other_work_stays() {
+    type Set = fn(&mut Value);
+    let kept: [(&str, Set); 7] = [
+        ("another task", |m| {
+            m["env"]["about"]["issue"] = 13.into();
+            m["env"]["seat_parts"]["issue"] = 13.into();
+            m["body"]["issue"] = 13.into();
+        }),
+        ("another repository", |m| {
+            m["env"]["about"]["repo"] = "demo".into();
+            m["env"]["seat_parts"]["repo"] = "demo".into();
+            m["body"]["repo"] = "demo".into();
+        }),
+        ("a former life", |m| m["body"]["life"] = 7.into()),
+        ("a debugger's", debugger),
+        ("a test writer's", |m| {
+            m["env"]["role"] = "test-writer".into();
+            m["env"]["seat_parts"]["role"] = "test".into();
+        }),
+        ("a Ready", |m| {
+            m["body"]["purpose"] = "ready".into();
+            for k in ["steps", "worktree_trigger"] {
+                m["body"].as_object_mut().unwrap().remove(k);
+            }
+        }),
+        ("a measurement", |m| m["body"]["measurement"] = true.into()),
+    ];
+    for (what, set) in kept {
+        let site = Site::of_authors(0).await;
+        // Drained, so that none starts.
+        let control = "doc.builder.control.host-a";
+        let draining = json!({"state":"draining"});
+        site.h.doc_create(control, draining).await.unwrap();
+        site.take(&ask(OLD, &other_head(), |_| {})).await;
+        site.take(&ask(OTHER, &other_head(), set)).await;
+        site.take(&ask(NEW, HEAD, |_| {})).await;
+        site.replaced(OLD).await;
+        let other = site.saved(OTHER).await;
+        assert_eq!(other["status"], "queued", "{what}: {other}");
+        let cancel = site.worker.active.lock().unwrap()[OTHER].clone();
+        assert!(!cancel.is_cancelled(), "{what}");
+        let by = site.worker.superseded(site.h.as_ref(), &other).await;
+        assert_eq!(by.unwrap(), None, "{what}");
+        site.worker.quiesce();
+        site.worker.drained().await;
+    }
+}
+
+/// Two units at one head are one round of the author, and a debugger replaces nobody.
+#[tokio::test(start_paused = true)]
+async fn only_an_authors_ask_at_another_head_ends_a_build() {
+    for (head, set) in [
+        (HEAD.to_owned(), (|_| {}) as fn(&mut Value)),
+        (other_head(), debugger),
+    ] {
+        let site = Site::of_authors(0).await;
+        let control = "doc.builder.control.host-a";
+        let draining = json!({"state":"draining"});
+        site.h.doc_create(control, draining).await.unwrap();
+        site.take(&ask(OLD, HEAD, |_| {})).await;
+        site.take(&ask(NEW, &head, set)).await;
+        for id in [OLD, NEW] {
+            assert_eq!(site.saved(id).await["status"], "queued");
+            assert!(!site.worker.active.lock().unwrap()[id].is_cancelled());
+        }
+        site.worker.quiesce();
+        site.worker.drained().await;
+    }
+}
