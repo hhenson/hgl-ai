@@ -58,6 +58,9 @@ impl Options {
             for local in agent.units.values_mut() {
                 local.host_file = path.to_owned();
             }
+            for program in agent.observed.values_mut() {
+                program.host_file = path.to_owned();
+            }
         }
         if options.taken.is_none() {
             let archive = &options.manifests;
@@ -1002,6 +1005,10 @@ impl Proof<'_> {
         // others do not wait for it.
         let units = std::mem::take(&mut host.units).into_iter();
         (host.left, host.units) = units.partition(|(_, r)| r.left());
+        // One that left can have been installed by another hand since. In every other case
+        // its record is what counts.
+        let units = &host.units;
+        host.observed.retain(|unit, _| !units.contains_key(unit));
         Ok(host)
     }
 
@@ -1424,6 +1431,17 @@ impl Proof<'_> {
                 for other in std::iter::once(&installed).chain(prior.as_ref()) {
                     still_consumes(name, &other.consumes)?;
                 }
+                instances.push((name, installed.provides));
+            }
+            // It gets no order here, and nothing is kept to go back to.
+            for (name, o) in &host.observed {
+                if *name == op.unit {
+                    continue;
+                }
+                let installed = self.manifest(plan, name, &o.version).await?;
+                let offers = offered(&installed.provides);
+                providers.entry(name).or_default().extend(offers);
+                still_consumes(name, &installed.consumes)?;
                 instances.push((name, installed.provides));
             }
         }

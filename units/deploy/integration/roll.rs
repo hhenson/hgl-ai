@@ -4448,6 +4448,7 @@ async fn rules_wake_a_bridgeless_agent_without_a_release_set() {
         agent: Some(hgl_ai_deploy::local::Config {
             platform: "linux-x86_64".into(),
             units: Default::default(),
+            observed: Default::default(),
             reboot: PathBuf::from("disabled"),
             lock: dir.path().join("agent.lock"),
         }),

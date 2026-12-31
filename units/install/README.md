@@ -150,7 +150,7 @@ the command line.
    its short name.
 
    `install deploy-setup` prints the tables of deploy and its agent, see
-   "Deploy on the hub's host". Deploy takes a version's `unit.toml` and
+   "Deploy on the hub's host" and "The deploy agent of a Mac". Deploy takes a version's `unit.toml` and
    `release.toml` from its build record, so stage asks for none. Only a
    version whose record has no `files` needs its reviewed manifests here,
    by landing commit under
@@ -433,7 +433,7 @@ bootstrap or the bridge migration below.
 |---|---|
 | `build.toml`, `deploy.toml` | Private 0600 `install stage` files for the same host, endpoint and `uname -n`, under different role names |
 | `build.tar` | Native toolchain, private Cargo and Git settings, read-only forge include, worker keys, contracts, tools (including nats, nats-server and node), programs and stage sources |
-| `deploy.tar` | Host deploy-agent key, contracts, archived manifests and stage sources. Only a seat host also takes the bridge key, roles, adaptors, all three Codex executables and the native Rust distribution of the series in `rust-toolchain.toml` under `toolchain/` (including `rustfmt`) |
+| `deploy.tar` | Host deploy-agent key, contracts and stage sources. Only a seat host also takes the bridge key, roles, adaptors, all three Codex executables and the native Rust distribution of the series in `rust-toolchain.toml` under `toolchain/` (including `rustfmt`) |
 | `install`, `helper`, `reboot` | Reviewed native hgl-ai-install, hgl-ai-deploy-mac and hgl-ai-reboot-mac |
 
 Use reviewed archives relative to each new home. Include only inputs,
@@ -444,7 +444,8 @@ final homes `PARENT/build` and `PARENT/deploy`. Use the build stage described
 below with disk scratch. The agent settings follow “The deploy agent of a
 Mac”, with `UNITS=PARENT/units`. Use exactly builder and tester (both
 services), deploy (no service), and bridge (service) only where requested.
-Include each unit's archived manifest. A deploy-only stage has exactly
+The stage needs no archived manifest of these units, as deploy takes them
+from the build records. A deploy-only stage has exactly
 `deploy-agent.HOST` and no seat or AI programs.
 
 The profile is TOML. Supply all fields locally.
@@ -667,9 +668,40 @@ key (#2777). Nothing here starts it.
 1. On the hub's host name the Mac in `deploy_agents`, see "Host changes". Put its
    `deploy-agent.<host>.cred` in the seat home's `credentials/`, 0600, unchanged: stage
    refuses a key that was issued for another part of deploy.
-2. As the seat login stage `[program."deploy-agent.<host>"]`. The entry point is the bootstrap's, `bin/deploy` without arguments, and it runs
+2. Stage the services that deploy shall roll, each in its home: the bridge in the seat home,
+   builder and tester in the build home. As the build login print what is staged there, into a
+   file that the seat login can read. It holds no secret:
+
+   ```sh
+   DIR/units/install/bin/hgl-ai-install install mac-pairs --build > FILE
+   ```
+
+   Then as the seat login print the agent's table, and stage it. `DIR` is the unpacked release,
+   `NAME` the repository whose landings deploy rolls, and `KEY` the public half of the key that
+   signs deploy's orders. On the hub's host `install deploy-setup` prints that as `keys.install`:
+
+   ```sh
+   DIR/units/install/bin/hgl-ai-install install deploy-setup --repo NAME --key KEY --build FILE > deploy.toml
+   DIR/units/install/bin/hgl-ai-install install stage < deploy.toml
+   ```
+
+   - It reads what is staged and needs nothing of root's: `UNITS` comes with step 5. It changes
+     nothing, and makes no key.
+   - `--build` adds a builder and a tester that the staged agent does not have yet. Those that it
+     has stay without it. The first time, a table without `--build` has neither.
+   - A comment names each service left out and what to do for it. Until root's step, stage that
+     one and run both commands again. After it the units stay as they are, so go back first, see
+     below.
+   - An `agent.reboot` staged by hand becomes the helper of root's step, and a comment says so.
+   - Later runs take the repository, the keys and the units from what is staged. They still need
+     the release for its manifest: the installer's own, or `--root DIR`.
+   - The seat home needs an earlier stage, which gives the host's label and the endpoint. Where
+     this host has no bridge, stage a command there first, such as `cli`.
+
+   The entry point is the bootstrap's, `bin/deploy` without arguments, and it runs
    `deploy agent`. Stage refuses the agent while `queue-deploy` holds a request, and the
-   bridge while `queue-bridge` does, since launchd would start it. In `[….settings.agent]` `lock` is under this home,
+   bridge while `queue-bridge` does, since launchd would start it. In the table's
+   `[….settings.agent]` `lock` is under this home,
    `reboot` is `UNITS/deploy/hgl-ai-reboot`, and `units` has `deploy` and any of the services
    below, with `UNITS` the directory `units` beside the home. One agent rolls them all: the
    build home has none.
@@ -679,9 +711,9 @@ key (#2777). Nothing here starts it.
    | `bridge`, `builder`, `tester` | `UNITS/UNIT/hgl-ai-deploy` | `UNITS/UNIT/stage` | `UNITS/UNIT/bin/UNIT` | `true` |
    | `deploy` | `UNITS/deploy/hgl-ai-deploy` | `UNITS/deploy/stage` | `UNITS/deploy/bin/deploy` | `false` |
 
-3. Stage the services too, each in its home. Then print root's step as the seat login, with
-   `install mac-pairs < FILE`. It changes nothing and needs no right. For the builder and the
-   tester the build login prints `install mac-pairs --build`, and FILE ends with that:
+3. Print root's step as the seat login, with `install mac-pairs < PLAN`. It changes nothing and
+   needs no right. For the builder and the tester PLAN ends with what `install mac-pairs --build`
+   printed in step 2:
 
    ```toml
    git_dir = "/opt/git/bin"            # as in the bootstrap's profile
@@ -750,7 +782,7 @@ starts the bootstrap's job. That runs the program that is staged, which is the o
 the first roll. `UNITS` stays as `UNITS.back-N`, and a stage replaces programs again. No stage
 runs meanwhile.
 
-- Take the script that was run, or one printed from the same FILE. It refuses before any change if
+- Take the script that was run, or one printed from the same PLAN. It refuses before any change if
   `UNITS` has a unit that it does not name, or the rules, the guard or a definition are of
   another plan.
 - It refuses, as `check` and the run do, if a pair or its definition for a restart is there
@@ -1984,9 +2016,9 @@ drop-in, since it could change anything there. Only a CPU weight passes, see bel
 
 ## The CPU weight of a service
 
-`install prepare` and `apply` take one kind of drop-in on the hub and on the single services:
-one that sets `CPUWeight` in `[Service]` and nothing else (#6636). To give the bridge a
-weight, do this as the service login:
+`install prepare` and `apply` take one kind of drop-in on the hub and on the single services,
+and `install pair` on the services of a pair: one that sets `CPUWeight` in `[Service]` and
+nothing else (#6636). To give the bridge a weight, do this as the service login:
 
 1. Create the directory `hgl-v3-bridge.service.d` beside `hgl-v3-bridge.service`.
 2. Create the file `weight.conf` in it, with the text below.
@@ -2000,8 +2032,17 @@ CPUWeight=200
 The value is 1 to 10000, `idle`, or nothing for the default. The directory may hold only such
 files, plain ones of the login that nobody else can write. A name ends in `.conf` and has only
 letters, digits, `.`, `_` and `-`. A drop-in in any other place is refused,
-also one that `systemctl --user set-property` made. `install pair` takes none on the services
-of a pair.
+also one that `systemctl --user set-property` made.
+
+**A pair** has the files beside each slot, such as `hgl-v3-bridge-a.service.d/weight.conf` and
+`hgl-v3-bridge-b.service.d/weight.conf`. Both slots need the same names with the same text, else
+`install pair` refuses before it changes anything. Once it has written the services and reloaded
+the user manager, it asks that one which drop-ins each slot has, and refuses any in another place
+before it starts or stops a service. Remove that one and repeat the command. Nothing looks for
+one that is made later, until `install pair` runs again. Deploy itself has slot a alone, and its
+two services may differ. A roll and `install pair UNIT --back` leave the files as they are, and a
+later move to the pair uses them again. The single service has its own file: neither direction
+copies a weight to the other side.
 
 ## A service and its pair
 
@@ -2177,7 +2218,7 @@ DIR/units/install/bin/hgl-ai-install install stage < deploy.toml
 - `--root DIR` names another release than the installer's own, `--units DIR` other directories
   than `/opt/hgl-v3/units`.
 
-A Mac has no such command yet, see "The deploy agent of a Mac".
+On a Mac the same command prints the agent's table alone, see "The deploy agent of a Mac".
 
 ## Host changes
 

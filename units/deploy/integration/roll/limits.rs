@@ -933,6 +933,7 @@ async fn a_running_agent_takes_new_limits_and_keeps_the_last_good_ones() {
     f.opts.agent = Some(hgl_ai_deploy::local::Config {
         platform: "linux-x86_64".into(),
         units: Default::default(),
+        observed: Default::default(),
         reboot: PathBuf::from("disabled"),
         lock: f.dir.path().join("agent.lock"),
     });
