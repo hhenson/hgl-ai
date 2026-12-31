@@ -1578,8 +1578,9 @@ slots below the saved cursor and batches remaining entries by page.
 Startup reads the pages directly so deleted slots and markers add no listing
 traffic. Pages reserve room for the revision header and link to overflow
 pages by key digest when the next entry would exceed the hub document limit.
-New work gets a fresh token before commit. Scans renew the token for
-unsettled work before advancing their position. Startup reads the index
+New work gets a fresh token before commit. Each scan groups unsettled work
+by index page and renews each distinct key once before advancing its position.
+Startup reads the index
 after catch-up so it also sees work a standby saved while starting.
 Recovery checks the original and clears only the token it read.
 Transient startup reads and deferred snapshots retry with exponential backoff

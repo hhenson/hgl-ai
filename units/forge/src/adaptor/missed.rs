@@ -4,6 +4,7 @@
 use hgl_ai_kit::{EventStep, Hub, HubError, Message, Place, Revision, hub::EVENTS};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -160,6 +161,7 @@ impl Missed {
         *self.at.lock().unwrap() = Some((from, state.last));
         Ok(Some(Scan {
             ingress,
+            renewals: BTreeSet::new(),
             missed: self,
             hub,
             kinds: [self.kind.to_owned()],
@@ -183,6 +185,7 @@ pub(super) async fn create(hub: &dyn Hub, key: &str, value: Value) -> Result<(),
 
 pub(super) struct Scan<'a> {
     ingress: &'a super::Ingress,
+    renewals: BTreeSet<String>,
     missed: &'a Missed,
     hub: &'a dyn Hub,
     kinds: [String; 1],
@@ -194,6 +197,17 @@ pub(super) struct Scan<'a> {
 }
 
 impl Scan<'_> {
+    /// Ordinary deliveries must renew before acknowledgement. A scan can
+    /// combine all renewals because it commits a single position in finish.
+    pub async fn renew(scan: Option<&mut Self>, hub: &dyn Hub, key: &str) -> Result<(), HubError> {
+        if let Some(scan) = scan {
+            scan.renewals.insert(key.to_owned());
+            Ok(())
+        } else {
+            super::recovery::mark(hub, key).await
+        }
+    }
+
     /// The next event of the kind. None: the end is reached.
     pub async fn next(&mut self) -> crate::Result<Option<Message>> {
         loop {
@@ -218,6 +232,13 @@ impl Scan<'_> {
 
     /// Once all that it gave is saved: the next start reads on from here.
     pub async fn finish(self) -> Result<(), HubError> {
+        self.ingress
+            .index_batch(
+                self.renewals.iter().map(String::as_str).collect(),
+                super::recovery::Batch::Renew,
+            )
+            .await
+            .map_err(|err| HubError::Invalid(err.to_string()))?;
         if let Some(gone) = self.missed.gone() {
             tracing::warn!("{gone}");
         }

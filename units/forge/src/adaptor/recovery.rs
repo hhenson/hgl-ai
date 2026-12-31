@@ -13,6 +13,12 @@ const PAGE_BYTES: usize = MAX_DOC_BYTES
     - b"NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: \r\n\r\n".len()
     - (u64::MAX.ilog10() as usize + 1);
 
+#[derive(Clone, Copy)]
+pub(super) enum Batch {
+    Import,
+    Renew,
+}
+
 impl Ingress {
     pub(super) async fn recover<T, F: Future<Output = Result<T, HubError>>>(
         &self,
@@ -113,20 +119,28 @@ impl Ingress {
         Ok(slots)
     }
 
-    // Commit links before their children. After a conflict or lost reply,
-    // merge again with the saved page and keep every existing token.
-    async fn import(&self, prefix: &str, work: &[String]) -> crate::Result<()> {
-        if work.is_empty() {
+    // One queue per scan. Commit links before their children and merge
+    // against the latest page again on conflict.
+    pub(super) async fn index_batch(&self, keys: Vec<&str>, batch: Batch) -> crate::Result<()> {
+        let Some(first) = keys.first() else {
             return Ok(());
-        }
-        let keys = work.iter().map(String::as_str).collect::<Vec<_>>();
-        let mut pending = vec![(root(prefix), 0, keys)];
+        };
+        let startup = super::later::ServiceHub::startup(self);
+        let mut pending = vec![(root(first), 0, keys)];
         while let Some((name, depth, keys)) = pending.pop() {
-            let children = self
-                .recover("import work page", &name, || {
-                    import_page(self.hub.as_ref(), &name, depth, &keys)
-                })
-                .await?;
+            let children = match batch {
+                Batch::Import => {
+                    self.recover("import work page", &name, || {
+                        merge_page(self.hub.as_ref(), &name, depth, &keys, batch)
+                    })
+                    .await?
+                }
+                // Retry transient reads, but leave the cursor untouched
+                // on a failed write so the next start replays the scan.
+                Batch::Renew => merge_page(&startup, &name, depth, &keys, batch)
+                    .await
+                    .map_err(|err| startup.failure(err))?,
+            };
             for (slot, keys) in children {
                 pending.push((format!("{name}.{slot:x}"), depth + 1, keys));
             }
@@ -161,7 +175,8 @@ impl Ingress {
                 }
                 live
             };
-            self.import(prefix, &work).await?;
+            self.index_batch(work.iter().map(String::as_str).collect(), Batch::Import)
+                .await?;
             self.recover("finish index", &flag, || {
                 missed::create(hub, &flag, Value::Bool(true))
             })
@@ -216,11 +231,12 @@ fn bytes(value: &impl Serialize) -> usize {
     serde_json::to_vec(value).expect("serializable index").len()
 }
 
-async fn import_page<'a>(
+async fn merge_page<'a>(
     hub: &dyn Hub,
     name: &str,
     depth: usize,
     keys: &[&'a str],
+    batch: Batch,
 ) -> Result<BTreeMap<usize, Vec<&'a str>>, HubError> {
     loop {
         let (mut page, revision) = decode(hub.doc_get(name).await?)?;
@@ -228,7 +244,13 @@ async fn import_page<'a>(
         let mut used = bytes(&page);
         let mut changed = false;
         for &key in keys {
-            if page.entries.contains_key(key) {
+            if let Some(token) = page.entries.get_mut(key) {
+                if let Batch::Renew = batch {
+                    used -= bytes(token);
+                    *token = new_id();
+                    used += bytes(token);
+                    changed = true;
+                }
                 continue;
             }
             let slot = crate::fact::digest(key)
@@ -262,6 +284,9 @@ async fn import_page<'a>(
             return Ok(children);
         }
         debug_assert_eq!(used, bytes(&page));
+        if used > PAGE_BYTES {
+            return Err(HubError::Invalid(format!("work page too large for {name}")));
+        }
         match save_page(hub, name, page, revision).await {
             Ok(_) => return Ok(children),
             Err(HubError::Conflict { .. }) => continue,

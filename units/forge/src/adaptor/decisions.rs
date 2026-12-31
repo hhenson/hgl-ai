@@ -8,7 +8,7 @@ use super::{
     due::{Due, Job, Trouble},
     figures::Source,
     landings,
-    missed::{Missed, Which, create},
+    missed::{Missed, Scan, Which, create},
     ready,
 };
 use crate::{fact::digest, http::Method};
@@ -762,7 +762,7 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
     }
     let done = match ready::leased(hub, msg).await {
         Ok(true) => return unskip(ingress, hub, msg).await,
-        Ok(false) => save(ingress, hub, msg).await,
+        Ok(false) => save(ingress, hub, msg, None).await,
         Err(stop) => return stop.into(),
     };
     if done.is_err() {
@@ -774,7 +774,12 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
 }
 
 // One that comes again changes nothing.
-async fn save(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<(), HubError> {
+async fn save(
+    ingress: &Ingress,
+    hub: &dyn Hub,
+    msg: &Message,
+    scan: Option<&mut Scan<'_>>,
+) -> Result<(), HubError> {
     let name = doc_name(&msg.env.id);
     let item = match hub.doc_get(&name).await? {
         Some(doc) => match serde_json::from_value::<Item>(doc.value) {
@@ -790,7 +795,7 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<(), Hub
             item
         }
     };
-    super::recovery::mark(hub, &name).await?;
+    Scan::renew(scan, hub, &name).await?;
     if let Some(entry) = item.entry() {
         ingress.decisions.add(&item, &entry, hub.clock().now());
     }
@@ -835,7 +840,9 @@ pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<(
         while let Some(msg) = scan.next().await? {
             // One that is not valid is refused when it is delivered.
             if valid(&msg) {
-                save(ingress, hub, &msg).await.map_err(unread)?;
+                save(ingress, hub, &msg, Some(&mut scan))
+                    .await
+                    .map_err(unread)?;
             }
         }
         scan.finish().await.map_err(unread)?;

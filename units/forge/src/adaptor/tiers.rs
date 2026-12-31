@@ -6,7 +6,7 @@ use super::{
     ForgejoForge, Ingress,
     due::{Due, Job, Trouble},
     figures::Source,
-    missed::{Missed, Which},
+    missed::{Missed, Scan, Which},
     ready,
 };
 use crate::{
@@ -163,7 +163,7 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
         Ok(None) => return Handled::Done,
         Err(refused) => return refused,
     };
-    match take(ingress, hub, &wanted).await {
+    match take(ingress, hub, &wanted, None).await {
         Ok(()) => {
             ingress.tiers.missed.passed(hub, &msg.place).await;
             Handled::Done
@@ -172,11 +172,16 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
     }
 }
 
-async fn take(ingress: &Ingress, hub: &dyn Hub, wanted: &Wanted) -> Result<(), HubError> {
+async fn take(
+    ingress: &Ingress,
+    hub: &dyn Hub,
+    wanted: &Wanted,
+    scan: Option<&mut Scan<'_>>,
+) -> Result<(), HubError> {
     // Without a row here the repository is another's to write, as for a Ready.
     if ready::ours(ingress, &wanted.repo).is_some() && save(hub, wanted).await? {
         let key = wanted.key();
-        super::recovery::mark(hub, &key).await?;
+        Scan::renew(scan, hub, &key).await?;
         ingress.tiers.due.add(key, hub.clock().now());
     }
     Ok(())
@@ -238,7 +243,9 @@ pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<(
     while let Some(msg) = scan.next().await? {
         // One that is not valid is refused when it is delivered.
         if let Ok(Some(wanted)) = wanted(&msg) {
-            take(ingress, hub, &wanted).await.map_err(unread)?;
+            take(ingress, hub, &wanted, Some(&mut scan))
+                .await
+                .map_err(unread)?;
         }
     }
     scan.finish().await.map_err(unread)

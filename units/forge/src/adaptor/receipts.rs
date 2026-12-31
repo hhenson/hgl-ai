@@ -7,7 +7,7 @@ use super::{
     due::{Due, Job, Trouble},
     figures::Source,
     landings,
-    missed::{Missed, Which, create},
+    missed::{Missed, Scan, Which, create},
     ready,
 };
 use crate::{MAX_JSON, fact::digest};
@@ -350,7 +350,7 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
     if cursor.leaves_out(&msg.place) {
         return Handled::Done;
     }
-    match take(ingress, hub, &comment).await {
+    match take(ingress, hub, &comment, None).await {
         Ok(()) => {
             cursor.passed(hub, &msg.place).await;
             Handled::Done
@@ -360,7 +360,12 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
 }
 
 // An event that comes again does not change its saved comment.
-async fn take(ingress: &Ingress, hub: &dyn Hub, comment: &Comment) -> Result<(), HubError> {
+async fn take(
+    ingress: &Ingress,
+    hub: &dyn Hub,
+    comment: &Comment,
+    scan: Option<&mut Scan<'_>>,
+) -> Result<(), HubError> {
     if ready::ours(ingress, &comment.repo).is_none() {
         return Ok(());
     }
@@ -373,7 +378,7 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, comment: &Comment) -> Result<(),
             create(hub, &key, json!(comment)).await?;
         }
     }
-    super::recovery::mark(hub, &key).await?;
+    Scan::renew(scan, hub, &key).await?;
     ingress.receipts.due.add(key, hub.clock().now());
     Ok(())
 }
@@ -405,7 +410,9 @@ pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<(
         };
         while let Some(msg) = scan.next().await? {
             if let Ok(Some(comment)) = comment(&msg) {
-                take(ingress, hub, &comment).await.map_err(unread)?;
+                take(ingress, hub, &comment, Some(&mut scan))
+                    .await
+                    .map_err(unread)?;
             }
         }
         scan.finish().await.map_err(unread)?;
