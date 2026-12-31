@@ -100,7 +100,10 @@ pub fn check(m: &Message) -> Result<()> {
             "only role builds notify a seat"
         );
     }
-    if b["purpose"] == "iterate" && !debugger(&env.sender, env.role.as_deref()) {
+    if b["purpose"] == "iterate"
+        && !debugger(&env.sender, env.role.as_deref())
+        && !(compiles_only(b) && implementor(&env.sender, env.role.as_deref()))
+    {
         named_steps(b)?;
     }
     match b["purpose"].as_str() {
@@ -193,6 +196,16 @@ pub fn check(m: &Message) -> Result<()> {
 /// Only the bridge stamp identifies the debugger's existing roles run-build.
 pub(crate) fn debugger(sender: &str, role: Option<&str>) -> bool {
     sender.starts_with("bridge.") && role == Some("debugger")
+}
+
+/// The author of a change, by the bridge's stamp. Its builds keep to the TEST slots.
+fn implementor(sender: &str, role: Option<&str>) -> bool {
+    sender.starts_with("bridge.") && role == Some("implementor")
+}
+
+/// The unit's own plan selects the steps, and nothing is tested after them.
+fn compiles_only(b: &Value) -> bool {
+    b["steps"].is_null() && b["test"].is_null()
 }
 
 pub(crate) fn named_steps(b: &Value) -> Result<()> {

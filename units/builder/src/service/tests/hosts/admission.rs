@@ -606,6 +606,66 @@ async fn debugger_run_build_with_or_without_tests_uses_an_ordinary_slot() {
     service.stop().await.unwrap();
 }
 
+/// hgl-ai#7371
+#[tokio::test(start_paused = true)]
+async fn an_implementor_can_compile_only_and_keeps_to_the_test_slots() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    site.control("draining").await;
+    let service = site.serve().await;
+    let bridge = memory.connect("bridge.host-a");
+    let until = bridge.clock().now() + chrono::Duration::seconds(30);
+    let ask = async |name: &str, seat: &str, role: &str, change: Value| {
+        let mut ask = ready(FIRST).id(name);
+        ask.seat = None;
+        let seat = Seat::Worker {
+            repo: "demo".into(),
+            issue: 12,
+            role: seat.into(),
+        };
+        let mut ask = ask
+            .from_parts(seat, role)
+            .binding("worker-a", "vendor/model");
+        ask.body["purpose"] = "iterate".into();
+        for (key, value) in change.as_object().unwrap() {
+            ask.body[key] = value.clone();
+        }
+        reply(bridge.request(ask, until).await).body
+    };
+    for (name, seat, role, change) in [
+        ("reviewer", "review", "reviewer", json!({})),
+        ("no-steps", "impl", "implementor", json!({"steps":[]})),
+        (
+            "no-tests",
+            "impl",
+            "implementor",
+            json!({"test":{"steps":[]}}),
+        ),
+    ] {
+        let answer = ask(name, seat, role, change).await;
+        assert_eq!(answer["state"], "refused", "{name}: {answer}");
+        let why = answer["reason"].as_str().unwrap();
+        assert!(why.contains("Name at least one test"), "{name}: {why}");
+    }
+    assert!(records(site.h.as_ref()).await.unwrap().is_empty());
+
+    let answer = ask("compile", "impl", "implementor", json!({})).await;
+    assert_eq!(answer["state"], "accepted", "{answer}");
+    let r = get(site.h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(request::handoff(asked_body(&r["asked"])), None);
+
+    // With places free it still waits until the rules give its repository a TEST slot.
+    let slots = &site.worker.slots;
+    let cancel = Cancel::default();
+    let waiting = slots.for_build(&r, &cancel);
+    tokio::pin!(waiting);
+    assert!(waiting.as_mut().now_or_never().is_none());
+    let (limit, ..) = slots.counts();
+    slots.resize(limit, [("demo".to_owned(), 1)].into());
+    assert!(waiting.await.is_ok());
+    service.stop().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn operator_iteration_requires_named_build_steps_and_never_hands_off_a_gate() {
     let (memory, _) = fleet();

@@ -42,7 +42,10 @@ The operator can ask for one pushed change with
 `build run --purpose iterate --repo REPO --issue N --head SHA --unit UNIT --steps A,B`.
 This runs the named recipe steps with the manual trigger. No gate or automatic
 release tests follow. A bridge request may instead name `test.steps` for the
-tester. An empty selection is refused. List, status and log show `TEST`.
+tester. An empty selection is refused.
+An implementor's bridge request may leave out both `steps` and `test`.
+It then compiles only, by the plan that the builder has for the unit, also for `kit` and `contracts`.
+It waits for a TEST slot as the others do. List, status and log show `TEST`.
 Where a worker relay denies the build document, log still returns the bytes
 without a label.
 
