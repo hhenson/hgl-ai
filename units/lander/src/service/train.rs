@@ -294,6 +294,18 @@ impl Train {
         self.isolating = Some(why);
     }
 
+    /// Take the saved reasons as they are now. The pass for the pinned gate can have left
+    /// one here that the pass for the later asks has ended.
+    fn see_passed_over<'a>(
+        &mut self,
+        asks: impl Iterator<Item = &'a LandAsk>,
+        saved: &BTreeMap<String, String>,
+    ) {
+        self.passed_over = asks
+            .filter_map(|ask| Some((ask.pr, saved.get(&ask.request)?.clone())))
+            .collect();
+    }
+
     fn describe(&self, pr: u64, judged: &mut Judged) {
         let standing = &mut judged.standing;
         let Some(index) = self.members.iter().position(|m| m.pr == pr) else {
@@ -1661,11 +1673,7 @@ impl Lander {
             }
         }
         let train = lane.train.as_mut().expect("preview");
-        for (ask, _) in asks {
-            if let Some(why) = lane.passed_over.get(&ask.request) {
-                train.passed_over.insert(ask.pr, why.clone());
-            }
-        }
+        train.see_passed_over(asks.iter().map(|(ask, _)| ask), &lane.passed_over);
         let train = lane.train.as_ref().expect("preview");
         for (ask, place, mut judged) in statuses {
             train.describe(ask.pr, &mut judged);

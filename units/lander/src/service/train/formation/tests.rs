@@ -421,7 +421,12 @@ fn a_member_that_was_passed_over_says_why_behind_the_next_gate() -> Result<()> {
     };
     let waits = "waiting for the preceding train to land";
     assert_eq!(line(&train, 2)?, waits);
-    train.passed_over = BTreeMap::from([(1, "stale".into()), (2, "omits src/x".into())]);
+    let asks = [1, 2].map(|pr| member(pr, "bravo").0);
+    let mut saved = BTreeMap::from([
+        (asks[0].request.clone(), "stale".to_owned()),
+        (asks[1].request.clone(), "omits src/x".to_owned()),
+    ]);
+    train.see_passed_over(asks.iter(), &saved);
     assert_eq!(
         line(&train, 2)?,
         format!("passed over: omits src/x. Now {waits}")
@@ -439,6 +444,17 @@ fn a_member_that_was_passed_over_says_why_behind_the_next_gate() -> Result<()> {
         line(&train, 2)?,
         "passed over: omits src/x. Now waiting for the earlier gate on the old tip to finish"
     );
+    // The same look can find in its second pass that the next gate takes it.
+    (train.draining, train.isolating) = (None, None);
+    saved.remove(&asks[1].request);
+    train.start_formation();
+    let (ask, mut judged) = member(1, "bravo");
+    train.admit(&ask, "visit-1".into(), &mut judged)?;
+    let (ask, mut judged) = member(2, "alpha");
+    train.admit(&ask, "visit-2".into(), &mut judged)?;
+    train.active = 1;
+    train.see_passed_over(asks.iter(), &saved);
+    assert_eq!(line(&train, 2)?, waits);
     Ok(())
 }
 
