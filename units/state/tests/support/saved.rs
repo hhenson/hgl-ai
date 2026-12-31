@@ -683,7 +683,7 @@ async fn a_skip_a_retry_and_a_rebuild_discard_the_pictures_of_both_folds() {
     let mut skip = example("override-record.v1", "skip-done");
     skip["env"]["kind"] = json!("evt.state.override");
     skip["body"]["item"]["id"] = json!("event-1");
-    for case in ["skip", "retry", "rebuild"] {
+    for case in ["skip", "retry", "unskip", "rebuild"] {
         let (_, c) = context();
         let (_, whole) = context();
         let counted = rejection::RejectOnce::new(c.hub.clone());
@@ -697,7 +697,7 @@ async fn a_skip_a_retry_and_a_rebuild_discard_the_pictures_of_both_folds() {
             apply(&Projector::default(), &whole, event, seq).await;
         };
         both("a", issue(101), 1).await;
-        if case == "retry" {
+        if matches!(case, "retry" | "unskip") {
             both("a", skip.clone(), 2).await;
         } else {
             both("a", issue(102), 2).await;
@@ -717,12 +717,16 @@ async fn a_skip_a_retry_and_a_rebuild_discard_the_pictures_of_both_folds() {
                 both("b", issue(101), 1).await;
                 4
             }
+            // The record of an unskip that was done.
+            "unskip" => {
+                let mut unskip = skip.clone();
+                unskip["body"]["way"] = json!("unskip");
+                unskip["body"]["request"] = json!("give-again");
+                both("b", unskip, 5).await;
+                5
+            }
             _ => {
-                let mut request = example("override.state.v1", "rebuild");
-                request["body"]["item"]["id"] = json!("doc.state.task.demo.101");
-                let request = msg(request, 5);
-                let ov = serde_json::from_value(request.body.clone()).unwrap();
-                let done = of("b").way(&c, &request, &ov).await;
+                let done = rebuild(&of("b"), &c, 5).await;
                 assert!(matches!(done, hgl_ai_kit::WayOutcome::Done(_)), "{done:?}");
                 4
             }
@@ -740,6 +744,100 @@ async fn a_skip_a_retry_and_a_rebuild_discard_the_pictures_of_both_folds() {
             assert_eq!(found.unwrap().value, doc, "{case}: {key}");
         }
     }
+}
+
+async fn rebuild(p: &Projector, c: &Ctx, seq: u64) -> hgl_ai_kit::WayOutcome {
+    let mut request = example("override.state.v1", "rebuild");
+    request["body"]["item"]["id"] = json!("doc.state.task.demo.101");
+    let request = msg(request, seq);
+    let ov = serde_json::from_value(request.body.clone()).unwrap();
+    p.way(c, &request, &ov).await
+}
+
+/// Whether a start of `fold` can use a saved picture.
+async fn usable(c: &Ctx, fold: &str) -> bool {
+    let key = format!("doc.state.picture.head.{fold}");
+    let head = c.hub.doc_get(&key).await.unwrap();
+    head.is_some_and(|head| head.value["through"].is_u64())
+}
+
+#[tokio::test]
+async fn a_rebuild_that_cannot_discard_a_picture_is_refused() {
+    for point in ["doc.state.picture.head.", "doc.state.picture.head.a"] {
+        let (_, c) = context();
+        let counted = rejection::RejectOnce::new(c.hub.clone());
+        let c = Ctx {
+            unit: "state".into(),
+            hub: counted.clone(),
+        };
+        apply(&Projector::saving_as("a", 1), &c, issue(101), 1).await;
+        let b = Projector::saving_as("b", 1);
+        apply(&b, &c, issue(102), 2).await;
+        counted.arm(point);
+        let refused = rebuild(&b, &c, 3).await;
+        assert!(counted.fired());
+        assert!(
+            matches!(refused, hgl_ai_kit::WayOutcome::Refused(_)),
+            "{point}: {refused:?}"
+        );
+        let done = rebuild(&b, &c, 4).await;
+        assert!(matches!(done, hgl_ai_kit::WayOutcome::Done(_)), "{done:?}");
+        assert!(!usable(&c, "a").await && !usable(&c, "b").await);
+    }
+}
+
+#[tokio::test]
+async fn a_picture_saved_as_a_rebuild_begins_is_discarded() {
+    let (bus, c) = context();
+    let a = Projector::saving_as("a", 1);
+    apply(&a, &c, issue(101), 1).await;
+    let claim = bus.gate("put:doc.state.event.writer");
+    let b = Projector::saving_as("b", 1);
+    let (done, ()) = tokio::join!(rebuild(&b, &c, 3), async {
+        claim.reached().await;
+        apply(&a, &c, issue(102), 2).await;
+        assert!(usable(&c, "a").await);
+        claim.open();
+    });
+    assert!(matches!(done, hgl_ai_kit::WayOutcome::Done(_)), "{done:?}");
+    assert!(!usable(&c, "a").await);
+}
+
+#[tokio::test]
+async fn a_part_that_another_writer_uses_again_is_not_removed() {
+    let (_, c) = context();
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    let held = Ctx {
+        unit: "state".into(),
+        hub: counted.clone(),
+    };
+    let threads = async |fold: &str| {
+        let head = get(&c, &format!("picture.head.{fold}")).await;
+        let sections = head["sections"].as_array().unwrap().clone();
+        let of = sections.iter().find(|s| s["name"] == "threads/demo/2");
+        let part = of.unwrap()["parts"][0].as_str().unwrap();
+        format!("doc.state.picture.{part}")
+    };
+    // An edit, and back again: the last part is equal to the first.
+    let mut edited = issue(101);
+    edited["body"]["body"] = json!("Another text.");
+    let a = Projector::saving_as("a", 1);
+    apply(&a, &held, issue(101), 1).await;
+    let part = threads("a").await;
+    let removal = counted.hold_removal(&part);
+    let ((), ()) = tokio::join!(apply(&a, &held, edited, 2), async {
+        removal.reached.notified().await;
+        apply(&Projector::saving_as("b", 1), &c, issue(101), 3).await;
+        assert_eq!(threads("b").await, part);
+        removal.open.notify_one();
+    });
+    assert!(c.hub.doc_get(&part).await.unwrap().is_some());
+    // The next save removes what that one left.
+    let b = Projector::saving_as("b", 1);
+    entries(&counted);
+    apply(&b, &held, issue(104), 4).await;
+    assert_eq!(entries(&counted), [4, 4]);
+    assert_eq!(saved_folds(&c).await, ["a", "b"]);
 }
 
 #[tokio::test]

@@ -558,6 +558,9 @@ async fn attempt_parts(
     };
 
     let writer = claim_writer(hub, None).await?;
+    // This reads everything, and so does the next event of each fold. If the
+    // pictures cannot be discarded, the request is refused.
+    saved::discard_all(hub).await?;
     let mut picture = Picture {
         writer: writer.0,
         ..Default::default()
@@ -751,6 +754,9 @@ async fn attempt(
     }
 
     let writer = claim_writer(hub, None).await?;
+    // This reads everything, and so does the next event of each fold. If the
+    // pictures cannot be discarded, the request is refused.
+    saved::discard_all(hub).await?;
     let mut picture = Picture::default();
     // The kit answers no health while a request of it runs, so only the log
     // tells of this one.

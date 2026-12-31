@@ -12,6 +12,14 @@ pub struct RejectOnce {
     hub: Arc<dyn Hub>,
     point: Mutex<Option<String>>,
     reads: Arc<Mutex<Vec<String>>>,
+    removal: Mutex<Option<(String, Arc<Removal>)>>,
+}
+
+/// A removal that is held until it is let go.
+#[derive(Default)]
+pub struct Removal {
+    pub reached: tokio::sync::Notify,
+    pub open: tokio::sync::Notify,
 }
 
 impl RejectOnce {
@@ -20,7 +28,15 @@ impl RejectOnce {
             hub,
             point: Mutex::default(),
             reads: Arc::default(),
+            removal: Mutex::default(),
         })
+    }
+
+    /// Hold the next removal of the document `name`.
+    pub fn hold_removal(&self, name: &str) -> Arc<Removal> {
+        let held = Arc::<Removal>::default();
+        *self.removal.lock().unwrap() = Some((name.into(), held.clone()));
+        held
     }
 
     pub fn arm(&self, point: &str) {
@@ -112,6 +128,14 @@ impl Hub for RejectOnce {
         self.hub.doc_update(name, value, revision).await
     }
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
+        let held = {
+            let mut removal = self.removal.lock().unwrap();
+            removal.take_if(|(of, _)| of == name)
+        };
+        if let Some((_, held)) = held {
+            held.reached.notify_one();
+            held.open.notified().await;
+        }
         self.hub.doc_delete(name, revision).await
     }
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {

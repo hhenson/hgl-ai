@@ -124,6 +124,38 @@ async fn a_repository_without_units_lands_through_the_gate_of_its_root() -> Resu
     Ok(())
 }
 
+/// A turn that wrote nothing breaks the chain only where its head is not on main (#7309).
+#[tokio::test]
+async fn a_turn_that_wrote_nothing_has_to_be_at_a_commit_of_main() -> Result<()> {
+    for on_main in [true, false] {
+        let rig = change("", Some("later"), &["src/b"]).await?;
+        let ws = rig.primary.clone();
+        let older = ws.parents_of(&rig.staged.main).await?.remove(0);
+        let at = match on_main {
+            true => older,
+            false => with_file(&ws, &older, "elsewhere").await?,
+        };
+        let (fleet, hub) = set_up(rig, ONLY, Work::Pass).await?;
+        let facts = fleet.facts().await?;
+        let mut idle = facts.into_iter().find(super::loss::is_turn).unwrap();
+        idle.env.id = "idle".into();
+        idle.body["id"] = json!("20261219T085000Z-host-a-impl-demo-12-1-9");
+        idle.body["start_head"] = json!(at);
+        idle.body["end_head"] = json!(at);
+        fleet.publish(&[idle]).await?;
+        let (lander, running) = begin(&fleet).await?;
+        let broken = format!("the chain of turns breaks at {at}");
+        let said = |hub: &MemoryHub| {
+            let last = stated(hub, STATUS).pop();
+            last.is_some_and(|m| m.body.to_string().contains(&broken))
+        };
+        until(&lander, &hub, |hub| landed(hub) || ended(hub) || said(hub)).await;
+        assert_eq!((landed(&hub), said(&hub)), (on_main, !on_main));
+        running.stop().await?;
+    }
+    Ok(())
+}
+
 /// The whole mark is saved before its push, so an answer that is lost settles by it.
 #[tokio::test]
 async fn a_scoped_single_names_its_task_and_settles_from_the_saved_mark() -> Result<()> {

@@ -49,6 +49,13 @@ struct Head {
     compare: bool,
     sections: Vec<Section>,
 }
+impl Head {
+    /// The keys of its parts.
+    fn parts(self) -> impl Iterator<Item = String> {
+        let parts = self.sections.into_iter().flat_map(|section| section.parts);
+        parts.map(|part| format!("{PARTS}{part}"))
+    }
+}
 #[derive(Serialize, Deserialize)]
 struct Section {
     name: String,
@@ -188,10 +195,20 @@ async fn load(hub: &dyn Hub, head: &Head, reading: &Reading) -> Result<Option<Pi
 /// Write `picture`, whose documents and index entries are all written. Of the
 /// other folds' pictures, the one that reaches furthest stays.
 pub(super) async fn save(hub: &dyn Hub, picture: &Picture, reading: &Reading) -> Result<()> {
-    // Read before the check of the writer. A writer that takes over later and
-    // discards the head makes the write below fail.
+    // Read before the check of the writer, and there from then on. A writer that
+    // takes over later and discards the head makes the write below fail.
     let own = reading.fold.head();
-    let old = hub.doc_get(&own).await?;
+    let (old, revision) = match hub.doc_get(&own).await? {
+        Some(doc) => (serde_json::from_value(doc.value).ok(), doc.revision),
+        None => {
+            let mut head = Value::Null;
+            discarded(&mut head);
+            (None, hub.doc_create(&own, head).await?)
+        }
+    };
+    // Its parts can be named again as they are. If a writer from before still
+    // removes them, it removes this head first: that or the write below fails.
+    let kept: BTreeSet<_> = old.into_iter().flat_map(Head::parts).collect();
     check_writer(hub, picture.writer).await?;
     let (mut heads, there): (BTreeSet<String>, BTreeSet<_>) = hub
         .doc_keys(PARTS)
@@ -211,11 +228,8 @@ pub(super) async fn save(hub: &dyn Hub, picture: &Picture, reading: &Reading) ->
             n += 1;
             let part = digest(piece);
             let key = format!("{PARTS}{part}");
-            if !there.contains(&key) && !used.contains(&key) {
-                match hub.doc_create(&key, json!({"text":piece})).await {
-                    Ok(_) | Err(HubError::Conflict { .. }) => {}
-                    Err(e) => return Err(e.into()),
-                }
+            if !used.contains(&key) && !(kept.contains(&key) && there.contains(&key)) {
+                put_part(hub, &key, piece).await?;
             }
             used.insert(key);
             parts.push(part);
@@ -228,14 +242,43 @@ pub(super) async fn save(hub: &dyn Hub, picture: &Picture, reading: &Reading) ->
         compare: false,
         sections,
     })?;
-    match old {
-        Some(old) => hub.doc_update(&own, head, old.revision).await?,
-        None => hub.doc_create(&own, head).await?,
-    };
-    // With no head before, a writer that took over had none to discard.
+    hub.doc_update(&own, head, revision).await?;
+    // A writer of another fold can have taken over and left this head alone.
     if !owns(hub, picture.writer).await? {
         return discard(hub, &reading.fold).await;
     }
+    match reclaim(hub, picture.writer, heads, there, used).await {
+        // Another writer took over and uses it. The next save removes the rest.
+        Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => Ok(()),
+        done => done,
+    }
+}
+
+/// Write a part that this fold's head does not name yet, also over an equal one:
+/// a writer from before can be about to remove that, by its revision.
+async fn put_part(hub: &dyn Hub, key: &str, piece: &str) -> Result<()> {
+    loop {
+        let written = match hub.doc_get(key).await? {
+            Some(doc) => hub.doc_update(key, doc.value, doc.revision).await,
+            None => hub.doc_create(key, json!({"text":piece})).await,
+        };
+        match written {
+            Err(HubError::Conflict { .. }) => {}
+            written => return Ok(written.map(drop)?),
+        }
+    }
+}
+
+/// Remove what neither this picture nor the furthest of the others names. The
+/// revisions are read before the check of the writer. So one that takes over
+/// later and uses a part has changed its revision, and the removal fails.
+async fn reclaim(
+    hub: &dyn Hub,
+    writer: u64,
+    heads: BTreeSet<String>,
+    there: BTreeSet<String>,
+    mut used: BTreeSet<String>,
+) -> Result<()> {
     let mut others = Vec::new();
     for key in heads {
         if let Some(doc) = hub.doc_get(&key).await? {
@@ -247,18 +290,23 @@ pub(super) async fn save(hub: &dyn Hub, picture: &Picture, reading: &Reading) ->
     }
     others.sort_by_key(|(through, revision, ..)| (*through, revision.0));
     if let Some((.., head)) = others.pop_if(|(through, ..)| through.is_some()) {
-        let sections = head.into_iter().flat_map(|head| head.sections);
-        let parts = sections.flat_map(|section| section.parts);
-        used.extend(parts.map(|part| format!("{PARTS}{part}")));
+        used.extend(head.into_iter().flat_map(Head::parts));
     }
     // A head goes before its parts, so that none is left without them.
-    for (_, revision, key, _) in others {
-        hub.doc_delete(&key, revision).await?;
-    }
+    let mut gone: Vec<_> = others
+        .into_iter()
+        .map(|(_, at, key, _)| (key, at))
+        .collect();
     for key in there.difference(&used) {
         if let Some(doc) = hub.doc_get(key).await? {
-            hub.doc_delete(key, doc.revision).await?;
+            gone.push((key.clone(), doc.revision));
         }
+    }
+    if !owns(hub, writer).await? {
+        return Ok(());
+    }
+    for (key, revision) in gone {
+        hub.doc_delete(&key, revision).await?;
     }
     Ok(())
 }
@@ -270,7 +318,8 @@ pub(super) async fn discard(hub: &dyn Hub, fold: &Fold) -> Result<()> {
 }
 
 /// [`discard`] for every fold: what earlier events mean has changed, or an
-/// operator asked for a full read.
+/// operator asked for a full read. After a claim of the writer no save that was
+/// under way brings one back.
 pub(super) async fn discard_all(hub: &dyn Hub) -> Result<()> {
     for key in hub.doc_keys(HEADS).await? {
         rewrite(hub, &key, discarded).await?;
