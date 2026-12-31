@@ -621,7 +621,7 @@ impl Record {
             None if stuck => next.begin_wait(now, utc_stamp(now.at)),
             None => (),
         }
-        (next != *self).then(|| Self {
+        (next != *self).then_some(Self {
             rules: now.rules,
             ..next
         })
