@@ -1327,7 +1327,7 @@ async fn queued_records_say_what_they_wait_for() {
     let mut three = Box::pin(worker.claim_as(h.as_ref(), third, &ends[2], 13));
     assert!(one.as_mut().now_or_never().is_none());
     assert!(two.as_mut().now_or_never().is_none());
-    let tree = format!("waits for the checkout of {FIRST}");
+    let tree = format!("waits for the checkout of {FIRST} (queue order: ready)");
     assert_eq!(says(SECOND).await, (Some(2), tree.clone()));
     // THIRD came last, but its checkout is free. The hub loses the reply to nothing here: it
     // refuses one write, which the next try makes good.
@@ -1431,7 +1431,7 @@ async fn a_gate_gets_the_first_free_place() {
         // No build has the checkout yet. THIRD asked later, but gets it first.
         let reason = r["reason"].as_str().unwrap();
         assert_eq!(
-            reason == format!("waits for the checkout of {THIRD}"),
+            reason == format!("waits for the checkout of {THIRD} (queue order: iterate)"),
             i == 0,
             "{reason}"
         );
@@ -1551,6 +1551,12 @@ async fn a_gate_that_waits_for_a_checkout_is_shown_before_the_builds_of_its_task
     assert_eq!(shown(2).await, [1, 2]);
     assert_eq!(shown(3).await, [1, 2, 3]);
     assert_eq!(shown(4).await, [4, 2, 3, 1]);
+    for (id, kind, _) in [asked[0], asked[3]] {
+        let row = get(h.as_ref(), id).await.unwrap().value;
+        let reason = format!("waits for the checkout of demo#1 (queue order: {kind}");
+        assert!(crate::render::status(&row).contains(&reason), "{row}");
+        assert!(crate::render::list(&[row]).contains(&reason));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -2426,4 +2432,113 @@ async fn a_checkout_is_kept_when_the_ended_build_cannot_be_published() {
         next.recover(&h, id, None).await.unwrap_err();
         assert_eq!(kept(&next), taking);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn priority_and_age_survive_rejoining_the_queue() {
+    let (memory, clock) = MemoryHub::scripted();
+    let (memory, h) = on(memory);
+    let root = tempfile::tempdir().unwrap();
+    let state = memory.connect("state");
+    state
+        .doc_create(
+            "doc.state.task.demo.2",
+            json!({"repo":"demo","issue":2,"priority":true}),
+        )
+        .await
+        .unwrap();
+    let start = h.clock().now();
+    for (id, issue, purpose) in [
+        (FIRST, 1, "ready"),
+        (SECOND, 2, "ready"),
+        (THIRD, 3, "gate"),
+    ] {
+        let mut r = record(id, "queued");
+        r["purpose"] = purpose.into();
+        r["asked"] = json!({"request":{"env":{"about":{"issue":issue}}}});
+        r["started_at"] = utc_stamp(h.clock().now()).into();
+        h.doc_create(&key(id), r).await.unwrap();
+        clock.advance(chrono::Duration::minutes(1));
+    }
+    let end = Cancel::default();
+    for restart in [false, true] {
+        let worker = worker(root.path()).await;
+        let busy = worker.slots.acquire().await.unwrap();
+        let mut docs = Vec::new();
+        for id in [FIRST, SECOND, THIRD] {
+            docs.push(get(h.as_ref(), id).await.unwrap());
+        }
+        let mut claims: Vec<_> = docs
+            .iter_mut()
+            .map(|d| Box::pin(worker.claim(h.as_ref(), d, &end)))
+            .collect();
+        for claim in &mut claims {
+            assert!(claim.as_mut().now_or_never().is_none());
+        }
+        let check = async |id: &str, pos: u64, rule: &str| {
+            let row = get(h.as_ref(), id).await.unwrap().value;
+            assert_eq!(row["queue_position"], pos, "{row}");
+            assert!(crate::render::status(&row).contains(rule), "{row}");
+            assert!(crate::render::list(&[row]).contains(rule));
+        };
+        if !restart {
+            for claim in &mut claims {
+                assert!(claim.as_mut().now_or_never().is_none());
+            }
+            check(FIRST, 3, "queue order: ready)").await;
+            check(SECOND, 2, "queue order: ready, priority").await;
+            check(THIRD, 1, "queue order: gate").await;
+            clock.advance(start + chrono::Duration::minutes(59) - h.clock().now());
+            continue;
+        }
+        assert!(claims[0].as_mut().now_or_never().is_none());
+        check(FIRST, 3, "queue order: ready)").await;
+        clock.advance(chrono::Duration::minutes(1));
+        assert!(claims[0].as_mut().now_or_never().is_none());
+        check(FIRST, 1, "waited 60 min").await;
+        drop(busy);
+        assert!(claims[2].as_mut().now_or_never().is_none());
+        drop(claims[0].as_mut().await.unwrap());
+        drop(claims[2].as_mut().await.unwrap());
+        drop(claims[1].as_mut().await.unwrap());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn landed_artifacts_take_priority_from_the_landing_issue() {
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let busy = worker.slots.acquire().await.unwrap();
+    memory
+        .connect("state")
+        .doc_create(
+            "doc.state.task.demo.42",
+            json!({"repo":"demo","issue":42,"priority":true}),
+        )
+        .await
+        .unwrap();
+    let artifact = async |id: &str, unit: &str, issue: u64| {
+        let body = json!({"id":id,"repo":"demo","unit":unit,"purpose":"artifact"});
+        let asked = json!({"event":{"kind":"evt.lander.landed","id":id,"body":body}});
+        let mut r = worker.initial(h.as_ref(), id, asked);
+        r["landing"] = issue.into();
+        r["landing_seq"] = issue.into();
+        h.doc_create(&key(id), r).await.unwrap();
+        get(h.as_ref(), id).await.unwrap()
+    };
+    let mut first = artifact(FIRST, "one", 41).await;
+    let mut second = artifact(SECOND, "two", 42).await;
+    let end = Cancel::default();
+    let mut ordinary = Box::pin(worker.claim(h.as_ref(), &mut first, &end));
+    let mut priority = Box::pin(worker.claim(h.as_ref(), &mut second, &end));
+    assert!(ordinary.as_mut().now_or_never().is_none());
+    assert!(priority.as_mut().now_or_never().is_none());
+    let row = get(h.as_ref(), SECOND).await.unwrap().value;
+    assert_eq!(row["queue_position"], 1);
+    assert!(crate::render::status(&row).contains("queue order: artifact, priority"));
+    drop(busy);
+    assert!(ordinary.as_mut().now_or_never().is_none());
+    drop(priority.await.unwrap().unwrap());
+    drop(ordinary.await.unwrap().unwrap());
 }

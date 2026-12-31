@@ -307,7 +307,10 @@ async fn a_start_gives_its_sign_and_takes_requests_while_its_first_list_runs() {
             break reason.to_owned();
         }
     };
-    assert_eq!(waits, "waits until host-a has looked at its checkouts");
+    assert_eq!(
+        waits,
+        "waits until host-a has looked at its checkouts (queue order: ready)"
+    );
 
     list.send(()).unwrap();
     makes.await.unwrap();
