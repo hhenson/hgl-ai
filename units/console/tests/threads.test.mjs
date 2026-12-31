@@ -35,12 +35,12 @@ function helpers() {
 }
 
 /** The page at `address`, with the invented threads and unit owner played by the test. */
-async function shown(t, address, settings = {}) {
+async function shown(t, address, settings = {}, initial = docs) {
   const played = owner();
   const page = await open(chrome, web, { find: played.find, ...settings });
   t.after(page.close);
   const all = whole({ draw_ms: 0, glide_ms: 0, pr_url: "https://forge.example/{repo}/pulls/{n}", issue_url: "https://forge.example/{repo}/issues/{n}" });
-  page.say({ ...all, docs: { ...all.docs, ...docs } });
+  page.say({ ...all, docs: { ...all.docs, ...initial } });
   await page.run(helpers);
   await page.run(async (to) => {
     await until(() => document.querySelector("main > *"));
@@ -48,6 +48,25 @@ async function shown(t, address, settings = {}) {
   }, address);
   return { page, played };
 }
+
+test("only opening a thread reads its words, and a new summary refreshes them", options, async (t) => {
+  const key = `doc.owner.thread.${OTHER}`;
+  const requests = [];
+  let full = { ...docs[key], seq: 1 };
+  const brief = () => ({ ...full, messages: full.messages.map(({ body, ...rest }) => rest) });
+  const { page } = await shown(t, "#threads", { thread(id) { requests.push(id); return full; } }, { ...docs, [key]: brief() });
+  await page.run(() => until(() => all(".day").length));
+  assert.deepEqual(requests, []);
+  await page.run(async (id) => {
+    location.hash = "#thread/" + id;
+    await until(() => texts("#messages").join("").includes("Which builds"));
+  }, OTHER);
+  full = { ...full, seq: 2, messages: [...full.messages, { ...full.messages[0], id: "m-2", body: "A new reply" }] };
+  page.say(update({ [key]: brief() }));
+  await page.run(() => until(() => texts("#messages").join("").includes("A new reply")));
+  assert.deepEqual(requests, [OTHER, OTHER]);
+  assert.deepEqual(page.errors, []);
+});
 
 /** The list, once it has so many `days`. A low window has not the end of it, and so three. */
 async function listed(t, settings, days = 4) {

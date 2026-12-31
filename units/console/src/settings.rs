@@ -36,6 +36,8 @@ pub struct Tuning {
     /// Seconds without a change after which the page is told that all is well. It takes
     /// the console for lost after three of them.
     pub beat_seconds: u32,
+    /// Document changes kept for readers between updates.
+    pub feed_changes: u32,
     /// Seconds for which unit owner's reply to an answer, a message or a search is awaited.
     pub answer_seconds: u32,
     /// Milliseconds for which the page gathers changes before it draws again.
@@ -62,6 +64,7 @@ impl Default for Tuning {
             hub_check_seconds: 5,
             hub_answer_seconds: 5,
             beat_seconds: 10,
+            feed_changes: 4096,
             answer_seconds: 15,
             draw_ms: 1000,
             glide_ms: 300,
@@ -79,7 +82,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 11] = [
+const KEYS: [Key; 12] = [
     Key {
         name: "landed_hours",
         range: 1..=720,
@@ -99,6 +102,11 @@ const KEYS: [Key; 11] = [
         name: "beat_seconds",
         range: 1..=300,
         slot: |t| &mut t.beat_seconds,
+    },
+    Key {
+        name: "feed_changes",
+        range: 1..=1_000_000,
+        slot: |t| &mut t.feed_changes,
     },
     Key {
         name: "answer_seconds",
@@ -409,12 +417,13 @@ mod tests {
         let bad = s.apply(
             &table(
                 "port = 9000\nissue_url = 'https://f.example/{repo}/issues/{n}'\n\
-             [tuning]\nlanded_hours = 48\nbeat_seconds = 3",
+             [tuning]\nlanded_hours = 48\nbeat_seconds = 3\nfeed_changes = 2",
             ),
             None,
         );
         assert_eq!(bad, Vec::<String>::new());
         let good = s.clone();
+        assert_eq!(good.tuning.feed_changes, 2);
         assert_eq!(
             (good.tuning.landed_hours, good.tuning.beat_seconds),
             (48, 3)
@@ -423,12 +432,12 @@ mod tests {
         let bad = s.apply(
             &table(
                 "port = 90000\nissue_url = 'https://f.example/issues'\nlisten = 1\n\
-             [tuning]\nlanded_hours = 0\nbeat_seconds = 'x'",
+             [tuning]\nlanded_hours = 0\nbeat_seconds = 'x'\nfeed_changes = 0",
             ),
             None,
         );
         assert_eq!(s, good);
-        assert_eq!(bad.len(), 5, "{bad:?}");
+        assert_eq!(bad.len(), 6, "{bad:?}");
         assert_eq!(bad[2], "landed_hours is 0, not an integer from 1 to 720");
 
         // A key that is gone has its default again.

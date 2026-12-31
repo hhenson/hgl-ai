@@ -128,6 +128,14 @@ fn failed(e: &HubError) -> Response {
     (status, Json(json!({ "why": why }))).into_response()
 }
 
+/// The same masked thread used to check search hits, including recent message bodies.
+async fn thread(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+    match app.feed.doc(&format!("doc.owner.thread.{id}")) {
+        Some(doc) => Json(doc).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn timeline(State(app): State<Arc<App>>, Path(key): Path<String>) -> Response {
     let rows = match rows(&app, &key).await {
         Ok(rows) => rows,
@@ -167,6 +175,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/", file(html, include_str!("../web/index.html")))
         .route("/app.css", file(css, include_str!("../web/app.css")))
         .route("/app.js", file(js, include_str!("../web/app.js")))
+        .route("/live.js", file(js, include_str!("../web/live.js")))
         .route("/model.js", file(js, include_str!("../web/model.js")))
         .route("/chat.js", file(js, include_str!("../web/chat.js")))
         .route("/find.js", file(js, include_str!("../web/find.js")))
@@ -178,6 +187,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/turns/{key}", get(turns))
         .route("/api/find", post(find::find))
         .route("/api/chat", post(chat::say))
+        .route("/api/threads/{id}", get(thread))
         .route("/api/threads/{id}/answer", post(answer::answer))
         .route("/api/ways", get(ways::past))
         .route("/api/ways/{id}", post(ways::change))

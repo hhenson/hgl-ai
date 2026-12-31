@@ -425,16 +425,49 @@ pub(crate) fn mask(v: &mut Value) {
 }
 
 struct Entry {
-    /// The feed's own count at which it changed.
-    at: u64,
-    /// `None`: it is no longer there.
-    value: Option<Value>,
+    value: Value,
+    summary: Option<Value>,
+}
+
+impl Entry {
+    fn shown(&self) -> &Value {
+        self.summary.as_ref().unwrap_or(&self.value)
+    }
+}
+
+/// Keep message identity and delivery state for chat, and the words for a separate read.
+fn summary(value: &Value) -> Value {
+    let mut brief = value.clone();
+    for message in brief
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(fields) = message.as_object_mut()
+            && let Some(Value::String(body)) = fields.remove("body")
+            && (body == "closed" && value["state"] == "closed"
+                || value["decisions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| d["id"].as_str())
+                    .any(|id| body.starts_with(&format!("Decision {id}"))))
+        {
+            fields.insert("record".into(), true.into());
+        }
+    }
+    brief
 }
 
 #[derive(Default)]
 struct State {
     at: u64,
     docs: BTreeMap<String, Entry>,
+    changes: VecDeque<(u64, String)>,
+    /// Readers before this change must start again.
+    discarded: u64,
+    archive: u64,
     /// Each source: `None` once it is read whole and followed, else why not. And the check
     /// of the hub, under what it asks for.
     sources: BTreeMap<&'static str, Option<String>>,
@@ -451,6 +484,22 @@ struct State {
 }
 
 impl State {
+    fn trim(&mut self) {
+        while self.changes.len() > self.shown.tuning.feed_changes as usize {
+            self.discarded = self.changes.pop_front().unwrap().0;
+        }
+    }
+
+    fn record(&mut self, at: u64, name: String, entry: Option<Entry>) {
+        if let Some(entry) = entry {
+            self.docs.insert(name.clone(), entry);
+        } else {
+            self.docs.remove(&name);
+        }
+        self.changes.push_back((at, name));
+        self.trim();
+    }
+
     /// Find the first tests again. Whether that changes them.
     fn find_firsts(&mut self, at: u64) -> bool {
         let read = |of: &str| self.sources.get(of) == Some(&None);
@@ -496,7 +545,14 @@ impl Feed {
 
     /// A document as the pages have it, with secrets masked.
     pub(crate) fn doc(&self, name: &str) -> Option<Value> {
-        self.state().docs.get(name)?.value.clone()
+        Some(self.state().docs.get(name)?.value.clone())
+    }
+
+    pub(crate) fn archive_changed(&self) {
+        self.status(|state| {
+            state.archive += 1;
+            true
+        });
     }
 
     pub fn changes(&self) -> watch::Receiver<u64> {
@@ -526,6 +582,7 @@ impl Feed {
     /// the count to ask from next. Several changes of one document are given as the last.
     pub fn since(&self, from: u64, now: Time) -> (u64, Value) {
         let state = self.state();
+        let from = if from < state.discarded { 0 } else { from };
         let mut update = json!({ "now": utc_stamp(now) });
         if from == 0 {
             update["all"] = json!(true);
@@ -533,6 +590,7 @@ impl Feed {
         if state.status_at > from {
             let s = &state.shown;
             update["status"] = json!({
+                "archive": state.archive,
                 "lost": state.lost.map(utc_stamp),
                 "sources": state.sources,
                 "refused": state.refused,
@@ -562,12 +620,30 @@ impl Feed {
                 });
             update["first_tests"] = rows.collect();
         }
-        let old = now - chrono::Duration::hours(state.shown.tuning.landed_hours.into());
-        let docs: Map<String, Value> = (state.docs.iter())
-            .filter(|(_, e)| e.at > from)
-            .filter(|(_, e)| from > 0 || e.value.as_ref().is_some_and(|v| !over(v, old)))
-            .map(|(name, e)| (name.clone(), e.value.clone().unwrap_or_default()))
-            .collect();
+        let docs: Map<String, Value> = if from == 0 {
+            let old = now - chrono::Duration::hours(state.shown.tuning.landed_hours.into());
+            state
+                .docs
+                .iter()
+                .filter(|(_, e)| !over(e.shown(), old))
+                .map(|(name, e)| (name.clone(), e.shown().clone()))
+                .collect()
+        } else {
+            let changed = state.changes.iter().rev().take_while(|(at, _)| *at > from);
+            let names: BTreeSet<_> = changed.map(|(_, name)| name).collect();
+            names
+                .into_iter()
+                .map(|name| {
+                    let value = state
+                        .docs
+                        .get(name)
+                        .map(Entry::shown)
+                        .cloned()
+                        .unwrap_or_default();
+                    (name.clone(), value)
+                })
+                .collect()
+        };
         if !docs.is_empty() {
             update["docs"] = docs.into();
         }
@@ -578,7 +654,12 @@ impl Feed {
         // Also of one that is over, which `read` leaves unlooked at.
         let accepted = |value: &Value| accepts(source.contract, value);
         let fact = first::read(&doc.name, &doc.value, accepted);
-        let read = source.read(doc.value);
+        let read = source.read(doc.value).map(|value| {
+            value.map(|value| Entry {
+                summary: (source.of == ASKED).then(|| summary(&value)),
+                value,
+            })
+        });
         self.change(|state, at| {
             let found = state.tests.put(&doc.name, fact) && state.find_firsts(at);
             let refused = match &read {
@@ -594,11 +675,11 @@ impl Feed {
             let value = read.unwrap_or_default();
             // Nothing that a page was told of has changed: it does not hear of a comment
             // on an issue, or of a build that was over before.
-            let told = state.docs.get(&doc.name).and_then(|e| e.value.as_ref());
-            if told == value.as_ref() {
+            let told = state.docs.get(&doc.name).map(|e| &e.value);
+            if told == value.as_ref().map(|e| &e.value) {
                 return refused || found;
             }
-            state.docs.insert(doc.name, Entry { at, value });
+            state.record(at, doc.name, value);
             true
         });
     }
@@ -639,14 +720,16 @@ impl Feed {
         let mut unread: BTreeSet<String> = names.into_iter().collect();
         // Gone while no watch was open, as from a bucket that was made again.
         self.change(|state, at| {
-            let mut changed = false;
-            // Counted once this source is read whole, below.
             state.tests.keep(source.of, &unread);
-            for (name, e) in &mut state.docs {
-                if source.holds(name) && e.value.is_some() && !unread.contains(name) {
-                    *e = Entry { at, value: None };
-                    changed = true;
-                }
+            let gone: Vec<_> = state
+                .docs
+                .keys()
+                .filter(|name| source.holds(name) && !unread.contains(*name))
+                .cloned()
+                .collect();
+            let changed = !gone.is_empty();
+            for name in gone {
+                state.record(at, name, None);
             }
             changed
         });
@@ -685,6 +768,7 @@ impl Feed {
                     || state.shown != settings
                     || state.sources.get(PROBE) != Some(&why);
                 (state.lost, state.shown) = (lost, settings);
+                state.trim();
                 state.sources.insert(PROBE, why);
                 changed
             });
@@ -707,7 +791,7 @@ impl Feed {
             ));
         }
         if wrong.is_empty() {
-            let n = state.docs.values().filter(|e| e.value.is_some()).count();
+            let n = state.docs.len();
             return Check::ok("documents", format!("{n} followed"));
         }
         let fix = "a source comes back by itself; the unit that writes a document corrects it";
@@ -930,5 +1014,48 @@ mod tests {
         let mut left: Vec<u64> = kept.ends.keys().map(|(n, _)| *n).collect();
         left.sort_unstable();
         assert_eq!((left, kept.order.len()), (vec![2, 3, 4], 3));
+    }
+
+    #[test]
+    fn ended_builds_leave_only_a_change_for_existing_readers() {
+        let feed = Feed::default();
+        let source = sources().find(|s| s.of == first::BUILD).unwrap();
+        let now = parse_stamp("20261218T170000Z").unwrap();
+        let inputs: BTreeMap<String, String> =
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/contracts.json")))
+                .unwrap();
+        let running = &inputs["builder/doc.builder.build.v2.examples/ok/running-handed-off.json"];
+        let name = format!("{}one", source.of);
+        let put = |value| {
+            feed.put(
+                &source,
+                Doc {
+                    name: name.clone(),
+                    value,
+                    revision: hgl_ai_kit::Revision(1),
+                    created: now,
+                },
+            )
+        };
+        put(serde_json::from_str(running).unwrap());
+        let (at, all) = feed.since(0, now);
+        assert!(all["docs"][&name].is_object());
+        put(json!({"status":"done"}));
+        assert_eq!(feed.since(at, now).1["docs"].get(&name), Some(&Value::Null));
+        assert!(feed.state().docs.is_empty());
+
+        // Only the latest name fits. A reader that missed the deletion starts over.
+        feed.state().shown.tuning.feed_changes = 1;
+        let after = feed.since(at, now).0;
+        put(serde_json::from_str(running).unwrap());
+        assert_eq!(feed.state().changes.len(), 1);
+        let (latest, reset) = feed.since(at, now);
+        assert_eq!(reset["all"], true);
+        assert_eq!(reset["docs"], all["docs"]);
+        assert!(reset["status"].is_object());
+        let delta = feed.since(after, now).1;
+        assert!(delta.get("all").is_none());
+        assert_eq!(delta["docs"], all["docs"]);
+        assert!(feed.since(latest, now).1.get("docs").is_none());
     }
 }

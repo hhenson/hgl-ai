@@ -760,12 +760,13 @@ async fn the_page_is_not_given_who_answered() {
     let mut reader = page.reader();
     page.beside(async {
         let all = reader.until(|u| u["docs"].get(name).is_some()).await;
-        // All else stays: the answer, and what each side wrote.
+        // Keep the answer and message metadata. Load the words on demand.
         let mut named = 0;
         let messages = thread["messages"].as_array_mut().unwrap();
         for said in messages.iter_mut() {
             let said = said.as_object_mut().unwrap();
             named += usize::from(said.remove("user").is_some());
+            said.remove("body");
             said.remove("handle");
         }
         let answer = thread["answer"].as_object_mut().unwrap();
