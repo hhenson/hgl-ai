@@ -298,7 +298,7 @@ pub struct StepRun {
     pub error: Option<String>,
     /// It could not start because of this path of its workspace, relative to the pack, and
     /// the cause.
-    pub unfit: Option<(String, String)>,
+    pub unfit: Option<(PathBuf, String)>,
     /// It could not start because `run` names what the pack does not have. That is the
     /// change's own fault, and the same on every host and at every try.
     pub absent: bool,

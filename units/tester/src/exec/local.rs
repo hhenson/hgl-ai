@@ -483,9 +483,9 @@ impl Executor for Local {
         }
         // The path comes last: a long one is cut.
         if let Some((path, cause)) = &run.unfit
-            && let Some(by) = self.states.left_by(ws, Path::new(path))
+            && let Some(by) = self.states.left_by(ws, path)
         {
-            let why = format!("{cause}, left by the step {by}: {path}");
+            let why = format!("{cause}, left by the step {by}: {}", path.display());
             let why = crate::redact::single_line(&why, 240);
             run.error = Some(format!("test command could not start: {why}"));
         }

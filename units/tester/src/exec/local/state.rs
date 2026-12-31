@@ -55,8 +55,20 @@ type Left = BTreeMap<PathBuf, Arc<str>>;
 struct Started {
     root: PathBuf,
     tree: Tree,
-    #[cfg_attr(windows, allow(dead_code))]
-    left: Left,
+    /// Who left each link and directory, and which one it was.
+    #[cfg(unix)]
+    left: BTreeMap<PathBuf, (Arc<str>, Identity)>,
+}
+
+/// Tells an entry from another one with the same name and content. The inode can be used
+/// again at once, so a link has its time too. That of a directory changes with its entries.
+#[cfg(unix)]
+type Identity = (u64, u64, Option<(i64, i64)>);
+#[cfg(unix)]
+fn identity(path: &Path) -> Result<Identity> {
+    let meta = fs::symlink_metadata(path)?;
+    let time = meta.is_symlink().then(|| (meta.ctime(), meta.ctime_nsec()));
+    Ok((meta.dev(), meta.ino(), time))
 }
 
 /// Steps by name. `started` holds each workspace as its attempt found it.
@@ -91,7 +103,7 @@ impl States {
         if let Some(view) = &step.reuse {
             view.seed(cancel)?;
         }
-        let (tree, left) = self
+        let started = self
             .fill(ws, step, &root, cancel)
             .inspect_err(|_| discard(&root))?;
         fs::create_dir(&home)
@@ -106,7 +118,7 @@ impl States {
         self.started
             .lock()
             .unwrap()
-            .insert(step.name.clone(), Started { root, tree, left });
+            .insert(step.name.clone(), started);
         Ok(own)
     }
 
@@ -132,16 +144,12 @@ impl States {
     pub fn left_by(&self, ws: &Workspace, path: &Path) -> Option<Arc<str>> {
         let started = self.started.lock().unwrap();
         let own = |s: &&Started| s.root.join("pack") == Path::new(&ws.src);
-        let Started { root, tree, left } = started.values().find(own)?;
+        let Started { root, left, .. } = started.values().find(own)?;
         let path = Path::new("pack").join(path);
-        let by = left.get(&path)?;
+        let (by, then) = left.get(&path)?;
         // What the attempt unpacked can have replaced it.
-        let now = fs::read_link(root.join(&path)).ok();
-        let then = match &tree.get(&path)?.kind {
-            Kind::Link(target) => Some(target),
-            _ => None,
-        };
-        (now.as_ref() == then).then(|| by.clone())
+        let now = identity(&root.join(&path)).ok()?;
+        (now == *then).then(|| by.clone())
     }
 
     /// Make the new workspace `root` and list what is in it.
@@ -151,7 +159,7 @@ impl States {
         step: &StepSpec,
         root: &Path,
         cancel: &Cancel,
-    ) -> Result<(Tree, Left)> {
+    ) -> Result<Started> {
         let mut plan = Plan::default();
         plan.pack(Path::new(&ws.src), "pack")?;
         plan.pack(Path::new(&ws.build), "output")?;
@@ -169,7 +177,26 @@ impl States {
         let left = plan.left();
         let tree = scan(root, Access::Restored)
             .map_err(|e| e.of(|path| left.get(path).map(|by| &**by)))?;
-        Ok((tree, left))
+        #[cfg(unix)]
+        let left = {
+            let mut known = BTreeMap::new();
+            for (path, by) in left {
+                if matches!(tree.get(&path), Some(e) if matches!(e.kind, Kind::File { .. })) {
+                    continue;
+                }
+                // Below a directory that is closed to its owner there is no look.
+                if let Ok(id) = identity(&root.join(&path)) {
+                    known.insert(path, (by, id));
+                }
+            }
+            known
+        };
+        Ok(Started {
+            root: root.to_owned(),
+            tree,
+            #[cfg(unix)]
+            left,
+        })
     }
 
     /// The step has ended. Keep its changes if another step builds on them.
@@ -270,11 +297,15 @@ impl Plan {
         #[cfg(windows)]
         let mode = 0o700;
         #[cfg(unix)]
-        let mode = fs::metadata(from)?.mode() & 0o7777;
+        let mode = fs::metadata(from)
+            .map_err(|e| Unfit::new(Path::new(name), e).of(|_| None))?
+            .mode()
+            & 0o7777;
         let kind = Kind::Dir;
         self.sources.push((from.to_owned(), name, None));
         self.put(PathBuf::from(name), Entry { kind, mode });
-        for (path, entry) in scan(from, Access::ReadOnly).map_err(|e| e.of(|_| None))? {
+        let found = scan(from, Access::ReadOnly).map_err(|e| e.below(name).of(|_| None))?;
+        for (path, entry) in found {
             self.put(Path::new(name).join(path), entry);
         }
         Ok(())
@@ -354,7 +385,8 @@ impl Plan {
             let unfit = |e| Unfit::new(path, e).of(|_| by.as_deref());
             let dest = root.join(path);
             #[cfg(windows)]
-            let _pin = hgl_ai_kit::windows::Directory::open(dest.parent().unwrap(), false)?;
+            let _pin = hgl_ai_kit::windows::Directory::open(dest.parent().unwrap(), false)
+                .map_err(unfit)?;
             match &entry.kind {
                 Kind::Dir => {
                     fs::create_dir(&dest).map_err(unfit)?;
@@ -400,6 +432,16 @@ impl Unfit {
     fn new(path: &Path, cause: Error) -> Self {
         let path = path.to_owned();
         Self { path, cause }
+    }
+
+    /// The same in the workspace, where the tree is at `place`.
+    fn below(self, place: &str) -> Self {
+        let place = Path::new(place);
+        let path = match self.path.as_os_str().is_empty() {
+            true => place.to_owned(),
+            false => place.join(self.path),
+        };
+        Self { path, ..self }
     }
 
     /// The error, with the step that left the path, as `left` knows it. The path comes
@@ -788,11 +830,43 @@ mod tests {
             assert_eq!(by(name).as_deref(), Some("a"), "{name}");
         }
         assert_eq!(by("packed"), None);
-        // What the attempt puts in its place is its own.
+        // One that is closed to its owner stops no step either.
+        let shut = Path::new(&a.src).join("shut");
+        let a = run.attempt(0, "a", &[]);
+        assert_eq!(Path::new(&a.src).join("shut"), shut);
+        fs::create_dir(&shut).unwrap();
+        symlink("none", shut.join("link")).unwrap();
+        chmod(&shut, 0).unwrap();
+        run.states.settle("a", true);
+        let c = run.attempt(2, "c", &["a"]);
+        let shut = run.states.left_by(&c, Path::new("shut"));
+        assert_eq!(shut.as_deref(), Some("a"));
+        // This opens the directory, so that it can be removed.
+        run.states.settle("c", false);
+        // What the attempt puts in its place is its own, also with the same target.
         let away = Path::new(&b.src).join("data/away");
-        fs::remove_file(&away).unwrap();
-        symlink("../..", &away).unwrap();
+        fs::rename(&away, away.with_extension("old")).unwrap();
+        symlink(&outside, &away).unwrap();
         assert_eq!(by("away"), None);
+    }
+
+    #[test]
+    fn a_path_of_the_pack_is_named_with_its_place() {
+        for (place, own) in [("pack", "pack"), ("output", "out")] {
+            let run = Run::new();
+            let dir = run.dir.path().join(own);
+            fs::rename(&dir, run.dir.path().join("moved")).unwrap();
+            fs::write(&dir, "").unwrap();
+            let e = run.try_attempt(0, "a", &[], &Cancel::default());
+            let e = e.unwrap_err().to_string();
+            assert!(e.ends_with(&format!(": {place}")), "{e}");
+        }
+        let below = |path: &str| {
+            let e = Unfit::new(Path::new(path), ErrorKind::NotFound.into());
+            e.below("output").path
+        };
+        assert_eq!(below("a/b"), Path::new("output/a/b"));
+        assert_eq!(below("").as_os_str(), "output");
     }
 
     #[test]

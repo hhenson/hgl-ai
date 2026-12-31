@@ -996,7 +996,7 @@ struct Refused {
     /// What kind of reason it is, as the launcher marks its line.
     mark: &'static str,
     /// The path of the workspace that is the reason, and the cause.
-    unfit: Option<(String, String)>,
+    unfit: Option<(PathBuf, String)>,
 }
 #[derive(serde::Deserialize)]
 struct Outcome {
@@ -1099,7 +1099,10 @@ fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result
                     packed_exit = std::str::from_utf8(code).ok().and_then(|s| s.parse().ok());
                 } else if !long_line && let Some(path) = line.strip_prefix(packed::UNFIT.as_bytes())
                 {
-                    unfit = serde_json::from_slice(path).ok();
+                    use std::os::unix::ffi::OsStringExt;
+                    let pair = serde_json::from_slice::<(Vec<u8>, String)>(path).ok();
+                    unfit =
+                        pair.map(|(path, why)| (std::ffi::OsString::from_vec(path).into(), why));
                 } else if !long_line
                     && let Some((why, mark)) = [packed::REFUSED, packed::ABSENT, packed::BLOCKED]
                         .into_iter()
@@ -1322,8 +1325,11 @@ mod tests {
     fn a_refused_path_comes_with_its_cause() {
         let result = serde_json::json!({"cap":"result","status":125,"command_status":125,
             "memory_limit":false,"time_limit":false,"stopped":false});
-        let pair = ("a: b\n".to_owned(), "leads out".to_owned());
-        let line = serde_json::to_string(&pair).unwrap();
+        use std::os::unix::ffi::OsStrExt;
+        // No UTF-8, and as text the same as another name.
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"a: b\n\xff"));
+        let pair = (path.to_owned(), "leads out".to_owned());
+        let line = serde_json::json!([path.as_os_str().as_bytes(), pair.1]);
         let (unfit, refused) = (packed::UNFIT, packed::REFUSED);
         let evidence = format!("{unfit}{line}\n{refused}a: b: leads out\n{result}\n");
         let mut log = Vec::new();
