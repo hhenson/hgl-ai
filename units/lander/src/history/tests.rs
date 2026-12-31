@@ -2305,3 +2305,98 @@ async fn deferred_check_survives_read_failure_and_reports_a_rebuild_once() -> Re
     assert!(registry.lines().iter().any(|line| line.contains(HEAD)));
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn stale_single_delivery_cannot_erase_a_published_batch() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let mut active = load(&hub).await;
+    let first = event(&hub, "evt.forge.pr", 1).await;
+    active.take(&first, &page(BIG)).await?;
+    let second = event(&hub, "evt.forge.pr", 2).await;
+    let third = event(&hub, "evt.forge.pr", 3).await;
+    let batch = Figures {
+        evidence_batch: 2,
+        ..page(BIG)
+    };
+    let gate = hub.gate(&format!("put:{HEAD}"));
+    let read_between_writes = async {
+        gate.reached().await;
+        let stale = load(&hub).await;
+        gate.open();
+        stale
+    };
+    let (published, mut stale) = tokio::join!(active.take(&second, &batch), read_between_writes);
+    assert!(published?);
+    assert_eq!(active.through(), 3);
+    assert_eq!(stale.through(), 1);
+    let error = stale.take(&second, &page(BIG)).await.unwrap_err();
+    assert!(matches!(error.downcast_ref(), Some(HubError::Conflict { key, .. }) if key == HEAD));
+
+    // Load without repair or any replay from EVT.
+    let mut reopened = History::load(Arc::new(hub.connect("lander")), &batch).await?;
+    assert_eq!(reopened.head.facts, 3);
+    for pr in 1..=3 {
+        assert_eq!(seen(&mut reopened, pr).await.0, [pr]);
+    }
+    assert!(!reopened.take(&third, &batch).await?);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_batch_is_replayed_once_and_respects_a_new_page_limit() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let mut h = load(&hub).await;
+    let first = event(&hub, "evt.forge.pr", 1).await;
+    h.take(&first, &page(BIG)).await?;
+    let second = event(&hub, "evt.forge.pr", 2).await;
+    let third = event(&hub, "evt.forge.pr", 3).await;
+    let fourth = event(&hub, "evt.forge.pr", 4).await;
+    let mut figures = Figures {
+        evidence_batch: 3,
+        ..page(BIG)
+    };
+    hub.cut(HEAD, 0);
+    assert!(h.take(&second, &figures).await.is_err());
+    let mut h = load(&hub).await;
+    assert_eq!(h.through(), 1);
+    assert!(seen(&mut h, 3).await.0.is_empty());
+    // The interrupted page stays sealed. Only the second row goes on the new page.
+    figures.page_bytes = serde_json::to_vec(&page_of(h.made(), &[row(&second)]))?.len();
+    h.take(&second, &figures).await?;
+    assert_eq!(h.through(), 2);
+    assert_eq!(h.head.pages.len(), 2);
+    assert_eq!(h.page_size, figures.page_bytes);
+    figures.page_bytes = BIG;
+    h.take(&third, &figures).await?;
+    assert_eq!(h.through(), 4);
+    let mut h = load(&hub).await;
+    let before = hub.writes().len();
+    assert!(!h.take(&fourth, &figures).await?);
+    for pr in 1..=4 {
+        assert_eq!(seen(&mut h, pr).await.0, [pr]);
+    }
+    assert_eq!(h.head.facts, 4);
+    assert_eq!(hub.writes().len(), before);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn control_migration_preserves_an_append_on_the_same_index() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let mut active = load(&hub).await;
+    let mut head = active.head.clone();
+    head.archived = false;
+    active.save_head(head).await?;
+    let mut standby = History::saved(Arc::new(hub.connect("lander")), &page(BIG)).await?;
+    let first = event(&hub, "evt.forge.pr", 1).await;
+    let second = event(&hub, "evt.forge.pr", 2).await;
+    active.take(&second, &page(BIG)).await?;
+    standby.archive_controls().await?;
+    assert!(standby.head.archived);
+    assert_eq!(standby.missing(), [(1, 1)]);
+    standby.take(&first, &page(BIG)).await?;
+    let mut reopened = load(&hub).await;
+    assert_eq!(seen(&mut reopened, 2).await.0, [2]);
+    assert_eq!(seen(&mut reopened, 1).await.0, [1]);
+    Ok(())
+}
