@@ -105,8 +105,8 @@ was not in work.
 
 Such a build can be of a pull request that has no issue. Its task then has the
 number of the pull request. The forge states no `evt.forge.issue` for that number,
-so the close, merge or landing of the pull request makes that task `DONE`, and its
-opening again undoes that (hgl-ai#7432).
+so the task is `DONE` while the pull request is closed, merged or landed. Its opening
+again undoes that alone: a task that also ended otherwise stays `DONE` (hgl-ai#7432).
 
 A control seat's turn whose `can_write` is false, such as the controller's on an
 escalation, is not work on the task: the task keeps its state, `waits` and
@@ -326,11 +326,16 @@ the same way if it is from before those events.
 A result that a build of state refused is not in the index, so a later build that
 takes such results would not find it there. At the end of a full read by the writer,
 state asks EVT for the result of each build that still runs by the index, by its ID
-`result-<build>`. One that it takes now, from before the last entry, gets its entry
-at its own place, and the history is folded once more from memory (hgl-ai#7432).
-The saved picture of another fold then reaches past an entry that it does not have,
-so a way back reads everything once. EVT keeps 14 days: a result older than that is
-not found, and nor is one with another ID. A reading beside the writer does not look.
+`result-<build>` (hgl-ai#7432):
+- One that it takes now gets its entry at its own place. At the end of EVT it must be
+  one that state's consumer has acknowledged: any other is still to be delivered.
+- One that it refuses again ends the build all the same, with no entry.
+- With no result, a build whose last progress is more than 14 days old is over. EVT
+  keeps an event for 14 days, and no build runs that long without progress.
+
+The history is then folded once more from memory. After a new entry the saved picture
+of another fold does not fit the index, so a way back reads everything once. A reading
+beside the writer does not look.
 
 A full read of the index takes minutes. State does one when
 

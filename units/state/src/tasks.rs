@@ -292,6 +292,7 @@ impl OpenWait {
 struct Progress {
     row: Value,
     pr: Option<u64>,
+    at: String,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -327,7 +328,8 @@ pub(super) struct Work {
     landing: Option<String>,
     fixing: bool,
     done: bool,
-    // The task's number is a pull request's, and that is closed.
+    // The task's number is a pull request's, and that is closed. It is apart from
+    // `done`, whose causes a reopening of the pull request does not undo.
     pull_closed: bool,
     // The queue entry that the last label event allows, kept while the
     // issue is closed: a reopen with the same labels has no label event.
@@ -359,8 +361,14 @@ impl Work {
             }
         }
     }
+    fn is_done(&self) -> bool {
+        self.done || self.pull_closed
+    }
     fn finish(&mut self) {
         self.done = true;
+        self.settle();
+    }
+    fn settle(&mut self) {
         self.landing = None;
         self.waiting.clear();
         self.reviews.clear();
@@ -425,8 +433,10 @@ impl Work {
         let a = self.pending.entry(seq).or_default();
         if a.row.is_null() {
             a.row = json!({"seat":seat,"seq":seq});
-            a.ended =
-                evidence.ended || seq <= self.closed_through || self.row.get("closed_at").is_some();
+            a.ended = evidence.ended
+                || seq <= self.closed_through
+                || self.pull_closed
+                || self.row.get("closed_at").is_some();
             if !a.ended {
                 self.done = false;
                 if self.row.get("slot").is_none() {
@@ -596,6 +606,11 @@ impl Work {
             .iter()
             .filter(move |((unit, _), p)| unit == "builder" && p.pr == Some(number))
             .map(|((_, id), _)| id.as_str())
+    }
+    /// When the hub took the last progress of a build.
+    pub fn build_told(&self, id: &str) -> Option<&str> {
+        let progress = self.progress.get(&("builder".into(), id.into()))?;
+        Some(&progress.at)
     }
     fn block(&mut self, e: &Event, on: &str, detail: &str, fleet: &Fleet) {
         let place = e.msg.place.seq;
@@ -1183,7 +1198,7 @@ impl Work {
                         queue["bundle"] = json!(true);
                     }
                     match &self.claimable {
-                        Some(queue) if !self.done => {
+                        Some(queue) if !self.is_done() => {
                             if !self.row["queue"].is_object() {
                                 self.admit_from = e.msg.place.seq;
                             }
@@ -1402,6 +1417,7 @@ impl Work {
                 let p = Progress {
                     row: p,
                     pr: e.pr().map(|(_, n)| n),
+                    at: e.at.clone(),
                 };
                 self.progress
                     .insert((e.unit.into(), text(&b["work"]["id"]).into()), p);
@@ -1490,7 +1506,7 @@ impl Work {
         })
     }
     fn state(&self) -> (&str, &str, &str, bool) {
-        if self.done {
+        if self.is_done() {
             return ("DONE", "", "", false);
         }
         if self.landing.is_some() {
@@ -1598,7 +1614,7 @@ impl Work {
             wait["since"] = state["since"].clone();
             legacy = Some(wait);
         }
-        if !self.done {
+        if !self.is_done() {
             if let Some(since) = &self.landing {
                 open.push(OpenWait::new("landing", "", since).value());
             }
@@ -1640,9 +1656,7 @@ impl Work {
         }
         self.pull_closed = closed;
         if closed {
-            self.finish();
-        } else {
-            self.done = self.row.get("closed_at").is_some();
+            self.settle();
         }
         true
     }
@@ -1928,7 +1942,7 @@ impl Work {
         }
         self.first["parts"] = json!(self.part + 1);
         self.first["folded"] = e.folded.clone();
-        if self.done {
+        if self.is_done() {
             if self.first.get("done_at").is_none() {
                 self.first["done_at"] = json!(e.at);
             }

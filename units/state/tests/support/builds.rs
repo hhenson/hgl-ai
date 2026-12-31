@@ -274,12 +274,11 @@ async fn a_closed_pull_request_ends_the_task_of_its_own_number() {
             assert_eq!(names(&states), ["BUILDING", "DONE", "DONE"], "{case}");
             assert!(shown(&states[2][TASK]).is_empty(), "{case}");
 
-            // Progress can come after the end of the pull request.
-            let states = replay_steps(&[start.clone(), end.clone()]).await;
-            assert_eq!(names(&states), ["BUILDING", "QUEUED"], "{case}");
-            let events = [open.clone(), close, start.clone()];
-            let last = replay_steps(&events).await.pop().unwrap();
-            assert_eq!(last[TASK]["state"]["name"], "DONE", "{case}");
+            // The whole build can come after the end of the pull request.
+            let events = [open.clone(), close, start.clone(), end.clone()];
+            let states = replay_steps(&events).await;
+            assert_eq!(names(&states[2..]), ["DONE"; 2], "{case}");
+            assert!(shown(&states[3][TASK]).is_empty(), "{case}");
         }
         let events = [start.clone(), close(2448), open.clone(), end];
         let states = replay_steps(&events).await;
@@ -371,4 +370,124 @@ async fn a_full_read_leaves_a_result_that_is_still_to_come() {
     assert_eq!(get(&c, key).await["state"]["name"], "BUILDING");
     deliver(&p, &c, &bus, &last).await;
     assert_eq!(get(&c, key).await["state"]["name"], "QUEUED");
+}
+
+/// What else ended the task stays when its pull request opens again, and an assignment
+/// does not open a task whose pull request is closed.
+#[tokio::test]
+async fn a_pull_request_that_opens_again_undoes_only_its_own_closure() {
+    let mut open = close(2448);
+    open["body"] = json!({"kind":"pull-request-opened"});
+    let [start, _] = operators_builds().remove(0);
+    let of_task = |action: &str, seq: u64| {
+        let mut v = decision(action, seq);
+        v["env"]["about"] = json!({"repo":"hgl-ai","issue":2448});
+        v
+    };
+    let ended = of_task("closed", 88010);
+    let (shut, assign) = (close(2448), of_task("assign", 88020));
+
+    for events in [
+        [start.clone(), ended.clone(), shut.clone(), open.clone()],
+        [start.clone(), shut.clone(), ended, open.clone()],
+    ] {
+        let states = replay_steps(&events).await;
+        let want = ["BUILDING", "DONE", "DONE", "DONE"];
+        assert_eq!(names(&states), want);
+    }
+
+    let events = [start, shut, assign, open];
+    let states = replay_steps(&events).await;
+    assert_eq!(names(&states[1..3]), ["DONE"; 2]);
+    assert!(states[2][TASK].get("slot").is_none());
+    assert_eq!(states[3][TASK]["state"]["name"], "BUILDING");
+}
+
+/// The consumer of state gets all that EVT has, and acknowledges it.
+async fn acknowledge_all(bus: &MemoryHub, count: usize) {
+    use futures::StreamExt;
+    let hub = bus.connect("state");
+    let filters = ["evt.builder.>".to_owned()];
+    let mut given = hub.consume("state", &filters).await.unwrap();
+    for _ in 0..count {
+        given.next().await.unwrap().unwrap().ack().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_start_takes_a_refused_result_that_nothing_follows() {
+    for [start, mut end] in operators_builds() {
+        let case = end["env"]["kind"].clone();
+        let id = end["body"]["id"].as_str().unwrap();
+        end["env"]["id"] = json!(format!("result-{id}"));
+        let (bus, c) = context();
+        let give = |v: &Value| {
+            let kind = v["env"]["kind"].as_str().unwrap();
+            bus.inject(kind, serde_json::to_vec(v).unwrap())
+        };
+        let (first, last) = (give(&start), give(&end));
+        let key = "task.hgl-ai.2448";
+        deliver(&Projector::saving_as("older", 1), &c, &bus, &first).await;
+        acknowledge_all(&bus, 2).await;
+        assert_eq!(get(&c, key).await["state"]["name"], "BUILDING", "{case}");
+
+        for _ in 0..2 {
+            let service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+            let task = get(&c, key).await;
+            assert_eq!(task["state"]["name"], "QUEUED", "{case}");
+            assert_eq!(task["folded"]["place"], last.seq, "{case}");
+            service.stop().await.unwrap();
+        }
+    }
+}
+
+/// EVT keeps an event for 14 days, and no build runs that long without progress.
+#[tokio::test]
+async fn a_build_whose_result_has_left_evt_is_over() {
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let [start, _] = operators_builds().remove(0);
+    let give = |v: &Value| {
+        let kind = v["env"]["kind"].as_str().unwrap();
+        bus.inject(kind, serde_json::to_vec(v).unwrap())
+    };
+    let first = give(&start);
+    let key = "task.hgl-ai.2448";
+    deliver(&Projector::saving_as("older", 1), &c, &bus, &first).await;
+    for (days, fold, want) in [(14, "one", "BUILDING"), (1, "two", "QUEUED")] {
+        clock.advance(chrono::Duration::days(days));
+        let mut other = issue("issue-opened");
+        other["body"]["number"] = json!(2449);
+        other["env"]["id"] = json!(fold);
+        let place = give(&other);
+        let new = Projector::saving_as(fold, 1);
+        deliver(&new, &c, &bus, &place).await;
+        assert_eq!(get(&c, key).await["state"]["name"], want);
+    }
+    assert!(get(&c, key).await.get("progress").is_none());
+}
+
+/// State still refuses the result, but the build has ended.
+#[tokio::test]
+async fn a_result_that_is_refused_again_ends_its_build() {
+    let [start, mut end] = operators_builds().remove(0);
+    let id = end["body"]["id"].as_str().unwrap();
+    end["env"]["id"] = json!(format!("result-{id}"));
+    end["body"]["notify"] = Value::Null;
+    let (bus, c) = context();
+    let give = |v: &Value| {
+        let kind = v["env"]["kind"].as_str().unwrap();
+        bus.inject(kind, serde_json::to_vec(v).unwrap())
+    };
+    let first = give(&start);
+    give(&end);
+    let other = give(&issue("issue-opened"));
+    deliver(&Projector::saving_as("older", 1), &c, &bus, &first).await;
+    deliver(&Projector::default(), &c, &bus, &other).await;
+    let task = get(&c, "task.hgl-ai.2448").await;
+    assert_eq!(task["state"]["name"], "QUEUED");
+    assert!(task.get("progress").is_none());
 }

@@ -20,6 +20,7 @@ mod usual;
 
 use anyhow::{Context, Result, ensure};
 pub use beside::Round;
+use hgl_ai_kit::clock::parse_stamp;
 use hgl_ai_kit::{
     Changed, Check, Ctx, Delivery, Doc, Handled, Hub, HubError, Message, Override, Place, Service,
     Unit, WayOutcome, clock::utc_stamp, hub::EVENTS,
@@ -1528,6 +1529,7 @@ async fn replay(
     // discover again. Each such pass removes at least one event permanently
     // from this replay. No rows are published until the links agree.
     let mut looked = before.is_some() || picture.writer == 0;
+    let mut over = BTreeSet::new();
     loop {
         let mut heads = pipeline::Heads::default();
         let mut ids = BTreeSet::new();
@@ -1567,7 +1569,9 @@ async fn replay(
             }
             let last = history.last().map_or(0, |(_, msg, ..)| msg.place.seq);
             let mut added = false;
-            for (at, msg) in missed_results(hub, picture, last).await? {
+            let missed;
+            (missed, over) = missed_results(hub, picture, last).await?;
+            for (at, msg) in missed {
                 let seq = msg.place.seq;
                 if !decisions.contains_key(&msg.env.id)
                     && let Err(n) = history.binary_search_by_key(&seq, |(_, m, ..)| m.place.seq)
@@ -1577,7 +1581,7 @@ async fn replay(
                     added = true;
                 }
             }
-            if !added {
+            if !added && over.is_empty() {
                 break;
             }
             total = history.len();
@@ -1586,6 +1590,8 @@ async fn replay(
             writer: picture.writer,
             epoch: std::mem::take(&mut picture.epoch),
             retry_after: picture.retry_after,
+            // Their progress starts nothing.
+            ended_builds: over.clone(),
             whole: true,
             ..Default::default()
         };
@@ -1604,23 +1610,23 @@ async fn replay(
     Ok(())
 }
 
-// The results in EVT of builds that still run by the index. A build of state that
-// refused a result left it out of the index, so nothing there ends the build
-// (hgl-ai#7432). The builder names a result by its build. A later one than `last`
-// can still be delivered.
+// For builds that still run by the index: their results in EVT, and the builds that
+// are over with no result to take. A build of state that refused a result left it out
+// of the index, so nothing there ends the build (hgl-ai#7432). The builder names a
+// result by its build.
 async fn missed_results(
     hub: &dyn Hub,
     picture: &Picture,
     last: u64,
-) -> Result<Vec<(String, Message)>> {
-    let mut missed = Vec::new();
-    for (unit, id) in picture.running.keys() {
+) -> Result<(Vec<(String, Message)>, BTreeSet<String>)> {
+    let (mut missed, mut over) = (Vec::new(), BTreeSet::new());
+    let gone = hub.clock().now() - chrono::Duration::days(EVT_DAYS);
+    for ((unit, id), tasks) in &picture.running {
         if unit != "builder" || picture.ended_builds.contains(id) {
             continue;
         }
-        let msg = match hub.fetch(&format!("result-{id}")).await {
-            Ok(Some(msg)) => msg,
-            Ok(None) => continue,
+        let found = match result_of(hub, id, last).await {
+            Ok(found) => found,
             Err(e @ HubError::Unreachable { .. }) => return Err(e.into()),
             // The rows stay as they were, which is no reason not to start.
             Err(error) => {
@@ -1628,18 +1634,57 @@ async fn missed_results(
                 continue;
             }
         };
-        let at = utc_stamp(msg.accepted_at().unwrap_or(msg.env.time));
-        let event = Event::new(&msg, at.clone());
-        if event.unit == "builder"
-            && pipeline::is_result(event.kind)
-            && event.b["id"] == id.as_str()
-            && event.valid()
-            && msg.place.seq < last
-        {
-            missed.push((at, msg));
+        match found {
+            Found::ToCome => {}
+            Found::Passed(msg) => {
+                let at = utc_stamp(msg.accepted_at().unwrap_or(msg.env.time));
+                let event = Event::new(&msg, at.clone());
+                if event.b["id"] == id.as_str() && event.valid() {
+                    missed.push((at, *msg));
+                } else {
+                    // Refused again, but the build has ended all the same.
+                    over.insert(id.clone());
+                }
+            }
+            Found::Nothing => {
+                let mut told = tasks.iter().filter_map(|t| self::told(picture, t, id));
+                if let Some(first) = told.next()
+                    && told.fold(first, Ord::max) < gone
+                {
+                    over.insert(id.clone());
+                }
+            }
         }
     }
-    Ok(missed)
+    Ok((missed, over))
+}
+/// EVT keeps an event this long. No build runs on for that time without progress, so
+/// where the last progress is older and EVT has no result, the result has left it.
+const EVT_DAYS: i64 = 14;
+// When the task was last told of the progress of a build.
+fn told(picture: &Picture, task: &Task, id: &str) -> Option<hgl_ai_kit::Time> {
+    parse_stamp(picture.work.get(task)?.build_told(id)?)
+}
+enum Found {
+    Passed(Box<Message>),
+    // In EVT, and still to be delivered.
+    ToCome,
+    Nothing,
+}
+async fn result_of(hub: &dyn Hub, id: &str, last: u64) -> hgl_ai_kit::hub::Result<Found> {
+    let Some(msg) = hub.fetch(&format!("result-{id}")).await? else {
+        return Ok(Found::Nothing);
+    };
+    if !msg.env.kind.starts_with("evt.builder.") || !pipeline::is_result(&msg.env.kind) {
+        return Ok(Found::Nothing);
+    }
+    // At the end of EVT only the consumer tells a refused one from one to come.
+    let passed = msg.place.seq < last || hub.settled(hub.identity(), "state", &msg.place).await?;
+    Ok(if passed {
+        Found::Passed(Box::new(msg))
+    } else {
+        Found::ToCome
+    })
 }
 // False: the index has another entry at that place.
 async fn index_missed(hub: &dyn Hub, at: &str, msg: &Message) -> Result<bool> {
