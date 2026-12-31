@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use super::{
     Held, Preparer, on_github,
     prove::{BLOCKER, BUG, Closer, is_p1, remember_blockers},
+    publish::TAG,
     rehearse::SYNC,
     set_step,
 };
@@ -84,7 +85,8 @@ enum Recheck {
         known_bugs: Option<Vec<Bug>>,
         missing: Vec<String>,
     },
-    /// The tag is already on GitHub at the cut; the cutoff has been crossed.
+    /// The tag is already on GitHub at the cut, by this unit or by hand; the cutoff has been
+    /// crossed.
     Tagged,
     Reopen {
         step: &'static str,
@@ -521,7 +523,27 @@ impl Preparer {
             break checked;
         };
         match checked {
-            Recheck::Tagged => Ok(Decided::Done),
+            Recheck::Tagged => {
+                let at = utc_stamp(self.now());
+                let mut tag = json!({ "state": "done", "at": at });
+                if held.run.step(TAG).is_none() {
+                    // By hand. `approval` stays as it is, so a run that nobody let out has none.
+                    tag["found"] = json!(true);
+                    if withdraw_in_doc(&mut held.value, &at, "the tag is on GitHub already") {
+                        remove_step(&mut held.value, QUESTION);
+                    }
+                }
+                restore_reviews(held, &at);
+                if !held.run.done(RECHECK) {
+                    remove_step(&mut held.value, RECHECK);
+                }
+                held.value["state"] = json!("publishing");
+                set_step(&mut held.value, TAG, tag);
+                self.save(held).await?;
+                self.flush_withdraw(&held.run).await?;
+                tracing::info!(repo = %r.repo, version = ?held.run.version, "the tag is there");
+                Ok(Decided::Done)
+            }
             Recheck::Wrong(reason) => {
                 // Let `Preparer::failed` persist both the withdrawal and the stop in one write,
                 // then flush the withdrawal.
@@ -717,22 +739,18 @@ impl Preparer {
             .iter()
             .find(|tag| r.how.version_of(tag) == Some(version))
         {
-            if run.step("tag").is_some() {
-                let tagged = self
-                    .github
-                    .tagged(repo, tag_name)
-                    .await
-                    .context("the tag on GitHub cannot be read")?;
-                if tagged.commit == cut {
-                    return Ok(Recheck::Tagged);
-                }
-                return Ok(Recheck::Wrong(format!(
-                    "the tag {tag_name} on GitHub is at {}, not the cut {cut}",
-                    tagged.commit
-                )));
+            let tagged = self
+                .github
+                .tagged(repo, tag_name)
+                .await
+                .context("the tag on GitHub cannot be read")?;
+            if tagged.commit == cut {
+                return Ok(Recheck::Tagged);
             }
+            let at = &tagged.commit;
             return Ok(Recheck::Wrong(format!(
-                "the version {version} is no longer free"
+                "the version {version} is no longer free: the tag {tag_name} on GitHub is at {at}, \
+                 not at the cut {cut}"
             )));
         }
         let taken = seen

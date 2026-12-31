@@ -65,6 +65,7 @@ struct Table {
     stop_wait: Option<String>,
     watch_every: Option<String>,
     start_wait: Option<String>,
+    reruns: Option<u64>,
 }
 
 /// What is in force.
@@ -112,8 +113,11 @@ pub struct Figures {
     pub stop_wait: Duration,
     /// How often a workflow that is under way at GitHub is looked at.
     pub watch_every: Duration,
-    /// How long GitHub may take to show a workflow that was started, before it is started again.
+    /// How long GitHub may take to show a workflow that was started, before it is started again;
+    /// and one that a tag or a release page starts by itself, before the run stops.
     pub start_wait: Duration,
+    /// How often the failed jobs of a release's workflow run again by themselves.
+    pub reruns: u64,
 }
 
 impl Default for Figures {
@@ -141,6 +145,7 @@ impl Default for Figures {
             stop_wait: Duration::minutes(15),
             watch_every: Duration::minutes(1),
             start_wait: Duration::minutes(10),
+            reruns: 1,
         }
     }
 }
@@ -248,7 +253,10 @@ impl Kept for Figures {
             "status_by is not a list of forge logins"
         );
         let d = Self::default();
+        let reruns = table.reruns.unwrap_or(d.reruns);
+        ensure!(reruns <= 10, "reruns is not from 0 to 10");
         Ok(Self {
+            reruns,
             serves: table.serves,
             approval,
             gate: table.gate,
@@ -295,7 +303,7 @@ impl Kept for Figures {
              ask_wait {}s, retry_every {}s, retry_for {}s, look_every {}s, max_changes {}, \
              max_title {}, max_note_bytes {}, gate: {}; status_by {}, status_wait {}s, \
              landed_wait {}s, max_issues {}, keep_receipts {}s, max_findings {}, stop_wait {}s, \
-             watch_every {}s, start_wait {}s",
+             watch_every {}s, start_wait {}s, reruns {}",
             of(&|r| Some(self.approval(&r.repo).word().to_owned())),
             of(&|r| self.every_days(r).map(|d| d.to_string())),
             of(&|r| self.timeout(r).map(str::to_owned)),
@@ -320,6 +328,7 @@ impl Kept for Figures {
             self.stop_wait.num_seconds(),
             self.watch_every.num_seconds(),
             self.start_wait.num_seconds(),
+            self.reruns,
         )
     }
 }

@@ -5,7 +5,9 @@
 //! GitHub (hgl-ai#4353), the setting `approval`, the recheck and the question to the owner
 //! where one is needed (hgl-ai#4354), one alert for each stop (hgl-ai#4564), the operator's
 //! ways past one (hgl-ai#4783, hgl-ai#4985, hgl-ai#5029), and the intake of what the public opens on GitHub
-//! (hgl-ai#4359). It tags and publishes nothing yet.
+//! (hgl-ai#4359). Once a release may go out it tags the cut, makes the release page where the list
+//! has one, and waits for the workflows that publish (hgl-ai#4355). It does not check yet what
+//! came out.
 pub mod ask;
 pub mod command;
 pub mod cut;

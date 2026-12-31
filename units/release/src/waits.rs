@@ -98,6 +98,9 @@ pub struct Waits {
     /// The rehearsal on GitHub, once every check held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rehearsal: Option<Rehearsal>,
+    /// The workflows that the release waits for once its tag is there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaited: Vec<Awaited>,
     /// The question of this run that was asked of the owner, so a restart sends it under the
     /// same id and withdraws it once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,6 +159,33 @@ pub struct Flow {
     pub run: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+}
+
+/// One workflow on the tag of a release: its dry run there, or the one that publishes.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Awaited {
+    /// `rehearsal` or `workflow`.
+    pub step: String,
+    pub workflow: String,
+    /// Its limit counts from here.
+    pub since: String,
+    pub passed: bool,
+    /// When the unit last asked GitHub to start it or its failed jobs, written before it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
+    /// The run that counts, the last attempt of it that GitHub showed, and its page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+    #[serde(default)]
+    pub attempt: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// How often the unit had its failed jobs run again, since `again` if there was one.
+    #[serde(default)]
+    pub reruns: u64,
+    /// The attempt whose failed jobs it asked for last. A later one is their run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun_of: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]

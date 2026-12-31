@@ -903,9 +903,8 @@ async fn proof_replaced_review_revoked_or_version_taken_withdraws_the_question()
     let run = case.all_pass().await;
     assert_eq!(run["state"], "asked");
     let at = case.bench.now();
-    case.bench
-        .world
-        .publish("hgraph", "0.9.42", &case.first, at);
+    let old = run["since"]["commit"].as_str().unwrap();
+    case.bench.world.publish("hgraph", "0.9.42", old, at);
     let run = case.look().await;
     assert_eq!(run["stop"]["step"], "recheck");
     assert_eq!(run["stop"]["command"], "hgl-ai release withdraw hgraph");

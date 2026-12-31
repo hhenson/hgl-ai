@@ -2,7 +2,8 @@
 //! issue that asks for it (hgl-ai#4351; the design on hgl-ai#4341, section 3); then the
 //! proofs, the reviews and the blockers ([`prove`], hgl-ai#4352), and the rehearsal on GitHub
 //! ([`rehearse`], hgl-ai#4353). It publishes nothing. It writes the unit's documents, asks for
-//! builds, files issues for what is missing, and makes the branch of the rehearsal.
+//! builds, files issues for what is missing, and makes the branch of the rehearsal. Once the
+//! recheck let the run out ([`question`]), [`publish`] does the rest (hgl-ai#4355).
 //!
 //! Each step first reads what is there and does only what is missing, and the document is
 //! written by its revision. So a run that was stopped anywhere goes on from its document,
@@ -35,7 +36,7 @@ use crate::{
     reviews::{self, Unread},
     revoked::{Revoked, Rules},
     run::{self, Need, Run, State, StepState},
-    sources::{Forge, Github, Wrong, wrong},
+    sources::{Forge, Github, Publisher, Wrong, wrong},
     status::{self, Alert},
     stops::{self, Of, Stop, When},
     sync::Syncer,
@@ -45,6 +46,7 @@ use crate::{
 mod base;
 mod past;
 mod prove;
+mod publish;
 mod question;
 mod rehearse;
 mod renew;
@@ -53,6 +55,8 @@ pub use base::{Stands, Word};
 pub use past::{Act, Asked};
 pub use prove::waits_of;
 use prove::{Looked, STEPS};
+use publish::TAG;
+pub use publish::steps as on_tag;
 use question::{Decided, RECHECK, remove_step, withdraw_in_doc};
 pub use rehearse::steps as on_github;
 use rehearse::{Late, SYNC};
@@ -94,6 +98,8 @@ pub struct Preparer {
     figures: Arc<Live>,
     forge: Arc<dyn Forge>,
     github: Arc<dyn Github>,
+    /// `None`: a run that may go out waits before its tag.
+    publisher: Option<Arc<dyn Publisher>>,
     rules: Rules,
     /// The sync beside it, which brings what a run needs on GitHub.
     syncer: Option<Arc<Syncer>>,
@@ -129,6 +135,7 @@ impl Preparer {
             figures,
             forge,
             github,
+            publisher: None,
             rules,
             syncer: None,
             busy: tokio::sync::Mutex::default(),
@@ -145,6 +152,12 @@ impl Preparer {
     pub fn beside(self, syncer: Arc<Syncer>) -> Self {
         let syncer = Some(syncer);
         Self { syncer, ..self }
+    }
+
+    /// Tag and publish by this. Without it nothing here can.
+    pub fn publishing(self, publisher: Arc<dyn Publisher>) -> Self {
+        let publisher = Some(publisher);
+        Self { publisher, ..self }
     }
 
     fn now(&self) -> Time {
@@ -589,9 +602,6 @@ impl Preparer {
         if held.run.state.over() || held.run.stop.is_some() {
             return Ok(None);
         }
-        if held.run.state == State::Publishing && held.run.done("tag") {
-            return Ok(None);
-        }
         if !self.figures.taken() {
             return Ok(None);
         }
@@ -616,8 +626,8 @@ impl Preparer {
             if held.run.state.over() || held.run.stop.is_some() {
                 return Ok(None);
             }
-            if held.run.state == State::Publishing && held.run.done("tag") {
-                return Ok(None);
+            if held.run.state == State::Publishing && held.run.done(TAG) {
+                return Box::pin(self.publish(r, &mut held, figures)).await;
             }
             let (step, went) = if held.run.state == State::Preparing && !held.run.done("version") {
                 ("version", self.version(r, &mut held, figures).await)
@@ -688,7 +698,22 @@ impl Preparer {
             } else {
                 let mut step = RECHECK;
                 match self.decide(r, &mut held, &mut step).await {
-                    Ok(Decided::Done) => return Ok(None),
+                    Ok(Decided::Done) => {
+                        if held.run.state != State::Publishing || !self.figures.taken() {
+                            return Ok(None);
+                        }
+                        // It was there.
+                        if held.run.done(TAG) {
+                            continue;
+                        }
+                        let Some(publisher) = self.publisher.as_deref() else {
+                            return Ok(None);
+                        };
+                        match Box::pin(self.make_tag(r, &mut held, publisher)).await {
+                            Ok(()) => continue,
+                            Err(e) => (TAG, Err(e)),
+                        }
+                    }
                     Ok(Decided::Reopened) => {
                         if again {
                             return Ok(Some(self.now() + figures.retry_every));

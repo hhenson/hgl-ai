@@ -145,6 +145,8 @@ pub struct State<S> {
     pub ends_of: BTreeMap<&'static str, Option<&'static str>>,
     /// Those that were started: the file, the branch and its commit.
     pub started: Vec<(String, String, String)>,
+    /// Each run whose failed jobs were run again.
+    pub rerun: Vec<u64>,
     pub pages: BTreeMap<String, Value>,
     pub pulls: Vec<Pull>,
     pub issues: Vec<bool>,
@@ -243,6 +245,7 @@ impl<S: Store> GitHub<S> {
             tag_starts: vec!["hgl-ai-proof.yml"],
             ends_of: BTreeMap::new(),
             started: Vec::new(),
+            rerun: Vec::new(),
             pages: BTreeMap::new(),
             pulls: Vec::new(),
             issues: Vec::new(),
@@ -571,9 +574,19 @@ impl<S: Store> GitHub<S> {
             ("POST", ["actions", "workflows", file, "dispatches"]) => {
                 let branch = word("ref");
                 let mut state = self.state();
-                let at = state.store.refs()[&format!("refs/heads/{branch}")].clone();
+                let refs = state.store.refs();
+                let named = ["heads", "tags"].map(|of| format!("refs/{of}/{branch}"));
+                let at = named
+                    .iter()
+                    .find_map(|name| refs.get(name))
+                    .unwrap()
+                    .clone();
                 state.started.push(((*file).to_owned(), branch, at));
                 answer(204, Value::Null)
+            }
+            ("POST", ["actions", "runs", id, "rerun-failed-jobs"]) => {
+                self.state().rerun.push(id.parse().unwrap());
+                answer(201, json!({}))
             }
             ("GET", ["commits", _, "check-runs"]) => {
                 let runs = [json!({ "name": "proof", "conclusion": self.state().ends })];

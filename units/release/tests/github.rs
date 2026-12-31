@@ -18,7 +18,7 @@ use hgl_ai_release::{
     List,
     figures::Live,
     github::{Client, Put, Step, http::Reply, proof::prove},
-    sources::{Extra, Foreign, Forge, Github, Landing, Pin, Seen, Unanswered, Wrong},
+    sources::{Extra, Foreign, Forge, Github, Landing, Pin, Publisher, Seen, Unanswered, Wrong},
     sync::Syncer,
 };
 use serde_json::{Value, json};
@@ -644,6 +644,88 @@ async fn a_rehearsal_is_the_newest_run_of_its_workflow_on_its_branch() {
     let e = error(w.client.rehearse(REPO, name, branch).await).to_string();
     assert!(e.contains(&format!("several workflows `{name}`")), "{e}");
     assert_eq!(w.hub.state().started.len(), 5);
+}
+
+/// A release's own workflow goes by its file, its event, the tag and the commit. A branch can
+/// have the name of the tag, and GitHub shows a run by the name alone.
+#[tokio::test]
+async fn a_run_on_a_tag_is_not_one_of_a_branch_with_its_name() {
+    let w = World::new();
+    let (main, other) = (w.main(), w.beside());
+    let name = "Release bundles";
+    w.hub.state().workflows = vec![(name, FILE, "active")];
+    let row = |id: u64, from: &str, event: &str, tag: &str, at: &str| {
+        json!({
+            "id": id, "path": format!(".github/workflows/{FILE}{from}"), "event": event,
+            "head_branch": tag, "head_sha": at, "status": "completed", "conclusion": "success",
+            "html_url": format!("{WEB}/runs/{id}"), "run_attempt": 2,
+        })
+    };
+    let look = async || w.client.run_of(REPO, name, "push", "1.0", &main).await;
+    w.hub.state().run_rows = Some(vec![
+        row(2, "@refs/heads/1.0", "push", "1.0", &main),
+        row(3, "", "workflow_dispatch", "1.0", &main),
+        row(4, "", "push", "1.1", &main),
+        row(5, "", "push", "1.0", &other),
+    ]);
+    assert_eq!(look().await.unwrap(), None);
+    let its = row(1, "@refs/tags/1.0", "push", "1.0", &main);
+    w.hub.state().run_rows.as_mut().unwrap().push(its);
+    let run = look().await.unwrap().unwrap();
+    assert_eq!((run.id, run.attempt, run.over), (1, 2, Some(Ok(()))));
+
+    // While there is such a branch no run counts, and none is started.
+    w.set("refs/tags/1.0", &main);
+    w.set("refs/heads/1.0", &main);
+    let start = async || w.client.start_on_tag(REPO, name, "1.0").await;
+    for e in [error(look().await), error(start().await)] {
+        assert!(e.to_string().contains("take the branch away"), "{e}");
+        assert!(!is_wrong(&e) && !e.is::<Unanswered>(), "{e}");
+    }
+    assert!(w.hub.state().started.is_empty());
+}
+
+#[tokio::test]
+async fn a_release_tags_starts_and_runs_again_with_the_token_of_each_step() {
+    let w = World::new();
+    let (main, other) = (w.main(), w.beside());
+    let name = "Marketplace release";
+    w.hub.state().workflows = vec![(name, FILE, "active")];
+    assert_eq!(w.client.tag_at(REPO, "1.0").await.unwrap(), None);
+    for _ in 0..2 {
+        w.client.put_tag(REPO, "1.0", &main).await.unwrap();
+    }
+    assert_eq!(pushes(&w.calls()), 1);
+    let at = w.client.tag_at(REPO, "1.0").await.unwrap();
+    assert_eq!(at.as_ref(), Some(&main));
+    let e = error(w.client.put_tag(REPO, "1.0", &other).await);
+    assert!(is_wrong(&e), "{e}");
+
+    w.client.start_on_tag(REPO, name, "1.0").await.unwrap();
+    let started = (FILE.to_owned(), "1.0".to_owned(), main.clone());
+    assert_eq!(w.hub.state().started, [started]);
+    w.client.rerun_failed(REPO, 7).await.unwrap();
+    // Its answer can be lost, and the jobs run again all the same.
+    w.hub.state().lose = Some(0);
+    let e = error(w.client.rerun_failed(REPO, 8).await);
+    assert!(e.is::<Unanswered>(), "{e}");
+    assert_eq!(w.hub.state().rerun, [7, 8]);
+    w.hub.state().limits = Some("rerun-failed-jobs");
+    let e = error(w.client.rerun_failed(REPO, 9).await);
+    assert!(!e.is::<Unanswered>(), "{e}");
+
+    // A page that somebody made by hand counts with any title.
+    let has = async || w.client.has_page(REPO, "1.0", &main).await;
+    assert!(!has().await.unwrap());
+    let page = json!({
+        "id": 1, "tag_name": "1.0", "name": "By hand", "target_commitish": main, "draft": false,
+    });
+    w.hub.state().pages.insert("1.0".into(), page);
+    assert!(has().await.unwrap());
+    w.hub.state().pages.clear();
+    let made = w.client.make_page(REPO, "1.0", &main, "1.0", "Note");
+    made.await.unwrap();
+    assert_eq!(w.hub.state().pages["1.0"]["body"], "Note");
 }
 
 #[tokio::test]
