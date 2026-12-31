@@ -60,6 +60,49 @@ pub(super) fn located(host: &Host, app: &str) -> Result<bool> {
     Ok(location(&reader_settings(host, app)?).and_then(|v| v.as_str()) == root.to_str())
 }
 
+/// `[deploy]` for the operator's `deploy status`, `override` and `recover`: what the client
+/// reads of the staged service, with the operator's key. Nothing before deploy is staged.
+fn operator_deploy(
+    host: &Host,
+    settings: &Settings,
+    given: &BTreeMap<String, Program>,
+) -> Result<Option<toml::Table>> {
+    let mut staged = None;
+    for app in READERS {
+        if let Some(program) = given.get(app) {
+            staged = Some(program.settings.clone());
+        } else if settings.program.contains_key(app) {
+            let mut file = reader_settings(host, app)?;
+            let Some(toml::Value::Table(table)) = file.remove("deploy") else {
+                anyhow::bail!("the staged {app} has no settings");
+            };
+            staged = Some(table);
+        }
+        if staged.is_some() {
+            break;
+        }
+    }
+    let Some(staged) = staged else {
+        return Ok(None);
+    };
+    let text = |path: PathBuf| path.display().to_string();
+    let mut table = toml::Table::from_iter([
+        ("repo".to_owned(), setting(&staged, "repo")?.into()),
+        ("host".to_owned(), settings.host.clone().into()),
+        ("hub".to_owned(), settings.endpoint.clone().into()),
+        (
+            "credential".to_owned(),
+            text(host.credentials().join("operator.cred")).into(),
+        ),
+        (MANIFESTS.to_owned(), text(host.base.join(MANIFESTS)).into()),
+    ]);
+    // `recover` reads the service's own copies. By default they are beside the manifests.
+    if let Some(taken) = staged.get("taken") {
+        table.insert("taken".into(), taken.clone());
+    }
+    Ok(Some(table))
+}
+
 fn setting<'a>(table: &'a toml::Table, key: &str) -> Result<&'a str> {
     table
         .get(key)
@@ -152,6 +195,12 @@ pub(super) fn agent_units(settings: &toml::Table, target: &str) -> Result<Vec<St
         .get("units")
         .and_then(|v| v.as_table())
         .context("missing agent units")?;
+    for name in observed(agent)?.keys() {
+        ensure!(
+            !units.contains_key(name),
+            "agent.observed.{name} is in agent.units too"
+        );
+    }
     for unit in units.values() {
         let unit = unit.as_table().context("invalid agent unit")?;
         for key in ["helper", "stage", "binary"] {
@@ -164,6 +213,124 @@ pub(super) fn agent_units(settings: &toml::Table, target: &str) -> Result<Vec<St
         );
     }
     Ok(units.keys().cloned().collect())
+}
+
+/// The program of each unit that the agent only observes.
+fn observed(agent: &toml::Table) -> Result<BTreeMap<String, PathBuf>> {
+    let Some(units) = agent.get("observed") else {
+        return Ok(BTreeMap::new());
+    };
+    let units = units.as_table().context("invalid agent setting observed")?;
+    let program = |(name, unit): (&String, &toml::Value)| {
+        let binary = unit.get("binary").and_then(|v| v.as_str());
+        let binary = Path::new(binary.unwrap_or_default());
+        ensure!(
+            binary.is_absolute(),
+            "agent.observed.{name}.binary must be an absolute path"
+        );
+        Ok((name.clone(), binary.to_owned()))
+    };
+    units.iter().map(program).collect()
+}
+
+/// A deploy from before hgl-ai#7281 takes `observed` and says nothing of it, so its own offline
+/// health is asked about a unit that is not there: one that knows the setting names it.
+fn knows_observed(sys: &dyn System, deploy: &Path) -> Result<bool> {
+    const ABSENT: &str = "install-asks-for-this";
+    let ask = format!(
+        "[deploy]\nrepo = \"ask\"\nhost = \"ask\"\nhub = \"ask\"\ncredential = \"/dev/null\"\n\
+         [deploy.agent]\nplatform = \"{}\"\nlock = \"/dev/null\"\nreboot = \"/bin/sh\"\n\
+         [deploy.agent.units]\n[deploy.agent.observed.{ABSENT}]\nbinary = \"/dev/null/ask\"\n",
+        platform()
+    );
+    let cmd = Cmd::new(deploy.to_str().context("bad program path")?)
+        .args(["--json", "--host-file", "/dev/stdin", "deploy", "health"])
+        .secret(ask)
+        .bounded_output(1 << 20);
+    let out = sys
+        .run(&cmd)
+        .map_err(|e| anyhow::anyhow!("cannot ask {} for its health: {e}", deploy.display()))?;
+    Ok(out.stdout.contains(ABSENT))
+}
+
+/// The program from which deploy's agent runs once this stage is over. Of a pair the staged
+/// one is only what it had before its move.
+fn agent_program(host: &Host, app: &str, p: &Program) -> Result<PathBuf> {
+    if host.role == Role::Hub && crate::pair::in_use(&host.home, app) {
+        let service = crate::pair::label(&host.home, app);
+        let path = host.home.join(".config/systemd/user").join(&service);
+        let text = host.managed.read(&path)?.unwrap_or_default();
+        let line = text.lines().find_map(|l| l.strip_prefix("ExecStart="));
+        let program = line.and_then(|l| l.split(' ').next());
+        return Ok(program
+            .with_context(|| format!("{service} names no program"))?
+            .into());
+    }
+    if host.role != Role::Hub && mac::handed_over(host, crate::hub::DEPLOY)? {
+        let own = served(&p.settings).remove(crate::hub::DEPLOY);
+        return own.context("agent.units has no deploy");
+    }
+    ensure!(
+        digest(&image(&p.path, Some(host.limits().program_mib))?) == p.sha256,
+        "reviewed digest mismatch"
+    );
+    Ok(p.path.clone())
+}
+
+fn check_observed(host: &Host, app: &str, p: &Program) -> Result<()> {
+    let agent = p.settings.get("agent").and_then(|v| v.as_table());
+    let observed = observed(agent.context("missing agent settings")?)?;
+    if observed.is_empty() {
+        return Ok(());
+    }
+    for (name, binary) in &observed {
+        let there = fs::metadata(binary);
+        ensure!(
+            there.is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0),
+            "agent.observed.{name}: no program at {}",
+            binary.display()
+        );
+    }
+    let program = agent_program(host, app, p)?;
+    ensure!(
+        knows_observed(&host.system(), &program)?,
+        "{} does not know agent.observed, and would say nothing of it. Bring deploy to a version \
+         that does first",
+        program.display()
+    );
+    Ok(())
+}
+
+/// Each unit that these settings of the agent let it roll, with its program.
+fn served(settings: &toml::Table) -> BTreeMap<String, PathBuf> {
+    let units = settings.get("agent").and_then(|a| a.get("units"));
+    let units = units.and_then(|u| u.as_table()).into_iter().flatten();
+    let binary = |unit: &toml::Value| Some(unit.get("binary")?.as_str()?.into());
+    units
+        .map(|(name, unit)| (name.clone(), binary(unit).unwrap_or_default()))
+        .collect()
+}
+
+/// The units that the staged agent of this host rolls. It read them at its start.
+pub(super) fn rolled_here(host: &Host, settings: &Settings) -> Result<BTreeMap<String, PathBuf>> {
+    let app = match host.role {
+        Role::Hub => crate::hub::AGENT,
+        _ => crate::hub::DEPLOY,
+    };
+    if !settings.program.contains_key(app) {
+        return Ok(BTreeMap::new());
+    }
+    let file = reader_settings(host, app)?;
+    let deploy = file.get("deploy").and_then(|v| v.as_table());
+    Ok(deploy.map(served).unwrap_or_default())
+}
+
+/// How a unit that deploy rolls gets another program.
+pub(super) fn way_to_roll(unit: &str) -> String {
+    format!(
+        "For another program: hgl-ai deploy override roll {unit}@COMMIT --reason TEXT, or first \
+         take {unit} out of the units of deploy's agent and restart the agent"
+    )
 }
 
 // Input-only archive checks are also available before the role can read its files.
@@ -381,7 +548,12 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{toolchain}:{cargo
     }
 
     // Paths alone: the key stays where only the service login reads it.
-    pub(super) fn operator(&mut self, host: &Host, settings: &Settings) -> Result<()> {
+    pub(super) fn operator(
+        &mut self,
+        host: &Host,
+        settings: &Settings,
+        given: &BTreeMap<String, Program>,
+    ) -> Result<()> {
         let keys = host.credentials();
         let hub = hub_table(&settings.endpoint, &keys.join("operator.cred"));
         let mut file = toml::Table::new();
@@ -391,21 +563,31 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{toolchain}:{cargo
         for unit in ["rules", "state", "usage", "lander"] {
             file.insert(unit.into(), section(hub.clone()).into());
         }
-        // Upgrade only the exact pre-scheduler file through the usual pin journal.
+        // Only the offline tick also takes the scheduler lease.
+        let scheduler = crate::hub::SCHEDULER;
+        let own = hub_table(&settings.endpoint, &keys.join(format!("{scheduler}.cred")));
+        let before = file.clone();
+        file.insert(scheduler.into(), section(own).into());
+        // Upgrade only the files of earlier stages, through the usual pin journal: without the
+        // scheduler, or with deploy as it was then.
         let path = host.base.join(OPERATOR);
         let key = path
             .strip_prefix(&host.home)?
             .to_str()
             .context("bad operator path")?;
-        if let Some(pin) = settings.files.get(key)
-            && pin.sha == digest(toml::to_string(&file)?.as_bytes())
+        if settings.files.contains_key(key)
+            && let Some(text) = host.managed.read(&path)?
         {
-            self.1.files.insert(path.clone());
+            let mut old: toml::Table =
+                toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid {OPERATOR}"))?;
+            old.remove(crate::hub::DEPLOY);
+            if old == before || old == file {
+                self.1.files.insert(path.clone());
+            }
         }
-        // Only the offline tick also takes the scheduler lease.
-        let scheduler = crate::hub::SCHEDULER;
-        let own = hub_table(&settings.endpoint, &keys.join(format!("{scheduler}.cred")));
-        file.insert(scheduler.into(), section(own).into());
+        if let Some(deploy) = operator_deploy(host, settings, given)? {
+            file.insert(crate::hub::DEPLOY.into(), deploy.into());
+        }
         self.add(path, Input::Text(toml::to_string(&file)?))
     }
 
@@ -712,6 +894,7 @@ esac
                 if agent {
                     ensure!(!p.settings.contains_key("signer"), "agent cannot sign");
                     agent_units(&p.settings, platform())?;
+                    check_observed(host, app, p)?;
                 } else {
                     check_deploy(&p.settings)?;
                     setting(&p.settings, "signer")?;
@@ -899,6 +1082,11 @@ impl Ready {
         moved.any(|path| of.contains(&path) || path.starts_with(&unit))
     }
 
+    /// Whether this replaces the file at `path`.
+    pub(super) fn replaces(&self, host: &Host, path: &Path) -> bool {
+        self.moved.keys().any(|key| host.home.join(key) == path)
+    }
+
     /// The services of which this replaces the program or its launcher, and
     /// those of which it replaces the settings.
     pub(super) fn replaced(&self, host: &Host) -> [Vec<&'static str>; 2] {
@@ -1058,3 +1246,6 @@ pub(super) fn verify(
 }
 
 crate::integration_items!("src_client_launch.rs");
+
+#[cfg(test)]
+mod tests;

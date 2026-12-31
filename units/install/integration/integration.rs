@@ -1099,7 +1099,7 @@ cat "$root/$VERSION/tree/unit.toml"
             let mut args = vec![
                 "install",
                 "deploy-setup",
-                "--units",
+                "--places",
                 units.to_str().unwrap(),
             ];
             args.extend(more);
@@ -1123,7 +1123,7 @@ cat "$root/$VERSION/tree/unit.toml"
             symlink("x", wants.join(format!("hgl-v3-{app}-a.service"))).unwrap();
         }
         // What it needs besides is staged now.
-        let table = print(&[]);
+        let table = print(&["--units", "deploy"]);
         assert!(table.contains("agent.units.deploy]"), "{table}");
         ok(&run(&f.home, &["install", "stage"], &table));
         assert_eq!(print(&[]), table);
@@ -1131,6 +1131,70 @@ cat "$root/$VERSION/tree/unit.toml"
         let config = f.base.join("services/deploy-agent.toml");
         let deploy: toml::Table = hgl_ai_kit::settings::load_from(&config, "deploy").unwrap();
         assert!(deploy["agent"]["units"].get("deploy").is_some());
+        // The operator's file has what the client needs, with the operator's own key.
+        let operator = f.base.join("operator.toml");
+        let deploy: toml::Table = hgl_ai_kit::settings::load_from(&operator, "deploy").unwrap();
+        assert_eq!(deploy["repo"].as_str(), Some("example"));
+        let key = deploy["credential"].as_str().unwrap();
+        assert!(key.ends_with("/operator.cred"), "{key}");
+        assert!(!deploy.contains_key("signer"));
+    }
+
+    #[test]
+    fn an_observed_unit_needs_its_program_and_a_deploy_that_knows_it() {
+        let f = Fixture::new();
+        let a = Archive(&f);
+        let agent = profile(&f, "deploy-agent");
+        let watched = f.home.join("roles");
+        let observed = format!(
+            "[program.deploy-agent.settings.agent.observed.roles]\nbinary='{}'\n",
+            watched.display()
+        );
+        let e = a.stage(&(agent.clone() + &observed)).unwrap_err();
+        assert!(e.contains("agent.observed.roles: no program at"), "{e}");
+        let program = |path: &Path| {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        program(&f.home.join("entry"));
+        write(&watched, "#!/bin/sh\n");
+        program(&watched);
+        // One from before hgl-ai#7281 says nothing of the unit.
+        let e = a.stage(&(agent.clone() + &observed)).unwrap_err();
+        assert!(e.contains("does not know agent.observed"), "{e}");
+        assert!(!f.base.join("bin/deploy-agent").exists());
+
+        // This one names what it was given, as deploy's health does.
+        let knows = PLAYED.replace("set -eu\n", "case \"$*\" in *health) cat; exit 1 ;; esac\n");
+        let (old, new) = [PLAYED, &knows]
+            .map(|text| format!("{:x}", Sha256::digest(text)))
+            .into();
+        write(&f.home.join("entry"), &knows);
+        program(&f.home.join("entry"));
+        let known = agent.replace(&old, &new) + &observed;
+        a.stage(&known).unwrap();
+        a.stage(&known).unwrap();
+    }
+
+    #[test]
+    fn the_program_of_a_unit_that_deploy_rolls_is_not_exchanged_by_hand() {
+        let f = Fixture::new();
+        let a = Archive(&f);
+        let tree = |text: &str| {
+            let table = f.stage("tree", text) + "replace=true\n";
+            let manifest = f.home.join("manifest");
+            let text = fs::read_to_string(&manifest).unwrap() + "commands=['tree']\n";
+            write(&manifest, &text);
+            a.stage(&table)
+        };
+        tree("#!/bin/sh\nexit 1\n").unwrap();
+        // The agent has no unit yet.
+        tree("#!/bin/sh\nexit 2\n").unwrap();
+        a.stage(&profile(&f, "deploy-agent")).unwrap();
+        let e = tree("#!/bin/sh\nexit 3\n").unwrap_err();
+        assert!(e.contains("deploy override roll tree@"), "{e}");
+        assert!(e.contains("take tree out of the units"), "{e}");
+        // The same program is no exchange.
+        tree("#!/bin/sh\nexit 2\n").unwrap();
     }
 
     #[test]

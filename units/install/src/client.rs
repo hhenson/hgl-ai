@@ -386,6 +386,28 @@ impl Settings {
         self.files.contains_key(key).then_some(path)
     }
 
+    /// The program of `name` that stage put here and that runs outside a pair: that of its
+    /// service, else that of its command, behind any launcher.
+    fn program_of(&self, host: &Host, name: &str) -> Option<PathBuf> {
+        let commands = host.commands();
+        let unit = commands.join("units").join(name).join("bin");
+        let front = if name == "cli" { "hgl-ai" } else { name };
+        let mut places = vec![
+            host.base.join("services/bin").join(name),
+            unit.join(name),
+            unit.join(format!("hgl-ai-{name}")),
+            commands.join("bin").join(front),
+            host.base.join("bin").join(name),
+        ];
+        if name == "cli" {
+            places.rotate_left(3);
+        }
+        places.into_iter().find(|path| {
+            let key = path.strip_prefix(&host.home).ok().and_then(Path::to_str);
+            key.is_some_and(|key| self.files.contains_key(key))
+        })
+    }
+
     pub fn skill_paths(&self, home: &Path) -> Vec<String> {
         self.files
             .keys()
@@ -1262,6 +1284,7 @@ impl Host {
         };
         let open = launch::settle(self, &mut settings)?;
         let prior = (self.tables.clone(), settings.clone());
+        let rolled = launch::rolled_here(self, &settings)?;
         if self.role == Role::Hub {
             ensure!(
                 self.tables
@@ -1356,7 +1379,7 @@ impl Host {
         bundle.manifests(self, &s.manifests)?;
         bundle.reconcile(self, &settings)?;
         if self.role == Role::Hub {
-            bundle.operator(self, &settings)?;
+            bundle.operator(self, &settings, &s.program)?;
         }
         let mut alone = vec![];
         for (role, input) in &s.program {
@@ -1606,13 +1629,15 @@ impl Host {
         for app in &programs {
             ensure!(
                 matches!(self.role, Role::Hub | Role::Single) || !mac::handed_over(self, app)?,
-                "{app} runs from its protected directory, and deploy rolls its program. Leave it out of this stage. For other settings alone name the program that is staged: {}",
-                self.base.join("services/bin").join(app).display()
+                "{app} runs from its protected directory, and deploy rolls its program. Leave it out of this stage. For other settings alone name the program that is staged: {}. {}",
+                self.base.join("services/bin").join(app).display(),
+                launch::way_to_roll(crate::pair::unit_of(app))
             );
             ensure!(
                 self.role != Role::Hub || !crate::pair::in_use(&self.home, app),
-                "{app} runs as a pair, and deploy rolls its program. Leave it out of this stage. For other settings alone name the program that is staged: {}",
-                self.base.join("services/bin").join(app).display()
+                "{app} runs as a pair, and deploy rolls its program. Leave it out of this stage. For other settings alone name the program that is staged: {}. {}",
+                self.base.join("services/bin").join(app).display(),
+                launch::way_to_roll(crate::pair::unit_of(app))
             );
             let how = match self.role {
                 Role::Hub => format!("systemctl --user stop hgl-v3-{app}.service"),
@@ -1624,6 +1649,17 @@ impl Host {
             ensure!(
                 stopped(self, app),
                 "{app} is not seen stopped. Before its program is replaced: {how}"
+            );
+        }
+        // Also a command, or a service that runs outside its pair. The helper would find another
+        // program than its journal has: the unit is `broken` then, and holds every roll.
+        for (unit, binary) in &rolled {
+            ensure!(
+                !programs.iter().any(|app| crate::pair::unit_of(app) == unit)
+                    && !ready.replaces_command(self, unit)
+                    && !ready.replaces(self, binary),
+                "deploy's agent rolls {unit} on this host. Leave its program out of this stage. {}",
+                launch::way_to_roll(unit)
             );
         }
         // One that is pending has asked the old adaptor what it can do.
