@@ -108,7 +108,8 @@ pub const RECORD_ANSWER: Wait = Wait {
     least: 5,
     most: 600,
 };
-/// For `hgl-ai help`, which reads the install alone. Without it the prompt names less.
+/// For `hgl-ai help` to list the groups, and for each unit of them to be started. Without it
+/// the prompt names less.
 pub const HELP_ANSWER: Wait = Wait {
     name: "help_answer",
     default: 10,

@@ -1,16 +1,17 @@
 //! The command groups of the installed `hgl-ai` that a prompt may name (hgl-ai#7236).
-//! `hgl-ai help --json` gives them, once for each turn. It lists what is registered, so the
-//! role looks for each unit's program too.
+//! `hgl-ai help --json` gives them, once for each turn. It lists what is registered, so
+//! that same `hgl-ai` is then asked to start the program of each group.
 use crate::{
-    Env, health,
+    Env,
     job::Job,
     launch,
     redact::{redact, single_line},
     soft_limit::Control,
 };
 use anyhow::{Context as _, Result, bail};
+use futures::future::join_all;
 use serde_json::Value;
-use std::ffi::OsStr;
+use std::process::Output;
 
 /// The groups of other units whose commands the prompts name, and which an install can lack.
 pub const NAMED: [&str; 3] = ["build", "test", "issues"];
@@ -30,6 +31,15 @@ pub fn listed(ok: bool, stdout: &[u8]) -> Result<Value> {
     Ok(help)
 }
 
+/// Whether the unit of a group was started for `hgl-ai GROUP --help --json`. Any answer of the
+/// unit will do: not each of them knows `--help`. Without its program `hgl-ai` itself answers.
+pub fn started(asked: &Result<Output>) -> bool {
+    asked.as_ref().is_ok_and(|out| {
+        let said: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        out.status.success() || said["error"] != "no program"
+    })
+}
+
 /// What the installed `hgl-ai` lacks of [`NAMED`]. The default lacks nothing.
 #[derive(Default)]
 pub struct Groups {
@@ -40,29 +50,37 @@ pub struct Groups {
 
 impl Groups {
     /// A group that two units claim is in `conflicts`, and none of its commands answers.
-    /// Nor does one of a unit without its program, which `runs` tells by the unit's name.
-    pub fn of(help: Result<Value, String>, runs: impl Fn(&str) -> bool) -> Self {
+    pub fn of(help: Result<Value, String>) -> Self {
         let help = help.and_then(|v| match v["groups"].as_array() {
             Some(rows) => Ok(rows.clone()),
             None => Err("it has no groups".to_owned()),
         });
         match help {
-            Ok(rows) => {
-                let answers = |name: &str| {
-                    let row = rows.iter().find(|row| row["group"] == name);
-                    row.and_then(|row| row["unit"].as_str()).is_some_and(&runs)
-                };
-                let named = NAMED.into_iter();
-                Self {
-                    missing: named.filter(|name| !answers(name)).collect(),
-                    unread: None,
-                }
-            }
+            Ok(rows) => Self {
+                missing: NAMED
+                    .into_iter()
+                    .filter(|name| rows.iter().all(|row| row["group"] != *name))
+                    .collect(),
+                unread: None,
+            },
             Err(why) => Self {
                 missing: NAMED.to_vec(),
                 unread: Some(single_line(&redact(&why), 300)),
             },
         }
+    }
+
+    /// Drop each group that is listed and that `starts` finds without a program. It asks for
+    /// them at once, and for none that is missing already.
+    async fn check<F: Future<Output = bool>>(mut self, starts: impl Fn(&'static str) -> F) -> Self {
+        let listed: Vec<_> = NAMED.into_iter().filter(|group| self.has(group)).collect();
+        let started = join_all(listed.iter().map(|group| starts(group))).await;
+        let dropped = listed
+            .into_iter()
+            .zip(started)
+            .filter(|(_, started)| !started);
+        self.missing.extend(dropped.map(|(group, _)| group));
+        self
     }
 
     pub fn has(&self, group: &str) -> bool {
@@ -110,10 +128,13 @@ pub async fn read(env: &Env, j: &Job, control: &mut Control<'_>) {
         return;
     }
     let stop = control.stop.clone();
-    let help = control.step(launch::help(env, &stop)).await;
-    let root = health::root_on_path(env.get(OsStr::new("PATH")).map(|path| path.as_os_str()));
-    let runs = |unit: &str| root.as_deref().is_some_and(|root| health::runs(root, unit));
-    let groups = Groups::of(help.map_err(|e| e.to_string()), runs);
+    let probe = async {
+        let help = launch::help(env, &stop).await;
+        let groups = Groups::of(help.map_err(|e| e.to_string()));
+        let starts = async |group| started(&launch::group(env, group, &stop).await);
+        groups.check(starts).await
+    };
+    let groups = control.step(probe).await;
     let missing = groups.told(&NAMED);
     if !missing.is_empty() {
         tracing::warn!("{}", missing.trim_end());
@@ -125,7 +146,14 @@ pub async fn read(env: &Env, j: &Job, control: &mut Control<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        child::{self, Stop},
+        limits::HELP_ANSWER,
+    };
     use serde_json::json;
+    use std::{
+        cell::RefCell, os::unix::process::ExitStatusExt as _, process::ExitStatus, time::Duration,
+    };
 
     #[test]
     fn a_failed_or_strange_answer_lists_nothing_and_says_why() {
@@ -133,7 +161,7 @@ mod tests {
             (Err("no such\nprogram".to_owned()), "no such"),
             (Ok(json!({"error":"x"})), "it has no groups"),
         ] {
-            let groups = Groups::of(help, |_| true);
+            let groups = Groups::of(help);
             assert!(NAMED.iter().all(|group| !groups.has(group)));
             let told = groups.told(&NAMED);
             assert!(
@@ -146,14 +174,11 @@ mod tests {
 
     #[test]
     fn a_group_in_conflict_is_missing_and_a_like_name_is_another() {
-        let groups = Groups::of(
-            Ok(json!({
-                "groups":[{"group":"build","unit":"builder"},{"group":"issue","unit":"roles"},
-                    {"group":"issues","unit":"forge"}],
-                "conflicts":[{"group":"test","units":["a","b"]}]
-            })),
-            |_| true,
-        );
+        let groups = Groups::of(Ok(json!({
+            "groups":[{"group":"build","unit":"builder"},{"group":"issue","unit":"roles"},
+                {"group":"issues","unit":"forge"}],
+            "conflicts":[{"group":"test","units":["a","b"]}]
+        })));
         assert!(groups.has("build") && groups.has("issues") && !groups.has("test"));
         let text = "- `hgl-ai test log RUN`\n- `hgl-ai issue new`\n- `hgl-ai build log ID`\n";
         let kept = "- `hgl-ai issue new`\n- `hgl-ai build log ID`\n";
@@ -161,12 +186,69 @@ mod tests {
         assert_eq!(groups.told(&["issues", "build"]), "");
     }
 
+    fn out(code: i32, stdout: &str) -> Result<Output> {
+        Ok(Output {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: stdout.into(),
+            stderr: Vec::new(),
+        })
+    }
+
     #[test]
-    fn a_registered_unit_without_its_program_is_missing() {
-        let rows = json!([{"group":"build","unit":"builder"},{"group":"test","unit":"tester"},
-            {"group":"issues","unit":"forge"}]);
-        let groups = Groups::of(Ok(json!({"groups":rows})), |unit| unit != "tester");
-        assert!(groups.has("build") && groups.has("issues") && !groups.has("test"));
+    fn a_unit_that_refuses_the_question_was_started_all_the_same() {
+        assert!(started(&out(0, r#"{"help":"x"}"#)));
+        assert!(started(&out(2, "")));
+        assert!(started(&out(1, r#"{"error":"unknown build command"}"#)));
+        assert!(!started(&out(
+            1,
+            r#"{"error":"no program","group":"build"}"#
+        )));
+        assert!(!started(&Err(anyhow::anyhow!("no answer within 10s"))));
+    }
+
+    #[tokio::test]
+    async fn only_a_listed_group_is_asked_for_its_program() {
+        let rows = json!({"groups":[{"group":"build"},{"group":"test"}]});
+        let asked = RefCell::new(vec![]);
+        let starts = async |group| {
+            asked.borrow_mut().push(group);
+            group != "test"
+        };
+        let groups = Groups::of(Ok(rows)).check(starts).await;
+        assert_eq!(*asked.borrow(), ["build", "test"]);
+        assert!(groups.has("build") && !groups.has("test") && !groups.has("issues"));
+
+        // Where the list failed, nothing more of the install is touched.
+        asked.borrow_mut().clear();
+        let groups = Groups::of(Err("no answer".into())).check(starts).await;
+        assert!(asked.borrow().is_empty() && !groups.has("build"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_list_that_never_comes_ends_by_its_setting_and_the_prompt_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::from([
+            (
+                "HGL_AI_HOST_FILE".into(),
+                dir.path().join("host.toml").into(),
+            ),
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+        ]);
+        std::fs::write(
+            dir.path().join("host.toml"),
+            "[roles]\nhelp_answer = \"20s\"\n",
+        )
+        .unwrap();
+        let stop = Stop::new(&env);
+        let ends = child::over(&stop, Some(&HELP_ANSWER));
+        tokio::pin!(ends);
+        assert!(futures::poll!(&mut ends).is_pending());
+        tokio::time::advance(Duration::from_secs(19)).await;
+        assert!(futures::poll!(&mut ends).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let told = Groups::of(Err(ends.await)).told(&NAMED);
+        let why = "could not be read (no answer within 20s: [roles] help_answer is 20s)";
+        assert!(told.contains(why), "{told}");
     }
 
     #[test]
@@ -177,7 +259,7 @@ mod tests {
         assert_eq!(taken, conflict);
         let failed = json!({"groups":[],"message":"cannot read installed units:\nbad unit.toml"});
         let why = listed(false, failed.to_string().as_bytes()).unwrap_err();
-        let told = Groups::of(Err(why.to_string()), |_| true).told(&NAMED);
+        let told = Groups::of(Err(why.to_string())).told(&NAMED);
         assert!(
             told.contains("could not be read") && told.contains("bad unit.toml"),
             "{told}"

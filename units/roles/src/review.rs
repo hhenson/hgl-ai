@@ -1228,14 +1228,12 @@ mod tests {
     fn a_reviewer_is_told_what_is_checked_and_what_is_missing() {
         let told = |groups: Value| {
             let job = Job::parse(&request()).unwrap();
-            let _ = job
-                .groups
-                .set(crate::groups::Groups::of(Ok(groups), |_| true));
+            let _ = job.groups.set(crate::groups::Groups::of(Ok(groups)));
             let review = job.review.as_ref().unwrap();
             prompt::review(&job, review, &scope(), None, &Limits::default(), true)
         };
-        let has = told(json!({"groups":[{"group":"issues","unit":"forge"}]}));
-        let lacks = told(json!({"groups":[{"group":"build","unit":"builder"}]}));
+        let has = told(json!({"groups":[{"group":"issues"}]}));
+        let lacks = told(json!({"groups":[{"group":"build"}]}));
         for prompt in [&has, &lacks] {
             for part in [
                 "Git cannot be used in this turn. The role has checked the head, main and the range",

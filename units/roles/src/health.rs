@@ -492,13 +492,8 @@ fn inspect_install_root(root: &Path) -> std::result::Result<Vec<&'static str>, S
 }
 
 /// Whether the program of `unit` is there to be started.
-pub(crate) fn runs(root: &Path, unit: &str) -> bool {
+fn runs(root: &Path, unit: &str) -> bool {
     is_executable_file(&unit_binary(root, unit))
-}
-
-/// The install root of the `hgl-ai` on `path_var`, which is the one that a turn runs.
-pub(crate) fn root_on_path(path_var: Option<&OsStr>) -> Option<PathBuf> {
-    install_root(&find_on_path("hgl-ai", path_var)?)
 }
 
 fn install_root(cli: &Path) -> Option<PathBuf> {

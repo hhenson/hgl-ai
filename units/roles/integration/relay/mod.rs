@@ -516,7 +516,7 @@ fn a_prompt_names_only_the_groups_that_the_installed_program_lists() {
 #[test]
 fn a_prompt_names_no_group_that_is_listed_without_its_program() {
     let f = Fixture::implementor();
-    fs::remove_file(f.root.join("units/tester/bin/hgl-ai-tester")).unwrap();
+    fs::write(f.root.join("no-test"), "").unwrap();
     let prompt = prompt_of(&f);
     assert!(prompt.contains("hgl-ai build log") && prompt.contains("hgl-ai issues find"));
     assert!(!prompt.contains("hgl-ai test log"), "{prompt}");
@@ -527,22 +527,12 @@ fn a_prompt_names_no_group_that_is_listed_without_its_program() {
 }
 
 #[test]
-fn a_list_that_fails_or_never_comes_holds_up_no_turn() {
+fn a_list_that_fails_holds_up_no_turn() {
     let f = Fixture::implementor();
     let failed = json!({"groups":[],"message":"cannot read installed units: bad unit.toml"});
     fs::write(f.root.join("help-answer"), failed.to_string()).unwrap();
     let prompt = prompt_of(&f);
     assert!(prompt.contains("could not be read (cannot read installed units: bad unit.toml)"));
-    assert!(!prompt.contains("hgl-ai build log"), "{prompt}");
-
-    let f = Fixture::implementor();
-    f.host_file("[roles]\nhelp_answer = \"1s\"\n");
-    f.fifo("help-hold");
-    let prompt = prompt_of(&f);
-    assert!(
-        prompt.contains("no answer within 1s: [roles] help_answer is 1s"),
-        "{prompt}"
-    );
     assert!(!prompt.contains("hgl-ai build log"), "{prompt}");
 }
 

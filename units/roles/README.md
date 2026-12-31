@@ -109,7 +109,7 @@ the host, or cannot be read, the host file's holds. `roles health` shows the hos
 | `record_bytes` | `24576` | 1024 to 1048576 | the bytes that `hgl-ai record` prints at most of a file |
 | `skill_bytes` | `4096` | 0 to 65536 | bytes for the skill index including its heading, zero disables it |
 | `record_answer` | `60s` | 5 s to 10 min | for the forge to give `hgl-ai record` its file |
-| `help_answer` | `10s` | 1 s to 60 s | for `hgl-ai help` to list the installed groups; without it the prompt takes `build`, `test` and `issues` as missing |
+| `help_answer` | `10s` | 1 s to 60 s | for `hgl-ai help` to list the installed groups, and for each unit of `build`, `test` and `issues` to be started; a group without an answer counts as missing |
 | `ask_words` | `150` | 10 to 2000 | the words that a question to the owner (`hgl-ai ask`) has at most |
 | `merge_lost_lines` | `20` | 0 to 9223372036854775807 | unexpected main lines a merge can remove from one file at Ready |
 
@@ -619,8 +619,9 @@ The run has the turn in `HGL_AI_TURN_ID` and the repository in
 The prompts of an implementor and a test writer name this where the run has a relay, and a
 debugger's always. They name `hgl-ai issues find`, `hgl-ai issues show`, `hgl-ai build log`
 and `hgl-ai test log` on the same terms, each only where its group is installed: `hgl-ai help
---json`, asked once for each turn, lists it, and its unit's program can be started. One line
-says what is missing, in the prompt of every role (#7236). A reviewer names
+--json`, asked once for each turn, lists it, and `hgl-ai GROUP --help` starts its unit's
+program. Every prompt keeps to that, and where it would name a command of a group that is
+missing, one line says so instead (#7236). A reviewer names
 follow-ups in the receipt. Of these its prompt has only `hgl-ai issues show`, to read
 an issue that a line names (#5160). It needs a bridge that sends `req.forge.find` as
 version 2 for every role (#5149).

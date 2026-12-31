@@ -123,12 +123,8 @@ mod tests {
         for lacks in NAMED {
             let j = Job::parse(&escalated(WITH_PR)).unwrap();
             let rows = NAMED.iter().filter(|group| **group != lacks);
-            let rows: Vec<_> = rows
-                .map(|group| json!({"group":group,"unit":group}))
-                .collect();
-            let _ = j
-                .groups
-                .set(Groups::of(Ok(json!({"groups":rows})), |_| true));
+            let rows: Vec<_> = rows.map(|group| json!({"group":group})).collect();
+            let _ = j.groups.set(Groups::of(Ok(json!({"groups":rows}))));
             let s = prompt::escalate(&j, &Limits::default(), true);
             for group in NAMED {
                 let named = s.contains(&format!("`hgl-ai {group} "));
