@@ -172,6 +172,9 @@ pub struct Envelope {
     /// Set only by the hub on delivery from the unit's private pass subject.
     #[serde(skip)]
     pub(crate) passed: bool,
+    /// Original REQ sequence carried privately on a pass.
+    #[serde(skip)]
+    pub(crate) origin: Option<u64>,
     /// Of a request that is passed: how often its choice of host was changed. Each choice
     /// has a copy of its own at the hub, which stores one pass once. Never sent.
     #[serde(skip)]
@@ -563,11 +566,34 @@ pub struct ReplyTarget {
     pub(crate) id: String,
     pub(crate) subject: String,
     pub(crate) binding: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) origin: Option<u64>,
     pub(crate) place: Place,
     pub(crate) about: Option<About>,
 }
 
+#[derive(Clone, Copy)]
+enum ReplyWrite {
+    Replace,
+    IfEmpty,
+    Once,
+}
+
+impl ReplyWrite {
+    fn for_body(self, body: &Value) -> Self {
+        if crate::way::is_late(body) {
+            Self::IfEmpty
+        } else {
+            self
+        }
+    }
+}
+
 impl ReplyTarget {
+    fn request_seq(&self) -> u64 {
+        self.origin.unwrap_or(self.place.seq)
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -643,6 +669,7 @@ impl Message {
             id: self.env.id.clone(),
             subject,
             binding: binding(self),
+            origin: self.env.origin,
             place: self.place.clone(),
             about: self.env.about.clone().map(|mut about| {
                 about.extra.clear();
@@ -725,6 +752,7 @@ impl Message {
         let mut m = self.clone();
         m.env.host = Some(host.to_owned());
         m.env.passed = true;
+        m.env.origin = Some(self.place.seq);
         Ok(m)
     }
 
@@ -856,6 +884,7 @@ impl Draft {
             role: self.role,
             host: self.host,
             passed: false,
+            origin: None,
             moves: 0,
             until: None,
             reply: None,
@@ -1185,6 +1214,15 @@ pub trait Hub: Send + Sync {
     /// is `contracts/common/reply.v1`. It replaces the reply that the subject holds.
     /// The kit's own late refusal uses the same condition as [`Self::answer_if_empty`].
     async fn answer(&self, request: &Message, body: Value) -> Result<()>;
+
+    /// Keep the first reply to this request record. A later record under
+    /// the same id can supersede it. Redelivery cannot undo that later reply.
+    /// As with [`Self::answer`], a refusal as late replaces nothing.
+    async fn answer_once(&self, _request: &Message, _body: Value) -> Result<()> {
+        Err(HubError::Invalid(
+            "per-record replies are unsupported".into(),
+        ))
+    }
 
     /// Answer only if the subject still holds no reply when the hub applies the write.
     /// If a reply is already there, leave it in place and return success.
@@ -1589,6 +1627,7 @@ mod tests {
         let wire = Message::decode(&passed.encode(), passed.place.clone()).unwrap();
         assert_eq!(saved.binding, binding(&original));
         assert_eq!(saved.place, passed.place);
+        assert_eq!(saved.request_seq(), original.place.seq);
         assert_ne!(saved.binding, binding(&wire));
     }
 

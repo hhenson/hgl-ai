@@ -37,6 +37,8 @@ pub trait Fixture: Send + Sync {
     async fn remove(&self, place: &Place);
     /// Delete `stream` with all that it holds, and make it again as it was made.
     async fn remake(&self, stream: &str);
+    /// Forget REQ duplicate ids, keeping its sequence and the REPLY stream.
+    async fn expire_requests(&self);
     /// How long an id is admitted once in `stream`.
     async fn window(&self, stream: &str) -> Duration;
     /// Check the first delivery against the hub before advancing the clock.
@@ -91,6 +93,11 @@ impl Fixture for Memory {
 
     async fn remake(&self, stream: &str) {
         self.hub.remake_stream(stream);
+    }
+
+    async fn expire_requests(&self) {
+        self.clock
+            .advance(chrono::Duration::from_std(DUPLICATE_WINDOW).unwrap());
     }
 
     /// Of every stream: the hub in memory shows it by its clock (`hub/memory.rs`).
@@ -153,6 +160,8 @@ pub async fn run(f: &dyn Fixture) {
     refuses_what_no_reader_reads(f).await;
     keeps_a_deadline_in_whole_seconds(f).await;
     Box::pin(crate::lease::suite::run(f)).await;
+    // Last, since this resets the request stream on JetStream.
+    Box::pin(answers_once_per_record(f)).await;
 }
 
 async fn next(d: &mut Deliveries) -> Delivery {
@@ -1297,6 +1306,65 @@ pub async fn answers_first_only_where_none(f: &dyn Fixture) {
         assert_eq!(reply(asker.request(draft(), until).await).body, replacement);
         // Kept until now: a retry joins a request that is not yet acknowledged.
         got.ack().await.unwrap();
+    }
+}
+
+pub async fn answers_once_per_record(f: &dyn Fixture) {
+    let asker = f.connect("asker").await;
+    let unit = f.connect("answerer").await;
+    let until = || f.clock().now() + chrono::Duration::minutes(1);
+    for id in ["old-refusal", "slow-first"] {
+        let ask = || Draft::new("req.answerer.add", json!({"a": 7})).id(id);
+        let value = |v: &str| Reply::value(json!(v)).body(id);
+        let mut requests = unit.requests("answerer").await.unwrap();
+        let expired = asker.request(ask(), f.clock().now()).await.unwrap();
+        assert_eq!(expired, Answer::NoAnswer { id: id.into() });
+        let delivery = next(&mut requests).await;
+        let first = delivery.message.as_ref().unwrap().clone();
+        f.clock().advance(chrono::Duration::seconds(1));
+        if id == "old-refusal" {
+            let late = Reply::refused(crate::way::LATE).body(id);
+            unit.answer(&first, late.clone()).await.unwrap();
+            unit.answer_once(&first, value("duplicate")).await.unwrap();
+            assert_eq!(reply(asker.request(ask(), until()).await).body, late);
+        }
+        delivery.ack().await.unwrap();
+        drop(requests);
+        f.expire_requests().await;
+
+        let mut requests = unit.requests("answerer").await.unwrap();
+        let serve = async {
+            let delivery = next(&mut requests).await;
+            let second = delivery.message.as_ref().unwrap();
+            assert!(second.place.seq > first.place.seq);
+            assert_eq!(second.env.reply, first.env.reply);
+            if id == "old-refusal" {
+                // Even on a newer record a late refusal must leave the subject alone.
+                unit.answer_once(second, Reply::refused(crate::way::LATE).body(id))
+                    .await
+                    .unwrap();
+            }
+            unit.answer_once(second, value("second")).await.unwrap();
+            unit.answer_once(second, value("duplicate")).await.unwrap();
+            unit.answer_once(&first, value("delayed")).await.unwrap();
+            delivery
+        };
+        let (answer, delivery) = tokio::join!(asker.request(ask(), until()), serve);
+        assert_eq!(reply(answer).body, value("second"));
+        assert_eq!(
+            reply(asker.request(ask(), until()).await).body,
+            value("second")
+        );
+        let second = delivery.message.as_ref().unwrap();
+        unit.replace_reply(&second.reply_target().unwrap(), value("replacement"))
+            .await
+            .unwrap();
+        unit.answer_once(second, value("duplicate")).await.unwrap();
+        assert_eq!(
+            reply(asker.request(ask(), until()).await).body,
+            value("replacement")
+        );
+        delivery.ack().await.unwrap();
     }
 }
 

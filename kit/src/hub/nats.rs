@@ -60,13 +60,13 @@ use crate::hub::cred::Credential;
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
     Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
-    Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
-    check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_message_stream,
-    check_name, control_inbox_filters, covers, event_step, first_after, gap_before, is_host,
-    is_sender, is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
+    ReplyWrite, Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding,
+    bucket_made_again, check_durable, check_event_filters, check_inbox_filters, check_kv_key,
+    check_message_stream, check_name, control_inbox_filters, covers, event_step, first_after,
+    gap_before, is_host, is_sender, is_token, matches, needs_host, reply_kind, returns,
+    stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
-use crate::way::is_late;
 
 mod held;
 
@@ -107,6 +107,12 @@ pub const USER_INFO: &str = "$SYS.REQ.USER.INFO";
 /// The header of a reply that binds it to what its request fixed: the hex SHA-256 of
 /// the request's fixed envelope and body ([`binding`]).
 pub const REQUEST_HEADER: &str = "Hgl-Request";
+/// Original REQ sequence on passes and replies, independent of the content binding.
+const REQUEST_SEQ: &str = "Hgl-Request-Sequence";
+
+fn request_seq(headers: &async_nats::HeaderMap) -> Option<u64> {
+    headers.get(REQUEST_SEQ)?.as_str().parse().ok()
+}
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest single pull; a longer wait is a pull again, so a reconnect is noticed.
@@ -713,21 +719,20 @@ impl NatsHub {
         headers: Option<async_nats::HeaderMap>,
     ) -> Result<SendReceipt> {
         let sent = self
-            .put_where(subject, msg_id, msg, headers, false, None)
+            .put_where(subject, msg_id, msg, headers, None, None)
             .await?;
         Ok(sent.expect("a put on no condition is stored"))
     }
 
-    /// [`Self::put_with`]; `first` stores it only where `subject` holds no message yet, by
-    /// the stream's own check of the last sequence of the subject in the step that stores
-    /// it. `None`: it held one.
+    /// As [`Self::put_with`], optionally checking the last subject sequence
+    /// atomically with storage. A mismatch returns `None`.
     async fn put_where(
         &self,
         subject: &str,
         msg_id: &str,
         msg: &Message,
         headers: Option<async_nats::HeaderMap>,
-        first: bool,
+        expected_subject: Option<u64>,
         expected_events_tail: Option<u64>,
     ) -> Result<Option<SendReceipt>> {
         msg.env
@@ -750,9 +755,9 @@ impl NatsHub {
             Some(seq) => publish.expected_last_sequence(seq),
             None => publish,
         };
-        let publish = match first {
-            true => publish.expected_last_subject_sequence(0),
-            false => publish,
+        let publish = match expected_subject {
+            Some(seq) => publish.expected_last_subject_sequence(seq),
+            None => publish,
         };
         let what = format!("publishing {subject}");
         let conn = &self.conn;
@@ -766,10 +771,10 @@ impl NatsHub {
                     return self.duplicate_event_ack(subject, msg_id, expected).await;
                 }
                 ack.map_err(|e| match e.kind() {
-                    jetstream::context::PublishErrorKind::WrongLastSequence if first => {
+                    jetstream::context::PublishErrorKind::WrongLastSequence if expected_subject.is_some() => {
                         HubError::Conflict {
                             key: subject.to_owned(),
-                            expected: 0,
+                            expected: expected_subject.unwrap_or_default(),
                         }
                     }
                     _ => conn.failed(&what, e),
@@ -777,7 +782,7 @@ impl NatsHub {
             })
             .await;
         let ack = match ack {
-            Err(HubError::Conflict { .. }) if first => return Ok(None),
+            Err(HubError::Conflict { .. }) if expected_subject.is_some() => return Ok(None),
             ack => ack?,
         };
         Ok(Some(SendReceipt {
@@ -828,13 +833,19 @@ impl NatsHub {
         }
     }
 
-    async fn answer_to(&self, request: &Message, body: Value, first: bool) -> Result<()> {
+    async fn answer_to(&self, request: &Message, body: Value, write: ReplyWrite) -> Result<()> {
+        let write = write.for_body(&body);
         let mut target = request.reply_target()?;
         target.about.clone_from(&request.env.about);
-        self.answer_target(&target, body, first).await
+        self.answer_target(&target, body, write).await
     }
 
-    async fn answer_target(&self, target: &ReplyTarget, body: Value, first: bool) -> Result<()> {
+    async fn answer_target(
+        &self,
+        target: &ReplyTarget,
+        body: Value,
+        write: ReplyWrite,
+    ) -> Result<()> {
         target.check()?;
         let (id, kind, subject) = (&target.id, &target.kind, &target.subject);
         // `reply.v1`: it names the request it answers.
@@ -860,9 +871,49 @@ impl NatsHub {
         let reply = self.message(draft);
         let mut headers = async_nats::HeaderMap::new();
         headers.insert(REQUEST_HEADER, target.binding.as_str());
-        self.put_where(subject, &reply.env.id, &reply, Some(headers), first, None)
-            .await
-            .map(drop)
+        let seq = target.request_seq();
+        headers.insert(REQUEST_SEQ, seq.to_string().as_str());
+        loop {
+            let expected = match write {
+                ReplyWrite::Replace => None,
+                ReplyWrite::IfEmpty => Some(0),
+                ReplyWrite::Once => match self.last_reply(subject).await? {
+                    None => Some(0),
+                    Some(last) if request_seq(&last.headers).is_some_and(|n| n >= seq) => {
+                        return Ok(());
+                    }
+                    Some(last) => Some(last.sequence),
+                },
+            };
+            let stored = self
+                .put_where(
+                    subject,
+                    &reply.env.id,
+                    &reply,
+                    Some(headers.clone()),
+                    expected,
+                    None,
+                )
+                .await?;
+            if stored.is_some() || !matches!(write, ReplyWrite::Once) {
+                return Ok(());
+            }
+            // Another writer won. Compare its request before trying again.
+        }
+    }
+
+    async fn last_reply(&self, subject: &str) -> Result<Option<StreamMessage>> {
+        let conn = &self.conn;
+        let stream = conn.stream(REPLIES).await?;
+        let api = format!("{API_PREFIX}.DIRECT.GET.{REPLIES}.{subject}");
+        conn.guarded(&api, async {
+            match stream.direct_get_last_for_subject(subject).await {
+                Ok(m) => Ok(Some(m)),
+                Err(e) if e.kind() == jetstream::stream::DirectGetErrorKind::NotFound => Ok(None),
+                Err(e) => Err(conn.failed("reading the current reply", e)),
+            }
+        })
+        .await
     }
 
     /// The store of `bucket`, opened once.
@@ -1472,8 +1523,14 @@ fn check_reply(
 fn delivery(msg: jetstream::Message, conn: Arc<Conn>) -> Result<Delivery> {
     let subject = msg.subject.to_string();
     let (place, delivered) = place_of(&msg)?;
-    let message =
-        Message::decode_on(&subject, &msg.payload, place.clone()).map_err(|reason| Malformed {
+    let message = Message::decode_on(&subject, &msg.payload, place.clone())
+        .map(|mut m| {
+            if m.env.passed {
+                m.env.origin = msg.headers.as_ref().and_then(request_seq);
+            }
+            m
+        })
+        .map_err(|reason| Malformed {
             subject: subject.clone(),
             place,
             bytes: msg.payload.to_vec(),
@@ -1988,7 +2045,7 @@ impl Hub for NatsHub {
             return self.put_once(&subject, &msg.env.id, &msg).await;
         }
         let sent = self
-            .put_where(&subject, &msg.env.id, &msg, None, false, expected)
+            .put_where(&subject, &msg.env.id, &msg, None, None, expected)
             .await?;
         Ok(sent.expect("an event publish returns a receipt or a conflict"))
     }
@@ -2014,7 +2071,8 @@ impl Hub for NatsHub {
         msg.env.until = Some(until);
         msg.env.reply = Some(reply.clone());
         let bound = binding(&msg);
-        self.put_once(&msg.env.request_subject(), &format!("{subject}:{id}"), &msg)
+        let sent = self
+            .put_once(&msg.env.request_subject(), &format!("{subject}:{id}"), &msg)
             .await?;
         // The reply, there already for an ask again, or to come; the reader is made
         // within the wait, so its making does not outlast `until`.
@@ -2027,6 +2085,11 @@ impl Hub for NatsHub {
             let mut replies = pulled(self.reader(REPLIES, config).await?);
             while let Some(m) = replies.next().await {
                 let m = m?;
+                // LastPerSubject can start with an older record's reply.
+                // An untagged reply cannot prove which record it answered.
+                if m.headers.as_ref().and_then(request_seq) != Some(sent.place.seq) {
+                    continue;
+                }
                 match Message::decode(&m.payload, place_of(&m)?.0) {
                     Ok(r) => return check_reply(r, m.headers.as_ref(), &subject, &id, &bound),
                     Err(why) => tracing::warn!("a reply on {reply} that is not read: {why}"),
@@ -2063,20 +2126,26 @@ impl Hub for NatsHub {
             0 => format!("pass:{}:{}", msg.env.kind, msg.env.id),
             n => format!("pass-{n}:{}:{}", msg.env.kind, msg.env.id),
         };
-        self.put_once(&msg.env.request_subject(), &key, &msg).await
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert(REQUEST_SEQ, request.place.seq.to_string().as_str());
+        self.put_with(&msg.env.request_subject(), &key, &msg, Some(headers))
+            .await
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        let first = is_late(&body);
-        self.answer_to(request, body, first).await
+        self.answer_to(request, body, ReplyWrite::Replace).await
+    }
+
+    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+        self.answer_to(request, body, ReplyWrite::Once).await
     }
 
     async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
-        self.answer_to(request, body, true).await
+        self.answer_to(request, body, ReplyWrite::IfEmpty).await
     }
 
     async fn replace_reply(&self, target: &ReplyTarget, body: Value) -> Result<()> {
-        self.answer_target(target, body, false).await
+        self.answer_target(target, body, ReplyWrite::Replace).await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {

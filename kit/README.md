@@ -41,6 +41,18 @@ the operator by the common `hub.toml`'s.
 or reply. A retained retry keeps that record's time and place. Use `place.seq`
 for stream order. The sender's clock remains in `env.time`.
 
+`Hub::answer_once` keeps the first reply to a request record. A retry reads
+that reply. When the same id admits a new record, the asker waits for its
+own reply, even if the subject still holds an earlier refusal. A pass carries
+the original request sequence. `answer_if_empty` still tests the whole subject
+and `replace_reply` still replaces a saved target's reply.
+
+Apply the hub layout before using `answer_once`. JetStream grants each unit
+direct reads of its own reply subjects to compare the request sequence
+and condition the write on the current reply sequence. Upgrade answering
+units before askers. An upgraded asker skips replies without a request
+sequence, including those retained from older writers.
+
 `Hub::event_next(filters, &after, &through)` reads the events up to a fixed place with
 no consumer and no acknowledgement. Take `through` once from `Hub::events_tail()`, begin
 after `Place::new(EVENTS, 0)` or a place kept earlier, and go on after each step's

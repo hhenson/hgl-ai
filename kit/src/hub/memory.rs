@@ -38,13 +38,12 @@ use crate::hub::nats::{bucket, check_doc, check_under};
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
     Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
-    Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
-    check_durable, check_event_filters, check_inbox_filters, check_message_stream, check_name,
-    control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_token, matches,
-    needs_host, reply_kind, stream_and_subject, unit_of,
+    ReplyWrite, Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding,
+    bucket_made_again, check_durable, check_event_filters, check_inbox_filters,
+    check_message_stream, check_name, control_inbox_filters, covers, event_step, first_after,
+    gap_before, is_host, is_token, matches, needs_host, reply_kind, stream_and_subject, unit_of,
 };
 use crate::testing::layout::DUPLICATE_WINDOW;
-use crate::way::is_late;
 
 /// The stream that keeps requests until their unit takes them.
 pub const REQUESTS: &str = "REQ";
@@ -83,18 +82,24 @@ pub struct Stored {
     /// The identity that published it; `None`, given by [`MemoryHub::inject`].
     pub by: Option<String>,
     /// Arrival across the streams, for a consumer of more than one.
+    origin: Option<u64>,
     order: u64,
 }
 
 impl Stored {
     pub fn decode(&self) -> std::result::Result<Message, Malformed> {
         let place = self.place.clone().with_accepted_at(self.accepted_at);
-        Message::decode_on(&self.subject, &self.bytes, place).map_err(|reason| Malformed {
-            subject: self.subject.clone(),
-            place: self.place.clone(),
-            bytes: self.bytes.clone(),
-            reason,
-        })
+        Message::decode_on(&self.subject, &self.bytes, place)
+            .map(|mut m| {
+                m.env.origin = self.origin;
+                m
+            })
+            .map_err(|reason| Malformed {
+                subject: self.subject.clone(),
+                place: self.place.clone(),
+                bytes: self.bytes.clone(),
+                reason,
+            })
     }
 }
 
@@ -174,7 +179,7 @@ struct State {
     /// (stream, id) → (place, order): of a request, once for an id; of an event or a note,
     /// the first of an id, which a fetch finds.
     ids: HashMap<(&'static str, String), (Place, u64)>,
-    /// (stream, id) → the last event or note stored under an id, and when: another one is a
+    /// (stream, id) → the last record stored under an id, and when: another one is a
     /// duplicate of it for [`DUPLICATE_WINDOW`].
     once: HashMap<(&'static str, String), (Place, u64, Time)>,
     /// Every publish, note and request attempt (subject, id), in call order.
@@ -184,7 +189,7 @@ struct State {
     /// By which consumer, too: each settles a message for itself alone. By the message's
     /// order: another stream of the name gives its place again.
     events: Vec<RecordedEvent>,
-    replies: HashMap<String, Message>,
+    replies: HashMap<String, (u64, Message)>,
     /// Every reply sent, with its subject, taken or not.
     answered: Vec<(String, Message)>,
     reply_seq: u64,
@@ -264,6 +269,7 @@ impl State {
         stream: &'static str,
         by: Option<&str>,
         accepted_at: Time,
+        origin: Option<u64>,
     ) -> Stored {
         self.order += 1;
         let seq = self.places.entry(stream).or_default();
@@ -275,19 +281,19 @@ impl State {
             bytes,
             by: by.map(str::to_owned),
             order: self.order,
+            origin,
         };
         self.orders.insert((stream, stored.place.seq), self.order);
         self.messages.push(stored.clone());
         stored
     }
 
-    /// The event or note that another one of its id, stored at `now`, is a duplicate of.
+    /// The record that another one of its id, stored at `now`, is a duplicate of.
     fn known(&self, key: &(&'static str, String), now: Time) -> Option<(Place, u64)> {
         let (place, order, at) = self.once.get(key)?;
         (now < *at + DUPLICATE_WINDOW).then(|| (place.clone(), *order))
     }
 
-    /// Of an event or a note.
     fn keep_id(&mut self, key: (&'static str, String), stored: &Stored) {
         let (place, order) = (stored.place.clone(), stored.order);
         let first = self.ids.entry(key.clone());
@@ -664,7 +670,7 @@ impl MemoryHub {
         let stream = stream_of(subject).expect("evt., note. or req.");
         let place = {
             let mut state = self.lock();
-            let stored = state.store(subject, bytes, stream, None, self.clock.now());
+            let stored = state.store(subject, bytes, stream, None, self.clock.now(), None);
             if stream != REQUESTS
                 && let Ok(m) = Message::decode(&stored.bytes, stored.place.clone())
             {
@@ -931,12 +937,16 @@ impl MemoryHub {
 
     /// The reply on `subject`, taken: what an asker that went away would have had.
     pub fn take_reply(&self, subject: &str) -> Option<Message> {
-        self.lock().replies.remove(subject)
+        self.lock().replies.remove(subject).map(|(_, reply)| reply)
     }
 
     /// The reply on `subject`, left for other askers.
-    fn reply_on(&self, subject: &str) -> Option<Message> {
-        self.lock().replies.get(subject).cloned()
+    fn reply_on(&self, subject: &str, request_seq: u64) -> Option<Message> {
+        self.lock()
+            .replies
+            .get(subject)
+            .filter(|(seq, _)| *seq == request_seq)
+            .map(|(_, reply)| reply.clone())
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -1304,24 +1314,23 @@ impl MemoryClient {
                 _ => (stream, id.clone()),
             };
             let now = self.hub.clock.now();
-            let live = match stream {
-                // Per-host requests keep the same inbox across settlement, even
-                // when the first delivery is settled before the pass is taken.
-                REQUESTS => state.ids.get(&key).cloned().filter(|(_, order)| {
-                    state
+            let known = state.known(&key, now);
+            // The player can ask again after settlement. Per-host requests
+            // keep their place while a pass can still be taken.
+            let live = known.clone().filter(|(_, order)| {
+                stream != REQUESTS
+                    || state
                         .units
                         .iter()
                         .any(|(u, _, per)| *per && Some(u.as_str()) == unit_of(subject))
-                        || !state
-                            .consumers
-                            .get(&request_consumer(subject))
-                            .is_some_and(|c| c.acked.contains(order))
-                }),
-                _ => state.known(&key, now),
-            };
+                    || !state
+                        .consumers
+                        .get(&request_consumer(subject))
+                        .is_some_and(|c| c.acked.contains(order))
+            });
             if stream == REQUESTS && !msg.env.passed {
                 // The id is bound to what its sender first fixed, also once it is taken.
-                let first = state.ids.get(&key).and_then(|(place, order)| {
+                let first = known.as_ref().and_then(|(place, order)| {
                     if let Some((target, _)) = state.removed_reply_routes.get(place) {
                         return Some((target.binding.clone(), target.subject.clone()));
                     }
@@ -1347,7 +1356,12 @@ impl MemoryClient {
                             "request {id} has no saved reply subject"
                         )));
                     }
-                    (None, _) => Some(format!("_INBOX.{}.{}", self.identity, state.order + 1)),
+                    (None, _) => Some(crate::hub::nats::reply_subject(
+                        unit_of(subject).unwrap_or_default(),
+                        &self.identity,
+                        &msg.env.kind,
+                        &id,
+                    )),
                 };
             }
             match live {
@@ -1365,15 +1379,15 @@ impl MemoryClient {
                             expected,
                         });
                     }
-                    let stored =
-                        state.store(subject, msg.encode(), stream, Some(&self.identity), now);
-                    match stream {
-                        REQUESTS => {
-                            let at = (stored.place.clone(), stored.order);
-                            state.ids.insert(key, at);
-                        }
-                        _ => state.keep_id(key, &stored),
-                    }
+                    let stored = state.store(
+                        subject,
+                        msg.encode(),
+                        stream,
+                        Some(&self.identity),
+                        now,
+                        msg.env.origin,
+                    );
+                    state.keep_id(key, &stored);
                     SendReceipt {
                         id,
                         place: stored.place,
@@ -1478,7 +1492,8 @@ fn doc_of(w: &Write) -> Doc {
 }
 
 impl MemoryClient {
-    async fn answer_to(&self, request: &Message, body: Value, first: bool) -> Result<()> {
+    async fn answer_to(&self, request: &Message, body: Value, write: ReplyWrite) -> Result<()> {
+        let write = write.for_body(&body);
         let mut target = request.reply_target()?;
         target.about.clone_from(&request.env.about);
         // To a request that the hub holds at its place, by the unit of its subject there.
@@ -1488,7 +1503,7 @@ impl MemoryClient {
                     .is_ok_and(|r| r.env == request.env && r.body == request.body);
             same.then(|| m.subject.clone())
         });
-        self.answer_target(&target, routed, body, first).await
+        self.answer_target(&target, routed, body, write).await
     }
 
     async fn answer_target(
@@ -1496,7 +1511,7 @@ impl MemoryClient {
         target: &ReplyTarget,
         routed: Option<String>,
         body: Value,
-        first: bool,
+        write: ReplyWrite,
     ) -> Result<()> {
         if body.get("id").and_then(Value::as_str) != Some(target.id.as_str()) {
             return Err(HubError::Invalid(format!(
@@ -1531,14 +1546,22 @@ impl MemoryClient {
         {
             let mut state = self.hub.lock();
             // Decided where it is stored, as the stream decides it.
-            if first && state.replies.contains_key(subject) {
+            if let Some((seq, _)) = state.replies.get(subject)
+                && match write {
+                    ReplyWrite::Replace => false,
+                    ReplyWrite::IfEmpty => true,
+                    ReplyWrite::Once => *seq >= target.request_seq(),
+                }
+            {
                 return Ok(());
             }
             state.reply_seq += 1;
             reply.place =
                 Place::new("REPLY", state.reply_seq).with_accepted_at(self.hub.clock.now());
             state.answered.push((subject.clone(), reply.clone()));
-            state.replies.insert(subject.clone(), reply);
+            state
+                .replies
+                .insert(subject.clone(), (target.request_seq(), reply));
         }
         self.hub.bump();
         Ok(())
@@ -1771,13 +1794,13 @@ impl Hub for MemoryClient {
         // Subscribed before it asks: a reply already sent to the request that it joins
         // is seen, as is one sent later. Each asker leaves the reply for the others.
         let mut rx = self.hub.changed.subscribe();
-        self.put_once(&msg.env.request_subject(), REQUESTS, &mut msg, None)?;
+        let sent = self.put_once(&msg.env.request_subject(), REQUESTS, &mut msg, None)?;
         let reply = msg.env.reply.clone().unwrap_or_default();
         let late = self.hub.clock.until(until);
         tokio::pin!(late);
         loop {
             rx.borrow_and_update();
-            if let Some(reply) = self.hub.reply_on(&reply) {
+            if let Some(reply) = self.hub.reply_on(&reply, sent.place.seq) {
                 return Ok(Answer::Reply(Box::new(reply)));
             }
             tokio::select! {
@@ -1808,12 +1831,15 @@ impl Hub for MemoryClient {
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        let first = is_late(&body);
-        self.answer_to(request, body, first).await
+        self.answer_to(request, body, ReplyWrite::Replace).await
+    }
+
+    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+        self.answer_to(request, body, ReplyWrite::Once).await
     }
 
     async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
-        self.answer_to(request, body, true).await
+        self.answer_to(request, body, ReplyWrite::IfEmpty).await
     }
 
     async fn replace_reply(&self, target: &ReplyTarget, body: Value) -> Result<()> {
@@ -1832,7 +1858,8 @@ impl Hub for MemoryClient {
                 })
             }
         };
-        self.answer_target(target, routed, body, false).await
+        self.answer_target(target, routed, body, ReplyWrite::Replace)
+            .await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
@@ -2239,6 +2266,7 @@ mod tests {
             subject: subject.into(),
             binding: crate::hub::binding(&event),
             place: event.place.clone(),
+            origin: None,
             about: None,
         };
         let unit = hub.connect("a");

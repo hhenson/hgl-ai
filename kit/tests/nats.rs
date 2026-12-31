@@ -178,6 +178,17 @@ impl Fixture for Nats {
         js.create_stream(config).await.unwrap();
     }
 
+    async fn expire_requests(&self) {
+        // Reset only the duplicate index without waiting a day. No other
+        // request readers are needed after this point in the suite.
+        let js = self.hub.admin();
+        let old = js.get_stream("REQ").await.unwrap();
+        let mut config = old.cached_info().config.clone();
+        config.first_sequence = Some(old.cached_info().state.last_sequence + 1);
+        js.delete_stream("REQ").await.unwrap();
+        js.create_stream(config).await.unwrap();
+    }
+
     async fn window(&self, stream: &str) -> std::time::Duration {
         let stream = self.hub.admin().get_stream(stream).await.unwrap();
         stream.cached_info().config.duplicate_window

@@ -2545,6 +2545,11 @@ impl Hub for Fence {
         self.hub.answer(request, body).await
     }
 
+    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+        self.open(&request.env.kind)?;
+        self.hub.answer_once(request, body).await
+    }
+
     async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
         self.open(&request.env.kind)?;
         self.hub.answer_if_empty(request, body).await
@@ -2724,7 +2729,7 @@ mod tests {
         let request = delivery.message.as_ref().unwrap();
         let target = request.reply_target().unwrap();
         let body = |value: &str| Reply::value(value.into()).body(&request.env.id);
-        fence.answer_if_empty(request, body("first")).await.unwrap();
+        fence.answer_once(request, body("first")).await.unwrap();
         fence
             .answer_if_empty(request, body("ignored"))
             .await
@@ -2739,6 +2744,7 @@ mod tests {
 
         fence.close();
         for refused in [
+            fence.answer_once(request, body("closed")).await,
             fence.answer_if_empty(request, body("closed")).await,
             fence.replace_reply(&target, body("closed")).await,
         ] {
