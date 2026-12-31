@@ -374,6 +374,12 @@ async fn a_late_landing_is_compared_with_an_input_that_was_read_before_it() {
         remove(set, "places");
     })
     .await;
+    let build = "20261218-160000-555555";
+    f.record("release", OLD, build, DROPPED).await;
+    let h = f.hub("deploy");
+    let mut host = h.doc_get(HOST).await.unwrap().unwrap();
+    host.value["units"]["release"]["build"] = json!(build);
+    h.doc_update(HOST, host.value, host.revision).await.unwrap();
     let p = f.tick().await;
     let places = json!(p.places);
     let release = places["landings"]["release"][MAIN].as_u64().unwrap();

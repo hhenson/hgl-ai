@@ -202,6 +202,7 @@ impl Deploy {
         if let Err(e) = self.reduce(h.as_ref()).await {
             tracing::warn!(error = %e, "cannot prune the deploy set");
         }
+        self.forget_preview(h.as_ref()).await?;
         let mut service = Service::new("deploy", env!("CARGO_PKG_VERSION"), h.clone())
             .boot(boot, Some(&self.options.host));
         if let Some(id) = boot_id {
@@ -242,6 +243,32 @@ impl Deploy {
             rev = p.save(h, rev).await?;
         }
         Ok((p, rev))
+    }
+
+    // Status shows what the set has, so no preview of an earlier start may be left in it.
+    // A save that another process wins is tried again on what that one wrote.
+    async fn forget_preview(&self, h: &dyn Hub) -> hgl_ai_kit::hub::Result<()> {
+        loop {
+            let saved = async {
+                let (mut p, rev) = Plan::load(h).await?;
+                if p.would.is_some() && self.refresh(&mut p) {
+                    p.save(h, rev).await?;
+                }
+                anyhow::Ok(())
+            };
+            match saved.await {
+                Err(e) if conflict(&e) => {}
+                Err(e) => match e.downcast::<hgl_ai_kit::HubError>() {
+                    Ok(e) => return Err(e),
+                    // Each event says so again.
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cannot read the deploy set");
+                        return Ok(());
+                    }
+                },
+                Ok(()) => return Ok(()),
+            }
+        }
     }
 
     async fn reduce(&self, h: &dyn Hub) -> Result<()> {
@@ -501,7 +528,8 @@ impl Deploy {
             all.filter_map(|(name, r)| Some((name, r.as_ref()?)))
         };
         proof.find_installed(p, readable().map(|(_, r)| r)).await;
-        p.note_stays(readable());
+        p.note_running(readable());
+        let sought = p.wanted.clone();
         for (host, record) in reports {
             let now = h.clock().now();
             let wanted = record.as_ref().map(|host| p.wanted_on(host));
@@ -641,6 +669,10 @@ impl Deploy {
             }
         }
         p.close_requests(&hosts, h.clock().now());
+        // The end of an order or of a request can have changed what is wanted.
+        if p.wanted != sought {
+            proof.find_installed(p, hosts.values()).await;
+        }
         let mut selected = proof.refresh_waits(p).await;
         let mut stalled = None;
         let mut proofs = Map::new();
@@ -825,7 +857,7 @@ impl Deploy {
                             let Some((r, wanted)) = host.units.get(&unit).zip(wanted) else {
                                 continue;
                             };
-                            match p.stays(name, &unit, r, wanted) {
+                            match p.stays(name, &unit, r.installed.as_ref(), wanted) {
                                 Some(why) => stays = Some(why),
                                 None => lacks |= r.installed.as_ref() != Some(wanted),
                             }
@@ -899,6 +931,24 @@ impl Deploy {
             let roll = req.map(|(_, r)| r);
             let mut pending = false;
             let (mut runs, mut away) = (false, None);
+            // Said beside what the round finds on the other hosts, whichever comes first.
+            let requested = forced || roll.is_some_and(|r| r.signed.is_some());
+            let mut units = hosts
+                .iter()
+                .filter_map(|(name, host)| Some((name, host.units.get(&unit)?)));
+            let stays = units.find_map(|(name, r)| {
+                p.stays(name, &unit, r.installed.as_ref(), &version)
+                    .filter(|_| !requested)
+            });
+            let beside = |why: &str| match &stays {
+                Some(stays) => format!("{why}. On another host, {stays}"),
+                None => why.to_owned(),
+            };
+            if let Some(stays) = &stays {
+                let cancelled = p.stalled.get(&unit).map(|why| beside(why));
+                let why = cancelled.unwrap_or_else(|| stays.clone());
+                p.stalled.insert(unit.clone(), why);
+            }
             for (name, host) in &hosts {
                 let Some(r) = host.units.get(&unit) else {
                     continue;
@@ -917,22 +967,26 @@ impl Deploy {
                     continue;
                 }
                 // A host that has a later one waits for the next landing.
-                if !forced
-                    && signed.is_none()
-                    && let Some(why) = p.stays(name, &unit, r, &version)
+                if !requested
+                    && p.stays(name, &unit, r.installed.as_ref(), &version)
+                        .is_some()
                 {
-                    p.stalled.insert(unit.clone(), why);
                     continue;
                 }
                 if let Some(why) = p.away(name) {
-                    p.stalled.entry(unit.clone()).or_insert_with(|| why.clone());
+                    if p.stalled
+                        .get(&unit)
+                        .is_none_or(|now| Some(now) == stays.as_ref())
+                    {
+                        p.stalled.insert(unit.clone(), beside(&why));
+                    }
                     p.no_way.insert(unit.clone());
                     away = Some(why);
                     continue;
                 }
                 // No order is under way, so nothing here ends this. It holds its own host.
                 if let Some(why) = host.busy(name) {
-                    p.stalled.insert(unit.clone(), why.clone());
+                    p.stalled.insert(unit.clone(), beside(&why));
                     p.no_way.insert(unit.clone());
                     stalled.get_or_insert_with(|| anyhow::anyhow!(why.clone()));
                     away = Some(why);
@@ -955,7 +1009,7 @@ impl Deploy {
                     match judged {
                         Ok(contracts) => unprovided = contracts,
                         Err(e) => {
-                            p.stalled.insert(unit.clone(), e.to_string());
+                            p.stalled.insert(unit.clone(), beside(&e.to_string()));
                             if started && !p.has_next() {
                                 return Err(e);
                             }
@@ -981,7 +1035,7 @@ impl Deploy {
                     )),
                 };
                 if let Err(e) = given {
-                    p.stalled.insert(unit.clone(), e.to_string());
+                    p.stalled.insert(unit.clone(), beside(&e.to_string()));
                     if !forced {
                         if started && !p.has_next() {
                             return Err(e);

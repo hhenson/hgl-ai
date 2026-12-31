@@ -302,8 +302,7 @@ What such a request rolled is still wanted on the unit's other hosts.
 
 The order of the landings is that of their events.
 Where the set does not know the landing of the installed version, deploy reads it from that version's build record.
-If the hub no longer has the event, the installed version counts as the older one.
-Where the record or the event cannot be read, a build that began before the wanted version landed counts as older, too.
+If the hub no longer has that event, the installed version counts as the older one, but only while the hub still has the landing of the wanted one: it drops its oldest events first.
 Else nobody can tell, and the unit waits: `stalled` says `cannot tell` with the reason, and no way is named.
 Each tick reads again, and a request goes all the same.
 

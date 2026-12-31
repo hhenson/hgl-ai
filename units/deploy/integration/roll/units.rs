@@ -2,7 +2,7 @@
 use super::*;
 
 const OTHER: &str = "3333333333333333333333333333333333333333";
-const OTHER_BUILD: &str = "20261201-162000-333333";
+const OTHER_BUILD: &str = "20261218-162000-333333";
 
 fn image(version: &str, build: &str) -> Image {
     Image {
@@ -79,6 +79,7 @@ async fn a_unit_that_was_out_comes_back_with_another_version_and_rolls() {
     let p = f.tick().await;
     assert!(p.flight.is_none(), "no order for a unit that is out");
 
+    f.record("builder", OTHER, OTHER_BUILD, DROPPED).await;
     // Another version was installed by hand. The agent reads it, and the unit rolls.
     let dir = f.dir.path().join(OTHER).join("builder");
     std::fs::create_dir_all(&dir).unwrap();

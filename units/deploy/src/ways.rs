@@ -84,7 +84,7 @@ impl Plan {
             let mut asks = self.asks.values();
             if let Some(fit) = fits.get(unit)
                 && !self.no_way.contains(unit)
-                && (self.stalled_orders.contains_key(unit) || !self.staying.contains(unit))
+                && (self.stalled_orders.contains_key(unit) || !self.staying(unit))
                 && !asks.any(|r| r.unit == *unit && r.force.is_some())
                 && let Some(way) = self.way_past(unit, fit)
             {

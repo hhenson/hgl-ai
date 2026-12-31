@@ -1,5 +1,7 @@
 //! A service on a hub in memory, with a history that was there before it started.
 use super::*;
+use futures::{FutureExt, StreamExt};
+use hgl_ai_kit::clock::Clock;
 use hgl_ai_kit::{
     Running,
     clock::parse_stamp,
@@ -18,15 +20,14 @@ const PLATFORM: &str = "linux-x86_64";
 const HOST: &str = "doc.deploy.host.demo";
 
 fn version(n: u32) -> String {
-    n.to_string().repeat(40)
+    // A commit of zeros is none.
+    format!("{:x}", if n == 0 { 10 } else { n }).repeat(40)
 }
 fn number(unit: &str) -> u32 {
     if unit == "builder" { 1 } else { 2 }
 }
 fn build(unit: &str, n: u32) -> String {
-    // Version 1 is of a day before the clock of the hub, so of one before each landing.
-    let day = 16 + n;
-    format!("202612{day}-1610{}{n}-2b3c4d", number(unit))
+    format!("20261218-1610{}{n}-2b3c4d", number(unit))
 }
 
 /// An installer that gives every right, and says how often it was asked.
@@ -47,14 +48,17 @@ impl Installer for Asked {
 
 struct Farm {
     hub: MemoryHub,
+    clock: hgl_ai_kit::clock::ScriptedClock,
     dir: tempfile::TempDir,
     installer: Arc<Asked>,
 }
 
 impl Farm {
     async fn new(held: bool) -> Self {
+        let (hub, clock) = MemoryHub::scripted();
         let farm = Self {
-            hub: MemoryHub::scripted().0,
+            hub,
+            clock,
             dir: tempfile::tempdir().unwrap(),
             installer: Arc::default(),
         };
@@ -133,6 +137,15 @@ impl Farm {
         let revision = old.map_or(Revision(0), |d| d.revision);
         put(&hub, key, json!(host), revision).await.unwrap();
     }
+    async fn pin(&self, unit: &str, pin: Value) {
+        let mut rules = example("rules/doc.rules.v2.examples/ok/empty");
+        rules["pins"] = json!({unit: pin});
+        let schemas = Schemas::built().unwrap();
+        schemas.check("doc.rules.v2", &rules).unwrap();
+        let hub = self.as_("rules");
+        let old = hub.doc_get(RULES).await.unwrap().unwrap();
+        hub.doc_update(RULES, rules, old.revision).await.unwrap();
+    }
     fn manifest(&self, unit: &str, n: u32, more: &str) {
         let dir = self.dir.path().join("archive").join(version(n)).join(unit);
         std::fs::create_dir_all(&dir).unwrap();
@@ -160,11 +173,14 @@ impl Farm {
     }
     /// The landing alone.
     async fn landing(&self, unit: &str, n: u32) -> String {
+        self.landing_at(unit, n).await.id
+    }
+    async fn landing_at(&self, unit: &str, n: u32) -> hgl_ai_kit::SendReceipt {
         let rows = json!([{"unit":unit,"platforms":[PLATFORM]}]);
         let (body, about) = results::landed(&version(n), rows);
         let draft = Draft::new("evt.lander.landed", body);
         let draft = draft.about(serde_json::from_value(about).unwrap());
-        self.as_("lander").publish(draft).await.unwrap().id
+        self.as_("lander").publish(draft).await.unwrap()
     }
     async fn result(&self, doc: Value) {
         let sent = results::sent(&doc);
@@ -182,7 +198,6 @@ impl Farm {
     }
     /// The set after this tick.
     async fn after(&self, tick: &str) -> Plan {
-        use futures::StreamExt;
         let mut sets = self.as_("deploy").doc_watch(SET).await.unwrap();
         loop {
             let set = sets.next().await.unwrap().unwrap().value;
@@ -213,7 +228,7 @@ fn ordered(p: &Plan) -> (&str, &str, &str, &str) {
 #[tokio::test(start_paused = true)]
 async fn a_first_start_orders_nothing_from_the_past_that_it_reads() {
     let farm = Farm::new(false).await;
-    farm.manifest("builder", 1, "");
+    farm.land("builder", 1).await;
     farm.installed(&[("builder", 1)]).await;
     farm.land("builder", 2).await;
     let old = farm.publish_tick().await;
@@ -231,7 +246,7 @@ async fn a_first_start_orders_nothing_from_the_past_that_it_reads() {
 #[tokio::test(start_paused = true)]
 async fn a_tick_of_the_past_says_what_is_still_to_be_read() {
     let farm = Farm::new(false).await;
-    farm.manifest("builder", 1, "");
+    farm.land("builder", 1).await;
     farm.installed(&[("builder", 1)]).await;
     farm.land("builder", 2).await;
     farm.publish_tick().await;
@@ -242,7 +257,6 @@ async fn a_tick_of_the_past_says_what_is_still_to_be_read() {
     // Once this one is taken, the tick was too, and no newer tick has come.
     farm.land("tester", 2).await;
     let p = {
-        use futures::StreamExt;
         let mut sets = farm.as_("deploy").doc_watch(SET).await.unwrap();
         loop {
             let set = sets.next().await.unwrap().unwrap().value;
@@ -306,7 +320,6 @@ async fn held_gives_no_order_and_its_end_gives_the_one_that_status_named() {
 
 #[tokio::test(start_paused = true)]
 async fn held_asks_for_no_retry_and_lets_an_override_go() {
-    use futures::{FutureExt, StreamExt};
     let farm = Farm::new(true).await;
     farm.land("builder", 1).await;
     farm.land("builder", 2).await;
@@ -448,7 +461,8 @@ async fn an_unknown_manifest_holds_only_who_needs_what_its_unit_is_known_to_prov
     let verdict = "evt.tester.verdict.v1";
     for (provides, held) in [("evt.tester.not_run.v1", false), (verdict, true)] {
         let farm = Farm::new(false).await;
-        farm.manifest("builder", 1, "");
+        farm.land("builder", 1).await;
+        farm.land_bare("tester", 1).await;
         farm.manifest("tester", 1, &format!("provides = ['{provides}']"));
         farm.installed(&[("builder", 1), ("tester", 1)]).await;
         farm.land("builder", 2).await;
@@ -480,7 +494,12 @@ fn no_landings() -> Vec<String> {
 #[tokio::test(start_paused = true)]
 async fn an_order_waits_until_the_installed_versions_landing_can_be_read() {
     let farm = Farm::new(false).await;
+    let start = farm.clock.now();
+    // The clock was put right between the two: the later landing has the earlier time, and
+    // the ID of its build is from before the other landing.
+    farm.clock.advance(chrono::Duration::days(2));
     farm.land("builder", 1).await;
+    farm.clock.set(start);
     farm.land("builder", 2).await;
     farm.installed(&[("builder", 2)]).await;
     let running = farm.start().await;
@@ -554,6 +573,7 @@ async fn forget_landing(farm: &Farm, n: u32) {
 async fn an_older_version_that_is_not_proven_is_no_way_back() {
     for mixed in [false, true] {
         let farm = Farm::new(false).await;
+        farm.land("builder", 0).await;
         farm.manifest("builder", 1, "");
         farm.land_untested("builder", 1).await;
         farm.land("builder", 2).await;
@@ -563,7 +583,6 @@ async fn an_older_version_that_is_not_proven_is_no_way_back() {
         running.stop().await.unwrap();
         without_the_landing(&farm).await;
         if mixed {
-            farm.manifest("builder", 0, "");
             farm.host("doc.deploy.host.other", &[("builder", 0)]).await;
         }
 
@@ -654,14 +673,7 @@ async fn the_pin_of_the_readme_takes_a_unit_out_of_the_first_orders() {
         .replace("BUILD", &build("builder", 1))
         .replace("YYYYMMDDTHHMMSSZ", BOOT);
     let pin: Value = serde_json::from_str(&pin).unwrap();
-    let mut rules = example("rules/doc.rules.v2.examples/ok/empty");
-    rules["pins"] = json!({"builder": pin});
-    let schemas = Schemas::built().unwrap();
-    schemas.check("doc.rules.v2", &rules).unwrap();
-    let hub = farm.as_("rules");
-    let old = hub.doc_get(RULES).await.unwrap().unwrap();
-    let pins = json!({"pins": rules["pins"]});
-    hub.doc_update(RULES, pins, old.revision).await.unwrap();
+    farm.pin("builder", pin).await;
 
     let p = farm.tick().await;
     assert_eq!(p.would, Some(Map::new()));
@@ -669,4 +681,135 @@ async fn the_pin_of_the_readme_takes_a_unit_out_of_the_first_orders() {
     let text = farm.status().await;
     assert!(text.contains("Without the hold: no order"), "{text}");
     running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_that_the_hub_dropped_is_older_only_than_one_that_it_still_has() {
+    for wanted_dropped in [false, true] {
+        let farm = Farm::new(false).await;
+        farm.manifest("builder", 3, "");
+        let installed = farm.landing_at("builder", 3).await;
+        let record = results::built("builder", &version(3), &build("builder", 3), &installed.id);
+        farm.result(record).await;
+        farm.land("builder", 2).await;
+        farm.installed(&[("builder", 3)]).await;
+        let running = farm.start().await;
+        let wanted = farm.tick().await.landing("builder", &version(2)).unwrap();
+        running.stop().await.unwrap();
+        forget_landing(&farm, 3).await;
+        farm.hub.remove(&installed.place);
+        if wanted_dropped {
+            farm.hub.remove(&hgl_ai_kit::Place::new("EVT", wanted));
+        }
+
+        let running = farm.start().await;
+        let p = farm.tick().await;
+        if wanted_dropped {
+            let why = &p.stalled["builder"];
+            assert!(p.flight.is_none() && p.ways.is_empty());
+            assert!(why.ends_with("the hub has the landing of neither"), "{why}");
+        } else {
+            assert_eq!(ordered(&p).1, version(2));
+        }
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_that_loses_its_first_save_still_drops_the_old_preview() {
+    let farm = Farm::new(true).await;
+    farm.land("builder", 1).await;
+    farm.land("builder", 2).await;
+    farm.installed(&[("builder", 1)]).await;
+    let running = farm.start().await;
+    assert!(farm.tick().await.has_next());
+    running.stop().await.unwrap();
+
+    // Another process saves between the read and the save of this start.
+    let gate = farm.hub.gate(&format!("get:{SET}"));
+    let (running, ()) = tokio::join!(farm.start(), async {
+        gate.reached().await;
+        let hub = farm.as_("deploy");
+        let doc = hub.doc_watch(SET).await.unwrap().next().await;
+        let doc = doc.unwrap().unwrap();
+        hub.doc_update(SET, doc.value, doc.revision).await.unwrap();
+        gate.open();
+    });
+    let set = farm.as_("deploy").doc_get(SET).await.unwrap().unwrap();
+    assert!(set.value["would"].is_null(), "{}", set.value["would"]);
+    assert!(farm.tick().await.has_next());
+    running.stop().await.unwrap();
+
+    // The hub refuses one save.
+    farm.hub.cut(SET, 0);
+    let running = farm.start().await;
+    let text = farm.status().await;
+    assert!(text.contains("Without the hold: not known yet"), "{text}");
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_way_back_is_named_in_the_round_that_ends_a_request() {
+    let farm = Farm::new(true).await;
+    farm.set("held = true\nlimits = { landings = 5 }");
+    for n in [0, 1, 2] {
+        farm.land("builder", n).await;
+    }
+    farm.installed(&[("builder", 2)]).await;
+    let running = farm.start().await;
+    farm.tick().await;
+    running.stop().await.unwrap();
+    without_the_landing(&farm).await;
+
+    let running = farm.start().await;
+    let body = json!({"unit":"builder","version":version(0),"prior":version(2)});
+    let hub = farm.as_("operator");
+    let draft = Draft::new("req.deploy.roll", body);
+    ask(&hub, Duration::from_secs(30), draft).await.unwrap();
+    let p = farm.tick().await;
+    assert_eq!((p.wanted["builder"].clone(), p.asks.len()), (version(0), 1));
+    // It waits for longer than it may, and the target is the older landing again.
+    farm.clock.advance(chrono::Duration::days(30));
+    let p = farm.tick().await;
+    assert_eq!((p.wanted["builder"].clone(), p.asks.len()), (version(1), 0));
+    let why = &p.stalled["builder"];
+    assert!(why.starts_with("installed is newer: "), "{why}");
+    assert!(p.ways.is_empty(), "{:?}", p.ways);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_newer_host_is_named_beside_the_order_or_the_fault_of_another() {
+    // The other host comes before the newer one, or after it.
+    for other in ["a", "z"] {
+        for pinned in [false, true] {
+            let farm = Farm::new(true).await;
+            for n in [0, 1, 2] {
+                farm.land("builder", n).await;
+            }
+            farm.installed(&[("builder", 2)]).await;
+            let running = farm.start().await;
+            farm.tick().await;
+            running.stop().await.unwrap();
+            without_the_landing(&farm).await;
+            let key = format!("doc.deploy.host.{other}");
+            farm.host(&key, &[("builder", 0)]).await;
+            if pinned {
+                let pin = json!({"version":version(0),"reason":"hold","by":"operator","at":BOOT});
+                farm.pin("builder", pin).await;
+            }
+
+            let running = farm.start().await;
+            let p = farm.tick().await;
+            let why = &p.stalled["builder"];
+            assert!(why.contains("installed is newer: "), "{why}");
+            assert_eq!(why.starts_with("builder pinned. "), pinned, "{why}");
+            assert_eq!(p.has_next(), !pinned);
+            if !pinned {
+                assert_eq!(p.would.as_ref().unwrap()["builder"].host, other);
+            }
+            assert!(p.ways.is_empty(), "{:?}", p.ways);
+            running.stop().await.unwrap();
+        }
+    }
 }

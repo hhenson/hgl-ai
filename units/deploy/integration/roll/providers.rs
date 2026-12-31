@@ -357,11 +357,13 @@ async fn an_observed_provider_counts_as_installed_and_gets_no_order() {
     change(&f, |host| host["observed"] = seen(OLD)).await;
     assert!(f.tick().await.flight.is_none());
     // The same version in `units` does.
+    let build = "20261218-160000-444444";
+    f.record("roles", OLD, build, DROPPED).await;
     change(&f, |host| {
         host.as_object_mut().unwrap().remove("observed");
         let mut roles = host["units"]["bridge"].clone();
         roles["installed"] = json!(OLD);
-        roles["build"] = json!(BASE);
+        roles["build"] = json!(build);
         host["units"]["roles"] = roles;
     })
     .await;

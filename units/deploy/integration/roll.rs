@@ -88,8 +88,10 @@ mod ways;
 
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
-/// From before each landing, as its version.
-const BASE: &str = "20261201-160000-000000";
+const BASE: &str = "20261218-160000-000000";
+// The landing of OLD, which asked for that build, and one that the hub has dropped.
+const LANDED_OLD: &str = "01JFH000000000000000000110";
+const DROPPED: &str = "01JFH000000000000000000100";
 // The event that asked for each artifact, by the builder's example.
 const LANDED: &str = "01JFH000000000000000000120";
 const BUILD: &str = "20261218-161000-2b3c4d";
@@ -280,16 +282,20 @@ impl Fleet {
             .doc_create(HOST, json!(host))
             .await
             .unwrap();
-        let (landed, about) = results::landed(MAIN, json!(rows));
-        self.check("evt.lander.landed.v1", &landed);
-        self.hub("lander")
-            .publish(
-                Draft::new("evt.lander.landed", landed)
-                    .id(LANDED)
-                    .about(serde_json::from_value(about).unwrap()),
-            )
-            .await
-            .unwrap();
+        for (version, id) in [(OLD, LANDED_OLD), (MAIN, LANDED)] {
+            let (landed, about) = results::landed(version, json!(rows));
+            self.check("evt.lander.landed.v1", &landed);
+            self.hub("lander")
+                .publish(
+                    Draft::new("evt.lander.landed", landed)
+                        .id(id)
+                        .about(serde_json::from_value(about).unwrap()),
+                )
+                .await
+                .unwrap();
+        }
+        // An older set does not know that landing. The record does.
+        self.record(input_unit, OLD, BASE, LANDED_OLD).await;
         for (unit, build, run) in units {
             let mut b = results::built(unit, MAIN, build, LANDED);
             if unit == "release" {
@@ -305,6 +311,13 @@ impl Fleet {
         }
     }
 
+    /// The record of a build alone, whose events the service has long read.
+    async fn record(&self, unit: &str, version: &str, build: &str, landing: &str) {
+        let doc = results::built(unit, version, build, landing);
+        self.check("doc.builder.build.v2", &doc);
+        let key = format!("doc.builder.build.{build}");
+        self.hub("builder").doc_create(&key, doc).await.unwrap();
+    }
     async fn work(&self, unit: &str, kind: &str, id: &str) -> Value {
         self.hub(unit)
             .doc_get(&format!("doc.{unit}.{kind}.{id}"))
@@ -3195,19 +3208,35 @@ async fn old_build_at_the_same_version_has_no_partial_roll_priority() {
 
 #[tokio::test(start_paused = true)]
 async fn a_legacy_report_cannot_supply_an_unknown_rollback_build() {
-    let (f, running) = memory().await;
-    f.seed().await;
-    let h = f.hub("deploy");
-    let mut d = h.doc_get(HOST).await.unwrap().unwrap();
-    for record in d.value["units"].as_object_mut().unwrap().values_mut() {
-        record.as_object_mut().unwrap().remove("build");
+    for landing_known in [true, false] {
+        let (f, running) = memory().await;
+        f.seed().await;
+        let h = f.hub("deploy");
+        if !landing_known {
+            f.tick().await;
+            let mut set = h.doc_get(SET).await.unwrap().unwrap();
+            set.value["flight"] = Value::Null;
+            for map in ["/landed/builder", "/places/landings/builder"] {
+                let map = set.value.pointer_mut(map).unwrap();
+                assert!(map.as_object_mut().unwrap().remove(OLD).is_some());
+            }
+            h.doc_update(SET, set.value, set.revision).await.unwrap();
+        }
+        let mut d = h.doc_get(HOST).await.unwrap().unwrap();
+        for record in d.value["units"].as_object_mut().unwrap().values_mut() {
+            record.as_object_mut().unwrap().remove("build");
+        }
+        h.doc_update(HOST, d.value, d.revision).await.unwrap();
+        let p = f.tick().await;
+        assert!(p.flight.is_none());
+        if landing_known {
+            assert!(p.blocked.unwrap().contains("prior build"));
+        } else {
+            // Without its build nobody can tell its age either.
+            assert!(p.stalled["builder"].starts_with("cannot tell if "));
+        }
+        running.stop().await.unwrap();
     }
-    h.doc_update(HOST, d.value, d.revision).await.unwrap();
-    let p = f.tick().await;
-    assert!(p.flight.is_none());
-    // Without its build nobody can tell its age either.
-    assert!(p.stalled["builder"].starts_with("cannot tell if "));
-    running.stop().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

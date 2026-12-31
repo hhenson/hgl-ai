@@ -74,34 +74,49 @@ impl Plan {
 
     /// Why an ordinary round leaves the unit of this host as it is: its version is newer than
     /// the wanted one, or nobody can tell. A request for that version goes all the same.
-    pub(crate) fn stays(&self, host: &str, unit: &str, r: &Record, wanted: &str) -> Option<String> {
-        let installed = r.installed.as_ref().filter(|v| *v != wanted)?;
+    pub(crate) fn stays(
+        &self,
+        host: &str,
+        unit: &str,
+        installed: Option<&String>,
+        wanted: &str,
+    ) -> Option<String> {
+        let installed = installed.filter(|v| *v != wanted)?;
         if self.installed_newer(unit, installed, wanted) {
             return Some(format!(
                 "installed is newer: {installed} on {host} landed after {wanted}"
             ));
         }
         let asked = self.roll_of(unit).is_some_and(|(v, _)| v == wanted);
-        let why = self.unsure.get(&(unit.to_owned(), installed.clone()));
-        why.filter(|_| !asked).map(|why| {
-            format!(
-                "cannot tell if {installed} on {host} landed after {wanted}, \
-                 roll that one by request: {why}"
-            )
-        })
+        let known = |v| self.landing(unit, v).is_some();
+        let of = (unit.to_owned(), installed.clone(), wanted.to_owned());
+        if asked || known(installed) && known(wanted) || self.older.contains(&of) {
+            return None;
+        }
+        let why = self.doubts.get(&(of.0, of.1));
+        let why = why.map_or("not looked up yet", String::as_str);
+        Some(format!(
+            "cannot tell if {installed} on {host} landed after {wanted}, \
+             roll that one by request: {why}"
+        ))
     }
 
-    /// Note the units that stay as they are on some host. An override would move those too.
-    pub(crate) fn note_stays<'a>(&mut self, hosts: impl Iterator<Item = (&'a String, &'a Host)>) {
-        self.staying.clear();
-        for (name, host) in hosts {
-            for (unit, r) in &host.units {
-                let wanted = self.wanted.get(unit);
-                if wanted.is_some_and(|v| self.stays(name, unit, r, v).is_some()) {
-                    self.staying.insert(unit.clone());
-                }
-            }
-        }
+    /// The hosts with a unit that this round found, for what is judged once it is over.
+    pub(crate) fn note_running<'a>(&mut self, hosts: impl Iterator<Item = (&'a String, &'a Host)>) {
+        let units = hosts.flat_map(|(name, host)| host.units.iter().map(move |u| (name, u)));
+        let units =
+            units.map(|(name, (unit, r))| (name.clone(), unit.clone(), r.installed.clone()));
+        self.running = units.collect();
+    }
+
+    /// The unit stays as it is on some host, by what is wanted now. An override would move
+    /// it there too.
+    pub(crate) fn staying(&self, unit: &str) -> bool {
+        let Some(wanted) = self.wanted.get(unit) else {
+            return false;
+        };
+        let mut hosts = self.running.iter().filter(|(_, u, _)| u == unit);
+        hosts.any(|(host, _, v)| self.stays(host, unit, v.as_ref(), wanted).is_some())
     }
 
     /// The round has found what goes next while deploy is held.

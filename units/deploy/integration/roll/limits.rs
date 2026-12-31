@@ -235,10 +235,10 @@ async fn the_kept_prior_version_and_a_packed_input_outlive_their_successors() {
     history.run(&f, "tester", 400).await;
     let p = f.tick().await;
     assert!(p.flight.is_none(), "{:?}", p.flight);
-    // Those in use, and the two that landed last.
+    // Those in use, the two that landed last, and what the installed release can pack.
     let landed = &p.landed["tester"];
-    assert!(landed.contains_key(MAIN) && landed.contains_key(NEXT));
-    assert!(landed.len() == 4, "{landed:?}");
+    assert!([OLD, MAIN, NEXT].iter().all(|v| landed.contains_key(*v)));
+    assert!(landed.len() == 5, "{landed:?}");
 
     // The package still packs tester@MAIN, with that build's own tests.
     f.pin(&["deploy"]).await;
