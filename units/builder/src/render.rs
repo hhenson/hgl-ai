@@ -725,9 +725,9 @@ pub fn list(rows: &[Value]) -> String {
         v => crate::redact::single_line(&v.to_string(), 100),
     };
     let head = [
-        "ID", "STATUS", "REPO", "UNIT", "PLATFORM", "HOST", "PURPOSE", "STARTED",
+        "ID", "STATUS", "REPO", "UNIT", "PLATFORM", "HOST", "PURPOSE", "STARTED", "QUEUE",
     ];
-    let lines: Vec<[String; 8]> = rows
+    let lines: Vec<[String; 9]> = rows
         .iter()
         .map(|r| {
             [
@@ -743,6 +743,13 @@ pub fn list(rows: &[Value]) -> String {
                     cell(&r["purpose"])
                 },
                 cell(&r["started_at"]),
+                match (r["status"].as_str(), r["queue_position"].as_u64()) {
+                    (Some("queued"), Some(n)) => format!(
+                        "#{n} {}",
+                        clean(r["reason"].as_str().unwrap_or_default(), 240)
+                    ),
+                    _ => String::new(),
+                },
             ]
         })
         .collect();

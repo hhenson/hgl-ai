@@ -1,0 +1,16 @@
+{
+  "env": {
+    "id": "ov-20261231-734415",
+    "kind": "req.deploy.override",
+    "v": 2,
+    "time": "20261231T150000Z",
+    "sender": "operator",
+    "until": "20261231T150500Z"
+  },
+  "body": {
+    "way": "hold",
+    "item": {
+      "id": "deploy"
+    }
+  }
+}

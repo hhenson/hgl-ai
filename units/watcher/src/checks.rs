@@ -111,8 +111,8 @@ fn landing_wait_reason(pr: &Value, task: &Value) -> Option<&'static str> {
 const REVIEW_GATE_PREFIX: &str = "ready-review-gate:";
 
 /// Check current review and landing waits against the live rules.
-pub fn check_ready_stalled(
-    prs: &[Value],
+pub fn check_ready_stalled<'a>(
+    prs: impl IntoIterator<Item = &'a Value>,
     tasks: &[Value],
     rules: &Rules,
     limits: &Limits,
@@ -916,6 +916,20 @@ pub fn check_unread_inbox(
     stalls
 }
 
+/// A round can depend on a seat only while its push is overdue and the
+/// task carries no worker of its own.
+pub(crate) fn overdue_push(task: &Value, now: DateTime<Utc>, limit: TimeDelta) -> Option<&str> {
+    if task["closed_at"].is_string()
+        || task["landed"].is_object()
+        || task["state"]["name"] != "WAITING"
+        || task["state"]["for"] != "push"
+    {
+        return None;
+    }
+    let stamp = task["state"]["since"].as_str()?;
+    (now - parse_stamp(stamp)? >= limit).then_some(stamp)
+}
+
 /// Check the four v3 worker stalls (#2445):
 /// `unbound_work`, `bound_after_task`, `handover_open`, `round_end_owed`.
 pub fn check_v3_workers(
@@ -925,6 +939,20 @@ pub fn check_v3_workers(
     limits: &Limits,
     now: DateTime<Utc>,
     first_seen: &mut FirstSeen,
+) -> Vec<Stall> {
+    check_workers_scoped(tasks, seats, rules, limits, now, first_seen, |_| true)
+}
+
+// A capacity decision or a missing seat requires complete evidence. Positive
+// observations such as a task's inline binding need no such inference.
+pub(crate) fn check_workers_scoped(
+    tasks: &[Value],
+    seats: &[Value],
+    rules: &Rules,
+    limits: &Limits,
+    now: DateTime<Utc>,
+    first_seen: &mut FirstSeen,
+    known: impl Fn(&str) -> bool,
 ) -> Vec<Stall> {
     let mut stalls = Vec::new();
     let task_by_key: BTreeMap<(String, u64), &Value> = tasks
@@ -1050,6 +1078,10 @@ pub fn check_v3_workers(
                     })
                 })
             };
+            let unbound_key = |role: &str| {
+                let key = format!("unbound-work:{repo}#{issue}:{role}");
+                known(&key).then_some(key)
+            };
             // Ready task waiting for impl.
             let queued = t["queue"].is_object()
                 && t["slot"].is_null()
@@ -1068,8 +1100,8 @@ pub fn check_v3_workers(
                     .dispatch_hold
                     .holding_work(&task_ref, "impl")
                     .is_none()
+                && let Some(key) = unbound_key("impl")
             {
-                let key = format!("unbound-work:{repo}#{issue}:impl");
                 active_v3_keys.insert(key.clone());
                 let since = t["state"]["since"]
                     .as_str()
@@ -1108,8 +1140,8 @@ pub fn check_v3_workers(
                     .dispatch_hold
                     .holding_work(&task_ref, "review")
                     .is_none()
+                && let Some(key) = unbound_key("review")
             {
-                let key = format!("unbound-work:{repo}#{issue}:review");
                 active_v3_keys.insert(key.clone());
                 let since = t["state"]["since"]
                     .as_str()
@@ -1242,6 +1274,9 @@ pub fn check_v3_workers(
                     continue;
                 }
                 let key = format!("handover-open:{wkey}:{to}");
+                if seat.is_none() && !known(&key) {
+                    continue;
+                }
                 active_v3_keys.insert(key.clone());
                 let since = t["state"]["since"]
                     .as_str()
@@ -1280,27 +1315,13 @@ pub fn check_v3_workers(
     // 4. round_end_owed
     if let Some(limit) = limits.round_end_owed {
         for t in tasks {
-            if t["closed_at"].is_string() || t["landed"].is_object() {
-                continue;
-            }
-            if t["state"]["name"].as_str() != Some("WAITING")
-                || t["state"]["for"].as_str() != Some("push")
-            {
-                continue;
-            }
             let (Some(repo), Some(issue), Some(since_str)) = (
                 t["repo"].as_str(),
                 t["issue"].as_u64(),
-                t["state"]["since"].as_str(),
+                overdue_push(t, now, limit),
             ) else {
                 continue;
             };
-            let Some(since) = parse_stamp(since_str) else {
-                continue;
-            };
-            if now - since < limit {
-                continue;
-            }
             // Locate the task's worker (impl first, else any worker of the task).
             let worker_entry = t["workers"].as_array().and_then(|ws| {
                 ws.iter()
@@ -1335,6 +1356,10 @@ pub fn check_v3_workers(
             let Some(wkey) = parts_key(&parts) else {
                 continue;
             };
+            let key = format!("round-end-owed:{wkey}:{binding}");
+            if worker_entry.is_none() && !known(&key) {
+                continue;
+            }
             let body = json!({
                 "kind": "round_end_owed",
                 "worker": parts,
@@ -1344,7 +1369,7 @@ pub fn check_v3_workers(
                 "limit": limit_secs("round_end_owed", limit),
             });
             stalls.push(Stall::simple(
-                format!("round-end-owed:{wkey}:{binding}"),
+                key,
                 Some(About {
                     repo: Some(repo.to_owned()),
                     issue: Some(issue),
