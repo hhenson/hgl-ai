@@ -71,8 +71,17 @@ fn shorten_failures(run: &mut Value) -> bool {
         if let [first, rest @ ..] = &lines[..]
             && !rest.is_empty()
         {
-            let kept = &rest[rest.len().div_ceil(2)..];
-            row["message"] = [&[*first], kept].concat().join("\n").into();
+            let closing = crate::reason::shortened(rest[rest.len() - 1]);
+            row["message"] = match &closing {
+                // Its reasons come first, and the line that closes them names the log.
+                Some(closing) if rest.len() > 1 => {
+                    let kept = &rest[..(rest.len() - 1) / 2];
+                    [&[*first], kept, &[closing.as_str()]].concat()
+                }
+                _ => [&[*first], &rest[rest.len().div_ceil(2)..]].concat(),
+            }
+            .join("\n")
+            .into();
             shorter = true;
         }
     }
@@ -2855,6 +2864,16 @@ mod tests {
         assert_eq!(run["tests"]["failures"].as_array().unwrap().len(), 200);
         let message = run["tests"]["failures"][199]["message"].as_str().unwrap();
         assert!(message.starts_with("why\nx\n") && message.ends_with("\nlast"));
+
+        // Where the reasons come first, they stay, and so does the line that names the log.
+        let closing = "[reasons 9, shown 9; whole log: LOG]";
+        let shown = format!("why\nfirst{}\n{closing}", "\nx".repeat(5000));
+        let failures = vec![json!({"step":"unit","name":"t","message":shown}); 200];
+        run["tests"]["failures"] = json!(failures);
+        fit_result(&mut run).unwrap();
+        let message = run["tests"]["failures"][199]["message"].as_str().unwrap();
+        assert!(message.starts_with("why\nfirst\nx\n"));
+        assert!(message.ends_with("\n[reasons shortened to fit; 9, shown 9; whole log: LOG]"));
 
         // Without more output to lose, the first tests stay.
         let failures = vec![json!({"step":"unit","name":"n".repeat(300)}); 4000];

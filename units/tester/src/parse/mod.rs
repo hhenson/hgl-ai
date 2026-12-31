@@ -13,6 +13,9 @@ mod msvc;
 mod pytest;
 pub(crate) mod xml;
 
+pub(crate) use cargo::ECHO as CARGO_ECHO;
+pub(crate) use hgltest::PROGRESS as HGL_PROGRESS;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;

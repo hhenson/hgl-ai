@@ -57,7 +57,12 @@ fn a_failed_step_names_its_tests_whatever_tool_wrote_the_log() {
     assert!(
         tests[0]
             .1
-            .ends_with("\nassertions: 4 | 3 passed | 1 failed")
+            .contains("/test_std_operators.cpp:5358: FAILED:\nexplicitly with message:\n")
+    );
+    assert!(
+        tests[0]
+            .1
+            .contains("\nassertions: 4 | 3 passed | 1 failed\n[reasons 1, shown 1;")
     );
 
     let pytest = include_bytes!("../../../tests/fixtures/pytest.txt");
@@ -65,8 +70,21 @@ fn a_failed_step_names_its_tests_whatever_tool_wrote_the_log() {
     let (counts, tests) = told(&s);
     assert_eq!((counts, tests.len()), ((1, 3, 1), 3));
     assert_eq!(tests[0].0, "test_demo.py::test_sums");
-    assert!(tests[0].1.starts_with("assert [1, 2] == [1, 3]\n_____"));
-    assert!(tests[0].1.ends_with("\na printed line"));
+    assert!(
+        tests[0]
+            .1
+            .starts_with("assert [1, 2] == [1, 3]\nE       assert")
+    );
+    assert!(
+        tests[0]
+            .1
+            .contains("\na printed line\n[reasons 1, shown 1;")
+    );
+    assert!(
+        tests[0]
+            .1
+            .ends_with("whole log: hgl-ai test log RUN --step suite]")
+    );
     assert_eq!(s.steps[0].exit, Some(101));
 }
 

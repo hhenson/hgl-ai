@@ -1,8 +1,10 @@
 use crate::build::Summary;
+use crate::config::Failed;
 use crate::parse::xml;
+use crate::reason;
 use crate::redact::{redact_range, sensitive_ranges};
 use anyhow::Context;
-use hgl_ai_kit::failure_log::{self, CheckoutPaths};
+use hgl_ai_kit::failure_log::{self, CheckoutPaths, StepExcerpt};
 use hgl_ai_kit::redact::credentials;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -114,7 +116,13 @@ fn open_attempt(dir: &Path, id: &str) -> anyhow::Result<LogDir> {
 }
 
 /// Add excerpts from this attempt's final log inventory to the outgoing note.
-pub(crate) fn attach_failure_logs(path: &Path, id: &str, host: &str, body: &mut Value) {
+pub(crate) fn attach_failure_logs(
+    path: &Path,
+    id: &str,
+    host: &str,
+    limits: &Failed,
+    body: &mut Value,
+) {
     let Ok(dir) = open_attempt(path, id) else {
         return;
     };
@@ -141,21 +149,55 @@ pub(crate) fn attach_failure_logs(path: &Path, id: &str, host: &str, body: &mut 
     let checkout = checkout.map(|path| crate::exec::step_path(Path::new(path)));
     let checkout = checkout.as_deref();
     let paths = checkout.and_then(CheckoutPaths::new);
-    failure_log::attach(body, checkout, |step| {
+    failure_log::attach_with_priority(body, checkout, |step| {
         if !summary.steps.iter().any(|row| {
             row.name == step && row.status == crate::build::StepStatus::Fail && row.log.is_some()
         }) {
             return None;
         }
-        read_in(
-            &dir,
-            &summary,
-            Some(step),
-            None,
-            LogView::Excerpt(paths.as_ref()),
-        )
-        .ok()
+        let view = LogView::Excerpt(paths.as_ref());
+        let tail = read_in(&dir, &summary, Some(step), None, view).ok()?;
+        let priority = reasons(&dir, &summary, step, limits, paths.as_ref());
+        Some(StepExcerpt {
+            priority: priority.into_iter().collect(),
+            tail,
+        })
     });
+}
+
+/// Why the tests of a failed step failed, from its own log: a test of a report has its reason
+/// in the result alone. A step without a named test is searched whole.
+fn reasons(
+    dir: &LogDir,
+    summary: &Summary,
+    step: &str,
+    limits: &Failed,
+    checkout: Option<&CheckoutPaths<'_>>,
+) -> Option<String> {
+    if !single_component(step) {
+        return None;
+    }
+    let file = open_file(dir, Path::new(&format!("{step}.log"))).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = Vec::new();
+    file.take(crate::driver::PARSE_LIMIT)
+        .read_to_end(&mut text)
+        .ok()?;
+    let mut failed = summary.tests.failures.iter().filter(|f| f.step == step);
+    let mut parts: Vec<_> = failed
+        .clone()
+        .filter(|f| f.source.is_none())
+        .map(|f| f.start..f.end)
+        .collect();
+    if failed.next().is_none() {
+        parts.push(0..text.len() as u64);
+    }
+    let ranges = reason::pooled(&text, parts, limits);
+    let masked = read_redacted_ranges(text.as_slice(), &ranges, checkout, false).ok()?;
+    let lines = reason::render(&masked, limits.failed_line_bytes as usize);
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// A file that the run has by its records is not there, as while its output is removed.
@@ -699,11 +741,53 @@ mod tests {
             std::fs::write(dir.join("suite.log"), format!("{diagnostic}\n{sibling}\n")).unwrap();
             let mut body = serde_json::to_value(&s).unwrap();
             body["errors"] = serde_json::json!([{"step": "suite", "message": diagnostic}]);
-            attach_failure_logs(&dir, "id", "host", &mut body);
+            attach_failure_logs(&dir, "id", "host", &Failed::default(), &mut body);
             assert_eq!(
                 body["failure_logs"][0]["text"],
                 "Diff in suite.rs:17:\nDiff in suite.rs:17:\n[redacted]\n"
             );
+        }
+    }
+
+    /// hgl-ai#7234
+    #[test]
+    fn an_excerpt_starts_with_the_reasons_of_its_step() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap().join("id");
+        std::fs::create_dir(&dir).unwrap();
+        let pack = dir.join("work/artifacts/pack");
+        let error = format!("{}: error: token=hunter2", pack.join("a.cpp:3:5").display());
+        let place = format!("{}: error: no x", pack.join("b.cpp:3:5").display());
+        let head = format!("{place}\n\n{error}\n\n");
+        let log = format!("{head}{}the end\n", "warning: unused\n".repeat(9000));
+        std::fs::write(dir.join("suite.log"), &log).unwrap();
+        // One step names no test, and of the other the failed test is not at the error.
+        for (named, want) in [
+            (false, "b.cpp:3:5: error: no x\n[redacted]\n"),
+            (true, "why\n"),
+        ] {
+            let mut s = summary();
+            s.status = crate::build::BuildStatus::Fail;
+            let mut row = StepSummary::new("suite", StepStatus::Fail);
+            row.log = Some("suite.log".into());
+            s.steps.push(row);
+            if named {
+                s.tests.failures.push(crate::build::TestFailure {
+                    step: "suite".into(),
+                    name: "t".into(),
+                    message: "why".into(),
+                    start: head.len() as u64,
+                    end: log.len() as u64,
+                    source: None,
+                });
+            }
+            crate::store::write_final(&dir, &s).unwrap();
+            let mut body = serde_json::to_value(&s).unwrap();
+            attach_failure_logs(&dir, "id", "host", &Failed::default(), &mut body);
+            let text = body["failure_logs"][0]["text"].as_str().unwrap();
+            assert!(text.starts_with(want), "{}", &text[..200]);
+            assert_eq!(text.contains("no x"), !named);
+            assert!(text.ends_with("the end\n") && !text.contains("hunter2"));
         }
     }
 
