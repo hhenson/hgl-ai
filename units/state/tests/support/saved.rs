@@ -751,11 +751,7 @@ async fn a_save_that_fails_between_two_parts_leaves_the_right_ones_after_the_nex
         apply(&a, &held, issue(101), 1).await;
         lists(&counted);
         // Much is written between two saves.
-        let other = "doc.state.alive.other";
-        let mut at = c.hub.doc_create(other, json!({})).await.unwrap();
-        for _ in 0..100 {
-            at = c.hub.doc_update(other, json!({}), at).await.unwrap();
-        }
+        rejection::write_other(c.hub.as_ref()).await;
         counted.fail_part(n, written);
         apply(&a, &held, issue(102), 2).await;
         assert!(counted.part_failed());
@@ -764,7 +760,12 @@ async fn a_save_that_fails_between_two_parts_leaves_the_right_ones_after_the_nex
         assert_eq!(get(&c, "picture.head.a").await["through"], 1);
 
         apply(&a, &held, issue(103), 3).await;
-        assert_eq!(lists(&counted), [""; 0], "{written}");
+        let calls = counted.take_reads();
+        let of = |kind: &str| calls.iter().filter(|c| c.starts_with(kind)).count();
+        assert_eq!(of("list:"), 0, "{written}");
+        // What came between the lost write and the one before, and not since the last save.
+        let looked = if written { 100..150 } else { 0..1 };
+        assert!(looked.contains(&of("at:")), "{written}: {}", of("at:"));
         assert_eq!(get(&c, "picture.head.a").await["through"], 3);
         assert_eq!(saved_folds(&c).await, ["a"], "{written}");
         // A start can use it.

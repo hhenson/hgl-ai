@@ -19,9 +19,6 @@ const PARTS: &str = "doc.state.picture.";
 const MARK: &str = "doc.state.picture.mark";
 // As a string in JSON a part can take twice its size, below the hub's limit.
 const PART_BYTES: usize = 500 * 1024;
-/// How many revisions of the hub are looked at, one by one, for a write that had no
-/// answer. It comes right after another write of this writer.
-const NEAR: u64 = 64;
 /// The issues whose tasks are saved together. Work is mostly on issues with
 /// near numbers, so the parts of old ones stay as they are.
 const GROUP: u64 = 50;
@@ -130,13 +127,14 @@ impl Listed {
         let Some(&Some(after)) = self.unsure.get(key) else {
             return Ok(false);
         };
-        let (from, to) = (after.0 + 1, doc.revision.0);
-        if doc.value["after"] != after.0 || to.saturating_sub(from) > NEAR {
+        if doc.value["after"] != after.0 {
             return Ok(false);
         }
         // A build from before can have written the value again as it was. The hub keeps
-        // some revisions of a key, so the one that it replaced is then there.
-        for at in from..to {
+        // some revisions of a key, so the one that it replaced is then there. That is near
+        // `after`. All of them are looked at only for a write of this writer, which came
+        // soon after the one before.
+        for at in after.0 + 1..doc.revision.0 {
             if hub.doc_get_at(key, Revision(at)).await?.is_some() {
                 return Ok(false);
             }
@@ -369,7 +367,8 @@ async fn save_listed(
         _ => listed.insert(Listed::read(hub, &own).await?),
     };
     kept.retain(|key| listed.parts.contains_key(key));
-    // As it was: the first part then comes right after a write that had its answer.
+    // As it was: the first part then comes soon after a write that had its answer, so
+    // `Listed::knows` has few revisions to look at.
     let revision = hub.doc_update(&own, old, revision).await?;
     listed.last = revision;
     let (sections, used) = put_parts(hub, picture, &kept, listed, reading).await?;

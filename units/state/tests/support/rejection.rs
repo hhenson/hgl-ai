@@ -28,6 +28,18 @@ pub struct Removal {
     pub open: tokio::sync::Notify,
 }
 
+/// Write a document 100 times that no picture has.
+pub async fn write_other(hub: &dyn Hub) {
+    let name = "doc.state.alive.other";
+    for _ in 0..100 {
+        let value = Value::Null;
+        match hub.doc_get(name).await.unwrap() {
+            Some(doc) => hub.doc_update(name, value, doc.revision).await.unwrap(),
+            None => hub.doc_create(name, value).await.unwrap(),
+        };
+    }
+}
+
 impl RejectOnce {
     pub fn new(hub: Arc<dyn Hub>) -> Arc<Self> {
         Arc::new(Self {
@@ -58,7 +70,7 @@ impl RejectOnce {
     }
 
     /// Fail the making of one part of a saved picture, after `n` more of them. With
-    /// `written` only its answer is lost.
+    /// `written` only its answer is lost, and 100 other writes come just before it.
     pub fn fail_part(&self, n: usize, written: bool) {
         *self.part.lock().unwrap() = Some((n, written));
     }
@@ -91,7 +103,7 @@ impl RejectOnce {
 
     /// The names of the documents read since the last call. Among them, in order:
     /// `consume:<durable>` as it is opened, `given` for each delivery of it and
-    /// `publish:<kind>`, and `list:<prefix>`.
+    /// `publish:<kind>`, `list:<prefix>`, and `at:<name>` for one at a revision.
     pub fn take_reads(&self) -> Vec<String> {
         std::mem::take(&mut self.reads.lock().unwrap())
     }
@@ -170,10 +182,14 @@ impl Hub for RejectOnce {
         self.hub.doc_get(name).await
     }
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
+        self.reads.lock().unwrap().push(format!("at:{name}"));
         self.hub.doc_get_at(name, revision).await
     }
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
         let fails = self.fails(name);
+        if fails == Some(true) {
+            write_other(self.hub.as_ref()).await;
+        }
         if fails != Some(false) {
             let made = self.hub.doc_create(name, value).await;
             if fails.is_none() {
