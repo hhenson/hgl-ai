@@ -329,7 +329,7 @@ A full read of the index takes minutes. State does one when
 Each writes one line to the log, `folds the whole history again`, with its reason
 and the event that caused it.
 
-The service answers `health` while it starts. It publishes `up` only once the
+The service answers `health` while it starts. Alone it publishes `up` only once the
 start is done, so `deploy` waits for that and takes no version that cannot
 restore its picture or open its consumer of the events. The check `picture` fails until then. Its detail counts,
 as `picture: reads its history: 12800 of 72007 events read`, and gives the reason
@@ -353,12 +353,24 @@ Where an event that state did not finish is the reason, it names the place.
 
 ### Beside a running state
 
-A build whose fold has no picture can read the history while another state goes on
-writing (hgl-ai#7283). `Projector::read_beside` does one round: it folds what the index
-has, and the next round adds what came since. It does not claim the writer, and the
-only documents that it writes are those of its own fold's saved picture. So the writer
-notices nothing, and its picture stays for a way back. No command calls it yet: that is
-the pair of hgl-ai#7284.
+When two versions that support handoff overlap, the second publishes `up` at once.
+Its `picture` check is OK with `standby: reading`. It answers health, returns
+other requests and leaves the event consumer to the writer. It folds the index
+beside the writer and saves only its own fold's picture.
+
+On SIGTERM the writer keeps serving and asks that standby to catch up. A fresh
+round must finish with no blocked entry and at most a second's allowance of
+new entries. The writer then drains and releases its service lease. The standby
+claims the writer, folds the remaining entries onto its copy, repairs documents
+and opens the event consumer. An invalidated copy goes through normal recovery.
+The service lease lasts two minutes and renews every minute. If the writer dies,
+the standby can take over at expiry.
+
+With no registered standby the writer stops as usual. With one it waits up to
+`handoff_seconds` in `[state]` (1 to 86400, default 7200). If the standby dies or
+misses the deadline, the writer keeps serving. Start a replacement if needed and
+send SIGTERM again. An earlier reply cannot release the writer. A standby told
+to stop exits without claiming. Both settings are checked by `state health`.
 
 - It reads at most `beside_reads_per_second` entries of the index a second, from 1 to
   10,000, in `[state]` of the host file. Without it that is 250: a million events
@@ -372,7 +384,7 @@ the pair of hgl-ai#7284.
   missing, and that no later event gives, still makes that start read everything.
 - The picture that a round keeps in memory has every document only if this process read
   the whole history. After a restart from a saved picture it has those that changed
-  since, and the copies kept for late links. No start uses it yet.
+  since, and the copies kept for late links.
 - A `skip`, an `unskip`, a `rebuild`, an event at an earlier place, or a late link that is
   too far back makes the next round read everything again.
 - An event that the writer did not finish holds the rounds back, and no picture is saved,

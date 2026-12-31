@@ -505,3 +505,150 @@ async fn the_limit_holds_for_what_a_skip_reads_again() {
         clock.advance(chrono::Duration::seconds(1));
     }
 }
+
+// Wait for the committed index entry, so a subsequent round includes it.
+async fn deliver(bus: &MemoryHub, c: &Ctx, n: u64) -> u64 {
+    use futures::TryStreamExt;
+    let mut event = issue(n);
+    event["env"]["id"] = json!(format!("pair-{n}"));
+    let place = bus.inject("evt.forge.issue", serde_json::to_vec(&event).unwrap());
+    let key = format!("doc.state.event.{:020}", place.seq);
+    let writes = c.hub.doc_watch(&key).await.unwrap();
+    let committed = writes.try_filter(|d| futures::future::ready(d.value["pending"] != true));
+    futures::pin_mut!(committed);
+    committed.try_next().await.unwrap().unwrap();
+    place.seq
+}
+
+#[tokio::test]
+async fn a_stop_waits_for_the_reader_and_only_the_successor_takes_the_tail() {
+    use futures::{TryStreamExt, channel::mpsc};
+    use hgl_ai_state::serve;
+    let (bus, clock) = MemoryHub::scripted();
+    bus.only("req.*.health", &["operator"]);
+    let operator = bus.connect("operator");
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let limit = chrono::Duration::minutes(3);
+    let (first, stop) = mpsc::unbounded();
+    let old = tokio::spawn(serve(c.hub.clone(), of("old"), limit, stop));
+    let seq = deliver(&bus, &c, 101).await;
+    let original = writer(&c).await;
+    assert_eq!(saved::health(&operator).await["level"], "ok");
+
+    let reading = bus.gate(&format!("get:doc.state.event.{seq:020}"));
+    let (second, stop) = mpsc::unbounded();
+    let standby = of("new");
+    let counted = rejection::RejectOnce::new(Arc::new(bus.connect("state")));
+    let new = tokio::spawn(serve(counted.clone(), standby.clone(), limit, stop));
+    reading.reached().await;
+    assert_eq!(
+        bus.stored()
+            .iter()
+            .filter(|s| s.subject == "evt.state.up")
+            .count(),
+        2
+    );
+    let check = standby.checks(&c).await;
+    assert_eq!(check[0].detail, "standby: reading");
+    assert_eq!(check[0].level, hgl_ai_kit::Level::Ok);
+    let mut tickets = c.hub.doc_watch("doc.state.handoff").await.unwrap();
+    let _registered = tickets.try_next().await.unwrap().unwrap();
+    first.unbounded_send(()).unwrap();
+    let asked = tickets.try_next().await.unwrap().unwrap();
+    assert!(asked.value["request"].is_string());
+    // A full lease passes while the reader is behind. The same owner
+    // renews throughout the wait.
+    let mut leases = c.hub.doc_watch("doc.state.service").await.unwrap();
+    let owner = leases.try_next().await.unwrap().unwrap();
+    for _ in 0..2 {
+        clock.advance(chrono::Duration::minutes(1));
+        let renewed = leases.try_next().await.unwrap().unwrap();
+        assert_eq!(
+            owner.value["_lease"]["token"],
+            renewed.value["_lease"]["token"]
+        );
+    }
+    assert_eq!(saved::health(&operator).await["level"], "ok");
+    let more = deliver(&bus, &c, 102).await;
+    assert_eq!(writer(&c).await, original);
+
+    let claim = bus.gate("put:doc.state.event.writer");
+    reading.open();
+    claim.reached().await;
+    old.await.unwrap().unwrap();
+    assert_eq!(get(&c, "picture.head.new").await["through"], more);
+    assert_eq!(saved::health(&operator).await["detail"], "standby: reading");
+    // The writer indexes both up events as well.
+    assert_eq!(entries(&counted), (1..=more).collect::<Vec<_>>());
+    // Already published when the new consumer opens.
+    let mut tail = issue(103);
+    tail["env"]["id"] = json!("pair-tail");
+    let place = bus.inject("evt.forge.issue", serde_json::to_vec(&tail).unwrap());
+    claim.open();
+    deliver(&bus, &c, 104).await;
+    assert_ne!(
+        get(&c, &format!("event.{:020}", place.seq)).await["pending"],
+        true
+    );
+    let later = entries(&counted);
+    assert!(later.iter().all(|&place| place > more), "{later:?}");
+    assert_ne!(writer(&c).await, original);
+    assert_eq!(get(&c, "event.writer").await["fold"], "new");
+    assert_eq!(saved::health(&operator).await["level"], "ok");
+    second.unbounded_send(()).unwrap();
+    new.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_dead_standby_cannot_retire_the_writer_even_after_the_limit() {
+    use futures::{TryStreamExt, channel::mpsc};
+    use hgl_ai_state::serve;
+    let (bus, clock) = MemoryHub::scripted();
+    bus.only("req.*.health", &["operator"]);
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let limit = chrono::Duration::seconds(10);
+    let (first, stop) = mpsc::unbounded();
+    let old = tokio::spawn(serve(c.hub.clone(), of("old"), limit, stop));
+    let seq = deliver(&bus, &c, 201).await;
+    let original = writer(&c).await;
+    let reading = bus.gate(&format!("get:doc.state.event.{seq:020}"));
+    let (second, stop) = mpsc::unbounded();
+    let new = tokio::spawn(serve(
+        Arc::new(bus.connect("state")),
+        of("dead"),
+        limit,
+        stop,
+    ));
+    reading.reached().await;
+    second.unbounded_send(()).unwrap();
+    new.await.unwrap().unwrap();
+    let mut tickets = c.hub.doc_watch("doc.state.handoff").await.unwrap();
+    let _registered = tickets.try_next().await.unwrap().unwrap();
+    first.unbounded_send(()).unwrap();
+    let asked = tickets.try_next().await.unwrap().unwrap();
+    clock.advance(limit);
+    // Even a reply arriving at the deadline cannot retire the writer.
+    let mut late = asked.value.clone();
+    late["ready"] = late["request"].clone();
+    c.hub
+        .doc_update("doc.state.handoff", late, asked.revision)
+        .await
+        .unwrap();
+    let _late = tickets.try_next().await.unwrap().unwrap();
+    // A second challenge proves the first wait ended and its answer expired.
+    first.unbounded_send(()).unwrap();
+    let again = tickets.try_next().await.unwrap().unwrap();
+    assert_ne!(asked.value["request"], again.value["request"]);
+    clock.advance(limit);
+    deliver(&bus, &c, 202).await;
+    assert_eq!(writer(&c).await, original);
+    assert_eq!(saved::health(&bus.connect("operator")).await["level"], "ok");
+    drop(first);
+    old.await.unwrap().unwrap();
+}

@@ -6,7 +6,9 @@ mod days;
 mod delivery;
 mod fleet;
 mod late;
+mod pair;
 mod pipeline;
+pub use pair::serve;
 pub mod program;
 mod reading;
 mod rebuild;
@@ -1860,7 +1862,10 @@ impl Projector {
     async fn load(&self, hub: &dyn Hub) -> Result<()> {
         let mut slot = self.0.slot.lock().await;
         let reading = &self.0.reading;
-        let mut picture = restore(hub, None, None, reading).await?;
+        let mut picture = match slot.take() {
+            Some(p) if p.writer == 0 => beside::take_over(hub, p, reading).await?,
+            _ => restore(hub, None, None, reading).await?,
+        };
         let added = picture.compare_usual(reading.shown);
         publish(hub, &mut picture, reading).await?;
         for key in added {
@@ -2146,27 +2151,38 @@ pub async fn start_with(
     hub: Arc<dyn Hub>,
     projector: Projector,
 ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Running> {
-    let reading = &projector.0.reading;
-    reading.begin();
-    let (gated, gate) = reading::gate(hub.clone(), projector.clone());
+    let (running, gate) = listen(hub.clone(), &projector, false).await?;
+    if let Err(e) = activate(hub.as_ref(), &projector, gate).await {
+        let _ = running.stop().await;
+        return Err(e);
+    }
+    Ok(running)
+}
+
+async fn listen(
+    hub: Arc<dyn Hub>,
+    projector: &Projector,
+    standby: bool,
+) -> hgl_ai_kit::hub::Result<(hgl_ai_kit::Running, reading::Gate)> {
+    projector.0.reading.begin(standby);
+    let (gated, gate) = reading::gate(hub, projector.clone(), standby);
     let running = Service::new("state", env!("CARGO_PKG_VERSION"), gated)
         .consume(&schema::events())
         .override_versions(&[1, 2])
         .ways(command::WAYS)
         .start(projector.clone())
         .await?;
-    let loaded = projector.load(hub.as_ref()).await;
-    reading.end();
-    let opened = match loaded {
-        Ok(()) => gate.open(hub.as_ref()).await,
-        Err(e) => Err(start_error(e)),
-    };
-    if let Err(e) = opened {
-        // The first failure is the one to report.
-        let _ = running.stop().await;
-        return Err(e);
-    }
-    Ok(running)
+    Ok((running, gate))
+}
+
+async fn activate(
+    hub: &dyn Hub,
+    projector: &Projector,
+    gate: reading::Gate,
+) -> hgl_ai_kit::hub::Result<()> {
+    projector.load(hub).await.map_err(start_error)?;
+    projector.0.reading.end();
+    gate.open(hub).await
 }
 fn start_error(e: anyhow::Error) -> HubError {
     e.downcast::<HubError>()

@@ -154,3 +154,30 @@ impl Picture {
         }
     }
 }
+
+// The consumer has drained. Claim before listing the tail, exactly as on
+// a cold start. An invalidated prefix goes through normal recovery.
+pub(super) async fn take_over(
+    hub: &dyn Hub,
+    picture: Picture,
+    reading: &Reading,
+) -> Result<Picture> {
+    let claim = rebuild::claim_writer(hub, Some(&reading.fold)).await?;
+    if picture.epoch == claim.epoch
+        && picture.unsettled.is_none()
+        && given_again(hub, &picture, reading).await?.is_none()
+        && let Ok(mut p) = add(hub, picture, reading).await?
+    {
+        p.writer = claim.revision.0;
+        if (p.whole || p.pending_tail.is_some())
+            && repair_partial(hub, &mut p, &BTreeMap::new(), reading).await?
+        {
+            return restore(hub, None, None, reading).await;
+        }
+        if p.whole || mend_other(hub, &mut p, reading).await?.is_none() {
+            p.resave = true;
+            return Ok(p);
+        }
+    }
+    restore(hub, None, None, reading).await
+}
