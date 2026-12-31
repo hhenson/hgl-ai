@@ -23,6 +23,7 @@ pub(in super::super::super) struct FailReads {
     pub hub: Arc<dyn Hub>,
     pub invalid: Option<&'static str>,
     pub lose_create: Option<String>,
+    pub stream_failures: Mutex<VecDeque<bool>>,
     pub listings: Mutex<Vec<String>>,
     pub reads: Mutex<VecDeque<String>>,
     /// For each next update of a document named here, whether its answer is lost.
@@ -38,6 +39,7 @@ impl FailReads {
             hub,
             invalid: None,
             lose_create: None,
+            stream_failures: Default::default(),
             listings: Default::default(),
             reads: Default::default(),
             answers: Default::default(),
@@ -188,6 +190,9 @@ impl Hub for FailReads {
     }
 
     async fn stream_state(&self, of: &str) -> Result<StreamState> {
+        if self.stream_failures.lock().unwrap().pop_front() == Some(true) {
+            return Err(HubError::NoRoute(of.into()));
+        }
         self.hub.stream_state(of).await
     }
 

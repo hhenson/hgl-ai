@@ -59,6 +59,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         order: std::array::from_fn(|_| Mutex::new(())),
         deferred: Default::default(),
         snapshots: Default::default(),
+        anchors: Default::default(),
         kept: Default::default(),
         stats: Arc::default(),
     })

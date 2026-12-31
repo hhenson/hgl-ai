@@ -1,0 +1,13 @@
+{
+  "name": "compiler",
+  "paths": [
+    "build-tool.sh"
+  ],
+  "run": "sh build-tool.sh",
+  "platforms": [
+    "linux"
+  ],
+  "mode": "plain",
+  "output": "out/compiler",
+  "git": "tool-src"
+}

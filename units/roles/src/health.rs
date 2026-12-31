@@ -136,7 +136,17 @@ pub fn checks(env: &Env, host_file: Option<&Path>) -> Vec<Check> {
     checks_with(
         host_file,
         |key| env_var(env, key),
-        |_| probe_git(path_override.as_deref()),
+        |_| {
+            // Health must not write the last-good settings or take their lock.
+            let path = host_file
+                .map(Path::to_owned)
+                .or_else(|| settings::host_file_from(|key| env_var(env, key)).ok());
+            let limits = match path.as_deref().map(limits::inspect_file) {
+                Some(SettingsInspect::Loaded(limits)) => limits,
+                _ => Limits::default(),
+            };
+            probe_git(path_override.as_deref(), &limits)
+        },
     )
 }
 
@@ -172,12 +182,6 @@ fn sanitize_check(mut check: Check) -> Check {
     check.detail = clean_detail(&check.detail);
     check.fix = check.fix.map(|fix| clean_detail(&fix));
     check
-}
-
-fn read_bounded_pipe(pipe: impl Read, limit: u64) -> std::io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    pipe.take(limit).read_to_end(&mut buf)?;
-    Ok(buf)
 }
 
 fn is_git_version(line: &str) -> bool {
@@ -226,7 +230,26 @@ pub(crate) fn parse_git_version(
     Ok(first.to_owned())
 }
 
-fn probe_git(env_path: Option<&OsStr>) -> std::result::Result<String, String> {
+fn probe_git(env_path: Option<&OsStr>, limits: &Limits) -> std::result::Result<String, String> {
+    // Called by synchronous health, including from programs with their own runtime.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("starting git probe: {e}"))?;
+                runtime.block_on(git_version(env_path, limits))
+            })
+            .join()
+            .unwrap_or_else(|_| Err("git probe failed".into()))
+    })
+}
+
+async fn git_version(
+    env_path: Option<&OsStr>,
+    limits: &Limits,
+) -> std::result::Result<String, String> {
     let mut cmd = std::process::Command::new("git");
     cmd.arg("--version")
         .current_dir(Path::new("/"))
@@ -243,20 +266,18 @@ fn probe_git(env_path: Option<&OsStr>) -> std::result::Result<String, String> {
     if let Some(path) = env_path {
         cmd.env("PATH", path);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("cannot run git: {e}"))?;
-    let stdout_pipe = child.stdout.take().expect("piped stdout");
-    let stderr_pipe = child.stderr.take().expect("piped stderr");
-    let limit = GIT_OUTPUT_LIMIT;
-    let (stdout, stderr) = std::thread::scope(|scope| {
-        let err_read = scope.spawn(move || read_bounded_pipe(stderr_pipe, limit));
-        let out = read_bounded_pipe(stdout_pipe, limit);
-        let err = err_read.join().expect("stderr reader thread");
-        (out, err)
-    });
-    let status = child.wait().map_err(|e| format!("waiting for git: {e}"))?;
-    let stdout = stdout.map_err(|e| format!("reading git stdout: {e}"))?;
-    let stderr = stderr.map_err(|e| format!("reading git stderr: {e}"))?;
-    parse_git_version(status.success(), status.code(), &stdout, &stderr)
+    let out = crate::child::first_with_limits(
+        &mut cmd.into(),
+        &crate::child::Stop::new(&Env::new()),
+        Some(&limits::HELP_ANSWER),
+        crate::child::Prefix::Bytes(GIT_OUTPUT_LIMIT),
+        Some(limits),
+    )
+    .await
+    .map_err(|e| format!("cannot run git: {e}"))?
+    .map_err(|why| format!("git --version: {why}"))?;
+    let stderr = &out.stderr[..out.stderr.len().min(GIT_OUTPUT_LIMIT as usize)];
+    parse_git_version(out.status.success(), out.status.code(), &out.stdout, stderr)
 }
 
 fn check_git(
@@ -623,8 +644,9 @@ mod tests {
     use hgl_ai_kit::way::Level;
     use serde_json::{Value, json};
     use std::ffi::CString;
-    use std::io::Cursor;
     use std::os::unix::ffi::OsStrExt as _;
+
+    crate::integration_items!("src_health.rs");
 
     struct StubRoles {
         env: Env,
@@ -927,8 +949,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn parse_git_version_validates_output_and_bounds_pipes() {
+    #[tokio::test]
+    async fn parse_git_version_validates_output_and_bounds_pipes() {
         let linux = b"git version 2.47.0\n";
         assert_eq!(
             parse_git_version(true, Some(0), linux, b""),
@@ -958,7 +980,10 @@ mod tests {
 
         // Pipe capture caps retained bytes at GIT_OUTPUT_LIMIT.
         let noisy = vec![b'x'; (GIT_OUTPUT_LIMIT as usize) * 3];
-        let capped = read_bounded_pipe(Cursor::new(noisy), GIT_OUTPUT_LIMIT).unwrap();
+        let capped = crate::child::Prefix::Bytes(GIT_OUTPUT_LIMIT)
+            .read(noisy.as_slice())
+            .await
+            .unwrap();
         assert_eq!(capped.len(), GIT_OUTPUT_LIMIT as usize);
     }
 
@@ -983,6 +1008,8 @@ mod tests {
         for expected in [
             "run_grace=15s",
             "run_kill_wait=5s",
+            "prepare_answer=600s",
+            "state_sweep=86400s",
             "forge_answer=600s",
             "child_grace=5s",
             "child_kill_wait=5s",

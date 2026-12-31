@@ -2055,3 +2055,25 @@ async fn decisions_settle_clock_starts_at_http_dispatch() {
     assert!(!rig.at(12)[0].contains("newest word"));
     running.stop().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_decision_cursor_waits_for_the_stream_read_inside_save() {
+    let mut rig = Rig::new();
+    let faults = rig.faulty();
+    let body = with(decision("dec-1"), json!({"issue":"demo#12"}));
+    let event = draft(decisions::DECIDED, "e-1", body, None);
+    let place = rig.bus.connect("owner").publish(event).await.unwrap().place;
+    // The scan succeeds. Looking up the stream for the new item fails once.
+    faults.stream_failures.lock().unwrap().extend([false, true]);
+    let mut scan = std::pin::pin!(decisions::load(&rig.ingress));
+    assert!(futures::poll!(scan.as_mut()).is_pending());
+    assert!(faults.stream_failures.lock().unwrap().is_empty());
+    let cursor = "doc.forge.decisions";
+    assert!(faults.doc_get(cursor).await.unwrap().is_none());
+    rig.clock.advance(chrono::Duration::seconds(1));
+    scan.await.unwrap();
+    let saved = faults.doc_get(cursor).await.unwrap().unwrap();
+    assert_eq!(saved.value["seq"], place.seq);
+    let key = format!("doc.forge.recorded.{}", crate::fact::digest("e-1"));
+    assert!(faults.doc_get(&key).await.unwrap().is_some());
+}

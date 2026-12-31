@@ -523,3 +523,50 @@ async fn an_overflow_entry_stays_reachable_when_the_parent_has_room_again() {
     index::clear(&hub, &second, current).await;
     assert!(ingress.outstanding(prefix).await.unwrap().is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_index_page_reserves_the_longest_revision_header() {
+    use crate::adaptor::recovery as index;
+    let (bus, _) = MemoryHub::scripted();
+    let hub = bus.connect(ROLE);
+    let root = "doc.forge.owed.v2.receipt";
+    let first = &format!("doc.forge.receipt.a{}", "x".repeat(MAX_DOC_BYTES / 2));
+    index::mark(&hub, first).await.unwrap();
+    let mut full = hub.doc_get(root).await.unwrap().unwrap().value;
+    let second = "doc.forge.receipt.b";
+    full["entries"][second] = full["entries"][first.as_str()].clone();
+    // The two entries would fit the JSON budget exactly.
+    let padding = MAX_DOC_BYTES - serde_json::to_vec(&full).unwrap().len();
+    let key = format!("{second}{}", "x".repeat(padding));
+    index::mark(&hub, &key).await.unwrap();
+    let header = format!(
+        "NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: {}\r\n\r\n",
+        u64::MAX
+    );
+    for write in bus.writes() {
+        let bytes = serde_json::to_vec(&write.value).unwrap().len() + header.len();
+        assert!(bytes <= MAX_DOC_BYTES, "{} needs {bytes} bytes", write.name);
+    }
+    assert!(index::ticket(&hub, &key).await.unwrap().is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn migrating_live_receipts_writes_the_page_once() {
+    let (bus, _) = MemoryHub::scripted();
+    let ingress = receiver(&bus);
+    let prefix = "doc.forge.receipt.";
+    for id in 0..64 {
+        ingress
+            .hub
+            .doc_create(&format!("{prefix}{id}"), json!({"settled":false}))
+            .await
+            .unwrap();
+    }
+    assert_eq!(ingress.unfinished(prefix).await.unwrap().len(), 64);
+    let pages = bus
+        .writes()
+        .into_iter()
+        .filter(|w| w.name.starts_with("doc.forge.owed."))
+        .count();
+    assert_eq!(pages, 1);
+}
