@@ -813,6 +813,9 @@ impl Plan {
                 add(unit, version);
             }
         }
+        for (unit, o) in hosts.values().flat_map(|h| &h.observed) {
+            add(unit, &o.version);
+        }
         let units: Vec<_> = self.places.iter().flat_map(|p| p.landings.keys()).collect();
         let most = self.limits.landings;
         let latest = |unit: &str, end: u64| {
@@ -1346,6 +1349,21 @@ mod tests {
         }
         assert!(!own_order(&hgl_ai_kit::hub::new_id()));
         assert_eq!(sequence(&format!("+{id}")), None);
+    }
+
+    /// Or its manifest could go, which each roll of another unit reads.
+    #[test]
+    fn a_version_that_is_only_observed_is_in_use() {
+        let observed = Observed {
+            version: "3".repeat(40),
+            place: "program hgl-ai-roles".into(),
+        };
+        let host = Host {
+            observed: Map::from([("roles".into(), observed)]),
+            ..Default::default()
+        };
+        let live = plan().live_versions(&Map::from([("demo".into(), host)]));
+        assert_eq!(live, Set::from([("roles".into(), "3".repeat(40))]));
     }
 
     #[test]
