@@ -3921,7 +3921,6 @@
             "attempts_hub_percent": {"type": "integer", "minimum": 0, "maximum": 100},
             "overdue_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "override_request_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-            "review_search_limit": {"description": "Must equal the effective coordinator.review_search_limit so both judges can prove the same reviews.", "type": "integer", "minimum": 1, "maximum": 10000000},
             "review_value_bytes": {"type": "integer", "minimum": 16, "maximum": 16384},
             "review_reason_bytes": {"type": "integer", "minimum": 16, "maximum": 16384},
             "policy_id_bytes": {"type": "integer", "minimum": 16, "maximum": 16384},
@@ -4028,7 +4027,7 @@
       "description": "Dispatch tuning. document_reads defaults to 64 concurrent reads. bind_seconds still needs a local value. Search and output limits never relax review requirements.",
       "properties": {
         "history_reads": {"type": "integer", "minimum": 1, "maximum": 1024},
-        "review_search_limit": {"description": "Must equal the effective lander.figures.review_search_limit so both judges can prove the same reviews.", "type": "integer", "minimum": 1, "maximum": 10000000},
+        "review_search_limit": {"description": "Stage assignments tried on one review path. The coordinator and the lander's judge both read this limit. Default 100000.", "type": "integer", "minimum": 1, "maximum": 10000000},
         "round_evidence_bytes": {"type": "integer", "minimum": 64, "maximum": 1200},
         "escalation_bytes": {"type": "integer", "minimum": 64, "maximum": 16384},
         "review_value_bytes": {"type": "integer", "minimum": 16, "maximum": 16384},
@@ -4105,7 +4104,6 @@
         },
         "title_chars": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "first_days": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "usual_most_recent": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "reads": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "kept": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "wait_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295}
@@ -4149,6 +4147,7 @@
         "release_headlines": {"type": "integer", "minimum": 1, "maximum": 20},
         "stall_repeat_min_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
         "stall_repeat_max_seconds": {"type": "integer", "minimum": 1, "maximum": 604800},
+        "wake_gather_minutes": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "Minutes to gather events when wakes.gather_minutes is absent. Default 5. Preserve zero and cap the interval at wake_most_minutes."},
         "wake_most_minutes": {"type": "integer", "minimum": 1, "maximum": 10080},
         "wake_row_bytes": {"type": "integer", "minimum": 512, "maximum": 16384},
         "gate_speed": {
@@ -4156,7 +4155,7 @@
           "description": "Ordered repositories for gate speed reports. The first is the release repository named on the freeze-lift page. Absence inherits the file list. An empty list disables reporting.",
           "items": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"}
         },
-        "gate_speed_hours": {"type": "integer", "minimum": 1, "maximum": 8760},
+        "gate_speed_hours": {"type": "integer", "minimum": 1, "maximum": 8760, "description": "Number of hourly gate speed reports to keep. Keep the most recent 24 by default."},
         "target_ms": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "digest": {
           "type": "object",
@@ -4532,6 +4531,7 @@
       "properties": {
         "attempts": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "shadow_days": {"type": "integer", "minimum": 1, "maximum": 3650},
+        "max_ways": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Limit on rows when adding to ways. Default 60. A larger existing section may shrink or stay the same size."},
         "max_warnings": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "max_preview_bytes": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "max_log_keys": {"type": "integer", "minimum": 1, "maximum": 4294967295}
@@ -4576,29 +4576,29 @@
         "usual_durations": {"type": "integer", "minimum": 1, "maximum": 50},
         "beside_reads_per_second": {"type": "integer", "minimum": 1, "maximum": 10000},
         "rebuild_attempts": {"type": "integer", "minimum": 1, "maximum": 255},
-        "kept_days": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "lines": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "text_chars": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "head": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "points": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "near": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "turn": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+        "event_keep_days": {"type": "integer", "minimum": 1, "maximum": 14, "description": "Days of event history available to rebuild complete UTC days. Default 14. Never exceed the hub's retention."},
+        "day_lines": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Lines per day document. Default 2000."},
+        "day_bytes": {"type": "integer", "minimum": 1024, "maximum": 1048576, "description": "Byte budget per day document, including reserved space for other fields. Default 524288."},
+        "text_chars": {"type": "integer", "minimum": 1, "maximum": 300, "description": "Characters per day entry's text. Default 300."},
+        "points": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Unresolved links for which to keep a snapshot for replay. Default 8."},
+        "near": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Number of events at the end of a full read eligible for replay snapshots. Default 1000."},
+        "turn": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Processing steps between yields to answer requests. Default 64."},
         "lag_ms": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "index_reads": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "part_bytes": {"type": "integer", "minimum": 1, "maximum": 1114112},
+        "part_bytes": {"type": "integer", "minimum": 1, "maximum": 524288, "description": "Bytes per saved part before JSON string escaping. Default 512000."},
         "thread_part_bytes": {"type": "integer", "minimum": 1, "maximum": 1114112},
-        "history_bytes": {"type": "integer", "minimum": 1, "maximum": 1114112}
+        "usual_bytes": {"type": "integer", "minimum": 1024, "maximum": 1114112, "description": "Byte budget per repository's usual-duration document, including reserved space for other fields. Default 524288."}
       }
     },
     "tree": {
       "type": "object",
-      "description": "By host. Staleness and cleanup ages in seconds. stale_after defaults to 259200. Existing work roots and clone destinations only.",
+      "description": "By host. stale_after and git_lock_age_guard are in seconds. stale_after defaults to 259200. Existing work roots and clone destinations only.",
       "properties": {
         "stale_after": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
         "git_lock_age_guard": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
-        "remove_open": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
+        "remove_open": {"type": "object", "description": "Directory levels held open during removal before moving a subtree up for another pass. Default 32.", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
         "tips_per_command": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
-        "reason_chars": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
+        "reason_chars": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4096}},
         "file_bytes": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
         "place_bytes": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
         "names_bytes": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
@@ -4618,12 +4618,13 @@
       "description": "Retention and report limits within storage and message bounds. seat_days defaults to 92.",
       "properties": {
         "seat_days": {"type": "integer", "minimum": 1, "maximum": 366},
-        "days": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+        "spent_retry_s": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Seconds between retries publishing spent usage. Default 30."},
+        "done_cache_bytes": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "Bytes for cached summaries and completed task rows. Default 900000. Zero disables caching."},
         "max_unparsed": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "max_unparsed_chars": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "model_chars": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "report_rows": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "report_bytes": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+        "max_unparsed_chars": {"type": "integer", "minimum": 1, "maximum": 240},
+        "model_chars": {"type": "integer", "minimum": 18, "maximum": 128},
+        "report_rows": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Newest completed task rows to collect before skipping older branches of a public rollup. Defaults to report_bytes divided by 120, rounded down to at least one row (7500 by default)."},
+        "report_bytes": {"type": "integer", "minimum": 1, "maximum": 1114112, "description": "Bytes per public rollup document. Default 900000."},
         "wait_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295}
       }
     },

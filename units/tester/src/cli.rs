@@ -1518,6 +1518,12 @@ mod list_and_speed {
             words(&["--repo", "other", "--limit", "1"]),
         ] {
             let done = client(cut.as_ref(), "list", &args, None).await.unwrap();
+            // One key listing and exactly two reads through the last match.
+            assert_eq!(
+                cut.document_calls
+                    .swap(0, std::sync::atomic::Ordering::SeqCst),
+                3
+            );
             assert_eq!(done.value[0]["id"], "20261218-100004-000004");
         }
         assert!(cut.doc_get(older).await.is_err());

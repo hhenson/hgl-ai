@@ -1,6 +1,7 @@
 {
   "coordinator": {
     "document_reads": 1024,
+    "review_search_limit": 100000,
     "follow": {
       "demo": {
         "enabled": true,
@@ -39,12 +40,10 @@
     },
     "train_repositories": {
       "demo": true
-    },
-    "figures": {
-      "review_search_limit": 100000
     }
   },
   "notifier": {
+    "wake_gather_minutes": 0,
     "gate_speed": [
       "demo",
       "tools"
@@ -81,6 +80,7 @@
     "usual_durations": 50
   },
   "usage": {
+    "done_cache_bytes": 0,
     "seat_days": 366
   },
   "watcher": {

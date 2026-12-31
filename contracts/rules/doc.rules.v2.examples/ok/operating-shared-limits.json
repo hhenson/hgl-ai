@@ -1,6 +1,6 @@
 {
   "lander": {
-    "figures": {"trains": 2, "review_search_limit": 50000},
+    "figures": {"trains": 2},
     "batch": {"demo": 4, "tools": 8},
     "hold_labels": {"tools": []},
     "write_v5": {"tools": true}

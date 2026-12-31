@@ -5,6 +5,10 @@ use super::*;
 #[error("build id is already taken")]
 pub(super) struct IdTaken;
 
+#[derive(Debug, thiserror::Error)]
+#[error("conflicting build was withdrawn")]
+pub(super) struct Withdrawn;
+
 /// A build that had left the queue is in it again: a release whose input was replaced, or
 /// one that waited for a place when the last was given.
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +99,7 @@ pub(super) async fn replace_work(
     mut leader: Doc,
     by: &str,
     r: &Value,
+    borrower: Option<&Value>,
 ) -> Result<()> {
     loop {
         let replaced = &leader.value["replaced"];
@@ -104,6 +109,13 @@ pub(super) async fn replace_work(
                 "already replaced by {0}; name that build, and see `hgl-ai build status {0}`",
                 replaced["by"].as_str().unwrap_or("another")
             );
+        }
+        // Each attempt needs its own borrower revision. Recovery may have
+        // invalidated the previous source revision and released the note.
+        if let Some(old) = borrower {
+            Worker::note_fresh(h, m, old).await?;
+        }
+        if !replaced.is_null() {
             return Ok(());
         }
         leader.value["replaced"] = json!({"by":by,"override":m.env.id});
@@ -151,7 +163,8 @@ pub(super) async fn settle_fresh(h: &dyn Hub, id: &str) -> Result<()> {
         let Some(fresh) = fresh_of(&d.value).map(str::to_owned) else {
             return Ok(());
         };
-        let source = get(h, work(&d.value)).await?.value;
+        let leader = get(h, work(&d.value)).await?;
+        let source = leader.value;
         let of = &source["replaced"];
         let noted = d.value["freshening"].is_string();
         if of["override"] == fresh {
@@ -162,6 +175,14 @@ pub(super) async fn settle_fresh(h: &dyn Hub, id: &str) -> Result<()> {
             d.value["replaced"] = replaced;
         } else if !noted {
             return Ok(());
+        } else if of.is_null() {
+            // Fence a source write still in flight before releasing the borrower.
+            // A later attempt must renew the note, invalidating our borrower CAS.
+            match h.doc_update(&leader.name, source, leader.revision).await {
+                Ok(_) => {}
+                Err(HubError::Conflict { .. }) => continue,
+                Err(e) => return Err(e.into()),
+            }
         }
         d.value.as_object_mut().unwrap().remove("freshening");
         match h.doc_update(&d.name, d.value, d.revision).await {
@@ -291,16 +312,12 @@ impl Worker {
                 let borrowed = work(old) != old["id"]
                     && old["ready_placement"].is_string()
                     && (replaced.is_null() || replaced["override"] == m.env.id);
-                let replaces = async {
-                    if borrowed {
-                        self.note_fresh(h.as_ref(), m, old).await?;
-                    }
-                    replace_work(h.as_ref(), m, leader, &id, &r).await
-                };
+                let replaces =
+                    replace_work(h.as_ref(), m, leader, &id, &r, borrowed.then_some(old));
                 if let Err(error) = replaces.await {
                     // Each of the two writes can have taken effect. A refusal leaves neither,
                     // and otherwise the note stays until the replacement is submitted.
-                    let took = self.insist(h.as_ref(), &id, || async {
+                    let took = self.finish_submission(h.as_ref(), &id, || async {
                         settle_fresh(h.as_ref(), field(old, "id")?).await?;
                         let work = get(h.as_ref(), work(old)).await?.value;
                         Ok(work["replaced"]["override"] == m.env.id)
@@ -343,7 +360,7 @@ impl Worker {
             let reply = self.submit_replacement(&h, &of, r).await;
             // Now, as the ID was not reserved and could change.
             let old = field(old, "id")?;
-            self.insist(h.as_ref(), old, || settle_fresh(h.as_ref(), old))
+            self.finish_submission(h.as_ref(), old, || settle_fresh(h.as_ref(), old))
                 .await?;
             return reply;
         }
@@ -352,7 +369,7 @@ impl Worker {
 
     /// `fresh` of the placed Ready `old`, which borrowed its result: its own record says first
     /// that this one is about to answer it, so that the fence of its tester cannot too.
-    pub(super) async fn note_fresh(&self, h: &dyn Hub, m: &Message, old: &Value) -> Result<()> {
+    async fn note_fresh(h: &dyn Hub, m: &Message, old: &Value) -> Result<()> {
         loop {
             let mut d = get(h, field(old, "id")?).await?;
             let replaced = &d.value["replaced"];
@@ -361,10 +378,18 @@ impl Worker {
                 replaced.is_null() || replaced["override"] == m.env.id,
                 "already replaced by {now}; name that build, and see `hgl-ai build status {now}`"
             );
-            if !replaced.is_null() || d.value["freshening"] == m.env.id {
+            if !replaced.is_null() {
                 return Ok(());
             }
-            // In the place of one that stopped before it replaced the work.
+            if d.value["freshening"].is_string() && d.value["freshening"] != m.env.id {
+                let id = field(old, "id")?;
+                settle_fresh(h, id).await?;
+                ensure!(
+                    get(h, id).await?.value["freshening"].is_null(),
+                    "another fresh build is pending"
+                );
+                continue;
+            }
             d.value["freshening"] = m.env.id.clone().into();
             match h.doc_update(&d.name, d.value, d.revision).await {
                 Ok(_) => return Ok(()),
