@@ -41,6 +41,31 @@ pub(crate) fn watched(doc: &Value) -> impl Iterator<Item = Target> {
     known.map(|issue| (issue.full_repo, issue.number))
 }
 
+const UNACCOUNTED: &str =
+    "the history does not account for a sighting of this label (first in seen when whole)";
+
+/// The writer puts the first unexplained label first in a complete list.
+/// Only a committed read has that order. A webhook can rewrite it afterwards.
+pub(crate) fn missing_label(doc: &Value) -> Option<String> {
+    if doc["state"] != "read" || doc["seen"]["whole"] != true {
+        return None;
+    }
+    let row = &doc["seen"]["labels"][0];
+    let subjects = doc["read"]["subjects"].as_array()?;
+    subjects.iter().find(|s| {
+        s["transitions"]["reason"] == UNACCOUNTED
+            && s["full_repo"] == row["full_repo"]
+            && s["number"] == row["number"]
+    })?;
+    Some(format!(
+        "PR #{} has incomplete risk history for label {} on {}#{}. Have the owner add and remove the label again on the forge",
+        doc["pr"],
+        row["label"],
+        row["full_repo"].as_str()?,
+        row["number"]
+    ))
+}
+
 /// Which of the documents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {

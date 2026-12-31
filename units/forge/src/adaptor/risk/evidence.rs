@@ -683,7 +683,6 @@ async fn subject(
             glimpse.tell(owner, who, memory);
         }
     }
-    let last = reach(&read).map(|last| memory.place(who, last));
     let (history, wrong) = match &read {
         Ok((rows, doubt)) => {
             let (history, wrong) = latest(rows, owner);
@@ -694,18 +693,33 @@ async fn subject(
             Some("a page of the label history could not be read"),
         ),
     };
-    remember(&history, who, memory);
     let now = names(repo, &api).await;
+    let present = now
+        .iter()
+        .flatten()
+        .map(|name| name.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    let last = reach(&read).map(|last| {
+        if let (Ok(before), Ok(_), None) = (&before, &now, wrong) {
+            for label in before {
+                let lower = label.to_ascii_lowercase();
+                if let Some(t) = history.get(&lower)
+                    && !t.added
+                    && !present.contains(&lower)
+                {
+                    memory.removed_between(who, label, t.order.1);
+                }
+            }
+        }
+        memory.place(who, last)
+    });
+    remember(&history, who, memory);
     for name in now.iter().flatten() {
         memory.see(who, name);
     }
     let Ok(now) = now else {
         return unread(row);
     };
-    let present = now
-        .iter()
-        .map(|name| name.to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
     let disagree = history
         .iter()
         .any(|(name, last)| last.added != present.contains(name));
@@ -719,9 +733,10 @@ async fn subject(
             "latest":history.into_values().map(|t| t.row).collect::<Vec<_>>()}),
         (why, _) => unknown(why.unwrap_or("a record of the history has no id")),
     };
-    if row["transitions"]["state"] == "known" && !memory.accounted(who, &row) {
-        row["transitions"] =
-            unknown("a label was seen here, and the history does not account for it");
+    if row["transitions"]["state"] == "known"
+        && let Err(reason) = memory.accounted(who, &row)
+    {
+        row["transitions"] = unknown(reason);
     }
     let whole = row["transitions"]["state"] == "known";
     // The labels that stay outstanding were read again after the history, so

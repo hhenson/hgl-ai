@@ -235,6 +235,8 @@ pub(super) fn doubted(value: &Value) -> Vec<usize> {
 pub(super) struct Memory {
     rows: Rows,
     whole: Whole,
+    /// First label the subject's otherwise consistent history cannot explain.
+    missing: Option<Key>,
     /// What this attempt itself saw.
     saw: BTreeSet<Key>,
     /// The subjects whose timeline this attempt read further than any before.
@@ -254,6 +256,7 @@ impl Memory {
         let mut memory = Self {
             rows: Rows::read(&doc["seen"]),
             whole: whole(&doc["seen"]),
+            missing: None,
             saw: BTreeSet::new(),
             reached: BTreeSet::new(),
             had: BTreeSet::new(),
@@ -326,6 +329,16 @@ impl Memory {
         }
     }
 
+    /// A label disappeared between the two name reads. Only a removal
+    /// beyond everything read before the first lookup can explain that.
+    pub fn removed_between(&mut self, who: &IssueRef, label: &str, id: u64) {
+        if id > self.rows.last.get(who).copied().unwrap_or(0)
+            && let Some(row) = self.rows.of.get_mut(&key(who, label))
+        {
+            row.from = Some(id);
+        }
+    }
+
     /// A timeline of the subject was read whole, up to `last`, and that read
     /// began after all that was seen on it so far. So a later record came after
     /// that too. This gives the `last` to state: a record that was deleted, or
@@ -395,7 +408,8 @@ impl Memory {
 
     /// Whether this row of a result, whose history is known and agrees with its
     /// labels, accounts for every label that was seen on it.
-    pub fn accounted(&self, who: &IssueRef, subject: &Value) -> bool {
+    pub fn accounted(&mut self, who: &IssueRef, subject: &Value) -> Result<(), &'static str> {
+        const UNKNOWN: &str = "a label was seen here, and the history does not account for it";
         let names = list(&subject["labels"]["names"]).filter_map(Value::as_str);
         let present = names
             .map(str::to_ascii_lowercase)
@@ -403,7 +417,7 @@ impl Memory {
         let mut latest = BTreeMap::new();
         for t in list(&subject["transitions"]["latest"]) {
             let (Some(label), Some(id)) = (t["label"].as_str(), t["id"].as_u64()) else {
-                return false;
+                return Err(UNKNOWN);
             };
             // What was left out can be any label.
             let owners = t["action"] == "removed" && t["actor"]["owner"] == true;
@@ -411,17 +425,25 @@ impl Memory {
                 && owners
                 && from.is_none_or(|from| id < from)
             {
-                return false;
+                return Err(UNKNOWN);
             }
             latest.insert(label.to_ascii_lowercase(), id);
         }
         let mut rows = self.rows.of.iter().filter(|((of, _), _)| of == who);
-        rows.all(|(key, row)| match latest.get(&key.1) {
+        let missing = rows.find(|(key, row)| !match latest.get(&key.1) {
             Some(id) => present.contains(&key.1) || row.from.is_some_and(|from| *id >= from),
             // An imported issue has labels with no record. Where there was one,
             // the history has lost it.
             None => present.contains(&key.1) && !self.had.contains(key),
-        })
+        });
+        if let Some((key, _)) = missing {
+            if self.missing.is_none() {
+                self.missing = Some(key.clone());
+                return Err(super::UNACCOUNTED);
+            }
+            return Err(UNKNOWN);
+        }
+        Ok(())
     }
 
     /// Give the document with the new result its `seen`, up to so many bytes in all.
@@ -440,6 +462,20 @@ impl Memory {
             whole => whole,
         };
         rows.write(value, whole, most);
+        // Reasons contain only fixed text. Point to the actual label in
+        // the same document, even when several labels are outstanding.
+        if let Some((who, label)) = &self.missing
+            && let Some(labels) = value["seen"]["labels"].as_array_mut()
+            && let Some(at) = labels.iter().position(|r| {
+                r["full_repo"] == who.full_repo
+                    && r["number"] == who.number
+                    && r["label"]
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(label))
+            })
+        {
+            labels.swap(0, at);
+        }
     }
 
     /// What the attempt saw, for a document that gets no result of it.

@@ -53,7 +53,7 @@ mod record;
 mod resend;
 mod risk;
 pub use risk::Figures;
-pub(crate) use risk::watched;
+pub(crate) use risk::{missing_label, watched};
 
 mod normalize;
 mod review;

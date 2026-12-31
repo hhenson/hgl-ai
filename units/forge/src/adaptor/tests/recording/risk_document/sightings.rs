@@ -284,3 +284,84 @@ impl Drop for AbortOnDrop {
         self.0.abort();
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn only_a_new_removal_between_name_reads_accounts_for_the_sighting() {
+    for removed_first in [false, true] {
+        let rig = Rig::new().await;
+        rig.idle().await;
+        let change = |w: &mut World| {
+            w.item(41).labels = vec!["tier-3".into()];
+            w.item(41).timeline.extend([
+                event(243258, true, "tier-3", DATE, dev()),
+                event(243259, false, "tier-2", DATE, dev()),
+            ]);
+        };
+        if removed_first {
+            rig.world(change);
+            assert_eq!(asked(&rig, "prior").await["read"]["complete"], true);
+        }
+        rig.world(|w| {
+            w.item(41).labels = vec!["tier-2".into()];
+            // The closing set reads the timeline before the first names.
+            w.at("issues/41/labels", 1, move |w| {
+                w.at(PAGE, 1, move |w| {
+                    if removed_first {
+                        w.item(41).labels = vec!["tier-3".into()];
+                    } else {
+                        change(w);
+                    }
+                })
+            });
+        });
+        let changed = asked(&rig, "changed").await;
+        assert_eq!(state(&changed, 41), "unknown");
+        let from = if removed_first { 243260 } else { 243259 };
+        assert!(seen(&changed).contains(&(41, "tier-2".into(), Some(from))));
+        rig.world(|w| {
+            let gone = event(243931, false, "wide:wait", LATER, dev());
+            w.item(41).timeline.push(gone);
+        });
+        for id in ["first", "second"] {
+            let doc = asked(&rig, id).await;
+            assert_eq!(doc["read"]["complete"], !removed_first);
+            if removed_first {
+                let reason = risk::missing_label(&doc).unwrap();
+                for detail in ["PR #40", "tier-2", "owner/alpha#41", "owner add and remove"] {
+                    assert!(reason.contains(detail), "{reason}");
+                }
+            } else {
+                assert!(seen(&doc).is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_pr_retry_keeps_the_order_when_its_timeline_changed() {
+    let rig = Rig::new().await;
+    rig.idle().await;
+    rig.world(|w| {
+        w.item(40).labels = vec!["tier-2".into()];
+        w.pull["labels"] = json!([{"id":2,"name":"tier-2"}]);
+        // First the push lookup, then the history between the name reads.
+        w.at("issues/40/labels", 1, |w| {
+            w.at("issues/40/timeline?page=0", 1, |w| {
+                w.item(40).labels = vec!["tier-3".into()];
+                w.pull["labels"] = json!([{"id":3,"name":"tier-3"}]);
+                w.item(40).timeline.extend([
+                    event(243258, true, "tier-3", DATE, dev()),
+                    event(243259, false, "tier-2", DATE, owner()),
+                    event(243931, false, "wide:wait", LATER, dev()),
+                ]);
+            })
+        });
+    });
+    let doc = asked(&rig, "switch").await;
+    assert_eq!(doc["read"]["complete"], true);
+    assert_eq!(
+        subject(&doc["read"], HERE, 40)["labels"]["names"],
+        json!(["tier-3"])
+    );
+    assert!(seen(&doc).is_empty());
+}
