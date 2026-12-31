@@ -511,8 +511,8 @@ struct RunningTurn {
     claims: Option<String>,
     /// The account that it was admitted under. Null where it has none.
     login: Value,
-    /// The model of its binding. A move can change it alone.
-    model: Value,
+    /// The seat was moved since, also where it is back by now ([`place`]).
+    moved: bool,
     decision: mpsc::Sender<Value>,
     warning: Arc<Mutex<Option<String>>>,
     ending: bool,

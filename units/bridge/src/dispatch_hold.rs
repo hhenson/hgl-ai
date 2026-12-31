@@ -257,8 +257,12 @@ impl Bridge {
     /// Serve `seats` and no others: a seat that is not among them is let go once no turn
     /// of it runs.
     pub(super) async fn assign(&mut self, seats: Vec<SeatConfig>) -> Result<()> {
-        for seat in self.seats.values_mut() {
+        for (name, seat) in &mut self.seats {
             seat.retiring = true;
+            let next = seats.iter().find(|cfg| cfg.name == *name);
+            if next.is_none_or(|next| !place::same(&next.binding, &seat.cfg.binding)) {
+                seat.leaves();
+            }
         }
         self.state.places.forget(&self.state.rules);
         self.state.unavailable.clear();

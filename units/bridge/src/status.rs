@@ -459,9 +459,7 @@ impl View {
                 "the coordinator writes its place document again".into()
             }
             _ if self.no_room(&desk).is_some() => "a place of it needs room".into(),
-            Some("held") if said["held"]["reason"].as_str().is_some_and(place::unended) => {
-                UNENDED.into()
-            }
+            _ if self.unended(&desk).is_some() => UNENDED.into(),
             _ if !holds.is_empty() => format!("{}, or {deliver}", clear(&holds)),
             Some("held") if said["held"]["id"].is_null() => deliver,
             Some("limited") => deliver,
@@ -482,6 +480,31 @@ impl View {
         wrong.clone().or_else(refused)
     }
 
+    /// Why the bridge of `name` starts no turn at its place yet: one from before has no end.
+    fn unended(&self, name: &str) -> Option<&str> {
+        let reason = self.said(name)["held"]["reason"].as_str();
+        reason.filter(|reason| place::unended(reason))
+    }
+
+    /// Whether no `deliver` gives `name` a turn: its place bars it.
+    fn barred(&self, name: &str) -> bool {
+        self.rejected(name).is_some()
+            || self.no_room(name).is_some()
+            || self.unended(name).is_some()
+    }
+
+    /// The model and the account of the turn that `name` runs, where the place `value` has
+    /// others: that is of its next one.
+    fn elsewhere(&self, name: &str, value: &Value) -> Option<String> {
+        let (said, place) = (self.said(name), &value["place"]);
+        let moved = said["state"] == "busy"
+            && ["account", "model"]
+                .iter()
+                .any(|key| said[*key] != place[*key]);
+        let text = |key: &str| said[key].as_str().unwrap_or("none");
+        moved.then(|| format!("{}@{}", text("model"), text("account")))
+    }
+
     /// Where the standing role `name` serves or is to serve, and why, for a person. None:
     /// `filter` leaves it out.
     fn placed(&self, name: &str, value: &Value, filter: &Filter) -> Option<String> {
@@ -490,7 +513,9 @@ impl View {
             return None;
         }
         let rejected = self.rejected(name);
-        if filter.waiting && rejected.is_none() && value.get("waits").is_none() {
+        let unended = self.unended(name);
+        let waits = value.get("waits").is_some() || rejected.is_some() || unended.is_some();
+        if filter.waiting && !waits {
             return None;
         }
         let has = bindings::holder(self.value(name));
@@ -513,7 +538,13 @@ impl View {
                 let away = away.unwrap_or_default();
                 format!("{name} is to serve at {line}. The bridge there is away ({away})")
             }
-            Some(has) if on == Some(has) => format!("{name} serves at {line}"),
+            Some(has) if on == Some(has) => match (self.elsewhere(name, value), unended) {
+                (Some(at), _) => {
+                    format!("{name} is to serve next at {line}. Its turn at {at} runs")
+                }
+                (_, Some(why)) => format!("{name} is to serve next at {line}. It is held: {why}"),
+                _ => format!("{name} serves at {line}"),
+            },
             Some(has) => format!("{name} is to serve at {line}. {has} still has it"),
             None => format!("{name} is to serve at {line}. No bridge has it yet"),
         })
@@ -732,8 +763,8 @@ impl View {
             return Ok(Why::new("held", text));
         }
         // A place that bars the seat bars that `deliver` too, and is told of below.
-        let barred = self.rejected(&served).is_some() || self.no_room(&served).is_some();
-        if let Some(wait) = self.gathers(open, &served).filter(|_| !barred) {
+        let tick = self.gathers(open, &served);
+        if let Some(wait) = tick.filter(|_| !self.barred(&served)) {
             let text = format!("{wait}. {} takes it alone now", way(ways::DELIVER));
             return Ok(Why::new("tick", text));
         }
@@ -781,7 +812,7 @@ impl View {
                 let text = format!("{served} waits, and goes on by itself: {why}{else_past}");
                 return Ok(Why::new("held", text));
             }
-            Some("held") if reason.is_some_and(place::unended) => {
+            _ if self.unended(&served).is_some() => {
                 let reason = reason.unwrap_or_default();
                 let text = format!("{served} is held: {reason}: {UNENDED}{else_past}");
                 return Ok(Why::new("held", text));
@@ -1518,25 +1549,58 @@ mod tests {
         }
     }
 
+    /// On one host the desk goes to another model. Its turn from before runs on, or its end is
+    /// not on record: the place is of the next turn until then.
+    #[tokio::test(start_paused = true)]
+    async fn a_place_on_the_same_host_is_the_next_one_until_the_turn_before_has_ended() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let desk = rig.desk(json!([])).await;
+        let coordinator = rig.p.connect("coordinator");
+        let name = format!("{}desk", place::PLACES);
+        let place = placed("desk", 2, "one");
+        coordinator.doc_create(&name, place).await.unwrap();
+        let busy = |model: &str| {
+            let turn = json!({"id":TURN,"started_at":"20261219T120000Z"});
+            let body = json!({"host":"one","seat":desk,"role":"designer","state":"busy",
+                "account":"login","model":model,"turn":turn});
+            Draft::new("evt.bridge.seat", body)
+        };
+        rig.bridge.publish(busy("model-b")).await.unwrap();
+        let done = rig.look().await;
+        let next = "desk is to serve next at place 2: model-a@login on one";
+        assert!(done.text.contains(next), "{}", done.text);
+        let runs = "Its turn at model-b@login runs";
+        assert!(done.text.contains(runs), "{}", done.text);
+        let reason = "its place before has no end on record of turn T";
+        let held = json!({"reason":reason,"queued":0});
+        rig.held(desk.clone(), held).await;
+        let done = rig.look_args(&["--waiting"]).await;
+        assert!(done.text.contains(next), "{}", done.text);
+        assert!(done.text.contains(reason), "{}", done.text);
+        rig.bridge.publish(busy("model-a")).await.unwrap();
+        let done = rig.look().await;
+        assert!(done.text.contains("desk serves at"), "{}", done.text);
+    }
+
     /// The tick would not start them either while the role has no place.
     #[tokio::test(start_paused = true)]
     async fn a_workers_lines_name_the_place_that_they_wait_for_before_the_tick() {
         let mut rig = Rig::new().await;
         rig.alive("one").await;
         let desk = rig.desk(json!([])).await;
-        let hub = rig.p.connect("rules");
-        let live = hub.doc_get(RULES).await.unwrap().unwrap();
-        let mut rules = live.value;
-        rules["schedules"]["distil"]["spec"]["schedule"] =
-            json!({"every":{"period":86400,"offset":7200}});
-        hub.doc_update(RULES, rules, live.revision).await.unwrap();
-        let lines = Draft::new("note.distil", json!({})).id("lines");
-        rig.bridge.send_note("desk", lines).await.unwrap();
-        let taken = json!({"note":"lines","seat":desk,"kind":"note.distil",
-            "sender":"bridge.one","state":"taken"});
-        rig.state(taken).await;
+        rig.lines(&desk, &["lines"]).await;
         let done = rig.look().await;
         assert_eq!(note(&done, "lines")["waits"], "tick");
+        // A turn from before the last move has no end on record.
+        let reason = "its place before has no end on record of turn T";
+        rig.held(desk.clone(), json!({"reason":reason,"queued":0}))
+            .await;
+        let done = rig.look().await;
+        assert_eq!(note(&done, "lines")["waits"], "held");
+        let text = text_of(&done, "lines");
+        assert!(text.contains(reason), "{text}");
+        assert!(!text.contains("override deliver"), "{text}");
         let mut full = placed("desk", 1, "one");
         full["wait"] = json!(1);
         full["waits"] = json!({"since":"20261219T113000Z","reason":"both are spent",
@@ -1820,6 +1884,25 @@ mod tests {
             let doc = json!({"seat":desk,"serving":"one","asks":asks});
             self.doc("doc.bridge.seat.control.desk", doc).await;
             desk
+        }
+
+        /// The workers' lines `ids` wait at `desk` for the next tick, whose time it gives.
+        async fn lines(&self, desk: &Value, ids: &[&str]) -> String {
+            let hub = self.p.connect("rules");
+            let live = hub.doc_get(RULES).await.unwrap().unwrap();
+            let mut rules = live.value;
+            rules["schedules"]["distil"]["spec"]["schedule"] =
+                json!({"every":{"period":86400,"offset":7200}});
+            let due = cadence::next(&rules, "distil", self.p.clock.now()).unwrap();
+            hub.doc_update(RULES, rules, live.revision).await.unwrap();
+            for id in ids {
+                let note = Draft::new("note.distil", json!({})).id(*id);
+                self.bridge.send_note("desk", note).await.unwrap();
+                let taken = json!({"note":id,"seat":desk,"kind":"note.distil",
+                    "sender":"bridge.one","state":"taken"});
+                self.state(taken).await;
+            }
+            utc_stamp(due)
         }
 
         /// The desk's topic of demo#`issue`.
@@ -2162,20 +2245,7 @@ mod tests {
         rig.alive("one").await;
         let desk = rig.desk(json!([])).await;
         let hub = rig.p.connect("rules");
-        let live = hub.doc_get(RULES).await.unwrap().unwrap();
-        let mut rules = live.value;
-        rules["schedules"]["distil"]["spec"]["schedule"] =
-            json!({"every":{"period":86400,"offset":7200}});
-        let now = rig.p.clock.now();
-        let due = utc_stamp(cadence::next(&rules, "distil", now).unwrap());
-        hub.doc_update(RULES, rules, live.revision).await.unwrap();
-        for id in ["lines", "asked"] {
-            let note = Draft::new("note.distil", json!({})).id(id);
-            rig.bridge.send_note("desk", note).await.unwrap();
-            let taken = json!({"note":id,"seat":desk,"kind":"note.distil",
-                "sender":"bridge.one","state":"taken"});
-            rig.state(taken).await;
-        }
+        let due = rig.lines(&desk, &["lines", "asked"]).await;
         let asked = json!({"note":"asked","seat":desk,
             "overrides":[{"request":"r1","way":"deliver"}]});
         rig.doc("doc.bridge.note.asked", asked).await;

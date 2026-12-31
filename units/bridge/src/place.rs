@@ -84,6 +84,11 @@ impl Places {
             .retain(|name, known| known.revision.is_some() || rows.contains(name));
     }
 
+    /// The number of the last document `name` that could be gone by.
+    fn number(&self, name: &str) -> Option<u64> {
+        self.0.get(name)?.number
+    }
+
     fn known(&self, name: &str) -> Option<&Known> {
         self.0.get(&document(name)?)
     }
@@ -187,6 +192,12 @@ pub(super) fn line(value: &Value) -> String {
     line
 }
 
+/// Whether two bindings are of one place. Another effort alone is no move.
+pub(super) fn same(one: &Value, other: &Value) -> bool {
+    let mut keys = ["host", "account", "model"].iter();
+    keys.all(|key| one[*key] == other[*key])
+}
+
 /// The row of a seat with the account, the model and the effort of its place.
 pub(super) fn placed(row: &Value, place: &Value) -> Value {
     let mut row = row.clone();
@@ -237,12 +248,20 @@ impl RunState {
 }
 
 impl SeatRt {
+    /// The seat is moved: each turn that has no end on record yet is of the place before,
+    /// wherever the seat goes on from there.
+    pub(super) fn leaves(&mut self) {
+        let ends = self.ends.values_mut().map(|(run, _)| run);
+        for run in self.running.iter_mut().chain(ends) {
+            run.moved = true;
+        }
+    }
+
     /// Why no turn of the seat may start, a `deliver` or not. The end of a topic's turn can
-    /// be kept from its document while the seat goes on, but not to another place.
+    /// be kept from its document while the seat goes on, but not once the seat was moved.
     pub(super) fn barred(&self, state: &RunState) -> Option<String> {
-        let own = &self.cfg.binding;
         let mut ends = self.ends.values().map(|(run, _)| run);
-        let before = ends.find(|run| run.login != own["account"] || run.model != own["model"]);
+        let before = ends.find(|run| run.moved);
         let why = state.places.bars(&self.cfg.name);
         why.or_else(|| before.map(|run| format!("{UNENDED}{}", run.id)))
     }
@@ -262,8 +281,16 @@ impl Bridge {
     /// A place document changed: the seats are taken and let go as after a change of the
     /// rules. False: it says nothing new.
     pub(super) async fn moved(&mut self, doc: Doc) -> Result<bool> {
+        let before = self.state.places.number(&doc.name);
         if !self.state.places.take(&self.bus, &doc) {
             return Ok(false);
+        }
+        // The watch can skip the moves between: only the number tells of a way there and back.
+        if before.is_some()
+            && self.state.places.number(&doc.name) != before
+            && let Some(seat) = seat_of(&doc.name).and_then(|name| self.seats.get_mut(&name))
+        {
+            seat.leaves();
         }
         if !self.state.invalid && !self.state.rules.is_null() {
             let (seats, _) = self.read_rules(&self.state.rules)?;

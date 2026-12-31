@@ -2032,7 +2032,7 @@ mod tests {
             topic: None,
             claims: None,
             login: Value::Null,
-            model: Value::Null,
+            moved: false,
             warning: Arc::new(Mutex::new(Some("soft-limit-current".into()))),
             ending: false,
         };

@@ -642,12 +642,20 @@ async fn a_topics_result_waits_for_its_document_and_its_control_seat_does_not() 
 
 /// The role moves while the end of a topic's turn is kept from its document. Nothing starts
 /// at the new place before that end is on record: another host does not get the lease, and
-/// this one does not go on under another model (hgl-ai#7336).
+/// this one does not go on under another model, nor where the role is back by then
+/// (hgl-ai#7336).
 #[tokio::test(start_paused = true)]
 async fn a_move_waits_for_the_end_that_a_topics_document_keeps_out() {
     use crate::place::{at, first_place, put, second_place};
     let same_host = json!({"account":"login","model":"model-b","host":PLAYED_HOST});
-    for place in [second_place(), same_host] {
+    for (place, back) in [
+        (second_place(), false),
+        (same_host.clone(), false),
+        (second_place(), true),
+        (same_host, true),
+        // As where the watch gave the last of several moves alone.
+        (first_place(), false),
+    ] {
         let mut w = W::new().await;
         put(&w.h.p, at(1, first_place())).await;
         w.roles.answers(quiet());
@@ -664,6 +672,13 @@ async fn a_move_waits_for_the_end_that_a_topics_document_keeps_out() {
         let bad = writer(&w.h).doc_get(TOPIC).await.unwrap().unwrap();
         w.end_turn(&bad.value["turn"]["id"]).await;
         put(&w.h.p, at(2, place.clone())).await;
+        let mut place = place;
+        if back {
+            // The bridge has taken the move, and the role comes back before the repair.
+            w.beats(1).await;
+            place = first_place();
+            put(&w.h.p, at(3, place.clone())).await;
+        }
         let next = w.h.send("next").await;
         // Longer than a lease.
         w.beats(4).await;

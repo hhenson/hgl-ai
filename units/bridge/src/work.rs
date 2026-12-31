@@ -823,7 +823,7 @@ pub(super) fn run(
 ) -> RunningTurn {
     let (decision, rx) = mpsc::channel(4);
     let warning = Arc::new(Mutex::new(None));
-    let [login, model] = ["account", "model"].map(|key| cfg.binding[key].clone());
+    let login = cfg.binding["account"].clone();
     let mut handler = note_send::Handler::new(
         bus.direct(),
         cfg,
@@ -840,7 +840,7 @@ pub(super) fn run(
         topic: None,
         claims: None,
         login,
-        model,
+        moved: false,
         decision,
         warning,
         ending: false,

@@ -1380,7 +1380,7 @@ mod tests {
                 topic: None,
                 claims: None,
                 login: Value::Null,
-                model: Value::Null,
+                moved: false,
                 decision,
                 warning: Default::default(),
                 ending: false,

@@ -110,11 +110,7 @@ fn outlived(value: &Value, seq: u64) -> Option<u64> {
 /// Whether the topic's binding in force is of the place that `row` binds the seat to.
 fn bound_as(value: &Value, row: &Value) -> bool {
     let bound = bindings::in_force(value);
-    bound.is_some_and(|bound| {
-        ["host", "account", "model"]
-            .iter()
-            .all(|k| bound[*k] == row[*k])
-    })
+    bound.is_some_and(|bound| place::same(bound, row))
 }
 
 /// Bind the topic as the control seat's row has it now. None: it is so already.

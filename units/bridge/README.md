@@ -247,7 +247,8 @@ one mechanism for each role with a row, the controller too, and each runtime.
   until that end is on record, returns the notes that it had in hand and lets the seat go.
   The other takes it at a beat, and has each waiting note once. A topic's document that
   cannot be read keeps the end of its turn out, so it keeps the seat here too. On one host
-  the seat is `held` for that end before it goes on at another account or model.
+  the seat is `held` for that end before it goes on at another account or model, and also
+  where it was moved away and is back by then.
 - **A start reads the document again** once the turn is written, as it does the rules. A move
   that came between takes the turn back before its note ends.
 - **What moves with it** is what moves with a changed row, one topic at a time and each with
@@ -262,7 +263,8 @@ one mechanism for each role with a row, the controller too, and each runtime.
   coordinator chooses again.
 - `hgl-ai bridge status` has a line for each document: the place and its number, since when,
   the cause, the pin and the wait. It says apart a role that is only to serve there (another
-  host has it still, none has it yet, or the bridge there is away) and a document that is not
+  host has it still, none has it yet, a turn from the place before has no end, or the bridge
+  there is away) and a document that is not
   gone by. No `deliver` is offered where none would help. The JSON has the account, model and effort in the seat's
   row, and the wait as its `held`.
 

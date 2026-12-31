@@ -1110,7 +1110,7 @@ impl SeatRt {
             topic: None,
             claims: None,
             login: cfg.binding["account"].clone(),
-            model: cfg.binding["model"].clone(),
+            moved: false,
             decision,
             warning,
             ending: false,
