@@ -36,10 +36,19 @@ pub struct Item {
 
 #[derive(Deserialize)]
 pub struct Owed {
+    /// The id of the end that owes it, which is no turn's.
     pub turn: String,
+    /// The turn that owes it, as the bridge recorded it. An older bridge names none.
+    #[serde(default, deserialize_with = "named")]
+    pub writer: Option<String>,
     pub refusal: Option<String>,
     /// The head that was committed for the turn, once one was.
     pub committed: Option<String>,
+}
+
+/// A field that is there names something: null is not the same as absent.
+fn named<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 /// The operator's way past a release test or a check that is itself at fault.
@@ -305,6 +314,10 @@ impl Job {
         if let Some(owed) = &j.owed {
             ensure!(
                 id(&owed.turn)
+                    && owed
+                        .writer
+                        .as_ref()
+                        .is_none_or(|w| turn_id(w) && *w != owed.turn && *w != j.turn_id)
                     && owed.refusal.as_deref() != Some("")
                     && owed
                         .committed
@@ -781,7 +794,15 @@ impl Job {
         if let Some(life) = self.life {
             ask["life"] = life.into();
         }
+        if let Some(turn) = self.recovers() {
+            ask["recover"] = json!({"turn":turn});
+        }
         ask
+    }
+    /// The dead turn whose claim on the task's tree this turn may take over: only the writer
+    /// that the bridge names, and never the end's id.
+    pub fn recovers(&self) -> Option<&str> {
+        self.owed.as_ref()?.writer.as_deref()
     }
     pub fn resume_head(&self) -> Option<&str> {
         self.target["resume_head"].as_str()
@@ -873,6 +894,42 @@ mod tests {
             make["create"]["delivery"],
             json!({"seq": request["notes"][0]["seq"]})
         );
+    }
+
+    #[test]
+    fn only_the_writer_that_the_bridge_names_is_recovered_from_tree() {
+        let v = example("recovery-lost-handoff");
+        let writer = v["owed"]["writer"].clone();
+        let mut alone = v.clone();
+        alone.as_object_mut().unwrap().remove("notes");
+        for v in [&v, &alone] {
+            let make = Job::parse(v).unwrap().make();
+            assert_eq!(make["recover"], json!({"turn":writer}));
+            assert_eq!(make["user"]["turn"], v["turn_id"]);
+            assert_eq!(make["create"]["kind"], "implement");
+        }
+        // An older bridge names no writer, and the end is none.
+        let mut older = v.clone();
+        older["owed"].as_object_mut().unwrap().remove("writer");
+        let make = Job::parse(&older).unwrap().make();
+        assert!(make.get("recover").is_none(), "{make}");
+        let none = Job::parse(&example("assign")).unwrap().make();
+        assert!(none.get("recover").is_none(), "{none}");
+
+        for writer in [
+            v["owed"]["turn"].clone(),
+            v["turn_id"].clone(),
+            json!(""),
+            Value::Null,
+        ] {
+            let mut bad = v.clone();
+            bad["owed"]["writer"] = writer.clone();
+            assert!(Job::parse(&bad).is_err(), "{writer}");
+        }
+        // Also an end whose id has the form of a turn's.
+        let mut same = v;
+        same["owed"]["turn"] = writer;
+        assert!(Job::parse(&same).is_err());
     }
 
     #[test]

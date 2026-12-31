@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::child::Stop;
+use crate::job::Owed;
 use crate::limits::{CHECKOUT_GIT, CHECKOUT_GIT_RETRY, DIAGNOSTIC_BYTES, Limits};
 use crate::redact::single_line;
 use serde::{Deserialize, Serialize};
@@ -195,6 +196,70 @@ impl WorkRecord {
         self.stamp = Some(next.stamp);
         self.active = Some((next.turn, next.start));
     }
+
+    /// Settle what became of a `prepared` whose answer never came. The bridge saved it where
+    /// the debt that it names now is that writer's own. A bridge that names no writer has
+    /// saved it where the debt is another one than the writer followed.
+    pub(crate) fn settle_successor(&mut self, owed: Option<&Owed>) {
+        if let Some(next) = self.successor.take()
+            && let Some(owed) = owed
+            && match &owed.writer {
+                Some(writer) => *writer == next.turn,
+                None => self.checkpoint.as_ref().is_none_or(|c| c.end != owed.turn),
+            }
+        {
+            self.activate(next);
+        }
+    }
+
+    /// The turn that owes `owed`, and the head that it started from. `start` is the tree's
+    /// own, for a journal that has lost its writer. The error names two writers for one debt.
+    ///
+    /// Without a word of the bridge or the journal the first is the end's id. It holds the
+    /// start in the journal and names nobody: see [`is_writer`].
+    pub(crate) fn debtor(
+        &self,
+        owed: &Owed,
+        start: &str,
+    ) -> std::result::Result<(String, String), String> {
+        let named = owed.writer.as_deref();
+        let is = |writer: &str| named.is_none_or(|n| n == writer) || writer == owed.turn;
+        let kept = self.checkpoint.as_ref().filter(|c| c.end == owed.turn);
+        let kept = kept.map(|c| (&c.writer, &c.start));
+        let held = kept.or(self.active.as_ref().map(|(writer, start)| (writer, start)));
+        if let (Some(named), Some((writer, _))) = (named, held)
+            && !is(writer)
+        {
+            return Err(format!(
+                "the journal names turn {writer} as the writer of the owed round end, and the bridge names {named}"
+            ));
+        }
+        // What was paid last can be of a turn before this one.
+        let wrote = self.wrote.as_ref().filter(|(writer, _)| is(writer));
+        let (writer, start) = match held.or(wrote.map(|(writer, start)| (writer, start))) {
+            Some((writer, start)) => (writer.as_str(), start.as_str()),
+            None => (owed.turn.as_str(), self.pushed.as_deref().unwrap_or(start)),
+        };
+        Ok((named.unwrap_or(writer).to_owned(), start.to_owned()))
+    }
+
+    /// Keep who owes `owed` until it is paid. The end's id, which an earlier program put
+    /// there, gives way to the writer.
+    pub(crate) fn recover(&mut self, owed: &Owed, debtor: &(String, String), stamp: Stamp) {
+        self.stamp.get_or_insert(stamp);
+        if self
+            .active
+            .as_ref()
+            .is_none_or(|(writer, _)| *writer == owed.turn)
+        {
+            self.active = Some(debtor.clone());
+        }
+    }
+}
+
+/// Whether the journal's `writer` is a turn, and not the id of the end that `owed` names.
+pub(crate) fn is_writer(writer: &str, owed: &Owed) -> bool {
+    crate::job::turn_id(writer) && writer != owed.turn
 }
 
 /// The writer that a `prepared` names.
