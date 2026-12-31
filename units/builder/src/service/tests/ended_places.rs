@@ -1841,23 +1841,48 @@ async fn a_request_that_the_kit_refused_as_late_is_followed_by_another() {
     service.stop().await.unwrap();
 }
 
-/// Where tree may have begun on a place, no other request follows.
+/// Where tree may have begun on a place, no other request from the list follows, whatever its
+/// reason. The place of a later life is another.
 #[tokio::test(start_paused = true)]
 async fn a_place_whose_removal_has_no_recorded_answer_is_not_asked_for_again() {
-    let (_, h) = hub();
-    let body = json!({"reason":"full"});
-    let next = async || left::request_id(h.as_ref(), "left-1", &body).await.unwrap();
-    let first = next().await.unwrap();
-    let refused = json!({"outcome":"refused"});
-    let plan = format!("doc.builder.salvage.{first}");
-    h.doc_create(&plan, json!({"key":TASK})).await.unwrap();
-    assert_eq!(next().await.unwrap(), first);
-    let record = format!("doc.builder.override.{first}");
-    h.doc_create(&record, refused).await.unwrap();
-    assert!(next().await.unwrap_err().contains(&first));
-    let answered = json!({"key":TASK,"refused":"in use"});
-    owner::replace(h.as_ref(), &plan, answered).await.unwrap();
-    assert!(next().await.unwrap().ends_with("-1"));
+    // The plan's acknowledgement is lost, so tree was not asked, or tree's answer is.
+    for (call, fault, removed) in [("create", Fault::Lost, 0), ("put", Fault::Away, 1)] {
+        let site = Ended::new().await;
+        let places = tempfile::tempdir().unwrap();
+        let mut row = undated(&site, places.path()).await;
+        site.build(FIRST, "pass", None, Some("first")).await;
+        let ask = left_doc(&site).await["places"][0]["ask"].clone();
+        let ask = ask.as_str().unwrap();
+        let request = async |reason: &str| {
+            let item = json!({"host":"host-a","id":TASK});
+            let body = json!({"way":"tree-remove","item":item,"reason":reason});
+            let mut m = message(&body);
+            m.env.id = left::request_id(site.h.as_ref(), ask, &body).await.unwrap();
+            (m, serde_json::from_value::<Override>(body).unwrap())
+        };
+        let (first, ov) = request("full").await;
+        let plan = format!("doc.builder.salvage.{}", first.env.id);
+        let lost = Faulty::at(&site.h, call, &plan, fault, 1);
+        let error = site.worker.way(lost, &first, &ov).await.unwrap_err();
+        assert!(error.to_string().contains("no recorded answer"), "{error}");
+        let count = || site.script.tree.lock().unwrap().removed.len();
+        assert_eq!(count(), removed);
+
+        // By the list as it was before, and by the next one.
+        let (second, ov) = request("another reason").await;
+        assert_ne!(first.env.id, second.env.id);
+        let error = site.worker.way(site.h.clone(), &second, &ov).await;
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains(&first.env.id), "{error}");
+        assert_eq!(count(), removed);
+        let place = left_doc(&site).await["places"][0].clone();
+        assert!(place["ask"].is_null());
+        assert!(place["hold"].as_str().unwrap().contains(&first.env.id));
+
+        row["life"] = 8.into();
+        site.script.tree.lock().unwrap().list = Some(json!([row]));
+        assert!(left_doc(&site).await["places"][0]["ask"].is_string());
+    }
 }
 
 /// The records of two places that stood on a full host (hgl-ai#7349): one has no event of its

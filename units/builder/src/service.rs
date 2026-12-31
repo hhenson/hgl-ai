@@ -296,6 +296,7 @@ pub struct Worker {
     admin: Arc<dyn Admin>,
     history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     artifact_claims: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
+    salvages: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
     slots: queue::Places,
     /// From taking the checkout through its verified release, even across
@@ -394,6 +395,7 @@ impl Worker {
             unsubmitted: Default::default(),
             claims_seen: Default::default(),
             left_seen: Default::default(),
+            salvages: Default::default(),
             left_look: Default::default(),
             landing_saved: Default::default(),
             saved_landings: Default::default(),

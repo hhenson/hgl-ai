@@ -119,9 +119,11 @@ Tree lets a removed place be made again in the same life only after a `tree reop
 
 After a request without an answer the command asks for no more, and names the request.
 The same command goes on with that request, as long as the place is listed as before and the reason is the same.
-`override tree-remove PLACE --reason TEXT --id ID` asks for exactly that request again, also once the place is off the list, and `status --salvage ID` shows where its work was saved.
+It prints the `override tree-remove PLACE --id ID` with all its options that asks for exactly that request again, also once the place is off the list.
+`status --salvage ID` shows where its work was saved.
 A request that was refused, also by the kit as it came late, is spent: the same command then sends one with the next number.
-If tree may have begun on a place and its answer is not on record, the command asks for that place no more: check it by hand, as below.
+If a request may have begun on a place, in this life and opening, and tree's answer is not on record, the builder takes no other request from the list for it, whatever its reason.
+`hold` names that request: ask for it again by its ID, or check the place by hand, as below.
 
 If tree reports `not-on-forge`, the builder acknowledges the event and saves the pending
 cleanup. The task's logs and artifacts remain available across restarts,

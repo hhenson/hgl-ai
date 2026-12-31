@@ -8,6 +8,8 @@ use std::path::PathBuf;
 /// By host: what the last look of its builder found.
 pub(crate) const LEFT: &str = "doc.builder.left.";
 
+/// By the ID of the request: what a removal was to do, and tree's answer.
+const SALVAGE: &str = "doc.builder.salvage.";
 const CHECK: &str = "left places";
 const UNPUSHED: &str = "it has work that is not on the forge";
 const DONE: &str = "the end of the task is done on record, and the place still stands";
@@ -157,27 +159,31 @@ fn digest(of: &Value, len: usize) -> String {
 /// The ID under which to send the override `body` for a listed place with this `ask`. It is of
 /// the whole body, as the kit binds an ID to that. It stays the same until the kit has a
 /// refusal on record for it, its own of a late request too: so asking again goes on with a
-/// request that had no answer, and never repeats a spent one. `Err`: why it is not to be sent.
-pub(crate) async fn request_id(
-    h: &dyn Hub,
-    ask: &str,
-    body: &Value,
-) -> Result<std::result::Result<String, String>> {
+/// request that had no answer, and never repeats a spent one. Whether another request has begun
+/// on the place is for its builder to say, which knows them all.
+pub(crate) async fn request_id(h: &dyn Hub, ask: &str, body: &Value) -> Result<String> {
     let body = digest(body, 16);
     for n in 0.. {
         let id = format!("{ask}-{body}-{n}");
         let record = h.doc_get(&format!("doc.builder.override.{id}")).await?;
         if record.is_none_or(|record| record.value["outcome"] != "refused") {
-            return Ok(Ok(id));
-        }
-        let plan = h.doc_get(&format!("doc.builder.salvage.{id}")).await?;
-        if plan.is_some_and(|p| p.value["answer"].is_null() && p.value["refused"].is_null()) {
-            return Ok(Err(format!(
-                "request {id} has no recorded answer from tree: check the place by hand"
-            )));
+            return Ok(id);
         }
     }
     unreachable!("the numbers do not end")
+}
+
+/// Whether the removal `plan` may have reached tree for the place `key` as it stands, in this
+/// life and opening, with no answer on record. What is not known of either tells nothing apart.
+fn begun(plan: &Value, key: &str, life: &Value, opening: Option<&str>) -> bool {
+    let other_life = !plan["life"].is_null() && !life.is_null() && plan["life"] != *life;
+    let was = plan["opening"].as_str();
+    let other_opening = was.is_some() && opening.is_some() && was != opening;
+    plan["key"] == key
+        && plan["answer"].is_null()
+        && plan["refused"].is_null()
+        && !other_life
+        && !other_opening
 }
 
 /// The command that removes all of them on `host`.
@@ -299,12 +305,15 @@ impl Worker {
         if !id.starts_with(ASK) {
             return Ok(None);
         }
-        let of = |row: &Value| {
+        let found = self.left_places(h, Some(place)).await?;
+        let row = found.into_iter().map(|(row, _)| row).next();
+        if let Some(why) = row.as_ref().and_then(|row| row["hold"].as_str()) {
+            bail!("{place} stays: {why}");
+        }
+        let row = row.filter(|row| {
             let rest = row["ask"].as_str().and_then(|ask| id.strip_prefix(ask));
             rest.is_some_and(|rest| rest.starts_with('-'))
-        };
-        let found = self.left_places(h, Some(place)).await?;
-        let row = found.into_iter().map(|(row, _)| row).find(of);
+        });
         let row = row.with_context(|| {
             format!(
                 "{place} is no longer as it was listed: its task was opened again, a build is \
@@ -358,6 +367,9 @@ impl Worker {
             }
         }
         drop(history);
+        let salvages = || h.doc_hold(SALVAGE);
+        let salvages = self.salvages.get_or_try_init(salvages).await?;
+        let salvages = salvages.newest().await?;
         let mut left = Vec::new();
         for (of, place) in standing(&list, host)? {
             let (repo, issue) = (&of.0, of.1);
@@ -398,7 +410,19 @@ impl Worker {
                 false => openings.get(&of).and_then(|o| o["id"].as_str()),
             };
             // What the operator is shown and asks for: another life, tree or end is another.
-            let ask = closed_now.then(|| {
+            // Under whatever ID and reason it was asked: another request could remove it twice.
+            let mut plans = salvages.iter();
+            let begun = plans.find(|(_, d)| begun(&d.value, &key, &place.life, opening));
+            let hold = match begun {
+                _ if !closed_now => Some(NOT_CLOSED.to_owned()),
+                Some((name, _)) => Some(format!(
+                    "request {} has begun on it and has no recorded answer from tree. Ask for \
+                     that one again by its --id, or check the place by hand",
+                    name.strip_prefix(SALVAGE).unwrap_or(name)
+                )),
+                None => None,
+            };
+            let ask = hold.is_none().then(|| {
                 let of = json!([
                     key,
                     place.life,
@@ -411,7 +435,6 @@ impl Worker {
                 ]);
                 format!("{ASK}{}", digest(&of, 32))
             });
-            let hold = ask.is_none().then_some(NOT_CLOSED);
             left.push((
                 json!({"place":key,"repo":repo,"issue":issue,"reason":reason,
                     "since":since.map(utc_stamp),"created_at":place.created_at,"life":place.life,

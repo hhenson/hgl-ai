@@ -1859,6 +1859,8 @@ async fn the_left_places_of_a_host_are_shown_and_asked_for_one_by_one() {
         .await
         .unwrap();
     let before = hub.stored().len();
+    let options = ["--reason", "it is full", "--thread", "t-1", "--value", "v"];
+    let bulk = [&bulk[..3], &options].concat();
     let time = async {
         hub.until(|h| h.stored().len() > before).await;
         clock.advance(chrono::Duration::minutes(6));
@@ -1879,5 +1881,16 @@ async fn the_left_places_of_a_host_are_shown_and_asked_for_one_by_one() {
     let id = request.env.id.as_str();
     assert!(id.starts_with("left-15-") && id.ends_with("-0"), "{id}");
     let why = told.value[1]["why"].as_str().unwrap();
-    assert!(why.contains(&format!("tree-remove host-a=demo=15 --id {id}")));
+    let command = format!(
+        "override tree-remove 'host-a=demo=15' --id {id} --reason 'it is full' --thread t-1 --value v\n"
+    );
+    assert!(why.contains(&command), "{why}");
+    assert!(told.text.contains(&command), "{}", told.text);
+    // What it says asks for the same, as the kit compares it.
+    let args = shlex::split(command.strip_prefix("override ").unwrap()).unwrap();
+    let (body, asked) = override_body(&args).unwrap();
+    assert_eq!(
+        (body, asked.id.as_deref()),
+        (request.body.clone(), Some(id))
+    );
 }

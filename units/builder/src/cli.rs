@@ -1231,11 +1231,7 @@ async fn remove_one(h: &dyn Hub, host: &str, row: &Value, args: &[String]) -> Re
         return Ok(Removal::Stays("its task is open".into()));
     }
     let (body, _) = override_body(args)?;
-    let id = match left::request_id(h, ask_for, &body).await? {
-        Ok(id) => id,
-        Err(why) => return Ok(Removal::Stays(why)),
-    };
-    let place = body["item"]["id"].as_str().unwrap_or_default().to_owned();
+    let id = left::request_id(h, ask_for, &body).await?;
     let draft = Draft::new("req.builder.override", body).v(3);
     let failed = match ask(h, draft.host(host).id(&id)).await {
         Ok(Ok(reply)) => Ok(reply),
@@ -1244,12 +1240,21 @@ async fn remove_one(h: &dyn Hub, host: &str, row: &Value, args: &[String]) -> Re
     };
     let reply = match failed {
         Ok(reply) => reply,
-        // The place can be off the list by the next look, and its request is still there.
+        // The place can be off the list by the next look, and its request is still there. The
+        // kit binds the ID to all that was asked, so each option is told again.
         Err(why) => {
+            let [way, place, options @ ..] = args else {
+                bail!("no place to remove")
+            };
+            let id_option = ["--id", id.as_str()];
+            let words = [way.as_str(), place.as_str()].into_iter().chain(id_option);
+            let words = words.chain(options.iter().map(String::as_str));
+            let command = shlex::try_join(words)?;
             return Ok(Removal::Silent(format!(
-                "{why}: outcome unknown for {id}. Ask for it again by `hgl-ai build override \
-                 tree-remove {place} --id {id}` with the same --reason, also once the place is \
-                 off the list. `hgl-ai build status --salvage {id}` shows where work was saved"
+                "outcome unknown for {id}. Ask for just that again, also once the place is off \
+                 the list: hgl-ai build override {command}\n    Where work was saved: hgl-ai \
+                 build status --salvage {id}\n    {}",
+                render::cut(&why, 200)
             )));
         }
     };
@@ -1302,7 +1307,14 @@ async fn remove_left(h: &dyn Hub, host: &str, rest: &[String]) -> Result<Done> {
         failed += usize::from(!matches!(state, "removed" | "stays"));
         lines.push_str(&format!("{state}  {place}"));
         if let Some(why) = &why {
-            lines.push_str(&format!("  {}", render::cut(why, 400)));
+            // A command to run again is told whole.
+            let whole = state == "not known";
+            let why = if whole {
+                why.clone()
+            } else {
+                render::cut(why, 400)
+            };
+            lines.push_str(&format!("  {why}"));
         }
         lines.push('\n');
         rows.push(json!({"place":place,"state":state,"why":why}));
