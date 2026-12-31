@@ -91,6 +91,57 @@ fn ctx(h: &Bus) -> Ctx {
 }
 
 #[tokio::test(start_paused = true)]
+async fn placement_closure_and_replacement_cost_the_same_with_five_or_five_thousand_runs() {
+    use std::sync::atomic::Ordering;
+    async fn calls(count: usize) -> Result<[usize; 3]> {
+        let mut two = Two::new();
+        let (h, tester) = two.tester("test-a", mac(), &[("test-b", linux()), ("test-c", linux())]);
+        let w = &tester.jobs;
+        for i in 0..count {
+            let id = format!("20261217-120000-{i:06}");
+            h.doc_create(&key(&id), json!({"id":id,"host":"test-a","status":"pass"}))
+                .await?;
+        }
+        let cut = crate::cut::Cut::new(h.clone());
+        let hub = cut.as_ref();
+        w.history(hub).await?;
+        // Held::newest bypasses Cut. Check that each operation refreshes once.
+        let refresh = format!("newest:{PREFIX}");
+        let calls = || cut.document_calls.swap(0, Ordering::SeqCst) + 1;
+        cut.document_calls.store(0, Ordering::SeqCst);
+        two.p.hub.cut(&refresh, 3);
+
+        // Both peers lack used. One snapshot must suffice for both.
+        let name = key(OLD);
+        let rev = h
+            .doc_create(&name, json!({"id":OLD,"host":"test-b","status":"queued"}))
+            .await?;
+        let build = json!({"platform":"linux","arch":linux().arch});
+        assert_eq!(w.place(hub, &build).await?.as_deref(), Some("test-c"));
+        let placement = calls();
+
+        let t = json!({"repo":"demo","issue":1});
+        let mut row = json!({"id":OLD,"host":"test-a","status":"pass","repo":"demo","about":t});
+        let rev = h.doc_update(&name, row.clone(), rev).await?;
+        let intake = w.intake_for_close(hub, &t, 1).await?.unwrap();
+        assert!(intake.by_task.as_ref().unwrap()[&t.to_string()].contains(OLD));
+        drop(intake);
+        let closure = calls();
+
+        let id = "20261219-120000-000001";
+        row["replacement"] = json!({"id":id,"host":"test-d","status":"queued"});
+        h.doc_update(&name, row.clone(), rev).await?;
+        assert_eq!(w.named(hub, id, "end").await?.value, row["replacement"]);
+        let replacement = calls();
+
+        assert_eq!(cut.holds.load(Ordering::SeqCst), 1);
+        assert!(w.history(hub).await.is_err());
+        Ok([placement, closure, replacement])
+    }
+    assert_eq!(calls(5000).await.unwrap(), calls(5).await.unwrap());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_new_run_goes_to_a_host_of_its_os_and_processor_and_routing_writes_nothing() {
     let mut two = Two::new();
     let arm = Peer {
@@ -137,12 +188,9 @@ async fn a_new_run_goes_to_a_host_of_its_os_and_processor_and_routing_writes_not
         assert_eq!(two.p.hub.writes().len(), writes);
     }
     // Only the comparison of their load fails: the first that can has it.
-    let cut = crate::cut::Cut::new(h.clone());
-    cut.exhaust_next_listing(PREFIX);
+    two.p.hub.cut(&format!("newest:{PREFIX}"), 0);
     request["body"]["build"] = "20261219-120000-000001".into();
-    let host = tester
-        .request_host(&ctx(&(cut as Bus)), &message(&request))
-        .await;
+    let host = tester.request_host(&ctx(&h), &message(&request)).await;
     assert_eq!(host.unwrap().as_deref(), Some("test-b"));
     // After a failed read the request is still nobody's.
     let mut again = two.example("req.tester.again.v1", "coordinator.json");
@@ -1292,10 +1340,12 @@ async fn the_free_peer_claims_the_night_and_keeps_it_on_replay() {
     scan.reached().await;
     two.p.clock.advance(chrono::Duration::seconds(3));
     first.await.unwrap();
-    assert!(
-        full.doc_keys(lane::BUILDS).await.is_err() && full.holds.load(Ordering::SeqCst) == 0,
-        "the full peer scanned history"
-    );
+    // The peer has no usage row. Placement needs run history, but only the
+    // claimant may read build history to select the night's artifacts.
+    assert!(tester.jobs.history.initialized());
+    assert_eq!(full.holds.load(Ordering::SeqCst), 1);
+    assert!(!tester.jobs.builds.initialized());
+    assert!(full.doc_keys(lane::BUILDS).await.is_err());
     scan.open();
     preferred.await.unwrap();
     let plan = h.doc_get(&name).await.unwrap().unwrap();
