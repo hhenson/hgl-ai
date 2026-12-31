@@ -913,7 +913,7 @@ impl Plan {
         known
     }
 
-    // `holds` has the restarts that the rules still ask of each host.
+    // `holds` includes stopped answers still set aside for missing hosts.
     fn drop_drains(&mut self, hosts: &Map<String, Host>, holds: &Map<String, Set<u64>>) {
         let all = self.fences.get_or_insert_default();
         let fences = &mut all.drains;
@@ -978,6 +978,58 @@ impl Walk {
 }
 
 impl Proof<'_> {
+    // A stopped answer set aside by the kit can still be given at its old
+    // place after the hold clears. Keep its boot evidence until then, but
+    // leave the restart decision to delivery of the answer itself.
+    async fn skipped_drains(
+        &self,
+        p: &Plan,
+        hosts: &Map<String, Host>,
+        holds: &mut Map<String, Set<u64>>,
+    ) -> Result<()> {
+        let Some(fences) = &p.fences else {
+            return Ok(());
+        };
+        let missing: Set<_> = fences
+            .reported
+            .iter()
+            .filter(|name| !hosts.contains_key(*name))
+            .map(String::as_str)
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        for key in self.hub.doc_keys("doc.deploy.aside.").await? {
+            let Some(doc) = self.hub.doc_get(&key).await? else {
+                continue;
+            };
+            let message = &doc.value["message"];
+            let body = &message["body"];
+            if message["env"]["kind"] != "evt.bridge.drain"
+                || message["env"]["v"] != 2
+                || body["outcome"] != "stopped"
+                || !doc.value["skip"].is_string()
+                || doc.value["unskip"]["given"] == true
+            {
+                continue;
+            }
+            let (Some(host), Some(id)) = (body["host"].as_str(), body["hold"].as_u64()) else {
+                continue;
+            };
+            if missing.contains(host)
+                && message["env"]["sender"] == format!("bridge.{host}")
+                && !p.late_drain(host, id)
+                && !p
+                    .drains
+                    .get(host)
+                    .is_some_and(|answers| answers.contains_key(&id))
+            {
+                holds.entry(host.into()).or_default().insert(id);
+            }
+        }
+        Ok(())
+    }
+
     /// Drop landings and results that no version in use needs. The caller
     /// has read every host: a version is in use while any host reports it.
     pub(crate) async fn prune(&self, p: &mut Plan, hosts: &Map<String, Host>) -> Result<()> {
@@ -1055,6 +1107,7 @@ impl Proof<'_> {
             }
         }
 
+        self.skipped_drains(p, hosts, &mut holds).await?;
         // Nothing below can fail, so the plan is never left half pruned.
         let mut fences = p.fences.take().unwrap_or_default();
         // Keep early up events until the first report. A missing host can
@@ -1089,9 +1142,9 @@ impl Proof<'_> {
             {
                 return true;
             }
-            if p.up.remove(host).is_some() {
-                fences.retired_up.insert(host.clone(), p.seq);
-            }
+            // An older up can still be set aside even if none arrived.
+            p.up.remove(host);
+            fences.retired_up.insert(host.clone(), p.seq);
             false
         });
         fences.reported.extend(hosts.keys().cloned());
@@ -2021,27 +2074,41 @@ mod tests {
         let mut p = plan();
         let old = up("gone", 3);
         p.ingest(&old, proof.repo);
-        let hosts = Map::from([("gone".into(), Host::default())]);
+        // Only "gone" has delivered its up. The other host's older up was skipped.
+        let hosts = Map::from([
+            ("gone".into(), Host::default()),
+            ("delayed".into(), Host::default()),
+        ]);
         proof.prune(&mut p, &hosts).await.unwrap();
         proof.prune(&mut p, &Map::new()).await.unwrap();
         let mut p: Plan = serde_json::from_value(json!(p)).unwrap();
         p.ingest(&old, proof.repo);
+        p.ingest(&up("delayed", 1), proof.repo);
         p.ingest(&up("first", 2), proof.repo);
         proof.prune(&mut p, &Map::new()).await.unwrap();
         assert!(!p.up.contains_key("gone"));
+        assert!(!p.up.contains_key("delayed"));
         assert_eq!(p.up["first"]["bridge"]["seq"], 2);
         p.ingest(&up("gone", 4), proof.repo);
+        p.ingest(&up("delayed", 5), proof.repo);
         let hosts = Map::from([
             ("first".into(), Host::default()),
             ("gone".into(), Host::default()),
+            ("delayed".into(), Host::default()),
         ]);
         proof.prune(&mut p, &hosts).await.unwrap();
         assert_eq!(p.up["first"]["bridge"]["seq"], 2);
         assert_eq!(p.up["gone"]["bridge"]["seq"], 4);
+        assert_eq!(p.up["delayed"]["bridge"]["seq"], 5);
     }
 
     #[tokio::test(start_paused = true)]
     async fn an_answered_clear_needs_up_until_the_returning_agent_finishes() {
+        answered_clear(false).await;
+        answered_clear(true).await;
+    }
+
+    async fn answered_clear(skipped: bool) {
         let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
         let hub = memory.connect("deploy");
         let schemas = Schemas::built().unwrap();
@@ -2065,13 +2132,33 @@ mod tests {
         proof.prune(&mut p, &Map::new()).await.unwrap();
         let mut answer = landing(2, "a", 1);
         answer.env.kind = "evt.bridge.drain".into();
+        answer.env.v = 2;
+        answer.env.sender = "bridge.demo".into();
         answer.body = json!({"host":"demo","hold":7,"outcome":"stopped","boot":"20261218T000000Z"});
-        p.ingest(&answer, proof.repo);
+        if skipped {
+            hub.doc_create(
+                "doc.deploy.aside.e2",
+                json!({
+                    "message":answer.to_json(),
+                    "place":answer.place,"skip":"skip-drain"
+                }),
+            )
+            .await
+            .unwrap();
+        } else {
+            p.ingest(&answer, proof.repo);
+        }
         rules.doc_update(RULES, json!({}), rev).await.unwrap();
         p.ingest(&up("demo", 3), proof.repo);
         let mut p: Plan = serde_json::from_value(json!(p)).unwrap();
         proof.prune(&mut p, &Map::new()).await.unwrap();
         assert!(p.fences.as_ref().unwrap().reported.contains("demo"));
+        if skipped {
+            // Only unskip delivers the answer, after the new boot's up and a prune.
+            assert!(!p.drains.contains_key("demo"));
+            p.ingest(&answer, proof.repo);
+            proof.prune(&mut p, &Map::new()).await.unwrap();
+        }
         let host = hosts.get_mut("demo").unwrap();
         host.boot = "20261218T010000Z".into();
         let options: Options = serde_json::from_value(json!({

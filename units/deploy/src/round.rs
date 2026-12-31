@@ -929,6 +929,7 @@ impl Deployer<'_, '_> {
         let Ok((installed, previous)) = found else {
             return self.save().await;
         };
+        self.record.install_failure = None;
         let (main, _) = self.change();
         let main_in = installed == main;
         let fell_back = self.fell_back();

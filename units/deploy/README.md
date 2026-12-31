@@ -430,8 +430,9 @@ unknown. To retire a host, stop its agent, let its order finish and delete its
 the flight. Its versions and health conditions then go too. Finish any restart
 before retirement. A stopped bridge can still require one after its hold clears.
 The set keeps service start evidence until outstanding orders and restarts
-settle. It then keeps a sequence boundary for that host so replay cannot
-restore the discarded evidence.
+settle, including stopped bridge answers set aside by `skip`. Retirement
+records a sequence boundary even if the host's start events have not yet
+arrived. Only later events can supply new evidence for that host.
 
 ## Host boundary
 
