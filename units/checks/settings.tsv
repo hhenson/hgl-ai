@@ -2175,16 +2175,27 @@ slack	timezone	UTC	service	no	move: service policy #7627	slack/settings:Slack
 slack	user	required	service	no	rights: workspace identity and recipients	slack/settings:Slack
 slack	way.WAIT	Duration::minutes(5)	constant	no	move: operating limit #7627	slack/way:WAIT
 slack	web.TIMEOUT	Duration::from_secs(10)	constant	no	move: operating limit #7627	slack/web:TIMEOUT
-state	beside_reads_per_second	250	service	yes	rules: state.beside_reads_per_second overrides the host fallback	state/program:Settings
+state	beside_reads_per_second	250	service	no	move: service policy #7628	state/program:Settings
+state	days.BYTES	512 * 1024	constant	no	move: operating limit #7628	state/days:BYTES
 state	days.HEAD	1024	constant	no	move: operating limit #7628	state/days:HEAD
+state	days.KEPT_DAYS	14	constant	no	move: operating limit #7628	state/days:KEPT_DAYS
+state	days.LINES	2_000	constant	no	move: operating limit #7628	state/days:LINES
+state	days.TEXT_CHARS	300	constant	no	move: operating limit #7628	state/days:TEXT_CHARS
 state	hub	required	service	no	hub: bootstrap address and credential	state/program:Settings
-state	rebuild_attempts	8	service	yes	rules: state.rebuild_attempts overrides the host fallback	state/program:Settings
+state	late.NEAR	1_000	constant	no	move: operating limit #7628	state/late:NEAR
+state	late.POINTS	8	constant	no	move: operating limit #7628	state/late:POINTS
+state	lib.INDEX_READS	64	constant	no	move: operating limit #7628	state/lib:INDEX_READS
+state	reading.LAG	Duration::milliseconds(100)	constant	no	move: operating limit #7628	state/reading:LAG
+state	reading.TURN	64	constant	no	move: operating limit #7628	state/reading:TURN
+state	rebuild_attempts	8	service	no	move: service policy #7628	state/program:Settings
 state	saved.GROUP	50	constant	no	move: operating limit #7628	state/saved:GROUP
+state	saved.PART_BYTES	500 * 1024	constant	no	move: operating limit #7628	state/saved:PART_BYTES
 state	thread.PART_BYTES	768 * 1024	constant	no	move: operating limit #7628	state/thread:PART_BYTES
 state	timeline_kept	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#timeline_kept
+state	usual.BYTES	512 * 1024	constant	no	move: operating limit #7628	state/usual:BYTES
 state	usual.HEAD	1024	constant	no	move: operating limit #7628	state/usual:HEAD
 state	usual.KEPT	50	constant	no	move: operating limit #7628	state/usual:KEPT
-state	usual_durations	50	service	yes	rules: state.usual_durations overrides the host fallback	state/program:Settings
+state	usual_durations	50	service	no	move: service policy #7628	state/program:Settings
 tester	after_failure	finish-running	service	file	rules: fallback for tester.after_failure	tester/config:Figures
 tester	after_failure_minutes	5	service	file	rules: fallback for tester.after_failure_minutes	tester/config:Figures
 tester	artifact_tries	3	service	file	move: service policy #7629	tester/config:Figures
