@@ -2073,13 +2073,21 @@ mod tests {
         assert!(futures::poll!(&mut pending).is_pending());
 
         site.write_file("progress_per_minute=12", "step_reserve_gib=0");
-        tokio::select! {
+        let delivered = tokio::select! {
             biased;
-            changed = observed_rate.changed() => changed.unwrap(),
-            _ = &mut pending => panic!("progress became eligible before the rate changed"),
-        }
+            changed = observed_rate.changed() => {
+                changed.unwrap();
+                std::task::Poll::Pending
+            }
+            change = &mut pending => std::task::Poll::Ready(change),
+        };
+        // The blocking reader can notify either observer first.
         assert_eq!(*observed_rate.borrow(), 12);
-        let std::task::Poll::Ready(Some(change)) = futures::poll!(&mut pending) else {
+        let delivered = match delivered {
+            std::task::Poll::Pending => futures::poll!(&mut pending),
+            ready => ready,
+        };
+        let std::task::Poll::Ready(Some(change)) = delivered else {
             panic!("the updated rate should release pending progress");
         };
         assert_eq!((change.passed, change.failed, change.left), (3, 1, 2));
