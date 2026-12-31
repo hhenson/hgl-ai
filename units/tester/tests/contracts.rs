@@ -49,32 +49,7 @@ fn asked_builds(c: &mut Contracts) -> Fixtures {
             if env["about"]["ask"].is_null() || body["test"].is_null() {
                 continue;
             }
-            let mut doc = body.clone();
-            doc["asked"] = asked.clone();
-            let request = &mut doc["asked"]["request"];
-            request["env"]["id"] = env["about"]["ask"].clone();
-            for k in ["repo", "issue", "head"] {
-                match &env["about"][k] {
-                    Value::Null => drop(request["env"]["about"].as_object_mut().unwrap().remove(k)),
-                    v => request["env"]["about"][k] = v.clone(),
-                }
-            }
-            if body["notify_parts"].is_null() {
-                let stamp = request["env"].as_object_mut().unwrap();
-                stamp.remove("seat_parts");
-                stamp.insert("seat".into(), body["notify"].clone());
-            } else {
-                request["env"]["seat_parts"] = body["notify_parts"].clone();
-            }
-            for k in [
-                "id", "repo", "head", "purpose", "unit", "platform", "arch", "test",
-            ] {
-                request["body"][k] = body[k].clone();
-            }
-            request["body"]["issue"] = env["about"]["issue"].clone();
-            if !body["for"].is_null() {
-                request["body"]["for"] = body["for"].clone();
-            }
+            let doc = examples::asked_build(&e.value, &asked);
             all = all.doc(build, body["id"].as_str().unwrap(), doc);
         }
     }

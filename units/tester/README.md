@@ -88,6 +88,9 @@ up no later event.
 A Ready merged onto main comes as `evt.builder.built.v4`. The run and
 `evt.tester.verdict.v2` keep its `head`, `base_sha` and `tree`. A Ready of the
 head alone, and every other purpose, keeps verdict v1.
+Keep the builder's `waits.ready_mode` at `head` until the readers that
+contracts/README.md names under "Ready on current main" are deployed: this
+tester, state (hgl-ai#7392), release and deploy (hgl-ai#7506).
 While the build record cannot be reached, the kit gives the event again
 and takes requests. The start event names the asker. A completed run
 sends `note.test` once, as `test-RUN` with the original ask in

@@ -1,4 +1,5 @@
 use super::*;
+use crate::examples::asked_build;
 use hgl_ai_kit::testing::player::UnitToml;
 
 const MAIN: &str = "1111111111111111111111111111111111111111";
@@ -10,25 +11,12 @@ async fn ready(two: &Two, version: u32, merged: bool) -> Message {
     event["env"]["v"] = version.into();
     if merged {
         event["body"]["base_sha"] = MAIN.into();
+        event["body"]["compared"] = MAIN.into();
         event["body"]["tree"] = TREE.into();
     }
-    let (env, body) = (&event["env"], &event["body"]);
-    let mut build = body.clone();
-    let asked = &mut build["asked"];
-    *asked = two.example("doc.builder.build.v2", "ready-worker.json")["asked"].take();
-    let request = &mut asked["request"];
-    request["env"]["id"] = env["about"]["ask"].clone();
-    request["env"]["about"] = env["about"].clone();
-    request["env"]["about"]
-        .as_object_mut()
-        .unwrap()
-        .remove("ask");
-    request["env"]["seat_parts"] = body["notify_parts"].clone();
-    for k in ["id", "repo", "head", "unit"] {
-        request["body"][k] = body[k].clone();
-    }
-    request["body"]["issue"] = env["about"]["issue"].clone();
-    let name = format!("{}{}", lane::BUILDS, field(body, "id").unwrap());
+    let saved = two.example("doc.builder.build.v2", "ready-worker.json");
+    let build = asked_build(&event, &saved["asked"]);
+    let name = format!("{}{}", lane::BUILDS, field(&build, "id").unwrap());
     let builder = two.p.connect("builder");
     builder.doc_create(&name, build).await.unwrap();
     message(&event)
