@@ -1430,16 +1430,14 @@ impl Handling<'_> {
                 let reason = whole.or(archived.as_deref()).unwrap_or_else(|| o.text());
                 let needs_operator = contract_read::needs_operator(reason);
                 if needs_operator || (new && count >= tuning.contract_rounds) {
-                    let detail = if archived.is_some() {
-                        sendback::objection_archive(o.archive.as_deref())
-                    } else if whole.is_some() {
-                        Some(format!(
-                            "Read the full event with {}.",
-                            contract_read::read_event(named.at.seq)
-                        ))
-                    } else {
-                        None
-                    };
+                    let detail = sendback::objection_archive(o.archive.as_deref()).or_else(|| {
+                        whole.map(|_| {
+                            format!(
+                                "Read the full event with {}.",
+                                contract_read::read_event(named.at.seq)
+                            )
+                        })
+                    });
                     let count = contract_read::round_count(count);
                     let why = format!(
                         "{count}; architect withheld sign-off at EVT {}. {}",

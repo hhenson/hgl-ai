@@ -91,7 +91,21 @@ async fn a_withheld_signoff_escalates_after_the_author_round_limit() {
     let shown = all(&p, "note.escalate");
     assert_eq!(shown.len(), 1);
     assert!(text(&shown[0]).contains("1 author round"));
-    assert!(text(&shown[0]).contains(&format!("nats stream get EVT {}", next.place.seq)));
+    let mut archives = ctx
+        .hub
+        .doc_keys("doc.coordinator.objection.")
+        .await
+        .unwrap();
+    assert_eq!(archives.len(), 2);
+    let second = archives
+        .pop()
+        .filter(|key| text(&shown[0]).contains(key.strip_prefix("doc.coordinator.").unwrap()))
+        .unwrap_or_else(|| archives.pop().unwrap());
+    let key = second.strip_prefix("doc.coordinator.").unwrap();
+    let archived = ctx.hub.doc_get(&second).await.unwrap().unwrap();
+    assert_eq!(archived.value["text"], next.body["text"]);
+    assert!(text(&shown[0]).contains(&format!("nats kv get doc_coordinator {key} --raw")));
+    assert!(!text(&shown[0]).contains("nats stream get EVT"));
     assert!(asked(&p).is_empty());
     assert!(answering.findings().is_empty());
     assert!(p.check_published(&unit).is_empty());
