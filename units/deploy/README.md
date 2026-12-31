@@ -269,8 +269,14 @@ Do this before deploy is switched on for the first time, and again after a long 
 1. Set `held = true` in `[deploy]` of the service's host file.
 2. Start the agent of each host. Each one reports what is installed there.
 3. Start the service. It reads the events that are on the hub. Until it has read the newest one that was there at its start, no tick makes a round, so nothing is ordered. `deploy status` says `Reading` meanwhile.
-4. Run `hgl-ai deploy status`. It says `Held`, and lists under `Without the hold` the order that each unit would get: `next` is the first one, and the others come `later`, one at a time. A unit that waits has its reason in the table of units, such as `installed is newer`. A unit in neither has nothing to do.
-5. Pin each unit that must not roll with `hgl-ai rules set pins.UNIT`, and look again after the next tick.
+4. Run `hgl-ai deploy status`. It says `Held`, and lists under `Without the hold` the order that each unit would get: `next` is the first one, and the others come `later`, one at a time. Before the first tick has looked it says `not known yet`: wait for the list. A unit that waits has its reason in the table of units, such as `installed is newer`. A unit in neither has nothing to do.
+5. Pin each unit that must not roll at the version and build that it has. `hgl-ai deploy status --json` has them for each host as `installed` and `build` of the unit:
+
+   ```sh
+   hgl-ai rules set pins.UNIT '{"version":"COMMIT","build":"BUILD","reason":"first start","by":"operator","at":"YYYYMMDDTHHMMSSZ"}' --reason TEXT
+   ```
+
+   After the next tick look at `hgl-ai deploy status` again. Go on only when no pinned unit is under `Without the hold`, and the reason of each one with something to roll says `pinned`.
 6. Set `held = false`. The next tick gives the order that was `next`, unless an event, a pin or a report has changed since.
 
 `held` is false where it is left out.
@@ -297,6 +303,9 @@ What such a request rolled is still wanted on the unit's other hosts.
 The order of the landings is that of their events.
 Where the set does not know the landing of the installed version, deploy reads it from that version's build record.
 If the hub no longer has the event, the installed version counts as the older one.
+Where the record or the event cannot be read, a build that began before the wanted version landed counts as older, too.
+Else nobody can tell, and the unit waits: `stalled` says `cannot tell` with the reason, and no way is named.
+Each tick reads again, and a request goes all the same.
 
 ### Rights on the hub
 

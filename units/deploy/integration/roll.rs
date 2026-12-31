@@ -19,6 +19,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "../tests/support/results.rs"]
+mod results;
+use results::example;
+
 #[path = "roll/admission.rs"]
 mod admission;
 #[path = "roll/alive.rs"]
@@ -84,7 +88,8 @@ mod ways;
 
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
-const BASE: &str = "20261218-160000-000000";
+/// From before each landing, as its version.
+const BASE: &str = "20261201-160000-000000";
 // The event that asked for each artifact, by the builder's example.
 const LANDED: &str = "01JFH000000000000000000120";
 const BUILD: &str = "20261218-161000-2b3c4d";
@@ -103,11 +108,6 @@ const IDS: [&str; 6] = [
     "lander",
     "scheduler",
 ];
-
-fn example(file: &str) -> Value {
-    serde_json::from_str(&std::fs::read_to_string(format!("../../contracts/{file}.json")).unwrap())
-        .unwrap()
-}
 
 struct Fleet {
     memory: Option<(MemoryHub, hgl_ai_kit::clock::ScriptedClock)>,
@@ -243,9 +243,6 @@ impl Fleet {
             .doc_create(RULES, json!({}))
             .await
             .unwrap();
-        let mut landed = example("lander/evt.lander.landed.v1.examples/ok/by-rules");
-        landed["body"]["merge"]["resulting_main"] = json!(MAIN);
-        landed["body"]["merge"]["merge_commit"] = json!(MAIN);
         let mut units = vec![(input_unit, BUILD, RUN)];
         if include_deploy {
             units.push(("deploy", DEPLOY_BUILD, "20261218-172234-bbbbbb"));
@@ -253,17 +250,14 @@ impl Fleet {
         if packed.is_some() {
             units.push(("release", PACKAGE, "20261218-172235-123456"));
         }
-        landed["body"]["units"] = json!([]);
+        let mut rows = vec![];
         for (name, _, _) in &units {
             let gate = if *name == input_unit {
                 platforms
             } else {
                 &["linux-x86_64"]
             };
-            landed["body"]["units"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"unit":name,"platforms":gate}));
+            rows.push(json!({"unit":name,"platforms":gate}));
             let mut r = Record {
                 build: BASE.into(),
                 ..Default::default()
@@ -286,25 +280,18 @@ impl Fleet {
             .doc_create(HOST, json!(host))
             .await
             .unwrap();
-        self.check("evt.lander.landed.v1", &landed["body"]);
+        let (landed, about) = results::landed(MAIN, json!(rows));
+        self.check("evt.lander.landed.v1", &landed);
         self.hub("lander")
             .publish(
-                Draft::new("evt.lander.landed", landed["body"].clone())
+                Draft::new("evt.lander.landed", landed)
                     .id(LANDED)
-                    .about(serde_json::from_value(landed["env"]["about"].clone()).unwrap()),
+                    .about(serde_json::from_value(about).unwrap()),
             )
             .await
             .unwrap();
         for (unit, build, run) in units {
-            let mut b =
-                example("builder/evt.builder.built.v1.examples/ok/gate-pass-retried")["body"]
-                    .clone();
-            b["unit"] = json!(unit);
-            b["purpose"] = json!("artifact");
-            b["head"] = json!(MAIN);
-            b["version"] = json!(MAIN);
-            b["base_sha"] = json!(MAIN);
-            b["id"] = json!(build);
+            let mut b = results::built(unit, MAIN, build, LANDED);
             if unit == "release" {
                 b["packed"] = packed.clone().unwrap();
                 let mut list =
@@ -313,29 +300,8 @@ impl Fleet {
                 let path = self.dir.path().join(MAIN).join("release/release.toml");
                 std::fs::write(path, toml::to_string(&list).unwrap()).unwrap();
             }
-            b["asked"] = example(
-                "builder/doc.builder.build.v2.examples/ok/queued-artifact-from-landed",
-            )["asked"]
-                .clone();
-            for key in ["id", "unit", "head"] {
-                b["asked"]["event"]["body"][key] = b[key].clone();
-            }
             self.result(b).await;
-            let mut v =
-                example("tester/evt.tester.verdict.v1.examples/ok/gate-pass")["body"].clone();
-            v["unit"] = json!(unit);
-            v["purpose"] = json!("artifact");
-            v["head"] = json!(MAIN);
-            v["base_sha"] = json!(MAIN);
-            v["id"] = json!(run);
-            v["build"] = json!(build);
-            v.as_object_mut().unwrap().remove("word");
-            v["asked"] =
-                example("tester/doc.tester.run.v1.examples/ok/release-replaced")["asked"].clone();
-            for key in ["unit", "purpose", "build"] {
-                v["asked"]["event"][key] = v[key].clone();
-            }
-            self.result(v).await;
+            self.result(results::tested(unit, MAIN, build, run)).await;
         }
     }
 
@@ -360,28 +326,16 @@ impl Fleet {
         doc["files"] = files;
     }
     async fn result(&self, mut doc: Value) {
-        let (unit, event, kind, schema) = if doc["kind"] == "release" {
-            ("tester", "verdict", "run", "doc.tester.run.v1")
-        } else {
-            ("builder", "built", "build", "doc.builder.build.v2")
-        };
         // The program goes by the files of the record. The played installer needs none.
-        if self.memory.is_none() && doc["purpose"] == "artifact" && unit == "builder" {
+        let built = doc["purpose"] == "artifact" && doc["kind"] != "release";
+        if self.memory.is_none() && built {
             self.add_files(&mut doc);
         }
-        self.check(schema, &doc);
-        let id = doc["id"].as_str().unwrap();
-        self.hub(unit)
-            .doc_create(&format!("doc.{unit}.{kind}.{id}"), doc.clone())
-            .await
-            .unwrap();
-        for key in ["asked", "files"] {
-            doc.as_object_mut().unwrap().remove(key);
-        }
-        if unit == "tester" {
-            doc["word"] = doc["status"].clone();
-        }
-        self.publish(unit, event, doc).await;
+        let sent = results::sent(&doc);
+        self.check(sent.schema, &doc);
+        let hub = self.hub(sent.unit);
+        hub.doc_create(&sent.name, doc).await.unwrap();
+        self.publish(sent.unit, sent.event, sent.body).await;
     }
 
     async fn tick(&self) -> Plan {
@@ -3251,7 +3205,8 @@ async fn a_legacy_report_cannot_supply_an_unknown_rollback_build() {
     h.doc_update(HOST, d.value, d.revision).await.unwrap();
     let p = f.tick().await;
     assert!(p.flight.is_none());
-    assert!(p.blocked.unwrap().contains("prior build"));
+    // Without its build nobody can tell its age either.
+    assert!(p.stalled["builder"].starts_with("cannot tell if "));
     running.stop().await.unwrap();
 }
 

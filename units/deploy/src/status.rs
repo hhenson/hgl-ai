@@ -2973,7 +2973,10 @@ fn render_with_context(value: &Value, raw: Option<&RawContext>) -> String {
     }
 
     let would = would_rows(set);
-    if held && would.is_empty() {
+    if held && set["would"].is_null() {
+        let when = "not known yet, a tick looks once no order is under way";
+        sections.push(format!("Without the hold: {when}"));
+    } else if held && would.is_empty() {
         sections.push("Without the hold: no order".into());
     } else if held {
         let table = format_table(WOULD_HEADERS, &would);

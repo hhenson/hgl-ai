@@ -220,7 +220,7 @@ async fn run(proof: &Proof<'_>, case: &Case<'_>, prune: Prune, last_first: bool)
             && let Land(version, unit) = case.events[landing]
         {
             let artifact = artifact(&mut p, unit, version, Some(landing));
-            proof.find_origin(&mut p, &artifact).await;
+            proof.find_origin(&mut p, &artifact).await.unwrap();
             if prune == Prune::Always {
                 proof.prune(&mut p, &Map::new()).await.unwrap();
             }
@@ -579,7 +579,7 @@ async fn a_release_that_was_found_does_not_hold_an_older_landing() {
     }
     proof.prune(&mut p, &Map::new()).await.unwrap();
     let package = artifact(&mut p, "release", "f", Some(2));
-    proof.find_origin(&mut p, &package).await;
+    proof.find_origin(&mut p, &package).await.unwrap();
     assert_eq!(says(&mut p, &events, false).holds, [("f", head("b"))]);
 }
 
@@ -592,7 +592,10 @@ async fn a_landing_that_was_found_is_not_wanted_yet() {
     let mut p = Plan::default();
     p.ingest(&A.at(10), REPO);
     let package = artifact(&mut p, "builder", "b", Some(1));
-    proof(&hub, &schemas).find_origin(&mut p, &package).await;
+    proof(&hub, &schemas)
+        .find_origin(&mut p, &package)
+        .await
+        .unwrap();
     assert_eq!(p.wanted["builder"], head("a"));
     assert_eq!(p.main_versions["builder"], head("b"));
     p.ingest(&B.at(20), REPO);

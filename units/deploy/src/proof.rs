@@ -79,8 +79,9 @@ pub struct Plan {
     pub settings_error: Option<String>,
     // Whether the service orders nothing by itself, and what it then would order, by unit.
     pub hold: Hold,
-    #[serde(skip_serializing_if = "Map::is_empty")]
-    pub would: Map<String, Would>,
+    // Absent until a round of this process has looked, and while nothing is held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub would: Option<Map<String, Would>>,
     // The newest event at the service's start, while it still reads up to there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unread: Option<u64>,
@@ -126,6 +127,12 @@ pub struct Plan {
     pub no_way: Set<String>,
     #[serde(skip)]
     pub turn: Option<String>,
+    // Of this round: unit and installed version to why nobody can tell when that landed, and
+    // the units that stay as they are on some host. See `stays`.
+    #[serde(skip)]
+    pub unsure: Map<(String, String), String>,
+    #[serde(skip)]
+    pub staying: Set<String>,
     // Of this round, too: unit to the platforms of the hosts that run it.
     #[serde(skip)]
     pub targets: Map<String, Set<String>>,
@@ -630,6 +637,18 @@ impl Plan {
     pub(crate) fn landing(&self, unit: &str, version: &str) -> Option<u64> {
         let places = self.places.as_ref()?;
         places.landings.get(unit)?.get(version).copied()
+    }
+
+    /// The build began before this version landed. Its ID starts with its UTC time.
+    fn built_before(&self, build: &str, unit: &str, version: &str) -> bool {
+        let began = chrono::NaiveDateTime::parse_from_str(
+            build.get(..15).unwrap_or_default(),
+            "%Y%m%d-%H%M%S",
+        );
+        let landed = self.landing(unit, version);
+        let times = self.places.as_ref().map(|p| &p.times);
+        let landed = landed.and_then(|at| times?.get(&at));
+        matches!((began, landed), (Ok(began), Some(at)) if began.and_utc().timestamp() < *at)
     }
 
     /// The known landings of a unit up to a place, the latest first.
@@ -1761,7 +1780,7 @@ impl Proof<'_> {
             let package = package.record;
             let release = string(&package["version"]);
             if p.landing("release", release).is_none() {
-                self.find_origin(p, &package).await;
+                self.find_origin(p, &package).await.ok();
             }
             for row in package["packed"].as_array().into_iter().flatten() {
                 let (unit, version) = (string(&row["unit"]), string(&row["version"]));
@@ -1777,63 +1796,150 @@ impl Proof<'_> {
                     .doc(self.hub, &key, "doc.builder.build.v2")
                     .await
                 {
-                    self.find_origin(p, &d.value).await;
+                    self.find_origin(p, &d.value).await.ok();
                 }
             }
         }
     }
 
     /// Read the landing of each installed version that the set does not know, as where its
-    /// event was set aside. Else an older one could seem to be the newest.
-    pub(crate) async fn find_installed(&self, p: &mut Plan, hosts: &Map<String, Host>) {
-        let records = hosts.values().flat_map(|h| &h.units);
-        for (unit, r) in records {
-            let Some(installed) = &r.installed else {
+    /// event was set aside, and so that of the wanted one. Else an older one could seem to be
+    /// the newest. Where the installed one's says nothing, a build from before the wanted
+    /// version landed is of an older version.
+    pub(crate) async fn find_installed(&self, p: &mut Plan, hosts: impl Iterator<Item = &Host>) {
+        p.unsure.clear();
+        for (unit, r) in hosts.flat_map(|h| &h.units) {
+            let (Some(installed), Some(wanted)) = (&r.installed, p.wanted.get(unit).cloned())
+            else {
                 continue;
             };
-            let wanted = p.wanted.get(unit);
-            if wanted.is_none_or(|v| v == installed) || p.landing(unit, installed).is_some() {
+            if wanted == *installed {
                 continue;
             }
-            let key = format!("doc.builder.build.{}", r.build);
-            let doc = self.schemas.doc(self.hub, &key, "doc.builder.build.v2");
-            if let Ok(d) = doc.await
-                && (string(&d.value["unit"]), string(&d.value["version"])) == (unit, installed)
-            {
-                self.find_origin(p, &d.value).await;
-            }
+            let found = match p.landing(unit, installed) {
+                Some(_) => Ok(()),
+                None => self.installed_landing(p, unit, installed, &r.build).await,
+            };
+            let target = self.wanted_landing(p, unit, &wanted, found.is_err()).await;
+            let why = match (found, target) {
+                (_, Err(e)) => e,
+                (Err(e), Ok(())) if !p.built_before(&r.build, unit, &wanted) => e,
+                _ => continue,
+            };
+            let of = (unit.clone(), installed.clone());
+            p.unsure.insert(of, format!("{why:#}"));
         }
     }
 
-    async fn find_origin(&self, p: &mut Plan, d: &Value) {
-        let Ok(event) = asked_landing(d, self.repo) else {
-            return;
+    // An older set has no place of its landings, or no time.
+    async fn wanted_landing(
+        &self,
+        p: &mut Plan,
+        unit: &str,
+        wanted: &str,
+        timed: bool,
+    ) -> Result<()> {
+        let known = |p: &Plan| {
+            let at = p.landing(unit, wanted);
+            let times = p.places.as_ref().map(|p| &p.times);
+            at.is_some_and(|at| !timed || times.is_some_and(|times| times.contains_key(&at)))
         };
+        let builds = p.builds.iter();
+        let builds = builds.filter(|(_, a)| a.unit == unit && a.version == wanted);
+        let builds: Vec<_> = builds.map(|(id, _)| id.clone()).collect();
+        let mut failed = None;
+        for build in builds {
+            if known(p) {
+                break;
+            }
+            let key = format!("doc.builder.build.{build}");
+            let doc = self.schemas.doc(self.hub, &key, "doc.builder.build.v2");
+            let found = match doc.await {
+                Ok(d) => self.find_origin(p, &d.value).await,
+                Err(e) => Err(e),
+            };
+            failed = found.err().or(failed);
+        }
+        match failed {
+            _ if p.landing(unit, wanted).is_some() => Ok(()),
+            Some(e) => Err(e),
+            None => bail!("no landing of {wanted} is known"),
+        }
+    }
+
+    // An error: its age stays open. The hub drops its oldest events first, so a landing that
+    // it no longer has came before each one that the set read.
+    async fn installed_landing(
+        &self,
+        p: &mut Plan,
+        unit: &str,
+        installed: &str,
+        build: &str,
+    ) -> Result<()> {
+        let key = format!("doc.builder.build.{build}");
+        let doc = self.schemas.doc(self.hub, &key, "doc.builder.build.v2");
+        let d = doc.await?.value;
+        ensure!(
+            d["id"] == build && d["unit"] == unit && d["version"] == installed,
+            "build {build} is of another version"
+        );
+        self.find_origin(p, &d).await?;
+        let gone = p.origins.get(build).is_some_and(|o| o.place.is_none());
+        ensure!(
+            gone || p.landing(unit, installed).is_some(),
+            "build {build} names an event that did not land it"
+        );
+        Ok(())
+    }
+
+    // An error: the record or the hub does not say where it landed.
+    async fn find_origin(&self, p: &mut Plan, d: &Value) -> Result<()> {
+        let event = asked_landing(d, self.repo)?;
         let (id, unit) = (string(&d["id"]), string(&d["unit"]));
         let (head, version) = (string(&d["head"]), string(&d["version"]));
-        if p.origins.get(id).is_none_or(|o| o.event != event) {
-            let m = match self.hub.fetch(event).await {
-                Ok(m) => m,
+        let mut time = None;
+        let times = p.places.as_ref().map(|p| &p.times);
+        let timed = |at| times.is_some_and(|times| times.contains_key(&at));
+        let known = p.origins.get(id).filter(|o| o.event == event);
+        // One that an older service read has no time. What it says stays, also where the
+        // hub has dropped the event since.
+        if known.is_none_or(|o| !o.other && o.place.is_some_and(|at| !timed(at))) {
+            match self.hub.fetch(event).await {
+                Ok(m) => {
+                    time = m.as_ref().map(|m| m.env.time.timestamp());
+                    if known.is_none() {
+                        let origin = Origin {
+                            event: event.to_owned(),
+                            place: m.as_ref().map(|m| m.place.seq),
+                            other: m
+                                .is_some_and(|m| !lands(&m, self.repo, unit, head, &platform(d))),
+                        };
+                        p.origins.insert(id.into(), origin);
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, build = %id, "cannot read an artifact's landing");
-                    return;
+                    if known.is_none() {
+                        return Err(e.into());
+                    }
                 }
-            };
-            let origin = Origin {
-                event: event.to_owned(),
-                place: m.as_ref().map(|m| m.place.seq),
-                other: m.is_some_and(|m| !lands(&m, self.repo, unit, head, &platform(d))),
-            };
-            p.origins.insert(id.into(), origin);
+            }
         }
         let origin = &p.origins[id];
         let place = origin.place.filter(|_| !origin.other);
         // The build's own event can have been set aside.
         if (place.is_some() || p.landing_known(unit, head)) && !p.relate(unit, head, version) {
             tracing::warn!(build = %id, %unit, %head, %version, "a packed build names a wrong version");
-        } else if let Some(place) = place {
-            p.place_landing(unit, head, place, None);
+            bail!("build {id} names a wrong version");
         }
+        if let Some(place) = place {
+            p.place_landing(unit, head, place, None);
+            if let Some(time) = time {
+                let places = p.places.get_or_insert_default();
+                places.times.entry(place).or_insert(time);
+            }
+        }
+        Ok(())
     }
 
     async fn packed(

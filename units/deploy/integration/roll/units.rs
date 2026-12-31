@@ -2,7 +2,7 @@
 use super::*;
 
 const OTHER: &str = "3333333333333333333333333333333333333333";
-const OTHER_BUILD: &str = "20261218-162000-333333";
+const OTHER_BUILD: &str = "20261201-162000-333333";
 
 fn image(version: &str, build: &str) -> Image {
     Image {

@@ -10,6 +10,7 @@ use limits::{Limits, Live};
 use nkeys::KeyPair;
 use proof::{Cancelled, Flight, Proof, Replaced, Roll, Spoilt, Unprovided};
 use rights::{Installer, Program};
+use std::sync::atomic::{AtomicBool, Ordering};
 use ways::{Fit, Refused};
 
 pub(crate) type Hosts = Map<String, Host>;
@@ -134,6 +135,10 @@ pub struct Deploy {
     installer: Option<Arc<dyn Installer>>,
     /// The newest event at the start. No round comes before it.
     newest: u64,
+    /// The last good `held` of this process.
+    held: AtomicBool,
+    /// A round of this process was saved, so `would` in the set is its own.
+    looked: AtomicBool,
 }
 
 impl Deploy {
@@ -144,6 +149,7 @@ impl Deploy {
             "not an install key"
         );
         let program = options.installer.clone().map(Program);
+        let held = AtomicBool::new(options.held);
         Ok(Self {
             installer: program.map(|program| Arc::new(program) as Arc<dyn Installer>),
             schemas: Arc::new(Schemas::built()?),
@@ -151,6 +157,8 @@ impl Deploy {
             signer,
             live: Live::default(),
             newest: 0,
+            held,
+            looked: AtomicBool::new(false),
         })
     }
 
@@ -169,8 +177,12 @@ impl Deploy {
         let file = self.options.file.as_deref();
         let limits = p.limits.refresh(file);
         self.live.set(p.limits.values);
-        let hold = p.hold.refresh(file, self.options.held);
-        limits || hold
+        let before = p.hold.held;
+        let hold = p.hold.refresh(file, &self.held);
+        // What it would order is only known by a look since the start and since the hold.
+        let old = before != p.hold.held || !self.looked.load(Ordering::Relaxed);
+        let forgot = old && p.would.take().is_some();
+        limits || hold || forgot
     }
 
     pub async fn start(
@@ -375,6 +387,7 @@ impl Deploy {
         }
         self.proof(h).relieve(&mut p).await?;
         p.save(h, rev).await?;
+        self.looked.fetch_or(round, Ordering::Relaxed);
         Ok(())
     }
 
@@ -475,13 +488,21 @@ impl Deploy {
         p.no_way.clear();
         p.turn = None;
         p.targets.clear();
-        p.would.clear();
+        p.would = None;
         p.last_round = stamp(h);
         let mut hosts = Hosts::new();
         let mut unreadable = Vec::new();
         let limits = p.limits.values;
-        for (host, record) in proof.hosts().await? {
-            let record = record.ok();
+        let reports = proof.hosts().await?.into_iter();
+        let reports: Vec<_> = reports.map(|(host, r)| (host, r.ok())).collect();
+        // Before health, which counts no newer version as behind.
+        let readable = || {
+            let all = reports.iter();
+            all.filter_map(|(name, r)| Some((name, r.as_ref()?)))
+        };
+        proof.find_installed(p, readable().map(|(_, r)| r)).await;
+        p.note_stays(readable());
+        for (host, record) in reports {
             let now = h.clock().now();
             let wanted = record.as_ref().map(|host| p.wanted_on(host));
             let wanted = wanted.unwrap_or_default();
@@ -513,7 +534,6 @@ impl Deploy {
                 platforms.insert(host.platform.clone());
             }
         }
-        proof.find_installed(p, &hosts).await;
         proof.prune(p, &hosts).await?;
         let newest = prune::newest_order(&hosts);
         if newest > p.orders {
@@ -797,8 +817,33 @@ impl Deploy {
                         if let Some(r) = e.downcast_ref::<Replaced>() {
                             r.recover(p);
                         }
-                        p.stalled.entry(unit).or_insert_with(|| e.to_string());
-                        stalled.get_or_insert(e);
+                        // What is wrong with an older version matters only to the hosts
+                        // that can still get it.
+                        let (mut stays, mut lacks) = (None, false);
+                        let wanted = p.wanted.get(&unit).filter(|_| signed_target.is_none());
+                        for (name, host) in &hosts {
+                            let Some((r, wanted)) = host.units.get(&unit).zip(wanted) else {
+                                continue;
+                            };
+                            match p.stays(name, &unit, r, wanted) {
+                                Some(why) => stays = Some(why),
+                                None => lacks |= r.installed.as_ref() != Some(wanted),
+                            }
+                        }
+                        match stays {
+                            Some(why) if !lacks => {
+                                p.stalled.insert(unit, why);
+                            }
+                            Some(why) => {
+                                p.stalled
+                                    .insert(unit, format!("{e}. On another host, {why}"));
+                                stalled.get_or_insert(e);
+                            }
+                            None => {
+                                p.stalled.entry(unit).or_insert_with(|| e.to_string());
+                                stalled.get_or_insert(e);
+                            }
+                        }
                     }
                 }
             }
@@ -849,6 +894,7 @@ impl Deploy {
             jobs.push((cancelled, started, unit, version, req, builds));
         }
         jobs.sort_by_key(|(cancelled, started, ..)| (*cancelled, !*started));
+        p.would = held.then(Map::new);
         for (_, started, unit, version, req, builds) in jobs {
             let roll = req.map(|(_, r)| r);
             let mut pending = false;
@@ -871,15 +917,11 @@ impl Deploy {
                     continue;
                 }
                 // A host that has a later one waits for the next landing.
-                if let Some(installed) = &r.installed
-                    && !forced
+                if !forced
                     && signed.is_none()
-                    && p.installed_newer(&unit, installed, &version)
+                    && let Some(why) = p.stays(name, &unit, r, &version)
                 {
-                    let why =
-                        format!("installed is newer: {installed} on {name} landed after {version}");
-                    p.stalled.entry(unit.clone()).or_insert(why);
-                    p.no_way.insert(unit.clone());
+                    p.stalled.insert(unit.clone(), why);
                     continue;
                 }
                 if let Some(why) = p.away(name) {
@@ -914,7 +956,7 @@ impl Deploy {
                         Ok(contracts) => unprovided = contracts,
                         Err(e) => {
                             p.stalled.insert(unit.clone(), e.to_string());
-                            if started && p.would.is_empty() {
+                            if started && !p.has_next() {
                                 return Err(e);
                             }
                             stalled.get_or_insert(e);
@@ -941,7 +983,7 @@ impl Deploy {
                 if let Err(e) = given {
                     p.stalled.insert(unit.clone(), e.to_string());
                     if !forced {
-                        if started && p.would.is_empty() {
+                        if started && !p.has_next() {
                             return Err(e);
                         }
                         stalled.get_or_insert(e);
@@ -950,7 +992,7 @@ impl Deploy {
                     tracing::warn!(%unit, %version, error = %e, "an override goes on without");
                 }
                 if held {
-                    let next = p.would.is_empty();
+                    let next = !p.has_next();
                     let Operation {
                         version,
                         host,
@@ -963,7 +1005,7 @@ impl Deploy {
                         build,
                         next,
                     };
-                    p.would.insert(unit.clone(), would);
+                    p.would.get_or_insert_default().insert(unit.clone(), would);
                     break;
                 }
                 let fingerprint = if forced {
@@ -1016,7 +1058,7 @@ impl Deploy {
             }
         }
         // With an order to give, the round would have ended there.
-        if let Some(e) = stalled.filter(|_| p.would.is_empty()) {
+        if let Some(e) = stalled.filter(|_| !p.has_next()) {
             return Err(e);
         }
         p.blocked = pin_block;
