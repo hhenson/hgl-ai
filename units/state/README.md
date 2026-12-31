@@ -228,7 +228,8 @@ correlates a result with its ask, within that seat and task.
 A result of any version ends the progress of its build, also progress that is
 delivered after it. A compile-only v3 that passed is `compiled` in the timeline
 and no test verdict. When a pull request closes, builder progress that names it
-ends on every task. Other builds go on (hgl-ai#7383).
+ends on every task, and stays ended if the pull request opens again. Other builds
+go on (hgl-ai#7383).
 
 The seat document shows one wait. The newest outstanding retry takes
 precedence, followed by the current bridge wait and then a test handoff.

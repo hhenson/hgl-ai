@@ -145,3 +145,48 @@ async fn a_closed_pr_ends_its_progress_also_on_a_task_that_does_not_own_it() {
         assert!(shown(&states[3][TASK]).is_empty());
     }
 }
+
+#[tokio::test]
+async fn a_build_that_a_closure_ended_stays_ended_after_a_reopen() {
+    let stale = on_pr("20261218-164110-a70101", 2420);
+    let fresh = on_pr(LIVE, 2420);
+    let mut open = example("evt.forge.pr.v1", "opened");
+    open["env"]["about"] = close(2420)["env"]["about"].clone();
+    let mut end = example("evt.builder.built.v3", "compiled");
+    end["env"]["about"] = json!({"repo":"hgl-ai"});
+    end["body"]["id"] = json!(LIVE);
+    // The progress of the old build is known before the closure, or comes during it.
+    for first in [[stale.clone(), close(2420)], [close(2420), stale.clone()]] {
+        let mut events = first.to_vec();
+        events.extend([open.clone(), stale.clone(), fresh.clone()]);
+        events.extend([stale.clone(), end.clone(), stale.clone()]);
+        let states = replay_steps(&events).await;
+        assert_eq!(states[3][TASK]["pr"]["number"], 2420);
+        for (n, builds) in [(1, 0), (3, 0), (4, 1), (5, 1), (6, 0), (7, 0)] {
+            let task = &states[n][TASK];
+            assert_eq!(shown(task), [LIVE][..builds], "{n}");
+            assert_eq!(task["state"]["name"] == "BUILDING", builds == 1, "{n}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_a_contract_that_declares_the_proof_can_say_compiled() {
+    for (version, name) in [("v1", "gate-pass-fresh"), ("v2", "ready-failed")] {
+        let mut done = example(&format!("evt.builder.built.{version}"), name);
+        done["env"]["about"]["issue"] = done["body"]["notify_parts"]["issue"]
+            .as_u64()
+            .unwrap_or(2448)
+            .into();
+        done["body"]["status"] = json!("fail");
+        done["body"]["proof"] = json!("compiled");
+        let key = format!(
+            "doc.state.timeline.{}.{}",
+            done["body"]["repo"].as_str().unwrap(),
+            done["env"]["about"]["issue"]
+        );
+        let states = replay_steps(&[done]).await;
+        let summary = states[0][&key]["rows"][0]["summary"].as_str().unwrap();
+        assert!(summary.starts_with("fail"), "{version}: {summary}");
+    }
+}

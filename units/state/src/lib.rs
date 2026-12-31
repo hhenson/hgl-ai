@@ -145,7 +145,7 @@ struct Event<'a> {
     request: Result<Option<requests::Request>, ()>,
     confirmed_ready: Option<PendingReady>,
     moved_comments: Vec<(u64, Task, Task)>,
-    // Progress of a build whose result came before it.
+    // Progress of a build that is in `Picture::ended_builds`.
     over: bool,
 }
 impl<'a> Event<'a> {
@@ -723,8 +723,9 @@ struct Picture {
     threads: BTreeMap<Task, Arc<thread::Thread>>,
     #[serde(with = "saved::pairs")]
     running: BTreeMap<(String, String), BTreeSet<Task>>,
-    // The builds that have a result. Progress can be delivered after it.
-    built: BTreeSet<String>,
+    // The builds that have a result, or whose PR closed while they ran. Progress can
+    // be delivered after that, also once the PR is open again.
+    ended_builds: BTreeSet<String>,
     usual: usual::Usual,
     #[serde(skip)]
     days: days::Days,
@@ -1012,13 +1013,20 @@ impl Picture {
             && self.table.closed(key)
         {
             for (t, work) in &self.work {
-                if t.repo == key.0 && work.building_for_pr(key.1) {
+                if t.repo != key.0 {
+                    continue;
+                }
+                for id in work.builds_for_pr(key.1) {
+                    self.ended_builds.insert(id.into());
                     refresh.insert(t.clone());
                 }
             }
+            if e.kind == "evt.builder.progress" {
+                self.ended_builds.insert(text(&e.b["work"]["id"]).into());
+            }
         }
         if e.kind == "evt.builder.progress" {
-            e.over = self.built.contains(text(&e.b["work"]["id"]));
+            e.over = self.ended_builds.contains(text(&e.b["work"]["id"]));
         }
         // A completion need only name the work. The earlier progress
         // or start already associated it with the task.
@@ -1067,7 +1075,7 @@ impl Picture {
                     .filter_map(Value::as_str)
                 {
                     if e.unit == "builder" {
-                        self.built.insert(id.into());
+                        self.ended_builds.insert(id.into());
                     }
                     let key = (e.unit.to_owned(), id.to_owned());
                     tasks.extend(self.running.remove(&key).into_iter().flatten());

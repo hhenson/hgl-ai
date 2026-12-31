@@ -589,10 +589,11 @@ impl Work {
             .keys()
             .any(|key| matches!(key, Wait::Work { pr: Some(n), .. } | Wait::Request { pr: Some(n), .. } if *n == number))
     }
-    pub fn building_for_pr(&self, number: u64) -> bool {
+    pub fn builds_for_pr(&self, number: u64) -> impl Iterator<Item = &str> {
         self.progress
             .iter()
-            .any(|((unit, _), p)| unit == "builder" && p.pr == Some(number))
+            .filter(move |((unit, _), p)| unit == "builder" && p.pr == Some(number))
+            .map(|((_, id), _)| id.as_str())
     }
     fn block(&mut self, e: &Event, on: &str, detail: &str, fleet: &Fleet) {
         let place = e.msg.place.seq;
@@ -1391,8 +1392,7 @@ impl Work {
                     self.progress.remove(&(e.unit.into(), run.into()));
                 }
             }
-            // The build has its result, or its PR closed.
-            "evt.builder.progress" if e.over || e.pr().is_some_and(|key| table.closed(&key)) => {}
+            "evt.builder.progress" if e.over => {}
             "evt.builder.progress" | "evt.tester.progress" => {
                 let mut p = b.clone();
                 p["unit"] = json!(e.unit);
@@ -2016,7 +2016,7 @@ fn summary(e: &Event) -> Option<String> {
         _ if pipeline::is_result(e.kind) => {
             let status = if e.kind.ends_with("not_run") {
                 "not-run"
-            } else if b["proof"] == "compiled" {
+            } else if *e.field("proof") == "compiled" {
                 // Compilation alone is no verdict of a test.
                 "compiled"
             } else {
