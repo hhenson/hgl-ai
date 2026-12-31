@@ -623,8 +623,13 @@ impl Program {
 
 impl Stage {
     // The plan applies these inputs to a fresh home. Stage keeps any existing
-    // figures that the new table does not name.
-    fn configure(&self, role: Role, settings: &mut Settings) -> Result<Option<toml::Value>> {
+    // figures that the new table does not name. `bridge` is that table of the host file.
+    fn configure(
+        &self,
+        role: Role,
+        settings: &mut Settings,
+        bridge: Option<&toml::Value>,
+    ) -> Result<Option<toml::Value>> {
         if let Some(limits) = self.limits {
             settings.limits = limits.over(settings.limits, role)?;
         }
@@ -641,13 +646,13 @@ impl Stage {
                 );
             }
         }
-        self.load.as_ref().map(load::Load::table).transpose()
+        self.load.as_ref().map(|l| l.table(bridge)).transpose()
     }
 
     fn fresh_inputs(&self, role: Role) -> Result<()> {
         role.inputs(self)?;
         self.check_endpoint()?;
-        self.configure(role, &mut Settings::default())?;
+        self.configure(role, &mut Settings::default(), None)?;
         launch::manifest_inputs(&self.manifests)
     }
 
@@ -1248,7 +1253,8 @@ impl Host {
             crate::doctor::landing(&policy, &self.home)?;
             settings.landing = Some(policy);
         }
-        if let Some(load) = s.configure(self.role, &mut settings)? {
+        let load = s.configure(self.role, &mut settings, self.tables.get("bridge"))?;
+        if let Some(load) = load {
             self.tables.insert("load".into(), load);
         }
         if let Some(worker) = s.worker.clone() {
