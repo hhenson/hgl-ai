@@ -1368,7 +1368,8 @@ fn rewrite_req(
 }
 
 /// Wrapper hub that injects a single `Unreachable` error on `doc_get` or drops one
-/// `doc_update` ack after committing the write to the underlying hub.
+/// `doc_update` ack after committing the write to the underlying hub. It has no bounded reads
+/// of the stream, and no `fetch` where `fail_get` names that.
 struct FaultHub {
     inner: Arc<dyn Hub>,
     fail_get: std::sync::Mutex<Option<String>>,
@@ -1432,6 +1433,9 @@ impl Hub for FaultHub {
         self.inner.consume(durable, filters).await
     }
     async fn fetch(&self, id: &str) -> hgl_ai_kit::hub::Result<Option<Message>> {
+        if self.fail_get.lock().unwrap().as_deref() == Some("fetch") {
+            return Err(hgl_ai_kit::HubError::Invalid("a read of the stream".into()));
+        }
         self.inner.fetch(id).await
     }
     async fn settled(

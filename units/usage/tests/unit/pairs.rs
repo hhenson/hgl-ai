@@ -12,7 +12,7 @@ use hgl_ai_kit::service::Running;
 use hgl_ai_kit::{
     About, Answer, Clock, Ctx, Draft, Handled, Hub, Message, Place, ScriptedClock, Unit,
 };
-use hgl_ai_usage::{UsageService, schema};
+use hgl_ai_usage::{UsageService, schema, task};
 use serde_json::{Value, json};
 
 use super::tasks::inputs;
@@ -290,12 +290,22 @@ impl Pair {
         let mut docs = BTreeMap::<String, Vec<Value>>::new();
         for write in self.bus.writes() {
             let kind = write.name.split('.').nth(2).unwrap();
-            if !["account", "seat", "cost", "model", "host", "task"].contains(&kind) {
+            if ![
+                "account",
+                "seat",
+                "cost",
+                "model",
+                "host",
+                "task",
+                "task-cost",
+            ]
+            .contains(&kind)
+            {
                 continue;
             }
             let contract = format!("doc.usage.{kind}.v1");
             assert!(
-                kind == "task" || schema::accepts(&contract, &write.value),
+                kind.starts_with("task") || schema::accepts(&contract, &write.value),
                 "{}",
                 write.name
             );
@@ -329,6 +339,9 @@ impl Outcome {
     /// The last of each: where events overlap, their writes and statements can be shared or
     /// come in another order.
     fn last(mut self) -> Self {
+        // It names the last statement, which can be one that mends.
+        self.docs
+            .retain(|name, _| !name.starts_with("doc.usage.task-cost."));
         for values in self.docs.values_mut() {
             values.drain(..values.len() - 1);
         }
@@ -652,6 +665,7 @@ async fn a_rewrite_that_a_reading_ended_is_not_made_again() {
 }
 
 const TASK: &str = "doc.usage.task.demo.12";
+const SAID: &str = "doc.usage.task-cost.demo.12";
 const COST: &str = "publish:evt.usage.cost";
 
 /// A hub with the binding counted, the two runs of the task to come, and what gives one to
@@ -682,12 +696,14 @@ fn handle(ctx: &Ctx, msg: &Message) -> tokio::task::JoinHandle<()> {
     })
 }
 
-fn stated(pair: &Pair) -> Vec<Value> {
-    let costs = pair.result().costs;
-    let tokens = costs
-        .iter()
-        .map(|body| body["cost"]["input_tokens"].clone());
-    tokens.collect()
+/// The tokens in of each statement, in order.
+fn stated(pair: &Pair) -> Vec<u64> {
+    let stored = pair.bus.stored().into_iter();
+    stored
+        .filter(|m| m.subject == "evt.usage.cost")
+        .map(|m| m.decode().unwrap().body["cost"]["input_tokens"].clone())
+        .map(|tokens| tokens.as_u64().unwrap())
+        .collect()
 }
 
 /// The hub's other events come between any two calls, and hold up no statement.
@@ -710,33 +726,35 @@ async fn a_busy_hub_does_not_hold_up_a_statement() {
         other.publish(draft.id(format!("other-{n}"))).await.unwrap();
         read.open();
     }
-    assert_eq!(stated(&pair), [json!(100)]);
+    assert_eq!(stated(&pair), [100]);
 }
 
-/// An instance states older figures late, and stops before it can mend that: its event,
-/// given again, does.
+/// An instance states older figures late, and stops before it writes that down, or before it
+/// states the recorded ones again: its event, given again, mends it.
 #[tokio::test]
 async fn older_figures_that_came_last_are_mended_after_a_stop() {
-    let (pair, [first, second], ctx) = two_runs().await;
-    let late = pair.bus.gate(COST);
-    let mut one = handle(&ctx, &first);
-    late.reached().await;
-    handle(&ctx, &second).await.unwrap();
-    assert_eq!(stated(&pair), [json!(300)]);
-    let mending = pair.bus.gate(COST);
-    late.open();
-    tokio::select! {
-        () = mending.reached() => {}
-        _ = &mut one => panic!("it left the older figures last"),
-    }
-    one.abort();
-    assert!(one.await.unwrap_err().is_cancelled());
-    assert_eq!(stated(&pair), [json!(300), json!(100)]);
+    for stop in [&format!("put:{SAID}"), COST] {
+        let (pair, [first, second], ctx) = two_runs().await;
+        let late = pair.bus.gate(COST);
+        let mut one = handle(&ctx, &first);
+        late.reached().await;
+        handle(&ctx, &second).await.unwrap();
+        assert_eq!(stated(&pair), [300]);
+        let mending = pair.bus.gate(stop);
+        late.open();
+        tokio::select! {
+            () = mending.reached() => {}
+            _ = &mut one => panic!("it left the older figures last"),
+        }
+        one.abort();
+        assert!(one.await.unwrap_err().is_cancelled());
+        assert_eq!(stated(&pair), [300, 100], "{stop}");
 
-    // More than once: it is mended once.
-    for _ in 0..2 {
-        handle(&ctx, &first).await.unwrap();
-        assert_eq!(stated(&pair), [json!(300), json!(100), json!(300)]);
+        // More than once: it is mended once.
+        for _ in 0..2 {
+            handle(&ctx, &first).await.unwrap();
+            assert_eq!(stated(&pair), [300, 100, 300], "{stop}");
+        }
     }
 }
 
@@ -751,5 +769,57 @@ async fn a_replay_after_days_states_nothing_twice() {
     for msg in [&first, &second] {
         handle(&ctx, msg).await.unwrap();
     }
-    assert_eq!(stated(&pair), [json!(100), json!(300)]);
+    assert_eq!(stated(&pair), [100, 300]);
+}
+
+/// The limit of that: an instance held for longer than the window, right before it
+/// publishes, does so again. The last figures are still the recorded ones.
+#[tokio::test]
+async fn one_held_past_the_window_leaves_the_recorded_figures_last() {
+    for (more, left) in [(false, vec![100, 100]), (true, vec![100, 300, 100, 300])] {
+        let (pair, [first, second], ctx) = two_runs().await;
+        let late = pair.bus.gate(COST);
+        let one = handle(&ctx, &first);
+        late.reached().await;
+        handle(&ctx, &first).await.unwrap();
+        if more {
+            handle(&ctx, &second).await.unwrap();
+        }
+        pair.clock.advance(chrono::Duration::days(3));
+        late.open();
+        one.await.unwrap();
+        assert_eq!(stated(&pair), left);
+    }
+}
+
+/// A new instance states, takes a replay and mends without a read of the stream, whatever
+/// the hub keeps there.
+#[tokio::test]
+async fn a_statement_reads_nothing_of_the_stream() {
+    let (pair, [first, second], _) = two_runs().await;
+    let blind = Arc::new(super::FaultHub {
+        inner: Arc::new(pair.bus.connect("usage")),
+        fail_get: std::sync::Mutex::new(Some("fetch".into())),
+        lose_create_ack: std::sync::Mutex::new(None),
+        lose_update_ack: std::sync::Mutex::new(None),
+    });
+    assert!(blind.fetch("e1").await.is_err() && blind.events_tail().await.is_err());
+    let count = |msg: &Message| {
+        let (hub, id) = (blind.clone(), msg.env.id.clone());
+        let (task, change) = task::read(msg).unwrap().unwrap();
+        tokio::spawn(async move {
+            let counted = task::count(hub.as_ref(), &task, &change, &id).await;
+            counted.unwrap().unwrap();
+        })
+    };
+    let late = pair.bus.gate(COST);
+    let one = count(&first);
+    late.reached().await;
+    count(&second).await.unwrap();
+    late.open();
+    one.await.unwrap();
+    for msg in [&first, &second] {
+        count(msg).await.unwrap();
+    }
+    assert_eq!(stated(&pair), [300, 100, 300]);
 }

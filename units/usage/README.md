@@ -266,19 +266,26 @@ one instance alone would leave:
   event that both are given counts once, and a `rewrite` is made and recorded once.
 - Each document is written by its revision, and made anew from what was read where another
   instance wrote first.
-- Readers take the last `evt.usage.cost` of a task as the whole. So each instance looks behind
-  its own statement. Where older figures came after the recorded ones, it states those once
-  more. Until then, which is a moment or, after a stop, until the event is given again, the
-  older ones are last. Only a change of the same task makes it look again, so a busy hub holds
-  up no statement. Runs that two instances count at the same time can share one.
-- An event given again states nothing twice for as long as the hub keeps the statement, also
-  past the hub's duplicate window of a day. Once the hub has dropped it, the same figures can
-  be stated once more. Such a replay reads each event since the statement, one by one.
+- Readers take the last `evt.usage.cost` of a task as the whole. So
+  `doc.usage.task-cost.<repo>.<issue>`, private, has the place of the task's last statement,
+  and each one that is being made, by its event. An instance that finds that its older figures
+  came last states the recorded ones once more. Until then, which is a moment or, after a
+  stop, until its event is given again, the older ones are last. Should an instance do so with
+  an event that another one has finished, and stop there, they are last until the task's next
+  change.
+- A statement reads nothing of the stream, and only a change of the same task makes it try
+  again: neither a busy hub nor a long history holds it up. Runs that two instances count at
+  the same time can share one.
+- An event given again states nothing again, however late, where the task's last statement is
+  written down. Two cases can state the same figures twice: an instance held for longer than
+  the hub's duplicate window of a day between writing a statement down and publishing it, and
+  a replay for a task whose last statement is from before `hgl-ai#7296`. The recorded figures
+  are last in both.
 - A `rewrite` whose hold a later reading has ended is not made again from an unfinished
   journal.
 - A quota refusal counts by the account that is known when its turn is read. The hub gives
   the instances one event at a time, so the readings before it are in.
-- An instance from before `hgl-ai#7296` does not look behind its statement: beside it, older
+- An instance from before `hgl-ai#7296` does not write its statements down: beside it, older
   figures of a task can come last until the task's next run.
 
 `tests/unit/pairs.rs` holds or stops an instance at each write and acknowledgement of each

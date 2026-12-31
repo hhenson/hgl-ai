@@ -262,7 +262,7 @@ impl UsageService {
         };
         // Held to the event's end, so that no older figure is stated after a newer one.
         let _guard = self.write_lock.lock().await;
-        match task::count(hub, &task, &change).await {
+        match task::count(hub, &task, &change, &msg.env.id).await {
             Ok(Ok(())) => Handled::Done,
             Ok(Err(why)) => Handled::Refused(why),
             Err(e) => Handled::Stuck(format!("{e:#}")),

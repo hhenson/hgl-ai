@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::run::{ProviderTurnUsage, RunSeat};
-use crate::schema;
+use crate::{schema, store};
 
 pub const RUN: &str = "evt.roles.run";
 pub const SEAT: &str = "evt.bridge.seat";
@@ -448,63 +448,143 @@ async fn recorded(hub: &dyn Hub, task: &Task) -> Result<Option<Value>> {
     Ok(body)
 }
 
-async fn say(hub: &dyn Hub, task: &Task, body: &Value, id: String) -> Result<Place> {
+/// `doc.usage.task-cost.<repo>.<issue>`, private: what is known of the task's statements, so
+/// that none has to be looked for on the stream.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Said {
+    /// The statement with the highest place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last: Option<Statement>,
+    /// Those that may be published or not, by the event that each is made for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    open: BTreeMap<String, Draught>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Statement {
+    place: u64,
+    /// [`figures_id`] of its body.
+    figures: String,
+}
+
+/// A statement to be published under `id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Draught {
+    id: String,
+    body: Value,
+}
+
+fn figures_id(body: &Value) -> String {
+    format!("usage-cost-{:x}", Sha256::digest(body.to_string()))
+}
+
+/// The document of the task's statements. One that cannot be read is made anew: it is only
+/// what is known of the stream.
+fn read_said(name: &str, doc: Option<&Doc>) -> Said {
+    let Some(doc) = doc else {
+        return Said::default();
+    };
+    serde_json::from_value(doc.value.clone()).unwrap_or_else(|e| {
+        tracing::warn!(
+            name,
+            "what is known of a task's statements is made anew: {e}"
+        );
+        Said::default()
+    })
+}
+
+async fn say(hub: &dyn Hub, task: &Task, draught: &Draught) -> Result<u64> {
     let about = About {
         repo: Some(task.repo.clone()),
         issue: Some(task.issue),
         ..About::default()
     };
-    let draft = Draft::new(COST, body.clone()).id(id).about(about);
-    Ok(hub.publish(draft).await?.place)
+    let draft = Draft::new(COST, draught.body.clone())
+        .id(draught.id.clone())
+        .about(about);
+    Ok(hub.publish(draft).await?.place.seq)
 }
 
-/// The last statement of `task` after `place`, if any. It reads one event at a time up to the
-/// stream's tail: few after a new statement, more where an old event is given again.
-async fn said_after(hub: &dyn Hub, task: &Task, place: Place) -> Result<Option<Message>> {
-    let mut later = Earlier::after(hub, &[COST], place).await?;
-    let mut last = None;
-    while let Some(msg) = later.next(hub).await? {
-        if msg.body["task"] == json!(task) {
-            last = Some(msg);
-        }
-    }
-    Ok(last)
-}
-
-/// State a task's figures as recorded now. The id is the body's own and is looked up first,
-/// so what is stated again after a stop between the record and the event, or after a second
-/// delivery, is the one event for as long as the hub keeps it.
+/// State a task's figures as recorded now, for `event`.
 ///
 /// Readers take the last event as the whole, and another instance can record and state more
-/// in the meantime (hgl-ai#7296). So each looks behind its own statement: where older figures
-/// came after the recorded ones, those are stated once more, under an id made with that of
-/// the event that they follow. Only a change of this task makes it look again.
-async fn state(hub: &dyn Hub, task: &Task) -> Result<()> {
+/// in the meantime (hgl-ai#7296). So each statement is written down under its event before it
+/// is published, and its place after. Where older figures have the highest place, whoever put
+/// them there states the recorded ones once more. An instance that stops on the way leaves
+/// its statement open, and its event, given again, publishes it under the same id: the hub's
+/// answer is its place, whether it was there or not.
+///
+/// It reads nothing of the stream, and only a change of this task makes it try again.
+async fn state(hub: &dyn Hub, task: &Task, event: &str) -> Result<()> {
+    let name = task
+        .doc_name()?
+        .replacen("doc.usage.task.", "doc.usage.task-cost.", 1);
+    // The figures whose statement is already there, before the last one at this place.
+    let mut passed: Option<(String, u64)> = None;
     loop {
-        let Some(body) = recorded(hub, task).await? else {
-            return Ok(());
+        let doc = hub.doc_get(&name).await?;
+        let mut said = read_said(&name, doc.as_ref());
+        let draught = if let Some(open) = said.open.get(event) {
+            open.clone()
+        } else {
+            let Some(body) = recorded(hub, task).await? else {
+                return Ok(());
+            };
+            let figures = figures_id(&body);
+            if said.last.as_ref().is_some_and(|l| l.figures == figures) {
+                return Ok(());
+            }
+            let id = match &passed {
+                Some((held, place)) if *held == figures => {
+                    format!("usage-cost-{:x}", Sha256::digest(format!("{body}{place}")))
+                }
+                _ => figures,
+            };
+            let draught = Draught { id, body };
+            said.open.insert(event.to_owned(), draught.clone());
+            let written = store::put_rev(hub, &name, doc.as_ref(), json!(said)).await?;
+            if written.is_none() {
+                continue;
+            }
+            draught
         };
-        let id = |after: &str| format!("usage-cost-{:x}", Sha256::digest(format!("{body}{after}")));
-        let said = match hub.fetch(&id("")).await? {
-            Some(said) => said.place,
-            None => say(hub, task, &body, id("")).await?,
-        };
-        let last = said_after(hub, task, said).await?;
-        if recorded(hub, task).await?.as_ref() != Some(&body) {
-            continue;
-        }
-        match last.filter(|last| last.body != body) {
-            None => return Ok(()),
-            Some(older) => say(hub, task, &body, id(&older.env.id)).await?,
-        };
+        let place = say(hub, task, &draught).await?;
+        let figures = figures_id(&draught.body);
+        passed = None;
+        store::update_cas(hub, &name, |doc| {
+            let held = read_said(&name, doc);
+            let mut next = held.clone();
+            if next.open.get(event) == Some(&draught) {
+                next.open.remove(event);
+            }
+            match &next.last {
+                Some(last) if last.place > place => {
+                    passed = Some((figures.clone(), last.place));
+                }
+                _ => {
+                    next.last = Some(Statement {
+                        place,
+                        figures: figures.clone(),
+                    });
+                }
+            }
+            Ok((next != held).then(|| json!(next)))
+        })
+        .await?;
     }
 }
 
 /// Record `change`, then state the task's figures. Also for a change that is recorded
-/// already: a stop can have come before its event. The inner `Err` refuses it.
-pub async fn count(hub: &dyn Hub, task: &Task, change: &Change) -> Result<Result<(), String>> {
+/// already: a stop can have come before its event. `event` is the id of the one that has it.
+/// The inner `Err` refuses it.
+pub async fn count(
+    hub: &dyn Hub,
+    task: &Task,
+    change: &Change,
+    event: &str,
+) -> Result<Result<(), String>> {
     match record(hub, task, change).await? {
-        Ok(true) => state(hub, task).await.map(Ok),
+        Ok(true) => state(hub, task, event).await.map(Ok),
         Ok(false) => Ok(Ok(())),
         Err(why) => Ok(Err(why)),
     }
@@ -555,13 +635,9 @@ pub(crate) struct Earlier {
 
 impl Earlier {
     pub(crate) async fn open(hub: &dyn Hub, kinds: &[&str]) -> Result<Self> {
-        Self::after(hub, kinds, Place::new(EVENTS, 0)).await
-    }
-
-    async fn after(hub: &dyn Hub, kinds: &[&str], at: Place) -> Result<Self> {
         Ok(Self {
             kinds: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
-            at,
+            at: Place::new(EVENTS, 0),
             tail: hub.events_tail().await?,
             gone: 0,
             unread: 0,
@@ -638,7 +714,7 @@ pub async fn count_history(hub: &dyn Hub) -> Result<Option<Missed>> {
         }
     }
     for task in counted {
-        match state(hub, &task).await {
+        match state(hub, &task, HISTORY).await {
             Err(e) if !e.is::<HubError>() => {
                 tracing::warn!("a task's earlier figures are not stated: {e:#}");
             }
