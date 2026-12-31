@@ -14,12 +14,15 @@ mod sample;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_nats::jetstream::{consumer::DeliverPolicy, stream::Stream};
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use hgl_ai_kit::hub::cred::Credential;
-use hgl_ai_kit::hub::nats::{MAX_MESSAGE_BYTES, NatsHub, bucket, reply_subject, request_consumer};
+use hgl_ai_kit::hub::nats::{
+    MAX_MESSAGE_BYTES, NatsHub, bucket, consumer_name, reply_subject, request_consumer,
+};
 use hgl_ai_kit::hub::{Answer, Draft, Hub, HubError};
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 use hgl_ai_kit::testing::hub_suite::{self, Fixture};
@@ -206,6 +209,27 @@ impl Fixture for Nats {
             .timestamp_nanos_opt()
             .unwrap();
         assert_eq!(i128::from(nanos), raw.time.unix_timestamp_nanos());
+    }
+
+    /// By the hub's advisory of each. The hub sends it under the consumer's lock, in which it
+    /// also closes the consumer, and tells a closed one as not found (nats-server 2.15.3,
+    /// `stopWithFlags`, `infoWithSnapAndReply`): no later look finds it.
+    async fn end_note_readers(&self, reader: &dyn Hub, durables: &[&str], after: Duration) {
+        let client = self.hub.admin_client();
+        let mut ends = Vec::new();
+        for durable in durables {
+            let name = consumer_name(reader.identity(), durable);
+            let ended = format!("$JS.EVENT.ADVISORY.CONSUMER.DELETED.NOTE.{name}");
+            ends.push(client.subscribe(ended).await.unwrap());
+        }
+        client.flush().await.unwrap();
+        for durable in durables {
+            let retired = reader.retire_note_reader(durable, after, false).await;
+            assert!(retired.unwrap(), "{durable}");
+        }
+        for mut ended in ends {
+            ended.next().await.expect("the end of the consumer");
+        }
     }
 
     fn clock(&self) -> &ScriptedClock {

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::TimeDelta;
 use futures::StreamExt;
 use serde_json::{Value, json};
 
@@ -41,6 +42,9 @@ pub trait Fixture: Send + Sync {
     async fn window(&self, stream: &str) -> Duration;
     /// Check the first delivery against the hub before advancing the clock.
     async fn check_request_time(&self, message: &Message);
+    /// Retire each of the note readers `durables` of `reader` and return once the hub has
+    /// ended them all, no sooner than `after` from now.
+    async fn end_note_readers(&self, reader: &dyn Hub, durables: &[&str], after: Duration);
     /// The clock that the hub's connections wait on.
     fn clock(&self) -> &ScriptedClock;
 }
@@ -102,6 +106,14 @@ impl Fixture for Memory {
         assert_eq!(message.accepted_at(), Some(self.clock.now()));
     }
 
+    async fn end_note_readers(&self, reader: &dyn Hub, durables: &[&str], after: Duration) {
+        for durable in durables {
+            let retired = reader.retire_note_reader(durable, after, false).await;
+            assert!(retired.unwrap(), "{durable}");
+        }
+        self.clock.advance(TimeDelta::from_std(after).unwrap());
+    }
+
     fn clock(&self) -> &ScriptedClock {
         &self.clock
     }
@@ -125,6 +137,7 @@ pub async fn run(f: &dyn Fixture) {
     Box::pin(answer_past_held_notes(f)).await;
     Box::pin(control_inbox_reads_past_held_notes(f)).await;
     control_inbox_keeps_to_its_seat(f).await;
+    Box::pin(retires_note_readers(f)).await;
     delivers_a_note_to_its_seat(f).await;
     refuses_a_misaddressed_note(f).await;
     checks_explicit_control_recipients(f).await;
@@ -1055,6 +1068,123 @@ pub async fn control_inbox_keeps_to_its_seat(f: &dyn Fixture) {
         let got = inbox.deliveries.next().await.expect("a delivery");
         invalid(got.map(drop));
         assert!(inbox.deliveries.next().await.is_none());
+    }
+}
+
+/// An inactivity limit is set in place, a retired reader goes a little later, and one that
+/// is opened again before that stays. No note is lost by either, and no reader of another
+/// identity is listed or retired.
+pub async fn retires_note_readers(f: &dyn Fixture) {
+    const LONG: Duration = Duration::from_secs(14 * 86_400);
+    let sender = f.connect("noter").await;
+    let reader = f.connect("seat-host").await;
+    let other = f.connect("watcher").await;
+    let seat = |n: u8| Seat::from_key(&format!("worker.impl.retire.{n}")).unwrap();
+    let (kept, spent) = (seat(1), seat(2));
+    let send = async |to: &Seat| {
+        let sent = sender.send_note_to(to, Draft::new("note.note", json!({})));
+        sent.await.unwrap().place
+    };
+    let state = async |durable: &str| {
+        let state = reader.reader_state("seat-host", durable, crate::hub::NOTES);
+        state.await.unwrap()
+    };
+    let filters = async |hub: &dyn Hub, durable: &str| {
+        let all = hub.note_readers().await.unwrap();
+        all.into_iter().find(|(name, _)| name == durable)
+    };
+    let retire = async |hub: &dyn Hub, durable: &str, empty_only: bool| {
+        let after = Duration::from_secs(10);
+        let retired = hub.retire_note_reader(durable, after, empty_only).await;
+        retired.unwrap()
+    };
+
+    // A reader with no limit, one note unanswered and one waiting, is given one. The notes
+    // are there before their readers: the hub answers a write before it counts it.
+    let [unanswered, waiting] = [send(&kept).await, send(&kept).await];
+    let untold = send(&spent).await;
+    let mut inbox = reader.note_inbox("kept", &kept).await.unwrap();
+    let held = next(&mut inbox.deliveries).await;
+    assert_eq!(held.place(), &unanswered);
+    let held = held.into_acker();
+    drop(inbox);
+    let before = state("kept").await.unwrap();
+    assert_eq!(before.waiting, 2);
+    let inbox = reader.expiring_note_inbox("kept", &kept, LONG).await;
+    let inbox = inbox.unwrap();
+    assert_eq!(
+        (inbox.opened_pending, inbox.opened_through),
+        (1, unanswered.seq)
+    );
+    drop(inbox);
+    assert_eq!(state("kept").await, Some(before));
+    held.ack().await.unwrap();
+    assert!(!retire(&*reader, "kept", true).await);
+
+    // It is its own identity's alone, also under a name that both use.
+    let own = Some(("kept".to_owned(), kept.note_filters().unwrap()));
+    assert_eq!(filters(&*reader, "kept").await, own);
+    assert_eq!(filters(&*other, "kept").await, None);
+    assert!(!retire(&*other, "kept", false).await);
+    let theirs = other.expiring_note_inbox("kept", &spent, LONG).await;
+    drop(theirs.unwrap());
+    let own_of_other = Some(("kept".to_owned(), spent.note_filters().unwrap()));
+    assert_eq!(filters(&*other, "kept").await, own_of_other);
+    assert_eq!(filters(&*reader, "kept").await, own);
+
+    let control = reader.expiring_control_inbox("ends", "retire", LONG).await;
+    drop(control.unwrap());
+    let topics = crate::hub::control_inbox_filters("retire").unwrap();
+    assert_eq!(
+        filters(&*reader, "ends").await,
+        Some(("ends".into(), topics))
+    );
+    for none in [
+        reader
+            .retire_note_reader("ends", Duration::ZERO, false)
+            .await,
+        (reader
+            .expiring_note_inbox("kept", &kept, Duration::ZERO)
+            .await)
+            .map(|_| true),
+    ] {
+        assert!(matches!(none, Err(HubError::Invalid(_))), "{none:?}");
+    }
+
+    // Two are retired and opened again in time, with a limit and with none. Two more go,
+    // by when the first two would have gone.
+    drop(reader.note_inbox("plain", &kept).await.unwrap());
+    let made = [state("kept").await, state("plain").await].map(|s| s.unwrap().created);
+    assert!(retire(&*reader, "kept", false).await);
+    assert!(retire(&*reader, "plain", false).await);
+    let again = reader.expiring_note_inbox("kept", &kept, LONG).await;
+    drop(again.unwrap());
+    drop(reader.note_inbox("plain", &kept).await.unwrap());
+    let inbox = reader.expiring_note_inbox("spent", &spent, LONG).await;
+    drop(inbox.unwrap());
+    // Later than the first two by more than the second that the hub may add to a limit.
+    let ended = ["ends", "spent"];
+    f.end_note_readers(&*reader, &ended, Duration::from_secs(12))
+        .await;
+    for gone in ended {
+        assert_eq!(state(gone).await, None, "{gone}");
+        assert_eq!(filters(&*reader, gone).await, None, "{gone}");
+        assert!(!retire(&*reader, gone, false).await, "{gone}");
+    }
+    let still = [state("kept").await, state("plain").await].map(|s| s.unwrap().created);
+    assert_eq!(still, made);
+    assert_eq!(filters(&*other, "kept").await, own_of_other);
+
+    // The one that stayed goes on where it was. The one made again tells the note.
+    for (durable, seat, place) in [("kept", &kept, &waiting), ("spent", &spent, &untold)] {
+        let inbox = reader.expiring_note_inbox(durable, seat, LONG).await;
+        let mut notes = inbox.unwrap().deliveries;
+        let note = next(&mut notes).await;
+        assert_eq!((note.place(), note.delivered), (place, 1), "{durable}");
+        assert!(!retire(&*reader, durable, true).await, "{durable}");
+        note.ack().await.unwrap();
+        drop(notes);
+        assert!(retire(&*reader, durable, true).await, "{durable}");
     }
 }
 
