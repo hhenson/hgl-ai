@@ -1,9 +1,15 @@
 //! Deploy service and host agent. The set revision selects at most one order
 //! for the fleet. The host revision fences every local state transition.
+//!
+//! Of Unix alone. The program of Windows (`src/bin/hgl-ai-deploy-windows.rs`) is of this package
+//! and takes only the files that it shares: `image`, `pair`, `slots` and `windows`.
+#![cfg(unix)]
+
 pub mod agent;
 mod end;
 mod files;
 pub mod health;
+mod image;
 pub mod limits;
 pub mod local;
 pub mod mac;
@@ -22,9 +28,11 @@ pub mod slots;
 pub mod status;
 pub mod upgrade;
 mod ways;
+pub mod windows;
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::testing::player::Contracts;
 use hgl_ai_kit::{Answer, Draft, Hub, HubError, Message, Reply, Revision, clock::utc_stamp};
+use image::build_id;
 pub use observe::{Observed, Observer};
 pub use proof::{Entry, Plan, Release};
 use proto::{DeployRecord, DeployState as State, Operation, Order, SignedOrder};
@@ -42,12 +50,6 @@ use std::time::Duration;
 
 const SET: &str = "doc.deploy.set";
 const RULES: &str = "doc.rules.rules";
-
-fn build_id(id: &str) -> bool {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$").unwrap())
-        .is_match(id)
-}
 
 fn string(v: &Value) -> &str {
     v.as_str().unwrap_or_default()

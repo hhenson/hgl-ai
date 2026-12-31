@@ -1359,9 +1359,9 @@ came in between. The forge can state one refusal twice, to the operator and to t
 worker (#7278). Where both would go to the controller, it gets one note for that
 Ready and cause, and the other event makes no decision, also when it is given
 again after a worker is bound (#7358). A row of an earlier version does not say what
-the controller has, so it is read once from the notes of the other refusals of that
-Ready. They are found by the decisions in the task's timeline, or else among the
-`history_reads` places on either side of this refusal in EVT. A newer Ready at the same head is told anew. A refusal does not stop the review of a pull request that is
+the controller has, so it is read once from the note of the other refusal of that
+Ready, which is found by the ID that the forge adaptor gives it. A newer Ready at the
+same head is told anew. A refusal does not stop the review of a pull request that is
 open at the same head.
 
 ### A worker that stands still

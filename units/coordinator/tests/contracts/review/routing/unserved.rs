@@ -23,6 +23,16 @@ pub(super) fn refused(p: &Player, ready: &Message, to: &str) -> Message {
     m
 }
 
+/// The ID that the forge adaptor gives it, where it tells both seats.
+fn refusal_id(ready: &str, to: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let of = match to {
+        "worker" => format!("\"{ready}\""),
+        _ => format!("[\"{ready}\",\"operator\"]"),
+    };
+    format!("refused-{:x}", Sha256::digest(of))
+}
+
 /// The same, not yet on the hub.
 fn refusal(ready: &Message, to: &str) -> Message {
     let name = match to {
@@ -30,7 +40,7 @@ fn refusal(ready: &Message, to: &str) -> Message {
         _ => "unbound-to-the-operator",
     };
     let mut m = event(&format!("forge/evt.forge.refused.v1.examples/ok/{name}"), 0);
-    m.env.id = format!("refused-{to}-{}", ready.env.id);
+    m.env.id = refusal_id(&ready.env.id, to);
     m.env.about = ready.env.about.clone();
     m.body["ready"] = json!(ready.env.id);
     m.body["to"] = json!(to);
@@ -227,7 +237,7 @@ async fn only_the_newest_ready_of_an_open_task_is_handed_back() {
         (|m: &mut Message| m.env.sender = "lander".into()) as fn(&mut Message),
         |m| m.env.about.as_mut().unwrap().head = Some(NEXT.into()),
         |m| m.env.about.as_mut().unwrap().issue = Some(13),
-        |m| m.body["ready"] = json!("refused-worker-ready-1"),
+        |m| m.body["ready"] = json!(refusal_id("ready-1", "worker")),
     ]
     .into_iter()
     .enumerate()
@@ -683,38 +693,35 @@ async fn a_note_from_before_the_upgrade_is_not_sent_again() {
     }
 }
 
-/// The forge was cut between the two, and much else happened meanwhile. What the
-/// recovery reads does not grow with that.
+/// The forge was cut between the two, much else happened meanwhile, and state has no
+/// timeline of the task yet. What the recovery reads does not grow with that.
 #[tokio::test]
-async fn a_note_from_before_the_upgrade_is_found_by_the_timeline_however_far_it_is() {
+async fn a_note_from_before_the_upgrade_is_found_however_far_away_it_is() {
     const FAR: u64 = 400;
-    for (folded, notes) in [(true, 1), (false, 2)] {
+    // Either of the two can have been handled first.
+    for swapped in [false, true] {
         let (p, _, ctx) = coding().await;
         bound(&p, false).await;
         let ready = sent(&p, &ctx, "ready-1").await;
-        let mut operator = refusal(&ready, "operator");
-        operator.body["cause"] = json!("outside");
-        inject(&p, &mut operator);
-        play(&ctx, &operator).await;
-        unkept(&p).await;
-        if folded {
-            let said = handed(&p).remove(0);
-            let row = json!({"place":said.place.seq,"id":said.env.id,"kind":said.env.kind});
-            let doc = json!({"repo":"demo","issue":12,"rows":[row],
-                "folded":{"place":said.place.seq,"id":said.env.id}});
-            let state = p.connect("state");
-            let key = "doc.state.timeline.demo.12";
-            state.doc_create(key, doc).await.unwrap();
+        let mut events = ["operator", "worker"].map(|to| {
+            let mut m = refusal(&ready, to);
+            m.body["cause"] = json!("outside");
+            inject(&p, &mut m);
+            upgrade(&p, m.place.seq + FAR);
+            m
+        });
+        if swapped {
+            events.reverse();
         }
-        upgrade(&p, operator.place.seq + FAR);
-        let worker = refused(&p, &ready, "worker");
-        upgrade(&p, worker.place.seq + FAR);
+        let [first, second] = events;
+        play(&ctx, &first).await;
+        unkept(&p).await;
         let (counting, calls) = super::altered::counted(&ctx);
-        play(&counting, &worker).await;
-        assert_eq!(told(&p), (0, notes), "folded {folded}");
+        play(&counting, &second).await;
+        assert_eq!((told(&p), handed(&p).len()), ((0, 1), 1), "{swapped}");
         let calls = calls.lock().unwrap();
-        let reads = calls.iter().filter(|c| c.starts_with("event_next")).count();
-        assert!((1..200).contains(&reads), "folded {folded}: {reads}");
+        let reads = calls.iter().filter(|c| c.starts_with("event_next"));
+        assert!((1..10).contains(&reads.count()), "{swapped}");
     }
 }
 

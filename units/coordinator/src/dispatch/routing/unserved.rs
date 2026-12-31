@@ -7,12 +7,7 @@
 //! refusal's place, so a cut hand-back is finished and never made twice.
 use super::sendback::{Item, fit};
 use super::*;
-use crate::{
-    dispatch::step::noted,
-    events::Unserved,
-    evt::{step_at, steps_between},
-    redact::quoted,
-};
+use crate::{dispatch::step::noted, events::Unserved, evt::step_at, redact::quoted};
 use hgl_ai_kit::{EventStep, Place, Time, hub::NOTES};
 
 const REFUSED: &str = "evt.forge.refused";
@@ -56,6 +51,14 @@ fn id(task: &Task, trigger: u64, mark: Option<&str>) -> String {
         Some(mark) => format!("unserved-{trigger}-{mark}-{scope}"),
         None => format!("unserved-{trigger}-{scope}"),
     }
+}
+
+/// The IDs that the forge adaptor gives the refusals of the Ready with this ID: the
+/// only one or the worker's, and the operator's where both are told (`event_id` and
+/// `operators_id` in `units/forge/src/adaptor/ready/refused.rs`).
+fn refusal_ids(ready: &str) -> [String; 2] {
+    [json!(ready), json!([ready, "operator"])]
+        .map(|of| format!("refused-{:x}", Sha256::digest(of.to_string())))
 }
 
 /// How the note names a refusal: its Ready, its cause and its own place.
@@ -148,64 +151,29 @@ impl HandBack {
 
     /// The causes of its Ready that a controller has a note of, by the other
     /// refusals of it in EVT: an earlier version did not keep them.
-    async fn escalated_already(
-        &self,
-        hub: &dyn Hub,
-        task: &Task,
-        reads: usize,
-    ) -> Result<Vec<(String, Seat)>> {
+    async fn escalated_already(&self, hub: &dyn Hub, task: &Task) -> Result<Vec<(String, Seat)>> {
         let mut found = Vec::new();
         let Some(own) = self.refusal(hub).await? else {
             return Ok(found);
         };
-        for m in self.others(hub, task, &own, reads).await? {
-            let Some(cause) = m.body["cause"].as_str() else {
+        let Some(ready) = own.body["ready"].as_str() else {
+            return Ok(found);
+        };
+        // By their IDs, so it does not matter how far apart the two are.
+        for other in refusal_ids(ready) {
+            let Some(m) = hub.fetch(&other).await? else {
                 continue;
             };
-            if let Some(to) = self.escalated_to(hub, task, &m, cause).await? {
+            if m.env.kind != REFUSED || m.body["ready"] != ready || m.place.seq == self.trigger {
+                continue;
+            }
+            if let Some(cause) = m.body["cause"].as_str()
+                && let Some(to) = self.escalated_to(hub, task, &m, cause).await?
+            {
                 found.push((cause.to_owned(), to));
             }
         }
         Ok(found)
-    }
-
-    /// The other refusals of its Ready. The task's timeline has the decision on
-    /// each, wherever it is. State can have yet to fold it, so without one there
-    /// the places beside this refusal are read: the forge publishes the two in a
-    /// row. How long EVT is does not matter to either.
-    async fn others(
-        &self,
-        hub: &dyn Hub,
-        task: &Task,
-        own: &Message,
-        reads: usize,
-    ) -> Result<Vec<Box<Message>>> {
-        let other = |step: EventStep| match step {
-            EventStep::Event(m)
-                if m.body["ready"] == own.body["ready"] && m.place.seq != self.trigger =>
-            {
-                Some(m)
-            }
-            _ => None,
-        };
-        let mut others = Vec::new();
-        let (rows, _) = crate::timeline::events(hub, task, "evt.coordinator.decision").await?;
-        for (id, _) in rows {
-            let place = id
-                .strip_prefix("unserved-")
-                .and_then(|id| id.split('-').next());
-            if let Some(seq) = place.and_then(|seq| seq.parse().ok()) {
-                others.extend(other(step_at(hub, REFUSED, seq).await?));
-            }
-        }
-        if others.is_empty() {
-            let near = reads as u64;
-            let through = hub.events_tail().await?.seq.min(self.trigger + near);
-            let range = (self.trigger.saturating_sub(near + 1), through);
-            let each = |step| others.extend(other(step));
-            steps_between(hub, REFUSED, range, reads, each).await?;
-        }
-        Ok(others)
     }
 
     /// The controller that has the note of this refusal `m` of the same Ready.
@@ -627,7 +595,7 @@ impl Handling<'_> {
             let refused = j.row.refused_ready.as_mut();
             if let Some(r) = refused.filter(|r| r.ready().is(&back.ready())) {
                 if r.escalated.is_none() && current && !held && back.worker().is_none() {
-                    let already = back.escalated_already(hub, &j.row.task, reads).await?;
+                    let already = back.escalated_already(hub, &j.row.task).await?;
                     r.escalated = Some(already);
                 }
                 // The other event of this refusal has told the controller.

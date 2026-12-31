@@ -347,23 +347,12 @@ pub(crate) async fn steps_since(
     mut each: impl FnMut(EventStep),
 ) -> Result<()> {
     let tail = hub.events_tail().await?;
-    steps_between(hub, kind, (after, tail.seq), ahead, &mut each).await
-}
-
-/// The same up to and with the place `through`.
-pub(crate) async fn steps_between(
-    hub: &dyn Hub,
-    kind: &str,
-    (after, through): (u64, u64),
-    ahead: usize,
-    mut each: impl FnMut(EventStep),
-) -> Result<()> {
-    let (first, last) = (Place::new(EVENTS, after), Place::new(EVENTS, through));
-    let from = match hub.event_next(&[kind.to_owned()], &first, &last).await? {
+    let first = Place::new(EVENTS, after);
+    let from = match hub.event_next(&[kind.to_owned()], &first, &tail).await? {
         EventStep::Gap { last, .. } => last.seq,
         _ => after,
     };
-    let mut steps = futures::stream::iter(from..through)
+    let mut steps = futures::stream::iter(from..tail.seq)
         .map(|before| async move { step_at(hub, kind, before + 1).await })
         .buffered(ahead);
     while let Some(step) = steps.next().await {
