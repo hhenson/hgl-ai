@@ -71,10 +71,7 @@ impl Process {
     }
 
     fn read_checked<T>(&self, read: impl FnOnce(u32) -> io::Result<T>) -> io::Result<T> {
-        let value = read(self.pid())?;
-        // The kit verifies that its handle still owns the PID after looking up the session.
-        self.handle.session()?;
-        Ok(value)
+        self.handle.read_checked(read)
     }
 
     /// The executable and arguments of this process. `ESRCH` when it exited or its pid
@@ -444,11 +441,11 @@ mod imp {
         pub fn session(&self) -> io::Result<u32> {
             Err(none())
         }
+        pub fn read_checked<T>(&self, _read: impl FnOnce(u32) -> io::Result<T>) -> io::Result<T> {
+            Err(none())
+        }
         pub fn signal(&self, _sig: libc::c_int) -> io::Result<()> {
             Err(none())
         }
     }
 }
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-crate::integration_items!("src_procs.rs");

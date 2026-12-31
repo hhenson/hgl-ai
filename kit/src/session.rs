@@ -86,12 +86,48 @@ impl Process {
         self.handle.signal(sig)
     }
 
+    /// Read by numeric PID and discard the result if the handle no longer owns it.
+    pub fn read_checked<T>(&self, read: impl FnOnce(u32) -> io::Result<T>) -> io::Result<T> {
+        let value = read(self.pid)?;
+        self.handle.still(self.pid)?;
+        Ok(value)
+    }
+
     /// Check the identity after looking up the session by numeric PID.
     pub fn session(&self) -> io::Result<u32> {
-        let sid = session_id(self.pid)?;
-        self.handle.still(self.pid)?;
-        Ok(sid)
+        self.read_checked(session_id)
     }
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn reused_pid_rejects_reads_and_signals_from_the_old_handle() {
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("sh")
+        .args(["-c", "read -r line"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stale = Process::open(child.id());
+    child.wait().unwrap();
+    let mut stale = stale.unwrap();
+
+    // Model reuse by pairing a reaped child's handle with a live PID.
+    let replacement = Process::open(std::process::id()).unwrap();
+    stale.pid = replacement.pid();
+    replacement.signal(0).unwrap();
+    let sid = replacement.session().unwrap();
+    let result = stale.read_checked(|pid| {
+        let sampled = session_id(pid).unwrap();
+        assert_eq!(sampled, sid);
+        Ok(sampled)
+    });
+    assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ESRCH));
+    assert_eq!(
+        stale.signal(0).unwrap_err().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 }
 
 fn session_id(pid: u32) -> io::Result<u32> {
