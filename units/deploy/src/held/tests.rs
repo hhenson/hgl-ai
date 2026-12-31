@@ -139,6 +139,18 @@ impl Farm {
         let revision = old.map_or(Revision(0), |d| d.revision);
         put(&hub, key, json!(host), revision).await.unwrap();
     }
+    /// The host has carried out the order.
+    async fn completed(&self, p: &Plan) {
+        let op = p.flight.as_ref().unwrap().op();
+        let hub = self.as_("deploy");
+        let doc = hub.doc_get(HOST).await.unwrap().unwrap();
+        let mut host: Host = serde_json::from_value(doc.value).unwrap();
+        let r = host.units.get_mut(&op.unit).unwrap();
+        r.prior = r.installed.replace(op.version.clone());
+        r.prior_build = Some(std::mem::replace(&mut r.build, op.build.clone()));
+        r.completed = Some(p.flight.as_ref().unwrap().id().into());
+        put(&hub, HOST, json!(host), doc.revision).await.unwrap();
+    }
     async fn pin(&self, unit: &str, pin: Value) {
         let mut rules = example("rules/doc.rules.v2.examples/ok/empty");
         rules["pins"] = json!({unit: pin});
@@ -1032,31 +1044,95 @@ async fn a_set_that_the_service_cannot_read_keeps_no_old_preview() {
 
 #[tokio::test(start_paused = true)]
 async fn a_place_in_an_earlier_event_stream_makes_no_version_newer() {
-    let farm = Farm::new(false).await;
-    for _ in 0..10 {
-        farm.landing("tester", 3).await;
-    }
-    farm.land("builder", 1).await;
-    farm.installed(&[("builder", 1)]).await;
-    let running = farm.start().await;
-    let old = farm.tick().await;
-    running.stop().await.unwrap();
+    for by_request in [false, true] {
+        let farm = Farm::new(false).await;
+        for _ in 0..10 {
+            farm.landing("tester", 3).await;
+        }
+        farm.land("builder", 1).await;
+        farm.installed(&[("builder", 1)]).await;
+        if by_request {
+            farm.land("builder", 4).await;
+            farm.installed(&[("builder", 4)]).await;
+        }
+        let running = farm.start().await;
+        let mut old = farm.tick().await;
+        if by_request {
+            // The only host goes back, and the request ends with that.
+            let body = json!({"unit":"builder","version":version(1),"prior":version(4)});
+            let draft = Draft::new("req.deploy.roll", body);
+            let hub = farm.as_("operator");
+            ask(&hub, Duration::from_secs(30), draft).await.unwrap();
+            let p = farm.tick().await;
+            assert_eq!(ordered(&p).1, version(1));
+            farm.completed(&p).await;
+            old = farm.tick().await;
+            assert!(old.flight.is_none() && old.asks.is_empty());
+            assert_eq!(old.roll_of("builder").unwrap().0, version(1));
+        }
+        running.stop().await.unwrap();
 
-    farm.hub.remake_stream("EVT");
-    farm.land("builder", 2).await;
-    farm.installed(&[("builder", 2)]).await;
-    // Other landings take the old places, up to that of the last tick.
-    for _ in 0..old.seq {
-        farm.landing("tester", 3).await;
+        farm.hub.remake_stream("EVT");
+        farm.land("builder", 2).await;
+        farm.installed(&[("builder", 2)]).await;
+        // Other landings take the old places, up to that of the last tick.
+        for _ in 0..old.seq {
+            farm.landing("tester", 3).await;
+        }
+        let running = farm.start().await;
+        let p = farm.tick().await;
+        let place = |n| p.landing("builder", &version(n)).unwrap();
+        assert!(place(1) > place(2) && p.wanted["builder"] == version(1));
+        assert!(p.flight.is_none() && p.ways.is_empty());
+        let why = &p.stalled["builder"];
+        assert!(why.starts_with("installed is newer: "), "{why}");
+        running.stop().await.unwrap();
     }
-    let running = farm.start().await;
-    let p = farm.tick().await;
-    let place = |n| p.landing("builder", &version(n)).unwrap();
-    assert!(place(1) > place(2) && p.wanted["builder"] == version(1));
-    assert!(p.flight.is_none() && p.ways.is_empty());
-    let why = &p.stalled["builder"];
-    assert!(why.starts_with("installed is newer: "), "{why}");
-    running.stop().await.unwrap();
+}
+
+#[test]
+fn a_roll_takes_a_newer_host_back_until_every_host_has_had_it() {
+    let hosts = |all: &[u32]| {
+        let host = |(at, n): (usize, &u32)| {
+            let mut r = Record {
+                build: build("builder", *n),
+                ..Default::default()
+            };
+            r.installed = Some(version(*n));
+            let units = Map::from([("builder".into(), r)]);
+            let host = Host {
+                units,
+                ..Default::default()
+            };
+            (at.to_string(), host)
+        };
+        all.iter().enumerate().map(host).collect::<Map<_, _>>()
+    };
+    let mut p = Plan::default();
+    p.set_roll("builder", Some((version(1), 5)));
+    let newer = |p: &Plan| p.keeps("builder", Some(&version(2)), "", &version(1));
+    for some in [&[][..], &[1, 2]] {
+        p.finish_rolls(&hosts(some));
+        assert!(!newer(&p), "{some:?}");
+    }
+    p.finish_rolls(&hosts(&[1, 1]));
+    assert!(newer(&p));
+    // Another request, though no event came since. It waits, and then it is withdrawn.
+    let roll = proof::Roll {
+        unit: "builder".into(),
+        version: version(1),
+        ..Default::default()
+    };
+    p.asks.insert("again".into(), roll);
+    assert!(!newer(&p));
+    p.asks.clear();
+    assert!(newer(&p));
+    // A later one that ends without its roll leaves the finished one as it was.
+    p.set_roll("builder", Some((version(0), 9)));
+    p.set_roll("builder", Some((version(1), 5)));
+    assert!(newer(&p));
+    p.set_roll("builder", Some((version(1), 9)));
+    assert!(!newer(&p));
 }
 
 #[tokio::test(start_paused = true)]

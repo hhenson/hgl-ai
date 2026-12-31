@@ -173,6 +173,10 @@ pub struct Places {
     // Unit to its last roll by request, whatever landed since.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub(crate) rolls: Map<String, (String, u64)>,
+    // Unit to the place of its last roll that every host had. That roll and an earlier one
+    // take no host back any more. Absent only in a set that an older service wrote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rolled: Option<Map<String, u64>>,
     // Of `Plan::wanted` and `Plan::main_versions`. See `settle`.
     wanted: Map<String, u64>,
     main_versions: Map<String, u64>,
@@ -357,6 +361,7 @@ impl Plan {
                 let mut p: Self = serde_json::from_value(d.value)?;
                 p.fence_legacy();
                 p.place_legacy();
+                p.finish_legacy();
                 Ok((p, d.revision))
             }
             None => {
@@ -371,6 +376,14 @@ impl Plan {
     }
     pub async fn save(&self, h: &dyn Hub, rev: Revision) -> Result<Revision> {
         put(h, SET, serde_json::to_value(self)?, rev).await
+    }
+
+    // Nobody noted whether these rolls were finished. One that is still asked for goes on.
+    fn finish_legacy(&mut self) {
+        let places = self.places.get_or_insert_default();
+        let rolls = places.rolls.iter();
+        let all = || rolls.map(|(unit, (_, at))| (unit.clone(), *at)).collect();
+        places.rolled.get_or_insert_with(all);
     }
 
     // An older service kept no places. It took every event up to its cursor
@@ -393,6 +406,7 @@ impl Plan {
                 .filter(|(unit, version)| self.main_versions.get(*unit) != Some(*version))
                 .map(|(unit, version)| (unit.clone(), (version.clone(), at)))
                 .collect(),
+            rolled: None,
             wanted: all(&mut self.wanted.keys()),
             main_versions: all(&mut self.main_versions.keys()),
             builds: all(&mut self.builds.keys().chain(self.side_attempts.keys())),
@@ -420,6 +434,31 @@ impl Plan {
 
     pub(crate) fn roll_of(&self, unit: &str) -> Option<&(String, u64)> {
         self.places.as_ref()?.rolls.get(unit)
+    }
+
+    /// Note the rolls that every host with the unit has now. `hosts` are all that report.
+    pub(crate) fn finish_rolls(&mut self, hosts: &Map<String, Host>) {
+        let places = self.places.get_or_insert_default();
+        for (unit, (version, at)) in &places.rolls {
+            let mut records = hosts.values().filter_map(|h| h.units.get(unit)).peekable();
+            if records.peek().is_some() && records.all(|r| r.installed.as_ref() == Some(version)) {
+                let last = places.rolled.get_or_insert_default();
+                let last = last.entry(unit.clone()).or_default();
+                *last = (*last).max(*at);
+            }
+        }
+    }
+
+    /// Somebody asked for this version, and it is not on every host yet: the request waits,
+    /// or it ended once it had moved some host.
+    pub(crate) fn rolling(&self, unit: &str, version: &str) -> bool {
+        let Some((_, at)) = self.roll_of(unit).filter(|(v, _)| v == version) else {
+            return false;
+        };
+        let asked = |r: &Roll| r.unit == unit && r.version == version && r.signed.is_none();
+        let places = self.places.as_ref();
+        let last = places.and_then(|p| p.rolled.as_ref()?.get(unit));
+        last.is_none_or(|last| last < at) || self.asks.values().any(asked)
     }
 
     // The latest landing and what is wanted, from the landings and the last

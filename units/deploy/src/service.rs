@@ -547,6 +547,7 @@ impl Deploy {
             "unreadable host reports for {}",
             unreadable.join(", ")
         );
+        p.finish_rolls(&hosts);
         for host in hosts.values() {
             for unit in host.units.keys() {
                 let platforms = p.targets.entry(unit.clone()).or_default();

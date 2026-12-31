@@ -549,6 +549,7 @@ impl Plan {
         at: &str,
     ) {
         self.keep_target(op, request, hosts);
+        self.finish_rolls(hosts);
         let same = |r: &Roll| r.unit == op.unit && r.version == op.version;
         let met: Vec<_> = self
             .asks

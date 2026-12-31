@@ -65,8 +65,8 @@ impl Hold {
 }
 
 impl Plan {
-    // What `Proof::find_installed` found. `None`: the version is the wanted one, or somebody
-    // asked for that.
+    // What `Proof::find_installed` found. `None`: the version is the wanted one, or a request
+    // for that is not carried out yet.
     fn age(
         &self,
         unit: &str,
@@ -75,7 +75,7 @@ impl Plan {
         wanted: &str,
     ) -> Option<Age> {
         let installed = installed.filter(|v| *v != wanted)?;
-        if self.roll_of(unit).is_some_and(|(v, _)| v == wanted) {
+        if self.rolling(unit, wanted) {
             return None;
         }
         let of = (unit.to_owned(), installed.clone(), build.to_owned());
