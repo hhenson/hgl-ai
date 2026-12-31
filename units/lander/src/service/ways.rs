@@ -248,7 +248,8 @@ impl Lander {
             slot.fenced = false;
             let done = done?;
             // A try that stopped after its save left the public queue as it was. Taking the
-            // journal writes that. Another holder has written it already.
+            // journal writes that. Another holder has written it already, or was killed: then
+            // the loop writes it once that lease has ended.
             match self.journal(&mut slot, repo, &s.figures).await {
                 Err(e) if !matches!(e.downcast_ref(), Some(LeaseError::Held { .. })) => Err(e),
                 _ => Ok(done),
