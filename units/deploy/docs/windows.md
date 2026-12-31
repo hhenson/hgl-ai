@@ -35,7 +35,7 @@ Each is a function of the two slots, the journal and health, and gives a list of
 The command does them in order and stops at the first that fails.
 If a step of a `roll` or a `back` fails, the command mends the pair at once and ends with exit 1.
 So a version that does not get healthy goes by itself. In a `roll` the old process serves all that time.
-Only if the hub is away it leaves the pair as it is: nobody can tell then what is healthy. Run `mend` once the hub is back.
+Only if the hub is away or does not answer it leaves the pair as it is: nobody can tell then what is healthy. That is looked at before a silent or ended version counts as failed. Run `mend` once the hub is back.
 
 **After a cut of a `roll`**, also by a restart of the host, `look` says `mend`, and `roll` and `back` refuse until that is done.
 The same holds for a `back`.
@@ -46,7 +46,7 @@ Only where the slot in charge is unhealthy, a `roll` may follow at once.
 | `start b` | `b` was not healthy yet: it is ended, and `a` stays in charge or starts again. |
 | `switch b` | `b` was healthy: it takes over. If it is unhealthy by now, it goes as above. |
 | `fail b` | `b` failed: it goes as above. A restart of the host starts `a` and not `b`. |
-| `a` | `a` starts again if it is down, and is proved if it was not. If it is `rejected`, it gets the version of `b`. `b` is told to stop if it runs. |
+| `a` | `a` starts again if it is down, and is proved if it was not. If it is `rejected`, it gets the version of `b`. `b` is told to stop if it runs. If `b` has a proved version, and runs or starts at boot, it goes on so until `a` is healthy. If `a` fails, `b` is in charge. |
 | missing or unreadable | It refuses. Write `a` or `b` into it by hand. |
 
 - A `mend` that is cut off is repeated.
@@ -64,7 +64,9 @@ Only where the slot in charge is unhealthy, a `roll` may follow at once.
 Until its end `roll` is refused.
 `back` does not wait: it ends the slot in charge, with its work, and starts it with the version before.
 If that is cut off, `mend` goes on with it.
-From before that end until the slot in charge has started again, it is disabled and the other slot starts at boot. So neither Windows nor a restart of the host starts the rejected version, and a restart starts the version before in the other slot.
+From before that end until the slot in charge has the version before, it is disabled. So neither Windows nor a restart of the host starts the rejected version.
+The other slot starts at boot from before that end until the slot in charge is healthy again. If it serves by then, after a restart, it is told to stop only after that.
+If the slot in charge does not get healthy, the journal says so, and the other slot is in charge. It has the same version. If its old process still works, it starts again after that.
 
 ## How a step is done
 
@@ -77,13 +79,13 @@ From before that end until the slot in charge has started again, it is disabled 
 - **`look`** has no start to go by. It knows a process by the ID that it was found healthy with, or else by its commit. If both slots run the same commit and the ID is not known, or only the other process answers, health is `unknown`. No answer at all once the process is older than `healthy_seconds` is `bad`.
 - **A slot that is not in charge** is disabled, so that Windows does not start it again after a crash. `mend` does that first, if a cut left it on demand.
 - **To end a slot** the command disables it, tells it to stop and then kills the process. Windows takes that for a crash, and starts no disabled service again.
-  Windows vouches for the process ID of a service only while that runs. So the command holds the process before the word to stop. While the service starts or stops, the held process has to run the program of the slot. If that cannot be shown, nothing is ended and the command fails.
+  Windows vouches for the process ID of a service only while that runs. So the command holds the process before the word to stop. While the service starts or stops, the held process has to run the program of the slot, and the service manager has to be its parent. A step of the tester runs the same program, but its parent is the tester. If that cannot be shown, nothing is ended and the command fails.
 - Each change is on the disk before the next step, also one of the service manager.
 
 No worker on Windows reads the journal at its start (hgl-ai#7355).
 So a host that restarts within a switch starts both slots. The one that gets the lock of the unit takes the work, and `mend` settles the pair.
 A version that failed is disabled right after the journal says so. Only a restart between these two starts it once more.
-Once one does, a slot that the journal does not select has to serve still where the slot in charge is disabled, as in a `back` beside an old process.
+Once a worker reads the journal, a slot that it does not select has to serve still where the slot in charge does not start at boot, as in a `back` beside an old process.
 
 ## The setup of a pair
 
@@ -132,7 +134,7 @@ cargo build --release --locked --bin hgl-ai-deploy-windows
 ```
 
 The library of deploy is of Unix. The program takes `image.rs`, `pair.rs`, `slots.rs` and `windows.rs` by their paths, with their tests.
-The tests play the service manager and the hub. Only `src/windows/native.rs` calls Windows. Its tests read their own process, and none asks the service manager.
+The tests play the service manager and the hub. Only `src/windows/native.rs` calls Windows. Its test reads its own process, and none asks the service manager.
 
 ## The trial
 

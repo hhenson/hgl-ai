@@ -38,6 +38,9 @@ const LOOK: Duration = Duration::from_secs(1);
 const SOON: Duration = Duration::from_secs(60);
 /// Two processes of a unit can run, and either takes a request.
 const ASKS: usize = 10;
+/// An answer can come this long after its time and is refused then. A hub that says nothing
+/// even by then is away.
+const GRACE: Duration = Duration::from_secs(2);
 
 /// What this program reads of `[deploy]` of the host file.
 #[derive(Deserialize)]
@@ -151,8 +154,8 @@ struct Status {
 
 /// The service manager. What a call changes is on the disk when it returns.
 trait Manager {
-    /// `program`: what the service starts. It tells its process from any other while Windows
-    /// does not vouch for the process ID.
+    /// All of one moment. `program`: what the service starts. It tells its process from any
+    /// other while Windows does not vouch for the process ID.
     fn status(&self, service: &str, program: &Path) -> Result<Status>;
     fn set_startup(&self, service: &str, startup: Startup) -> Result<()>;
     /// Also if it runs already: Windows can have started it after a crash.
@@ -197,6 +200,12 @@ fn hub_away(e: &anyhow::Error) -> bool {
         .any(|e| matches!(e.downcast_ref(), Some(HubError::Unreachable { .. })))
 }
 
+/// The hub did not even refuse. It counts as away.
+fn hub_silent() -> anyhow::Error {
+    let (url, reason) = ("the hub".into(), "it does not answer".into());
+    HubError::Unreachable { url, reason }.into()
+}
+
 /// A line for the person who waits. The result goes to standard output.
 fn tell(line: &str) {
     eprintln!("{line}");
@@ -210,6 +219,8 @@ struct Pair<'a> {
     evidence: &'a dyn Evidence,
     /// The SHA-256 that the program of a `roll` has to have.
     digest: Option<String>,
+    /// The last event before the slots were looked at.
+    before: Option<Place>,
     /// For a slot that this run started: the last event before that, or the last one read.
     since: [Option<Place>; 2],
 }
@@ -245,6 +256,7 @@ impl<'a> Pair<'a> {
             manager,
             evidence,
             digest: None,
+            before: None,
             since: [None, None],
         })
     }
@@ -317,7 +329,7 @@ impl<'a> Pair<'a> {
         if status.state == State::Running {
             let mut silent = false;
             for _ in 0..ASKS {
-                let Some(said) = self.evidence.health().await? else {
+                let Some(said) = self.evidence.health(Duration::MAX).await? else {
                     silent = true;
                     break;
                 };
@@ -519,8 +531,9 @@ impl<'a> Pair<'a> {
         let status = self.status(slot)?;
         let known = match status.state {
             State::Stopped => None,
-            // Windows started it meanwhile, and its `up` can be before the tail.
-            _ => self.files.since(slot)?,
+            // It was stopped when this run looked. Windows started it since, and its `up` can
+            // be before the tail.
+            _ => self.before.clone(),
         };
         // Its `up` comes after this place.
         let since = known.unwrap_or(tail);
@@ -583,20 +596,22 @@ impl<'a> Pair<'a> {
         loop {
             let status = self.status(slot)?;
             if matches!(status.state, State::Stopped | State::Stopping) {
-                return Err(unhealthy("it ended".into()));
+                return Err(self.verdict(unhealthy("it ended".into())).await);
             }
             if let Some(process) = status.process {
                 if *first.get_or_insert(process) != process {
-                    return Err(unhealthy("it ended, and Windows started it again".into()));
+                    let why = unhealthy("it ended, and Windows started it again".into());
+                    return Err(self.verdict(why).await);
                 }
-                if status.state == State::Running {
-                    let proof = self.proof(slot, process, &mut id);
-                    let Ok(proof) = tokio::time::timeout_at(until, proof).await else {
-                        // What was known before says more.
-                        return Err(match fails || hub_away(&last) {
-                            true => last,
-                            false => unhealthy("no answer came in time".into()),
-                        });
+                if status.state == State::Running && Instant::now() < until {
+                    let proof = self.proof(slot, process, until, &mut id);
+                    let Ok(proof) = tokio::time::timeout_at(until + GRACE, proof).await else {
+                        // The next run reads on from here.
+                        if let (None, Some(since)) = (&id, &self.since[at(slot)]) {
+                            self.files.note_since(slot, since)?;
+                        }
+                        // Its own answer stands. Any other silence is that of the hub.
+                        return Err(if fails { last } else { hub_silent() });
                     };
                     match proof {
                         Ok(Proof::Healthy(_)) if Instant::now() >= until => {
@@ -619,9 +634,26 @@ impl<'a> Pair<'a> {
                 }
             }
             if Instant::now() >= until {
-                return Err(last);
+                return Err(if fails {
+                    last
+                } else {
+                    self.verdict(last).await
+                });
             }
             tokio::time::sleep(LOOK).await;
+        }
+    }
+
+    /// That a slot is silent or ended says something of its program only if the hub is there:
+    /// no unit gets healthy without it.
+    async fn verdict(&self, why: anyhow::Error) -> anyhow::Error {
+        if !why.is::<Unhealthy>() {
+            return why;
+        }
+        match tokio::time::timeout(SOON, self.evidence.tail()).await {
+            Ok(Ok(_)) => why,
+            Ok(Err(e)) => e,
+            Err(_) => hub_silent(),
         }
     }
 
@@ -639,6 +671,7 @@ impl<'a> Pair<'a> {
         &mut self,
         slot: Slot,
         process: Process,
+        until: Instant,
         id: &mut Option<String>,
     ) -> Result<Proof> {
         // A start before a cut: only its `up` tells it from a process of the same version.
@@ -658,7 +691,8 @@ impl<'a> Pair<'a> {
             }
             *id = Some(up.id);
         }
-        let Some(said) = self.evidence.health().await? else {
+        let most = until.saturating_duration_since(Instant::now());
+        let Some(said) = self.evidence.health(most).await? else {
             return Ok(Proof::Silent("it gives no health"));
         };
         if !self.is_of(&said, slot, process, id.as_deref())? {
@@ -671,11 +705,12 @@ impl<'a> Pair<'a> {
     }
 
     /// Mend until nothing is left to mend. A slot that does not get healthy takes another
-    /// round, once.
+    /// round. That can happen twice: the other slot, which takes over then, can fail too.
     async fn mend(&mut self) -> Result<()> {
-        let mut failed = false;
-        for _ in 0..4 {
+        let mut failed = 0;
+        for _ in 0..6 {
             self.settle_fence()?;
+            self.before = Some(self.evidence.tail().await?);
             let steps = match pair::mend(&self.seen().await?) {
                 // Only a roll helps, and `look` says so.
                 Err(Refused::NoProgram(_)) => return Ok(()),
@@ -685,9 +720,9 @@ impl<'a> Pair<'a> {
                 return Ok(());
             }
             match self.run(&steps).await {
-                Err(e) if e.is::<Unhealthy>() && !failed => {
+                Err(e) if e.is::<Unhealthy>() && failed < 2 => {
                     tell(&format!("{e:#}"));
-                    failed = true;
+                    failed += 1;
                 }
                 done => done?,
             }
@@ -715,6 +750,7 @@ impl<'a> Pair<'a> {
         let known = digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
         ensure!(known, "SHA256 is 64 hexadecimal digits");
         Image::parse(release).context("the release is COMMIT.BUILD")?;
+        self.before = Some(self.evidence.tail().await?);
         let steps = pair::roll(&self.seen().await?, release)?;
         let put = steps.iter().find_map(|step| match step {
             Step::Put(slot, _) => Some(*slot),
@@ -734,6 +770,7 @@ impl<'a> Pair<'a> {
     }
 
     async fn back(&mut self) -> Result<()> {
+        self.before = Some(self.evidence.tail().await?);
         let steps = pair::back(&self.seen().await?)?;
         self.go(&steps).await
     }

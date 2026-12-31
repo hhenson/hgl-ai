@@ -10,7 +10,7 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_PARAMETER, ERROR_NOT_ALL_ASSIGNED, ERROR_SERVICE_ALREADY_RUNNING,
     ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_NEVER_STARTED, ERROR_SERVICE_NOT_ACTIVE,
-    FILETIME, WAIT_OBJECT_0,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_DEBUG_NAME,
@@ -18,6 +18,9 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, RegCloseKey, RegFlushKey, RegOpenKeyExW,
@@ -31,8 +34,9 @@ use windows_sys::Win32::System::Services::{
     SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP,
     SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS, StartServiceW,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
@@ -185,41 +189,87 @@ enum Holder {
     Known(u32, OwnedHandle),
 }
 
-/// The process of a service, with `access` to it.
+/// A service and its process, with `access` to it, both of one moment.
 ///
 /// Windows vouches for the ID only while the service runs. An ID that it gives then, once the
 /// handle is open, is that of the process which the handle holds. While the service starts or
-/// stops, the held process has to run `program`, which is of this service alone.
-fn held(service: &Handle, program: &Path, access: u32) -> Result<Holder> {
+/// stops, two things have to show that the held process is of the service. The service manager
+/// started it: a program that starts itself again, as the tester does for a step, is the parent
+/// of that one. And it runs `program`, which only this service has.
+fn held(service: &Handle, program: &Path, access: u32) -> Result<(SERVICE_STATUS_PROCESS, Holder)> {
+    let mut now = status(service)?;
     // Each round is for a service that changed meanwhile.
     for _ in 0..3 {
-        let before = status(service)?;
-        let pid = before.dwProcessId;
-        if before.dwCurrentState == SERVICE_STOPPED || pid == 0 {
-            return Ok(Holder::Gone);
+        let pid = now.dwProcessId;
+        if now.dwCurrentState == SERVICE_STOPPED || pid == 0 {
+            return Ok((now, Holder::Gone));
         }
         let process = open(pid, access);
-        let after = status(service)?;
-        if after.dwProcessId != pid || after.dwCurrentState == SERVICE_STOPPED {
+        let before = std::mem::replace(&mut now, status(service)?);
+        if (now.dwProcessId, now.dwCurrentState) != (pid, before.dwCurrentState) {
             continue;
         }
         let process = match process {
             Ok(process) => process,
             // No process has this ID.
             Err(e) if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
-                return Ok(Holder::Gone);
+                return Ok((now, Holder::Gone));
             }
             Err(e) => return Err(e).with_context(|| format!("cannot open process {pid}")),
         };
-        let known = after.dwCurrentState == SERVICE_RUNNING
-            || image(&process)
-                .is_ok_and(|image| image.eq_ignore_ascii_case(&program.to_string_lossy()));
-        return Ok(match known {
+        let known = now.dwCurrentState == SERVICE_RUNNING
+            || (runs(&process, program) && of_the_manager(pid)?);
+        let holder = match known {
             true => Holder::Known(pid, process),
             false => Holder::Unsure,
-        });
+        };
+        return Ok((now, holder));
     }
-    Ok(Holder::Unsure)
+    Ok((now, Holder::Unsure))
+}
+
+fn runs(process: &OwnedHandle, program: &Path) -> bool {
+    image(process).is_ok_and(|image| image.eq_ignore_ascii_case(&program.to_string_lossy()))
+}
+
+/// Whether the service manager started the process, which the caller holds. The manager runs
+/// as long as Windows does, so its ID goes to no other process.
+fn of_the_manager(pid: u32) -> Result<bool> {
+    let Some(parent) = parent(pid)? else {
+        return Ok(false);
+    };
+    let mut folder = [0u16; 260];
+    // SAFETY: the buffer has the length that is given.
+    let length = unsafe { GetSystemDirectoryW(folder.as_mut_ptr(), folder.len() as u32) };
+    let folder = folder.get(..length as usize).filter(|f| !f.is_empty());
+    let folder = String::from_utf16_lossy(folder.context("no system directory")?);
+    // One that has ended is not the manager.
+    Ok(open(parent, 0).is_ok_and(|p| runs(&p, &Path::new(&folder).join("services.exe"))))
+}
+
+/// The ID of the process that started this one.
+fn parent(pid: u32) -> Result<Option<u32>> {
+    // SAFETY: it returns an invalid value, or a handle for this process alone.
+    let list = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if list == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error()).context("cannot list the processes");
+    }
+    // SAFETY: the handle is valid and has no other owner.
+    let list = unsafe { OwnedHandle::from_raw_handle(list) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the list is open, and the entry says its size.
+    let mut more = unsafe { Process32FirstW(list.as_raw_handle(), &mut entry) };
+    while more != 0 {
+        if entry.th32ProcessID == pid {
+            return Ok(Some(entry.th32ParentProcessID));
+        }
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(list.as_raw_handle(), &mut entry) };
+    }
+    Ok(None)
 }
 
 fn open(pid: u32, access: u32) -> io::Result<OwnedHandle> {
@@ -248,18 +298,7 @@ fn image(process: &OwnedHandle) -> io::Result<String> {
     Ok(String::from_utf16_lossy(&path[..length as usize]))
 }
 
-/// When a process began.
-fn began(process: &OwnedHandle) -> Result<Time> {
-    let mut times = [FILETIME::default(); 4];
-    let [start, end, kernel, user] = &mut times;
-    // SAFETY: the handle is open, and each of the four can be written.
-    if unsafe { GetProcessTimes(process.as_raw_handle(), start, end, kernel, user) } == 0 {
-        return Err(io::Error::last_os_error()).context("cannot read the start of a process");
-    }
-    time(u64::from(start.dwHighDateTime) << 32 | u64::from(start.dwLowDateTime))
-}
-
-/// From the count of 100 ns since 1601 that Windows gives.
+/// From the count of 100 ns since 1601 that the kit gives.
 fn time(token: u64) -> Result<Time> {
     const UNIX: u64 = 116_444_736_000_000_000;
     let since = token.checked_sub(UNIX).context("a start before 1970")?;
@@ -271,7 +310,7 @@ impl Manager for Windows {
     fn status(&self, name: &str, program: &Path) -> Result<Status> {
         let service = self.service(name, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG)?;
         let (startup, command, account) = config(&service)?;
-        let now = status(&service)?;
+        let (now, holder) = held(&service, program, 0)?;
         let state = match now.dwCurrentState {
             SERVICE_STOPPED => State::Stopped,
             SERVICE_START_PENDING => State::Starting,
@@ -279,11 +318,16 @@ impl Manager for Windows {
             SERVICE_STOP_PENDING => State::Stopping,
             other => bail!("service {name} is in the unknown state {other}"),
         };
-        let process = match held(&service, program, 0)? {
-            Holder::Known(pid, process) => Some(Process {
-                pid,
-                began: began(&process)?,
-            }),
+        let process = match &holder {
+            // The handle in `holder` keeps the ID from another process meanwhile.
+            Holder::Known(pid, _) => {
+                let began = hgl_ai_kit::windows::start_token(*pid);
+                let began = began.with_context(|| format!("cannot read process {pid}"))?;
+                Some(Process {
+                    pid: *pid,
+                    began: time(began)?,
+                })
+            }
             Holder::Gone | Holder::Unsure => None,
         };
         let clean = [0, ERROR_SERVICE_NEVER_STARTED].contains(&now.dwWin32ExitCode);
@@ -367,7 +411,8 @@ impl Manager for Windows {
         let service = self.service(name, SERVICE_QUERY_STATUS)?;
         let access = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
         // Held from here on, so its ID can go to no other process.
-        let process = match held(&service, program, access)? {
+        let (now, holder) = held(&service, program, access)?;
+        let process = match holder {
             Holder::Gone => return Ok(()),
             Holder::Unsure => {
                 bail!("cannot tell for sure which process {name} has, so none is ended")
@@ -375,7 +420,9 @@ impl Manager for Windows {
             Holder::Known(_, process) => process,
         };
         // One that hangs does not take the word, and has to end all the same.
-        if let Err(e) = self.stop(name) {
+        if now.dwCurrentState == SERVICE_RUNNING
+            && let Err(e) = self.stop(name)
+        {
             tell(&format!("{e:#}"));
         }
         // SAFETY: the handle is open with both rights.
@@ -427,16 +474,14 @@ mod tests {
         assert!(time(1).is_err());
     }
 
-    /// A process is told from another by these two while Windows does not vouch for its ID.
+    /// The test program runs itself no service, as a step of the tester is none.
     #[test]
-    fn a_held_process_gives_its_program_and_its_start() {
-        let own = open(std::process::id(), 0).unwrap();
-        let program = std::env::current_exe().unwrap();
-        let found = image(&own).unwrap();
-        assert!(
-            found.eq_ignore_ascii_case(&program.to_string_lossy()),
-            "{found}"
-        );
-        assert_eq!(began(&own).unwrap(), began(&own).unwrap());
+    fn a_process_that_the_service_manager_did_not_start_is_no_service() {
+        let pid = std::process::id();
+        let own = open(pid, 0).unwrap();
+        assert!(runs(&own, &std::env::current_exe().unwrap()));
+        assert!(!runs(&own, Path::new(r"C:\other.exe")));
+        assert!(parent(pid).unwrap().is_some());
+        assert!(!of_the_manager(pid).unwrap());
     }
 }

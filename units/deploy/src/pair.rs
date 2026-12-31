@@ -91,7 +91,7 @@ pub enum Step {
     Start(Slot),
     /// Wait until it is healthy. This fails once health is `Bad`.
     Healthy(Slot),
-    /// The same for a slot that the journal is switching to. Once health is `Bad`, the journal
+    /// The same for a slot that the other one can still stand in for. Once health is `Bad`, the journal
     /// says `Failed` for it before this fails, so that the failure outlasts a restart.
     Confirm(Slot),
     /// Tell it to stop, and do not wait for its end.
@@ -349,6 +349,11 @@ fn settle(seen: &Seen, slot: Slot) -> Result<Vec<Step>, Refused> {
     if replaced {
         return Ok(replace(seen, slot));
     }
+    let other = seen.at(slot.other());
+    let can_serve = other.release.is_some() && other.mark == Mark::Proved;
+    if can_serve && (other.boots || other.service == Service::Runs) {
+        return Ok(relieve(seen, slot));
+    }
     let mut steps = vec![];
     if !found.boots {
         steps.push(Step::Boots(slot, true));
@@ -364,9 +369,35 @@ fn settle(seen: &Seen, slot: Slot) -> Result<Vec<Step>, Refused> {
     Ok(steps)
 }
 
+/// The other slot serves, or would after a boot, as in a `replace` that was cut off. It does so
+/// until the slot in charge is proved, and is in charge itself if that one fails.
+fn relieve(seen: &Seen, slot: Slot) -> Vec<Step> {
+    let (found, other) = (seen.at(slot), slot.other());
+    let mut steps = up(found, slot, Step::Confirm(slot));
+    let boots = seen.at(other).boots;
+    // Once the check has failed, a boot has to start the other slot.
+    if !boots && !steps.is_empty() {
+        steps.insert(0, Step::Boots(other, true));
+    }
+    let boots = boots || !steps.is_empty();
+    if !found.boots {
+        steps.push(Step::Boots(slot, true));
+    }
+    if boots {
+        steps.push(Step::Boots(other, false));
+    }
+    if seen.at(other).service == Service::Runs {
+        steps.push(Step::Stop(other));
+    }
+    if found.mark != Mark::Proved {
+        steps.push(Step::Mark(slot, Mark::Proved));
+    }
+    steps
+}
+
 /// The slot in charge goes on with the program of the other one. Until it has that, nothing
-/// may start it, neither a boot nor Windows after a crash. So a boot starts the other slot
-/// meanwhile, which has the right program already.
+/// may start it, neither a boot nor Windows after a crash. So a boot starts the other slot,
+/// which has the right program already, until this one is proved.
 fn replace(seen: &Seen, slot: Slot) -> Vec<Step> {
     let (other, mut steps) = (slot.other(), vec![]);
     if !seen.at(other).boots {
@@ -380,13 +411,14 @@ fn replace(seen: &Seen, slot: Slot) -> Vec<Step> {
         Step::End(slot),
         Step::Copy(slot),
         Step::Start(slot),
+        Step::Confirm(slot),
         Step::Boots(slot, true),
         Step::Boots(other, false),
     ]);
     if seen.at(other).service == Service::Runs {
         steps.push(Step::Stop(other));
     }
-    steps.extend([Step::Healthy(slot), Step::Mark(slot, Mark::Proved)]);
+    steps.push(Step::Mark(slot, Mark::Proved));
     steps
 }
 

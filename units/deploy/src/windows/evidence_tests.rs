@@ -76,7 +76,7 @@ async fn health_is_asked_of_this_host_and_no_answer_is_none() {
         let body = json!({"id": request.env.id, "state": "done", "value": value});
         unit.answer(&request, body).await.unwrap();
     };
-    let (said, ()) = tokio::join!(evidence.health(), answer);
+    let (said, ()) = tokio::join!(evidence.health(Duration::MAX), answer);
     let said = said.unwrap().unwrap();
     assert_eq!(said.id.as_deref(), Some("it"));
     assert_eq!(said.running_commit.as_deref(), Some(COMMIT));
@@ -86,12 +86,19 @@ async fn health_is_asked_of_this_host_and_no_answer_is_none() {
         let body = json!({"id": request.env.id, "state": "refused", "reason": "late"});
         unit.answer(&request, body).await.unwrap();
     };
-    let (said, ()) = tokio::join!(evidence.health(), nonsense);
+    let (said, ()) = tokio::join!(evidence.health(Duration::MAX), nonsense);
     assert!(said.unwrap().is_none());
     let late = async {
         next().await;
         clock.advance(chrono::Duration::seconds(10));
     };
-    let (said, ()) = tokio::join!(evidence.health(), late);
+    let (said, ()) = tokio::join!(evidence.health(Duration::MAX), late);
+    assert!(said.unwrap().is_none());
+    // No longer than the caller has.
+    let sooner = async {
+        next().await;
+        clock.advance(chrono::Duration::seconds(3));
+    };
+    let (said, ()) = tokio::join!(evidence.health(Duration::from_secs(2)), sooner);
     assert!(said.unwrap().is_none());
 }

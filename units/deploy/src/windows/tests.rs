@@ -43,12 +43,24 @@ struct Svc {
     recovers: bool,
 }
 
+impl Inner {
+    fn way(&self, slot: Slot, release: &str) -> Option<Way> {
+        let way = self.ways.iter().find(|(of, _)| *of == release);
+        way.filter(|_| self.only.is_none_or(|only| only == slot))
+            .map(|(_, way)| *way)
+    }
+}
+
 struct Inner {
     slots: [Svc; 2],
     ups: Vec<Up>,
     pids: u32,
     ways: Vec<(&'static str, Way)>,
+    /// The ways hold for this slot alone.
+    only: Option<Slot>,
     away: bool,
+    /// The hub does not even refuse.
+    stalls: bool,
     /// Who takes the next request.
     turn: usize,
     log: Vec<String>,
@@ -80,7 +92,9 @@ impl World {
                 ups: vec![],
                 pids: 100,
                 ways: vec![],
+                only: None,
                 away: false,
+                stalls: false,
                 turn: 0,
                 log: vec![],
             }),
@@ -210,6 +224,12 @@ impl World {
         }
     }
 
+    async fn stalled(&self) {
+        if self.inner.lock().unwrap().stalls {
+            std::future::pending::<()>().await;
+        }
+    }
+
     fn log(&self) -> Vec<String> {
         std::mem::take(&mut self.inner.lock().unwrap().log)
     }
@@ -259,8 +279,7 @@ impl Manager for World {
             pid: inner.pids,
             began: self.now(),
         };
-        let way = inner.ways.iter().find(|(of, _)| *of == release);
-        let way = way.map(|(_, way)| *way);
+        let way = inner.way([A, B][index(service)], &release);
         let svc = &mut inner.slots[index(service)];
         if svc.state != State::Stopped {
             return Ok(());
@@ -324,40 +343,39 @@ impl Evidence for World {
     }
 
     async fn tail(&self) -> Result<Place> {
+        self.stalled().await;
         let inner = self.inner.lock().unwrap();
         gone(&inner)?;
         Ok(Place::new("EVT", inner.ups.len() as u64))
     }
 
     async fn up(&self, since: &mut Place, of: Process) -> Result<Option<Up>> {
+        self.stalled().await;
         let inner = self.inner.lock().unwrap();
         gone(&inner)?;
         let new = inner.ups.iter().skip(since.seq as usize);
         Ok(new.clone().find(|up| up.pid == of.pid).cloned())
     }
 
-    async fn health(&self) -> Result<Option<Said>> {
+    async fn health(&self, _: Duration) -> Result<Option<Said>> {
+        self.stalled().await;
         let (answer, way, slot) = {
             let mut inner = self.inner.lock().unwrap();
             gone(&inner)?;
             inner.turn += 1;
             let turn = inner.turn;
-            let silent: Vec<_> = inner
-                .ways
-                .iter()
-                .filter(|(_, way)| *way == Way::Silent)
-                .collect();
-            let live = |svc: &&Svc| {
-                let takes = !silent.iter().any(|(of, _)| *of == svc.runs);
+            let live = |slot: &Slot| {
+                let svc = &inner.slots[at(*slot)];
+                let takes = inner.way(*slot, &svc.runs) != Some(Way::Silent);
                 takes && matches!(svc.state, State::Running | State::Stopping)
             };
-            let live: Vec<_> = inner.slots.iter().filter(live).collect();
+            let live: Vec<_> = [A, B].into_iter().filter(live).collect();
             if live.is_empty() {
                 return Ok(None);
             }
-            let svc = live[turn % live.len()];
-            let way = inner.ways.iter().find(|(of, _)| *of == svc.runs);
-            let way = way.map(|(_, way)| *way);
+            let slot = live[turn % live.len()];
+            let svc = &inner.slots[at(slot)];
+            let way = inner.way(slot, &svc.runs);
             let level = match way {
                 Some(Way::FailsACheck) => "fail",
                 _ => "ok",
@@ -367,19 +385,18 @@ impl Evidence for World {
                 "running_commit": svc.runs[..40],
                 "checks": [{"name": "disk", "level": level}],
             }))?;
-            let slot = inner.slots.iter().position(|s| s.process == svc.process);
-            (said, way, slot.unwrap())
+            (said, way, slot)
         };
         if way == Some(Way::AnswersLate) {
             tokio::time::advance(Duration::from_secs(31)).await;
         }
         let restarts = [Some(Way::Restarts), Some(Way::AnswersAndRestarts)].contains(&way);
         if restarts || way == Some(Way::AnswersAndEnds) {
-            let svc = &mut self.inner.lock().unwrap().slots[slot];
+            let svc = &mut self.inner.lock().unwrap().slots[at(slot)];
             (svc.state, svc.process) = (State::Stopped, None);
             (svc.failed, svc.recovers) = (true, restarts);
         }
-        self.recover([A, B][slot]);
+        self.recover(slot);
         // The first ends before it answers.
         Ok((way != Some(Way::Restarts)).then_some(answer))
     }
@@ -694,6 +711,90 @@ async fn look_ends_with_the_exit_code_of_a_pair_that_needs_something() {
         assert_eq!(cli::exit_code_for(&e), cli::EXIT_NOT_READY);
         assert!(format!("{e:#}").contains(needs), "{e:#}");
     }
+}
+
+/// The hub went away and its error is still to come, or the version ends as it finds no hub.
+#[tokio::test(start_paused = true)]
+async fn a_silent_hub_is_no_failure_of_a_version() {
+    for (way, stalls) in [
+        (None, true),
+        (Some(Way::Hangs), true),
+        (Some(Way::Hangs), false),
+        (Some(Way::Crashes), true),
+        (Some(Way::Crashes), false),
+    ] {
+        let world = World::new();
+        world
+            .inner
+            .lock()
+            .unwrap()
+            .ways
+            .extend(way.map(|way| (V3, way)));
+        let mut pair = world.pair();
+        let file = world.package(V3);
+        pair.files.stage(B, &file, &sum(V3)).unwrap();
+        pair.digest = Some(sum(V3));
+        let steps = pair::roll(&pair.seen().await.unwrap(), V3).unwrap();
+        let healthy = steps.iter().position(|s| *s == Step::Healthy(B)).unwrap();
+        pair.run(&steps[..healthy]).await.unwrap();
+        pair.files.write_journal(Selection::Switching(B)).unwrap();
+        {
+            let inner = &mut world.inner.lock().unwrap();
+            (inner.stalls, inner.away) = (stalls, !stalls);
+        }
+        let e = pair.step(&Step::Confirm(B)).await.unwrap_err();
+        assert!(hub_away(&e), "{e:#}");
+        assert_eq!(cli::exit_code_for(&e), cli::EXIT_UNREACHABLE);
+        assert_eq!(pair.files.journal().unwrap(), Some(Selection::Switching(B)));
+        assert_ne!(world.startup(B), Startup::Never);
+    }
+}
+
+/// `back` beside an old process is cut off on either side of `Copy`, and the host restarts. So
+/// the other slot serves, and the version before does not get up in the slot in charge.
+#[tokio::test(start_paused = true)]
+async fn a_replacement_that_fails_leaves_the_slot_that_serves() {
+    for way in [Way::Crashes, Way::Hangs, Way::FailsACheck, Way::Silent] {
+        for cut in [Step::End(B), Step::Copy(B)] {
+            let world = World::new();
+            world.roll(V3).await.unwrap();
+            let mut pair = world.pair();
+            let steps = pair::back(&pair.seen().await.unwrap()).unwrap();
+            let cut = steps.iter().position(|s| *s == cut).unwrap();
+            pair.run(&steps[..=cut]).await.unwrap();
+            drop(pair);
+            world.reboot();
+            let serves = world.pid(A).unwrap();
+            {
+                let inner = &mut world.inner.lock().unwrap();
+                (inner.only, inner.ways) = (Some(B), vec![(V2, way)]);
+            }
+            let done = world.call(Verb::Mend).await.unwrap();
+            assert_eq!(world.pid(A), Some(serves));
+            assert_eq!(world.startup(A), Startup::Boot);
+            assert_eq!((world.pid(B), world.startup(B)), (None, Startup::Never));
+            assert_eq!(done.value["in_charge"], "a");
+            assert_eq!(done.value["a"]["release"], V2);
+            world.roll(V1).await.unwrap();
+        }
+    }
+}
+
+/// Windows was quicker than the command, so the `up` is there before the start.
+#[tokio::test(start_paused = true)]
+async fn a_start_by_windows_after_the_look_is_found_too() {
+    let world = World::new();
+    {
+        let svc = &mut world.inner.lock().unwrap().slots[at(A)];
+        (svc.state, svc.process) = (State::Stopped, None);
+        (svc.failed, svc.recovers) = (true, true);
+    }
+    let mut pair = world.pair();
+    pair.before = Some(world.tail().await.unwrap());
+    let steps = pair::mend(&pair.seen().await.unwrap()).unwrap();
+    assert_eq!(steps, [Step::Start(A), Step::Healthy(A)]);
+    world.recover(A);
+    pair.run(&steps).await.unwrap();
 }
 
 /// Nobody can tell then whether a version is healthy, so none is judged.

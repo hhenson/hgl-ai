@@ -40,8 +40,9 @@ pub(super) trait Evidence: Send + Sync {
     async fn tail(&self) -> Result<Place>;
     /// The `up` of this process after `since`, which moves to the last event that was read.
     async fn up(&self, since: &mut Place, of: Process) -> Result<Option<Up>>;
-    /// The answer of whichever process of the unit takes the request. None: none in time.
-    async fn health(&self) -> Result<Option<Said>>;
+    /// The answer of whichever process of the unit takes the request. None: none in time,
+    /// which is `most` or the time for one answer, if that is shorter.
+    async fn health(&self, most: Duration) -> Result<Option<Said>>;
 }
 
 pub(super) struct HubEvidence {
@@ -99,9 +100,9 @@ impl Evidence for HubEvidence {
         }
     }
 
-    async fn health(&self) -> Result<Option<Said>> {
+    async fn health(&self, most: Duration) -> Result<Option<Said>> {
         let request = Draft::new(format!("req.{}.health", self.unit), json!({})).host(&self.host);
-        let until = self.now() + self.ask;
+        let until = self.now() + self.ask.min(most);
         let Answer::Reply(reply) = self.hub.request(request, until).await? else {
             return Ok(None);
         };
