@@ -465,21 +465,33 @@ impl TrainFailure {
         standing::line(&why)
     }
 
-    /// An oversized name must not hide later names or commands.
+    /// Reserve whole headings before spending any room on names. A run that
+    /// loses its heading must lose its names too.
     fn overflow(steps: &[Step<'_>]) -> String {
         const OMITTED: &str = " [more failures omitted]";
+        let mut spare = standing::LINE - OMITTED.len();
+        let mut runs = Vec::new();
+        for run in steps.chunk_by(|_, next| next.head == "; ") {
+            let head = run[0].head.trim_end();
+            let cost = head.len() + usize::from(!runs.is_empty());
+            if cost <= spare {
+                spare -= cost;
+                runs.push((head, run));
+            }
+        }
         let mut line = String::new();
-        for step in steps {
-            for part in [&step.head, &step.name] {
-                let part = part.trim_end_matches(": ").trim();
-                if part.is_empty() || part == ";" {
-                    continue;
-                }
-                if line.len() + 1 + part.len() + OMITTED.len() <= standing::LINE {
-                    if !line.is_empty() {
-                        line.push(' ');
-                    }
-                    line.push_str(part);
+        for (head, run) in runs {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(head);
+            for step in run {
+                let name = step.name.trim_end_matches(": ");
+                let cost = 1 + name.len();
+                if !name.is_empty() && cost <= spare {
+                    spare -= cost;
+                    line.push(' ');
+                    line.push_str(name);
                 }
             }
         }

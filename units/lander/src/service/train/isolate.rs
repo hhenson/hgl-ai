@@ -494,17 +494,32 @@ mod tests {
         for name in names {
             assert_eq!(why.matches(name).count(), 3, "{why}");
         }
-        records[0].1["steps"][0]["name"] = json!("x".repeat(LINE));
+        // The first name fits alone at 400 characters, but would crowd out
+        // the next run's heading. A name longer than the line never fits.
+        for length in [400, LINE] {
+            records[0].1["steps"][0]["name"] = json!("x".repeat(length));
+            let why = plan::TrainFailure::told(&records, &ask, "");
+            assert!(
+                why.len() <= LINE && why.ends_with("[more failures omitted]"),
+                "{why}"
+            );
+            assert!(!why.contains("xxx"), "{why}");
+            assert_eq!(why.matches("fmt").count(), 3, "{why}");
+            for command in &expected {
+                assert!(why.contains(&format!("`{command}`")), "{why}");
+            }
+        }
+        let mut oversized = failures[1].clone();
+        oversized.unit = Some("x".repeat(LINE));
+        records[1].0 = &oversized;
+        records[1].1["steps"][0]["name"] = json!("orphan");
         let why = plan::TrainFailure::told(&records, &ask, "");
         assert!(
-            why.len() <= LINE && why.ends_with("[more failures omitted]"),
+            !why.contains("orphan") && !why.contains(&expected[1]),
             "{why}"
         );
-        assert!(!why.contains("xxx"), "{why}");
-        assert_eq!(why.matches("fmt").count(), 3, "{why}");
-        for command in expected {
-            assert!(why.contains(&format!("`{command}`")), "{why}");
-        }
+        assert_eq!(why.matches("fmt").count(), 2, "{why}");
+        assert!(why.contains(&expected[2]), "{why}");
     }
 
     #[tokio::test(start_paused = true)]
