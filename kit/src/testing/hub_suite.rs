@@ -2849,6 +2849,40 @@ pub async fn reads_events_to_a_fixed_place(f: &dyn Fixture) {
         "{tail:?}"
     );
 
+    // Stop between batches and resume from just the returned place. Two
+    // matching filters must give the same record once.
+    let filters = ["evt.bounds.y".into(), "evt.*.y".into()];
+    let limit = std::num::NonZeroUsize::new(3).unwrap();
+    let batch = hub
+        .event_batch(&filters, &start, &through, limit)
+        .await
+        .unwrap();
+    assert_eq!(batch, read[..3]);
+    let at = batch.last().unwrap().place().unwrap();
+    assert_eq!(
+        hub.event_batch(&filters, at, &through, limit)
+            .await
+            .unwrap(),
+        read[3..]
+    );
+    assert!(
+        hub.event_batch(&filters, &through, &through, limit)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        hub.event_batch(&filters, &sent[3], &later, limit)
+            .await
+            .unwrap(),
+        tail
+    );
+    assert!(
+        hub.event_batch(&["note.>".into()], &start, &through, limit)
+            .await
+            .is_err()
+    );
+
     // The durable reader is where it was: one done, one in hand.
     assert_eq!((held.place(), held.delivered), (&sent[1], 1));
     assert!(hub.settled("bounds", "held", &sent[0]).await.unwrap());
@@ -2869,6 +2903,18 @@ pub async fn reads_events_to_a_fixed_place(f: &dyn Fixture) {
         (&read[0], &read[2], &read[4]),
         (&gap(0), &gap(2), &gap(4)),
         "{read:?}"
+    );
+    let sparse = hub
+        .event_batch(
+            &["evt.bounds.z".into()],
+            &start,
+            &through,
+            std::num::NonZeroUsize::new(5).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(&sparse[..], [EventStep::Gap { .. }, EventStep::Passed(p), EventStep::Gap { .. }, EventStep::Event(m), EventStep::Gap { .. }] if p == &sent[1] && m.place == sent[3])
     );
     // One done stays done once its record is gone.
     assert!(hub.settled("bounds", "held", &sent[0]).await.unwrap());

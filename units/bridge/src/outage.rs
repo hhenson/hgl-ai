@@ -1,6 +1,5 @@
 //! The hub as the seat loop has it for its control seats. A call that the hub
-//! does not answer is made again until it is answered: the loop's own lease
-//! deadline bounds the wait, with one extra lease for running turns. A short
+//! does not answer is made again while the seats are served. A short
 //! outage never drops a finished turn, a delivery or an admission.
 //!
 //! Work that has its own answer to a failure keeps the hub itself
@@ -13,23 +12,19 @@ use kit::{
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::watch;
 
-/// The step stays pinned across both warnings. Dropping it could lose a
-/// completed turn or leave a seat write with an unknown outcome.
-pub(super) struct Step {
-    phase: Mutex<&'static str>,
-    by: Time,
-}
+/// The loop and the renewals wait independently. A slow step is never
+/// restarted halfway through a delivery or an admission.
+pub(super) struct Step(Arc<Mutex<&'static str>>);
 
 impl Step {
-    pub fn new(by: Time) -> Self {
-        Self {
-            phase: Mutex::new("waiting for an event"),
-            by,
-        }
+    pub fn new(link: &Link) -> Self {
+        let step = Self(link.phase.clone());
+        step.at("waiting for an event");
+        step
     }
 
     pub fn at(&self, phase: &'static str) {
-        *self.phase.lock().unwrap() = phase;
+        *self.0.lock().unwrap() = phase;
     }
 
     pub async fn run<T>(
@@ -38,48 +33,28 @@ impl Step {
         step: impl Future<Output = anyhow::Result<T>>,
     ) -> anyhow::Result<T> {
         let clock = link.hub.clock();
-        let phase = || *self.phase.lock().unwrap();
-        let half = self.by + tuning::beat() - activity::GAP / 2;
-        tokio::pin!(step);
-        let waiting = tokio::select! {
-            biased;
-            () = clock.until(half) => phase(),
-            done = &mut step => return done,
-        };
-        tracing::warn!(step = waiting, "half the seat lease has elapsed");
-        let deadline = if link.runs.load(Ordering::Relaxed) {
-            self.by + activity::GAP
-        } else {
-            self.by
+        let phase = || *self.0.lock().unwrap();
+        let half = clock.now() + activity::GAP / 2;
+        let watch = async {
+            clock.until(half).await;
+            let waiting = phase();
+            tracing::warn!(step = waiting, "seat loop step has taken half a lease");
+            std::future::pending::<()>().await;
         };
         tokio::select! {
             biased;
-            () = clock.until(deadline) => {
-                tracing::error!(step = phase(), waiting, "seat lease refresh overdue");
-                Err(link.overdue().into())
+            why = link.ended() => {
+                tracing::error!(step = phase(), %why, "seat loop interrupted");
+                Err(why.into())
             }
-            done = &mut step => {
-                tracing::info!(step = phase(), waiting, "slow seat loop step ended");
+            () = watch => unreachable!(),
+            done = step => {
+                if clock.now() >= half {
+                    tracing::info!(step = phase(), "slow seat loop step ended");
+                }
                 done
             }
         }
-    }
-
-    /// A late answer can be for a write made before another host took over.
-    /// Compare every served desk's revision again before admitting more work.
-    pub async fn retake(
-        &self,
-        bus: &Bus,
-        seats: &mut BTreeMap<String, SeatRt>,
-    ) -> anyhow::Result<bool> {
-        if bus.hub.clock().now() < self.by {
-            return Ok(false);
-        }
-        self.at("retaking control seats");
-        for seat in seats.values_mut().filter(|seat| seat.held.is_none()) {
-            seat.renew(bus).await?;
-        }
-        Ok(true)
     }
 }
 
@@ -102,6 +77,8 @@ pub(super) struct Link {
     stopping: Arc<watch::Sender<bool>>,
     /// The seat loop has a turn. A stop lets it end, so its seat outlives an outage.
     runs: Arc<AtomicBool>,
+    renewing: Arc<watch::Sender<usize>>,
+    phase: Arc<Mutex<&'static str>>,
     /// Set by the second stop, which waits for no turn.
     cut: Arc<AtomicBool>,
     /// A call was given up for a stop, of the seat loop or in [`Link::beside`] of the service.
@@ -187,6 +164,8 @@ impl Link {
             seats: Arc::new(watch::Sender::new(SeatLoop::Starts)),
             stopping: Arc::new(watch::Sender::new(false)),
             runs: Default::default(),
+            renewing: Default::default(),
+            phase: Arc::new(Mutex::new("starting")),
             cut: Default::default(),
             gave_up: Default::default(),
             fault: Default::default(),
@@ -236,6 +215,13 @@ impl Link {
         }
     }
 
+    pub fn for_renewal(&self) -> Self {
+        Self {
+            fault: Default::default(),
+            ..self.clone()
+        }
+    }
+
     pub fn serving(&self) -> Serving {
         Serving(self.clone())
     }
@@ -275,7 +261,14 @@ impl Link {
 
     /// From here on seats are held, and an outage is waited out.
     pub fn serves(&self) {
-        self.seats.send_replace(SeatLoop::Serves);
+        self.seats.send_if_modified(|state| {
+            if matches!(state, SeatLoop::Starts) {
+                *state = SeatLoop::Serves;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     /// The loop has ended. The first reason stands.
@@ -287,6 +280,45 @@ impl Link {
             }
             first
         });
+    }
+
+    pub fn renewals(&self) -> &watch::Sender<usize> {
+        &self.renewing
+    }
+
+    /// Only a late renewal can end the loop. Check for a running turn
+    /// at the ordinary deadline, including a turn admitted during the wait.
+    pub async fn renewal<T>(
+        &self,
+        name: &str,
+        last: Time,
+        write: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        let clock = self.hub.clock();
+        let by = last + activity::GAP - tuning::beat();
+        let deadline = async {
+            clock.until(last + activity::GAP / 2).await;
+            let step = *self.phase.lock().unwrap();
+            tracing::warn!(seat = name, step, "waiting for seat renewal at half lease");
+            clock.until(by).await;
+            if self.runs.load(Ordering::Relaxed) {
+                clock.until(by + activity::GAP).await;
+            }
+            let step = *self.phase.lock().unwrap();
+            tracing::error!(seat = name, step, "seat lease refresh overdue");
+            self.overdue()
+        };
+        tokio::select! {
+            biased;
+            why = deadline => Err(why.into()),
+            result = write => {
+                if clock.now() - last >= activity::GAP / 2 {
+                    let step = *self.phase.lock().unwrap();
+                    tracing::info!(seat = name, step, "slow seat renewal ended");
+                }
+                result
+            }
+        }
     }
 
     /// Why the seats were not refreshed in time.
@@ -564,5 +596,30 @@ impl Hub for Link {
     }
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
         self.hub.doc_delete(name, revision).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_admitted_after_the_warning_gets_the_extension() {
+        let player = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let link = Link::new(player.connect("bridge.first"), Default::default());
+        let clock = player.clock;
+        let last = clock.now();
+        let (send, receive) = oneshot::channel();
+        let write = async { receive.await.map_err(Into::into) };
+        let renewal = link.renewal("desk", last, write);
+        tokio::pin!(renewal);
+        assert!(futures::poll!(&mut renewal).is_pending());
+        clock.advance(activity::GAP / 2);
+        assert!(futures::poll!(&mut renewal).is_pending());
+        link.runs(true);
+        clock.advance(tuning::beat());
+        assert!(futures::poll!(&mut renewal).is_pending());
+        send.send(()).unwrap();
+        renewal.await.unwrap();
     }
 }

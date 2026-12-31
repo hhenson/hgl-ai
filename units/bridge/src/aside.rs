@@ -29,6 +29,7 @@ impl SeatRt {
                 tracing::warn!("{} is held: {unread}", unread.name);
                 // What is sent again is sent from a document that can be read.
                 self.replays = requests::Replays::new();
+                self.keeper = None;
                 self.held = Some(unread);
                 Ok(())
             }
@@ -72,6 +73,7 @@ impl SeatRt {
         doc.value = live.value;
         doc.writing = None;
         drop(doc);
+        self.keep(bus, bus.hub.clock().now()).await?;
         self.renewed = gone;
         self.held = None;
         Ok(true)

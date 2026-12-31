@@ -38,6 +38,7 @@ impl Documents {
             name: seat::document(name),
             revision: None,
             value: Value::Null,
+            lease: None,
             writing: None,
         }));
         open.insert(name.into(), Arc::downgrade(&doc));
@@ -467,6 +468,7 @@ pub(super) async fn sweep_readers(
     let clock = bus.hub.clock();
     let mut limit = tuning::Sweep::default().per_minute;
     loop {
+        yield_to_renewals(bus, &stop).await;
         let listed = tokio::select! {
             biased;
             _ = stop.changed() => return,
@@ -505,6 +507,17 @@ pub(super) async fn sweep_readers(
     }
 }
 
+async fn yield_to_renewals(bus: &Bus, stop: &tokio::sync::watch::Receiver<()>) {
+    if let Some(link) = &bus.link {
+        let mut active = link.renewals().subscribe();
+        let mut stop = stop.clone();
+        tokio::select! {
+            _ = stop.changed() => {}
+            _ = active.wait_for(|count| *count == 0) => {}
+        }
+    }
+}
+
 async fn sweep_batch(
     bus: &Bus,
     data: &std::path::Path,
@@ -512,6 +525,7 @@ async fn sweep_batch(
     stop: &tokio::sync::watch::Receiver<()>,
 ) {
     for (reader, filters) in readers {
+        yield_to_renewals(bus, stop).await;
         if stop.has_changed().is_err() {
             break;
         }

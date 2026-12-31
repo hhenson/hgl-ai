@@ -428,14 +428,17 @@ id limit.
 
 ## A hub that goes away
 
-`outage.rs`: a call that the hub does not answer for a control seat is made
-again every `hub_retry_s`. At half the two-minute lease the log names the
-pending step and reports when it ends. Idle bridges stop at 90 s after the
-last beat. With a running turn the step has another two minutes to finish.
-After a late reply the bridge writes each served control seat again at its
-known revision. A takeover defeats that comparison even if the original
-write succeeded. The step waits as a whole, so a finished turn, a
-delivery and an admission are kept. A write whose answer was lost counts as
+Each served control seat has its own renewal task (`lease.rs`). Only writes
+of that seat share the renewal lock. The sweep yields between readers while
+renewals wait. A slow pass schedules its next beat from completion.
+At half a lease the log names a pending renewal or slow loop step.
+An idle bridge stops if a renewal is still pending at 90 s. A turn running
+then allows another two minutes. A late success needs another comparison
+at the confirmed revision. Admission checks the desk again before starting
+a command if its confirmation has aged half a lease.
+
+A control call retries every `hub_retry_s` while the loop serves. A finished
+turn, delivery or admission stays with its step. A write whose answer was lost counts as
 done where the document has its value. A lost lease still ends the loop at
 once. A worker's seat, a turn's relay, a chore and a replay do not wait: each
 fails alone and is tried again as before.

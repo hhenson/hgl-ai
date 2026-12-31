@@ -21,6 +21,7 @@ mod gather;
 mod give_back;
 mod held;
 mod host;
+mod lease;
 mod leaving;
 mod load;
 mod lock;
@@ -276,9 +277,13 @@ impl Bus {
             if let Some(seat) = seat {
                 // Startup has no beat deadline. An absent event can be a day
                 // out of date by the time this host resumes after takeover.
-                let live = self.hub.doc_get(&seat.name).await?;
+                let live = self
+                    .hub
+                    .doc_get(&seat.name)
+                    .await?
+                    .context("stale seat publication")?;
                 ensure!(
-                    live.is_some_and(|d| Some(d.revision) == seat.revision)
+                    seat.current(&live).await
                         && self.hub.clock().now() - checking < chrono::Duration::minutes(1),
                     "stale seat publication"
                 );
@@ -335,6 +340,7 @@ struct Record {
     name: String,
     revision: Option<Revision>,
     value: Value,
+    lease: Option<lease::Shared>,
     writing: Option<PendingWrite>,
 }
 
@@ -350,6 +356,7 @@ impl Record {
             name: seat::document(name),
             revision: None,
             value: Value::Null,
+            lease: None,
             writing: None,
         }
     }
@@ -357,6 +364,18 @@ impl Record {
     // A cancelled save may still commit after the read. Fence its expected
     // revision before discarding the attempt, even for a read-only caller.
     async fn reconcile(&mut self, bus: &Bus) -> Result<()> {
+        let mut lease = self.writer().await?;
+        if self.writing.is_none() && lease.is_some() {
+            return Ok(());
+        }
+        self.resolve(bus).await?;
+        if let Some(writer) = &mut lease {
+            writer.saved(self);
+        }
+        Ok(())
+    }
+
+    async fn resolve(&mut self, bus: &Bus) -> Result<()> {
         let host = bus.host()?;
         if seat::is_bound(seat::name_of(&self.name)) {
             // A bind on another host can move the seat between any two writes.
@@ -474,6 +493,10 @@ impl Record {
     async fn save(&mut self, bus: &Bus, next: Value) -> Result<()> {
         bus.check("doc.bridge.seat.v3", &next)?;
         ensure!(self.writing.is_none(), "unresolved seat write");
+        let mut lease = self.writer().await?;
+        if let Some(writer) = &mut lease {
+            writer.pending = true;
+        }
         // Set this before yielding. Both a transport error and a dropped
         // future can lose the reply after a successful compare-and-set.
         self.writing = Some(PendingWrite {
@@ -484,12 +507,18 @@ impl Record {
             Ok(revision) => {
                 self.revision = Some(revision);
                 self.value = self.writing.take().unwrap().value;
+                if let Some(writer) = &mut lease {
+                    writer.saved(self);
+                }
             }
             Err(e @ (kit::HubError::Unreachable { .. } | kit::HubError::Invalid(_))) => {
                 return Err(e.into());
             }
             Err(e) => {
                 self.writing = None;
+                if let Some(writer) = &mut lease {
+                    writer.pending = false;
+                }
                 return Err(e.into());
             }
         }
@@ -532,6 +561,7 @@ impl RunningTurn {
 
 struct SeatRt {
     cfg: SeatConfig,
+    keeper: Option<lease::Keeper>,
     _lock: Serving,
     activity: Activity,
     /// What it last stated of itself, as [`SeatRt::beat`] compares it, and when.
@@ -734,7 +764,6 @@ impl Bridge {
                     mailbox: forwarded,
                     stops,
                     beat,
-                    expiry: beat + chrono::Duration::seconds(60),
                 }));
             }
             late = start => late?,
@@ -747,11 +776,10 @@ impl Bridge {
         let link = self.bus.link.clone().context("no link to the hub")?;
         link.serves();
         loop {
-            // Idle seats stop before takeover. Running turns get one late renewal.
-            let expiry = beat + chrono::Duration::seconds(60);
             link.runs(self.runs_turn());
-            let progress = outage::Step::new(expiry);
+            let progress = outage::Step::new(&link);
             let step = async {
+                let mut beaten = false;
                 tokio::select! {
                     biased;
                     // A stop: what no turn has here goes back to the hub.
@@ -761,7 +789,7 @@ impl Bridge {
                         return Ok(Flow::Leave(done));
                     }
                     () = clock.until(beat) => {
-                        beat = clock.now() + chrono::Duration::seconds(30);
+                        beaten = true;
                         self.refresh_logins();
                         progress.at("refreshing control seats");
                         self.beat_seats(&bus).await?;
@@ -876,17 +904,13 @@ impl Bridge {
                         }
                     }
                 }
-                if progress.retake(&bus, &mut self.seats).await? {
-                    beat = clock.now();
-                    return Ok(Flow::On);
-                }
                 progress.at("dispatching follow-ups");
                 follows.dispatch(&mut self).await;
                 self.bus.bound.kin.pass();
                 progress.at("reconciling seats");
                 self.reconcile().await?;
-                if progress.retake(&bus, &mut self.seats).await? {
-                    beat = clock.now();
+                if beaten {
+                    beat = clock.now() + tuning::beat();
                 }
                 Ok::<_, anyhow::Error>(Flow::On)
             };
@@ -903,7 +927,6 @@ impl Bridge {
                         stops,
                         // At once: a turn's end that could not be written is tried again.
                         beat: clock.now(),
-                        expiry,
                     }));
                 }
             }

@@ -1186,6 +1186,7 @@ mod tests {
             unread: Default::default(),
             ends: Default::default(),
             held: None,
+            keeper: None,
             renewed: false,
             done: None,
             known: Default::default(),
@@ -1200,6 +1201,7 @@ mod tests {
                 name: seat::document("architect"),
                 revision: None,
                 value,
+                lease: None,
                 writing: None,
             })),
             topics: BTreeMap::new(),
@@ -1319,6 +1321,7 @@ mod tests {
                 unread: Default::default(),
                 ends: Default::default(),
                 held: None,
+                keeper: None,
                 renewed: false,
                 done: None,
                 known: Default::default(),
@@ -1333,6 +1336,7 @@ mod tests {
                     name,
                     revision: Some(revision),
                     value,
+                    lease: None,
                     writing: None,
                 })),
                 topics: BTreeMap::new(),
@@ -1354,24 +1358,8 @@ mod tests {
             }
         }
 
-        async fn turn(&self) -> Value {
-            let name = seat::document("architect");
-            let doc = self.bus.hub.doc_get(&name).await.unwrap().unwrap();
-            doc.value["turn"].clone()
-        }
-    }
-
-    /// Even a successful renewal can have lost its lease by the time the reply comes.
-    #[tokio::test(start_paused = true)]
-    async fn a_late_renewal_keeps_the_turn_only_at_its_own_revision() {
-        for taken in [false, true] {
-            let id = "20261225T020000Z-first-architect-1";
-            let mut rig = Rig::new(json!({"turn":{"id":id,"started_at":"20261225T020000Z",
-                "notes":["one"],"end_id":"end","start":{"role":"architect",
-                "notes":[{"id":"one","kind":"distil"}]}}}))
-            .await;
-            let (decision, mut lines) = mpsc::channel(1);
-            rig.seat.running = Some(RunningTurn {
+        fn running(&mut self, id: &str, decision: mpsc::Sender<Value>) {
+            self.seat.running = Some(RunningTurn {
                 id: id.into(),
                 job: id.into(),
                 delivery: None,
@@ -1384,50 +1372,95 @@ mod tests {
                 warning: Default::default(),
                 ending: false,
             });
+        }
+
+        async fn turn(&self) -> Value {
+            let name = seat::document("architect");
+            let doc = self.bus.hub.doc_get(&name).await.unwrap().unwrap();
+            doc.value["turn"].clone()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_claim_answered_after_takeover_cannot_authorize_a_start() {
+        let turn = json!({"id":"20261225T020000Z-first-architect-1","started_at":"20261225T020000Z",
+            "notes":["one"],"end_id":"end"});
+        let mut rig = Rig::new(json!({"turn":turn})).await;
+        let link = outage::Link::new(rig.bus.hub.clone(), Default::default());
+        link.serves();
+        link.runs(true);
+        rig.bus.link = Some(link);
+        rig.seat.keep(&rig.bus, rig.clock.now()).await.unwrap();
+        let mut doc = rig.bus.record(&rig.seat.doc).await.unwrap();
+        let key = dispatch::note_key("one");
+        let note = json!({"seat":doc.value["seat"],"note":"one","seq":1});
+        let at = Some(rig.bus.hub.doc_create(&key, note.clone()).await.unwrap());
+        let gate = rig.hub.gate(&format!("wrote:{key}"));
+        let claim = Claim { key, note, at };
+        let write = claim.write(&rig.bus, &turn);
+        tokio::pin!(write);
+        assert!(futures::poll!(&mut write).is_pending());
+        gate.reached().await;
+        // Resume admission before the independent task gets its next poll.
+        rig.clock
+            .advance(activity::GAP + chrono::Duration::seconds(1));
+        let other = json!({"seat":doc.value["seat"],"serving":"other"});
+        let old = doc.revision.unwrap();
+        rig.bus.hub.doc_update(&doc.name, other, old).await.unwrap();
+        gate.open();
+        assert!(write.await.unwrap());
+        let error = doc.before_start(&rig.bus).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<kit::HubError>(),
+            Some(kit::HubError::Conflict { .. })
+        ));
+        assert!(rig.seat.running.is_none());
+    }
+
+    /// Even a successful renewal can have lost its lease by the time the reply comes.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_renewal_keeps_the_turn_only_at_its_own_revision() {
+        for taken in [false, true] {
+            let id = "20261225T020000Z-first-architect-1";
+            let mut rig = Rig::new(json!({"turn":{"id":id,"started_at":"20261225T020000Z",
+                "notes":["one"],"end_id":"end","start":{"role":"architect",
+                "notes":[{"id":"one","kind":"distil"}]}}}))
+            .await;
+            let (decision, mut lines) = mpsc::channel(1);
+            rig.running(id, decision);
             let link = outage::Link::new(rig.bus.hub.clone(), Default::default());
             link.serves();
-            link.runs(rig.seat.running.is_some());
             rig.bus.link = Some(link.clone());
-            let bus = rig.bus.waiting();
             let name = seat::document("architect");
             let gate = rig.hub.gate(&format!("wrote:{name}"));
-            let mut seats = BTreeMap::from([("architect".to_owned(), rig.seat)]);
-            let step = outage::Step::new(rig.clock.now() + tuning::beat() * 3);
-            let refresh = async {
-                step.at("refreshing control seats");
-                seats.get_mut("architect").unwrap().renew(&bus).await?;
-                step.retake(&bus, &mut seats).await
-            };
-            let delay = async {
-                gate.reached().await;
-                rig.clock
-                    .advance(activity::GAP + chrono::Duration::seconds(1));
-                let doc = rig.bus.hub.doc_get(&name).await.unwrap().unwrap();
-                if taken {
-                    let mut other = doc.value;
-                    other["serving"] = json!("other");
-                    rig.bus
-                        .hub
-                        .doc_update(&name, other, doc.revision)
-                        .await
-                        .unwrap();
-                }
-                gate.open();
-                doc.revision
-            };
-            let (result, before) = tokio::join!(step.run(&link, refresh), delay);
+            let now = rig.clock.now();
+            rig.seat.keep(&rig.bus, now).await.unwrap();
+            rig.clock.advance(tuning::beat());
+            gate.reached().await;
+            link.runs(true);
+            rig.clock
+                .advance(activity::GAP + chrono::Duration::seconds(1));
+            let doc = rig.bus.hub.doc_get(&name).await.unwrap().unwrap();
+            let before = doc.revision;
+            if taken {
+                let other = json!({"seat":doc.value["seat"],"serving":"other"});
+                seat::check(&rig.bus, "architect", None, &other).unwrap();
+                rig.bus.hub.doc_update(&name, other, before).await.unwrap();
+            }
+            let mut active = link.renewals().subscribe();
+            gate.open();
+            active.wait_for(|n| *n == 0).await.unwrap();
             let live = rig.bus.hub.doc_get(&name).await.unwrap().unwrap();
             if taken {
+                assert_eq!(live.value["serving"], "other");
                 assert!(matches!(
-                    result.unwrap_err().downcast_ref::<kit::HubError>(),
+                    futures::FutureExt::now_or_never(link.ended()),
                     Some(kit::HubError::Conflict { .. })
                 ));
-                assert_eq!(live.value["serving"], "other");
             } else {
-                assert!(result.unwrap());
                 assert!(live.revision > before);
                 assert_eq!(live.value["turn"]["id"], id);
-                assert_eq!(seats["architect"].running.as_ref().unwrap().id, id);
+                assert_eq!(rig.seat.running.as_ref().unwrap().id, id);
                 assert!(matches!(
                     lines.try_recv(),
                     Err(mpsc::error::TryRecvError::Empty)
@@ -1449,19 +1482,7 @@ mod tests {
                 "notes":["one"],"end_id":"end","start":start}}))
             .await;
             let (decision, mut lines) = mpsc::channel(4);
-            rig.seat.running = Some(RunningTurn {
-                id: id.into(),
-                job: id.into(),
-                delivery: None,
-                more: Vec::new(),
-                topic: None,
-                claims: None,
-                login: Value::Null,
-                moved: false,
-                decision,
-                warning: Default::default(),
-                ending: false,
-            });
+            rig.running(id, decision);
             let end = json!({"decision":{"action":"end"},"reason":"enough"});
             let decide = |seat: &SeatRt| {
                 let run = seat.running.as_ref().unwrap();

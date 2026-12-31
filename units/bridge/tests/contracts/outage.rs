@@ -356,6 +356,51 @@ impl H {
     }
 }
 
+/// The run request holds the desk record through a read of an unrelated
+/// build. Even that desk keeps its lease while another renewal is stuck.
+#[tokio::test(start_paused = true)]
+async fn a_blocked_request_and_a_slow_desk_do_not_delay_other_renewals() {
+    let mut h = H::new(json!([])).await;
+    let mut config = rules(json!([]));
+    let mut row = config["seat"][0].clone();
+    row["name"] = json!("other");
+    config["seat"].as_array_mut().unwrap().push(row);
+    h.change(config).await;
+    let hub = h.p.connect(&h.p.identity("bridge"));
+    let build = "20261217-000000-aaaaaa";
+    hub.doc_create(
+        SEAT,
+        json!({"seat":{"kind":"control","name":"desk"},
+        "asks":[{"kind":"build","id":"old","ref":build}]}),
+    )
+    .await
+    .unwrap();
+    let mut running = h.start().await;
+    h.p.hub
+        .until(|hub| messages(hub, "evt.bridge.seat").len() >= 2)
+        .await;
+    h.check_loop(&mut running).await;
+    let read = h.p.hub.gate(&format!("get:doc.builder.build.{build}"));
+    let id = h.p.ask("bridge", "run", cancel("old", "desk")).unwrap();
+    read.reached().await;
+    let slow = h.p.hub.gate("put:doc.bridge.seat.control.other");
+    let before = h.revision().await;
+    h.beat();
+    slow.reached().await;
+    h.refreshed(before).await;
+    slow.open();
+    for _ in 0..4 {
+        let before = h.revision().await;
+        h.beat();
+        h.refreshed(before).await;
+    }
+    assert!(h.p.reply(&id).is_none());
+    read.open();
+    running.wait(|s| s.answered.contains(&id)).await;
+    running.stop().await.unwrap();
+    h.check();
+}
+
 /// The refresh falls into an outage that ends inside the lease. The same
 /// process holds the seat after it, and takes a note.
 #[tokio::test(start_paused = true)]

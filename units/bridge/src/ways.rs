@@ -1951,6 +1951,7 @@ mod tests {
                 name: seat::document(self.name),
                 revision: None,
                 value: Value::Null,
+                lease: None,
                 writing: None,
             }))
         }

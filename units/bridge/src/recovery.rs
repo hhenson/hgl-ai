@@ -263,6 +263,7 @@ mod tests {
             name: key.into(),
             revision: Some(revision),
             value,
+            lease: None,
             writing: None,
         };
         let successor = Bus {

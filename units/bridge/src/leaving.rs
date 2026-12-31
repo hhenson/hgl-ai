@@ -18,9 +18,8 @@ pub(super) struct Leaving {
     pub bridge: Bridge,
     pub mailbox: kit::Revisions,
     pub stops: mpsc::Receiver<Stop>,
-    /// When the leases that are left are refreshed next, and when they are overdue.
+    /// When the leases that are left are refreshed next.
     pub beat: Time,
-    pub expiry: Time,
 }
 
 impl Leaving {
@@ -37,7 +36,6 @@ impl Leaving {
             mailbox,
             stops,
             beat,
-            expiry,
         } = self;
         let clock = bridge.bus.hub.clock();
         let bus = bridge.bus.waiting();
@@ -46,8 +44,7 @@ impl Leaving {
         let mut alone = false;
         while !alone || bridge.has_work() {
             link.runs(bridge.runs_turn());
-            let by = *expiry;
-            let progress = outage::Step::new(by);
+            let progress = outage::Step::new(&link);
             let step = async {
                 tokio::select! {
                     biased;
@@ -63,10 +60,9 @@ impl Leaving {
                         }
                     },
                     () = clock.until(*beat) => {
-                        *beat = clock.now() + chrono::Duration::seconds(30);
-                        *expiry = *beat + chrono::Duration::seconds(60);
                         progress.at("refreshing remaining seats");
                         bridge.beat_leaving(&bus).await?;
+                        *beat = clock.now() + tuning::beat();
                     }
                     Some(completed) = bridge.turns.join_next() => {
                         progress.at("finishing a turn");
@@ -97,10 +93,6 @@ impl Leaving {
                 }
                 progress.at("releasing idle seats");
                 bridge.release_idle().await;
-                if progress.retake(&bus, &mut bridge.seats).await? {
-                    *beat = clock.now();
-                    *expiry = *beat + chrono::Duration::seconds(60);
-                }
                 Ok::<_, anyhow::Error>(())
             };
             progress.run(&link, step).await?;

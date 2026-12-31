@@ -877,7 +877,11 @@ impl Bridge {
         seat.replays.shutdown().await;
         // Cancellation can drop a save between the commit and its reply.
         // Keep the local lock and use the hub's matching value and revision.
+        seat.keeper = None;
         let mut doc = seat.doc.lock().await;
+        if let Some(lease) = doc.lease.take() {
+            drop(lease.lock().await);
+        }
         let live = match bus.hub.doc_get(&doc.name).await {
             Ok(live) => live,
             Err(error) => {

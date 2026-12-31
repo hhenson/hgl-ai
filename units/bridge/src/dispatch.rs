@@ -81,6 +81,7 @@ impl Bridge {
             name: key.to_owned(),
             revision: Some(old.revision),
             value: Value::Null,
+            lease: None,
             writing: None,
         };
         // A retry with only events left can use this revision directly.
@@ -563,6 +564,7 @@ impl SeatRt {
             name,
             revision: old.map(|d| d.revision),
             value: Value::Null,
+            lease: None,
             writing: None,
         };
         if !record.save_if_current(bus, claimed).await? || claimant != opts.host {
@@ -598,6 +600,7 @@ impl SeatRt {
             unread: BTreeMap::new(),
             ends: BTreeMap::new(),
             held: None,
+            keeper: None,
             renewed: false,
             inbox,
             replays: requests::Replays::new(),
@@ -610,6 +613,7 @@ impl SeatRt {
             done: None,
             retiring: false,
         };
+        seat.keep(bus, now).await?;
         seat.open_topics(bus).await?;
         seat.resume_sends(bus).await?;
         Ok(Some(seat))
@@ -623,7 +627,7 @@ impl SeatRt {
 
     pub async fn refresh(&mut self, bus: &Bus) -> Result<()> {
         let held = self.held.is_some();
-        if !held {
+        if !held && self.keeper.is_none() {
             self.renew(bus).await?;
         }
         for d in self
@@ -1133,6 +1137,7 @@ impl SeatRt {
         if doc.value != next {
             doc.save(bus, next).await?;
         }
+        doc.before_start(bus).await?;
         replies::matched(&mut job, &doc.value["turn"]);
         drop(doc);
         let (decision, rx) = mpsc::channel(4);
@@ -1310,6 +1315,7 @@ mod tests {
             name: name.clone(),
             revision: Some(revision),
             value,
+            lease: None,
             writing: None,
         };
         assert!(doc.release(&bus).await.unwrap());
