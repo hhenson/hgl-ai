@@ -26,6 +26,20 @@ pub fn selectors(r: &Value) -> Result<Option<Vec<String>>> {
     Ok(Some(names))
 }
 
+/// The most that the names of a new request take as JSON. If they are wrong, the run's record
+/// holds them, the reason that repeats them and the names of all steps of a recipe of
+/// `recipe::MAX_BYTES`. Whoever wants more tests than this can ask for the whole recipe.
+const NAMES_BYTES: usize = 32 << 10;
+
+fn admit_names(r: &Value) -> Result<()> {
+    let names = selectors(r)?;
+    ensure!(
+        serde_json::to_vec(&names)?.len() <= NAMES_BYTES,
+        "the named tests take more than {NAMES_BYTES} bytes"
+    );
+    Ok(())
+}
+
 /// How often each test runs. The contracts take every spelling of a whole
 /// number, so `2.0` is two. Only a count that is absent means one.
 pub fn times(v: &Value) -> Result<u32> {
@@ -231,7 +245,7 @@ pub(crate) fn from_event(
     if let Some(a) = about {
         r["about"] = json!(a)
     }
-    selectors(&r)?;
+    admit_names(&r)?;
     Ok(r)
 }
 
@@ -286,7 +300,7 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
         }
     }
     freeze_plan(&mut r, &b);
-    selectors(&r)?;
+    admit_names(&r)?;
     Ok(r)
 }
 
@@ -392,6 +406,22 @@ fn a_retry_changes_delivery_but_not_the_ask() {
         changed["request"][part][key] = "other".into();
         assert!(!same_ask(&first, &changed));
     }
+}
+
+/// hgl-ai#7431
+#[test]
+fn a_request_names_no_more_tests_than_a_refusal_can_repeat() {
+    let asked = |n: usize| {
+        let names: Vec<_> = (0..n).map(|n| format!("{n:0>40}")).collect();
+        json!({"asked":{"event":{"steps":names}}})
+    };
+    // Each takes 43 bytes, and the list one more.
+    admit_names(&asked(762)).unwrap();
+    let e = admit_names(&asked(763)).unwrap_err().to_string();
+    assert_eq!(e, "the named tests take more than 32768 bytes");
+    // A run that an earlier version took is still read.
+    assert_eq!(selectors(&asked(763)).unwrap().unwrap().len(), 763);
+    admit_names(&json!({"asked":{"event":{}}})).unwrap();
 }
 
 #[test]

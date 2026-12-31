@@ -153,10 +153,10 @@ fn a_named_step_for_another_processor_or_platform_is_refused() {
     let arch = format!("arch = ['{OTHER_ARCH}']");
     let this = std::env::consts::ARCH;
     for (line, places) in [
-        (arch.as_str(), format!("{OTHER_ARCH}, not on {this}")),
+        (arch.as_str(), format!("not on {this} but on {OTHER_ARCH}")),
         (
             "platforms = ['macos', 'windows']",
-            "macos, windows, not on linux".into(),
+            "not on linux but on macos, windows".into(),
         ),
     ] {
         let s = named(line, Trigger::Full);
@@ -165,7 +165,7 @@ fn a_named_step_for_another_processor_or_platform_is_refused() {
         assert_eq!(s.not_run_cause, Some(NotRunCause::InvalidRequest));
         // `unit` is right, so only the list has it.
         let want = format!(
-            "asking again with the same names cannot succeed: step night runs on {places}; \
+            "asking again with the same names cannot succeed: {places}: night; \
              steps on linux {this}: unit"
         );
         assert_eq!(s.reason.unwrap(), want);
@@ -189,25 +189,22 @@ fn asked(names: &[&str]) -> Summary {
 #[test]
 fn a_run_refuses_wrong_names_by_name_and_for_good() {
     let here = format!(
-        "steps on linux {}: unit, night (on nightly)",
+        "steps on linux {}: unit; only on nightly: night",
         std::env::consts::ARCH
     );
     for (names, wrong) in [
         (&["unti"][..], "no step unti"),
-        (&["mac"], "step mac runs on macos, not on linux"),
+        (&["mac"], "not on linux but on macos: mac"),
         (&["unit", "unti"], "no step unti"),
         (
             &["unti", "unit", "mac", "nihgt"],
-            "no step unti, nihgt; step mac runs on macos, not on linux",
+            "no step unti, nihgt; not on linux but on macos: mac",
         ),
         (
             &["night", "unti"],
-            "no step unti; this run's trigger does not select step night (on nightly)",
+            "no step unti; left out by this run's trigger: night",
         ),
-        (
-            &["night"],
-            "this run's trigger does not select step night (on nightly)",
-        ),
+        (&["night"], "left out by this run's trigger: night"),
     ] {
         let s = asked(names);
         assert_eq!(s.status, BuildStatus::NotRun, "{names:?}");
@@ -216,20 +213,6 @@ fn a_run_refuses_wrong_names_by_name_and_for_good() {
         let want = format!("asking again with the same names cannot succeed: {wrong}; {here}");
         assert_eq!(s.reason.unwrap(), want);
     }
-    // Too many to list: which names are steps tells the rest.
-    let many: Vec<_> = (0..1000).map(|n| format!("{n:0>40}")).collect();
-    let mut many: Vec<_> = many.iter().map(String::as_str).collect();
-    let told = |names: &[&str], wrong: &str| {
-        let want = format!("asking again with the same names cannot succeed: {wrong}; {here}");
-        assert_eq!(asked(names).reason.unwrap(), want);
-    };
-    told(&many, "1000 of the 1000 names are no step, so none is one");
-    many.extend(["unit", "mac"]);
-    told(
-        &many,
-        "1000 of the 1002 names are no step, all but unit, mac; \
-         step mac runs on macos, not on linux",
-    );
     for names in [&["unit"][..], &["unit", "night"]] {
         let s = asked(names);
         assert_eq!((s.status, s.not_run_cause), (BuildStatus::Pass, None));

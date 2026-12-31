@@ -2,11 +2,7 @@
 use super::{Options, elsewhere, scope_exclusion};
 use crate::build::Platform;
 use crate::recipe::{Recipe, Step, StepTrigger};
-use std::collections::HashSet;
-
-/// The longest list of unknown names in a reason. A run's record keeps 64 KiB free for its
-/// result, which the steps of the recipe need too.
-const UNKNOWN_BYTES: usize = 32 << 10;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Why a run has no plan.
 #[derive(Debug, thiserror::Error)]
@@ -37,51 +33,44 @@ pub(crate) fn check_names(
     let Some(names) = opts.only.as_deref().filter(|names| !names.is_empty()) else {
         return Ok(());
     };
-    let (mut unknown, mut wrong, mut left_out) = (Vec::new(), Vec::new(), Vec::new());
+    let mut unknown = Vec::new();
+    let mut left_out = Vec::new();
+    let mut elsewhere_only = Groups::new();
     for name in names {
         match recipe.steps.iter().find(|s| &s.name == name) {
             None => unknown.push(name.as_str()),
             Some(step) if elsewhere(step, platform).is_some() => {
-                wrong.push(format!("step {name} runs on {}", places(step, platform)));
+                let places = places(step, platform);
+                elsewhere_only.entry(places).or_default().push(name);
             }
-            Some(step) if scope_exclusion(step, platform, opts).is_some() => {
-                left_out.push(shown(step));
-            }
+            Some(step) if scope_exclusion(step, platform, opts).is_some() => left_out.push(name),
             Some(_) => {}
         }
     }
-    if unknown.is_empty() && wrong.is_empty() && left_out.len() < names.len() {
+    if unknown.is_empty() && elsewhere_only.is_empty() && left_out.len() < names.len() {
         return Ok(());
     }
+    let mut wrong = Vec::new();
     if !unknown.is_empty() {
-        let mut told = format!("no step {}", unknown.join(", "));
-        if told.len() > UNKNOWN_BYTES {
-            // The run's record holds the names already and has no room for them twice, so
-            // tell which of them are steps. The recipe bounds that, and it says as much.
-            let unknown: HashSet<_> = unknown.iter().copied().collect();
-            let known = names.iter().map(String::as_str);
-            let known: Vec<_> = known.filter(|n| !unknown.contains(n)).collect();
-            told = format!("{} of the {} names are no step", unknown.len(), names.len());
-            told += &match known.is_empty() {
-                true => ", so none is one".to_owned(),
-                false => format!(", all but {}", known.join(", ")),
-            };
-        }
-        wrong.insert(0, told);
+        wrong.push(format!("no step {}", unknown.join(", ")));
     }
+    wrong.extend(told(&elsewhere_only));
     if !left_out.is_empty() {
-        let steps = left_out.join(", ");
-        wrong.push(format!("this run's trigger does not select step {steps}"));
+        let names = left_out.iter().map(|n| n.as_str()).collect::<Vec<_>>();
+        wrong.push(format!(
+            "left out by this run's trigger: {}",
+            names.join(", ")
+        ));
     }
-    let here: Vec<_> = recipe
-        .steps
-        .iter()
-        .filter(|s| elsewhere(s, platform).is_none())
-        .map(shown)
-        .collect();
+    let mut here = Groups::new();
+    for step in &recipe.steps {
+        if elsewhere(step, platform).is_none() {
+            here.entry(triggers(step)).or_default().push(&step.name);
+        }
+    }
     let here = match here.is_empty() {
         true => "none".to_owned(),
-        false => here.join(", "),
+        false => told(&here).join("; "),
     };
     Err(NoPlan {
         why: format!(
@@ -93,11 +82,29 @@ pub(crate) fn check_names(
     })
 }
 
+/// Names by what holds for all of them. Each is then told once and with nothing of its own,
+/// so a reason is no longer than the names of the request and of the recipe, with a few
+/// headings. That is what `plan::NAMES_BYTES` counts on.
+type Groups<'a> = BTreeMap<String, Vec<&'a str>>;
+
+fn told(groups: &Groups<'_>) -> Vec<String> {
+    let line = |(what, names): (&String, &Vec<&str>)| match what.is_empty() {
+        true => names.join(", "),
+        false => format!("{what}: {}", names.join(", ")),
+    };
+    groups.iter().map(line).collect()
+}
+
 /// Where `step` runs, for a reader who asked for it on `platform`.
 fn places(step: &Step, platform: Platform) -> String {
     if step.applies(platform) {
-        let arches = step.arch.as_deref().unwrap_or_default().join(", ");
-        return format!("{arches}, not on {}", std::env::consts::ARCH);
+        let arches: BTreeSet<_> = step.arch.iter().flatten().map(String::as_str).collect();
+        let arches: Vec<_> = arches.into_iter().collect();
+        return format!(
+            "not on {} but on {}",
+            std::env::consts::ARCH,
+            arches.join(", ")
+        );
     }
     let on: Vec<_> = Platform::ALL
         .iter()
@@ -105,14 +112,14 @@ fn places(step: &Step, platform: Platform) -> String {
         .map(|p| p.as_str())
         .collect();
     match on.is_empty() {
-        true => "no platform".into(),
-        false => format!("{}, not on {platform}", on.join(", ")),
+        true => "on no platform".into(),
+        false => format!("not on {platform} but on {}", on.join(", ")),
     }
 }
 
-/// The step's name, with its `on` where it has one.
-fn shown(step: &Step) -> String {
-    let word = |t: &StepTrigger| match t {
+/// What the step's `on` says, or nothing where it has none.
+fn triggers(step: &Step) -> String {
+    let word = |t: StepTrigger| match t {
         StepTrigger::Main => "main",
         StepTrigger::Release => "release",
         StepTrigger::PullRequest => "pull-request",
@@ -120,11 +127,10 @@ fn shown(step: &Step) -> String {
         StepTrigger::WorkflowDispatch => "workflow-dispatch",
         StepTrigger::Nightly => "nightly",
     };
-    match &step.on {
-        None => step.name.clone(),
-        Some(on) => {
-            let on: Vec<_> = on.iter().map(word).collect();
-            format!("{} (on {})", step.name, on.join(", "))
-        }
-    }
+    let Some(on) = &step.on else {
+        return String::new();
+    };
+    let on: BTreeSet<_> = on.iter().copied().collect();
+    let on: Vec<_> = on.into_iter().map(word).collect();
+    format!("only on {}", on.join(", "))
 }

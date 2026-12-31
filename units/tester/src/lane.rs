@@ -576,12 +576,21 @@ fn add_packed(
 /// Whether the recipe at `path`, with the programs that `b` lists, has the tests that `r`
 /// names. What is wrong with them needs no other file (hgl-ai#7431).
 fn check_named(r: &Value, b: &Value, names: &[String], path: &Path) -> Result<()> {
+    // The pack goes to the same volume. One that ignores case finds a program under
+    // another spelling, as the look at the unpacked files will.
+    let any_case = path.with_file_name("TESTS.TOML").try_exists()?;
+    check_listed(r, b, names, path, any_case)
+}
+
+fn check_listed(r: &Value, b: &Value, names: &[String], path: &Path, any_case: bool) -> Result<()> {
     let text = crate::recipe::read(path).context("unusable packed tests.toml")?;
     let mut recipe = Recipe::parse(&text)?;
     check_owner(&recipe, r)?;
-    // A volume that ignores case finds a program under another spelling. Such a name is
-    // not surely absent, so the look at the unpacked files decides on it.
-    let listed: BTreeSet<_> = inventory(b)?.into_iter().map(str::to_lowercase).collect();
+    let spelled = |path: &str| match any_case {
+        true => path.to_lowercase(),
+        false => path.to_owned(),
+    };
+    let listed: BTreeSet<_> = inventory(b)?.into_iter().map(spelled).collect();
     add_packed(&mut recipe, names, |file| {
         listed.contains(&format!("artifacts/pack/tests/{file}"))
     })?;
@@ -2120,7 +2129,7 @@ fn a_prune_that_was_cut_short_is_finished_by_the_next() {
 
 /// hgl-ai#7431
 #[test]
-fn a_name_is_refused_before_the_fetch_only_if_no_spelling_of_it_is_listed() {
+fn the_check_before_the_fetch_finds_a_program_as_the_volume_does() {
     let dir = tempfile::tempdir().unwrap();
     let recipe = dir.path().join("tests.toml");
     fs::write(
@@ -2135,13 +2144,28 @@ fn a_name_is_refused_before_the_fetch_only_if_no_spelling_of_it_is_listed() {
         "artifacts/pack/other".into(),
     ];
     let b = json!({"steps":[{"name":"pack","status":"pass","artifacts":listed}]});
-    let check = |name: &str| check_named(&r, &b, &["unit".into(), name.into()], &recipe);
-    check("suite").unwrap();
-    for absent in ["suit", "other"] {
-        let e = check(absent).unwrap_err();
+    let check = |names: &[&str], any_case| {
+        let names: Vec<_> = names.iter().map(|n| (*n).to_owned()).collect();
+        check_listed(&r, &b, &names, &recipe, any_case)
+    };
+    check(&["unit", "suite"], true).unwrap();
+    // What is told is certain: a name in another spelling is a step or is refused too.
+    for (any_case, wrong, here) in [
+        (true, "typo, other", "unit, suite"),
+        (false, "suite, typo, other", "unit"),
+    ] {
+        let e = check(&["suite", "typo", "other"], any_case).unwrap_err();
         assert!(e.downcast_ref::<driver::NoPlan>().unwrap().invalid);
-        assert!(e.to_string().contains(&format!("no step {absent};")), "{e}");
+        let e = e.to_string();
+        assert!(e.contains(&format!(": no step {wrong}; steps on ")), "{e}");
+        assert!(e.ends_with(&format!(": {here}")), "{e}");
     }
+    // The volume itself is asked.
+    fs::write(dir.path().join("Probe"), "").unwrap();
+    let ignores_case = dir.path().join("probe").exists();
+    let names = ["suite".to_owned()];
+    let found = check_named(&r, &b, &names, &recipe).is_ok();
+    assert_eq!(found, ignores_case);
 }
 
 #[test]
