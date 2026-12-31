@@ -3,38 +3,37 @@
 //! it. No profile grants that directory, as all runs of the account share it.
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use hgl_ai_kit::apple::{self, Tools};
 
 use super::Launch;
 
-/// The link that `xcode-select -s` makes. Without it the first of [`DEFAULTS`] counts.
-const SELECTED: &str = "/var/db/xcode_select_link";
-const DEFAULTS: [&str; 2] = [
-    "/Applications/Xcode.app/Contents/Developer",
-    "/Library/Developer/CommandLineTools",
-];
-
-/// The tools that this host has selected, found without starting a process. A run that
-/// needs no compiler starts without them too.
+/// The tools below the directory that `xcode-select -p` names: that of `DEVELOPER_DIR`, else
+/// the selected one, else Apple's default. A run that needs no compiler starts without them.
 pub fn find() -> Option<Tools> {
-    let named = std::env::var_os("DEVELOPER_DIR");
-    select(
-        named.as_deref(),
-        Path::new(SELECTED),
-        &DEFAULTS.map(Path::new),
-    )
+    let out = Command::new("/usr/bin/xcode-select")
+        .arg("-p")
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    named(&out.stdout)
 }
 
-fn select(named: Option<&OsStr>, link: &Path, defaults: &[&Path]) -> Option<Tools> {
-    if let Some(dir) = named.filter(|dir| !dir.is_empty()) {
-        return apple::at(Path::new(dir)).ok();
+/// The tools of the directory in `answer`, the output of `xcode-select -p`.
+fn named(answer: &[u8]) -> Option<Tools> {
+    let dir = Path::new(OsStr::from_bytes(answer.strip_suffix(b"\n")?));
+    if !dir.is_absolute() {
+        return None;
     }
-    if link.is_symlink() {
-        return apple::at(link).ok();
-    }
-    defaults.iter().find_map(|dir| apple::at(dir).ok())
+    apple::at(dir).ok()
 }
 
 impl Launch {
@@ -60,7 +59,7 @@ mod tests {
     use super::super::{Mode, Network, Role};
     use super::*;
     use std::fs;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     fn developer(dir: PathBuf) -> PathBuf {
@@ -75,26 +74,17 @@ mod tests {
     }
 
     #[test]
-    fn the_named_then_the_selected_then_a_default_directory_gives_the_tools() {
+    fn the_directory_that_xcode_select_names_gives_the_tools() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let [named, selected, default] =
-            ["named", "selected", "default"].map(|name| developer(root.join(name)));
-        let (missing, link) = (root.join("missing"), root.join("link"));
-        let defaults = [missing.as_path(), default.as_path()];
-        let found = |name: Option<&Path>| {
-            select(name.map(Path::as_os_str), &link, &defaults).map(|tools| tools.root)
-        };
-        assert_eq!(found(None), Some(default.clone()));
-        symlink(&selected, &link).unwrap();
-        assert_eq!(found(None), Some(selected));
-        assert_eq!(found(Some(Path::new(""))), found(None));
-        assert_eq!(found(Some(&named)), Some(named));
+        let dir = developer(root.join("developer tools"));
+        let found = |answer: String| named(answer.as_bytes()).map(|tools| tools.root);
+        assert_eq!(found(format!("{}\n", dir.display())), Some(dir));
         // A choice that is of no use is not replaced by another compiler.
-        assert_eq!(found(Some(&missing)), None);
-        fs::remove_file(&link).unwrap();
-        symlink(&missing, &link).unwrap();
-        assert_eq!(found(None), None);
+        let missing = root.join("missing");
+        assert_eq!(found(format!("{}\n", missing.display())), None);
+        assert_eq!(found("\n".into()), None);
+        assert_eq!(found("developer tools\n".into()), None);
     }
 
     #[test]
