@@ -1,5 +1,7 @@
 {
   "id": "check-done-without-results",
   "state": "done",
-  "value": {}
+  "value": {
+    "scope": []
+  }
 }

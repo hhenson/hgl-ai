@@ -2,6 +2,9 @@
   "id": "check-empty-reason",
   "state": "done",
   "value": {
+    "scope": [
+      "demo"
+    ],
     "repositories": [
       {
         "repo": "demo",

@@ -2,6 +2,9 @@
   "id": "check-held-ahead",
   "state": "done",
   "value": {
+    "scope": [
+      "demo"
+    ],
     "repositories": [
       {
         "repo": "demo",

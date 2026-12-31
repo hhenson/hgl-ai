@@ -2,6 +2,9 @@
   "id": "check-inherit",
   "state": "done",
   "value": {
+    "scope": [
+      "demo"
+    ],
     "repositories": [
       {
         "repo": "demo",

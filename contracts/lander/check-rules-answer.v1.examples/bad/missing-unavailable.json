@@ -2,6 +2,9 @@
   "id": "check-missing-unavailable",
   "state": "done",
   "value": {
+    "scope": [
+      "demo"
+    ],
     "repositories": [
       {
         "repo": "demo",

@@ -3,6 +3,7 @@
   "state": "refused",
   "reason": "No defaults",
   "value": {
+    "scope": [],
     "repositories": []
   }
 }

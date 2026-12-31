@@ -15,16 +15,21 @@
         "state": {"const": "done"},
         "value": {
           "type": "object",
-          "required": ["repositories"],
+          "required": ["scope", "repositories"],
           "properties": {
+            "scope": {
+              "description": "Affected repositories established by the active Lander before checking plans, including inherited settings. List each once. Send [] when none are affected. Refuse if unknown.",
+              "type": "array",
+              "items": {"$ref": "../common/envelope.v1.schema.json#/properties/about/properties/repo"}
+            },
             "repositories": {
-              "description": "Exactly one result per affected repository, including passes. Empty only if none are affected.",
+              "description": "Exactly one result for each name in scope and no others, including passes and unavailable checks. Rules checks this equality by name.",
               "type": "array",
               "items": {
                 "type": "object",
                 "required": ["repo", "existing", "introduced", "resolved", "unavailable"],
                 "properties": {
-                  "repo": {"$ref": "../common/envelope.v1.schema.json#/properties/about/properties/repo"},
+                  "repo": {"$ref": "#/oneOf/1/properties/value/properties/scope/items"},
                   "existing": {
                     "description": "Faults on both sides. Give a human reason per fault, naming the setting, any inherited value and the failed requirement.",
                     "type": "array",

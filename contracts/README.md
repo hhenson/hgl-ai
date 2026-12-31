@@ -495,17 +495,26 @@ work, write landing state or issue evidence.
   For `compile` check the group evidence requirements of #7606. A recipe
   without test producers can satisfy that proof.
 
-Return `check-rules-answer.v1`. Compare faults by repository, setting and
-failed requirement, independently for each mode. Report every reason, even
+Before checking plans, record the affected names in `value.scope` of
+`check-rules-answer.v1`. Determine scope from the snapshots and active
+defaults independently of the results. Keep a repository in scope even
+if its plan cannot be read. With no affected repositories send both
+`scope: []` and `repositories: []`.
+
+Compare faults by repository, setting and failed requirement for each
+mode independently. Report every reason, even
 when another check fails. A fault on both sides is existing, one added is
 introduced and one removed is resolved. Put an indeterminate comparison
 in unavailable. Refuse with a reason if the scope or common inputs cannot
 be established. A complete proposed pass has empty existing, introduced
 and unavailable lists.
 
-Rules checks the reply kind, sender, version, request id and coverage.
-Treat no answer, refusal, invalid or repeated repository rows and missing
-results as unavailable. Refuse introduced faults. Report existing faults
+Rules checks the reply kind, sender, version and request id. Require scope
+to include every repository known to be affected from the edit. Lander
+supplies the names only it can determine from inherited defaults.
+Require exactly the same names in scope and results, once each in any
+order. Treat no answer, refusal, invalid replies and any mismatch as
+unavailable. Refuse introduced faults. Report existing faults
 as warnings. Require an available comparison to enable or change an active
 mode, to remove an override that could enable one, or to add or extend
 the reach of a flow landing step that could conflict with compile proof.
@@ -513,7 +522,8 @@ An unrelated unavailable check cannot block recovery. Explicit `off`,
 `full`, `batch`, `review_wait` and `write_scoped` edits alone need no answer.
 For a mixed edit still check every possible activation.
 
-Deploy the contracts, hub rights and responder before enabling the
+Publish v1 after `doc.rules.v2` defines `compile_ahead` and `group_proof`
+(#7605). Deploy the contracts, hub rights and responder before enabling the
 validating writer (#7597). Disable that writer first on rollback.
 
 ## Flow at join and landing

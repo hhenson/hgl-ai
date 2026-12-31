@@ -2,6 +2,10 @@
   "id": "check-flow",
   "state": "done",
   "value": {
+    "scope": [
+      "demo",
+      "tools"
+    ],
     "repositories": [
       {
         "repo": "demo",
