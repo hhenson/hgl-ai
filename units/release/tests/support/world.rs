@@ -12,7 +12,7 @@ use std::{
 use async_trait::async_trait;
 use chrono::Duration;
 use hgl_ai_kit::{
-    Ctx, Hub, Message, Reply, Running, Service, Time, Unit,
+    Clock as _, Ctx, Hub, Message, Reply, Running, Service, Time, Unit,
     clock::ScriptedClock,
     hub::memory::{MemoryClient, MemoryHub},
     testing::hub_process::OwnedDir,
@@ -162,6 +162,10 @@ pub struct Out {
     pub loses: bool,
     /// The next look at a workflow takes so long.
     pub slow: Option<(ScriptedClock, Duration)>,
+    /// What comes before the next request to a workflow takes so long.
+    pub slow_ask: Option<(ScriptedClock, Duration)>,
+    /// The runs that GitHub has no more.
+    pub deleted: BTreeSet<u64>,
     /// The next start, or the next run of failed jobs, is taken and nothing comes of it.
     pub drops: bool,
 }
@@ -451,6 +455,15 @@ impl World {
 
     pub fn rehearsals<T>(&self, repo: &str, with: impl FnOnce(&mut Rehearsals) -> T) -> T {
         with(&mut self.lock().repos.get_mut(repo).unwrap().rehearsals)
+    }
+
+    /// Whether a request is sent before its limit, after what comes before it.
+    fn in_time(&self, repo: &str, until: Option<Time>) -> anyhow::Result<()> {
+        if let Some((clock, by)) = self.out(repo, |out| out.slow_ask.take()) {
+            clock.advance(by);
+            anyhow::ensure!(until.is_none_or(|until| clock.now() < until), "too late");
+        }
+        Ok(())
     }
 
     pub fn out<T>(&self, repo: &str, with: impl FnOnce(&mut Out) -> T) -> T {
@@ -754,8 +767,9 @@ impl Publisher for World {
         }
         self.of(repo, |r| {
             let mut all = r.out.runs.iter().enumerate();
-            let its = |(_, run): &(usize, &OnTag)| {
-                (run.workflow.as_str(), run.event) == (workflow, event)
+            let its = |(at, run): &(usize, &OnTag)| {
+                !r.out.deleted.contains(&(*at as u64 + 1))
+                    && (run.workflow.as_str(), run.event) == (workflow, event)
                     && (run.tag.as_str(), run.commit.as_str()) == (tag, commit)
             };
             all.rfind(its).map(|(at, run)| WorkflowRun {
@@ -769,7 +783,19 @@ impl Publisher for World {
             })
         })
     }
-    async fn start_on_tag(&self, repo: &str, workflow: &str, tag: &str) -> anyhow::Result<()> {
+    async fn has_run(&self, repo: &str, run: u64) -> anyhow::Result<bool> {
+        self.of(repo, |r| {
+            run as usize <= r.out.runs.len() && !r.out.deleted.contains(&run)
+        })
+    }
+    async fn start_on_tag(
+        &self,
+        repo: &str,
+        workflow: &str,
+        tag: &str,
+        until: Option<Time>,
+    ) -> anyhow::Result<()> {
+        self.in_time(repo, until)?;
         let commit = self.tag_at(repo, tag).await?.expect("the tag is there");
         self.out(repo, |out| {
             out.takes(format!("start {workflow}"))?;
@@ -779,7 +805,8 @@ impl Publisher for World {
             out.answers()
         })
     }
-    async fn rerun_failed(&self, repo: &str, run: u64) -> anyhow::Result<()> {
+    async fn rerun_failed(&self, repo: &str, run: u64, until: Option<Time>) -> anyhow::Result<()> {
+        self.in_time(repo, until)?;
         self.of(repo, |_| ())?;
         self.out(repo, |out| {
             out.takes(format!("rerun {run}"))?;

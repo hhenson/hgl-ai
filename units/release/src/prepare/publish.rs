@@ -177,6 +177,7 @@ impl Preparer {
                 run: f.run,
                 attempt: f.attempt,
                 again: f.run.is_some(),
+                replaced: f.replaced,
                 ..Awaited::default()
             };
         }
@@ -273,11 +274,22 @@ impl Preparer {
             let name = f.workflow.clone();
             let seen = publisher.run_of(repo, &name, event, tag, cut).await;
             let seen = seen.with_context(|| format!("the workflow {name} cannot be read"))?;
+            // A stale page has an earlier run, or an earlier attempt of this one.
+            let seen = seen.filter(|run| match f.replaced {
+                true => Some(run.id) > f.run,
+                false => (Some(run.id), run.attempt) >= (f.run, f.attempt),
+            });
+            // A list that lacks it is no word that it is gone.
+            let is_gone = match f.run.filter(|_| starts && f.again && seen.is_none()) {
+                Some(_) if f.replaced => true,
+                Some(id) => {
+                    let has = publisher.has_run(repo, id).await;
+                    !has.with_context(|| format!("the run {id} of {name} cannot be read"))?
+                }
+                None => false,
+            };
             // That can have taken long.
             let now = self.now();
-            let is_gone = f.again && seen.as_ref().is_none_or(|run| Some(run.id) < f.run);
-            // A stale page has an earlier run, or an earlier attempt of this one.
-            let seen = seen.filter(|run| (Some(run.id), run.attempt) >= (f.run, f.attempt));
             if std::mem::take(&mut f.passed) && seen.is_none() {
                 // It is waited for until it is shown once more.
                 f.since = utc_stamp(now);
@@ -291,7 +303,8 @@ impl Preparer {
                     (f.attempt, f.refused) = (run.attempt, None);
                     f.since = utc_stamp(now);
                 }
-                (f.url, f.again) = (Some(run.url.clone()), false);
+                f.url = Some(run.url.clone());
+                (f.again, f.replaced) = (false, false);
             }
             let since = parse_stamp(&f.since).unwrap_or(now);
             let asked = f.asked.as_deref().and_then(parse_stamp);
@@ -299,7 +312,7 @@ impl Preparer {
             let shown = asked.map(|asked| asked + figures.start_wait);
             let shown = shown.filter(|shown| *shown > now);
             let over = seen.and_then(|run| run.over);
-            let is_missing = f.run.is_none() || (starts && is_gone);
+            let is_missing = f.run.is_none() || is_gone;
             let limit = match is_missing && !starts {
                 true => figures.start_wait,
                 false => run_limit,
@@ -395,6 +408,7 @@ impl Preparer {
             let f = &mut own[i];
             // Before it is asked: the answer can be lost, and it comes all the same.
             f.asked = Some(utc_stamp(now));
+            f.replaced = f.replaced || (matches!(want, Want::Start) && f.run.is_some());
             if matches!(want, Want::Again(_)) && f.rerun_of != Some(f.attempt) {
                 (f.reruns, f.rerun_of) = (f.reruns + 1, Some(f.attempt));
                 f.since = utc_stamp(now);
@@ -402,13 +416,15 @@ impl Preparer {
             keep(&mut w.waits, step, &own);
             w.save(hub).await?;
             let name = &before.workflow;
+            // It holds up to the moment of sending, also past the write above.
+            let last = before.refused.as_ref().and_then(|r| parse_stamp(&r.until));
             let (asked, what) = match want {
                 Want::Start => {
-                    let started = publisher.start_on_tag(repo, name, tag).await;
+                    let started = publisher.start_on_tag(repo, name, tag, last).await;
                     (started, "is not started on the tag")
                 }
                 Want::Again(run) => {
-                    let again = publisher.rerun_failed(repo, run).await;
+                    let again = publisher.rerun_failed(repo, run, last).await;
                     (again, "failed, and its failed jobs are not run again")
                 }
             };
@@ -416,9 +432,14 @@ impl Preparer {
                 && !e.is::<Unanswered>()
             {
                 let now = self.now();
+                if let Some(why) = expired(&before, now) {
+                    own[i] = before;
+                    keep(&mut w.waits, step, &own);
+                    w.save(hub).await?;
+                    return Err(Late(why).into());
+                }
                 // The first refusal sets the limit, whatever is read well between two of them.
-                let until = before.refused.as_ref().and_then(|r| parse_stamp(&r.until));
-                let until = until.unwrap_or_else(|| whole_second_up(now + figures.retry_for));
+                let until = last.unwrap_or_else(|| whole_second_up(now + figures.retry_for));
                 let why = line(&format!("{e:#}"));
                 tracing::warn!(%repo, workflow = %name, %why, "tried again later");
                 let refused = Some(Refusal {

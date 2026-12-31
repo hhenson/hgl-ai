@@ -299,12 +299,22 @@ pub trait Publisher: Send + Sync {
         commit: &str,
     ) -> Result<Option<WorkflowRun>>;
 
-    /// Start the workflow with this name on the tag. [`Unanswered`]: it may have been started.
-    /// With any other error it was not.
-    async fn start_on_tag(&self, repo: &str, workflow: &str, tag: &str) -> Result<()>;
+    /// Whether GitHub has the run of this number, whatever its list shows.
+    async fn has_run(&self, repo: &str, run: u64) -> Result<bool>;
 
-    /// Run the failed jobs of a run again. Errors as for [`Self::start_on_tag`].
-    async fn rerun_failed(&self, repo: &str, run: u64) -> Result<()>;
+    /// Start the workflow with this name on the tag. [`Unanswered`]: it may have been started.
+    /// With any other error it was not. From `until` on nothing is sent, however long what comes
+    /// before it takes.
+    async fn start_on_tag(
+        &self,
+        repo: &str,
+        workflow: &str,
+        tag: &str,
+        until: Option<Time>,
+    ) -> Result<()>;
+
+    /// Run the failed jobs of a run again. `until` and errors as for [`Self::start_on_tag`].
+    async fn rerun_failed(&self, repo: &str, run: u64, until: Option<Time>) -> Result<()>;
 }
 
 /// In place of a source that this service does not have. Every read fails with the reason,

@@ -896,28 +896,34 @@ impl Session<'_> {
         if there.await?.is_some() {
             return Ok(Put::Was);
         }
-        self.dispatch(file, branch).await?;
+        self.dispatch(file, branch, None).await?;
         Ok(Put::Made)
     }
 
-    async fn dispatch(&self, file: &str, branch: &str) -> Result<()> {
+    async fn dispatch(&self, file: &str, branch: &str, until: Option<Time>) -> Result<()> {
         ref_parts(&format!("heads/{branch}"))?;
         let path = ["actions", "workflows", file, "dispatches"];
-        self.ask(&path, Some(&json!({ "ref": branch }))).await
+        let body = json!({ "ref": branch });
+        self.ask(&path, Some(&body), until).await
     }
 
     /// Run the failed jobs of a run again. It keeps its id and gets its next attempt.
-    async fn rerun_failed(&self, run: u64) -> Result<()> {
+    async fn rerun_failed(&self, run: u64, until: Option<Time>) -> Result<()> {
         let id = run.to_string();
         let path = ["actions", "runs", &id, "rerun-failed-jobs"];
-        self.ask(&path, None).await
+        self.ask(&path, None, until).await
     }
 
-    /// Ask for what GitHub shows only later. [`Unanswered`]: it may come all the same.
-    async fn ask(&self, path: &[&str], body: Option<&Value>) -> Result<()> {
+    /// Ask for what GitHub shows only later. [`Unanswered`]: it may come all the same. From `until`
+    /// on it is not sent.
+    async fn ask(&self, path: &[&str], body: Option<&Value>, until: Option<Time>) -> Result<()> {
         let url = self.url(path, &[])?;
         // Without a token nothing is sent.
         self.with_token(|_| ()).await?;
+        ensure!(
+            until.is_none_or(|until| self.client.now() < until),
+            "the limit is past, so GitHub is not asked"
+        );
         let reply = self.send(Method::POST, &url, body).await;
         let reply = reply.context(Unanswered)?;
         match reply.status {
@@ -1157,7 +1163,7 @@ impl Github for Client {
     async fn rehearse(&self, repo: &str, workflow: &str, branch: &str) -> Result<()> {
         let start = self.step(repo, Step::Start).await?;
         let file = start.file_of(workflow).await?;
-        start.dispatch(&file, branch).await
+        start.dispatch(&file, branch, None).await
     }
 
     async fn opened(&self, repo: &str, from: Time) -> Result<Vec<Opened>> {
@@ -1259,16 +1265,32 @@ impl Publisher for Client {
         Ok(None)
     }
 
-    async fn start_on_tag(&self, repo: &str, workflow: &str, tag: &str) -> Result<()> {
+    async fn has_run(&self, repo: &str, run: u64) -> Result<bool> {
+        let watch = self.step(repo, Step::Watch).await?;
+        let held = watch
+            .get(&["actions", "runs", &run.to_string()], &[])
+            .await?;
+        let Some(held) = held else { return Ok(false) };
+        ensure!(held["id"] == run, "GitHub answered with another run");
+        Ok(true)
+    }
+
+    async fn start_on_tag(
+        &self,
+        repo: &str,
+        workflow: &str,
+        tag: &str,
+        until: Option<Time>,
+    ) -> Result<()> {
         self.no_such_branch(repo, tag).await?;
         let start = self.step(repo, Step::Start).await?;
         let file = start.file_of(workflow).await?;
-        start.dispatch(&file, tag).await
+        start.dispatch(&file, tag, until).await
     }
 
-    async fn rerun_failed(&self, repo: &str, run: u64) -> Result<()> {
+    async fn rerun_failed(&self, repo: &str, run: u64, until: Option<Time>) -> Result<()> {
         let start = self.step(repo, Step::Start).await?;
-        start.rerun_failed(run).await
+        start.rerun_failed(run, until).await
     }
 }
 

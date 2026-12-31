@@ -746,7 +746,7 @@ async fn a_run_on_a_tag_is_not_one_of_a_branch_with_its_name() {
     // While there is such a branch no run counts, and none is started.
     w.set("refs/tags/1.0", &main);
     w.set("refs/heads/1.0", &main);
-    let start = async || w.client.start_on_tag(REPO, name, "1.0").await;
+    let start = async || w.client.start_on_tag(REPO, name, "1.0", None).await;
     for e in [error(look().await), error(start().await)] {
         assert!(e.to_string().contains("take the branch away"), "{e}");
         assert!(!is_wrong(&e) && !e.is::<Unanswered>(), "{e}");
@@ -770,17 +770,30 @@ async fn a_release_tags_starts_and_runs_again_with_the_token_of_each_step() {
     let e = error(w.client.put_tag(REPO, "1.0", &other).await);
     assert!(is_wrong(&e), "{e}");
 
-    w.client.start_on_tag(REPO, name, "1.0").await.unwrap();
+    // At its limit nothing is sent, and it is sure that nothing was.
+    let now = Some(w.clock.now());
+    let late = w.client.start_on_tag(REPO, name, "1.0", now).await;
+    let e = error(late);
+    assert!(e.to_string().contains("limit is past"), "{e}");
+    assert!(!e.is::<Unanswered>());
+    assert!(w.client.rerun_failed(REPO, 7, now).await.is_err());
+    assert!(w.hub.state().started.is_empty() && w.hub.state().rerun.is_empty());
+
+    let later = now.map(|now| now + Duration::minutes(1));
+    let start = w.client.start_on_tag(REPO, name, "1.0", later);
+    start.await.unwrap();
     let started = (FILE.to_owned(), "1.0".to_owned(), main.clone());
     assert_eq!(w.hub.state().started, [started]);
-    w.client.rerun_failed(REPO, 7).await.unwrap();
+    w.client.rerun_failed(REPO, 7, None).await.unwrap();
+    assert!(w.client.has_run(REPO, 7).await.unwrap());
+    assert!(!w.client.has_run(REPO, 6).await.unwrap());
     // Its answer can be lost, and the jobs run again all the same.
     w.hub.state().lose = Some(0);
-    let e = error(w.client.rerun_failed(REPO, 8).await);
+    let e = error(w.client.rerun_failed(REPO, 8, None).await);
     assert!(e.is::<Unanswered>(), "{e}");
     assert_eq!(w.hub.state().rerun, [7, 8]);
     w.hub.state().limits = Some("rerun-failed-jobs");
-    let e = error(w.client.rerun_failed(REPO, 9).await);
+    let e = error(w.client.rerun_failed(REPO, 9, None).await);
     assert!(!e.is::<Unanswered>(), "{e}");
 
     // A page that somebody made by hand counts with any title.

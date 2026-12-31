@@ -560,6 +560,13 @@ impl<S: Store> GitHub<S> {
                     json!({ "total_count": runs.len(), "workflow_runs": runs }),
                 )
             }
+            ("GET", ["actions", "runs", id]) => {
+                let id: u64 = id.parse().unwrap();
+                match self.state().rerun.contains(&id) {
+                    true => answer(200, json!({ "id": id })),
+                    false => none(),
+                }
+            }
             ("GET", ["actions", "workflows"]) => {
                 let all = self.state().workflows.clone().into_iter();
                 let row = |(name, file, state)| {

@@ -529,6 +529,23 @@ async fn a_slow_look_asks_nothing_past_the_limit_of_a_refusal() {
     assert_eq!(case.calls(), [case.tagged()]);
 }
 
+/// The look is over in time, and what comes before the request itself is not.
+#[tokio::test]
+async fn a_slow_request_is_not_sent_past_the_limit_of_a_refusal() {
+    let case = Case::new("none").await;
+    case.bench.settings(&settings("retry_for = \"3m\"", "none"));
+    case.look().await;
+    case.out(|out| {
+        (out.runs[0].ends, out.refuses) = (Some("failure"), Some("no more today"));
+    });
+    case.after(1).await;
+    let slow = (case.bench.clock.clone(), Duration::minutes(5));
+    case.out(|out| (out.refuses, out.slow_ask) = (None, Some(slow)));
+    let run = case.after(1).await;
+    assert!(why(&run).contains("no more today"), "{}", why(&run));
+    assert_eq!(case.calls(), [case.tagged()]);
+}
+
 /// GitHub refused to run the failed jobs again, and then does not show the run.
 #[tokio::test]
 async fn a_refused_run_that_is_gone_stops_at_the_limit_of_the_refusal() {
@@ -761,10 +778,35 @@ async fn again_takes_no_older_attempt_and_starts_anew_where_the_run_is_gone() {
     }
     assert_eq!(calls(), made);
 
-    out(&mut |out| out.runs[0].tag = "gone".into());
+    // The list lacks it, and GitHub has it.
+    out(&mut |out| out.runs[0].tag = "hidden".into());
+    assert_eq!(step(&after().await, "rehearsal")["state"], "open");
+    assert_eq!(calls(), made);
+
+    // It is gone, and the one in its place does not show yet.
+    out(&mut |out| {
+        out.runs[0].tag = FIRST.into();
+        out.deleted.insert(1);
+        out.drops = true;
+    });
+    after().await;
+    let mut made = [&made[..], std::slice::from_ref(&start)].concat();
+    assert_eq!(calls(), made);
+    // The old one comes back, and passed. It was given up.
+    out(&mut |out| {
+        out.deleted.clear();
+        (out.runs[0].attempt, out.runs[0].ends) = (2, Some("success"));
+    });
+    let run = after().await;
+    assert_eq!(step(&run, "rehearsal")["state"], "open");
+    assert!(!has(&run, "github-release"));
+    assert_eq!(calls(), made);
+
+    bench.clock.advance(Duration::minutes(10));
     out(&mut |out| out.ends = vec!["success"]);
     after().await;
-    assert_eq!(calls(), [&made[..], std::slice::from_ref(&start)].concat());
+    made.push(start);
+    assert_eq!(calls(), made);
     let run = after().await;
     assert_eq!(step(&run, "rehearsal")["state"], "done");
     assert_eq!(step(&run, "github-release")["state"], "done");
