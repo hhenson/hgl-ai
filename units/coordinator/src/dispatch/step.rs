@@ -32,9 +32,9 @@ pub(super) struct Stepped {
     /// every task row, especially during replay of a reopened task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review: Option<Box<routing::Order>>,
-    /// The order is in routing.read so that even an early answer counts.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    read: bool,
+    /// The new order is in routing.read so that even an early answer counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read: Option<Box<routing::Renewal>>,
     /// Its note and its decision are out.
     done: bool,
 }
@@ -89,7 +89,7 @@ impl Stepped {
             class,
             set_aside,
             review: review.map(Box::new),
-            read: false,
+            read: None,
             done: false,
         }
     }
@@ -135,9 +135,10 @@ fn read(req: &Message) -> Result<Ask, String> {
     // v3 has the ways of v2 as they were, and those of a standing role (place.rs).
     let contract = match req.env.v {
         3 => "override.coordinator.v3",
+        4 => "override.v2",
         _ => "override.coordinator.v2",
     };
-    if !(2..=3).contains(&req.env.v) || !crate::schema::accepts(contract, b) {
+    if !(2..=4).contains(&req.env.v) || !crate::schema::accepts(contract, b) {
         return Err(format!("not an {contract}"));
     }
     if b["way"] != "step" {
@@ -145,9 +146,17 @@ fn read(req: &Message) -> Result<Ask, String> {
     }
     let value = &b["value"];
     let step = value["step"].as_str().unwrap_or_default();
+    // v4 serves just the new step. The common contract checks the envelope
+    // fields and bounds. This step takes no seat, binding or writer exception.
+    if req.env.v == 4 && *value != json!({"step":"read"}) {
+        return Err("v4 serves only the designer's read".into());
+    }
+    if req.env.v != 4 && step == "read" {
+        return Err("the designer's read requires v4".into());
+    }
     let others = match step {
         "assign" => &["to", "carried", "wrote"][..],
-        "land" | "review" | "again" | "closed" => {
+        "land" | "review" | "read" | "closed" => {
             &["to", "over", "carried", "wrote", "account", "model"]
         }
         _ => return Err(format!("the step {step:?} is not served yet")),
@@ -169,7 +178,7 @@ fn read(req: &Message) -> Result<Ask, String> {
             let change = change.ok_or("a review names its pull request and its head")?;
             (None, Some(change), None)
         }
-        "again" => {
+        "read" => {
             let change = change.ok_or("a read names its pull request and its head")?;
             if b["reason"].as_str().is_none_or(|s| s.trim().is_empty()) {
                 return Err("a read needs a reason".into());
@@ -592,7 +601,7 @@ impl Handling<'_> {
         trigger: u64,
     ) -> Result<Revision> {
         let step = j.row.stepped.as_ref();
-        let open = step.is_some_and(|s| s.open() && (s.read || s.review.is_some()));
+        let open = step.is_some_and(|s| s.open() && (s.read.is_some() || s.review.is_some()));
         // A cut can have come between its refusal and the park.
         let refused = j.row.unassigned.as_ref();
         let owed = refused.is_some_and(|u| (u.review || u.turn) && !u.told);
@@ -709,13 +718,13 @@ impl Handling<'_> {
                 return refused("state shows another pull request or head".into());
             }
             let change = (*pr, head.as_str());
-            if let Err(why) =
-                Box::pin(self.reserve_read(hub, &mut j.row, rev, change, &asked)).await?
-            {
-                return refused(why);
-            }
+            let renewal =
+                match Box::pin(self.reserve_read(hub, &mut j.row, rev, change, &asked)).await? {
+                    Ok(renewal) => renewal,
+                    Err(why) => return refused(why),
+                };
             let mut step = Stepped::turn(asked, None, Vec::new(), None);
-            step.read = true;
+            step.read = Some(Box::new(renewal));
             return Box::pin(self.take_up(hub, j, rev, step)).await;
         }
         if let Some((pr, head)) = &ask.review {
@@ -741,7 +750,7 @@ impl Handling<'_> {
                 class: None,
                 set_aside: order.set_aside().to_vec(),
                 review: Some(Box::new(order)),
-                read: false,
+                read: None,
                 done: false,
             };
             return Box::pin(self.take_up(hub, j, rev, step)).await;
@@ -873,7 +882,7 @@ impl Handling<'_> {
             class,
             set_aside,
             review: None,
-            read: false,
+            read: None,
             done: false,
         };
         Box::pin(self.take_up(hub, j, rev, step)).await
@@ -1055,8 +1064,9 @@ impl Handling<'_> {
         let step = j.row.stepped.as_ref().filter(|s| !s.done);
         let turn = step.is_some_and(|s| s.asked.seat.is_some());
         let admission = j.row.pending.as_ref().and_then(Step::admission);
-        let outcome = if step.is_some_and(|s| s.read) {
-            Box::pin(self.send_read(hub, j, &mut rev)).await?
+        let outcome = if let Some(renewal) = step.and_then(|s| s.read.as_deref()) {
+            let push = renewal.push;
+            Box::pin(self.send_read(hub, j, &mut rev, push)).await?
         } else if let Some(order) = &order {
             Box::pin(self.ask_again(hub, j, order)).await?
         } else if let Some(pending) = &j.row.pending {
@@ -1074,8 +1084,16 @@ impl Handling<'_> {
             if outcome == Handled::Done {
                 step.done = true;
                 step.review = None;
-                step.read = false;
+                step.read = None;
             } else {
+                if let Some(renewal) = step.read.take() {
+                    j.row.routing.read = Some(renewal.previous);
+                    if let Handled::Refused(why) = &outcome {
+                        j.row
+                            .refused_binds
+                            .insert(step.asked.request.clone(), why.clone());
+                    }
+                }
                 // The controller's word gave no turn, so it can be given again.
                 j.row.one_more.take_back(&step.asked.request);
                 j.row.stepped = None;

@@ -8,7 +8,7 @@ ACCOUNT [--model MODEL] [--over]]` starts one task, or gives its worker one more
 its landing again (#3908), `review` asks its reviewer again (#3722, below),
 `read` asks the designer again (#7703, below), and
 `closed` ends a task whose merge has no record (#4308, below).
-Each sends `override.coordinator.v2` as the operator, the one identity whose
+These steps send `override.coordinator.v2` as the operator, the one identity whose
 step is taken. `--id` names the request: the same one twice is one step.
 `--wait` is how long the command waits for the answer
 (`override_request_seconds` of the host file, 300 by default).
@@ -128,7 +128,8 @@ when the branch returns to the same commit. Use the open PR and its full head
 after the coordinator has seen the push and the lander has seen the visit.
 The step requires a current Ready for a change that needs the read.
 
-The request uses `step: again`. The coordinator saves it, sends a new
+The request uses v4 of `req.coordinator.override` with `step: read` and the
+common `override.v2` bounds. The coordinator saves it, sends a new
 `note.assign` and records a `contract-read` decision that supersedes the old
 one. Its trigger is the last EVT place seen before the note. Retry with the
 same `--id` to finish an interrupted step. The designer must answer the new

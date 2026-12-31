@@ -60,12 +60,41 @@
       "pattern": "^[0-9a-f]{40}$",
       "description": "Added: the main the head was gated on, wherever the lander read it; absent only where main could not be read."
     },
+    "blocking_member": {
+      "type": "object",
+      "description": "Added (#7659). For a blocked CONFLICT with a landing group, the head merges with published main but fails at this first prefix. The member belongs to env.about.repo. Landed: evt.lander.landed with the same about.repo, about.pr and about.head proves that this head is on main. It does not prove that the original entry landed it: a later entry for the same head or an override can have done so. A reader treats each as landed. Left the queue: the original entry in doc.lander.queue.<repo>, matched by pr, head and request, is gone. A different head or request at the same PR means that too, even if the same head returned. A revision change alone keeps the entry. Left the group while its entry stays, as under a hold or while awaiting review: a later evt.lander.status in EVT order, matched by about.repo, about.pr, about.head and body.request, has item 9 (batch) in lines with status missing. This is a sign and no proof. A member that stays can have it too: while the group forms again, during a pause of the groups, or after a refused push. A new ask that comes too early waits or is refused again. Status holds does not prove membership: an individual landing has it too, with record land singly. Omit for conflicts with main and all other refusals. Older refusals can lack this field.",
+      "properties": {
+        "pr": {"type": "integer", "minimum": 1},
+        "head": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "request": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "The member's queue entry request, distinct from the refused ask's request."
+        }
+      },
+      "required": ["pr", "head", "request"]
+    },
     "request": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{1,160}$",
       "description": "Added (the ask's correlation): the id of the req.lander.land that was refused, so a refusal after a retry names its own ask."
     }
   },
+  "oneOf": [
+    {},
+    {
+      "required": ["blocking_member"],
+      "properties": {"failure": {"enum": ["review", "findings", "unresolved", "checks_failed", "build_failed", "build_not_run", "stacked"]}}
+    },
+    {
+      "required": ["blocking_member"],
+      "properties": {"kind": {"enum": ["WAIT", "BLOCKED", "BEHIND", "HOLD"]}}
+    },
+    {
+      "required": ["blocking_member"],
+      "properties": {"retry": {"const": true}}
+    }
+  ],
   "required": [
     "failure",
     "kind",

@@ -43,6 +43,7 @@ pub(super) use order::{Order, matches_draft, published};
 mod ask_again;
 mod commit;
 mod contract_read;
+pub(super) use contract_read::Renewal;
 mod dispute;
 pub(super) mod failed;
 pub(super) mod inputs;
@@ -131,7 +132,7 @@ pub(super) struct Routing {
     pub(super) land: Option<Box<landing::Land>>,
     // The designer's read of the change, with what came of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    read: Option<Box<contract_read::Read>>,
+    pub(super) read: Option<Box<contract_read::Read>>,
     // The review request whose turn ran out of allowance or failed, until one
     // is out.
     #[serde(default, skip_serializing_if = "Option::is_none")]

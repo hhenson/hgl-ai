@@ -843,8 +843,8 @@ impl Dispatch {
             )
             .ways(&[&step::WAYS[..], &crate::place::WAYS].concat())
             // The kit's own ways come at v1 too, as they did before the step. Those of a
-            // standing role are of v3.
-            .override_versions(&[1, 2, 3])
+            // standing role are of v3. The designer's read is a v4 step.
+            .override_versions(&[1, 2, 3, 4])
             .start(self)
             .await
     }

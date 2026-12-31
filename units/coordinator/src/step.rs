@@ -69,7 +69,7 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
     let names_change = review || *step == "read";
     let task = named(task).map_err(|e| usage(e.to_string()))?;
     let change = lands.then(|| format!("doc.state.task.{}", task.key()));
-    let mut value = json!({"step":if *step == "read" { "again" } else { step }});
+    let mut value = json!({"step":step});
     let mut body = json!({"way":"step","item":task});
     let (mut id, mut wait) = (None, None);
     let mut left = options;
@@ -155,12 +155,17 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
     }
     body["value"] = value;
     // A landing names its change once that is read.
-    if !lands && !crate::schema::accepts("override.coordinator.v2", &body) {
+    let (version, contract) = if *step == "read" {
+        (4, "override.v2")
+    } else {
+        (2, "override.coordinator.v2")
+    };
+    if !lands && !crate::schema::accepts(contract, &body) {
         return Err(usage(
             "--model needs --account, and each must be a name".into(),
         ));
     }
-    let request = Draft::new("req.coordinator.override", body).v(2);
+    let request = Draft::new("req.coordinator.override", body).v(version);
     Ok(Some(Asked {
         request: match id {
             Some(id) => request.id(id),

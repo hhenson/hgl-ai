@@ -883,6 +883,12 @@ async fn a_read_of_the_same_head_on_another_pull_request_does_not_count() {
     assert!(answering.findings().is_empty());
 }
 
+fn renew(id: &str) -> Message {
+    let mut request = super::ask_again::step(id, |b| b["value"]["step"] = json!("read"));
+    request.env.v = 4;
+    request
+}
+
 #[tokio::test]
 async fn an_operator_renews_the_read_after_a_second_push_of_the_same_head() {
     use super::ask_again::{step, take};
@@ -919,7 +925,10 @@ async fn an_operator_renews_the_read_after_a_second_push_of_the_same_head() {
     give(&ctx, &repeated).await;
     assert_eq!(requests(&p).len(), 1);
 
-    let request = step("ov-read", |b| b["value"]["step"] = json!("again"));
+    let gate = step("ov-gate", |b| b["value"]["step"] = json!("again"));
+    let why = refusal(take(&reads(), &ctx, &gate).await);
+    assert!(why.contains("not served"), "{why}");
+    let request = renew("ov-read");
     for (field, value) in [("head", json!(NEXT)), ("pr", json!(41))] {
         let mut stale = request.clone();
         stale.env.id = format!("stale-{field}");
@@ -964,6 +973,70 @@ async fn an_operator_renews_the_read_after_a_second_push_of_the_same_head() {
     assert_eq!(asked(&p).len(), 1);
     assert!(answering.findings().is_empty());
     keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_cut_renewal_checks_the_push_and_rules_before_sending_a_new_note() {
+    use super::ask_again::take;
+    use crate::step::{CutNote, refusal, set_aside};
+
+    for change in ["push", "rules", "published"] {
+        let (mut p, unit, ctx, ready) = contract(14).await;
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &ready).await;
+        let old = requests(&p).remove(0);
+        give(&ctx, &word(&old, 8, false)).await;
+        give(&ctx, &ended(&old, 9)).await;
+        upgrade(&p, 20);
+        let once = HostFile::new("cut-read");
+        once.set("step_tries = 1");
+        let published = change == "published";
+        let cut = Dispatch {
+            notes: Arc::new(CutNote(published)),
+            ..once.start(reads())
+        };
+        let request = renew("ov-read");
+        let why = refusal(take(&cut, &ctx, &request).await);
+        assert!(why.contains("no outcome after 1 tries"), "{why}");
+        if change == "push" {
+            let mut push = pr(0, "synchronized-with-files", HEAD, Some(12));
+            push.env.id = "another-push".into();
+            push.body["push"] = json!(73);
+            push.body["files"] = json!(["contracts/demo/a.json"]);
+            push.body["whole"] = json!(true);
+            inject(&p, &mut push);
+            give(&ctx, &push).await;
+        } else {
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                let designer = r["seat"].as_array_mut().unwrap().last_mut().unwrap();
+                designer["model"] = json!("gemini-4-neon");
+            })
+            .await;
+            give(&ctx, &changed(30)).await;
+        }
+        let outcome = take(&reads(), &ctx, &request).await;
+        if published {
+            assert!(set_aside(outcome).is_empty());
+        } else {
+            let why = refusal(outcome);
+            let expected = if change == "push" {
+                "visit has changed"
+            } else {
+                "rules changed"
+            };
+            assert!(why.contains(expected), "{change}: {why}");
+        }
+        let notes = requests(&p);
+        let said = decisions(&p, "forward");
+        assert_eq!(notes.len(), if published { 2 } else { 1 }, "{change}");
+        assert_eq!(said.len(), notes.len(), "{change}");
+        assert_eq!(
+            said.last().unwrap().body["note"]["id"],
+            notes.last().unwrap().env.id
+        );
+        assert!(answering.findings().is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
 }
 
 #[tokio::test]

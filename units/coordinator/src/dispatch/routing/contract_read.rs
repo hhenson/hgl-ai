@@ -53,7 +53,7 @@ fn subject(c: &Candidate) -> &'static str {
 
 /// The request in force and what came of it.
 #[derive(Serialize, Deserialize)]
-pub(super) struct Read {
+pub(in crate::dispatch) struct Read {
     order: Order,
     done: Option<Word>,
     objection: Option<Word>,
@@ -550,6 +550,14 @@ impl Routing {
     }
 }
 
+/// Keep the old read until the replacement is out. A refusal of an unpublished
+/// step restores it, so ordinary routing cannot send the refused order.
+#[derive(Serialize, Deserialize)]
+pub(in crate::dispatch) struct Renewal {
+    pub(in crate::dispatch) push: Option<u64>,
+    pub(in crate::dispatch) previous: Box<Read>,
+}
+
 impl Handling<'_> {
     /// Replace a completed read under the same pool revision as the operator's
     /// step. The request is on REQ. Its trigger is the EVT tail before the note,
@@ -561,7 +569,7 @@ impl Handling<'_> {
         rev: Revision,
         change: (u64, &str),
         by: &crate::events::AskedBy,
-    ) -> Result<Result<(), String>> {
+    ) -> Result<Result<Renewal, String>> {
         let Some(now) = row.review.visit() else {
             return Ok(Err(
                 "the task has no open pull request with a known head".into()
@@ -618,35 +626,36 @@ impl Handling<'_> {
             Some(old.order.id.clone()),
             Some(by.clone()),
         );
-        row.routing.read = Some(Box::new(Read::new(order)));
-        Ok(Ok(()))
+        let previous = row
+            .routing
+            .read
+            .replace(Box::new(Read::new(order)))
+            .context("missing read")?;
+        Ok(Ok(Renewal {
+            push: now.push,
+            previous,
+        }))
     }
 
-    /// A lost answer can leave the note or both writes out. Finish those even
-    /// if the head has moved, but never start a turn for a superseded visit.
-    pub(in crate::dispatch) async fn send_read(
+    /// Send a saved designer order, or finish its decision if the note is out.
+    /// The caller saves the sent flag with the rest of its own transition.
+    async fn publish_read(
         &self,
         hub: &dyn Hub,
         j: &mut Journal,
         rev: &mut Revision,
-    ) -> Result<Handled> {
-        let Some(order) = j.row.routing.untold_read().cloned() else {
-            return Ok(Handled::Done);
-        };
-        if !self.record_told(hub, &j.row.task, &order).await? {
-            let now = j.row.review.visit();
-            if !j.row.visits(&order)
-                || j.row.review.awaits_push()
-                || now.is_some_and(|v| v.after.newer(&order.cause()))
-            {
-                return Ok(Handled::Refused(
-                    "the pull request or its visit has changed".into(),
-                ));
+        order: &Order,
+        recover_only: bool,
+    ) -> Result<bool> {
+        if recover_only {
+            if !self.record_told(hub, &j.row.task, order).await? {
+                return Ok(false);
             }
+        } else {
             self.deliver(
                 hub,
                 j,
-                &order,
+                order,
                 rev,
                 (order.revision, &inputs::Step::Designer),
                 false,
@@ -660,6 +669,41 @@ impl Handling<'_> {
             .context("missing read")?
             .order
             .sent = true;
+        Ok(true)
+    }
+
+    /// A lost answer can leave the note or both writes out. Finish those even
+    /// if the head has moved, but never start a turn for a superseded visit.
+    pub(in crate::dispatch) async fn send_read(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        push: Option<u64>,
+    ) -> Result<Handled> {
+        let Some(order) = j.row.routing.untold_read().cloned() else {
+            return Ok(Handled::Done);
+        };
+        if self.publish_read(hub, j, rev, &order, true).await? {
+            return Ok(Handled::Done);
+        }
+        let now = j.row.review.visit();
+        if !j.row.visits(&order)
+            || j.row.review.awaits_push()
+            || now.is_some_and(|v| v.push != push || v.after.newer(&order.cause()))
+        {
+            return Ok(Handled::Refused(
+                "the pull request or its visit has changed".into(),
+            ));
+        }
+        match self.publish_read(hub, j, rev, &order, false).await {
+            Err(e) if e.is::<inputs::Changed>() => {
+                return Ok(Handled::Refused(
+                    "the designer's rules changed, ask again".into(),
+                ));
+            }
+            result => result?,
+        };
         Ok(Handled::Done)
     }
 
@@ -673,10 +717,7 @@ impl Handling<'_> {
         let Some(order) = j.row.routing.untold_read().cloned() else {
             return Ok(());
         };
-        if Box::pin(self.record_told(hub, &j.row.task, &order)).await?
-            && let Some(read) = &mut j.row.routing.read
-        {
-            read.order.sent = true;
+        if Box::pin(self.publish_read(hub, j, rev, &order, true)).await? {
             *rev = j.save(hub, Some(*rev)).await?;
         }
         Ok(())
@@ -740,10 +781,7 @@ impl Handling<'_> {
             read.again = again;
             j.row.routing.read = Some(Box::new(read));
             *rev = j.save(hub, Some(*rev)).await?;
-            Box::pin(self.deliver(hub, j, &order, rev, (at, &inputs::Step::Designer), false))
-                .await?;
-            let read = j.row.routing.read.as_mut().context("missing read")?;
-            read.order.sent = true;
+            Box::pin(self.publish_read(hub, j, rev, &order, false)).await?;
             *rev = j.save(hub, Some(*rev)).await?;
         }
         let newest = j.row.proofs.last_request();

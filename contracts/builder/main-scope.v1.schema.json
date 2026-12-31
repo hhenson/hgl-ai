@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. One recipe platform of an operator main run. Batch identifies the invocation. Platform and arch identify the recipe pair independently of placement.",
+  "type": "object",
+  "properties": {
+    "purpose": {
+      "const": "main"
+    },
+    "batch": {
+      "$ref": "../common/envelope.v1.schema.json#/properties/id"
+    },
+    "repo": {
+      "$ref": "req.builder.run.v2.schema.json#/properties/repo"
+    },
+    "head": {
+      "$ref": "req.builder.run.v2.schema.json#/properties/head"
+    },
+    "unit": {
+      "$ref": "req.builder.run.v2.schema.json#/properties/unit"
+    },
+    "platform": {
+      "$ref": "req.builder.run.v2.schema.json#/properties/platform"
+    },
+    "arch": {
+      "$ref": "req.builder.run.v2.schema.json#/properties/arch"
+    },
+    "issue": {
+      "enum": []
+    },
+    "pr": {
+      "enum": []
+    },
+    "task": {
+      "enum": []
+    },
+    "base": {
+      "enum": []
+    },
+    "base_sha": {
+      "enum": []
+    },
+    "compile_only": {
+      "enum": []
+    },
+    "notify": {
+      "enum": []
+    },
+    "notify_parts": {
+      "enum": []
+    },
+    "life": {
+      "enum": []
+    },
+    "for": {
+      "enum": []
+    },
+    "without": {
+      "enum": []
+    },
+    "compared": {
+      "enum": []
+    },
+    "ready_alternatives": {
+      "enum": []
+    }
+  },
+  "required": [
+    "purpose",
+    "batch",
+    "repo",
+    "head",
+    "unit",
+    "platform",
+    "arch"
+  ]
+}

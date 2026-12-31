@@ -915,7 +915,8 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
     );
     let sent = sent(&p, "req.coordinator.override");
     let read = sent.iter().find(|m| m.env.id == "ov-read").unwrap();
-    assert_eq!(read.body["value"]["step"], "again");
+    assert_eq!(read.env.v, 4);
+    assert_eq!(read.body["value"]["step"], "read");
     assert_eq!(read.body["item"]["pr"], 3);
     assert_eq!(read.body["item"]["head"], head);
 

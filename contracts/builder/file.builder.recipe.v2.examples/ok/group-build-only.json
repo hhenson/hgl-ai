@@ -1,0 +1,10 @@
+{
+  "repo": "demo",
+  "unit": "repository",
+  "step": [
+    {"name": "fmt", "run": "cargo fmt --check", "compile": "check"},
+    {"name": "generate", "run": "cargo build --locked", "compile": "build"},
+    {"name": "build", "run": "cargo build --release --locked", "compile": "build", "on": ["train"], "needs": ["step:generate"]},
+    {"name": "publish", "run": "cargo build --release", "compile": "build", "on": ["release"]}
+  ]
+}
