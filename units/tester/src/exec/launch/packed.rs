@@ -3,7 +3,10 @@
 use std::{
     collections::BTreeMap,
     io,
-    os::{fd::AsFd, unix::process::ExitStatusExt},
+    os::{
+        fd::AsFd,
+        unix::{ffi::OsStrExt, process::ExitStatusExt},
+    },
     path::{Path, PathBuf},
     process::{Command, ExitCode, ExitStatus, Stdio},
 };
@@ -198,6 +201,8 @@ impl Boundary {
     }
 
     fn walk_links(&self, mut before_open: impl FnMut(&Path)) -> io::Result<()> {
+        use rustix::fs::FileType;
+
         let mut dirs = vec![self.0.clone()];
         let mut ends = Ends::new();
         while let Some(dir) = dirs.pop() {
@@ -209,14 +214,25 @@ impl Boundary {
                 continue;
             };
             for entry in entries {
-                let entry = entry.map_err(|e| self.at(&dir, e))?;
-                let path = entry.path();
-                let kind = entry.file_type().map_err(|e| self.at(&path, e))?;
-                if kind.is_dir() {
-                    dirs.push(path);
-                } else if kind.is_symlink() {
-                    self.check_link(&path, &mut ends)
-                        .map_err(|e| self.at(&path, e))?;
+                let entry = entry.map_err(|e| self.at(&dir, e.into()))?;
+                let name = entry.file_name();
+                if name == c"." || name == c".." {
+                    continue;
+                }
+                let path = dir.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+                match entry.file_type() {
+                    FileType::Directory => dirs.push(path),
+                    FileType::Symlink => self
+                        .check_link(&path, &mut ends)
+                        .map_err(|e| self.at(&path, e))?,
+                    FileType::Unknown
+                        if self
+                            .still_dir(&path, &mut ends)
+                            .map_err(|e| self.at(&path, e))? =>
+                    {
+                        dirs.push(path);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -233,24 +249,23 @@ impl Boundary {
         io::Error::new(error.kind(), format!("{}: {error}", name.display()))
     }
 
-    fn open_dir(&self, dir: &Path, ends: &mut Ends) -> io::Result<Option<std::fs::ReadDir>> {
-        use io::ErrorKind::{NotADirectory, NotFound};
-        if dir == self.0 {
-            return std::fs::read_dir(dir).map(Some);
-        }
-        // A replacement link to a directory would itself open successfully.
-        if !self.still_dir(dir, ends)? {
-            return Ok(None);
-        }
-        match std::fs::read_dir(dir) {
-            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => {
-                // Another step may have changed the entry since the metadata read.
+    fn open_dir(&self, dir: &Path, ends: &mut Ends) -> io::Result<Option<rustix::fs::Dir>> {
+        use rustix::{
+            fs::{Dir, Mode, OFlags, open},
+            io::Errno,
+        };
+
+        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        match open(dir, flags, Mode::empty()) {
+            Ok(fd) => Ok(Some(Dir::new(fd)?)),
+            // A replaced child can give ELOOP or ENOTDIR for a link.
+            Err(e @ (Errno::NOENT | Errno::NOTDIR | Errno::LOOP)) if dir != self.0 => {
                 if self.still_dir(dir, ends)? {
-                    return Err(e);
+                    return Err(e.into());
                 }
                 Ok(None)
             }
-            other => other.map(Some),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -545,18 +560,25 @@ fn walk_rechecks_a_listed_directory_before_opening_it() {
 
 #[test]
 fn walk_requires_a_workspace_directory() {
+    use std::{fs, os::unix::fs::symlink};
+
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("pack");
-    std::fs::write(&root, []).unwrap();
+    fs::create_dir(&root).unwrap();
     let boundary = Boundary::new(&root).unwrap();
+    fs::remove_dir(&root).unwrap();
+    fs::write(&root, []).unwrap();
     let error = boundary.check_links().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
     assert!(error.to_string().starts_with(".: "));
-    std::fs::remove_file(root).unwrap();
+    fs::remove_file(&root).unwrap();
     assert_eq!(
         boundary.check_links().unwrap_err().kind(),
         io::ErrorKind::NotFound
     );
+    symlink(tmp.path(), &root).unwrap();
+    let error = boundary.check_links().unwrap_err();
+    assert!(error.to_string().starts_with(".: "));
 }
 
 #[test]
