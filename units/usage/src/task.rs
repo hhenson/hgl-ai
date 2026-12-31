@@ -557,7 +557,6 @@ async fn state(hub: &dyn Hub, task: &Task, event: &str) -> Result<()> {
             draught
         };
         let place = say(hub, task, &draught).await?;
-        passed = None;
         let now = hub.stream_state(COST).await?.created;
         if now != stream {
             // Which of the two gave the place is not known. It is still open: asked again.
@@ -565,27 +564,45 @@ async fn state(hub: &dyn Hub, task: &Task, event: &str) -> Result<()> {
             continue;
         }
         let figures = figures_id(&draught.body);
-        store::update_cas(hub, &name, |doc| {
-            let held = read_said(&name, doc);
+        // Write the place down. `stream` gave it.
+        loop {
+            passed = None;
+            let doc = hub.doc_get(&name).await?;
+            let held = read_said(&name, doc.as_ref());
             let mut next = held.clone();
             if next.open.get(event) == Some(&draught) {
                 next.open.remove(event);
             }
-            match &next.last {
-                Some(last) if last.stream == stream && last.place > place => {
-                    passed = Some((figures.clone(), last.place));
+            let mut now = stream;
+            let is_last = match &next.last {
+                Some(last) if last.stream == stream => {
+                    passed = (last.place > place).then(|| (figures.clone(), last.place));
+                    passed.is_none()
                 }
-                _ => {
-                    next.last = Some(Statement {
-                        place,
-                        stream,
-                        figures: figures.clone(),
-                    });
+                // One of the two streams is gone. Asked after the document is read: should
+                // another instance write down more since, this write finds it changed.
+                Some(_) => {
+                    now = hub.stream_state(COST).await?.created;
+                    now == stream
                 }
+                None => true,
+            };
+            if is_last {
+                next.last = Some(Statement {
+                    place,
+                    stream,
+                    figures: figures.clone(),
+                });
             }
-            Ok((next != held).then(|| json!(next)))
-        })
-        .await?;
+            if next == held
+                || store::put_rev(hub, &name, doc.as_ref(), json!(next))
+                    .await?
+                    .is_some()
+            {
+                stream = now;
+                break;
+            }
+        }
     }
 }
 

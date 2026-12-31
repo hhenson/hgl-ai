@@ -845,6 +845,37 @@ async fn a_stream_made_again_gets_the_figures() {
     assert_eq!(stated(&pair), [100, 300]);
 }
 
+/// An instance is held right before it writes down a place, or right after it read the
+/// document for that. The stream is made again, and another instance states there and writes
+/// that down. The first one leaves it so: a replay past the window states nothing again.
+#[tokio::test]
+async fn a_place_in_a_stream_that_is_gone_replaces_none_in_the_new() {
+    for call in ["get", "put"] {
+        let (pair, [first, second], ctx) = two_runs().await;
+        let publishes = pair.bus.gate(COST);
+        let one = handle(&ctx, &first);
+        publishes.reached().await;
+        let writes_down = pair.bus.gate(&format!("{call}:{SAID}"));
+        publishes.open();
+        writes_down.reached().await;
+        pair.bus.remake_stream(EVENTS);
+        handle(&ctx, &first).await.unwrap();
+        assert_eq!(stated(&pair), [100], "{call}");
+        let hub = pair.bus.connect("usage");
+        let written = hub.doc_get(SAID).await.unwrap().unwrap().value;
+        writes_down.open();
+        one.await.unwrap();
+        let left = hub.doc_get(SAID).await.unwrap().unwrap().value;
+        assert_eq!(left, written, "{call}");
+
+        pair.clock.advance(chrono::Duration::days(3));
+        handle(&ctx, &first).await.unwrap();
+        assert_eq!(stated(&pair), [100], "{call}");
+        handle(&ctx, &second).await.unwrap();
+        assert_eq!(stated(&pair), [100, 300], "{call}");
+    }
+}
+
 /// A new instance states, takes a replay and mends without a read of an event, whatever
 /// the hub keeps there.
 #[tokio::test]
