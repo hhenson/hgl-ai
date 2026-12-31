@@ -681,11 +681,17 @@ pub(super) fn issue(number: u64) -> Value {
     issue
 }
 
+/// It tells the writer to list the parts again, and is none itself.
+pub(super) const MARK: &str = "doc.state.picture.mark";
+
 /// The folds that have a saved picture. No part is without one, and none lacks a part.
 pub(super) async fn saved_folds(c: &Ctx) -> Vec<String> {
     let heads = "doc.state.picture.head.";
     let (mut folds, mut parts, mut named) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
     for key in c.hub.doc_keys("doc.state.picture.").await.unwrap() {
+        if key == MARK {
+            continue;
+        }
         let Some(fold) = key.strip_prefix(heads) else {
             parts.insert(key);
             continue;
@@ -699,6 +705,74 @@ pub(super) async fn saved_folds(c: &Ctx) -> Vec<String> {
     }
     assert_eq!(parts, named);
     folds
+}
+
+/// The lists that the hub was asked for since the last call.
+pub(super) fn lists(hub: &rejection::RejectOnce) -> Vec<String> {
+    let mut calls = hub.take_reads();
+    calls.retain(|call| call.starts_with("list:"));
+    calls
+}
+
+#[tokio::test]
+async fn the_parts_are_listed_before_the_first_save_and_not_again() {
+    let (bus, c) = context();
+    // Of a program from before.
+    let stray = "doc.state.picture.0";
+    c.hub.doc_create(stray, json!({"text":""})).await.unwrap();
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    let saving = Projector::saving_every(1);
+    let mut service = start_with(counted.clone(), saving).await.unwrap();
+    give(&bus, &mut service, issue(101), 0).await;
+    let first = lists(&counted);
+    let of_parts = first.iter().filter(|l| l.contains("picture")).count();
+    assert_eq!(of_parts, 1, "{first:?}");
+    assert!(c.hub.doc_get(stray).await.unwrap().is_none());
+    for n in 1..=2 {
+        let last = give(&bus, &mut service, issue(101 + n as u64), n).await;
+        assert_eq!(get(&c, HEAD).await["through"], last);
+    }
+    assert_eq!(lists(&counted), [""; 0]);
+    service.stop().await.unwrap();
+    assert_eq!(saved_folds(&c).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_save_that_fails_between_two_parts_leaves_the_right_ones_after_the_next() {
+    // With `written` the part is there, and only the answer was lost.
+    for (written, n) in [(false, 1), (true, 1), (true, 0)] {
+        let (_, c) = context();
+        let counted = rejection::RejectOnce::new(c.hub.clone());
+        let held = Ctx {
+            unit: "state".into(),
+            hub: counted.clone(),
+        };
+        let a = Projector::saving_as("a", 1);
+        apply(&a, &held, issue(101), 1).await;
+        lists(&counted);
+        // Much is written between two saves.
+        rejection::write_other(c.hub.as_ref()).await;
+        counted.fail_part(n, written);
+        apply(&a, &held, issue(102), 2).await;
+        assert!(counted.part_failed());
+        let told = a.checks(&held).await;
+        assert!(told.iter().any(|c| c.name == "saved picture"));
+        assert_eq!(get(&c, "picture.head.a").await["through"], 1);
+
+        apply(&a, &held, issue(103), 3).await;
+        let calls = counted.take_reads();
+        let of = |kind: &str| calls.iter().filter(|c| c.starts_with(kind)).count();
+        assert_eq!(of("list:"), 0, "{written}");
+        // What came between the lost write and the one before, and not since the last save.
+        let looked = if written { 100..150 } else { 0..1 };
+        assert!(looked.contains(&of("at:")), "{written}: {}", of("at:"));
+        assert_eq!(get(&c, "picture.head.a").await["through"], 3);
+        assert_eq!(saved_folds(&c).await, ["a"], "{written}");
+        // A start can use it.
+        apply(&Projector::saving_as("a", 1), &held, issue(104), 4).await;
+        let read: BTreeSet<_> = entries(&counted).into_iter().collect();
+        assert_eq!(read, [4].into(), "{written}");
+    }
 }
 
 #[tokio::test]

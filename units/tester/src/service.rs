@@ -546,11 +546,18 @@ mod standby;
 type Active = Arc<Mutex<HashMap<String, (Cancel, tokio::sync::watch::Receiver<bool>)>>>;
 enum Recovery {
     Nights,
+    OutputScan,
     BindingList(Arc<BTreeSet<String>>),
     Binding(Arc<BTreeSet<String>>, Option<Revision>),
     Run,
     Finish(Box<Result<Summary>>),
     Replacement(Value),
+}
+
+fn retry_delays() -> impl Iterator<Item = chrono::Duration> {
+    std::iter::successors(Some(chrono::Duration::seconds(1)), |delay| {
+        Some((*delay * 2).min(chrono::Duration::minutes(1)))
+    })
 }
 
 // Set the first deadline before spawning background work. A stop can
@@ -563,8 +570,8 @@ async fn retry_on_clock<T, F: Future<Output = Result<Option<T>>>>(
     stop: impl Future<Output = T>,
     mut attempt: impl FnMut() -> F,
 ) -> T {
-    let mut delay = chrono::Duration::seconds(1);
-    let mut next = start + delay;
+    let mut delays = retry_delays();
+    let mut next = start + delays.next().unwrap();
     tokio::pin!(stop);
     loop {
         tokio::select! {
@@ -577,8 +584,7 @@ async fn retry_on_clock<T, F: Future<Output = Result<Option<T>>>>(
             Ok(None) => {}
             Err(e) => tracing::warn!(%id,%e,"still recovering run"),
         }
-        delay = (delay * 2).min(chrono::Duration::minutes(1));
-        next = clock.now() + delay;
+        next = clock.now() + delays.next().unwrap();
     }
 }
 
@@ -745,6 +751,7 @@ pub struct Worker {
     intake: Arc<tokio::sync::Mutex<Intake>>,
     // The saved runs of all testers.
     history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
+    builds: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     // Serialize closure and watch cleanup. A blocking removal or startup
     // takeover can outlive its caller, so shutdown also waits on this lock.
     root_cleanup: Arc<tokio::sync::Mutex<()>>,
@@ -803,6 +810,7 @@ impl Worker {
             line: Arc::new(tokio::sync::watch::Sender::new(line::Line::with(limits))),
             intake: Default::default(),
             history: Default::default(),
+            builds: Default::default(),
             root_cleanup: Default::default(),
             cleanups: Default::default(),
             discovery: Default::default(),
@@ -826,7 +834,7 @@ impl Worker {
         self.check_identity(h.as_ref())?;
         let lane = self.lane.clone();
         let held = self.root_cleanup.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || {
+        let local = tokio::task::spawn_blocking(move || {
             let _held = held;
             #[cfg(unix)]
             {
@@ -842,7 +850,7 @@ impl Worker {
             lane.prepare_scratch();
             // What a kill left: the commands of those runs have ended.
             lane.clear_scratch(None);
-            Ok::<(), anyhow::Error>(())
+            Ok::<_, anyhow::Error>(lane::unmarked_runs(&lane.cfg.root))
         })
         .await??;
         // This tester has the root alone and no run has begun, so a lock file that nobody
@@ -850,17 +858,23 @@ impl Worker {
         if let Err(e) = self.lane.live.others() {
             tracing::warn!(%e, "could not remove the lock files of ended runs");
         }
-        let saved = self.history(h.as_ref()).await?;
-        let mut rows: Vec<_> = saved.values().map(|d| d.value.clone()).collect();
+        let local = local.unwrap_or_else(|e| {
+            tracing::warn!(%e,"local test output needs another scan");
+            self.retry(h.clone(), "local test output".into(), Recovery::OutputScan);
+            BTreeSet::new()
+        });
+        let saved = retry_unreachable(h.as_ref(), PREFIX, || self.history(h.as_ref())).await?;
+        let rows = saved.values().map(|d| &d.value);
+        let mut recovered = HashMap::new();
         let mut intake = Intake::starting();
         let known: BTreeSet<_> = rows
-            .iter()
+            .clone()
             .filter_map(|r| r["id"].as_str().map(str::to_owned))
             .collect();
         // Reserve promised replacements before recovery can create gate retries.
         let mut missing = Vec::new();
         let mut returns = Vec::new();
-        for r in &rows {
+        for r in rows.clone() {
             if let Ok(id) = field(r, "id") {
                 self.register(&mut intake, id, r);
             }
@@ -873,7 +887,7 @@ impl Worker {
             }
         }
         *self.intake.lock().await = intake;
-        for r in &mut rows {
+        for r in rows.clone() {
             if !self.owns(r) {
                 if self.former(r)
                     && let Ok(id) = field(r, "id")
@@ -892,6 +906,9 @@ impl Worker {
             }
             let Ok(id) = field(r, "id") else { continue };
             if r["status"] == "queued" || r["published"] == true {
+                if r["published"] == true && Self::disposable(r) && local.contains(id) {
+                    self.schedule_cleanup(&h, id);
+                }
                 continue;
             }
             if r["status"] == "running"
@@ -907,10 +924,17 @@ impl Worker {
             }
             // A saved result can add measurements that were absent at the crash.
             if r["status"] == "running" {
-                *r = get(h.as_ref(), id).await?.value;
+                let doc = retry_unreachable(h.as_ref(), id, || get(h.as_ref(), id)).await?;
+                recovered.insert(id, doc.value);
             }
         }
-        self.lane.learn(&rows);
+        self.lane.learn(rows.map(|r| {
+            r["id"]
+                .as_str()
+                .and_then(|id| recovered.get(id))
+                .unwrap_or(r)
+        }));
+        drop(saved);
         for (next, run) in missing {
             self.submit_replacement(h.clone(), &next, run).await;
         }
@@ -1009,10 +1033,11 @@ impl Worker {
                 || async {
                     match &work {
                         Recovery::Nights => worker.restore_nights(h.as_ref()).await,
+                        Recovery::OutputScan => worker.rescan_output(&h).await,
                         Recovery::BindingList(known) => worker.restore_prefix(&h, &id, known).await,
-                        Recovery::Binding(known, intent) => {
+                        Recovery::Binding(known, expected) => {
                             return worker
-                                .restore_binding(h.as_ref(), &id, known, *intent)
+                                .restore_binding(h.as_ref(), &id, known, *expected)
                                 .await;
                         }
                         Recovery::Finish(outcome) => worker.finish(h.as_ref(), &id, outcome).await,
@@ -1416,7 +1441,11 @@ impl Worker {
             () = cancelled(cancel) => bail!("ended"),
             permit = self.ending.get(id.into()).acquire_owned() => drop(permit?),
         }
-        let mut d = get(h.as_ref(), id).await?;
+        let mut d = tokio::select! {
+            biased;
+            () = cancelled(cancel) => bail!("ended"),
+            read = retry_unreachable(h.as_ref(), id, || get(h.as_ref(), id)) => read?,
+        };
         if d.value["status"] != "queued"
             || !d.value["night_pending"].is_null()
             || !self.current(&d.value)
@@ -1532,6 +1561,10 @@ impl Worker {
                     progress::stop_fetch(&fetch, updates).await;
                     return self.give_back(h.clone(), id, dir, cancel).await;
                 };
+                if prepared.is_err() {
+                    // A failed fetch may still have a blocking sibling using work.
+                    progress::stop_fetch(&fetch, updates).await;
+                }
                 let result = async {
                     let job = prepared?;
                     advance(h.as_ref(), id, self.claim(), |r| {
@@ -2002,21 +2035,71 @@ impl Worker {
         if let Err(e) = self.retire_return(id) {
             tracing::warn!(%id, %e, "could not retire queue return");
         }
-        if r["published"] == true {
-            return Ok(());
-        }
-        if r["taking"] == true {
+        if r["published"] != true && r["taking"] == true {
             ensure!(!self.lane.launcher.fenced(), "retaining claim, {RECOVERY}");
             if r["freed"] != true && task(&r).is_some() {
                 publish::mark(h, id, "freed").await?;
             }
         }
-        let prune = task(&r).is_none() && r["status"] == "pass" && r["taking"] == true;
-        announce(self, h, r).await?;
+        // A transfer clears taking, but a previous attempt here can
+        // still have output even if the final attempt never took a directory.
+        let prune = Self::disposable(&r);
+        let diagnostic = r["status"] != "pass";
+        if r["published"] != true {
+            announce(self, h, r).await?;
+        }
         if prune {
-            let _ = lane::age_out(&self.lane.cfg.root, id);
+            // A job can publish from inside its own active registration.
+            // Defer removal until its last local copy and live lock are gone.
+            let bus = self.serving.lock().unwrap().clone();
+            if let Some(bus) = bus
+                && self.active.lock().unwrap().contains_key(id)
+            {
+                self.schedule_cleanup(&bus, id);
+            } else {
+                self.retire_output(id, diagnostic).await?;
+            }
         }
         Ok(())
+    }
+
+    fn disposable(r: &Value) -> bool {
+        task(r).is_none()
+            && (r["status"] == "pass"
+                || (lane::shared(r) && matches!(r["status"].as_str(), Some("not-run" | "stopped"))))
+    }
+
+    async fn rescan_output(&self, h: &Bus) -> Result<()> {
+        let held = self.root_cleanup.clone().lock_owned().await;
+        let root = self.lane.cfg.root.clone();
+        let ids = tokio::task::spawn_blocking(move || {
+            let _held = held;
+            lane::unmarked_runs(&root)
+        })
+        .await??;
+        for id in ids {
+            self.schedule_cleanup(h, &id);
+        }
+        Ok(())
+    }
+
+    async fn retire_output(&self, id: &str, diagnostic: bool) -> Result<()> {
+        let held = self.root_cleanup.clone().lock_owned().await;
+        ensure!(!self.lane.launcher.fenced(), RECOVERY);
+        let root = self.lane.cfg.root.clone();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _held = held;
+            if lane::unmarked(&root, &id)? {
+                if diagnostic {
+                    lane::retire_copy(&root, &id)?;
+                } else {
+                    lane::age_out(&root, &id)?;
+                }
+            }
+            Ok(())
+        })
+        .await?
     }
     fn former(&self, r: &Value) -> bool {
         !self.owns(r)
@@ -2025,10 +2108,10 @@ impl Worker {
                 .is_some_and(|rows| rows.iter().any(|row| self.owns(row)))
     }
 
-    /// A run outside a task that another host took over and passed. Its result is sent,
+    /// A run outside a task that another host took over and settled. Its result is sent,
     /// so what an earlier attempt left here is no longer evidence.
     fn superseded(&self, r: &Value) -> bool {
-        self.former(r) && task(r).is_none() && r["published"] == true && r["status"] == "pass"
+        self.former(r) && Self::disposable(r) && r["published"] == true
     }
 
     /// Whether this host still runs such a run, or has output of it that cannot age out.
@@ -2036,7 +2119,8 @@ impl Worker {
         self.superseded(r)
             && field(r, "id").is_ok_and(|id| {
                 self.active.lock().unwrap().contains_key(id)
-                    || lane::unmarked(&self.lane.cfg.root, id)
+                    // A failed probe needs the same retry job as missing markers.
+                    || lane::unmarked(&self.lane.cfg.root, id).unwrap_or(true)
             })
     }
 
@@ -2076,12 +2160,12 @@ impl Worker {
         let attempt = || async {
             if let Some(row) = h.doc_get(&key(id)).await? {
                 ensure!(row.value["id"] == id, "run key mismatch");
-                self.clean_former(h, &row.value).await?;
+                self.clean_output(h, &row.value).await?;
             }
             Ok(Some(()))
         };
         if let Err(e) = attempt().await {
-            tracing::warn!(%id, %e, "former run needs cleanup");
+            tracing::warn!(%id, %e, "published or former run needs cleanup");
             let clock = h.clock();
             let start = clock.now();
             retry_on_clock(clock, start, id, std::future::pending(), attempt).await;
@@ -2090,7 +2174,7 @@ impl Worker {
 
     // A closed run stays closed even after another assignment of its task.
     // Only its own directory and index belong to the former attempt.
-    async fn clean_former(&self, h: &dyn Hub, r: &Value) -> Result<()> {
+    async fn clean_output(&self, h: &dyn Hub, r: &Value) -> Result<()> {
         if self.former(r)
             && let Some(t) = task(r)
             && (r["gone"] == true || r["closed"] == true || closing::is_closed(h, &t).await?)
@@ -2100,21 +2184,17 @@ impl Worker {
             let name = t.to_string();
             self.remove_local(t, vec![id.into()]).await?;
             self.intake.lock().await.forget(&name, id);
-        } else if self.left_behind(r) {
+        } else if self.superseded(r) {
             let id = field(r, "id")?.to_owned();
             self.stop_local(&id).await;
-            let held = self.root_cleanup.clone().lock_owned().await;
-            ensure!(!self.lane.launcher.fenced(), RECOVERY);
-            let root = self.lane.cfg.root.clone();
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let _held = held;
-                // The job can have ended before it made any output.
-                if lane::unmarked(&root, &id) {
-                    lane::age_out(&root, &id)?;
-                }
-                Ok(())
-            })
-            .await??;
+            self.retire_output(&id, r["status"] != "pass").await?;
+        } else if self.owns(r) && r["published"] == true && Self::disposable(r) {
+            let id = field(r, "id")?;
+            let active = self.active.lock().unwrap().get(id).cloned();
+            if let Some((_, mut done)) = active {
+                let _ = done.wait_for(|v| *v).await;
+            }
+            self.retire_output(id, r["status"] != "pass").await?;
         }
         Ok(())
     }
@@ -2201,14 +2281,35 @@ impl Worker {
                 // for a definitive read of the leader.
                 intake.reserved.insert(id.clone());
                 drop(intake);
-                leader = match read_leader().await {
+                // An unchanged read can race a delayed update. Fence that
+                // revision with its original value before freeing the id.
+                let expected = leader.revision;
+                let resolve = || async {
+                    let mut current = read_leader().await?;
+                    ensure!(current.revision >= expected, "stale replacement read");
+                    if matches!(e, HubError::Unreachable { .. }) && current.revision == expected {
+                        match h
+                            .doc_update(&current.name, current.value.clone(), expected)
+                            .await
+                        {
+                            Ok(rev) => current.revision = rev,
+                            Err(HubError::Conflict { .. }) => {
+                                current = read_leader().await?;
+                                ensure!(current.revision > expected, "stale replacement read");
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    Ok::<_, anyhow::Error>(current)
+                };
+                leader = match resolve().await {
                     Ok(current) => current,
                     Err(read) => {
                         tracing::warn!(%id, %e, %read, "replacement commit uncertain");
                         let clock = h.clock();
                         let start = clock.now();
                         retry_on_clock(clock, start, &id, std::future::pending(), || async {
-                            read_leader().await.map(Some)
+                            resolve().await.map(Some)
                         })
                         .await
                     }
@@ -2920,18 +3021,20 @@ mod tests {
             (rows.len(), rows[0]["message"].as_str().unwrap().to_owned())
         };
         let blocks: String = (0..5000).map(|n| format!("error: e{n}\n")).collect();
-        let closing = "[reasons 5001, shown 5000; output: LOG]";
-        let (rows, message) = fitted(200, &format!("why\n{blocks}{closing}"));
+        let closing = |n| {
+            format!(
+                "[reasons 5001, shown {n}; parser 1; block lines {}; output: LOG]",
+                vec!["1"; n].join(",")
+            )
+        };
+        let (rows, message) = fitted(200, &format!("why\n{blocks}{}", closing(5000)));
         let left = message.matches("error: ").count();
         assert!(rows == 200 && message.starts_with("why\nerror: e0\n"));
-        assert!(message.ends_with(&format!(
-            "\n[reasons 5001, shown at most {}; output: LOG]",
-            left + 1
-        )));
+        assert!(message.ends_with(&closing(left)));
         // The line that names the log goes after all other output, and before a test does.
-        let bare = format!("why\nerror: {}\n{closing}", "e".repeat(60));
-        let closed = "why\n[reasons 5001, shown at most 1; output: LOG]";
-        assert_eq!(fitted(10_300, &bare), (10_300, closed.to_owned()));
+        let bare = format!("why\nerror: {}\n{}", "e".repeat(60), closing(1));
+        let closed = "why\n[reasons 5001, shown 0; parser 1; block lines -; output: LOG]";
+        assert_eq!(fitted(8_000, &bare), (8_000, closed.to_owned()));
         assert_eq!(fitted(18_000, &bare), (18_000, "why".to_owned()));
 
         // Without more output to lose, the first tests stay.

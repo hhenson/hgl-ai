@@ -6,12 +6,15 @@ fn told_by(log: &str, limits: &Failed) -> String {
 
 fn told_of(log: &str, first: String, report: bool, limits: &Failed) -> String {
     let choice = choose(log.as_bytes(), 0..log.len() as u64, report, limits);
-    let shown = |wanted: &[Wanted]| {
-        let width = limits.failed_line_bytes as usize;
-        show(log.as_bytes(), wanted, None, width).unwrap().concat()
-    };
-    let (reasons, last) = (shown(&choice.reasons), shown(&choice.last));
-    choice.message(first, reasons, last, "LOG")
+    let wanted: Vec<_> = choice.wanted().cloned().collect();
+    let shown = show(
+        log.as_bytes(),
+        &wanted,
+        None,
+        limits.failed_line_bytes as usize,
+    )
+    .unwrap();
+    choice.message(first, &mut shown.into_iter(), "LOG")
 }
 
 fn told(log: &str) -> String {
@@ -143,7 +146,7 @@ fn a_case_among_passed_ones_and_warnings_is_named_with_its_difference() {
         told(&log),
         "thread 'suite' panicked at tests/suite.rs:9:5:\nFAILED   executable  demo::replay\n    \
          the traces differ\n    expected [1], got [2]\n[the last lines]\n---- suite stdout ----\n\
-         [reasons 2, shown 2; left out: passed lines 120, warnings 14; output: LOG]"
+         [reasons 2, shown 2; parser 0; block lines 1,3; left out: passed lines 120, warnings 14; output: LOG]"
     );
     // The parser's first line of that panic is a case that passed.
     let choice = choose(
@@ -155,7 +158,7 @@ fn a_case_among_passed_ones_and_warnings_is_named_with_its_difference() {
     let first = "passed   executable  demo::c0".to_owned();
     assert!(
         !choice
-            .message(first, vec![], vec![], "LOG")
+            .message(first, &mut std::iter::empty(), "LOG")
             .contains("::c0")
     );
 }
@@ -174,7 +177,7 @@ fn an_error_before_a_thousand_lines_of_warnings_is_shown() {
     let shown = self::told(&format!("one\ntwo\n{}killed\n", warnings(200)));
     assert_eq!(
         shown,
-        "one\ntwo\nkilled\n[no reason found; lines before these 0; left out: warnings 200; output: LOG]"
+        "one\ntwo\nkilled\n[no reason found; lines before these 0; parser 0; left out: warnings 200; output: LOG]"
     );
     assert!(self::told(&warnings(1)).starts_with("[no reason found; lines before these 6; "));
 }
@@ -202,7 +205,7 @@ fn every_block_gives_two_lines_before_one_gives_more() {
             ..Default::default()
         };
         let choice = choose(log.as_bytes(), 0..log.len() as u64, false, &limits);
-        assert_eq!(choice.blocks_shown, blocks);
+        assert_eq!(choice.reasons.len(), blocks);
         let told = told_by(&log, &limits);
         let end = told.lines().skip_while(|l| *l != "[the last lines]");
         assert_eq!(end.count().saturating_sub(2), last, "{told}");
@@ -485,7 +488,7 @@ fn only_a_long_comparison_is_kept_whole() {
         let pair = |w| matches!(w, &Wanted::Pair(_));
         wanted.iter().map(pair).collect()
     };
-    assert_eq!(kinds(&choice.reasons), [false, false, true]);
+    assert_eq!(kinds(&choice.reasons.concat()), [false, false, true]);
     assert_eq!(kinds(&choice.last), [false, false]);
 }
 
@@ -512,7 +515,7 @@ fn what_is_shown_twice_is_the_same_for_each() {
         range: end - 4..end,
         xml: false,
     };
-    let pair = choice.reasons[0].clone();
+    let pair = choice.reasons[0][0].clone();
     let wanted = [last.clone(), pair.clone(), last, pair];
     let shown = show(log.as_bytes(), &wanted, None, 300).unwrap();
     assert_eq!((&shown[0], &shown[1]), (&shown[2], &shown[3]));
@@ -567,25 +570,61 @@ fn the_command_shows_the_part_and_what_is_left() {
 }
 
 #[test]
+fn adjacent_comparisons_keep_their_own_lengths_after_masking() {
+    let log = "  left: token=hidden\n right: b\n  left: c\n right: d\n";
+    let message = told_of(log, "left: c".into(), false, &Failed::default());
+    assert!(message.starts_with("  left: [redacted]\n right: b\n  left: c\n right: d\n[reasons 2, shown 2; parser 0; block lines 2,2;"), "{message}");
+    let half = shorten(&message).unwrap();
+    assert!(half.starts_with(
+        "  left: [redacted]\n right: b\n[reasons 2, shown 1; parser 0; block lines 2;"
+    ));
+    assert!(
+        shorten(&half)
+            .unwrap()
+            .contains("shown 1; parser 0; block lines 1;")
+    );
+}
+
+#[test]
+fn a_report_keeps_its_blocks_separate_from_the_parser_line() {
+    let log = "<failure message=\"\nit is\">\nerror: so</failure>";
+    let report = |first: &str| told_of(log, first.into(), true, &Failed::default());
+    let plain = report("");
+    assert!(plain.starts_with("it is\nerror: so\n[reasons 2, shown 2; parser 0; block lines 1,1;"));
+    assert!(
+        shorten(&plain)
+            .unwrap()
+            .starts_with("it is\n[reasons 2, shown 1; parser 0; block lines 1;")
+    );
+    let message = report("why");
+    assert!(
+        message
+            .starts_with("why\nit is\nerror: so\n[reasons 2, shown 2; parser 1; block lines 1,1;")
+    );
+    let half = shorten(&message).unwrap();
+    assert!(half.starts_with("why\nit is\n[reasons 2, shown 1; parser 1; block lines 1;"));
+    let rest = shorten(&half).unwrap();
+    assert_eq!(
+        rest,
+        "why\n[reasons 2, shown 0; parser 1; block lines -; left out: passed lines 0, warnings 0; output: LOG]"
+    );
+    assert_eq!(shorten(&rest), None);
+}
+
+#[test]
 fn a_shortened_message_tells_what_it_still_shows() {
     let cases: String = (0..4)
         .map(|n| format!("error: e{n}\n --> a.rs:{n}:1\n"))
         .collect();
-    let mut message =
-        format!("why\n{cases}[the last lines]\nend\n[reasons 9, shown 4; output: LOG]");
-    let mut seen = Vec::new();
-    while let Some(next) = shorten(&message) {
-        message = next;
-        seen.push(message.clone());
-    }
-    assert_eq!(
-        seen[0],
-        "why\nerror: e0\n --> a.rs:0:1\nerror: e1\n --> a.rs:1:1\nerror: e2\n[reasons 9, shown at most 4; output: LOG]"
+    let message = told_of(
+        &format!("{cases}\nend"),
+        "why".into(),
+        false,
+        &Failed::default(),
     );
-    assert_eq!(
-        seen.last().unwrap(),
-        "why\n[reasons 9, shown at most 1; output: LOG]"
-    );
+    assert!(shorten(&message).unwrap().starts_with(
+        "why\nerror: e0\n --> a.rs:0:1\nerror: e1\n --> a.rs:1:1\nerror: e2\n[reasons 4, shown 3; parser 1; block lines 2,2,1;"
+    ));
     let message = "why\na\nb\nc\n[no reason found; lines before these 2; output: LOG]";
     let want = "why\nc\n[no reason found; lines before these 4; output: LOG]";
     assert_eq!(shorten(message).unwrap(), want);

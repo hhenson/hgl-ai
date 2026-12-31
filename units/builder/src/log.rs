@@ -692,7 +692,10 @@ mod tests {
             "rustup-install.log.bak",
             "fetch-git-compiler/fetch-cargo.log",
             "fetch-git-compiler/rustup-install.log",
+            "@fetch-tool_1-release-fast.log",
             "fetch-git-compiler/secret",
+            "@fetch-tool-.log",
+            "@fetch-tool!-plain.log",
         ] {
             std::fs::write(dir.path().join(name), name).unwrap();
         }
@@ -709,6 +712,7 @@ mod tests {
             "rustup-install.log",
             "fetch-git-compiler/fetch-cargo.log",
             "fetch-git-compiler/rustup-install.log",
+            "@fetch-tool_1-release-fast.log",
         ] {
             assert_eq!(
                 read(dir.path(), &s, Some(name), None).unwrap(),
@@ -723,8 +727,11 @@ mod tests {
             "rustup-install.log.bak",
             "../rustup-install.log",
             "../fetch-cargo.log",
+            "@fetch-tool-../secret.log",
             "x/fetch-cargo.log",
             "fetch-git-compiler/secret",
+            "@fetch-tool-.log",
+            "@fetch-tool!-plain.log",
             "fetch-git-compiler/../rustup-install.log",
         ] {
             assert!(read(dir.path(), &s, Some(name), None).is_err(), "{name}");
