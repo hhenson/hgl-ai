@@ -226,25 +226,31 @@ impl Choice {
 impl Choice {
     /// The build that an author asks for before the work is done, as the checkout would give
     /// it now (hgl-ai#7356).
-    pub fn trial(&self, trees: &Trees, tests: &[String]) -> Result<Value> {
+    pub fn trial(&self, trees: &Trees, repo: &str, tests: &[String]) -> Result<Value> {
         let checkout = &trees.checkout;
         self.trial_of(
             checkout_has_units(checkout)?,
             |unit| in_checkout(checkout, unit),
             |path| file_in_checkout(checkout, path),
             &Platform::local(),
-            tests,
+            (repo, tests),
         )
     }
 
     /// The same at `head`.
-    pub fn trial_at(&self, trees: &Trees, head: &str, tests: &[String]) -> Result<Value> {
+    pub fn trial_at(
+        &self,
+        trees: &Trees,
+        head: &str,
+        repo: &str,
+        tests: &[String],
+    ) -> Result<Value> {
         self.trial_of(
             !units_at(trees, head)?.is_empty(),
             |unit| in_commit(trees, head, unit),
             |path| file_in_commit(trees, head, path),
             &Platform::local(),
-            tests,
+            (repo, tests),
         )
     }
 
@@ -254,54 +260,64 @@ impl Choice {
         &self,
         units: bool,
         read: impl FnOnce(&str) -> Result<Option<String>>,
-        file: impl FnOnce(&str) -> Result<Option<String>>,
+        file: impl Fn(&str) -> Result<Option<String>>,
         local: &Platform,
-        tests: &[String],
+        (repo, tests): (&str, &[String]),
     ) -> Result<Value> {
         let mut body = self.build(units, read, local)?;
         // Those are for a Ready alone.
         body.as_object_mut().unwrap().remove("ready_alternatives");
-        let unit = body["unit"].as_str().unwrap_or_default().to_owned();
+        let unit = body["unit"].as_str().unwrap_or_default();
         let compiles = tests.is_empty();
-        let path = |name: &str| match unit.as_str() {
+        let name = if compiles {
+            "recipe.toml"
+        } else {
+            "tests.toml"
+        };
+        let mut path = match unit {
             REPOSITORY => name.to_owned(),
             unit => format!("units/{unit}/{name}"),
         };
-        if is_area(&unit) {
-            ensure!(
-                !compiles,
-                "name the tests of {unit} with --tests: the builder has the steps of its build"
-            );
-            return Ok(body);
-        }
-        if !compiles {
-            // A name that the tester does not know would end in no result.
-            let path = path("tests.toml");
-            let text = file(&path)?;
-            let text = text.with_context(|| format!("there is no {path} to name tests of"))?;
-            let known: Vec<_> = steps(&text, &path)?.into_iter().map(|s| s.name).collect();
-            if let Some(test) = tests.iter().find(|t| !known.contains(t)) {
-                bail!("{path} has no step {test}, only: {}", known.join(", "));
+        // The kit, the contracts and a new unit have a plan at the builder.
+        let mut text = if is_area(unit) { None } else { file(&path)? };
+        if text.is_none() && unit != REPOSITORY {
+            let plan = format!("units/builder/plans/{repo}/{unit}/{name}");
+            text = file(&plan)?;
+            if text.is_some() || is_area(unit) {
+                path = plan;
             }
-            return Ok(body);
         }
-        if body["platform"].is_null() {
+        let text = text.with_context(|| format!("there is no {path} with the steps to name"))?;
+        let all = steps(&text, &path)?;
+        let asked = |step: &&Step| compiles || tests.contains(&step.name);
+        // The builder places the rest of the repository by its recipe. Where the steps differ
+        // by platform or processor, they are named for one that has to be named with them.
+        let split = |of: fn(&Step) -> bool| all.iter().filter(asked).any(of);
+        if body["platform"].is_null() && (compiles || split(Step::is_limited)) {
             body["platform"] = json!(local.os);
         }
-        let path = path("recipe.toml");
-        let text = file(&path)?;
-        let text = text.with_context(|| {
-            format!("there is no {path} with the steps of the build: name tests with --tests")
-        })?;
-        let os = body["platform"].as_str().unwrap_or_default();
-        let arch = body["arch"].as_str();
-        let named: Vec<_> = steps(&text, &path)?
-            .into_iter()
-            .filter(|step| step.runs_on(os, arch))
-            .map(|step| step.name)
-            .collect();
-        ensure!(!named.is_empty(), "{path} has no step for {os}");
-        body["steps"] = json!(named);
+        if body["arch"].is_null() && split(|step| step.arch.is_some()) {
+            body["arch"] = json!(match body["platform"].as_str() {
+                Some(os) if os == local.os => local.arch(),
+                Some("macos") => "aarch64",
+                _ => "x86_64",
+            });
+        }
+        let (os, arch) = (body["platform"].as_str(), body["arch"].as_str());
+        let fit = all.iter().filter(|s| s.runs_on(os, arch));
+        let fit: Vec<_> = fit.map(|step| step.name.as_str()).collect();
+        let on = [os, arch].into_iter().flatten().collect::<Vec<_>>();
+        let on = match on.join("/") {
+            on if on.is_empty() => on,
+            on => format!(" for {on}"),
+        };
+        if let Some(test) = tests.iter().find(|t| !fit.contains(&t.as_str())) {
+            bail!("{path} has no step {test}{on}, only: {}", fit.join(", "));
+        }
+        ensure!(!fit.is_empty(), "{path} has no step{on}");
+        if compiles {
+            body["steps"] = json!(fit);
+        }
         Ok(body)
     }
 }
@@ -316,15 +332,21 @@ struct Step {
 }
 
 impl Step {
-    fn runs_on(&self, os: &str, arch: Option<&str>) -> bool {
-        let has = |list: &Option<Vec<String>>, one: &str| {
-            list.as_ref().is_none_or(|all| all.iter().any(|s| s == one))
+    fn is_limited(&self) -> bool {
+        self.platforms.is_some() || self.arch.is_some() || self.run.is_table()
+    }
+
+    /// Whether it runs on `os` and `arch`. One that is not known limits nothing.
+    fn runs_on(&self, os: Option<&str>, arch: Option<&str>) -> bool {
+        let has = |list: &Option<Vec<String>>, one: Option<&str>| {
+            list.as_ref()
+                .zip(one)
+                .is_none_or(|(all, one)| all.iter().any(|s| s == one))
         };
-        let command = match &self.run {
-            toml::Value::Table(by) => by.contains_key(os) || by.contains_key("default"),
-            _ => true,
-        };
-        command && has(&self.platforms, os) && arch.is_none_or(|arch| has(&self.arch, arch))
+        let command = self.run.as_table().zip(os);
+        command.is_none_or(|(by, os)| by.contains_key(os) || by.contains_key("default"))
+            && has(&self.platforms, os)
+            && has(&self.arch, arch)
     }
 }
 
@@ -560,6 +582,23 @@ impl Ask {
         Ok(Self::Units(local))
     }
 
+    /// The option for the unit in an ask for a build, and what a placeholder there means.
+    pub fn unit_option(&self) -> (String, &'static str) {
+        let unit = match self {
+            Self::Plain => return (String::new(), ""),
+            Self::Units(_) => {
+                return (
+                    " --unit UNIT".into(),
+                    "UNIT is the directory under `units/` that you changed, `kit` or `contracts` for a change of that directory, or `repository` for a change outside all three. ",
+                );
+            }
+            Self::Unit(unit, _) => unit,
+            Self::Area(area, _) => *area,
+            Self::Repository => REPOSITORY,
+        };
+        (format!(" --unit {unit}"), "")
+    }
+
     pub fn text(&self) -> String {
         let send = |args: &str| {
             format!("`hgl-ai note send --kind ready --headline \"TEXT\"{args} --body-file -`")
@@ -627,13 +666,20 @@ mod tests {
             [[step]]\nname = 'pack'\nrun.windows = 'a'\n\
             [[step]]\nname = 'compile'\nrun = {linux = 'a', macos = 'b'}\n";
         const TESTS: &str = "[[step]]\nname = 'unit'\nrun = 'a'\n";
+        const PLAN: &str = "[[step]]\nname = 'unit'\nrun = 'a'\nplatforms = ['linux']\n\
+            [[step]]\nname = 'unit-macos'\nrun = 'a'\nplatforms = ['macos']\n";
+        const SPLIT: &str = "[[step]]\nname = 'x'\nrun = 'a'\narch = ['x86_64']\n\
+            [[step]]\nname = 'a'\nrun = 'a'\narch = ['aarch64']\n\
+            [[step]]\nname = 'any'\nrun = 'a'\n";
         let read = |path: &str| {
             let text = match path {
-                "units/demo/recipe.toml" | "recipe.toml" => Some(RECIPE),
-                "units/demo/tests.toml" => Some(TESTS),
-                _ => None,
+                "units/demo/recipe.toml" | "units/builder/plans/demo/kit/recipe.toml" => RECIPE,
+                "units/demo/tests.toml" | "units/builder/plans/demo/new/tests.toml" => TESTS,
+                "units/builder/plans/demo/kit/tests.toml" => PLAN,
+                "recipe.toml" | "tests.toml" => SPLIT,
+                _ => return Ok(None),
             };
-            Ok(text.map(str::to_owned))
+            Ok(Some(text.to_owned()))
         };
         let trial = |unit: Option<&str>, os: Option<&str>, tests: &[&str]| {
             let choice = Choice::new(unit.map(Into::into), os.map(Into::into)).unwrap();
@@ -641,47 +687,56 @@ mod tests {
             let local = Platform::parse("linux-x86_64").unwrap();
             let unit = |_: &str| Ok(Some(BOTH.to_owned()));
             choice
-                .trial_of(true, unit, read, &local, &tests)
+                .trial_of(true, unit, read, &local, ("demo", &tests))
                 .map_err(|e| e.to_string())
         };
-        assert_eq!(
-            trial(Some("demo"), None, &[]).unwrap(),
-            json!({"unit":"demo","platform":"linux","arch":"x86_64","steps":["fmt","compile"]})
-        );
+        let linux = |unit: &str| json!({"unit":unit,"platform":"linux","arch":"x86_64"});
+        for unit in ["demo", "kit"] {
+            let mut body = linux(unit);
+            body["steps"] = json!(["fmt", "compile"]);
+            assert_eq!(trial(Some(unit), None, &[]).unwrap(), body);
+        }
         assert_eq!(
             trial(Some("demo"), Some("macos"), &[]).unwrap()["steps"],
             json!(["fmt", "mac", "arm", "compile"])
         );
+        for unit in ["demo", "kit", "new"] {
+            assert_eq!(trial(Some(unit), None, &["unit"]).unwrap(), linux(unit));
+        }
+        assert!(trial(Some("kit"), Some("macos"), &["unit-macos"]).is_ok());
+        // Steps for two processors never go in one request, and a pair is named with them.
+        let mut body = linux(REPOSITORY);
+        assert_eq!(trial(Some(REPOSITORY), None, &["x"]).unwrap(), body);
+        body["steps"] = json!(["x", "any"]);
+        assert_eq!(trial(Some(REPOSITORY), None, &[]).unwrap(), body);
         assert_eq!(
-            trial(Some("demo"), None, &["unit"]).unwrap(),
-            json!({"unit":"demo","platform":"linux","arch":"x86_64"})
+            trial(Some(REPOSITORY), Some("macos"), &[]).unwrap(),
+            json!({"unit":REPOSITORY,"platform":"macos","arch":"aarch64","steps":["a","any"]})
         );
-        // The builder places the rest of the repository. Without its processor here, a step
-        // that one processor alone runs is named too.
+        // Without such a step the builder places it.
         assert_eq!(
-            trial(Some("repository"), None, &[]).unwrap(),
-            json!({"unit":"repository","platform":"linux","steps":["fmt","arm","compile"]})
+            trial(Some(REPOSITORY), None, &["any"]).unwrap(),
+            json!({"unit":REPOSITORY})
         );
-        assert_eq!(
-            trial(Some("kit"), None, &["any"]).unwrap(),
-            json!({"unit":"kit","platform":"linux","arch":"x86_64"})
-        );
-        for (unit, tests, why) in [
+        for (unit, os, tests, why) in [
             (
                 Some("demo"),
+                None,
                 &["other"][..],
-                "has no step other, only: unit",
+                "no step other for linux/x86_64, only: unit",
             ),
-            (Some("other"), &[], "there is no units/other/recipe.toml"),
+            (Some("kit"), Some("macos"), &["unit"], "only: unit-macos"),
+            (Some(REPOSITORY), None, &["x", "a"], "no step a for linux"),
+            (Some("other"), None, &[], "no units/other/recipe.toml"),
             (
-                Some("other"),
+                Some("contracts"),
+                None,
                 &["unit"],
-                "there is no units/other/tests.toml",
+                "no units/builder/plans/demo/contracts/tests.toml",
             ),
-            (Some("kit"), &[], "name the tests of kit"),
-            (None, &[], "name the build unit"),
+            (None, None, &[], "name the build unit"),
         ] {
-            let got = trial(unit, None, tests).unwrap_err();
+            let got = trial(unit, os, tests).unwrap_err();
             assert!(got.contains(why), "{why}: {got}");
         }
         assert!(
