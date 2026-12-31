@@ -167,7 +167,8 @@ const taskRow = (row) =>
       row.detail ? h("small", { title: row.detail }, row.detail) : null),
     h("span", { title: clock(row.since) },
       row.late ? "▲ " : "", model.ago(row.since, now(), LEAST),
-      row.usual ? h("small", null, row.late ? `late, usually ${row.usual}` : `usually ${row.usual}`) : null));
+      row.usual ? h("small", null, row.late ? `late, usually ${row.usual}` : `usually ${row.usual}`) : null,
+      row.turns.length ? h("small", { title: clock(row.turns[0].since) }, `this turn ${row.turns[0].says}`) : null));
 
 const activeList = (rows, kind) =>
   rows.length
@@ -1032,6 +1033,7 @@ function taskView(key) {
   const row = model.task(state.docs, key, state.status, [], now());
   const { told, why } = model.taskTimeline(state.docs, key, state.timeline) ?? {};
   const fact = (name, ...value) => h("div", null, h("dt", null, name), h("dd", null, ...value));
+  const cut = told && model.limited(told);
   return [
     back(),
     row ? [
@@ -1040,6 +1042,8 @@ function taskView(key) {
         fact("Step", way(row), h("b", null, row.step), asksFor(row), row.detail ? h("small", null, row.detail) : null),
         row.since ? fact("Since", clock(row.since),
           row.usual ? h("small", { class: row.late ? "warn" : null }, row.late ? `▲ late, usually ${row.usual}` : `usually ${row.usual}`) : null) : null,
+        row.turns.length ? fact("Present turn", row.turns.map((t) => h("div", { title: clock(t.since) }, t.says, " ", h("small", null, t.who)))) : null,
+        cut ? fact("Turns ended at the time limit", h("span", { class: cut.bad ? "warn" : null }, cut.says), cut.more ? h("small", null, cut.more) : null) : null,
         row.workers.length ? fact("Who", workers(row)) : null,
         row.cost ? fact("Cost", row.cost.says, row.cost.money && row.cost.tokens ? h("small", null, row.cost.tokens) : null) : null,
         row.round ? fact("Rounds of review", String(row.round)) : null,

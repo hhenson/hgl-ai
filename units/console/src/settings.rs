@@ -50,6 +50,9 @@ pub struct Tuning {
     /// Minutes for which unit owner may still take a message of the chat, as after a stop. The
     /// page itself is told after `answer_seconds` that no reply has come.
     pub message_minutes: u32,
+    /// Minutes after which a turn is ended, as unit roles has it. No document states that
+    /// limit, so the page has it from here and only shows it.
+    pub turn_minutes: u32,
 }
 
 impl Default for Tuning {
@@ -65,6 +68,7 @@ impl Default for Tuning {
             weekday_days: 6,
             quiet_hours: 4,
             message_minutes: 60,
+            turn_minutes: 120,
         }
     }
 }
@@ -75,7 +79,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 10] = [
+const KEYS: [Key; 11] = [
     Key {
         name: "landed_hours",
         range: 1..=720,
@@ -125,6 +129,11 @@ const KEYS: [Key; 10] = [
         name: "message_minutes",
         range: 1..=600,
         slot: |t| &mut t.message_minutes,
+    },
+    Key {
+        name: "turn_minutes",
+        range: 1..=1440,
+        slot: |t| &mut t.turn_minutes,
     },
 ];
 

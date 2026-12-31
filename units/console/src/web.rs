@@ -15,7 +15,7 @@ use axum::{
 };
 use futures::Stream;
 use hgl_ai_kit::{Hub, HubError, redact::single_line};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
     answer, chat,
@@ -116,7 +116,18 @@ async fn timeline(State(app): State<Arc<App>>, Path(key): Path<String>) -> Respo
                 Ok(reviews) => (reviews, None),
                 Err(e) => (Vec::new(), Some(single_line(&e.to_string(), 300))),
             };
-            Json(json!({ "rows": rows, "reviews": reviews, "no_reviews": why })).into_response()
+            let (turns, no_turns) = match feed::turns(app.hub.as_ref(), &rows).await {
+                Ok(turns) => (turns, None),
+                Err(e) => (Value::Null, Some(single_line(&e.to_string(), 300))),
+            };
+            Json(json!({
+                "rows": rows,
+                "reviews": reviews,
+                "no_reviews": why,
+                "turns": turns,
+                "no_turns": no_turns,
+            }))
+            .into_response()
         }
         Ok(None) => fail(
             StatusCode::NOT_FOUND,

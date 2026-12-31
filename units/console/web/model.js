@@ -15,6 +15,7 @@ const LOAD = "doc.bridge.load.";
 const OPEN = "doc.coordinator.accounts";
 const CARDS = "doc.owner.acts";
 const SEAT = "doc.usage.seat.control.";
+const WORKER = "doc.state.seat.worker.";
 export const COUNTS = "doc.notifier.wakes";
 
 /** The documents under a prefix, each with the rest of its name. */
@@ -261,8 +262,38 @@ function usualFor(docs, t, unit) {
   return typeof matched?.usual_s === "number" && matched.usual_s >= 0 ? matched.usual_s : null;
 }
 
-/** `title` is the issue's, from the task's thread. `asked`: a question about it is open. */
-export function row(key, t, status, title = "", asked = false, locale = [], docs = null, now = null) {
+/** The turns that run now, by the key of their task, the longest first. A seat's name is its role and its task. */
+export function turning(docs) {
+  const of = new Map();
+  for (const [seat, { turn }] of under(docs, WORKER)) {
+    const [role, key] = [seat.slice(0, seat.indexOf(".")), seat.slice(seat.indexOf(".") + 1)];
+    if (time(turn?.started_at) === null) continue;
+    of.set(key, [...(of.get(key) ?? []), { role, since: turn.started_at }].sort((a, b) => time(a.since) - time(b.since)));
+  }
+  return of;
+}
+
+/** Each turn with how long it has run, and the limit at which it is ended. */
+const lasting = (turns, { turn_minutes: most }, now) => (now === null ? [] : turns).map(({ role, since: at }) => ({
+  who: ROLES[role.replace(/^review-.*/, "review")] ?? role,
+  since: at,
+  says: `${ago(at, now)}${most ? ` of at most ${length(most * 60_000)}` : ""}`,
+}));
+
+/** How many of a task's turns ended at the time limit, from the answer to its timeline. */
+export function limited({ turns, no_turns: why }) {
+  if (why || !turns) return why ? { says: "not known", bad: false, more: why } : null;
+  const { ended, limited: n, unread } = turns;
+  if (!ended && !unread) return null;
+  return {
+    says: `${n || "none"} of ${ended}`,
+    bad: n > 0,
+    more: unread ? `${unread} ${unread === 1 ? "record of a turn is" : "records of turns are"} no longer there` : "",
+  };
+}
+
+/** `title` is the issue's, from the task's thread. `asked`: a question about it is open. `busy`: `turning`. */
+export function row(key, t, status, title = "", asked = false, locale = [], docs = null, now = null, busy = new Map()) {
   const name = `${t.repo}#${t.issue}`;
   const { area, says } = sentence(title);
   const state = stateOf(t, asked);
@@ -298,6 +329,7 @@ export function row(key, t, status, title = "", asked = false, locale = [], docs
     usual: usualMs === null ? "" : length(usualMs),
     usualMs,
     late: Boolean(usualMs !== null && started !== null && now !== null && now - started > usualMs),
+    turns: stateName === "DONE" ? [] : lasting(busy.get(key) ?? [], status, now),
     workers: workers(t, locale),
     cost: figure(t.cost, locale),
     round: t.round || null,
@@ -316,11 +348,12 @@ export function tasks(docs, status, now, locale = []) {
   let unready = 0;
   const named = new Map();
   const asked = asking(docs);
+  const busy = turning(docs);
   for (const [key, t] of under(docs, TASK)) {
     const id = group(t, now, status.landed_hours, asked.has(key));
     if (id === "unready") unready += 1;
     if (!of[id]) continue;
-    named.set(t, row(key, t, status, titled(docs, key), asked.has(key), locale, docs, now));
+    named.set(t, row(key, t, status, titled(docs, key), asked.has(key), locale, docs, now, busy));
     of[id].push(t);
   }
   const [first, place] = [(t) => named.get(t).person, (t) => named.get(t).part ?? -1];
@@ -441,7 +474,7 @@ export function days(rows, now, locale = []) {
 
 export const task = (docs, key, status, locale = [], now = null) => {
   const t = docs[TASK + key];
-  return t ? row(key, t, status, titled(docs, key), asking(docs).has(key), locale, docs, now) : null;
+  return t ? row(key, t, status, titled(docs, key), asking(docs).has(key), locale, docs, now, turning(docs)) : null;
 };
 
 /** The place in the hub of the last event folded into a task: its timeline has it too. */

@@ -8,7 +8,10 @@ use hgl_ai_console::{
     feed::{self, Feed},
     settings::{Live, Settings},
 };
-use hgl_ai_kit::{Hub, hub::memory::MemoryHub};
+use hgl_ai_kit::{
+    Hub,
+    hub::{Draft, memory::MemoryHub},
+};
 use inputs::CONTRACTS;
 use serde_json::{Value, json};
 
@@ -494,6 +497,90 @@ async fn a_timeline_is_read_with_all_its_parts() {
         .unwrap();
     let read = feed::timeline(&console, key).await.unwrap().unwrap();
     assert_eq!(&read, rows);
+}
+
+/// The timeline's row of an event, which `bridge` publishes under `id`.
+async fn turn(bridge: &dyn Hub, id: &str, body: Value) -> Value {
+    let event = Draft::new("evt.bridge.turn", body).v(3).id(id.to_owned());
+    let place = bridge.publish(event).await.unwrap().place;
+    json!({ "kind": "evt.bridge.turn", "id": id, "place": place.seq })
+}
+
+#[tokio::test]
+async fn the_turns_that_ended_at_the_time_limit_are_counted_once_each() {
+    let hub = MemoryHub::scripted().0;
+    let bridge = hub.connect("bridge");
+    let console = hub.connect("console");
+    let of = |name: &str| {
+        let file = format!("bridge/evt.bridge.turn.v3.examples/ok/{name}.json");
+        example(&file)["body"].take()
+    };
+    let ended = |n: u32, ending: Value| {
+        let mut body = of("failed");
+        body["id"] = json!(format!("20261219T12000{n}Z-host-a-impl-demo-16-1-{n}"));
+        body["ending"] = ending;
+        body
+    };
+    let time = json!({ "kind": "limit", "limit": "time" });
+    let mut rows = vec![
+        turn(&bridge, "e-0", of("started")).await,
+        turn(&bridge, "e-1", ended(1, time.clone())).await,
+        // The same turn again, as after a replay.
+        turn(&bridge, "e-2", ended(1, time.clone())).await,
+        turn(&bridge, "e-3", ended(2, time)).await,
+        turn(
+            &bridge,
+            "e-4",
+            ended(3, json!({ "kind": "limit", "limit": "memory" })),
+        )
+        .await,
+        turn(
+            &bridge,
+            "e-5",
+            ended(4, json!({ "kind": "crashed", "exit": 1 })),
+        )
+        .await,
+        // It ran no model.
+        turn(&bridge, "e-6", of("no-model-round-end-alone")).await,
+        json!({ "kind": "evt.forge.issue", "id": "e-7", "place": 1 }),
+    ];
+    let read = feed::turns(&console, &rows).await.unwrap();
+    assert_eq!(read, json!({ "ended": 4, "limited": 2, "unread": 0 }));
+
+    // One that the hub no longer has, and one whose place has another event now.
+    rows.push(json!({ "kind": "evt.bridge.turn", "id": "e-8", "place": 900 }));
+    rows[1]["id"] = json!("e-9");
+    rows[2]["id"] = json!("e-9");
+    let read = feed::turns(&console, &rows).await.unwrap();
+    assert_eq!(read, json!({ "ended": 3, "limited": 1, "unread": 3 }));
+    let none = feed::turns(&console, &[]).await.unwrap();
+    assert_eq!(none, json!({ "ended": 0, "limited": 0, "unread": 0 }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn of_a_worker_the_page_is_given_the_present_turn_alone() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let mut worker = example("state/doc.state.seat.v2.examples/ok/v3-worker-bound.json");
+    let turn = json!({ "started_at": "20261223T160000Z" });
+    worker["turn"] = turn.clone();
+    let name = "doc.state.seat.worker.impl.demo.12";
+    let at = state.doc_create(name, worker.clone()).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let whole = page.reader().until(|u| u["all"] == true).await;
+        assert_eq!(whole["docs"], json!({ name: { "turn": turn } }));
+        assert_eq!(whole["status"]["turn_minutes"], 120);
+
+        worker.as_object_mut().unwrap().remove("turn");
+        state.doc_update(name, worker, at).await.unwrap();
+        let update = reader
+            .until(|u| u["docs"][name] == Value::Null && !u["docs"].is_null())
+            .await;
+        assert_eq!(update["docs"], json!({ name: null }));
+    })
+    .await;
 }
 
 #[tokio::test]

@@ -9,8 +9,9 @@ use std::{
 
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Check, Doc, Hub, HubError, Time,
+    Check, Doc, Hub, HubError, Place, Time,
     clock::{parse_stamp, utc_stamp},
+    hub::EVENTS,
     redact::{redact, single_line},
 };
 use hmac::{Hmac, Mac};
@@ -74,7 +75,7 @@ pub fn sources() -> impl Iterator<Item = Source> {
     SOURCES.into_iter().chain(alive)
 }
 
-const SOURCES: [Source; 18] = [
+const SOURCES: [Source; 19] = [
     all("doc.state.task.", "doc.state.task.v1", &[]),
     // The issue's title alone, of a task's whole text.
     all(
@@ -120,6 +121,8 @@ const SOURCES: [Source; 18] = [
         "doc.state.seat.v2",
         &["role", "state", "turn", "held", "activity"],
     ),
+    // Of a worker its present turn alone, which is there only while it runs.
+    all("doc.state.seat.worker.", "doc.state.seat.v2", &["turn"]),
     all("doc.state.host.", "doc.state.host.v1", &["host", "units"]),
     // How long each step of a task usually takes, by repository.
     all("doc.state.usual.", "doc.state.usual.v1", &["rows"]),
@@ -541,6 +544,7 @@ impl Feed {
                 "glide_ms": s.tuning.glide_ms,
                 "weekday_days": s.tuning.weekday_days,
                 "quiet_hours": s.tuning.quiet_hours,
+                "turn_minutes": s.tuning.turn_minutes,
             });
         }
         if let Some(firsts) = state.firsts.as_ref().filter(|_| state.firsts_at > from) {
@@ -736,6 +740,7 @@ pub async fn thread(hub: &dyn Hub, id: &str) -> Result<Option<(Value, Value)>, H
 /// Read when a page asks for one, and not followed.
 pub const TIMELINE: &str = "doc.state.timeline.v1";
 const THREAD: &str = "doc.state.thread.v2";
+const TURN: &str = "evt.bridge.turn";
 
 /// The rows of a task's timeline, all its parts, in the hub's order. `key` is the task's
 /// key as in `doc.state.task.<key>`. `None`: there is none.
@@ -752,6 +757,52 @@ pub async fn reviews(hub: &dyn Hub, key: &str) -> Result<Vec<Value>, HubError> {
     Ok((reviews.iter().flatten())
         .map(|r| pick(r, &shown))
         .collect())
+}
+
+/// How many events are asked of the hub at a time.
+const READS: usize = 16;
+
+/// How many turns of the task with the timeline `rows` ended, and how many of them at their
+/// time limit. Each is known by its ID, so an event that came twice counts once. A turn in
+/// which no model ran is none. `unread`: the events that the hub no longer has.
+pub async fn turns(hub: &dyn Hub, rows: &[Value]) -> Result<Value, HubError> {
+    let named: Vec<(u64, String)> = (rows.iter())
+        .filter(|r| r["kind"] == TURN)
+        .map(|r| {
+            let id = r["id"].as_str().unwrap_or_default().to_owned();
+            (r["place"].as_u64().unwrap_or_default(), id)
+        })
+        .collect();
+    let events = named.into_iter().map(|(seq, id)| async move {
+        let found = hub.read_at(&Place::new(EVENTS, seq)).await?;
+        // The stream can have been made again, with another event at that place.
+        Ok::<_, HubError>(found.filter(|m| {
+            m.env.id == id
+                && m.env.kind == TURN
+                && schema::accepts(&format!("{TURN}.v{}", m.env.v), &m.body)
+        }))
+    });
+    let mut events = futures::stream::iter(events).buffered(READS);
+    let (mut ended, mut limited, mut unread) = (BTreeSet::new(), BTreeSet::new(), 0);
+    while let Some(event) = events.next().await {
+        let Some(event) = event? else {
+            unread += 1;
+            continue;
+        };
+        let turn = &event.body;
+        let over = matches!(turn["phase"].as_str(), Some("ended" | "failed"));
+        let Some(id) = turn["id"].as_str().filter(|_| over) else {
+            continue;
+        };
+        if turn["family"].is_string() {
+            ended.insert(id.to_owned());
+        }
+        if turn["ending"]["kind"] == "limit" && turn["ending"]["limit"] == "time" {
+            ended.insert(id.to_owned());
+            limited.insert(id.to_owned());
+        }
+    }
+    Ok(json!({ "ended": ended.len(), "limited": limited.len(), "unread": unread }))
 }
 
 /// The list `field` of a document that can have several parts, over all of them.
