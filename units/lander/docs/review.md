@@ -31,8 +31,8 @@ holds, line 1 is `missing` and no gate is asked for. Each check asks all of this
   lander saw the receiver name another visit than before. The receiver names no push, so
   one that was told of before that place proves nothing. Of the first visit that the lander
   saw, the events alone decide. One that puts an older note on record does not count, and
-  line 1 names both places. For a completed read at the same head, the operator can
-  [ask the designer again](ways-out.md) with `coordinator override step REPO#N read`.
+  line 1 names both places. The coordinator does not ask again yet (#4305), so such a change
+  waits until it sees another visit, or until the operator's `merge`.
 - The designer is the only one that `doc.rules` names now.
 - That designer's topic of the task sent `evt.roles.done` with the PR, the head, the
   decision's ID as `about.step` and the note's ID as `about.ask`. A helper's completion
