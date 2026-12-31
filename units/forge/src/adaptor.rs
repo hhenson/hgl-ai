@@ -53,6 +53,7 @@ mod record;
 mod resend;
 mod risk;
 pub use risk::Figures;
+#[cfg(target_os = "linux")]
 pub(crate) use risk::watched;
 
 mod normalize;
