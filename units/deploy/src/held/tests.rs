@@ -1283,12 +1283,26 @@ fn the_last_roll_keeps_its_own_prior_version_whichever_request_ends_first() {
                 p.close_requests(&Map::new(), now);
                 assert!(p.asks.is_empty() && p.closed[0].id == "a");
                 // One that moved no host leaves the roll before it.
-                let last = if moved { two } else { one };
+                let (last, at) = if moved { (two, 7) } else { (one, 5) };
+                assert_eq!(p.roll_of("builder"), Some(&(version(1), at)));
                 for n in [2, 3, 4] {
                     let goes = p.rolling("builder", &version(1), &version(n));
                     let named = last.is_none_or(|last| last == n);
                     assert_eq!(goes, named, "{first} {one:?} {two:?} {moved} {n}");
                 }
+                // A landing between the two is given late, as by `unskip`.
+                let rows = json!([{"unit":"builder","platforms":[PLATFORM]}]);
+                let (body, about) = results::landed(&version(1), &version(2), rows);
+                let env = json!({"id":"late","kind":"evt.lander.landed","v":1,"time":BOOT,
+                    "sender":"lander","about":about});
+                let landing = Message {
+                    env: serde_json::from_value(env).unwrap(),
+                    body,
+                    place: hgl_ai_kit::Place::new("EVT", 6),
+                };
+                p.ingest(&landing, "hgl-ai");
+                let wanted = version(if moved { 1 } else { 2 });
+                assert_eq!(p.wanted["builder"], wanted, "{first} {moved}");
             }
         }
     }
@@ -1314,6 +1328,7 @@ fn a_roll_goes_back_to_the_last_request_that_still_waits() {
             p.close(id, "late", "now");
             let last = p.asks.values().max_by_key(|r| r.set_at).unwrap();
             assert_eq!(p.prior_of("builder"), last.prior.as_ref(), "{id}");
+            assert_eq!(p.roll_of("builder").map(|(_, at)| *at), last.set_at);
         }
         p.asks.get_mut("a").unwrap().adopted = true;
         p.close("a", "late", "now");

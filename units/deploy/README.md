@@ -299,7 +299,9 @@ An ordinary round never orders a version that landed before the installed one.
 `stalled` then says `installed is newer`, no way is named, and the host does not count as `behind`.
 Only a request takes a unit back: a rollback, a signed order or an override.
 What such a request rolled is still wanted on the unit's other hosts, until each one that reports has had it at the same time.
-Where the last request for that version named a prior version, only a host with that one goes back, also once the request has ended.
+While requests for that version wait, a host with a later version goes back if one of them that has had its turn names the host's version as the prior one, or names none.
+Once all of them have ended, only the last one counts in this way.
+One that ended without moving a host does not count: the one before it is then the last.
 Once every host has had it, a host with a later version keeps it, also one that reports again or is new, and going back takes another request.
 
 Which one landed first is told by the landings themselves: each names `main` before it and after it.
