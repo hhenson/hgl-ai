@@ -319,6 +319,36 @@ struct CorrectionNote {
     designer_excerpt: bool,
 }
 
+fn feedback_comment(c: &Candidate, seq: u64, title: &str) -> String {
+    format!(
+        "On PR #{}, look for the `{title}` comment with EVT {seq}.\n",
+        c.pr
+    )
+}
+
+async fn designer_item(hub: &dyn Hub, c: &Candidate, e: &Edits) -> Result<(Item, bool)> {
+    let source = hub.read_at(&Place::new(hub::EVENTS, e.seq)).await?;
+    let source = source.filter(|m| m.env.id == e.id);
+    let said = source.as_ref().and_then(|m| m.body["text"].as_str());
+    let mut head = format!(
+        "\nThe designer read the change and asks for these edits, at EVT {}. A new head \
+             gets a new read, and a Ready at this one does not:\n",
+        e.seq
+    );
+    if said.is_none() {
+        head += &feedback_comment(c, e.seq, "Designer contract read: **blocked**");
+
+        head += "EVT no longer has the text. This is how it began, and more can be missing:\n";
+    }
+    let part = format!("\n{}", quoted(said.unwrap_or(&e.summary), usize::MAX));
+    let item = Item {
+        seq: e.seq,
+        head,
+        parts: vec![part],
+    };
+    Ok((item, said.is_some()))
+}
+
 async fn text(
     hub: &dyn Hub,
     task: &Task,
@@ -338,6 +368,10 @@ async fn text(
     let mut items = Vec::new();
     let ordinary = max;
     let mut architect_whole = false;
+    let designer = match raised.edits {
+        Some(edits) => Some(designer_item(hub, c, edits).await?),
+        None => None,
+    };
     for o in raised.objections {
         // The saved receipt keeps one bounded line. Give the author the whole
         // text while EVT still holds the original.
@@ -381,16 +415,20 @@ async fn text(
             parts,
         };
         if signs {
-            let limit = if raised.edits.is_some() {
-                TEXT_LIMIT / 2
-            } else {
-                TEXT_LIMIT
-            };
             let required = encoded(&note) + item_bytes(&item);
+            let designer_bytes = designer.as_ref().map_or(0, |(item, _)| item_bytes(item));
+            let reserved = if required + designer_bytes <= TEXT_LIMIT {
+                designer_bytes
+            } else {
+                designer_bytes.min(TEXT_LIMIT / 2)
+            };
+            let limit = TEXT_LIMIT - reserved;
             architect_whole = source.is_some() && opening.is_some() && required <= limit;
             if source.is_none() {
                 item.head += "EVT no longer has the full text.\n";
+                item.head += &feedback_comment(c, o.seq, "Architect sign-off: **withheld**");
             } else if required > limit {
+                item.head += &feedback_comment(c, o.seq, "Architect sign-off: **withheld**");
                 item.head += &format!(
                     "Ask the operator for the full event ({}).\n",
                     contract_read::read_event(o.seq)
@@ -425,40 +463,24 @@ async fn text(
         });
     }
     let mut excerpt = false;
-    if let Some(e) = raised.edits {
-        let source = hub.read_at(&Place::new(hub::EVENTS, e.seq)).await?;
-        let source = source.filter(|m| m.env.id == e.id);
-        let said = source.as_ref().and_then(|m| m.body["text"].as_str());
-        let mut head = format!(
-            "\nThe designer read the change and asks for these edits, at EVT {}. A new head \
-             gets a new read, and a Ready at this one does not:\n",
-            e.seq
-        );
-        if said.is_none() {
-            head += "EVT no longer has the text. This is how it began, and more can be missing:\n";
-        }
-        let part = format!("\n{}", quoted(said.unwrap_or(&e.summary), usize::MAX));
-        let mut item = Item {
-            seq: e.seq,
-            head,
-            parts: vec![part.clone()],
-        };
+    if let Some((mut item, retained)) = designer {
         let others = items
             .iter()
             .map(item_bytes)
             .sum::<usize>()
             .min(ordinary / 4);
-        if said.is_some() && encoded(&note) + item_bytes(&item) > TEXT_LIMIT {
+        if retained && encoded(&note) + item_bytes(&item) > TEXT_LIMIT {
+            item.head += &feedback_comment(c, item.seq, "Designer contract read: **blocked**");
             item.head += &format!(
                 "Ask the operator for the full event ({}).\n",
-                contract_read::read_event(e.seq)
+                contract_read::read_event(item.seq)
             );
         }
         let required = encoded(&note) + item_bytes(&item);
         max = max.max(required + others).min(TEXT_LIMIT);
         let reserved = others.min(max.saturating_sub(required));
+        excerpt = !retained || required > TEXT_LIMIT;
         note = fit(note, &[item], max - reserved);
-        excerpt = said.is_none() || !note.ends_with(&part);
     }
     Ok(CorrectionNote {
         text: fit(note, &items, max),

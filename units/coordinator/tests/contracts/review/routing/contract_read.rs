@@ -626,6 +626,12 @@ async fn incomplete_edits_do_not_count_as_a_round() {
                 "EVT no longer has"
             };
             assert!(text.contains(sign), "{case}");
+            assert!(
+                text.contains(&format!(
+                    "`Designer contract read: **blocked**` comment with EVT {at}"
+                )),
+                "{case}"
+            );
             if case == "cut" {
                 assert!(
                     text.len() > 750_000,
@@ -1151,6 +1157,37 @@ fn read_paths(units: bool) -> Dispatch {
         landing: serde_json::from_value(file).unwrap(),
         ..played(false)
     }
+}
+
+#[tokio::test]
+async fn combined_feedback_uses_the_space_needed_by_both_texts() {
+    let files = json!(["context/core.md", "context/roles/designer.md"]);
+    let (mut p, unit, ctx, ready) = change(14, files).await;
+    let answering = p.answer_requests(&unit).await;
+    let d = read_paths(false);
+    assert_eq!(d.handle(&ctx, &ready).await, Handled::Done);
+    let note = requests(&p).remove(0);
+    upgrade(&p, 20);
+    let mut architect = event("roles/evt.roles.blocked.v1.examples/ok/blocked", 0);
+    architect.env.id = "architect-edits".into();
+    architect.env.role = Some("architect".into());
+    architect.env.seat = Some("arch".into());
+    architect.env.about = all(&p, "note.signoff").remove(0).env.about;
+    architect.body["text"] = json!(format!("{}Last architect edit.", "x".repeat(550 * 1024)));
+    inject(&p, &mut architect);
+    assert_eq!(d.handle(&ctx, &architect).await, Handled::Done);
+    let edits = says(&p, &note, "designer-edits", "Last designer edit.");
+    assert_eq!(d.handle(&ctx, &edits).await, Handled::Done);
+    assert_eq!(
+        d.handle(&ctx, &ended(&note, edits.place.seq + 1)).await,
+        Handled::Done
+    );
+    let back = all(&p, "note.sendback").pop().unwrap();
+    let text = back.body["text"].as_str().unwrap();
+    assert!(text.contains("Last architect edit."));
+    assert!(text.contains("Last designer edit."));
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
 }
 
 #[tokio::test]

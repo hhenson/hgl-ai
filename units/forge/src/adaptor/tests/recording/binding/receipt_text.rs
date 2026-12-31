@@ -386,6 +386,34 @@ async fn designer_reads_are_masked_and_posted_once_with_the_head_and_place() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn architect_objections_are_saved_in_numbered_comments() {
+    let rig = Rig::new().await;
+    let mut m = designer_read(
+        receipts::BLOCKED,
+        "arch-edits",
+        5,
+        &format!("{}last edit: closes #7.", "é".repeat(17_000)),
+    );
+    m.env.role = Some("architect".into());
+    m.env.about.as_mut().unwrap().step = None;
+    for _ in 0..2 {
+        assert_eq!(rig.hear(&m).await, Handled::Done);
+    }
+    let comments = rig.comments();
+    assert_eq!(comments.len(), 3);
+    let mut said = String::new();
+    for number in 1..=3 {
+        let heading =
+            format!("Architect sign-off: **withheld** for head {HEAD} at EVT 5, part {number}.");
+        let comment = comments.iter().find(|c| c.starts_with(&heading)).unwrap();
+        let (_, block) = comment.split_once("\n\n```text\n").unwrap();
+        said.push_str(block.split_once("\n```").unwrap().0);
+        assert!(!receipts::outside_block(comment).contains("closes #7"));
+    }
+    assert_eq!(m.body["text"], said);
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_a_bridges_designer_contract_read_for_a_ready_repository_is_posted() {
     let rig = Rig::new().await;
     for kind in [receipts::BLOCKED, receipts::DONE] {
@@ -488,4 +516,47 @@ async fn a_later_receipt_does_not_skip_a_designer_read_on_restart() {
     assert_eq!(comments.len(), 2);
     assert!(comments[1].contains(&format!("at EVT {}.", read.seq)));
     assert!(comments[1].ends_with(&marker("missed-read")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn replay_of_a_cut_contract_scan_renews_the_page_once_before_advancing() {
+    const CURSOR: &str = "doc.forge.contract-read-done";
+    const PAGE: &str = "doc.forge.owed.v2.receipt";
+    let (bus, _) = MemoryHub::scripted();
+    bus.rights(&json!({"unit":"bridge","identity":"bridge","per_host":true}));
+    bus.grant("bridge", "evt.roles.>");
+    let bridge = bus.connect("bridge.host-a");
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let mut read = designer_read(receipts::DONE, "read", 0, "Earlier approval.");
+    for n in 0..64 {
+        read.env.id = format!("read-{n}");
+        bridge.publish(read_draft(read.clone())).await.unwrap();
+    }
+
+    // Stop after saving all the comments, just before committing the position.
+    bus.cut(CURSOR, 0);
+    assert!(receipts::load(&start(&bus, &state)).await.is_err());
+    let hub = bus.connect(ROLE);
+    assert!(hub.doc_get(CURSOR).await.unwrap().is_none());
+    let old = hub.doc_get(PAGE).await.unwrap().unwrap();
+    let tokens = old.value["entries"].as_object().unwrap();
+    assert_eq!(tokens.len(), 64);
+    let before = bus.writes().len();
+
+    receipts::load(&start(&bus, &state)).await.unwrap();
+    let saved = hub.doc_get(PAGE).await.unwrap().unwrap();
+    let cursor = hub.doc_get(CURSOR).await.unwrap().unwrap();
+    assert!(saved.revision < cursor.revision);
+    for (key, token) in tokens {
+        let renewed = &saved.value["entries"][key.as_str()];
+        assert!(renewed.is_string() && renewed != token, "{key}");
+    }
+    let bytes: usize = bus
+        .writes()
+        .iter()
+        .skip(before)
+        .filter(|write| write.name.starts_with("doc.forge.owed."))
+        .map(|write| serde_json::to_vec(&write.value).unwrap().len())
+        .sum();
+    assert_eq!(bytes, serde_json::to_vec(&saved.value).unwrap().len());
 }

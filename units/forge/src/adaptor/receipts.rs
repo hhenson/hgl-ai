@@ -1,4 +1,4 @@
-//! Review receipts and designer contract reads as pull request comments. The
+//! Review receipts, designer reads and architect objections as pull request comments. The
 //! comment is saved first, masked, so a forge that is away holds back no other event,
 //! and one worker writes. What the author wrote stands in a code block: there it
 //! mentions nobody, refers to no issue and is no markup.
@@ -7,7 +7,7 @@ use super::{
     due::{Due, Job, Trouble},
     figures::Source,
     landings,
-    missed::{Missed, Which, create},
+    missed::{Missed, Scan, Which, create},
     ready,
 };
 use crate::{MAX_JSON, fact::digest};
@@ -136,11 +136,50 @@ fn contract_read(msg: &Message, outcome: &str) -> Option<Comment> {
     })
 }
 
-fn comment(msg: &Message) -> Result<Option<Comment>, Handled> {
+fn architect_objection(msg: &Message) -> Option<Vec<Comment>> {
+    if msg.env.kind != BLOCKED
+        || msg.env.role.as_deref() != Some("architect")
+        || !msg.env.sender.strip_prefix("bridge.").is_some_and(is_host)
+        || msg.body.get("commit_refused").is_some()
+    {
+        return None;
+    }
+    let about = msg.env.about.as_ref()?;
+    let head = about.head.as_deref().filter(|head| is_head(head))?;
+    let pr = about.pr.filter(|pr| *pr > 0)?;
+    let repo = about.repo.as_ref()?;
+    let said = redact(&plain(msg.body["text"].as_str()?));
+    let mut rest = said.as_str();
+    let mut comments = Vec::new();
+    let seq = msg.place.seq;
+    while !rest.is_empty() {
+        // Even two fences as long as the part fit with it in a forge comment.
+        let mut end = rest.len().min(16_000);
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let part = &rest[..end];
+        let fence = fence(part);
+        let number = comments.len() + 1;
+        comments.push(Comment {
+            event: digest(&format!("{} architect objection {number}", msg.env.id)),
+            repo: repo.clone(),
+            pr,
+            text: format!(
+                "Architect sign-off: **withheld** for head {head} at EVT {seq}, part {number}.\n\n{fence}text\n{part}\n{fence}"
+            ),
+            settled: false,
+        });
+        rest = &rest[end..];
+    }
+    Some(comments)
+}
+
+fn comments(msg: &Message) -> Result<Vec<Comment>, Handled> {
     // The subscription receives every role's result. Check the event contract
     // before deciding whether valid text belongs on a pull request.
     let (schema, outcome) = match (msg.env.kind.as_str(), msg.env.v) {
-        (SUBJECT, _) => return receipt(msg),
+        (SUBJECT, _) => return receipt(msg).map(|comment| comment.into_iter().collect()),
         (BLOCKED, 1) => ("evt.roles.blocked.v1", "blocked"),
         (DONE, 2) => ("evt.roles.done.v2", "passed"),
         _ => return Err(Handled::Refused("unsupported role result".into())),
@@ -148,7 +187,8 @@ fn comment(msg: &Message) -> Result<Option<Comment>, Handled> {
     if !crate::schema::accepts(schema, &msg.body) {
         return Err(Handled::Refused("invalid role result".into()));
     }
-    Ok(contract_read(msg, outcome))
+    Ok(architect_objection(msg)
+        .unwrap_or_else(|| contract_read(msg, outcome).into_iter().collect()))
 }
 
 /// The comment's text, of a body that the schema accepts.
@@ -216,6 +256,7 @@ static OPENING: LazyLock<Regex> = LazyLock::new(|| {
         r"\A(?:Review receipt: \*\*(?:clean|findings)\*\* for head [0-9a-f]{40}, on main [0-9a-f]{40}",
         r"(?:, without what is in [0-9a-f]{40})?|",
         r"Designer contract read: \*\*(?:blocked|passed)\*\* for head [0-9a-f]{40} at EVT [0-9]+",
+        r"|Architect sign-off: \*\*withheld\*\* for head [0-9a-f]{40} at EVT [0-9]+, part [0-9]+",
         r")\.\n\n(`{3,})text\n",
     ))
     .expect("opening pattern")
@@ -342,25 +383,30 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
     let Some(cursor) = ingress.receipts.cursor(&msg.env.kind) else {
         return Handled::Done;
     };
-    let comment = match comment(msg) {
-        Ok(Some(comment)) => comment,
-        Ok(None) => return Handled::Done,
+    let comments = match comments(msg) {
+        Ok(comments) if !comments.is_empty() => comments,
+        Ok(_) => return Handled::Done,
         Err(refused) => return refused,
     };
     if cursor.leaves_out(&msg.place) {
         return Handled::Done;
     }
-    match take(ingress, hub, &comment).await {
-        Ok(()) => {
-            cursor.passed(hub, &msg.place).await;
-            Handled::Done
+    for comment in comments {
+        if take(ingress, hub, &comment, None).await.is_err() {
+            return Handled::Stuck("could not save the pull request comment".into());
         }
-        Err(_) => Handled::Stuck("could not save the pull request comment".into()),
     }
+    cursor.passed(hub, &msg.place).await;
+    Handled::Done
 }
 
 // An event that comes again does not change its saved comment.
-async fn take(ingress: &Ingress, hub: &dyn Hub, comment: &Comment) -> Result<(), HubError> {
+async fn take(
+    ingress: &Ingress,
+    hub: &dyn Hub,
+    comment: &Comment,
+    scan: Option<&mut Scan<'_>>,
+) -> Result<(), HubError> {
     if ready::ours(ingress, &comment.repo).is_none() {
         return Ok(());
     }
@@ -368,8 +414,12 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, comment: &Comment) -> Result<(),
     match hub.doc_get(&key).await? {
         Some(doc) if doc.value["settled"] == true => return Ok(()),
         Some(_) => (),
-        None => create(hub, &key, json!(comment)).await?,
+        None => {
+            super::recovery::mark(hub, &key).await?;
+            create(hub, &key, json!(comment)).await?;
+        }
     }
+    Scan::renew(scan, hub, &key).await?;
     ingress.receipts.due.add(key, hub.clock().now());
     Ok(())
 }
@@ -378,28 +428,34 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, comment: &Comment) -> Result<(),
 /// its last saved event. The consumer does not give one that it passed before this kind was
 /// among its filters (#3469).
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
+    catch_up(ingress, Which::All).await?;
     let hub = ingress.hub.as_ref();
-    let unread = |_| crate::invalid("could not recover pull request comments");
-    for key in hub.doc_keys(PREFIX).await.map_err(unread)? {
-        let doc = hub.doc_get(&key).await.map_err(unread)?;
-        if doc.is_some_and(|doc| doc.value["settled"] != true) {
-            ingress.receipts.due.add(key, hub.clock().now());
-        }
+    for doc in ingress.unfinished(PREFIX).await? {
+        ingress.receipts.due.add(doc.name, hub.clock().now());
     }
-    catch_up(ingress, Which::All).await
+    Ok(())
 }
 
 /// Save each event in EVT since the last one of its kind that was saved.
 pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<()> {
-    let hub = ingress.hub.as_ref();
-    let unread = |_| crate::invalid("could not recover pull request comments");
+    let hub = &super::later::ServiceHub::startup(ingress);
+    let unread = |error: hgl_ai_kit::HubError| {
+        hub.failure(format!(
+            "save receipts recovery progress: {}",
+            hgl_ai_kit::redact::redact(&error.to_string())
+        ))
+    };
     for missed in &ingress.receipts.missed {
-        let Some(mut scan) = missed.scan(hub, which).await.map_err(unread)? else {
+        let Some(mut scan) = missed.scan(ingress, which).await? else {
             continue;
         };
-        while let Some(msg) = scan.next().await.map_err(unread)? {
-            if let Ok(Some(comment)) = comment(&msg) {
-                take(ingress, hub, &comment).await.map_err(unread)?;
+        while let Some(msg) = scan.next().await? {
+            if let Ok(comments) = comments(&msg) {
+                for comment in comments {
+                    take(ingress, hub, &comment, Some(&mut scan))
+                        .await
+                        .map_err(unread)?;
+                }
             }
         }
         scan.finish().await.map_err(unread)?;
@@ -429,6 +485,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     const HUB: &str = "the hub could not be read or written";
     let hub = ingress.hub.as_ref();
     let failed = |_| (key.to_owned(), HUB.to_owned());
+    let ticket = super::recovery::ticket(hub, key).await.map_err(failed)?;
     let Some(doc) = hub.doc_get(key).await.map_err(failed)? else {
         return Ok(());
     };
@@ -436,6 +493,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         return Err((key.to_owned(), "its document is not readable".into()));
     };
     if comment.settled {
+        super::recovery::clear(hub, key, ticket).await;
         return Ok(());
     }
     // The row can have left the settings since.
@@ -447,7 +505,11 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     comment.settled = true;
     comment.text.clear();
     match hub.doc_update(key, json!(comment), doc.revision).await {
-        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Ok(_) => {
+            super::recovery::clear(hub, key, ticket).await;
+            Ok(())
+        }
+        Err(HubError::Conflict { .. }) => Ok(()),
         Err(_) => Err((comment.name(), HUB.into())),
     }
 }

@@ -703,7 +703,7 @@ impl<'a> Feed<'a> {
             .repo
             .get_opt("task of a PR", &path, MAX_JSON)
             .await
-            .map_err(|_| UPSTREAM)?;
+            .map_err(crate::adaptor::read::provider_error)?;
         Ok(issue.and_then(|issue| super::date(&issue["created_at"])))
     }
 
@@ -775,6 +775,7 @@ impl<'a> Feed<'a> {
                 .repo
                 .fetch(&url, http::JSON, MAX_JSON, "adaptor PR ref activity")
                 .await
+                .inspect_err(crate::adaptor::read::remember)
                 .map_err(|_| failed("page request"))?
                 .ok_or_else(|| failed("missing page"))?;
             let total = reply
