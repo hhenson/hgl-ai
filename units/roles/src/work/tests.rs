@@ -31,6 +31,203 @@ use crate::Trees;
 #[cfg(feature = "integration")]
 use crate::testing::{commit, git, remote};
 
+const W: &str = "20261219T100000Z-host-a-impl-demo-12-1-1";
+const OTHER: &str = "20261219T090000Z-host-a-impl-demo-12-1-0";
+const E: &str = "evt-first";
+
+fn owed(writer: Option<&str>) -> Owed {
+    let mut v = json!({"turn":E});
+    if let Some(writer) = writer {
+        v["writer"] = json!(writer);
+    }
+    serde_json::from_value(v).unwrap()
+}
+fn by(writer: &str, start: &str) -> Option<(String, String)> {
+    Some((writer.into(), start.into()))
+}
+fn paid_for(end: &str, writer: &str) -> Option<Checkpoint> {
+    Some(Checkpoint {
+        end: end.into(),
+        writer: writer.into(),
+        start: "s".into(),
+        committed: "c".into(),
+    })
+}
+
+/// hgl-ai#2976: the bridge's word stands where the journal lost its writer, or has only the
+/// end's id from an earlier program.
+#[test]
+fn the_named_writer_owes_the_round_end_and_the_ends_id_never_does() {
+    let (named, older) = (owed(Some(W)), owed(None));
+    let rec = WorkRecord::default;
+    let cases = [
+        // The journal, its writer without the bridge's word, and the start.
+        (rec(), E, "tree"),
+        (
+            WorkRecord {
+                pushed: Some("p".into()),
+                ..rec()
+            },
+            E,
+            "p",
+        ),
+        (
+            WorkRecord {
+                active: by(W, "s"),
+                ..rec()
+            },
+            W,
+            "s",
+        ),
+        (
+            WorkRecord {
+                active: by(E, "s"),
+                ..rec()
+            },
+            E,
+            "s",
+        ),
+        (
+            WorkRecord {
+                wrote: by(W, "s"),
+                ..rec()
+            },
+            W,
+            "s",
+        ),
+        (
+            WorkRecord {
+                wrote: by(E, "s"),
+                ..rec()
+            },
+            E,
+            "s",
+        ),
+        (
+            WorkRecord {
+                checkpoint: paid_for(E, W),
+                ..rec()
+            },
+            W,
+            "s",
+        ),
+        (
+            WorkRecord {
+                checkpoint: paid_for(E, E),
+                ..rec()
+            },
+            E,
+            "s",
+        ),
+        (
+            WorkRecord {
+                checkpoint: paid_for("evt-0", OTHER),
+                ..rec()
+            },
+            E,
+            "tree",
+        ),
+    ];
+    for (rec, alone, start) in cases {
+        let got = rec.debtor(&older, "tree").unwrap();
+        assert_eq!(got, by(alone, start).unwrap(), "{rec:?}");
+        assert_eq!(is_writer(&got.0, &older), alone == W, "{rec:?}");
+        let got = rec.debtor(&named, "tree").unwrap();
+        assert_eq!(got, by(W, start).unwrap(), "{rec:?}");
+        assert!(is_writer(&got.0, &named));
+    }
+    // What was paid last can be of a turn before: it is no conflict, and its start is not W's.
+    let before = WorkRecord {
+        wrote: by(OTHER, "old"),
+        pushed: Some("p".into()),
+        ..rec()
+    };
+    assert_eq!(before.debtor(&named, "tree"), Ok(by(W, "p").unwrap()));
+    // An end can have an id with the form of a turn's.
+    let end = Owed {
+        turn: OTHER.into(),
+        ..owed(None)
+    };
+    assert!(!is_writer(OTHER, &end) && is_writer(W, &end));
+}
+
+#[test]
+fn two_writers_for_one_round_end_are_a_conflict() {
+    let rec = WorkRecord::default;
+    for rec in [
+        WorkRecord {
+            active: by(OTHER, "s"),
+            ..rec()
+        },
+        WorkRecord {
+            checkpoint: paid_for(E, OTHER),
+            ..rec()
+        },
+        WorkRecord {
+            checkpoint: paid_for(E, OTHER),
+            active: by(W, "s"),
+            ..rec()
+        },
+    ] {
+        let why = rec.debtor(&owed(Some(W)), "tree").unwrap_err();
+        assert!(why.contains(W) && why.contains(OTHER), "{why}");
+        // The word of an older bridge names nobody to differ from.
+        assert!(rec.debtor(&owed(None), "tree").is_ok());
+    }
+}
+
+#[test]
+fn an_unanswered_writer_is_the_one_that_the_bridge_names_or_nobody() {
+    let stamp = |model: &str| Stamp {
+        seat: "impl-demo#12".into(),
+        family: "claude".into(),
+        model: model.into(),
+    };
+    let left = |checkpoint| WorkRecord {
+        successor: Some(Successor {
+            turn: W.into(),
+            start: "n".into(),
+            stamp: stamp("new"),
+        }),
+        active: by(OTHER, "s"),
+        stamp: Some(stamp("old")),
+        checkpoint,
+        ..WorkRecord::default()
+    };
+    for (checkpoint, owed, kept) in [
+        (paid_for("evt-0", OTHER), Some(owed(Some(W))), true),
+        (paid_for("evt-0", OTHER), Some(owed(None)), true),
+        (paid_for(E, OTHER), Some(owed(Some(OTHER))), false),
+        (paid_for(E, OTHER), Some(owed(None)), false),
+        // By its end alone the debt would be the successor's.
+        (None, Some(owed(Some(OTHER))), false),
+        (None, None, false),
+    ] {
+        let mut rec = left(checkpoint);
+        rec.settle_successor(owed.as_ref());
+        assert_eq!(rec.successor, None);
+        let (writer, model) = if kept {
+            (by(W, "n"), "new")
+        } else {
+            (by(OTHER, "s"), "old")
+        };
+        assert_eq!((&rec.active, &rec.stamp), (&writer, &Some(stamp(model))));
+    }
+
+    // The debt keeps its first writer and stamp, and an end's id gives way.
+    let debtor = by(W, "s").unwrap();
+    for (active, after) in [(None, W), (by(E, "s"), W), (by(OTHER, "s"), OTHER)] {
+        let mut rec = WorkRecord {
+            active,
+            stamp: Some(stamp("old")),
+            ..WorkRecord::default()
+        };
+        rec.recover(&owed(Some(W)), &debtor, stamp("new"));
+        assert_eq!(rec.active, by(after, "s"));
+        assert_eq!(rec.stamp, Some(stamp("old")));
+    }
+}
+
 /// Run an async step to its end from a plain test thread.
 #[cfg(feature = "integration")]
 trait Now: Future + Sized {

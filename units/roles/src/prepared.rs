@@ -147,6 +147,10 @@ fn answer(asked: &Value, line: &[u8]) -> Answer {
         {
             Answer::Accepted
         }
+        // The contract's reason is one line. Another one is no proof, so the writer stays.
+        "refused" if text("reason").contains(char::is_control) => {
+            unknown("the reason of its `refused` is not one line")
+        }
         "refused"
             if echoes(&["turn_id", "binding"])
                 && body["recorded"] == false
@@ -203,6 +207,33 @@ mod tests {
             }
             let got = read(&v["request"]["prepared"], &v["reply"]);
             assert!(matches!(got, Answer::Unknown(_)), "{name}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_whose_reason_is_not_one_line_is_unknown() {
+        let v = crate::job::contract(
+            "bridge/cmd.bridge.prepared.v1.examples/reader-bad/refused-multiline-reason.json",
+        );
+        let asked = &v["request"]["prepared"];
+        let got = read(asked, &v["reply"]);
+        assert!(matches!(got, Answer::Unknown(_)), "{got:?}");
+        for (reason, one_line) in [
+            ("binding 8 took over", true),
+            ("binding 8 took over: “é”", true),
+            ("binding 8\ntook over", false),
+            ("binding 8 took over\n", false),
+            ("binding 8\rtook over", false),
+            ("binding 8\ttook over", false),
+            ("binding 8\0", false),
+            ("\u{1b}[31mbinding 8", false),
+            ("binding 8\u{85}took over", false),
+        ] {
+            let mut reply = v["reply"].clone();
+            reply["refused"]["reason"] = json!(reason);
+            let got = read(asked, &reply);
+            assert_eq!(matches!(got, Answer::Refused(_)), one_line, "{got:?}");
+            assert_eq!(matches!(got, Answer::Unknown(_)), !one_line, "{got:?}");
         }
     }
 

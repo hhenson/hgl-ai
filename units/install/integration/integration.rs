@@ -792,7 +792,48 @@ fn a_stage_writes_the_volumes_and_every_later_one_keeps_them() {
     }
     assert_eq!(fs::read_to_string(&f.file).unwrap(), before);
     ok(&stage("[load]\nvolumes = []\n"));
-    assert_eq!(load().unwrap()["volumes"].as_array().unwrap().len(), 0);
+    let count = || load().unwrap()["volumes"].as_array().unwrap().len();
+    assert_eq!(count(), 0);
+    // The list is as long as the bridge of this host takes (hgl-ai#7191).
+    let tune = |most: i64| {
+        let mut own: toml::Table = toml::from_str(&fs::read_to_string(&f.file).unwrap()).unwrap();
+        let bridge = own
+            .entry("bridge")
+            .or_insert_with(|| toml::Table::new().into());
+        let mut tuning = toml::Table::new();
+        tuning.insert("load_volumes".into(), most.into());
+        let bridge = bridge.as_table_mut().unwrap();
+        bridge.insert("tuning".into(), tuning.into());
+        let text = toml::to_string(&own).unwrap();
+        write(&f.file, &text);
+        write(
+            &f.base.join(".host-generation"),
+            &format!("{:x}", Sha256::digest(text)),
+        );
+    };
+    let list = |n: usize| {
+        let rows: Vec<_> = (0..n)
+            .map(|i| format!("{{ name = 'v{i}', path = '/' }}"))
+            .collect();
+        format!("[load]\nvolumes = [{}]\n", rows.join(", "))
+    };
+    ok(&stage(&list(8)));
+    assert!(!stage(&list(9)).status.success());
+    assert_eq!(count(), 8);
+    for most in [9, 64, 3] {
+        tune(most as i64);
+        ok(&stage(&list(most)));
+        let before = fs::read_to_string(&f.file).unwrap();
+        let out = stage(&list(most + 1));
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(
+            said.contains(&format!("more than {most} volumes")),
+            "{said}"
+        );
+        assert_eq!(fs::read_to_string(&f.file).unwrap(), before);
+        assert_eq!(count(), most);
+    }
 }
 
 #[test]

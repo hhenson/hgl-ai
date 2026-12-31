@@ -119,6 +119,16 @@ last pushed head in the handoff. If the commit itself is blocked, the role
 checkpoints the earlier writer's eligible changes before launching a repair.
 If that checkpoint fails, the role keeps the earlier writer's journal and
 refuses to launch the replacement.
+`owed.writer` names the turn that owes the round end, by its turn ID (#2976).
+It stands where the journal has lost its writer or has the end's ID in its
+place. Another writer in the journal is a conflict: the turn ends
+`prep-failed` and changes nothing. An older bridge names no writer. The
+journal's then counts, and the end's ID never does.
+Once the runs of the dead turn have ended, `tree make` gets that writer as
+`recover` and gives its claim to this turn (#2990). Any other claim is
+`in-use`. Where the branch cannot be brought to the pushed one, tree keeps the
+checkout as it is, and the next worker prompt has the reason and the files in
+the way.
 At turn end, roles runs the checkout's pinned `rustfmt` on changed Rust
 source before committing. It skips `fixture` and `fixtures` directories and
 paths marked `linguist-generated` or `hgl-ai-fixture` in Git attributes.
@@ -195,7 +205,8 @@ The same holds for the owner's words that name none, and for each turn of the de
 Only an `accepted` that repeats the request lets the turn go on. Then come
 the merge of `main`, the launch and the round end. A close sends its lines
 and removes the place only then. `refused` proves that the bridge kept
-nothing. Any other reply, or none, is unknown. Both give `prep-failed` with
+nothing. Any other reply, or none, is unknown, also a refusal whose reason has
+a line break or another control character (#2977). Both give `prep-failed` with
 no message and no round end of the turn's own. A recovery that ran first is
 still returned. An end from the controller does not cut the exchange short.
 An accepted writer that was ended launches nothing and makes its round end.
@@ -208,8 +219,9 @@ checkpoint with the handoff of the turn that owed it. A round end alone, or
 one with no checkpoint, asks nothing.
 
 The journal names the writer before the request goes out. After an unknown
-answer the next request decides: a debt with another ID than the recovered
-one is that writer's, and otherwise the bridge kept nothing of it.
+answer the next request decides: a debt that names that writer is its own, and
+otherwise the bridge kept nothing of it. Where an older bridge names none, a
+debt with another ID than the recovered one is that writer's.
 
 ## Pins
 

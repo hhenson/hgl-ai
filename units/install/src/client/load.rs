@@ -2,8 +2,25 @@
 //! reads the table of the same name in the host file again at each sample.
 use super::*;
 
-/// The most volumes that the bridge takes.
-const MOST: usize = 8;
+/// How many volumes the bridge takes where its host file does not say, and the most that the
+/// file can say (units/bridge, `load_volumes` of `[bridge.tuning]`).
+const DEFAULT: usize = 8;
+const MOST: usize = 64;
+
+/// How many volumes this host's bridge takes, by `[bridge]` of its host file. For a wrong
+/// figure the bridge keeps its last good one, which install does not know: that is refused.
+fn most(bridge: Option<&toml::Value>) -> Result<usize> {
+    let tuning = bridge.and_then(|b| b.get("tuning"));
+    let Some(set) = tuning.and_then(|t| t.get("load_volumes")) else {
+        return Ok(DEFAULT);
+    };
+    set.as_integer()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| (1..=MOST).contains(n))
+        .with_context(|| {
+            format!("load_volumes of [bridge.tuning] in the host file is not from 1 to {MOST}")
+        })
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -20,12 +37,14 @@ struct Volume {
 
 impl Load {
     /// The table, by the bridge's own rules (units/bridge, `now.volumes`). It would keep its
-    /// last good list for a bad one, so a bad one does not get there.
-    pub(super) fn table(&self) -> Result<toml::Value> {
+    /// last good list for a bad one, so a bad one does not get there. `bridge` is that table
+    /// of the host file.
+    pub(super) fn table(&self, bridge: Option<&toml::Value>) -> Result<toml::Value> {
         let all = &self.volumes;
+        let most = most(bridge)?;
         ensure!(
-            all.len() <= MOST,
-            "load.volumes has more than {MOST} volumes"
+            all.len() <= most,
+            "load.volumes has more than {most} volumes, by load_volumes of [bridge.tuning]"
         );
         for (i, Volume { name, path }) in all.iter().enumerate() {
             let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
@@ -65,7 +84,7 @@ mod tests {
     #[test]
     fn the_volumes_hold_the_bridges_rules() {
         let read = |volumes: &str| -> Result<toml::Value> {
-            toml::from_str::<Load>(&format!("volumes = [{volumes}]"))?.table()
+            toml::from_str::<Load>(&format!("volumes = [{volumes}]"))?.table(None)
         };
         let row = |name: &str, path: &str| format!("{{ name = '{name}', path = '{path}' }}");
         let many = |n| {
@@ -98,6 +117,39 @@ mod tests {
         ] {
             let said = read(&bad).unwrap_err().to_string();
             assert!(said.contains(why), "{bad}: {said}");
+        }
+    }
+
+    #[test]
+    fn a_list_is_as_long_as_the_hosts_bridge_takes() {
+        let table = |count: usize, host: &str| {
+            let one = |i| Volume {
+                name: format!("v{i}"),
+                path: "/".into(),
+            };
+            let volumes = (0..count).map(one).collect();
+            let host: toml::Table = toml::from_str(host).unwrap();
+            Load { volumes }.table(host.get("bridge"))
+        };
+        let set = |figure: &str| format!("[bridge.tuning]\nload_volumes = {figure}");
+        for (host, most) in [
+            (String::new(), 8),
+            ("[bridge]\nhost = 'one'".into(), 8),
+            ("[bridge.tuning]\nquiet_beats = 3".into(), 8),
+            (set("1"), 1),
+            (set("3"), 3),
+            (set("9"), 9),
+            (set("64"), 64),
+        ] {
+            let taken = table(most, &host).unwrap();
+            assert_eq!(taken["volumes"].as_array().unwrap().len(), most, "{host}");
+            let said = table(most + 1, &host).unwrap_err().to_string();
+            let why = format!("more than {most} volumes");
+            assert!(said.contains(&why), "{host}: {said}");
+        }
+        for wrong in ["0", "65", "-1", "9.0", "'9'"] {
+            let said = table(1, &set(wrong)).unwrap_err().to_string();
+            assert!(said.contains("not from 1 to 64"), "{wrong}: {said}");
         }
     }
 }

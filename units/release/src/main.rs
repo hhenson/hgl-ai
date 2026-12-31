@@ -160,9 +160,10 @@ async fn serve(host_file: PathBuf) -> Result<command::Done> {
         list,
         figures,
         forge,
-        github,
+        github.clone(),
         Rules::new(Some(host_file.clone())),
-    );
+    )
+    .publishing(github);
     let installed = Installed::new(Some(host_file));
     let running = service::start(hub, preparer, syncer, intake, installed).await?;
     running.join().await?;

@@ -19,6 +19,8 @@ pub struct Context<'a> {
     pub job: &'a Job,
     pub file: &'a Value,
     pub held: Option<&'a str>,
+    /// Why the branch could not be brought to the pushed one, with the files in the way.
+    pub refresh: Option<&'a str>,
     pub formatted: Option<&'a str>,
     pub format_errors: Option<&'a str>,
     pub merge: Option<&'a Merge>,
@@ -117,6 +119,12 @@ pub fn build(c: Context<'_>) -> String {
     let _ = writeln!(s, "{HYGIENE}");
     if let Some(reason) = c.held {
         let _ = writeln!(s, "The previous round end was held. {reason}");
+    }
+    if let Some(why) = c.refresh {
+        let _ = writeln!(
+            s,
+            "The branch could not be brought to the pushed one, and the checkout is as the previous writer left it. {why}"
+        );
     }
     if let Some(paths) = c.formatted {
         let _ = writeln!(s, "The previous round end ran rustfmt on {paths}.");
@@ -1341,6 +1349,7 @@ mod tests {
                 job: &job,
                 file: &json!({"branch":"topic"}),
                 held: Some("push refused"),
+                refresh: Some("branch topic has diverged. Files in the way: src/lib.rs"),
                 formatted: None,
                 format_errors: None,
                 merge: None,
@@ -1355,6 +1364,8 @@ mod tests {
             "impl-demo#14",
             "topic",
             "push refused",
+            "could not be brought to the pushed one",
+            "branch topic has diverged. Files in the way: src/lib.rs",
             "Drain flag",
             "Add the drain flag.",
             "Flag added.",
@@ -1405,6 +1416,7 @@ mod tests {
             job: &Job::parse(v).unwrap(),
             file: &json!({}),
             held: None,
+            refresh: None,
             formatted: None,
             format_errors: None,
             merge: None,
@@ -1569,6 +1581,7 @@ mod tests {
                 job: &Job::parse(&example("assign")).unwrap(),
                 file: &json!({}),
                 held: None,
+                refresh: None,
                 formatted: None,
                 format_errors: None,
                 merge: None,
@@ -1608,6 +1621,7 @@ mod tests {
                 job: &Job::parse(v).unwrap(),
                 file: &json!({}),
                 held: None,
+                refresh: None,
                 formatted: None,
                 format_errors: None,
                 merge: None,

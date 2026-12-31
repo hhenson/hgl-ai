@@ -188,6 +188,8 @@ pub struct Tagged {
 pub struct WorkflowRun {
     /// A later one has a higher number.
     pub id: u64,
+    /// From 1 on: one more each time that its jobs run again, under the same id.
+    pub attempt: u64,
     pub url: String,
     /// `None`: it is not over. An error says how it ended, if not with success.
     pub over: Option<Result<(), String>>,
@@ -258,6 +260,61 @@ pub trait Github: Send + Sync {
     fn check(&self) -> Option<Check> {
         None
     }
+}
+
+/// GitHub as a release writes it once it was let out (hgl-ai#4355), apart from [`Github`], so
+/// that nothing before that can tag or publish. A tag is named as the repository has it.
+/// [`crate::github::Client`] is the real one.
+#[async_trait]
+pub trait Publisher: Send + Sync {
+    /// The commit under the tag. `None`: there is no such tag.
+    async fn tag_at(&self, repo: &str, tag: &str) -> Result<Option<String>>;
+
+    /// Put the tag on `commit`, which the copy has, unless it is there. [`Wrong`]: it is at
+    /// another one, and stays there.
+    async fn put_tag(&self, repo: &str, tag: &str, commit: &str) -> Result<()>;
+
+    /// Whether the tag has its release page, whatever its title. [`Wrong`]: it is for another
+    /// commit, or a draft where the token can see one.
+    async fn has_page(&self, repo: &str, tag: &str, commit: &str) -> Result<bool>;
+
+    /// Make the release page of the tag, unless it is there.
+    async fn make_page(
+        &self,
+        repo: &str,
+        tag: &str,
+        commit: &str,
+        title: &str,
+        note: &str,
+    ) -> Result<()>;
+
+    /// The newest run of the workflow with this name that `event` started for the tag, at
+    /// `commit`. One of a branch with the same name is not it.
+    async fn run_of(
+        &self,
+        repo: &str,
+        workflow: &str,
+        event: &str,
+        tag: &str,
+        commit: &str,
+    ) -> Result<Option<WorkflowRun>>;
+
+    /// Whether GitHub has the run of this number, whatever its list shows.
+    async fn has_run(&self, repo: &str, run: u64) -> Result<bool>;
+
+    /// Start the workflow with this name on the tag. [`Unanswered`]: it may have been started.
+    /// With any other error it was not. From `until` on nothing is sent, however long what comes
+    /// before it takes.
+    async fn start_on_tag(
+        &self,
+        repo: &str,
+        workflow: &str,
+        tag: &str,
+        until: Option<Time>,
+    ) -> Result<()>;
+
+    /// Run the failed jobs of a run again. `until` and errors as for [`Self::start_on_tag`].
+    async fn rerun_failed(&self, repo: &str, run: u64, until: Option<Time>) -> Result<()>;
 }
 
 /// In place of a source that this service does not have. Every read fails with the reason,

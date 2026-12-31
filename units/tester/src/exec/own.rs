@@ -233,8 +233,11 @@ mod tests {
 
     #[test]
     fn a_start_removes_nothing_but_copies() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
         let (place, dir, program) = site("tester");
+        // A path need not be UTF-8. A Mac's file system takes no such name.
+        #[cfg(target_os = "linux")]
+        let dir = dir.with_file_name(std::ffi::OsStr::from_bytes(b"program-\xff"));
         let program = File::open(program).unwrap();
         fs::create_dir(&dir).unwrap();
         let other = place.path().join("other");
@@ -245,7 +248,8 @@ mod tests {
         }
         fs::create_dir(dir.join("tester-Direct.kept")).unwrap();
         symlink(&far, dir.join("tester-Linked.kept")).unwrap();
-        let named = |name: &str| std::ffi::CString::new(dir.join(name).to_str().unwrap()).unwrap();
+        let named =
+            |name: &str| std::ffi::CString::new(dir.join(name).as_os_str().as_bytes()).unwrap();
         // SAFETY: a valid path that ends in NUL.
         assert_eq!(
             unsafe { libc::mkfifo(named("tester-Pipe01.kept").as_ptr(), 0o600) },

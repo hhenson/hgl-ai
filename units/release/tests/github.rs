@@ -18,7 +18,7 @@ use hgl_ai_release::{
     List,
     figures::Live,
     github::{Client, Put, Step, http::Reply, proof::prove},
-    sources::{Extra, Foreign, Forge, Github, Landing, Pin, Seen, Unanswered, Wrong},
+    sources::{Extra, Foreign, Forge, Github, Landing, Pin, Publisher, Seen, Unanswered, Wrong},
     sync::Syncer,
 };
 use serde_json::{Value, json};
@@ -644,6 +644,188 @@ async fn a_rehearsal_is_the_newest_run_of_its_workflow_on_its_branch() {
     let e = error(w.client.rehearse(REPO, name, branch).await).to_string();
     assert!(e.contains(&format!("several workflows `{name}`")), "{e}");
     assert_eq!(w.hub.state().started.len(), 5);
+}
+
+/// A release's own workflow goes by its file, its event, the tag and the commit. A branch can
+/// have the name of the tag, and GitHub shows a run by the name alone.
+#[tokio::test]
+async fn a_run_on_a_tag_is_not_one_of_a_branch_with_its_name() {
+    let w = World::new();
+    let (main, other) = (w.main(), w.beside());
+    let name = "Release bundles";
+    w.hub.state().workflows = vec![(name, FILE, "active")];
+    let row = |id: u64, from: &str, event: &str, tag: &str, at: &str| {
+        json!({
+            "id": id, "path": format!(".github/workflows/{FILE}{from}"), "event": event,
+            "head_branch": tag, "head_sha": at, "status": "completed", "conclusion": "success",
+            "html_url": format!("{WEB}/runs/{id}"), "run_attempt": 2,
+        })
+    };
+    let look = async || w.client.run_of(REPO, name, "push", "1.0", &main).await;
+    w.hub.state().run_rows = Some(vec![
+        row(2, "@refs/heads/1.0", "push", "1.0", &main),
+        row(3, "", "workflow_dispatch", "1.0", &main),
+        row(4, "", "push", "1.1", &main),
+        row(5, "", "push", "1.0", &other),
+    ]);
+    assert_eq!(look().await.unwrap(), None);
+    let its = row(1, "@refs/tags/1.0", "push", "1.0", &main);
+    w.hub.state().run_rows.as_mut().unwrap().push(its);
+    let run = look().await.unwrap().unwrap();
+    assert_eq!((run.id, run.attempt, run.over), (1, 2, Some(Ok(()))));
+    // Another tag's is not it, whatever name it shows.
+    let another = row(6, "@refs/tags/1.1", "push", "1.0", &main);
+    w.hub.state().run_rows = Some(vec![another]);
+    assert_eq!(look().await.unwrap(), None);
+
+    // The branch is gone, and a run that does not say what it is of can be its own.
+    let kept = |of: &str, kind: &str, minute: u32| {
+        json!({
+            "ref": format!("refs/heads/{of}"), "activity_type": kind,
+            "timestamp": format!("2026-12-24T06:{minute:02}:00Z"),
+        })
+    };
+    let made = |minute: u32| {
+        let mut run = row(7, "", "push", "1.0", &main);
+        run["created_at"] = json!(format!("2026-12-24T06:{minute:02}:00Z"));
+        run
+    };
+    let (gone, new) = ("branch_deletion", "branch_creation");
+    let before = kept("main", "push", 1);
+    let on_record = |record: Vec<Value>| w.hub.state().activity = record;
+    on_record(vec![
+        kept("1.0", gone, 20),
+        kept("1.0", new, 10),
+        before.clone(),
+    ]);
+    // An older run that is the tag's own does not take the place of one that can be too.
+    let older = row(1, "@refs/tags/1.0", "push", "1.0", &main);
+    for (minute, is_its) in [(5, true), (10, false), (15, false), (20, false), (25, true)] {
+        w.hub.state().run_rows = Some(vec![older.clone(), made(minute)]);
+        match look().await {
+            Ok(run) => assert!(is_its && run.unwrap().id == 7, "{minute}"),
+            Err(e) => assert!(
+                !is_its && e.to_string().contains("delete it"),
+                "{minute}: {e}"
+            ),
+        }
+    }
+    w.hub.state().run_rows = Some(vec![made(15)]);
+    // It was made anew and taken away again in one second, in whatever order that is shown.
+    for (a, b) in [(gone, new), (new, gone)] {
+        on_record(vec![kept("1.0", a, 20), kept("1.0", b, 20), before.clone()]);
+        assert!(look().await.is_err());
+    }
+    // Another branch says nothing of it, and shows that the record goes back far enough.
+    on_record(vec![kept("main", "push", 20), before.clone()]);
+    assert!(look().await.unwrap().is_some());
+    // Nothing on record, a record that begins later, one out of order, one that cannot be read, and
+    // a run without its time: none of them is evidence.
+    for record in [
+        vec![],
+        vec![kept("main", "push", 15)],
+        vec![
+            kept("main", "push", 16),
+            kept("main", "push", 20),
+            before.clone(),
+        ],
+        // Also where that comes after what would have been enough.
+        vec![before.clone(), kept("1.0", gone, 20)],
+        vec![json!({ "ref": "refs/heads/1.0" }), before.clone()],
+    ] {
+        on_record(record.clone());
+        let e = error(look().await);
+        assert!(e.to_string().contains("cannot be told"), "{record:?}: {e}");
+    }
+    on_record(vec![before.clone()]);
+    w.hub.state().run_rows = Some(vec![row(7, "", "push", "1.0", &main)]);
+    assert!(look().await.is_err());
+    w.hub.state().run_rows = Some(vec![made(15)]);
+    assert!(look().await.unwrap().is_some());
+
+    // While there is such a branch no run counts, and none is started.
+    w.set("refs/tags/1.0", &main);
+    w.set("refs/heads/1.0", &main);
+    let start = async || w.client.start_on_tag(REPO, name, "1.0", None).await;
+    for e in [error(look().await), error(start().await)] {
+        assert!(e.to_string().contains("take the branch away"), "{e}");
+        assert!(!is_wrong(&e) && !e.is::<Unanswered>(), "{e}");
+    }
+    assert!(w.hub.state().started.is_empty());
+}
+
+#[tokio::test]
+async fn a_release_tags_starts_and_runs_again_with_the_token_of_each_step() {
+    let w = World::new();
+    let (main, other) = (w.main(), w.beside());
+    let name = "Marketplace release";
+    w.hub.state().workflows = vec![(name, FILE, "active")];
+    assert_eq!(w.client.tag_at(REPO, "1.0").await.unwrap(), None);
+    for _ in 0..2 {
+        w.client.put_tag(REPO, "1.0", &main).await.unwrap();
+    }
+    assert_eq!(pushes(&w.calls()), 1);
+    let at = w.client.tag_at(REPO, "1.0").await.unwrap();
+    assert_eq!(at.as_ref(), Some(&main));
+    let e = error(w.client.put_tag(REPO, "1.0", &other).await);
+    assert!(is_wrong(&e), "{e}");
+
+    // At its limit nothing is sent, and it is sure that nothing was.
+    let now = Some(w.clock.now());
+    let late = w.client.start_on_tag(REPO, name, "1.0", now).await;
+    let e = error(late);
+    assert!(e.to_string().contains("limit is past"), "{e}");
+    assert!(!e.is::<Unanswered>());
+    assert!(w.client.rerun_failed(REPO, 7, now).await.is_err());
+    assert!(w.hub.state().started.is_empty() && w.hub.state().rerun.is_empty());
+
+    // Each token is near its end when it comes, so the request needs another one, and that one
+    // comes after the limit.
+    let soon = Some(w.clock.now() + Duration::minutes(3));
+    let takes = vec![Duration::zero(), Duration::minutes(5)];
+    w.hub.state().life = Duration::minutes(2);
+    w.hub.state().mint_takes = takes;
+    let given = w.hub.state().minted.len();
+    let e = error(w.client.rerun_failed(REPO, 7, soon).await);
+    assert!(e.to_string().contains("limit is past"), "{e}");
+    assert!(!e.is::<Unanswered>() && w.hub.state().rerun.is_empty());
+    assert_eq!(w.hub.state().minted.len(), given + 2);
+    // In time it goes out with the one that was looked at, and no third is asked for.
+    let soon = Some(w.clock.now() + Duration::minutes(3));
+    w.client.rerun_failed(REPO, 5, soon).await.unwrap();
+    assert_eq!(w.hub.state().minted.len(), given + 4);
+    w.hub.state().rerun.clear();
+    w.hub.state().life = Duration::hours(1);
+
+    let later = Some(w.clock.now() + Duration::minutes(1));
+    let start = w.client.start_on_tag(REPO, name, "1.0", later);
+    start.await.unwrap();
+    let started = (FILE.to_owned(), "1.0".to_owned(), main.clone());
+    assert_eq!(w.hub.state().started, [started]);
+    w.client.rerun_failed(REPO, 7, None).await.unwrap();
+    assert!(w.client.has_run(REPO, 7).await.unwrap());
+    assert!(!w.client.has_run(REPO, 6).await.unwrap());
+    // Its answer can be lost, and the jobs run again all the same.
+    w.hub.state().lose = Some(0);
+    let e = error(w.client.rerun_failed(REPO, 8, None).await);
+    assert!(e.is::<Unanswered>(), "{e}");
+    assert_eq!(w.hub.state().rerun, [7, 8]);
+    w.hub.state().limits = Some("rerun-failed-jobs");
+    let e = error(w.client.rerun_failed(REPO, 9, None).await);
+    assert!(!e.is::<Unanswered>(), "{e}");
+
+    // A page that somebody made by hand counts with any title.
+    let has = async || w.client.has_page(REPO, "1.0", &main).await;
+    assert!(!has().await.unwrap());
+    let page = json!({
+        "id": 1, "tag_name": "1.0", "name": "By hand", "target_commitish": main, "draft": false,
+    });
+    w.hub.state().pages.insert("1.0".into(), page);
+    assert!(has().await.unwrap());
+    w.hub.state().pages.clear();
+    let made = w.client.make_page(REPO, "1.0", &main, "1.0", "Note");
+    made.await.unwrap();
+    assert_eq!(w.hub.state().pages["1.0"]["body"], "Note");
 }
 
 #[tokio::test]

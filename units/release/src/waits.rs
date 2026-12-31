@@ -98,6 +98,9 @@ pub struct Waits {
     /// The rehearsal on GitHub, once every check held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rehearsal: Option<Rehearsal>,
+    /// The workflows that the release waits for once its tag is there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaited: Vec<Awaited>,
     /// The question of this run that was asked of the owner, so a restart sends it under the
     /// same id and withdraws it once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,6 +159,50 @@ pub struct Flow {
     pub run: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+}
+
+/// What GitHub said last, and until when it is asked again, from the first refusal on.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Refusal {
+    pub why: String,
+    pub until: String,
+}
+
+/// One workflow on the tag of a release: its dry run there, or the one that publishes.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Awaited {
+    /// `rehearsal` or `workflow`.
+    pub step: String,
+    pub workflow: String,
+    /// Its limit counts from here.
+    pub since: String,
+    pub passed: bool,
+    /// When the unit last asked GitHub to start it or its failed jobs, written before it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
+    /// The run that counts, the last attempt of it that GitHub showed, and its page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+    #[serde(default)]
+    pub attempt: u64,
+    /// `again` came, and no run was taken since. The one above only says which are older. If GitHub
+    /// has it no more, the unit can start another.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
+    /// Another was asked for in its place, so only a newer one counts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// How often the unit had its failed jobs run again, since `again` if there was one.
+    #[serde(default)]
+    pub reruns: u64,
+    /// GitHub refuses what the unit asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<Refusal>,
+    /// The attempt whose failed jobs it asked for last. A later one is their run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun_of: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
