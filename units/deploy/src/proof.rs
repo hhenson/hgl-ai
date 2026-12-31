@@ -1837,37 +1837,47 @@ impl Proof<'_> {
         (installed, build): (&str, &str),
         wanted: &str,
     ) -> Result<Age> {
-        let told = |line: &line::Line, from: &str, to: &str| match (
-            line.before(from, to),
-            line.before(to, from),
-        ) {
-            (true, false) => Some(Age::Older),
-            (false, true) => Some(Age::Newer),
-            _ => None,
+        let told = |p: &Plan| {
+            let (from, to) = (p.head(unit, installed), p.head(unit, wanted));
+            match (p.line.before(from, to), p.line.before(to, from)) {
+                (true, false) => Some(Age::Older),
+                (false, true) => Some(Age::Newer),
+                _ => None,
+            }
         };
-        let to = p.head(unit, wanted).to_owned();
-        if let Some(age) = told(&p.line, p.head(unit, installed), &to) {
+        // Only its build says at which landing a version was built that the set does not know.
+        // The manifests go by that too, so it is read first.
+        let known = p.landing_known(unit, installed) || p.head(unit, installed) != installed;
+        if known && let Some(age) = told(p) {
             return Ok(age);
         }
-        // Only its build says at which landing a version was built that the set does not know.
-        // An older service kept no steps of main, and the hub can still have these two.
-        let from = self.link_landing(p, build, unit, installed).await?;
+        // An older service kept no steps of main, and the hub can still have these landings.
+        // Each can be enough without the other.
+        let mut ends = vec![(build.to_owned(), installed)];
         let builds = p.builds.iter();
-        let mut builds = builds.filter(|(_, a)| a.unit == unit && a.version == wanted && a.passed);
-        if let Some(build) = builds.next().map(|(id, _)| id.clone()) {
-            self.link_landing(p, &build, unit, wanted).await?;
+        let builds = builds.filter(|(_, a)| a.unit == unit && a.version == wanted && a.passed);
+        ends.extend(builds.map(|(id, _)| (id.clone(), wanted)));
+        let mut failed = None;
+        for (build, version) in ends {
+            if let Err(e) = self.link_landing(p, &build, unit, version).await {
+                failed.get_or_insert(e);
+            }
+            if let Some(age) = told(p) {
+                return Ok(age);
+            }
         }
-        told(&p.line, &from, &to).context("the landings that were read do not connect the two")
+        let apart = || anyhow::anyhow!("the landings that were read do not connect the two");
+        Err(failed.unwrap_or_else(apart))
     }
 
-    // Take the landing behind this build as `ingest` does, and give its commit.
+    // Take the landing behind this build as `ingest` does, and which version it gave.
     async fn link_landing(
         &self,
         p: &mut Plan,
         build: &str,
         unit: &str,
         version: &str,
-    ) -> Result<String> {
+    ) -> Result<()> {
         let key = format!("doc.builder.build.{build}");
         let doc = self.schemas.doc(self.hub, &key, "doc.builder.build.v2");
         let d = doc.await?.value;
@@ -1881,7 +1891,11 @@ impl Proof<'_> {
         {
             p.line.link(&m.body["merge"], m.env.time.timestamp());
         }
-        Ok(head.into())
+        ensure!(
+            p.relate(unit, head, version),
+            "build {build} names a wrong version"
+        );
+        Ok(())
     }
 
     async fn find_origin(&self, p: &mut Plan, d: &Value) {

@@ -162,6 +162,10 @@ impl Farm {
     /// The same, and nobody has its `unit.toml`.
     async fn land_bare(&self, unit: &str, n: u32) {
         self.land_untested(unit, n).await;
+        self.passes(unit, n).await;
+    }
+    /// The release tests of its build.
+    async fn passes(&self, unit: &str, n: u32) {
         let (head, build) = (version(n), build(unit, n));
         let run = format!("20261218-1722{}{n}-9c04ee", number(unit));
         self.result(results::tested(unit, &head, &build, &run))
@@ -568,7 +572,8 @@ async fn an_installed_build_without_a_record_waits_for_one_or_for_a_request() {
         let event = farm.landing("builder", 3).await;
         farm.land("builder", 2).await;
         farm.installed(&[("builder", 9)]).await;
-        farm.manifest("builder", 9, "");
+        // The archive has the landing, never the version's own commit.
+        farm.manifest("builder", 3, "");
         let running = farm.start().await;
         let p = farm.tick().await;
         let why = &p.stalled["builder"];
@@ -584,9 +589,36 @@ async fn an_installed_build_without_a_record_waits_for_one_or_for_a_request() {
             let line = format!("deploy override roll builder@{} --reason now", version(2));
             farm.command(&line).await.unwrap();
         }
-        assert_eq!(ordered(&farm.tick().await).1, version(2));
+        let p = farm.tick().await;
+        assert_eq!(ordered(&p).1, version(2));
+        if recorded {
+            assert_eq!(p.heads["builder"][&version(9)], version(3));
+        }
         running.stop().await.unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_set_without_steps_takes_them_from_the_wanted_landing_alone() {
+    let farm = Farm::new(true).await;
+    farm.landing("builder", 1).await;
+    farm.manifest("builder", 1, "");
+    farm.land("builder", 2).await;
+    // Its build has no record.
+    farm.installed(&[("builder", 1)]).await;
+    let running = farm.start().await;
+    farm.tick().await;
+    running.stop().await.unwrap();
+    // As an older service left it.
+    let hub = farm.as_("deploy");
+    let mut set = hub.doc_get(SET).await.unwrap().unwrap();
+    assert!(set.value.as_object_mut().unwrap().remove("line").is_some());
+    hub.doc_update(SET, set.value, set.revision).await.unwrap();
+
+    farm.set("held = false");
+    let running = farm.start().await;
+    assert_eq!(ordered(&farm.tick().await).1, version(2));
+    running.stop().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -746,6 +778,7 @@ async fn a_builder_that_first_takes_a_copy_makes_no_version_newer() {
             hub.doc_create(&key, record).await.unwrap();
             let event = Draft::new("evt.builder.built", event);
             hub.publish(event).await.unwrap();
+            farm.passes("builder", 1).await;
         }
         stays_newer(&farm, built).await;
     }
@@ -764,6 +797,7 @@ async fn a_landing_at_its_old_place_in_a_new_stream_makes_no_version_newer() {
             let id = build("builder", 1);
             let record = results::built("builder", &version(1), &id, &first.id);
             farm.result(record).await;
+            farm.passes("builder", 1).await;
         }
         farm.installed(&[("builder", 1)]).await;
         let landed = farm.as_("deploy").read_at(&first.place).await;

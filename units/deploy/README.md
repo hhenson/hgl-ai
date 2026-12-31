@@ -301,7 +301,7 @@ Only a request takes a unit back: a rollback, a signed order or an override.
 What such a request rolled is still wanted on the unit's other hosts.
 
 Which one landed first is told by the landings themselves: each names `main` before it and after it.
-The set keeps these steps for the versions in use and the latest landings.
+The set keeps these steps for the versions in use, the latest landings and the end of `main`.
 A time, a place in the event stream or an ID proves nothing here, as a copy of a landing or a stream that was made again changes them.
 Where no steps connect the two versions nobody can tell, and the unit waits: `stalled` says `cannot tell` with the reason, and no way is named.
 A request goes all the same, and one for each such unit is enough until the next gap.

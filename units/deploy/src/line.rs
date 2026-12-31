@@ -55,16 +55,19 @@ impl Line {
         false
     }
 
-    /// Drop what is not in use, and keep what it says of the others.
+    /// Drop what is not in use, and keep what it says of the others. An end of the line after
+    /// one in use stays whatever its time: the next landing begins there, and no other commit
+    /// would have what is known to come before it.
     pub(crate) fn prune(&mut self, used: &Set<String>) {
         let inner: Set<_> = self.0.values().flat_map(|c| &c.after).collect();
-        // Of one time, the end of the line stays.
+        let is_end =
+            |id: &String| !inner.contains(id) && used.iter().any(|before| self.before(before, id));
         let mut rest: Vec<_> = self
             .0
             .iter()
-            .filter(|(id, _)| !used.contains(*id))
+            .filter(|(id, _)| !used.contains(*id) && !is_end(id))
             .collect();
-        rest.sort_unstable_by_key(|(id, c)| std::cmp::Reverse((c.at, !inner.contains(id), *id)));
+        rest.sort_unstable_by_key(|(id, c)| std::cmp::Reverse((c.at, *id)));
         let old: Vec<_> = rest
             .into_iter()
             .skip(LATEST)
@@ -157,10 +160,26 @@ mod tests {
         // An old one that is given again takes no place of a later one.
         line.link(&landing(99, 100), 100);
         line.prune(&used);
-        assert_eq!(line.0.len(), LATEST + used.len());
+        // The end of the line stays beside them.
+        assert_eq!(line.0.len(), LATEST + used.len() + 1);
         assert!(line.0.values().all(|c| c.after.len() <= 1));
         line.link(&landing(500, 501), 501);
         assert!(line.before(&id(5), &id(40)) && line.before(&id(40), &id(501)));
         assert!(!line.before(&id(40), &id(5)));
+    }
+
+    #[test]
+    fn a_clock_that_was_put_back_does_not_cut_off_the_end() {
+        let mut line = Line::default();
+        let used = Set::from([id(1)]);
+        for to in 1..=30 {
+            line.link(&landing(to - 1, to), 1000);
+        }
+        for to in 31..=60 {
+            line.link(&landing(to - 1, to), 10);
+            line.prune(&used);
+        }
+        assert!(line.before(&id(1), &id(60)));
+        assert!(line.0.len() <= LATEST + used.len() + 1);
     }
 }
