@@ -587,7 +587,7 @@ async fn a_start_opens_its_consumer_before_up_and_reads_it_after() {
     service.stop().await.unwrap();
 }
 
-async fn overwrite(c: &Ctx, key: &str, value: Value) {
+pub(super) async fn overwrite(c: &Ctx, key: &str, value: Value) {
     let key = format!("doc.state.{key}");
     let old = c.hub.doc_get(&key).await.unwrap().unwrap();
     c.hub.doc_update(&key, value, old.revision).await.unwrap();
@@ -665,14 +665,14 @@ async fn a_usual_row_of_another_build_is_mended_without_a_full_read() {
     assert_eq!(get(&c, "usual.demo").await, good);
 }
 
-fn issue(number: u64) -> Value {
+pub(super) fn issue(number: u64) -> Value {
     let mut issue = example("evt.forge.issue.v1", "opened-with-text");
     issue["body"]["number"] = json!(number);
     issue
 }
 
 /// The folds that have a saved picture. No part is without one, and none lacks a part.
-async fn saved_folds(c: &Ctx) -> Vec<String> {
+pub(super) async fn saved_folds(c: &Ctx) -> Vec<String> {
     let heads = "doc.state.picture.head.";
     let (mut folds, mut parts, mut named) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
     for key in c.hub.doc_keys("doc.state.picture.").await.unwrap() {
@@ -770,7 +770,7 @@ async fn rebuild_key(p: &Projector, c: &Ctx, key: &str, seq: u64) -> hgl_ai_kit:
 }
 
 /// Whether a start of `fold` can use a saved picture.
-async fn usable(c: &Ctx, fold: &str) -> bool {
+pub(super) async fn usable(c: &Ctx, fold: &str) -> bool {
     let key = format!("doc.state.picture.head.{fold}");
     let head = c.hub.doc_get(&key).await.unwrap();
     let epoch = get(c, "event.writer").await["epoch"].clone();

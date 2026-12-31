@@ -1,5 +1,5 @@
 //! The program: the service with `serve`, else one command of `command.rs`.
-use crate::{Projector, Shown, redact::single_line};
+use crate::{BesideReads, Projector, Shown, redact::single_line};
 use anyhow::{Context, Result};
 use hgl_ai_kit::{
     Check, UtcClock,
@@ -20,19 +20,32 @@ struct Settings {
     /// As it stands in the file: only the service and the health look at it, so a
     /// bad one stops no command.
     usual_durations: Option<Value>,
+    /// The same.
+    beside_reads_per_second: Option<Value>,
 }
 impl Settings {
     fn load(ctx: &Ctx) -> Result<Self> {
         Ok(settings::load_from(&ctx.host_file()?, "state")?)
     }
     fn shown(&self) -> Result<Shown> {
-        let Some(given) = &self.usual_durations else {
-            return Ok(Shown::default());
-        };
-        let durations = given.as_i64();
-        Shown::new(durations.context("[state]: usual_durations is not a whole number")?)
-            .context("[state]")
+        number(&self.usual_durations, "usual_durations", Shown::new)
     }
+    fn beside(&self) -> Result<BesideReads> {
+        let name = "beside_reads_per_second";
+        number(&self.beside_reads_per_second, name, BesideReads::new)
+    }
+}
+fn number<T: Default>(
+    given: &Option<Value>,
+    name: &str,
+    new: impl Fn(i64) -> Result<T>,
+) -> Result<T> {
+    let Some(given) = given else {
+        return Ok(T::default());
+    };
+    let number = given.as_i64();
+    new(number.with_context(|| format!("[state]: {name} is not a whole number"))?)
+        .context("[state]")
 }
 
 pub struct Program;
@@ -48,12 +61,12 @@ impl Command for Program {
         let mut checks = Vec::with_capacity(3);
         match load_settings(ctx) {
             Ok(settings) => {
-                checks.push(match settings.shown() {
+                checks.push(match settings.shown().and_then(|_| settings.beside()) {
                     Ok(_) => Check::ok("settings", "[state.hub] loaded"),
                     Err(error) => Check::fail(
                         "settings",
                         single_line(&format!("{error:#}"), 256),
-                        "correct usual_durations in [state] of the host file, or take it out",
+                        "correct that key in [state] of the host file, or take it out",
                     ),
                 });
                 checks.push(check_credential(&settings.hub));
@@ -94,10 +107,11 @@ impl Command for Program {
                 // The service connects as itself, never by a turn's relay.
                 if ctx.args.is_empty() || ctx.args == ["serve"] {
                     let settings = Settings::load(ctx)?;
-                    let (cfg, shown) = (&settings.hub, settings.shown()?);
+                    let cfg = &settings.hub;
+                    let (shown, beside) = (settings.shown()?, settings.beside()?);
                     let clock = Arc::new(UtcClock);
                     let hub = NatsHub::connect(&cfg.url, &cfg.credential_path()?, clock).await?;
-                    let projector = Projector::showing(shown);
+                    let projector = Projector::configured(shown, beside);
                     let running = crate::start_with(Arc::new(hub), projector).await?;
                     running.join().await?;
                     return Ok(Done::new(Value::Null, ""));
@@ -288,6 +302,25 @@ mod tests {
             assert_eq!(settings.hub.url, "hub", "{bad}");
             let why = format!("{:#}", settings.shown().unwrap_err());
             assert!(why.contains("usual_durations"), "{bad}: {why}");
+        }
+    }
+
+    #[test]
+    fn only_the_service_reads_beside_reads_per_second() {
+        let read = |line: &str| {
+            let table =
+                format!("[state]\n{line}\n[state.hub]\nurl = \"hub\"\ncredential = \"key\"\n");
+            let path = std::path::Path::new("host.toml");
+            settings::parse_at::<Settings>(&table, path, "state").unwrap()
+        };
+        assert_eq!(read("").beside().unwrap(), BesideReads::default());
+        let slow = read("beside_reads_per_second = 40").beside().unwrap();
+        assert_eq!(slow, BesideReads::new(40).unwrap());
+        for bad in ["0", "-3", "10001", "1.5", "\"many\""] {
+            let settings = read(&format!("beside_reads_per_second = {bad}"));
+            assert_eq!(settings.hub.url, "hub", "{bad}");
+            let why = format!("{:#}", settings.beside().unwrap_err());
+            assert!(why.contains("beside_reads_per_second"), "{bad}: {why}");
         }
     }
 

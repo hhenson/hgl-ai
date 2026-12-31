@@ -1,5 +1,6 @@
 //! State is a single writer. The stream position orders all folds, including
 //! a delivery restored by unskip. There is no subscription to NOTE.
+mod beside;
 pub mod command;
 mod days;
 mod delivery;
@@ -18,10 +19,12 @@ mod thread;
 mod usual;
 
 use anyhow::{Context, Result, ensure};
+pub use beside::Round;
 use hgl_ai_kit::{
     Changed, Check, Ctx, Delivery, Doc, Handled, Hub, HubError, Message, Override, Place, Service,
     Unit, WayOutcome, clock::utc_stamp, hub::EVENTS,
 };
+pub use reading::BesideReads;
 use reading::Reading;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1299,10 +1302,16 @@ fn read_named_doc<'a, T: Send + 'a>(
 fn index_reads<'a>(
     hub: &'a dyn Hub,
     places: &'a [u64],
+    reading: &'a Reading,
 ) -> futures::stream::BoxStream<'a, Result<Entry>> {
     use futures::{StreamExt, stream};
 
-    stream::iter(places.iter().map(move |&seq| Entry::read(hub, seq)))
+    stream::iter(places)
+        .then(move |&seq| async move {
+            reading.turn(hub.clock().as_ref()).await;
+            seq
+        })
+        .map(move |seq| Entry::read(hub, seq))
         .buffered(INDEX_READS)
         .boxed()
 }
@@ -1315,7 +1324,7 @@ async fn read_entries(
 ) -> Result<Vec<Entry>> {
     use futures::StreamExt;
 
-    let mut reads = index_reads(hub, places);
+    let mut reads = index_reads(hub, places, reading);
     let mut entries = Vec::with_capacity(places.len());
     reading.step(what, 0, places.len()).await;
     while let Some(entry) = reads.next().await {
@@ -1365,7 +1374,7 @@ async fn replay(
     let mut decisions = BTreeMap::new();
     let mut excluded = BTreeMap::new();
     let mut pending_tail = None;
-    let mut reads = index_reads(hub, &places);
+    let mut reads = index_reads(hub, &places, reading);
     reading.step("events read", 0, total).await;
     while let Some(entry) = reads.next().await {
         let entry = entry?;
@@ -1775,6 +1784,17 @@ impl Projector {
         Self(Arc::new(Inner {
             every: saved::Every(events),
             reading: Reading::of(saved::Fold(fold.into())),
+            ..Default::default()
+        }))
+    }
+
+    /// With the settings of the service: the durations that `doc.state.usual` shows,
+    /// and the pace of [`Projector::read_beside`].
+    pub fn configured(durations: Shown, beside: BesideReads) -> Self {
+        let mut reading = Reading::showing(durations);
+        reading.beside_reads = Some(beside);
+        Self(Arc::new(Inner {
+            reading,
             ..Default::default()
         }))
     }
