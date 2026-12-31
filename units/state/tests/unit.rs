@@ -24,6 +24,9 @@ fn msg(mut v: Value, seq: u64) -> Message {
     v["env"]["id"] = json!(format!("event-{seq}"));
     Message::decode(&serde_json::to_vec(&v).unwrap(), Place::new("EVT", seq)).unwrap()
 }
+/// Names the saved picture of this build.
+const HEAD: &str = concat!("picture.head.", env!("HGL_STATE_FOLD"));
+
 fn context() -> (MemoryHub, Ctx) {
     let (bus, _) = MemoryHub::scripted();
     let ctx = Ctx {
@@ -9783,7 +9786,7 @@ async fn reader_stopped_stalls_are_recorded_and_replayed() {
         // The first projector leaves only the index. Save the cold replay
         // so we can check its event IDs even though the stall has no task row.
         apply(&Projector::saving_every(1), &c, stall, 1).await;
-        let head = get(&c, "picture.head").await;
+        let head = get(&c, HEAD).await;
         let ids = head["sections"]
             .as_array()
             .unwrap()

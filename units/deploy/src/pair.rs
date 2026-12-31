@@ -91,6 +91,9 @@ pub enum Step {
     Start(Slot),
     /// Wait until it is healthy. This fails once health is `Bad`.
     Healthy(Slot),
+    /// The same for a slot that the journal is switching to. Once health is `Bad`, the journal
+    /// says `Failed` for it before this fails, so that the failure outlasts a restart.
+    Confirm(Slot),
     /// Tell it to stop, and do not wait for its end.
     Stop(Slot),
     /// Wait until it has ended by itself.
@@ -209,14 +212,19 @@ pub fn mend(seen: &Seen) -> Result<Vec<Step>, Refused> {
     let (new, switching) = match seen.journal {
         None | Some(Selection::Legacy) => return Err(Refused::Journal),
         Some(Selection::Active(slot)) => return settle(seen, slot),
-        Some(Selection::Starting(new)) => (new, false),
+        Some(Selection::Starting(new) | Selection::Failed(new)) => (new, false),
         Some(Selection::Switching(new)) => (new, true),
     };
     let found = seen.at(new);
     if !switching || found.release.is_none() || found.health == Health::Bad {
         return Ok(take_back(seen, new));
     }
-    let mut steps = up(found, new);
+    let (old, mut steps) = (new.other(), vec![]);
+    // Only after a change by hand. If the check fails, a boot has to start the old slot.
+    if !seen.at(old).boots && seen.at(old).release.is_some() {
+        steps.push(Step::Boots(old, true));
+    }
+    steps.extend(up(found, new, Step::Confirm(new)));
     steps.extend(take_over(seen, new, found.mark == Mark::Proved));
     Ok(steps)
 }
@@ -261,18 +269,30 @@ fn way_back(seen: &Seen) -> Result<(Slot, &str), Refused> {
 }
 
 /// The new slot is healthy. It starts at boot before the journal selects it, and the old one
-/// until after that. So a boot at any moment starts a slot that may serve. Its mark comes last:
-/// a version that fails in the switch is none to go back to.
+/// until the switch is over. So a boot at any moment starts a slot that may serve, and
+/// `take_back` needs one write of the journal to change which one. The mark of the new slot
+/// comes last: a version that fails in the switch is none to go back to.
 fn take_over(seen: &Seen, new: Slot, proved: bool) -> Vec<Step> {
+    let old = new.other();
+    let old_found = seen.at(old);
     let mut steps = vec![];
     if !seen.at(new).boots {
         steps.push(Step::Boots(new, true));
     }
     if seen.journal != Some(Selection::Switching(new)) {
+        if !old_found.boots && old_found.release.is_some() {
+            steps.push(Step::Boots(old, true));
+        }
         steps.push(Step::Journal(Selection::Switching(new)));
     }
-    steps.extend(retire(seen, new.other()));
+    if old_found.service == Service::Runs {
+        steps.push(Step::Stop(old));
+    }
     steps.push(Step::Journal(Selection::Active(new)));
+    // Here or in `mend`, it was turned on if the slot has a program.
+    if old_found.boots || old_found.release.is_some() {
+        steps.push(Step::Boots(old, false));
+    }
     if !proved {
         steps.push(Step::Mark(new, Mark::Proved));
     }
@@ -280,21 +300,21 @@ fn take_over(seen: &Seen, new: Slot, proved: bool) -> Vec<Step> {
 }
 
 /// The new slot goes, and the old one is in charge, also of a pair that had no program: it has
-/// none again. The new program goes too, unless it was proved. Once
-/// the journal says `start`, no repeat of this starts the new slot. A boot still can, until
-/// `Boots(new, false)`.
+/// none again. The new program goes too, unless it was proved. Once the journal says `fail`,
+/// neither a repeat of this nor a boot starts the new slot.
 fn take_back(seen: &Seen, new: Slot) -> Vec<Step> {
     let old = new.other();
     let (old_found, found) = (seen.at(old), seen.at(new));
     let empty = old_found.release.is_none();
     let mut steps = vec![];
-    // Before the journal lets it serve again, so that a boot then starts it.
+    // Before the journal lets it serve again, so that a boot then starts it. `take_over` left
+    // it on, so after a switch this is only for a change by hand.
     if !old_found.boots && !empty {
         steps.push(Step::Boots(old, true));
     }
-    if seen.journal != Some(Selection::Starting(new)) {
-        // By this a repeat knows that the new slot failed.
-        steps.push(Step::Journal(Selection::Starting(new)));
+    if seen.journal != Some(Selection::Failed(new)) {
+        // One write: a repeat knows that the new slot failed, and a boot starts the old one.
+        steps.push(Step::Journal(Selection::Failed(new)));
     }
     if found.boots {
         steps.push(Step::Boots(new, false));
@@ -308,7 +328,7 @@ fn take_back(seen: &Seen, new: Slot) -> Vec<Step> {
     // Before the start: if the old version does not start either, a roll is possible again.
     steps.push(Step::Journal(Selection::Active(old)));
     if !empty && old_found.service != Service::Runs {
-        steps.extend(up(old_found, old));
+        steps.extend(up(old_found, old, Step::Healthy(old)));
     }
     steps
 }
@@ -337,7 +357,7 @@ fn settle(seen: &Seen, slot: Slot) -> Result<Vec<Step>, Refused> {
     }
     let unproved = found.mark != Mark::Proved;
     if found.service != Service::Runs || (unproved && found.health != Health::Bad) {
-        steps.extend(up(found, slot));
+        steps.extend(up(found, slot, Step::Healthy(slot)));
         if unproved {
             steps.push(Step::Mark(slot, Mark::Proved));
         }
@@ -371,8 +391,8 @@ fn retire(seen: &Seen, slot: Slot) -> Vec<Step> {
     steps
 }
 
-/// Until the slot runs and is healthy. Windows starts no service that is still stopping.
-fn up(found: &Found, slot: Slot) -> Vec<Step> {
+/// Until the slot runs and is healthy, by `check`. Windows starts no service that is still stopping.
+fn up(found: &Found, slot: Slot, check: Step) -> Vec<Step> {
     let mut steps = vec![];
     if found.service == Service::Stopping {
         steps.push(Step::Ended(slot));
@@ -382,7 +402,7 @@ fn up(found: &Found, slot: Slot) -> Vec<Step> {
     } else if found.health == Health::Good {
         return steps;
     }
-    steps.push(Step::Healthy(slot));
+    steps.push(check);
     steps
 }
 
