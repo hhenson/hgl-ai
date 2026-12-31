@@ -278,6 +278,60 @@ fn a_result_of_a_repository_names_what_its_plan_has_on_another_platform() {
     }
 }
 
+/// A run that was asked in full has no path filter, and a submodule that Git is told to
+/// ignore is a change all the same.
+#[test]
+fn a_result_of_a_repository_is_compared_with_the_builders_options() {
+    let f = Fixture::new();
+    let git = |args: &[&str]| f.git.run(&f.src, args).unwrap();
+    let link = |to: &str| {
+        git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{to},dep"),
+        ])
+    };
+    let steps = [
+        ("docs", "paths = ['docs/**']"),
+        ("night", "on = ['nightly']"),
+    ]
+    .map(|(name, more)| {
+        format!("[[step]]\nname = '{name}'\nrun = 'a'\nplatforms = ['macos']\n{more}\n")
+    });
+    let tests = "[release]\npaths = ['dep']\nsteps = ['night']\n".to_owned() + &steps.concat();
+    f.commit_text("tests.toml", &tests, "q12-fix");
+    let modules = "[submodule \"dep\"]\n\tpath = dep\n\turl = ./dep\n\tignore = all\n";
+    f.commit_text(".gitmodules", modules, "q12-fix");
+    fs::create_dir(f.src.join("dep")).unwrap();
+    for to in ["1", "2"] {
+        link(&to.repeat(40));
+        git(&["commit", "-q", "-m", to]);
+    }
+    git(&["push", "-q", "origin", "HEAD:q12-fix"]);
+    let (moved, before) = (f.head(), git(&["rev-parse", "HEAD~1"]).trim().to_owned());
+
+    let first = f.turn(&assign());
+    let build = find(&first, "req.builder.run").unwrap()["body"].clone();
+    let pass = f.result_of(&first, &build, "20261219T110000Z-host-a-impl-demo-12-1-2");
+    let no = "docs, macos (the change does not touch its paths).";
+    let full = json!({"body":{"full":true}});
+    for (compared, asked, named) in [
+        (&before, json!({}), "docs, macos; night, macos."),
+        (&moved, json!({}), no),
+        (&moved, json!({"request":full}), "docs, macos."),
+        (&moved, json!({"event":full}), "docs, macos."),
+    ] {
+        let more = json!({"unit":"repository","test_plan":[],"compared":compared,"asked":asked});
+        f.built_as(&build, more);
+        let text = f.ready_text(&pass);
+        assert!(
+            text.contains(&format!("Not run here: {named}")),
+            "{asked}: {text}"
+        );
+    }
+}
+
 #[test]
 fn a_refused_push_sends_no_build() {
     let f = agent(&format!(

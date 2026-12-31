@@ -185,7 +185,12 @@ fn read(trees: &Trees, build: &Value, head: &str, os: &str) -> Result<Option<Str
     } else if let Some(base) = build["compared"].as_str() {
         crate::check_head(base)?;
         let touches = |paths: &[String]| touches(trees, base, head, paths);
-        Policy::planned(&tests, build["full"] == true, Some(&touches))?
+        // The build's record keeps what it was asked, by a request or by an event.
+        let asked = &build["asked"];
+        let mut asked = ["request", "event"]
+            .iter()
+            .map(|by| &asked[by]["body"]["full"]);
+        Policy::planned(&tests, asked.any(|full| full == true), Some(&touches))?
     } else {
         Policy::planned(&tests, false, None)?
     };
@@ -198,13 +203,18 @@ fn read(trees: &Trees, build: &Value, head: &str, os: &str) -> Result<Option<Str
     line(&tests, &policy, os, unit)
 }
 
-/// Whether a path that one of `globs` matches differs between the two commits.
+/// Whether a path that one of `globs` matches differs between the two commits, by the
+/// builder's comparison (`diff_status` in `units/builder/src/selection.rs`): a submodule
+/// counts whatever its `ignore` says, and what Git warns of is no answer.
 fn touches(trees: &Trees, base: &str, head: &str, globs: &[String]) -> Result<bool> {
-    let options = "--no-literal-pathspecs diff --quiet --no-ext-diff --no-renames";
-    let mut args: Vec<_> = options.split(' ').map(String::from).collect();
+    let git = "--no-replace-objects --no-literal-pathspecs diff";
+    let diff = "--quiet --no-ext-diff --no-renames --no-relative --ignore-submodules=none";
+    let options = git.split(' ').chain(diff.split(' '));
+    let mut args: Vec<_> = options.map(String::from).collect();
     args.extend([base, head, "--"].map(String::from));
     args.extend(globs.iter().map(|p| format!(":(top,glob){p}")));
-    match trees.git.output(&trees.checkout, args)?.code {
+    let out = trees.git.output(&trees.checkout, args)?;
+    match out.code.filter(|_| out.stderr.is_empty()) {
         Some(0) => Ok(false),
         Some(1) => Ok(true),
         code => bail!("the change cannot be compared: git diff ended with {code:?}"),
