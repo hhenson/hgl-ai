@@ -126,8 +126,13 @@ fn read(req: &Message) -> Result<Ask, String> {
     if req.env.sender != "operator" {
         return Err("only the operator takes a step".into());
     }
-    if req.env.v != 2 || !crate::schema::accepts("override.coordinator.v2", b) {
-        return Err("not an override.coordinator.v2".into());
+    // v3 has the ways of v2 as they were, and those of a standing role (place.rs).
+    let contract = match req.env.v {
+        3 => "override.coordinator.v3",
+        _ => "override.coordinator.v2",
+    };
+    if !(2..=3).contains(&req.env.v) || !crate::schema::accepts(contract, b) {
+        return Err(format!("not an {contract}"));
     }
     if b["way"] != "step" {
         return Err(format!("the way {} is not served yet", b["way"]));

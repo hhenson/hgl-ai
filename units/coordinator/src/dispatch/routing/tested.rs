@@ -116,25 +116,44 @@ async fn read(hub: &dyn Hub, prefix: &str, id: &Value) -> Result<Option<Value>> 
 
 const BUILDS: &str = "doc.builder.build.";
 
-/// Whether a run at this head passed and still counts, however old it is.
-pub(super) async fn passed_at(hub: &dyn Hub, runs: &[Tested], head: &str) -> Result<bool> {
-    for run in runs.iter().rev().filter(|run| run.head == head) {
-        if Box::pin(in_force(hub, run)).await?.is_some() {
-            return Ok(true);
+/// Whether a run at this head passed and still counts, however old it is: one of
+/// the row, or one that an ask in `admitted` names, whose verdict may not be in the
+/// row yet. The bridge's snapshot is of the admission, so the tester's record has
+/// to say that one now.
+///
+/// The tester can fence another retry than the one that passed, before the builder
+/// links the new build. That voids each result of the build, which is of one ask
+/// alone. The rule is the bridge's (`fenced` in units/bridge/src/replies.rs).
+pub(super) async fn passed_at(
+    hub: &dyn Hub,
+    runs: &[Tested],
+    admitted: &[&Value],
+    head: &str,
+    reads: usize,
+) -> Result<bool> {
+    let mut passed = Vec::new();
+    for run in runs.iter().filter(|run| run.head == head) {
+        passed.extend(Box::pin(in_force(hub, run)).await?.map(|(said, _)| said));
+    }
+    for ask in admitted {
+        let run = read(hub, RUNS, &ask["result"]["test"]["id"]).await?;
+        if let Some(run) = run
+            && run["purpose"] == "ready"
+            && run["status"] == "pass"
+            && !taken_back(&run)
+            && Box::pin(stands(hub, &run, head)).await?.is_some()
+        {
+            passed.push(run);
         }
     }
-    Ok(false)
-}
-
-/// The same of the run that this admitted ask names, whose verdict may not be in
-/// the row yet. The bridge's snapshot is of the admission, so the tester's record
-/// has to say it now.
-pub(super) async fn admitted_at(hub: &dyn Hub, ask: &Value, head: &str) -> Result<bool> {
-    let run = read(hub, RUNS, &ask["result"]["test"]["id"]).await?;
-    let Some(run) = run.filter(|run| run["purpose"] == "ready" && run["status"] == "pass") else {
+    let builds: BTreeSet<_> = passed.iter().filter_map(|r| r["build"].as_str()).collect();
+    let Some(oldest) = builds.first() else {
         return Ok(false);
     };
-    Ok(!taken_back(&run) && Box::pin(stands(hub, &run, head)).await?.is_some())
+    let fence = |r: &Value| r["ready_rebuild"] == true;
+    let fences = made_since(hub, (RUNS, oldest), reads, fence).await?;
+    let fenced = |build: &str| fences.iter().any(|r| r["asked"]["event"]["build"] == build);
+    Ok(builds.iter().any(|build| !fenced(build)))
 }
 
 /// Whether this build and the one whose work it states stand. A fence replaces
@@ -182,18 +201,6 @@ async fn in_force(hub: &dyn Hub, run: &Tested) -> Result<Option<(Value, Option<V
     Ok(build.map(|build| (said, build)))
 }
 
-/// Whether the tester fenced a run of this build. That can be another retry than
-/// the one that passed, and it comes before the builder links the new build. It
-/// voids each result of the build, which is of one ask alone. The rule is the
-/// bridge's (`fenced` in units/bridge/src/replies.rs).
-async fn fenced(hub: &dyn Hub, build: &Value) -> Result<bool> {
-    let Some(id) = build.as_str().filter(|id| is_id(id)) else {
-        return Ok(false);
-    };
-    let ours = |r: &Value| r["asked"]["event"]["build"] == id && r["ready_rebuild"] == true;
-    Ok(!made_since(hub, RUNS, id, ours).await?.is_empty())
-}
-
 /// The build that this run tested, if it is on record, where what the run says of
 /// this head still stands. None where it does not.
 async fn stands(hub: &dyn Hub, said: &Value, head: &str) -> Result<Option<Option<Value>>> {
@@ -201,7 +208,6 @@ async fn stands(hub: &dyn Hub, said: &Value, head: &str) -> Result<Option<Option
     if said["head"] != head
         || build.as_ref().is_some_and(|b| !pair(said, b))
         || !build_stands(hub, build.as_ref()).await?
-        || fenced(hub, &said["build"]).await?
     {
         return Ok(None);
     }

@@ -89,7 +89,7 @@ impl<T: Shape> Following<T> {
     }
 }
 
-/// The five sets.
+/// The six sets.
 #[derive(Default)]
 pub(super) struct Sets {
     pub seats: Set<Seats>,
@@ -97,6 +97,7 @@ pub(super) struct Sets {
     pub pulls: Set<Pulls>,
     pub questions: Set<Questions>,
     pub usage: Set<Usage>,
+    pub served: Set<Served>,
 }
 
 /// The bridges' seats.
@@ -401,6 +402,33 @@ impl Shape for Usage {
 
 impl Usage {
     pub fn records(&self) -> Vec<crate::UsageRecord> {
+        self.0.values().cloned().collect()
+    }
+}
+
+/// By the key of its document, where each standing role serves (place.rs).
+#[derive(Clone, Default)]
+pub(super) struct Served(BTreeMap<String, (String, allowance::Offered)>);
+
+impl Shape for Served {
+    const PREFIX: &'static str = crate::place::PREFIX;
+
+    fn change(&mut self, key: &str, _: Option<&Doc>, new: Option<&Arc<Doc>>) -> Result<()> {
+        self.0.remove(key);
+        // One that cannot be read holds up no task: the role then counts at its row's
+        // own account, and the watcher of the places names the document.
+        if let Some(new) = new
+            && let Some(seat) = new.value["seat"].as_str()
+            && let Ok(at) = serde_json::from_value(new.value["place"].clone())
+        {
+            self.0.insert(key.into(), (seat.into(), at));
+        }
+        Ok(())
+    }
+}
+
+impl Served {
+    pub fn seats(&self) -> BTreeMap<String, allowance::Offered> {
         self.0.values().cloned().collect()
     }
 }

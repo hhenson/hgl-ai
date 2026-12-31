@@ -865,6 +865,42 @@ async fn a_pass_at_the_present_head_takes_back_the_refusal_of_the_old_one() {
     }
 }
 
+/// However many runs passed there, the tester's runs are listed once, and not at
+/// all while the hand-back could not go out.
+#[tokio::test]
+async fn the_runs_of_every_task_are_listed_once_for_a_refusal_that_can_go_out() {
+    let (p, _, ctx) = coding().await;
+    let ready = sent(&p, &ctx, "ready-1").await;
+    build(&p, BUILD, |b| b["head"] = json!(NEXT)).await;
+    for id in [RUN, "20261220-020300-cd0004"] {
+        play(&ctx, &verdict(&p, id, NEXT, |_| ())).await;
+        run_doc(&p, id, |r| r["head"] = json!(NEXT)).await;
+    }
+    // Another task's fence voids nothing here.
+    run_doc(&p, "20261220-020400-cd0005", |r| {
+        r["asked"]["event"]["build"] = json!(RETRY);
+        r["ready_rebuild"] = json!(true);
+    })
+    .await;
+    asked(&p, NEXT, |d| d["asks"] = json!([])).await;
+    let m = left(&p, &ready);
+    let (counting, calls) = super::altered::counted(&ctx);
+    let lists = || {
+        let calls = calls.lock().unwrap();
+        let runs = calls.iter().filter(|c| *c == "doc_keys doc.tester.run.");
+        runs.count()
+    };
+    assert_eq!(follows().handle(&counting, &m).await, Handled::Done);
+    assert_eq!(lists(), 0);
+    let served = offer(&p, "rules-1");
+    assert_eq!(
+        played(false).handle(&counting, &served).await,
+        Handled::Done
+    );
+    assert_eq!(lists(), 1);
+    silent(&p);
+}
+
 /// A hand-back that waits is judged by what the present head has once it can go.
 #[tokio::test]
 async fn a_queued_hand_back_goes_once_the_new_head_builds() {

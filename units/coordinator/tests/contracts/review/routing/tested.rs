@@ -108,6 +108,29 @@ async fn a_review_request_has_the_record_of_the_run_at_its_head() {
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
+/// The work of other tasks costs a review request nothing.
+#[tokio::test]
+async fn a_review_request_lists_no_runs_and_no_builds() {
+    let (p, unit, ctx, _) = setup_route(14, true, false).await;
+    upgrade(&p, 20);
+    let _a = p.answer_requests(&unit).await;
+    build(&p, BUILD, |_| ()).await;
+    give(&ctx, &verdict(&p, RUN, HEAD, |_| ())).await;
+    let (counting, calls) = altered::counted(&ctx);
+    give(&counting, &passed(&p, "ready-1", RUN)).await;
+    assert!(text(&asks(&p)[0]).contains(RECORD));
+    let calls = calls.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("doc_get doc.builder.build."))
+    );
+    for prefix in ["doc.tester.run.", "doc.builder.build."] {
+        let list = format!("doc_keys {prefix}");
+        assert!(!calls.contains(&list), "{calls:?}");
+    }
+}
+
 /// The tester's first version of the verdict is of the head alone.
 #[tokio::test]
 async fn a_verdict_of_the_first_version_counts_too() {

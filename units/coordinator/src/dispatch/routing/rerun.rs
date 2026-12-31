@@ -16,6 +16,7 @@ use crate::{
     again::{self, Later, RUN},
     events::NotRun,
 };
+use futures::StreamExt;
 use hgl_ai_kit::Time;
 
 /// The work of one ask of a worker, for as long as the task lasts.
@@ -440,19 +441,26 @@ async fn tell(
 pub(super) const RUNS: &str = "doc.tester.run.";
 
 /// The records of this kind that `ours` takes, made in the second of the work
-/// `since` or later.
+/// `since` or later, with so many `reads` at once. No key names an ask, so this
+/// goes through the work of every task since then: only for what is rare.
 pub(super) async fn made_since(
     hub: &dyn Hub,
-    prefix: &str,
-    since: &str,
+    (prefix, since): (&str, &str),
+    reads: usize,
     ours: impl Fn(&Value) -> bool,
 ) -> Result<Vec<Value>> {
-    let mut found = Vec::new();
-    for key in hub.doc_keys(prefix).await? {
+    let mut keys = hub.doc_keys(prefix).await?;
+    keys.retain(|key| {
         let id = key.strip_prefix(prefix).unwrap_or_default();
-        if id.get(..15) >= since.get(..15)
-            && let Some(doc) = hub.doc_get(&key).await?
-            && doc.value["id"] == id
+        id.get(..15) >= since.get(..15)
+    });
+    let mut docs = futures::stream::iter(keys)
+        .map(|key| async move { hub.doc_get(&key).await })
+        .buffered(reads);
+    let mut found = Vec::new();
+    while let Some(doc) = docs.next().await {
+        if let Some(doc) = doc?
+            && doc.name.strip_prefix(prefix) == doc.value["id"].as_str()
             && ours(&doc.value)
         {
             found.push(doc.value);
@@ -483,12 +491,13 @@ pub(super) async fn builds_at(
     hub: &dyn Hub,
     ask: &Value,
     reruns: &[Rerun],
+    reads: usize,
 ) -> Result<Option<String>> {
     let (Some(id), Some(first)) = (ask["id"].as_str(), ask["ref"].as_str()) else {
         return Ok(None);
     };
     let ours = |b: &Value| b["asked"]["request"]["env"]["id"] == id;
-    let builds = made_since(hub, "doc.builder.build.", first, ours).await?;
+    let builds = made_since(hub, ("doc.builder.build.", first), reads, ours).await?;
     let build = newest_try(&builds);
     let mut over = build.is_some_and(|b| b["status"] == "stopped")
         || reruns.iter().any(|r| r.given_up(false, id, build));
@@ -499,7 +508,7 @@ pub(super) async fn builds_at(
             let event = &r["asked"]["event"];
             event["ask"] == id && event["build"] == made
         };
-        let runs = made_since(hub, RUNS, made, ours).await?;
+        let runs = made_since(hub, (RUNS, made), reads, ours).await?;
         if let Some(run) = newest_try(&runs) {
             over |= run["status"] == "stopped"
                 || reruns.iter().any(|r| r.given_up(true, id, Some(run)));

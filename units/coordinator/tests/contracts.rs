@@ -190,6 +190,13 @@ async fn play_examples(roots: &[PathBuf]) -> contract::Report {
         .findings
         .retain(|f| !(f.contains(good) && f.contains("there is no escalation")));
     assert_eq!(all - report.findings.len(), 1, "{:?}", report.findings);
+    // The rules of the examples have no architect. place.rs plays the request in full.
+    let good = "req.coordinator.move.v1.examples/ok/architect.json: ";
+    let all = report.findings.len();
+    report
+        .findings
+        .retain(|f| !(f.contains(good) && f.contains("there is no standing role architect")));
+    assert_eq!(all - report.findings.len(), 1, "{:?}", report.findings);
     // Nor does an example prove whose pull request the good requests for the
     // review of a landed head name. review/routing/landed.rs plays those in full.
     let good = "req.coordinator.review.v1.examples/ok/";
@@ -1975,6 +1982,8 @@ mod helper;
 mod landing;
 #[path = "contracts/late_state.rs"]
 mod late_state;
+#[path = "contracts/place.rs"]
+mod place;
 #[path = "contracts/question.rs"]
 mod question;
 #[path = "contracts/reads.rs"]
