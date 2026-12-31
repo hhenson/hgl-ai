@@ -1459,6 +1459,9 @@ mod contract_read;
 #[path = "routing/effort.rs"]
 mod effort_offers;
 
+#[path = "routing/watch_faults.rs"]
+mod watch_faults;
+
 #[tokio::test]
 async fn five_moves_for_sixty_waiting_changes() {
     let (p, _, ctx, _answering) = answered().await;
