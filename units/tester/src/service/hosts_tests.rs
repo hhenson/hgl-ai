@@ -90,35 +90,54 @@ fn ctx(h: &Bus) -> Ctx {
 }
 
 #[tokio::test(start_paused = true)]
-async fn stating_the_usual_length_at_start_costs_the_same_with_five_or_five_thousand_runs() {
+async fn placement_closure_and_replacement_cost_the_same_with_five_or_five_thousand_runs() {
     use std::sync::atomic::Ordering;
-    async fn calls(count: usize) -> usize {
+    async fn calls(count: usize) -> Result<[usize; 3]> {
         let mut two = Two::new();
-        let (h, tester) = two.tester("test-a", linux(), &[]);
+        let (h, tester) = two.tester("test-a", mac(), &[("test-b", linux()), ("test-c", linux())]);
         let w = &tester.jobs;
         for i in 0..count {
             let id = format!("20261217-120000-{i:06}");
-            let row = json!({"id":id,"host":"test-a","status":"pass","recipe_rev":7,"wall_ms":42});
-            h.doc_create(&key(&id), row).await.unwrap();
+            h.doc_create(&key(&id), json!({"id":id,"host":"test-a","status":"pass"}))
+                .await?;
         }
         let cut = crate::cut::Cut::new(h.clone());
-        w.history(cut.as_ref()).await.unwrap();
-        let run = json!({"id":OLD,"host":"test-a","status":"running"});
-        h.doc_create(&key(OLD), run.clone()).await.unwrap();
-
-        // Held::newest goes directly to the memory hub. Fail its second call.
-        two.p.hub.cut(&format!("newest:{PREFIX}"), 1);
+        let hub = cut.as_ref();
+        w.history(hub).await?;
+        // Held::newest bypasses Cut. Check that each operation refreshes once.
+        let refresh = format!("newest:{PREFIX}");
+        let calls = || cut.document_calls.swap(0, Ordering::SeqCst) + 1;
         cut.document_calls.store(0, Ordering::SeqCst);
-        w.state_usual(cut.as_ref(), &run, Some(7)).await;
-        let calls = cut.document_calls.load(Ordering::SeqCst);
-        assert_eq!(get(h.as_ref(), OLD).await.unwrap().value["usual_ms"], 42);
+        two.p.hub.cut(&refresh, 3);
+
+        // Both peers lack used. One snapshot must suffice for both.
+        let name = key(OLD);
+        let rev = h
+            .doc_create(&name, json!({"id":OLD,"host":"test-b","status":"queued"}))
+            .await?;
+        let build = json!({"platform":"linux","arch":linux().arch});
+        assert_eq!(w.place(hub, &build).await?.as_deref(), Some("test-c"));
+        let placement = calls();
+
+        let t = json!({"repo":"demo","issue":1});
+        let mut row = json!({"id":OLD,"host":"test-a","status":"pass","repo":"demo","about":t});
+        let rev = h.doc_update(&name, row.clone(), rev).await?;
+        let intake = w.intake_for_close(hub, &t, 1).await?.unwrap();
+        assert!(intake.by_task.as_ref().unwrap()[&t.to_string()].contains(OLD));
+        drop(intake);
+        let closure = calls();
+
+        let id = "20261219-120000-000001";
+        row["replacement"] = json!({"id":id,"host":"test-d","status":"queued"});
+        h.doc_update(&name, row.clone(), rev).await?;
+        assert_eq!(w.named(hub, id, "end").await?.value, row["replacement"]);
+        let replacement = calls();
+
         assert_eq!(cut.holds.load(Ordering::SeqCst), 1);
-        assert!(w.history(h.as_ref()).await.is_err());
-        calls + 1
+        assert!(w.history(hub).await.is_err());
+        Ok([placement, closure, replacement])
     }
-    let small = calls(5).await;
-    assert_eq!(small, 3); // refresh, read and update the running record
-    assert_eq!(calls(5000).await, small);
+    assert_eq!(calls(5000).await.unwrap(), calls(5).await.unwrap());
 }
 
 #[tokio::test(start_paused = true)]

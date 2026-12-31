@@ -225,19 +225,6 @@ mod tests {
     }
 
     #[test]
-    fn the_usual_sample_size_follows_the_host_file() {
-        let (dir, path, followed) = setup();
-        assert_eq!(followed.read().figures.usual_passes, 11);
-        for (size, expected) in [(3, 3), (0, 3), (8, 8)] {
-            let body = format!("usual_passes = {size}\n");
-            std::fs::write(&path, host_toml(dir.path(), &body)).unwrap();
-            let now = followed.read();
-            assert_eq!(now.figures.usual_passes, expected);
-            assert_eq!(now.refused.is_some(), size == 0);
-        }
-    }
-
-    #[test]
     fn a_new_cpu_weight_is_told_and_a_bad_one_changes_nothing() {
         let (dir, path, followed) = setup();
         let mut changes = followed.changes();

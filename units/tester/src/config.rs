@@ -176,8 +176,6 @@ pub struct Figures {
     pub artifact_tries: u32,
     /// How long a run that has ended waits for its last progress events.
     pub progress_wait_seconds: u32,
-    /// Latest matching passes used for the median run duration.
-    pub usual_passes: usize,
     /// What the files that one test step leaves may take together. 0: no limit. The
     /// builder's figure of this name is for what a build step leaves.
     pub step_artifacts_mib: u32,
@@ -217,7 +215,6 @@ impl Default for Figures {
             artifact_wait_seconds: 300,
             artifact_tries: 3,
             progress_wait_seconds: 5,
-            usual_passes: 11,
             step_artifacts_mib: 256,
             build_artifacts_gib: 16,
             standby_return_seconds: 2,
@@ -246,9 +243,6 @@ impl Figures {
         }
         if !(1..=100).contains(&self.artifact_tries) {
             return Err("artifact_tries is not 1 to 100".into());
-        }
-        if self.usual_passes == 0 {
-            return Err("usual_passes must be positive".into());
         }
         if self.progress_wait_seconds > 600 {
             return Err("progress_wait_seconds is not 0 to 600".into());
@@ -378,7 +372,6 @@ impl std::fmt::Display for Figures {
             artifact_wait_seconds: artifact,
             artifact_tries: tries,
             progress_wait_seconds: progress,
-            usual_passes,
             step_artifacts_mib: step,
             build_artifacts_gib: build,
             standby_return_seconds: standby,
@@ -403,7 +396,7 @@ impl std::fmt::Display for Figures {
         write!(
             f,
             "program_slots={program_slots} program_names={program_names} artifact_wait_seconds={artifact} artifact_tries={tries} \
-             progress_wait_seconds={progress} usual_passes={usual_passes} \
+             progress_wait_seconds={progress} \
              step_artifacts_mib={step} build_artifacts_gib={build} \
              standby_return_seconds={standby} rules_retry_seconds={rules} \
              cpu_weight={cpu_weight} peer_grace_seconds={peer_grace_seconds} \
