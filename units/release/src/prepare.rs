@@ -3,7 +3,8 @@
 //! proofs, the reviews and the blockers ([`prove`], hgl-ai#4352), and the rehearsal on GitHub
 //! ([`rehearse`], hgl-ai#4353). It publishes nothing. It writes the unit's documents, asks for
 //! builds, files issues for what is missing, and makes the branch of the rehearsal. Once the
-//! recheck let the run out ([`question`]), [`publish`] does the rest (hgl-ai#4355).
+//! recheck let the run out ([`question`]), [`publish`] tags and publishes (hgl-ai#4355), and
+//! [`outcome`] checks what came out and ends the run (hgl-ai#4356).
 //!
 //! Each step first reads what is there and does only what is missing, and the document is
 //! written by its revision. So a run that was stopped anywhere goes on from its document,
@@ -44,6 +45,7 @@ use crate::{
 };
 
 mod base;
+mod outcome;
 mod past;
 mod prove;
 mod publish;
@@ -708,9 +710,16 @@ impl Preparer {
                         let Some(publisher) = self.publisher.as_deref() else {
                             return Ok(None);
                         };
-                        match Box::pin(self.make_tag(r, &mut held, publisher)).await {
-                            Ok(()) => continue,
-                            Err(e) => (TAG, Err(e)),
+                        // What is out cannot be taken back, so all that follows has to be
+                        // possible first.
+                        match publisher.can_check(r) {
+                            Err(e) => (RECHECK, Err(Late(format!("{e:#}")).into())),
+                            Ok(()) => {
+                                match Box::pin(self.make_tag(r, &mut held, publisher)).await {
+                                    Ok(()) => continue,
+                                    Err(e) => (TAG, Err(e)),
+                                }
+                            }
                         }
                     }
                     Ok(Decided::Reopened) => {

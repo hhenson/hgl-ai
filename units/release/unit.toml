@@ -6,6 +6,7 @@ provides = [
   "doc.release.run.v1",
   "evt.release.stopped.v1",
   "evt.release.question.v1",
+  "evt.release.published.v1",
 ]
 consumes = [
   "evt.scheduler.tick.v1", "evt.lander.landed.v1", "evt.release.published.v1",
