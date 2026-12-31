@@ -1204,14 +1204,23 @@ The record of the passing Ready run follows (#7199, `routing/tested.rs`). It is 
 coordinator's, not the author's, and says so:
 
 - `evt.tester.verdict` of a passing Ready release run of a worker is kept in the task's
-  row by its EVT place, the newest four. It moves nothing: the Ready does.
-- The request takes the newest at its head: head, tree, base, run and build with their
-  hosts, each test and build step with its result and wall time, the skipped steps by
-  their reason, and the counts of the cases. The steps of the build come from
-  `doc.builder.build.<id>`. A verdict that EVT no longer has is read from
-  `doc.tester.run.<id>`, and a run that a `fresh` replaced does not count.
+  row by its EVT place, the newest eight. It moves nothing: the Ready does.
+- The record is of the run that the selected Ready names, the one whose text is quoted.
+  The bridge writes that run under the author's text (`stamp_ready` in
+  `units/roles/src/note_send.rs`), and only a verdict that the coordinator kept proves it.
+- A Ready that names none, such as one by override or by a rule without tests, gets the
+  newest pass at its head from before it. The record then says that nothing ties the two.
+  A verdict from after the Ready is never taken.
+- It has head, tree, base, run and build with their hosts and what they reuse, each test
+  and build step with its result and wall time, the skipped steps by their reason, and
+  the counts of the cases. The steps of the build come from `doc.builder.build.<id>`,
+  whose repository, head, base and tree have to be the verdict's. A verdict that EVT no
+  longer has is read from `doc.tester.run.<id>`.
+- A run does not count once it, its build, or the run or build that these reuse is
+  replaced, by the tester's rules (`units/tester/src/service/in_force.rs`). A fence of a
+  build's Ready run takes back that build for its own ask alone.
 - It has at most 4 KiB as JSON. The last line counts the steps that are left out.
-- With no such run, as after an override or by a rule without tests, it says that.
+- With no such run it says that, and also if the run that the Ready names does not count.
 - The verdict has no names of passed cases and no number for each step, so neither
   has the record. A sign-off request and the review of a landed head have no record.
 

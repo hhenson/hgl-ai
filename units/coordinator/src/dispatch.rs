@@ -341,10 +341,6 @@ struct Row {
     // Workers' builds and test runs that were not run, by the first ask.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reruns: Vec<routing::Rerun>,
-    // The newest passing runs of the author's Ready builds, for the review
-    // request (#7199).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    tested: Vec<crate::events::Tested>,
     // The implementor's turn ran out of allowance or failed, until its request
     // is out again or another turn starts (#4135, #3645).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -499,7 +495,6 @@ impl Row {
             unassigned: None,
             reports: Vec::new(),
             reruns: Vec::new(),
-            tested: Vec::new(),
             spent: None,
             unjudged: Vec::new(),
             failures: BTreeMap::new(),
@@ -3512,7 +3507,7 @@ impl Handling<'_> {
                 false
             }
             Fact::Tested(_, run) => {
-                if routing::tested::keep(&mut row.tested, run) {
+                if routing::tested::keep(&mut row.routing.tested, *run) {
                     journal.save(hub, revision).await?;
                 }
                 return Ok(Handled::Done);

@@ -191,7 +191,7 @@ pub(crate) enum Fact {
     // A worker's own build or test run was not run.
     NotRun(Box<NotRun>),
     /// The release tests of a worker's Ready build passed.
-    Tested(Task, Tested),
+    Tested(Task, Box<Tested>),
     /// The designer's answer to a contract read.
     Said(Task, Box<Said>),
     WriterConflict(Task),
@@ -431,6 +431,32 @@ fn landed(b: &Value, about: &About) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The worker whose own build or test run this event of the builder or the
+/// tester is of. None for a gate, a release's tests or a topic's work.
+fn result_for_worker(m: &Message) -> Result<Option<Worker>> {
+    let (kind, b) = (&m.env.kind, &m.body);
+    let unit = kind.split('.').nth(1).unwrap_or_default();
+    let sender = m.env.sender.strip_prefix(unit);
+    ensure!(
+        sender.is_some_and(|rest| rest.is_empty() || rest.strip_prefix('.').is_some_and(is_host))
+            && crate::schema::accepts(&format!("{kind}.v{}", m.env.v), b),
+        "invalid result of the {unit}"
+    );
+    if b["notify_parts"]["kind"] != "worker" {
+        return Ok(None);
+    }
+    let worker: Worker = serde_json::from_value(b["notify_parts"].clone())?;
+    let a = m.env.about.as_ref().context("missing about")?;
+    ensure!(
+        a.repo.as_deref() == Some(worker.task.repo.as_str())
+            && is_repo(&worker.task.repo)
+            && a.issue == Some(worker.task.issue)
+            && worker.task.issue > 0,
+        "result for another task"
+    );
+    Ok(Some(worker))
 }
 
 pub(crate) fn fact(m: &Message) -> Result<Fact> {
@@ -767,21 +793,10 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
         }
         ("evt.builder.not_run" | "evt.tester.not_run", 1) => {
             let test = m.env.kind == "evt.tester.not_run";
-            let unit = if test { "tester" } else { "builder" };
-            let sender = m.env.sender.strip_prefix(unit);
-            ensure!(
-                sender.is_some_and(
-                    |rest| rest.is_empty() || rest.strip_prefix('.').is_some_and(is_host)
-                ) && crate::schema::accepts(&format!("{}.v1", m.env.kind), b),
-                "invalid report of work that was not run"
-            );
-            // A gate, a release's tests and a topic's work name no worker.
-            if b["notify_parts"]["kind"] != "worker" {
+            let Some(worker) = result_for_worker(m)? else {
                 return Ok(Fact::Other);
-            }
-            let worker: Worker = serde_json::from_value(b["notify_parts"].clone())?;
+            };
             let a = about()?;
-            ensure!(task(a.issue)? == worker.task, "not run for another task");
             let text = |k: &str| b[k].as_str().map(str::to_owned);
             Ok(Fact::NotRun(Box::new(NotRun {
                 worker,
@@ -795,32 +810,19 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 reason: text("reason").unwrap_or_default(),
             })))
         }
-        ("evt.tester.verdict", v @ (1 | 2)) => {
-            let sender = m.env.sender.strip_prefix("tester");
-            ensure!(
-                sender.is_some_and(
-                    |rest| rest.is_empty() || rest.strip_prefix('.').is_some_and(is_host)
-                ) && crate::schema::accepts(&format!("evt.tester.verdict.v{v}"), b),
-                "invalid verdict"
-            );
-            // Only what a worker's Ready rests on. A gate names no worker.
-            if b["purpose"] != "ready"
-                || b["status"] != "pass"
-                || b["notify_parts"]["kind"] != "worker"
-            {
+        ("evt.tester.verdict", 1 | 2) => {
+            let Some(worker) = result_for_worker(m)? else {
+                return Ok(Fact::Other);
+            };
+            // Only what a worker's Ready rests on.
+            if b["purpose"] != "ready" || b["status"] != "pass" {
                 return Ok(Fact::Other);
             }
-            let worker: Worker = serde_json::from_value(b["notify_parts"].clone())?;
-            let a = about()?;
-            let t = task(a.issue)?;
             let head = b["head"].as_str().filter(|h| commit(h));
+            let named = about()?.head.as_deref();
             ensure!(
-                t == worker.task && b["repo"] == t.repo.as_str(),
-                "verdict for another task"
-            );
-            ensure!(
-                a.head.is_none() || a.head.as_deref() == head,
-                "verdict for another head"
+                b["repo"] == worker.task.repo.as_str() && (named.is_none() || named == head),
+                "verdict for another change"
             );
             let run = Tested {
                 run: b["id"].as_str().context("missing id")?.to_owned(),
@@ -828,7 +830,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 seq: m.place.seq,
                 origin: None,
             };
-            Ok(Fact::Tested(t, run))
+            Ok(Fact::Tested(worker.task, Box::new(run)))
         }
         ("evt.roles.done", 2) => {
             ensure!(

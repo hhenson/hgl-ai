@@ -10,6 +10,7 @@ use crate::{
     evt::event_at,
     redact::{bound, single_line},
 };
+use hgl_ai_kit::hub::is_id;
 use std::fmt::Write;
 
 /// The bytes of one record as JSON.
@@ -19,7 +20,7 @@ const TAIL: usize = 128;
 /// The skipped steps that are named for one reason.
 const NAMES: usize = 12;
 /// The runs that a row keeps, of any head.
-const KEPT: usize = 4;
+const KEPT: usize = 8;
 
 /// Keep a passing run. Says whether it is news.
 pub(in crate::dispatch) fn keep(runs: &mut Vec<Tested>, run: Tested) -> bool {
@@ -33,27 +34,139 @@ pub(in crate::dispatch) fn keep(runs: &mut Vec<Tested>, run: Tested) -> bool {
     true
 }
 
-/// The record of the newest run that passed at this head, or that there is none.
-pub(super) async fn record(hub: &dyn Hub, runs: &[Tested], head: &str) -> Result<String> {
-    for run in runs.iter().rev().filter(|r| r.head == head) {
-        let doc = hub.doc_get(&format!("{RUNS}{}", run.run)).await?;
-        let doc = doc.map(|d| d.value).filter(|d| d["id"] == run.run);
-        // An operator's `fresh` takes back what the run said.
-        if doc.as_ref().is_some_and(|d| d["replaced"].is_object()) {
-            continue;
-        }
-        let event = event_at(hub, run.at()).await?;
-        let event = event.filter(|m| m.env.kind == "evt.tester.verdict");
-        let said = event.map(|m| m.body).filter(|b| b["id"] == run.run);
-        let Some(said) = said.or(doc).filter(|b| b["head"] == head) else {
-            continue;
-        };
-        let id = said["build"].as_str().unwrap_or_default();
-        let build = hub.doc_get(&format!("doc.builder.build.{id}")).await?;
-        let build = build.map(|d| d.value).filter(|d| d["id"] == id);
-        return Ok(render(&said, build.as_ref()));
+/// The run that the bridge wrote under the author's text, where a pass made the
+/// Ready (`stamp_ready` in units/roles/src/note_send.rs). It is a pointer alone:
+/// what counts is the tester's own verdict on it.
+fn named(ready: &Message) -> Option<&str> {
+    if ready.body.get("override").is_some() {
+        return None;
     }
-    Ok("\nThe coordinator has no result of a passing Ready run at this head.\n".into())
+    let text = ready.body["text"].as_str()?;
+    let (_, added) = text.rsplit_once("\n\nThe bridge added this result")?;
+    let run = added.lines().find_map(|l| l.strip_prefix("Test run "))?;
+    run.split(' ').next().filter(|id| is_id(id))
+}
+
+/// What a review request says of the Ready at this EVT place: the author's words,
+/// then the record. On the heap, as `boxed_routed` in `routing.rs`.
+pub(super) fn words<'a>(
+    hub: &'a dyn Hub,
+    runs: &'a [Tested],
+    ready: At,
+    head: &'a str,
+    tuning: &'a Tuning,
+) -> BoxFuture<'a, Result<String>> {
+    Box::pin(async move {
+        let words = dispute::words(hub, ready, head, tuning).await?;
+        Ok(words + &record(hub, runs, ready, head).await?)
+    })
+}
+
+/// The record of the run that this Ready names, else of the newest one that
+/// passed at its head before it, which then is said.
+async fn record(hub: &dyn Hub, runs: &[Tested], ready: At, head: &str) -> Result<String> {
+    let said = dispute::ready(hub, ready, head).await?;
+    let named = said.as_ref().and_then(named);
+    let before = |r: &&Tested| r.head == head && !r.at().newer(&ready);
+    let (own, others): (Vec<_>, Vec<_>) = runs
+        .iter()
+        .rev()
+        .filter(before)
+        .partition(|r| Some(r.run.as_str()) == named);
+    let mut lost = String::new();
+    if let Some(run) = named {
+        for own in own {
+            if let Some((run, build)) = Box::pin(in_force(hub, own)).await? {
+                return Ok(render(&run, build.as_ref(), true));
+            }
+        }
+        lost = format!(
+            "\nThe Ready names the test run {}. The coordinator has no result of it that counts.\n",
+            single_line(run, 64)
+        );
+    }
+    for other in others {
+        if let Some((run, build)) = Box::pin(in_force(hub, other)).await? {
+            return Ok(lost + &render(&run, build.as_ref(), false));
+        }
+    }
+    Ok(lost + "\nThe coordinator has no result of a passing Ready run at this head.\n")
+}
+
+async fn read(hub: &dyn Hub, prefix: &str, id: &Value) -> Result<Option<Value>> {
+    let Some(id) = id.as_str().filter(|id| is_id(id)) else {
+        return Ok(None);
+    };
+    let doc = hub.doc_get(&format!("{prefix}{id}")).await?;
+    Ok(doc.map(|d| d.value).filter(|d| d["id"] == id))
+}
+
+const BUILDS: &str = "doc.builder.build.";
+
+/// Whether this build and the one whose work it states stand. A fence replaces
+/// that for its own ask alone: what another ask made from it stands. The rule is
+/// the tester's (`source_replaced` in units/tester/src/lane.rs), also that a
+/// record which has gone says nothing.
+async fn build_stands(hub: &dyn Hub, build: Option<&Value>) -> Result<bool> {
+    let Some(build) = build else {
+        return Ok(true);
+    };
+    if !build["replaced"].is_null() {
+        return Ok(false);
+    }
+    let Some(maker) = read(hub, BUILDS, &build["reused"]["from"]).await? else {
+        return Ok(true);
+    };
+    let link = &maker["replaced"];
+    let fence = link["ready_run"].is_string() && link["override"].is_null();
+    let ask = |b: &Value| {
+        let request = &b["asked"]["request"];
+        [&request["env"]["id"], &request["body"]["id"]].map(Value::clone)
+    };
+    Ok(link.is_null() || fence && ask(build) != ask(&maker))
+}
+
+/// The verdict on this run with the build that it tested, unless its work or what
+/// it reuses is replaced, or the two are not of one change.
+async fn in_force(hub: &dyn Hub, run: &Tested) -> Result<Option<(Value, Option<Value>)>> {
+    let doc = read(hub, RUNS, &json!(run.run)).await?;
+    // An operator's `fresh` takes back what the run said, and a fence too.
+    if let Some(doc) = &doc
+        && (!doc["replaced"].is_null() || doc["ready_rebuild"] == true)
+    {
+        return Ok(None);
+    }
+    let event = event_at(hub, run.at()).await?;
+    let event = event.filter(|m| m.env.kind == "evt.tester.verdict");
+    let said = event.map(|m| m.body).filter(|b| b["id"] == run.run);
+    let Some(said) = said.or(doc) else {
+        return Ok(None);
+    };
+    let build = read(hub, BUILDS, &said["build"]).await?;
+    if said["head"] != run.head.as_str()
+        || build.as_ref().is_some_and(|b| !pair(&said, b))
+        || !build_stands(hub, build.as_ref()).await?
+    {
+        return Ok(None);
+    }
+    if let Some(leader) = read(hub, RUNS, &said["reused"]["from"]).await? {
+        let build = read(hub, BUILDS, &leader["build"]).await?;
+        if !leader["replaced"].is_null() || !build_stands(hub, build.as_ref()).await? {
+            return Ok(None);
+        }
+    }
+    Ok(Some((said, build)))
+}
+
+/// Whether the run tested this very build (`evt.tester.verdict.v2`). The first
+/// version, of a head alone, need not state the tree.
+fn pair(run: &Value, build: &Value) -> bool {
+    let tree = run["tree"].is_null() && run["base_sha"].is_null();
+    ["repo", "head", "base_sha"]
+        .iter()
+        .all(|k| run[*k] == build[*k])
+        && (tree || run["tree"] == build["tree"])
+        && build["status"] == "pass"
 }
 
 fn word(v: &Value) -> String {
@@ -116,11 +229,18 @@ fn lines(what: &str, all: &[Value]) -> Vec<(String, usize)> {
     out
 }
 
-fn render(run: &Value, build: Option<&Value>) -> String {
-    let mut out = String::from(
-        "\nThe record of the passing Ready run. The coordinator read it from the results of the \
-         tester and the builder, and the author wrote none of it. Do not ask the author for it. \
-         Whether it is enough evidence is for you and the repository's rules to say.\n",
+/// `named`: the Ready names this run.
+fn render(run: &Value, build: Option<&Value>, named: bool) -> String {
+    let which = if named {
+        "The record of the passing Ready run that the Ready names."
+    } else {
+        "The record of an earlier passing Ready run at this head. The Ready names no such run, so \
+         nothing shows that it rests on this one."
+    };
+    let mut out = format!(
+        "\n{which} The coordinator read it from the results of the tester and the builder, and the \
+         author wrote none of it. Do not ask the author for it. Whether it is enough evidence is \
+         for you and the repository's rules to say.\n",
     );
     let _ = writeln!(out, "- head {}", word(&run["head"]));
     let of_build = |key: &str| {
@@ -146,11 +266,13 @@ fn render(run: &Value, build: Option<&Value>) -> String {
         word(&run["status"]),
         time(&run["wall_ms"])
     );
-    if run["reused"].is_object() {
-        let from = &run["reused"];
-        let (id, host) = (word(&from["from"]), word(&from["host"]));
-        let _ = writeln!(out, "- it states the work of run {id} on {host}");
-    }
+    let reused = |out: &mut String, what: &str, from: &Value| {
+        if from.is_object() {
+            let (id, host) = (word(&from["from"]), word(&from["host"]));
+            let _ = writeln!(out, "- it states the work of {what} {id} on {host}");
+        }
+    };
+    reused(&mut out, "test run", &run["reused"]);
     let _ = write!(out, "- build {} on ", word(&run["build"]));
     let _ = match build {
         Some(b) => writeln!(
@@ -166,11 +288,19 @@ fn render(run: &Value, build: Option<&Value>) -> String {
             word(&run["builder"])
         ),
     };
-    let count = |key: &str| run["tests"][key].as_u64().unwrap_or(0);
+    reused(
+        &mut out,
+        "build",
+        build.map_or(&Value::Null, |b| &b["reused"]),
+    );
+    let count = |key: &str| match run["tests"][key].as_u64() {
+        Some(n) => format!("{n} {key}"),
+        None => format!("{key} not stated"),
+    };
     let _ = writeln!(
         out,
-        "- cases of all test steps: {} passed, {} failed, {} skipped. The result has no names of \
-         passed cases, and no number for each step",
+        "- cases of all test steps: {}, {}, {}. The result has no names of passed cases, and no \
+         number for each step",
         count("passed"),
         count("failed"),
         count("skipped")
@@ -219,17 +349,19 @@ mod tests {
             {"name":"flaky","status":"pass","wall_ms":80,
                 "first_attempt":{"wall_ms":1,"log_bytes":0,"errors":0,"warnings":0,"artifacts":[]}},
         ]);
-        let build = json!({"host":"build-a","status":"pass","wall_ms":61_000,"steps":[
+        let build = json!({"host":"build-a","status":"pass","wall_ms":61_000,
+            "reused":{"from":"20261220-010000-ab0009","host":"build-b","how":"pass"},"steps":[
             {"name":"docs","status":"skipped","selection":"unrelated"},
             {"name":"clippy","status":"pass","wall_ms":900},
         ]});
-        let text = render(&run, Some(&build));
+        let text = render(&run, Some(&build), true);
         for line in [
             "- head 4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
             "- tree 2222222222222222222222222222222222222222",
             "- base 1111111111111111111111111111111111111111: merged onto it",
             "- test run 20261220-020200-cd0001 on test-a (linux/x86_64): pass, 3 min 12 s",
             "- build 20261220-020100-ab0001 on build-a: pass, 1 min 1 s",
+            "- it states the work of build 20261220-010000-ab0009 on build-b",
             "- test step unit: pass, 12.3 s",
             "- test step skipped, left for the gate of the train: slow",
             "- test step flaky: pass, 80 ms, after a first attempt that failed",
@@ -251,7 +383,7 @@ mod tests {
         };
         let ran = (0..200).map(|n| step("pass", n));
         run["steps"] = ran.chain((200..300).map(|n| step("skipped", n))).collect();
-        let text = render(&run, None);
+        let text = render(&run, None, false);
         assert!(encoded(&text) <= RECORD, "{}", encoded(&text));
         let shown = text.matches(": pass, 1 ms\n").count();
         assert!(shown > 10);
@@ -259,6 +391,9 @@ mod tests {
         let rest = format!("- and {} more steps", 200 - shown);
         assert!(text.contains(&rest), "{text}");
         assert!(text.contains("its record is gone"));
+        run.as_object_mut().unwrap().remove("tests");
+        let text = render(&run, None, false);
+        assert!(text.contains("passed not stated, failed not stated, skipped not stated"));
     }
 
     #[test]
@@ -270,11 +405,11 @@ mod tests {
             seq: n,
             origin: None,
         };
-        for n in [3, 1, 2, 5, 4] {
+        for n in [3, 1, 2, 5, 4, 7, 6, 9, 8] {
             assert!(keep(&mut runs, run(n)));
         }
-        assert!(!keep(&mut runs, run(5)));
+        assert!(!keep(&mut runs, run(9)));
         let kept: Vec<_> = runs.iter().map(|r| r.seq).collect();
-        assert_eq!(kept, [2, 3, 4, 5]);
+        assert_eq!(kept, (2..=9).collect::<Vec<_>>());
     }
 }

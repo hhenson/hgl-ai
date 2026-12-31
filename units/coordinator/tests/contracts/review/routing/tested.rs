@@ -4,7 +4,8 @@ use super::disputes::said;
 use super::*;
 
 const NONE: &str = "The coordinator has no result of a passing Ready run at this head.";
-const RECORD: &str = "The record of the passing Ready run.";
+const RECORD: &str = "The record of the passing Ready run that the Ready names.";
+const EARLIER: &str = "The record of an earlier passing Ready run at this head.";
 
 /// The tester's verdict on a Ready build of the task's implementor.
 fn verdict(p: &Player, id: &str, head: &str, edit: impl FnOnce(&mut Message)) -> Message {
@@ -23,16 +24,45 @@ fn verdict(p: &Player, id: &str, head: &str, edit: impl FnOnce(&mut Message)) ->
 
 const RUN: &str = "20261220-020200-cd0001";
 
-async fn build(p: &Player) {
+const BUILD: &str = "20261220-020100-ab0001";
+const MAKER: &str = "20261220-010000-ab0009";
+
+/// The build of that verdict, with its very head, base and tree.
+async fn build(p: &Player, id: &str, edit: impl FnOnce(&mut Value)) {
+    let run = example("tester/evt.tester.verdict.v2.examples/ok/ready-merged.json");
     let mut doc = example("builder/doc.builder.build.v2.examples/ok/ready-worker.json");
-    doc["id"] = json!("20261220-020100-ab0001");
-    doc["host"] = json!("build-a");
-    doc["status"] = json!("pass");
+    doc["id"] = json!(id);
+    doc["head"] = json!(HEAD);
+    for key in ["base_sha", "tree"] {
+        doc[key] = run["body"][key].clone();
+    }
     doc["wall_ms"] = json!(61_000);
     doc["steps"] = json!([{"name":"clippy","status":"pass","wall_ms":900}]);
-    let key = "doc.builder.build.20261220-020100-ab0001";
+    edit(&mut doc);
     let hub = p.connect(&p.identity("builder"));
-    hub.doc_create(key, doc).await.unwrap();
+    let key = format!("doc.builder.build.{id}");
+    hub.doc_create(&key, doc).await.unwrap();
+}
+
+async fn run_doc(p: &Player, id: &str, edit: impl FnOnce(&mut Value)) {
+    let mut doc = example("tester/doc.tester.run.v2.examples/ok/ready-worker.json");
+    doc["id"] = json!(id);
+    doc["head"] = json!(HEAD);
+    edit(&mut doc);
+    let hub = p.connect(&p.identity("tester"));
+    let key = format!("doc.tester.run.{id}");
+    hub.doc_create(&key, doc).await.unwrap();
+}
+
+/// A Ready as the bridge writes it for the pass of this run.
+fn passed(p: &Player, id: &str, run: &str) -> Message {
+    let words = format!(
+        "Ready\n\nThe bridge added this result after the author's text above.\n\n\
+         Release tests passed at this head ({HEAD}).\n\nBuild {BUILD} (pass) on linux/x86_64, \
+         host build-a.\n- clippy pass\n\nTest run {run} (pass) on linux/x86_64, host test-a.\n\
+         - unit pass"
+    );
+    said(p, id, HEAD, &words)
 }
 
 #[tokio::test]
@@ -40,7 +70,7 @@ async fn a_review_request_has_the_record_of_the_run_at_its_head() {
     let (mut p, unit, ctx, _) = setup_route(14, true, false).await;
     upgrade(&p, 20);
     let _a = p.answer_requests(&unit).await;
-    build(&p).await;
+    build(&p, BUILD, |_| ()).await;
     let run = verdict(&p, RUN, HEAD, |_| ());
     give(&ctx, &run).await;
     give(&ctx, &run).await;
@@ -48,7 +78,7 @@ async fn a_review_request_has_the_record_of_the_run_at_its_head() {
     let other = verdict(&p, "20261220-030200-cd0002", NEXT, |_| ());
     give(&ctx, &other).await;
     assert!(asks(&p).is_empty());
-    give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
+    give(&ctx, &passed(&p, "ready-1", RUN)).await;
     let notes = asks(&p);
     assert_eq!(notes.len(), 1);
     let shown = text(&notes[0]);
@@ -82,7 +112,7 @@ async fn a_verdict_of_the_first_version_counts_too() {
         body.remove("tree");
     });
     give(&ctx, &run).await;
-    give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
+    give(&ctx, &passed(&p, "ready-1", RUN)).await;
     let notes = asks(&p);
     let shown = text(&notes[0]);
     assert!(shown.contains("\n- tree not stated\n- base: none, the head alone\n"));
@@ -115,16 +145,10 @@ async fn a_run_that_proves_nothing_gives_no_record() {
             give(&ctx, &m).await;
         }
         if case == "replaced" {
-            let mut doc = example("tester/doc.tester.run.v2.examples/ok/ready-worker.json");
-            doc["id"] = json!(RUN);
-            doc["head"] = json!(HEAD);
-            doc["replaced"] = json!({"by":"20261220-040200-cd0003"});
-            let hub = p.connect(&p.identity("tester"));
-            hub.doc_create(&format!("doc.tester.run.{RUN}"), doc)
-                .await
-                .unwrap();
+            let by = json!({"by":"20261220-040200-cd0003"});
+            run_doc(&p, RUN, |doc| doc["replaced"] = by).await;
         }
-        give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
+        give(&ctx, &passed(&p, "ready-1", RUN)).await;
         let notes = asks(&p);
         assert_eq!(notes.len(), 1, "{case}");
         let shown = text(&notes[0]);
@@ -151,4 +175,120 @@ async fn a_verdict_of_another_sender_or_task_is_refused() {
     .await;
     let id = "20261220-020200-cd0005";
     refused(verdict(&p, id, HEAD, |m| m.body["head"] = json!(NEXT))).await;
+}
+
+/// The tester's rules on what was replaced (`units/tester/src/service/in_force.rs`).
+#[tokio::test]
+async fn a_run_counts_only_while_its_build_and_what_it_reuses_stand() {
+    for (case, counts) in [
+        ("head", false),
+        ("base_sha", false),
+        ("tree", false),
+        ("build replaced", false),
+        ("maker replaced", false),
+        ("maker fenced", true),
+        ("maker fenced for this ask", false),
+        ("leader replaced", false),
+        ("leader's build replaced", false),
+        ("leader stands", true),
+    ] {
+        let (p, unit, ctx, _) = setup_route(14, true, false).await;
+        upgrade(&p, 20);
+        let _a = p.answer_requests(&unit).await;
+        let leader = "20261220-010200-cd0009";
+        let by = json!({"by":"20261220-040100-ab0003"});
+        let fence = json!({"by":"20261220-040100-ab0003","ready_run":leader});
+        let leads = case.starts_with("leader");
+        build(&p, BUILD, |doc| match case {
+            "head" => doc["head"] = json!(NEXT),
+            "base_sha" | "tree" => doc[case] = json!("3".repeat(40)),
+            "build replaced" => doc["replaced"] = by.clone(),
+            _ if !leads => {
+                doc["reused"] = json!({"from":MAKER,"host":"build-b","how":"pass"});
+            }
+            _ => (),
+        })
+        .await;
+        build(&p, MAKER, |doc| {
+            if case == "maker replaced" || case == "leader's build replaced" {
+                doc["replaced"] = by.clone();
+            }
+            if case.starts_with("maker fenced") {
+                doc["replaced"] = fence.clone();
+            }
+            if case == "maker fenced" {
+                doc["asked"]["request"]["env"]["id"] = json!("ask-other");
+            }
+        })
+        .await;
+        run_doc(&p, leader, |doc| {
+            doc["build"] = json!(MAKER);
+            if case == "leader replaced" {
+                doc["replaced"] = json!({"by":"20261220-040200-cd0003"});
+            }
+        })
+        .await;
+        let m = verdict(&p, RUN, HEAD, |m| {
+            if leads {
+                m.body["reused"] = json!({"from":leader,"host":"test-b","how":"pass"});
+            }
+        });
+        give(&ctx, &m).await;
+        give(&ctx, &passed(&p, "ready-1", RUN)).await;
+        let notes = asks(&p);
+        let shown = text(&notes[0]);
+        assert_eq!(shown.contains(RECORD), counts, "{case}\n{shown}");
+        assert_eq!(shown.contains(NONE), !counts, "{case}");
+        let lost = format!("The Ready names the test run {RUN}. The coordinator has no result");
+        assert_eq!(shown.contains(&lost), !counts, "{case}");
+    }
+}
+
+/// The request goes out for a Ready that waited, and more passed since.
+#[tokio::test]
+async fn the_record_is_of_the_run_that_the_ready_names() {
+    const LATER: &str = "20261220-030200-cd0002";
+    for case in ["named", "not named", "override", "only later"] {
+        let (p, unit, ctx) = setup_unopened(14, true, Some(MAIN), {
+            let mut w = writer(3);
+            w.body["family"] = json!("gpt");
+            Some(w)
+        })
+        .await;
+        upgrade(&p, 20);
+        let _a = p.answer_requests(&unit).await;
+        if case != "only later" {
+            give(&ctx, &verdict(&p, RUN, HEAD, |_| ())).await;
+        }
+        let ready = match case {
+            "named" => passed(&p, "ready-1", RUN),
+            "override" => {
+                let mut m = ready(0, HEAD, Some(40));
+                m.env.id = "ready-1".into();
+                m.body = passed(&p, "unsent", RUN).body;
+                m.body["override"] = json!("request-1");
+                inject(&p, &mut m);
+                m
+            }
+            _ => said(&p, "ready-1", HEAD, "Ready"),
+        };
+        give(&ctx, &ready).await;
+        assert!(asks(&p).is_empty(), "{case}");
+        // It waits for its pull request, and the same head passes once more.
+        give(&ctx, &verdict(&p, LATER, HEAD, |_| ())).await;
+        for (id, file) in [("opened", "opened-with-files"), ("read", "read")] {
+            let mut m = pr(0, file, HEAD, Some(12));
+            m.env.id = id.into();
+            inject(&p, &mut m);
+            give(&ctx, &m).await;
+        }
+        let notes = asks(&p);
+        assert_eq!(notes.len(), 1, "{case}");
+        let shown = text(&notes[0]);
+        assert!(!shown.contains(LATER), "{case}");
+        assert_eq!(shown.contains(RECORD), case == "named", "{case}");
+        let earlier = matches!(case, "not named" | "override");
+        assert_eq!(shown.contains(EARLIER), earlier, "{case}");
+        assert_eq!(shown.contains(NONE), case == "only later", "{case}");
+    }
 }
