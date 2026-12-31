@@ -19,6 +19,7 @@ use serde_json::json;
 
 use crate::{
     batch::{self, Batch},
+    copies,
     diff::Diff,
     finding::{Finding, Report},
     options::Options,
@@ -184,6 +185,7 @@ pub fn check(input: &Input) -> Result<Report> {
             &diff,
         )?);
         report.extend(test_time::check(input.head.as_ref(), base.as_ref(), &diff)?);
+        report.extend(copies::check(input.head.as_ref(), base.as_ref(), &diff)?);
     }
     // A batch may cross areas where each member alone keeps the rule (hgl-ai#3075), and
     // each must keep it, also where the members' sum does. A request gives trees and no
