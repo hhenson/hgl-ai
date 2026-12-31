@@ -85,8 +85,21 @@ impl Origin {
     /// from before today's EVT was made are of one that has gone.
     pub async fn left(hub: &dyn Hub, seq: u64, saved: Option<Time>) -> Result<Option<Self>> {
         let state = hub.stream_state("evt.forge.pr").await?;
-        let gone = seq > state.last || saved.is_some_and(|at| at < state.created);
-        Ok(gone.then_some(Self::GONE))
+        Ok(Self::gone(&state, seq, saved).then_some(Self::GONE))
+    }
+
+    fn gone(state: &hgl_ai_kit::StreamState, seq: u64, saved: Option<Time>) -> bool {
+        seq > state.last || saved.is_some_and(|at| at < state.created)
+    }
+
+    /// Date a legacy place against one snapshot, before rewriting the
+    /// document loses its timestamp. A later write can preserve old places.
+    pub fn legacy(state: &hgl_ai_kit::StreamState, seq: u64, saved: Option<Time>) -> Self {
+        if Self::gone(state, seq, saved) {
+            Self::GONE
+        } else {
+            Self::of(state.created)
+        }
     }
 
     /// The origin of a place that an earlier version saved without one. It is

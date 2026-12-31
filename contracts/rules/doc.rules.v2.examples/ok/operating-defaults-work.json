@@ -6,7 +6,7 @@
   },
   "lander": {
     "hold_labels": {"demo": ["hold", "freeze"]},
-    "write_v5": {"demo": false}
+    "write_version_five": {"demo": false}
   },
   "roles": {
     "run_grace": {"host-a": 15},

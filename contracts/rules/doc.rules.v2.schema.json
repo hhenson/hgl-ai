@@ -3952,12 +3952,12 @@
         "gate": {"type": "object", "additionalProperties": {"type": "object", "properties": {"stop_on_failure": {"type": "boolean"}}}},
         "hold_labels": {
           "type": "object",
-          "description": "By repository. No blank labels. An empty list is allowed only when the effective write_v5 is true. It cannot prove no-hold.",
+          "description": "By repository. No blank labels. An empty list is allowed only when the effective write_version_five is true. It cannot prove no-hold.",
           "additionalProperties": {"type": "array", "items": {"type": "string", "pattern": "\\S", "minLength": 1, "maxLength": 100}}
         },
-        "write_v5": {
+        "write_version_five": {
           "type": "object",
-          "description": "Only where already authorized by the receiver.",
+          "description": "Overrides the file setting write_v5 by repository only where the receiver already authorizes it.",
           "additionalProperties": {"type": "boolean"}
         },
         "train_repositories": {
@@ -4539,18 +4539,15 @@
     },
     "scheduler": {
       "type": "object",
-      "description": "Whole seconds except slot_cap (backlog count) and search_days. Refresh before expiry. hb_every must be less than the effective stall_limits.scheduler_stale when set.",
+      "description": "Whole seconds except slot_cap (backlog count). Refresh before expiry. hb_every must be less than the effective stall_limits.scheduler_stale when set.",
       "properties": {
-        "min_period": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "default_grace": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "default_not_after": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+        "min_period": {"type": "integer", "minimum": 10, "maximum": 4294967295, "description": "Minimum period in seconds. Default 10. Both rules and scheduler validate periods against the effective minimum."},
         "hb_every": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "trigger_max_age": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "lease_ttl": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "lease_refresh_every": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "generator_poll": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "slot_cap": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "search_days": {"type": "integer", "minimum": 1, "maximum": 4294967295}
+        "slot_cap": {"type": "integer", "minimum": 1, "maximum": 4294967295}
       }
     },
     "slack": {
@@ -4585,8 +4582,8 @@
         "turn": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Processing steps between yields to answer requests. Default 64."},
         "lag_ms": {"type": "integer", "minimum": 1, "maximum": 4294967295},
         "index_reads": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "part_bytes": {"type": "integer", "minimum": 1, "maximum": 524288, "description": "Bytes per saved part before JSON string escaping. Default 512000."},
-        "thread_part_bytes": {"type": "integer", "minimum": 1, "maximum": 1114112},
+        "part_bytes": {"type": "integer", "minimum": 4, "maximum": 524288, "description": "Bytes per saved part before JSON string escaping. Default 512000."},
+        "thread_part_bytes": {"type": "integer", "minimum": 1024, "maximum": 1048576, "description": "Soft payload budget in bytes for each thread or timeline part. Default 786432. Reserve 65536 bytes for metadata and framing. Split only after a nonempty part. An oversized first row stays alone in part one. Each encoded document including metadata must fit 1114112 bytes."},
         "usual_bytes": {"type": "integer", "minimum": 1024, "maximum": 1114112, "description": "Byte budget per repository's usual-duration document, including reserved space for other fields. Default 524288."}
       }
     },
@@ -4596,7 +4593,7 @@
       "properties": {
         "stale_after": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
         "git_lock_age_guard": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
-        "remove_open": {"type": "object", "description": "Directory levels held open during removal before moving a subtree up for another pass. Default 32.", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
+        "remove_open": {"type": "object", "description": "Directory levels held open during removal before moving a subtree up for another pass. Default 32.", "additionalProperties": {"type": "integer", "minimum": 2, "maximum": 4294967295}},
         "tips_per_command": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
         "reason_chars": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4096}},
         "file_bytes": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
@@ -4620,8 +4617,8 @@
         "seat_days": {"type": "integer", "minimum": 1, "maximum": 366},
         "spent_retry_s": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Seconds between retries publishing spent usage. Default 30."},
         "done_cache_bytes": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "Bytes for cached summaries and completed task rows. Default 900000. Zero disables caching."},
-        "max_unparsed": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-        "max_unparsed_chars": {"type": "integer", "minimum": 1, "maximum": 240},
+        "max_unparsed": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Seat adaptors collect at most this many unparsed lines per new reading. Default 20. Neither collection limit applies to validation of incoming readings or stored records."},
+        "max_unparsed_chars": {"type": "integer", "minimum": 1, "maximum": 240, "description": "Seat adaptors clip each newly collected unparsed line to this many characters. Default 240. Usage validates incoming and stored lines against the published 240-character limit even when collection uses less."},
         "model_chars": {"type": "integer", "minimum": 18, "maximum": 128},
         "report_rows": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Newest completed task rows to collect before skipping older branches of a public rollup. Defaults to report_bytes divided by 120, rounded down to at least one row (7500 by default)."},
         "report_bytes": {"type": "integer", "minimum": 1, "maximum": 1114112, "description": "Bytes per public rollup document. Default 900000."},
