@@ -174,8 +174,9 @@ pub(super) fn keeps_place(
     };
     ensure!(
         sha256 == digest(&installed_program(&file)?),
-        "{name} runs from its place, and deploy rolls its program. Leave it out of this stage. \
+        "{name} runs from its place, and deploy rolls its program. Leave it out of this stage. {}. \
          For another manifest or other settings alone name the launcher that is staged: {}",
+        launch::way_to_roll(name),
         file.display()
     );
     Ok(())

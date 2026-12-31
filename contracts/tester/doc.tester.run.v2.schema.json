@@ -235,7 +235,7 @@
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
     },
     "notify_parts": {
-      "description": "The asking worker or topic. A summary target, if present, must equal the target in `asked`. The reader checks the form and value even on reuse or replay. Send a completed run's test note to `env.to_parts` for a worker or topic, `env.to` for a control seat. A run that did not run gives no note.",
+      "description": "The asking worker or topic. A summary target, if present, must equal the target in `asked`. The reader checks the form and value even on reuse or replay. Send a completed run's test note to `env.to_parts` for a worker or topic, `env.to` for a control seat. A run that did not run gives no note but note.test.v2, to an implementor for the tests of its own `iterate` build that ended as `not-run` (hgl-ai#7373).",
       "$ref": "../bridge/seat-parts.v1.schema.json",
       "properties": {"kind": {"enum": ["worker", "topic"]}, "issue": {"maximum": 18446744073709551615}}
     },

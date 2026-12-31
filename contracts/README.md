@@ -459,10 +459,13 @@ A pass or a failure stays v1 of either note.
 Each v2 note ends the wait of its ask, so the author can put the cause right or ask for the same build again.
 For Ready, a gate, a run asked for directly and every other role, a build or a run that did not run still gives no note.
 
-Deploy the readers first: the bridge, which ends the wait, and roles, which shows the reason.
-Then the coordinator stops asking for such a build again.
-Only then do the builder and the tester send the notes.
-A reader from before v2 refuses them, and the wait would stay.
+Deploy the readers first: the bridge, which ends the wait, roles, which shows the reason, and state, which drops the wait that it shows.
+A bridge or roles from before v2 refuses the notes, and the wait would stay.
+Then the builder and the tester send the notes.
+Last, the coordinator stops asking for such a build or run again.
+If it stopped before the notes are sent, the author would get neither a new try nor a note.
+Until it stops, it asks nothing once the bridge no longer lists the ask.
+If it asks again before the note is admitted, the bridge refuses that note, since a later attempt is in force, and the new attempt sends its own.
 
 ## Flow at join and landing
 
