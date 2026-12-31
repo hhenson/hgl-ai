@@ -384,13 +384,14 @@ async fn an_event_must_restate_the_request_of_its_build() {
     builder.doc_delete(&name, at).await.unwrap();
     refused(&built, "unknown build").await;
     builder.doc_create(&name, good.value).await.unwrap();
-    // v1 has no parts. A failed v2 event is not read as v1.
+    // v1 has no parts. A failed v2 event is not read as v1. v3 takes this body too, so the
+    // version that the tester does not know is one that no contract has.
     let (_, bad) = p.contracts.examples(BUILT).unwrap();
     let mut wrong: Vec<_> = bad.into_iter().map(|e| e.value).collect();
     let mut old = built.clone();
     old["env"]["v"] = 1.into();
     let mut new = built.clone();
-    new["env"]["v"] = 3.into();
+    new["env"]["v"] = 99.into();
     wrong.extend([old, new]);
     for wrong in &wrong {
         let handled = tester.handle(&ctx, &message(wrong)).await;

@@ -2642,7 +2642,7 @@ mod train {
             .finish(&run.fleet.rig.restart().await?)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("accepted train"), "{err:#}");
+        assert!(err.to_string().contains("accepted mark differs"), "{err:#}");
         assert!(landings(&run.hub).is_empty());
         run.running.stop().await?;
         Ok(())

@@ -152,8 +152,10 @@ it.
   or to what its tests read.
 - **The nightly run** is `sh ci/v3-nightly.sh DIR` (hgl-ai#6719). In a clean copy of `main` it
   runs the integration tier of all units, the landing test and the release tests, each once,
-  in one Cargo target directory. `DIR/result` has the commit, each target with pass or FAIL,
-  the failed tests and the minutes. It needs no build service and no hub of the fleet.
+  in one Cargo target directory. Before them it checks that each unit for x86_64 Linux compiles
+  for musl, as the release builds it (hgl-ai#7125). `DIR/result` has the commit, each target
+  with pass or FAIL, the failed tests and the minutes. It needs no build service and no hub of
+  the fleet.
   `ci/v3-nightly.service` says how to install it. After a failed night
   `ci/v3-nightly-failed.service` gives the result to a command of the host's settings.
   `ci/v3-nightly-test.sh` is its proof.

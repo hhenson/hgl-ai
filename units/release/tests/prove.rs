@@ -5,11 +5,15 @@ use std::cell::Cell;
 
 use chrono::{Duration, SecondsFormat};
 use hgl_ai_kit::{
-    Draft, Handled, Hub, Running, clock::utc_stamp, command::WithValue, hub::HubError,
+    Draft, Handled, Hub, Running,
+    clock::utc_stamp,
+    command::{Done, WithValue},
+    hub::{HubError, Revision},
+    service::Status,
 };
 use hgl_ai_release::{
     prepare::{Act, Asked, Started},
-    status,
+    status, way,
 };
 use serde_json::{Value, json};
 
@@ -1801,7 +1805,6 @@ async fn the_base_of_a_landing_that_the_lander_did_not_tell_of_is_its_first_pare
 /// between the sending and the answer. The next start sends the same request.
 #[tokio::test]
 async fn a_stop_around_the_sending_asks_once() {
-    const ROW: &str = "doc.release.landing.hgraph.4";
     let whole = async |cut: Option<usize>| {
         let case = Case::new().await;
         case.by_hand(4).await;
@@ -3261,11 +3264,11 @@ async fn damage(case: &Case, key: &str, spoil: impl FnOnce(&mut Value)) {
     unit.doc_update(key, bad, old.revision).await.unwrap();
 }
 
-async fn end(case: &Case) {
+async fn end(case: &Case, run: &str) {
     let asked = Asked {
-        id: "end-1",
+        id: &format!("end-{run}"),
         repo: "hgraph",
-        run: Some("ask-1"),
+        run: Some(run),
         version: None,
         reason: None,
         act: Act::Withdraw,
@@ -3285,23 +3288,14 @@ async fn waits_that_cannot_be_read_stop_only_their_run() {
     let stop = case.look().await["stop"].take();
     assert_eq!(stop["command"], "hgl-ai release withdraw hgraph", "{stop}");
     assert!(stop["reason"].as_str().unwrap().contains(key), "{stop}");
-    end(&case).await;
+    end(&case, "ask-1").await;
     let next = case.bench.prepare("hgraph", "ask-2").await;
     assert!(next["stop"].is_null(), "{next}");
     assert_eq!(next["proofs"].as_array().unwrap().len(), 3, "{next}");
 }
 
-/// The run once it has looked until the limit.
-async fn at_the_limit(case: &Case) -> Value {
-    case.bench
-        .settings(&format!("retry_for = \"1m\"\n{SETTINGS}"));
-    case.look().await;
-    case.bench.clock.advance(Duration::minutes(1));
-    case.look().await
-}
-
 /// What is known of a landing that passed cannot be read once all three steps held. The run
-/// stops at its limit and says so, and does not wait in silence.
+/// stops at once and says so: waiting does not mend it.
 #[tokio::test]
 async fn a_proven_run_stops_where_a_review_cannot_be_read() {
     const ROW: &str = "doc.release.landing.hgraph.3";
@@ -3309,17 +3303,27 @@ async fn a_proven_run_stops_where_a_review_cannot_be_read() {
     case.prepare().await;
     assert_eq!(states(&case.all_pass().await), DONE);
     damage(&case, ROW, |row| *row = json!({ "landed": 1 })).await;
-    let stop = at_the_limit(&case).await["stop"].take();
+    let stop = case.look().await["stop"].take();
     assert_eq!(stop["step"], "reviews", "{stop}");
-    assert_eq!(stop["command"], "hgl-ai release again hgraph", "{stop}");
-    assert!(stop["reason"].as_str().unwrap().contains(ROW), "{stop}");
+    assert_eq!(stop["command"], "hgl-ai release withdraw hgraph", "{stop}");
+    let reason = stop["reason"].as_str().unwrap();
+    assert!(reason.contains(ROW), "{reason}");
+    let mut last = 0;
+    for command in [
+        "withdraw hgraph",
+        "override review-renew hgraph 3 --at ",
+        "prepare hgraph",
+    ] {
+        let at = reason.find(&format!("`hgl-ai release {command}")).unwrap();
+        assert!(at > last, "{reason}");
+        last = at;
+    }
 }
 
 /// A row that cannot be read is refused whole, whatever part was damaged. No receipt for its
 /// landing counts, not in this run and not in the next, and the row stays as it is.
 #[tokio::test]
 async fn a_landing_whose_row_cannot_be_read_does_not_pass() {
-    const ROW: &str = "doc.release.landing.hgraph.4";
     let answer = |request: u64| answers(receipt(4, 800, "clean"), request);
     let spoils: [fn(&mut Value); 3] = [
         |row| row["asked"] = json!({ "issue": 12 }),
@@ -3339,17 +3343,388 @@ async fn a_landing_whose_row_cannot_be_read_does_not_pass() {
                 let went = case.bench.preparer().receipt(&msg).await;
                 assert!(went.unwrap_err().to_string().contains(ROW), "{n}");
             }
-            let run = at_the_limit(&case).await;
+            let run = case.look().await;
             assert_eq!(step(&run, "reviews")["state"], "stopped", "{n}: {run}");
             let why = run["stop"]["reason"].as_str().unwrap();
             assert!(why.contains(ROW), "{n}: {why}");
             assert_eq!(landing(&case).await, bad, "{n}");
             if next {
-                end(&case).await;
+                end(&case, "ask-1").await;
                 case.bench.prepare("hgraph", "ask-2").await;
             }
         }
     }
+}
+
+// --- Past a row that cannot be read (hgl-ai#5029) --------------------------------------------
+
+const ROW: &str = "doc.release.landing.hgraph.4";
+
+/// The service takes these events, each from the unit that may send it, and stops again.
+async fn deliver(case: &Case, events: Vec<(&str, Value)>) {
+    let mut running = case.bench.start().await;
+    let mut ids = Vec::new();
+    for (who, whole) in events {
+        case.seq.set(case.seq.get() + 1);
+        let id = format!("told-{}", case.seq.get());
+        publish(&case.bench, who, &id, whole).await;
+        ids.push(id);
+    }
+    let all = running.wait(|s| ids.iter().all(|id| s.handled.iter().any(|h| h.1 == *id)));
+    let all = all.await;
+    let done = all.handled.iter().all(|h| h.2 == Handled::Done);
+    assert!(done, "{all:?}");
+    running.stop().await.unwrap();
+}
+
+/// The operator types the command, and the service answers it.
+async fn typed(case: &Case, command: &str) -> anyhow::Result<Done> {
+    let running = case.bench.start().await;
+    let operator = case.bench.bus.connect("operator");
+    let words: Vec<_> = command.split(' ').skip(3).collect();
+    let went = way::send(&operator, &way::parse(&words).unwrap()).await;
+    running.stop().await.unwrap();
+    went
+}
+
+/// The commands that the stop of a run gives for the rows that it names.
+fn renewals(run: &Value) -> Vec<String> {
+    let reason = run["stop"]["reason"].as_str().unwrap();
+    let commands = reason.split('`').filter(|w| w.contains(" review-renew "));
+    commands.map(str::to_owned).collect()
+}
+
+/// Each part of a row, and what it is damaged to.
+fn spoils() -> Vec<(String, Value)> {
+    let parts = |of: &str, keys: &[&str], value: Value| {
+        let part = |key: &&str| (format!("{of}/{key}"), value.clone());
+        keys.iter().map(part).collect::<Vec<_>>()
+    };
+    let whole = [
+        "landed",
+        "verdicts",
+        "asked",
+        "filing",
+        "closing",
+        "decisions",
+        "request",
+        "renewed",
+    ];
+    let receipt = [
+        "seq", "head", "issue", "clean", "by", "checkout", "at", "words", "declined",
+    ];
+    let request = [
+        "id", "issue", "head", "base", "findings", "closing", "after", "tried",
+    ];
+    [
+        // As the examples of the issue have them.
+        vec![
+            ("/asked".into(), json!({ "issue": 12 })),
+            ("/verdicts/0/checkout".into(), json!("4000")),
+        ],
+        parts("", &whole, json!(1)),
+        parts("/verdicts/0", &receipt, json!({})),
+        parts("/asked", &["commit", "issue", "head"], json!({})),
+        parts("/request", &request, json!({})),
+    ]
+    .concat()
+}
+
+fn spoil(row: &mut Value, at: &str, value: &Value) {
+    let (of, key) = at.rsplit_once('/').unwrap();
+    row.pointer_mut(of).unwrap()[key] = value.clone();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lost {
+    /// A clean receipt for another task, from before the landing.
+    AnothersClean,
+    /// Findings that came after the clean one, while the row could not be read.
+    Findings,
+    /// That the clean one was revoked with its bridge, and comes again as a copy.
+    Revoked,
+}
+
+/// The three examples of the issue, with the damage at each part of the row in turn, through the
+/// service. The run stops at once and names the way. After that no receipt from before passes the
+/// landing, nor does the lander's word, but one for the new issue does.
+#[tokio::test]
+async fn a_row_that_was_replaced_is_passed_by_a_receipt_for_its_new_issue_alone() {
+    const BRIDGE: &str = "bridge.host-a";
+    let clean = |issue: u64, request: u64| {
+        let whole = answers(receipt(4, issue, "clean"), request);
+        (BRIDGE, whole)
+    };
+    for lost in [Lost::AnothersClean, Lost::Findings, Lost::Revoked] {
+        for (at, value) in spoils() {
+            let of = format!("{lost:?} {at}");
+            let case = Case::new().await;
+            if lost == Lost::AnothersClean {
+                deliver(&case, vec![clean(12, 4000)]).await;
+            }
+            let commit = case.bench.world.land("hgraph", "Change (#4)", &[]);
+            case.bench.world.merged("hgraph", &head(4));
+            case.prepare().await;
+            case.unheard().await;
+            assert_eq!(case.reviews().len(), 1, "{of}");
+            if lost != Lost::AnothersClean {
+                deliver(&case, vec![clean(800, 4000)]).await;
+            }
+            if lost == Lost::Revoked {
+                let place = landing(&case).await["verdicts"][0]["seq"].take();
+                let row = format!("{{ identity = \"{BRIDGE}\", through_seq = {place} }}");
+                case.bench.revoked(&row);
+            }
+            damage(&case, ROW, |row| spoil(row, &at, &value)).await;
+            let bad = landing(&case).await;
+            let old = || {
+                let found = (BRIDGE, receipt(4, 800, "findings"));
+                vec![found, clean(800, 4000), clean(800, 4001), clean(12, 4002)]
+            };
+            deliver(&case, old()).await;
+            assert_eq!(landing(&case).await, bad, "{of}");
+            let run = case.look().await;
+            let stop = &run["stop"];
+            assert_eq!(stop["step"], "reviews", "{of}: {run}");
+            assert_eq!(stop["command"], "hgl-ai release withdraw hgraph", "{of}");
+            let commands = renewals(&run);
+            assert_eq!(commands.len(), 1, "{of}: {stop}");
+            assert!(case.status().await.contains(&commands[0]), "{of}");
+
+            end(&case, "ask-1").await;
+            let done = typed(&case, &commands[0]).await.unwrap();
+            let aside = json!(["the review that hgraph#800 asked for"]);
+            assert_eq!(done.value["set_aside"], aside, "{of}");
+            assert!(done.text.contains("hgraph#800"), "{of}: {}", done.text);
+            let row = landing(&case).await;
+            assert!(row["renewed"].is_string(), "{of}: {row}");
+            assert_eq!(row.as_object().unwrap().len(), 1, "{of}: {row}");
+
+            let run = case.bench.prepare("hgraph", "ask-2").await;
+            assert_eq!(states(&run)[1], "open", "{of}");
+            assert_eq!(case.reviews().len(), 2, "{of}");
+            let mut again = old();
+            again.push(("lander", landed(4, &commit, None)));
+            for event in again {
+                deliver(&case, vec![event]).await;
+                let run = case.look().await;
+                assert!(run["stop"].is_null(), "{of}: {run}");
+                assert_eq!(states(&run)[1], "open", "{of}");
+            }
+            assert_eq!(case.reviews().len(), 2, "{of}");
+            deliver(&case, vec![clean(801, 5000)]).await;
+            assert_eq!(states(&case.look().await)[1], "done", "{of}");
+        }
+    }
+}
+
+/// The hub goes away at each write of the request in turn, the kit's too: it is done once, and
+/// says which issue it set aside however far the first try came.
+#[tokio::test]
+async fn a_renewal_that_is_cut_off_at_any_write_is_done_once() {
+    const RECORD: &str = "doc.release.renewed.renew-1";
+    const INDEX: &str = "doc.release.asked.hgraph.800";
+    for (name, after) in [
+        ("doc.release.override-claim.renew-1", 0),
+        (RECORD, 0),
+        ("aside", 0),
+        (INDEX, 0),
+        (ROW, 0),
+        (RECORD, 1),
+        ("doc.release.override.renew-1", 0),
+    ] {
+        let case = unreviewed().await;
+        damage(&case, ROW, |row| row["closing"] = json!(1)).await;
+        let run = case.look().await;
+        end(&case, "ask-1").await;
+        let (bench, unit) = (&case.bench, case.bench.unit());
+        let old = unit.doc_get(ROW).await.unwrap().unwrap();
+        let aside = format!("doc.release.aside.hgraph.4.{}", old.revision);
+        let before = bench.bus.writes().len();
+        bench
+            .bus
+            .cut(if name == "aside" { &aside } else { name }, after);
+        let command = format!("{} --id renew-1", renewals(&run)[0]);
+        let words: Vec<_> = command.split(' ').skip(3).collect();
+        let order = way::parse(&words).unwrap();
+        let operator = bench.bus.connect("operator");
+        let serve = async {
+            loop {
+                let mut running = bench.start().await;
+                let past = |s: &Status| !s.answered.is_empty() || !s.deferred.is_empty();
+                let status = running.wait(past).await;
+                if status.answered.is_empty() && !status.deferred.is_empty() {
+                    bench.clock.advance(Duration::seconds(30));
+                    running.wait(|s| !s.answered.is_empty()).await;
+                }
+                if !running.status().answered.is_empty() {
+                    return running;
+                }
+            }
+        };
+        let (done, running) = tokio::join!(way::send(&operator, &order), serve);
+        running.stop().await.unwrap();
+        let set = json!(["the review that hgraph#800 asked for"]);
+        assert_eq!(done.unwrap().value["set_aside"], set, "{name} {after}");
+        let row = json!({ "renewed": "renew-1" });
+        assert_eq!(landing(&case).await, row, "{name} {after}");
+        let kept = unit.doc_get(&aside).await.unwrap().unwrap();
+        assert_eq!(kept.value, old.value, "{name} {after}");
+        assert!(unit.doc_get(INDEX).await.unwrap().is_none());
+        let writes = bench.bus.writes().split_off(before);
+        let rows = writes.iter().filter(|w| w.name == ROW).count();
+        assert_eq!(rows, 1, "{name} {after}");
+        bench.prepare("hgraph", "ask-2").await;
+        assert_eq!(case.reviews().len(), 2, "{name} {after}");
+        assert_eq!(landing(&case).await["asked"]["issue"], 801);
+    }
+}
+
+/// Only a row that cannot be read is replaced, at the revision that the operator read, and with
+/// no run open. Nothing is changed where it is refused.
+#[tokio::test]
+async fn a_renewal_is_refused_where_it_is_not_for_that_row() {
+    let case = unreviewed().await;
+    let unit = case.bench.unit();
+    let at = async |key: &str| unit.doc_get(key).await.unwrap().unwrap().revision;
+    damage(&case, ROW, |row| row["closing"] = json!(1)).await;
+    let bad = landing(&case).await;
+    let now = at(ROW).await;
+    let refused = async |repo: &str, row: &str, at: Revision| {
+        let command = way::renewing(repo, row, at);
+        typed(&case, &command).await.unwrap_err().to_string()
+    };
+    let why = refused("hgraph", "4", now).await;
+    assert!(why.contains("`hgl-ai release withdraw hgraph`"), "{why}");
+    case.look().await;
+    end(&case, "ask-1").await;
+    let good = at("doc.release.landing.hgraph.3").await;
+    let command = way::renewing("hgraph", "4", now);
+    for (repo, row, at, said) in [
+        ("hgraph", "4", Revision(now.0 + 100), &*command),
+        ("hgraph", "3", good, "can be read"),
+        ("hgraph", "44", now, "has no row 44"),
+        ("hgl_spec", "4", now, "only synced"),
+    ] {
+        let why = refused(repo, row, at).await;
+        assert!(why.contains(said), "{why}");
+    }
+    assert_eq!(landing(&case).await, bad);
+    assert_eq!(at(ROW).await, now);
+    typed(&case, &command).await.unwrap();
+    // The same command again is another request.
+    let why = refused("hgraph", "4", now).await;
+    assert!(why.contains("can be read"), "{why}");
+}
+
+/// What becomes of the old issue changes nothing in the new row. That one can be damaged too, and
+/// is replaced in the same way.
+#[tokio::test]
+async fn a_row_that_is_damaged_again_is_replaced_again() {
+    let case = unreviewed().await;
+    for (n, issue) in [(1, 800), (2, 801)] {
+        damage(&case, ROW, |row| row["asked"] = json!({ "issue": 12 })).await;
+        let run = case.look().await;
+        end(&case, &format!("ask-{n}")).await;
+        let done = typed(&case, &renewals(&run)[0]).await.unwrap();
+        let old = json!([format!("the review that hgraph#{issue} asked for")]);
+        assert_eq!(done.value["set_aside"], old);
+        case.bench
+            .prepare("hgraph", &format!("ask-{}", n + 1))
+            .await;
+        let row = landing(&case).await;
+        assert_eq!(row["asked"]["issue"], issue + 1);
+        case.close(issue).await;
+        case.decided("closed", &format!("ended-{n}")).await;
+        assert_eq!(landing(&case).await, row);
+        case.receipt(receipt(4, issue, "clean")).await;
+        assert_eq!(states(&case.look().await)[1], "open");
+    }
+    case.receipt(receipt(4, 802, "clean")).await;
+    assert_eq!(states(&case.look().await)[1], "done");
+    assert_eq!(case.reviews().len(), 3);
+}
+
+/// Without a pull request, or a second parent, no receipt can name what landed. The new issue
+/// says so, and no review is asked for.
+#[tokio::test]
+async fn a_replaced_row_of_a_landing_that_no_receipt_can_name_stays_open() {
+    for subject in ["Change (#4)", "With no number"] {
+        let case = Case::new().await;
+        let commit = case.bench.world.land("hgraph", subject, &[]);
+        case.prepare().await;
+        case.unheard().await;
+        let row = if subject.contains('#') { "4" } else { &commit };
+        let key = format!("doc.release.landing.hgraph.{row}");
+        damage(&case, &key, |row| row["asked"] = json!(1)).await;
+        let run = case.look().await;
+        assert!(renewals(&run)[0].contains(&format!(" {row} --at ")));
+        end(&case, "ask-1").await;
+        typed(&case, &renewals(&run)[0]).await.unwrap();
+        let run = case.bench.prepare("hgraph", "ask-2").await;
+        assert_eq!(states(&run)[1], "open");
+        let filed = case.bench.issues.all();
+        assert_eq!(filed.len(), 2, "{subject}");
+        let body = filed[1]["body"].as_str().unwrap();
+        assert!(body.contains("release override publish"), "{body}");
+        assert!(case.bench.reviews.taken().is_empty(), "{subject}");
+    }
+}
+
+/// Two merges have the number of one pull request, and neither row can be read. The stop names
+/// both, the second by its commit, and each gets an issue of its own.
+#[tokio::test]
+async fn each_row_that_cannot_be_read_is_named_and_replaced() {
+    let case = Case::new().await;
+    let mut commits = Vec::new();
+    for (subject, number) in [("Import (#4)", 4), ("Follow-up (#4)", 5)] {
+        commits.push(case.bench.world.land("hgraph", subject, &[]));
+        case.bench.world.merged("hgraph", &head(number));
+    }
+    case.prepare().await;
+    case.unheard().await;
+    let separate = format!("{ROW}.{}", commits[1]);
+    for key in [ROW, &separate] {
+        damage(&case, key, |row| row["request"] = json!(1)).await;
+    }
+    let run = case.look().await;
+    let commands = renewals(&run);
+    assert_eq!(commands.len(), 2, "{run}");
+    assert!(commands[0].contains(" hgraph 4 --at "), "{commands:?}");
+    let second = format!(" hgraph {} --at ", commits[1]);
+    assert!(commands[1].contains(&second), "{commands:?}");
+    end(&case, "ask-1").await;
+    for command in &commands {
+        typed(&case, command).await.unwrap();
+    }
+    case.bench.prepare("hgraph", "ask-2").await;
+    assert_eq!(case.reviews().len(), 4);
+    let requests = case.bench.reviews.taken();
+    assert_eq!(requests.len(), 4);
+    for (_, about, _) in &requests {
+        assert_eq!(states(&case.look().await)[1], "open");
+        let mut answer = receipt(4, about["issue"].as_u64().unwrap(), "clean");
+        answer["env"]["about"]["head"] = about["head"].clone();
+        answer["body"]["head"] = about["head"].clone();
+        case.receipt(answer).await;
+    }
+    assert_eq!(states(&case.look().await)[1], "done");
+}
+
+/// One row that cannot be read keeps none of the later ones, and stays itself.
+#[tokio::test]
+async fn a_row_that_cannot_be_read_does_not_end_the_pruning() {
+    let case = Case::new().await;
+    for pr in [40, 41] {
+        case.receipt(receipt(pr, 12, "clean")).await;
+    }
+    let bad = "doc.release.landing.hgraph.40";
+    damage(&case, bad, |row| row["verdicts"] = json!(1)).await;
+    case.bench.clock.advance(Duration::days(31));
+    // It is of no landing of the run, so it holds none up.
+    assert!(case.prepare().await["stop"].is_null());
+    let rows = case.bench.unit().doc_keys("doc.release.landing.").await;
+    assert_eq!(rows.unwrap(), ["doc.release.landing.hgraph.3", bad]);
 }
 
 /// What a proven run waits for cannot be read: neither `status` nor an alert says that every

@@ -449,6 +449,10 @@ impl Order<'_> {
         }
         if let Some(owing) = self.owing {
             request["owed"] = json!({"turn":owing["id"]});
+            // The handoff is of the turn that wrote it, and never of its end.
+            if owing["body"]["id"].is_string() {
+                request["owed"]["writer"] = owing["body"]["id"].clone();
+            }
             if let Some(why) = owing["owed"].get("refusal") {
                 request["owed"]["refusal"] = why.clone();
             }
@@ -896,23 +900,31 @@ pub(super) async fn admitted(bus: &Bus, value: &Value) -> Result<bool> {
     }
 }
 
-/// The start of this turn that is on the hub, stated by any bridge.
+/// The start of this turn that is on the hub, stated by any bridge. Another message
+/// under its id, or a start that is not the saved one, is an error: it decides nothing of
+/// the turn, which stays (cmd.bridge.prepared.v1, check 9).
 async fn retained(bus: &Bus, value: &Value) -> Result<Option<Message>> {
     let turn = &value["turn"];
     let id = turn["id"].as_str().context("missing turn id")?;
-    let event = bus.hub.fetch(id).await?.filter(|event| {
-        let from = event.env.sender.strip_prefix("bridge.");
-        let schema = format!("evt.bridge.turn.v{}", event.env.v);
-        from.is_some_and(kit::hub::is_host)
-            && event.env.kind == "evt.bridge.turn"
-            && matches!(event.env.v, 2 | 3)
-            && event.body["phase"] == "started"
-            && event.body["id"] == id
-            && event.body["seat"] == value["seat"]
-            && event.body["binding"] == turn["binding"]
-            && bus.check(&schema, &event.body).is_ok()
-    });
-    Ok(event)
+    let Some(event) = bus.hub.fetch(id).await? else {
+        return Ok(None);
+    };
+    let from = event.env.sender.strip_prefix("bridge.");
+    let schema = format!("evt.bridge.turn.v{}", event.env.v);
+    let ours = from.is_some_and(kit::hub::is_host)
+        && event.env.kind == "evt.bridge.turn"
+        && matches!(event.env.v, 2 | 3)
+        && event.body["phase"] == "started"
+        && event.body["id"] == id
+        && event.body["seat"] == value["seat"]
+        && event.body["binding"] == turn["binding"]
+        && completion::same_notes(turn, &event.body)
+        && (!turn["prepared"].is_object() || event.body == turn["start"])
+        && bus.check(&schema, &event.body).is_ok();
+    if !ours {
+        return Err(seat::Unread::conflict(&value["seat"], id)?);
+    }
+    Ok(Some(event))
 }
 
 /// The start of a turn that prepared nothing and whose document has none.
@@ -980,7 +992,8 @@ pub(super) enum Cut {
 
 /// Settle the document's turn for a bridge that takes it over: the turn's
 /// own after a restart, or another host's. Without `state` its start is not published here:
-/// the turn's end keeps it for the bridge that has the seat.
+/// the turn's end keeps it for the bridge that has the seat. Where the hub has another
+/// message under the turn's id, the error is a [`seat::Unread`], and the turn stays.
 pub(super) async fn cut(
     bus: &Bus,
     value: &Value,
@@ -994,8 +1007,9 @@ pub(super) async fn cut(
         return Ok(Some(Cut::Not));
     }
     let mut turn = turn.clone();
+    let event = retained(bus, value).await?;
     if !turn["prepared"].is_object()
-        && let Some(event) = retained(bus, value).await?
+        && let Some(event) = event
     {
         turn["round"] = json!(round(&event.body));
         if turn.get("about").is_none()
@@ -1094,7 +1108,7 @@ pub(super) async fn first(
     if turn["round"] != true || turn.get("start").is_none() {
         return Ok(None);
     }
-    let owing = json!({"id":turn["end_id"]});
+    let owing = json!({"id":turn["end_id"],"body":{"id":turn["id"]}});
     let order = Order {
         cfg,
         value: &value,

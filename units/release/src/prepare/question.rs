@@ -93,7 +93,7 @@ enum Recheck {
     Wrong(String),
 }
 
-/// Steps that `override publish` may set aside (`contracts/release/override.release.v3`).
+/// Steps that `override publish` may set aside (`contracts/release/override.release.v4`).
 fn is_waiverable(name: &str) -> bool {
     matches!(name, "proof" | "reviews" | "blockers" | "rehearsal")
 }

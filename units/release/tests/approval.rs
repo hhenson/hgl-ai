@@ -2310,10 +2310,10 @@ async fn blocker_lookup_failure_on_bug_label_preserves_issue_until_close() {
     assert_eq!(run["commit"], newer);
 }
 
-/// A transient landing-row read failure while `reviews` is `set_aside` tracks the retry on
-/// `recheck` without overwriting `reviews = set_aside` to `open`.
+/// A landing row that cannot be read while `reviews` is `set_aside` stops the run at `recheck`,
+/// without overwriting `reviews = set_aside`.
 #[tokio::test]
-async fn transient_review_read_failure_under_reviews_waiver_preserves_set_aside() {
+async fn an_unreadable_review_under_a_reviews_waiver_stops_at_recheck_and_keeps_the_waiver() {
     let case = Case::new(Some("none")).await;
     case.prepare().await;
     let _ = case.all_pass().await;
@@ -2341,10 +2341,12 @@ async fn transient_review_read_failure_under_reviews_waiver_preserves_set_aside(
         .await
         .unwrap();
 
+    // Waiting does not mend it, so the run stops at once, and the waiver stays as it is.
     let run = case.look().await;
     assert_eq!(step(&run, "reviews")["state"], "set_aside");
-    assert_eq!(step(&run, "recheck")["state"], "open");
-    assert_eq!(step(&run, "recheck")["tries"], 1);
+    assert_eq!(step(&run, "recheck")["state"], "stopped");
+    let reason = run["stop"]["reason"].as_str().unwrap();
+    assert!(reason.contains("review-renew hgraph 3 --at"), "{reason}");
 }
 
 /// An unreadable persistent issue-history document (`doc.release.issues.hgraph`) is never

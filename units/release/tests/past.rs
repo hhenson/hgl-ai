@@ -1516,6 +1516,38 @@ fn the_words_of_the_ways() {
             .to_string();
         assert!(refused.contains(why), "{refused}");
     }
+    let longest = u64::MAX.to_string();
+    for row in ["4", &*longest, &*head] {
+        let renew = parse(&format!(
+            "override review-renew hgraph {row} --at 17 --reason late"
+        ));
+        let order = Order {
+            body: json!({
+                "way": "review-renew", "reason": "late",
+                "item": { "repo": "hgraph", "row": row, "at": 17 },
+            }),
+            id: None,
+            wait: Duration::minutes(5),
+        };
+        assert_eq!(renew.unwrap(), Cmd::Override(order));
+    }
+    let long = format!("hgraph 4 --at 17 --id {}", "a".repeat(101));
+    for (bad, why) in [
+        ("hgraph", "needs a repository and a row"),
+        ("a/b 4 --at 17", "not a repository"),
+        ("hgraph 0 --at 17", "is neither"),
+        ("hgraph 18446744073709551616 --at 17", "is neither"),
+        ("hgraph 89abcdef --at 17", "is neither"),
+        ("hgraph 4", "needs --at"),
+        ("hgraph 4 --at 0", "not a revision"),
+        ("hgraph 4 --at none", "not a revision"),
+        (&*long, "at most 100"),
+    ] {
+        let refused = parse(&format!("override review-renew {bad} --reason late"))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains(why), "{refused}");
+    }
     let later = parse("override publish hgraph 0123 --reason late");
     assert!(later.unwrap_err().to_string().contains("hgl-ai#4357"));
     for bad in [
@@ -1533,6 +1565,7 @@ fn the_words_of_the_ways() {
         "override skip m-1 --reason late --thread here",
         "override skip m-1 --reason late --wait 0s",
         "override drop m-1 --reason late",
+        "override skip m-1 --at 17 --reason late",
     ] {
         assert!(parse(bad).is_err(), "{bad}");
     }

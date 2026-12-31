@@ -55,6 +55,7 @@ esac
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 . ci/sha256.sh
+. ci/unit-platforms.sh
 
 version=$(cargo metadata --no-deps --locked --format-version 1 --manifest-path units/cli/Cargo.toml |
   jq -er '.packages[0].version')
@@ -86,27 +87,6 @@ check() {
       [ "$got" = "$arch" ] || fail "$1 is '$got', not $arch"
       ;;
   esac
-}
-
-# The `platforms` of a unit.toml, one on a line. No program that is there before the build
-# prints them. This reads a list of plain strings and refuses every other form.
-platforms() {
-  awk '
-    function bad(why) { print FILENAME ": platforms: " why > "/dev/stderr"; failed = 1; exit 1 }
-    { sub(/#.*/, "") }
-    /^[ \t]*\[/ && !list { exit }
-    /^[ \t]*platforms[ \t]*=/ && !list { list = 1; sub(/^[^=]*=/, "") }
-    list { text = text $0; if (/\]/) { done = 1; exit } }
-    END {
-      if (failed) exit 1
-      if (!done) bad("no list that ends")
-      gsub(/[ \t\r]/, "", text)
-      sub(/,\]$/, "]", text)
-      if (text !~ /^\["[a-z0-9_-]+"(,"[a-z0-9_-]+")*\]$/) bad("not a list of plain strings")
-      gsub(/[]["]/, "", text)
-      gsub(/,/, "\n", text)
-      print text
-    }' "$1"
 }
 
 # Two units build a program of one name, so each is taken away before the next is built.
