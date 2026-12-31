@@ -13,7 +13,8 @@ const UNPUSHED: &str = "it has work that is not on the forge";
 const DONE: &str = "the end of the task is done on record, and the place still stands";
 const NO_END: &str = "no end of the task is on record for this host";
 const NOT_CLOSED: &str = "State does not have its task as closed";
-/// How the ID of a request for a listed place begins. See [`Worker::check_left`].
+/// How `ask` of a listed place begins, and with it the ID of each request for that place. See
+/// [`Worker::check_left`] and [`request_id`].
 const ASK: &str = "left-";
 
 /// What State says of a task.
@@ -145,6 +146,40 @@ fn told(host: &str, owner: i64, at: Time, mut places: Vec<Value>) -> Value {
         "oldest":places.first().map(|p| p["since"].clone()),"reasons":reasons,"places":places})
 }
 
+/// The first `len` hex digits of the hash of `of`.
+fn digest(of: &Value, len: usize) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = hex::encode(Sha256::digest(of.to_string()));
+    hash.truncate(len);
+    hash
+}
+
+/// The ID under which to send the override `body` for a listed place with this `ask`. It is of
+/// the whole body, as the kit binds an ID to that. It stays the same until the kit has a
+/// refusal on record for it, its own of a late request too: so asking again goes on with a
+/// request that had no answer, and never repeats a spent one. `Err`: why it is not to be sent.
+pub(crate) async fn request_id(
+    h: &dyn Hub,
+    ask: &str,
+    body: &Value,
+) -> Result<std::result::Result<String, String>> {
+    let body = digest(body, 16);
+    for n in 0.. {
+        let id = format!("{ask}-{body}-{n}");
+        let record = h.doc_get(&format!("doc.builder.override.{id}")).await?;
+        if record.is_none_or(|record| record.value["outcome"] != "refused") {
+            return Ok(Ok(id));
+        }
+        let plan = h.doc_get(&format!("doc.builder.salvage.{id}")).await?;
+        if plan.is_some_and(|p| p.value["answer"].is_null() && p.value["refused"].is_null()) {
+            return Ok(Err(format!(
+                "request {id} has no recorded answer from tree: check the place by hand"
+            )));
+        }
+    }
+    unreachable!("the numbers do not end")
+}
+
 /// The command that removes all of them on `host`.
 pub(crate) fn way_out(host: &str) -> String {
     format!("hgl-ai build override tree-remove --left {host} --reason TEXT")
@@ -251,46 +286,33 @@ impl Worker {
         self.tell_left(h, &name, rows).await
     }
 
-    /// Refuse the request `id` for `place` if it came from the list and the place is not as it
-    /// was listed. The caller holds the cleanup lock and the fence of the place, so what is
-    /// found here holds for every build of this host until tree has answered.
-    pub(super) async fn check_left(&self, h: &dyn Hub, place: &str, id: &str) -> Result<()> {
+    /// The row of `place` as it is now, for the request `id` if that came from the list.
+    /// Refused if the place is not as it was listed. The caller holds the cleanup lock and the
+    /// fence of the place, which keeps the builds of this host away. Others can still change
+    /// it, so the caller has tree remove just the life or the opening of this row.
+    pub(super) async fn check_left(
+        &self,
+        h: &dyn Hub,
+        place: &str,
+        id: &str,
+    ) -> Result<Option<Value>> {
         if !id.starts_with(ASK) {
-            return Ok(());
+            return Ok(None);
         }
+        let of = |row: &Value| {
+            let rest = row["ask"].as_str().and_then(|ask| id.strip_prefix(ask));
+            rest.is_some_and(|rest| rest.starts_with('-'))
+        };
         let found = self.left_places(h, Some(place)).await?;
-        ensure!(
-            found.iter().any(|(row, _)| row["ask"] == id),
-            "{place} is no longer as it was listed: its task was opened again, a build is to \
-             use it, or it changed. Look at `hgl-ai build left {}`",
-            self.lane.cfg.host
-        );
-        Ok(())
-    }
-
-    /// The ID under which `row`, whose place and end are `of`, is to be asked for. The same
-    /// place gets the same one until its request was refused, so asking again after a lost
-    /// answer goes on with that request. `Err`: why nobody may ask for it by the list.
-    async fn ask_id(&self, h: &dyn Hub, of: &Value) -> Result<std::result::Result<String, String>> {
-        use sha2::{Digest, Sha256};
-        let digest = hex::encode(Sha256::digest(of.to_string()));
-        for n in 0.. {
-            let id = format!("{ASK}{}-{n}", &digest[..32]);
-            let plan = h.doc_get(&format!("doc.builder.salvage.{id}")).await?;
-            let result = h.doc_get(&format!("doc.builder.tree-result.{id}")).await?;
-            match (plan, result) {
-                (_, None) => return Ok(Ok(id)),
-                (Some(plan), Some(_))
-                    if plan.value["answer"].is_null() && plan.value["refused"].is_null() =>
-                {
-                    return Ok(Err(format!(
-                        "request {id} has no recorded answer from tree: check the place by hand"
-                    )));
-                }
-                _ => {}
-            }
-        }
-        unreachable!("the numbers do not end")
+        let row = found.into_iter().map(|(row, _)| row).find(of);
+        let row = row.with_context(|| {
+            format!(
+                "{place} is no longer as it was listed: its task was opened again, a build is \
+                 to use it, or it changed. Look at `hgl-ai build left {}`",
+                self.lane.cfg.host
+            )
+        })?;
+        Ok(Some(row))
     }
 
     async fn tell_left(&self, h: &dyn Hub, name: &str, rows: Vec<Value>) -> Result<()> {
@@ -316,13 +338,23 @@ impl Worker {
         let history = self.history(h).await?;
         // Whether a build of the task had the place here, and whether one is to end yet.
         let mut builds: BTreeMap<(String, u64), bool> = BTreeMap::new();
+        // The last opening of the place that a build has on record.
+        let mut openings: BTreeMap<(String, u64), Value> = BTreeMap::new();
         for doc in history.values() {
             let r = &doc.value;
             let here = r["host"] == host;
             if let (Some(repo), Some(issue)) = (r["repo"].as_str(), task_issue(r))
                 && (here || had(r, host) || r["openings"][host].is_object())
             {
-                *builds.entry((repo.to_owned(), issue)).or_default() |= here && pending(r);
+                let of = (repo.to_owned(), issue);
+                *builds.entry(of.clone()).or_default() |= here && pending(r);
+                let opening = &r["openings"][host];
+                let last = openings.entry(of).or_default();
+                if opening["id"].is_string()
+                    && (last.is_null() || landing::opened(last) < landing::opened(opening))
+                {
+                    *last = opening.clone();
+                }
             }
         }
         drop(history);
@@ -360,29 +392,30 @@ impl Worker {
             };
             let ended = row["ended_at"].as_str().and_then(|at| at.parse().ok());
             let since = ended.or(closed).or_else(|| parse_stamp(&place.created_at));
+            // The end tried each opening on record, and the place stands in none of them.
+            let opening = match reason == landing::UNOPENED {
+                true => None,
+                false => openings.get(&of).and_then(|o| o["id"].as_str()),
+            };
             // What the operator is shown and asks for: another life, tree or end is another.
-            let ask = match closed_now {
-                true => {
-                    let of = json!([
-                        key,
-                        place.life,
-                        place.trees,
-                        closed,
-                        row["ended_by"],
-                        row["left_by"],
-                        reason
-                    ]);
-                    self.ask_id(h, &of).await?
-                }
-                false => Err(NOT_CLOSED.into()),
-            };
-            let (ask, hold) = match ask {
-                Ok(id) => (Some(id), None),
-                Err(why) => (None, Some(why)),
-            };
+            let ask = closed_now.then(|| {
+                let of = json!([
+                    key,
+                    place.life,
+                    opening,
+                    place.trees,
+                    closed,
+                    row["ended_by"],
+                    row["left_by"],
+                    reason
+                ]);
+                format!("{ASK}{}", digest(&of, 32))
+            });
+            let hold = ask.is_none().then_some(NOT_CLOSED);
             left.push((
                 json!({"place":key,"repo":repo,"issue":issue,"reason":reason,
-                    "since":since.map(utc_stamp),"created_at":place.created_at,"life":place.life,"trees":place.trees,
+                    "since":since.map(utc_stamp),"created_at":place.created_at,"life":place.life,
+                    "opening":opening,"trees":place.trees,
                     "in_use":place.in_use,"ask":ask,"hold":hold}),
                 place.dirs,
             ));

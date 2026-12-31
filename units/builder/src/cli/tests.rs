@@ -1774,7 +1774,7 @@ async fn the_left_places_of_a_host_are_shown_and_asked_for_one_by_one() {
     let place = |issue: u64, size: Value| {
         json!({"place":format!("host-a=demo={issue}"),"repo":"demo","issue":issue,
             "reason":"nothing proves it","since":format!("202612{issue}T000000Z"),
-            "size_bytes":size,"in_use":issue == 13,"ask":format!("left-{issue}-0")})
+            "size_bytes":size,"in_use":issue == 13,"ask":format!("left-{issue}")})
     };
     let places = [
         place(12, json!(5u64 << 30)),
@@ -1876,5 +1876,8 @@ async fn the_left_places_of_a_host_are_shown_and_asked_for_one_by_one() {
     assert_eq!(told.value[2]["state"], "not asked");
     assert_eq!(hub.stored().len(), before + 1);
     let request = hub.stored().last().unwrap().decode().unwrap();
-    assert_eq!(request.env.id, "left-15-0");
+    let id = request.env.id.as_str();
+    assert!(id.starts_with("left-15-") && id.ends_with("-0"), "{id}");
+    let why = told.value[1]["why"].as_str().unwrap();
+    assert!(why.contains(&format!("tree-remove host-a=demo=15 --id {id}")));
 }

@@ -67,9 +67,7 @@ impl Worker {
         match self.remove_openings(h, place, openings, end, by).await? {
             Removal::Void => return Ok(Some(landing::REMADE)),
             Removal::Other if unproven => {
-                return Ok(Some(
-                    "no build has on record that the place was opened before the end",
-                ));
+                return Ok(Some(landing::UNOPENED));
             }
             Removal::Gone | Removal::Other => {}
         }

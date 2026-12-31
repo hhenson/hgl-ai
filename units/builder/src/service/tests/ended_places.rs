@@ -1662,13 +1662,13 @@ async fn a_listed_place_that_is_used_again_before_its_turn_is_not_removed() {
         site.handle(&end).await;
         state_says(&site, 12, true).await;
         let ask = left_doc(&site).await["places"][0]["ask"].clone();
-        let ask = ask.as_str().unwrap();
-        assert!(hgl_ai_kit::hub::is_id(ask), "{ask}");
+        let ask = format!("{}-0-0", ask.as_str().unwrap());
+        assert!(hgl_ai_kit::hub::is_id(&ask), "{ask}");
 
         let body = json!({"way":"tree-remove","item":{"host":"host-a","id":TASK},"reason":"full"});
         let ov: Override = serde_json::from_value(body.clone()).unwrap();
         let mut m = message(&body);
-        m.env.id = ask.into();
+        m.env.id = ask;
         let other = site.worker.cleanup.clone().lock_owned().await;
         let mut removal = Box::pin(site.worker.way(site.h.clone(), &m, &ov));
         assert!(removal.as_mut().now_or_never().is_none());
@@ -1698,39 +1698,166 @@ async fn a_listed_place_that_is_used_again_before_its_turn_is_not_removed() {
     }
 }
 
-/// A place keeps the ID of its request until that one is refused. One that tree may have
-/// begun on is not asked for again.
-#[tokio::test(start_paused = true)]
-async fn a_listed_place_gets_another_id_only_after_a_refusal() {
-    let site = Ended::again().await;
-    let places = tempfile::tempdir().unwrap();
-    let row = standing(places.path(), 12);
+/// The place 12 is left, as an earlier builder recorded its end without the event of it.
+async fn undated(site: &Ended, root: &std::path::Path) -> Value {
+    let mut row = standing(root, 12);
+    row["life"] = 7.into();
     site.script.tree.lock().unwrap().list = Some(json!([row]));
-    site.build(FIRST, "pass", None, None).await;
-    let end = site.end("closed", 50).await;
-    site.handle(&end).await;
-    state_says(&site, 12, true).await;
-    let ask = async || {
-        let place = left_doc(&site).await["places"][0].clone();
-        (place["ask"].clone(), place["hold"].clone())
+    let name = landing::landing(site.h.as_ref(), "demo", 12);
+    let left = "an earlier builder recorded the end, without the event of it";
+    let end = json!({"repo":"demo","issue":12,"ended":true,"left":left});
+    site.h.doc_create(&name, end).await.unwrap();
+    state_says(site, 12, true).await;
+    row
+}
+
+/// Another process, as a bridge, can take the place after the builder's last look at it. Tree
+/// is told which one was seen: its opening where a build has it on record, or else its life.
+#[tokio::test(start_paused = true)]
+async fn a_place_that_is_replaced_after_the_last_look_is_not_removed() {
+    for recorded in [true, false] {
+        let site = Ended::new().await;
+        let places = tempfile::tempdir().unwrap();
+        let mut row = undated(&site, places.path()).await;
+        let opening = recorded.then_some("first");
+        site.build(FIRST, "pass", None, opening).await;
+        let seen = left_doc(&site).await["places"][0].clone();
+        assert_eq!(seen["opening"], json!(opening));
+        let body = json!({"way":"tree-remove","item":{"host":"host-a","id":TASK},"reason":"full"});
+        let ov: Override = serde_json::from_value(body.clone()).unwrap();
+        let mut m = message(&body);
+        m.env.id = format!("{}-0-0", seen["ask"].as_str().unwrap());
+        let write = site
+            .memory
+            .gate(&format!("create:doc.builder.salvage.{}", m.env.id));
+        let change = async {
+            write.reached().await;
+            // In the same life by an opening, and in a later one without.
+            if recorded {
+                site.open("second");
+            } else {
+                row["life"] = 8.into();
+                site.script.tree.lock().unwrap().list = Some(json!([row]));
+            }
+            write.open();
+        };
+        let (result, ()) = tokio::join!(site.worker.way(site.h.clone(), &m, &ov), change);
+        if recorded {
+            assert_eq!(result.unwrap_err().to_string(), "other-opening");
+            assert_eq!(site.place(), stands("second", 0));
+        } else {
+            // Tree refuses this life where a later one has the place.
+            let removed = site.script.tree.lock().unwrap().removed.clone();
+            let ends = format!("{TASK} --salvage --id {} --life 7", m.env.id);
+            assert_eq!(removed, [ends]);
+        }
+    }
+}
+
+/// The command for all places twice, through the kit. The first request came while no builder
+/// was up, so the kit refuses it as late, for good. The next one is another, and its result can
+/// be asked for by its ID once the place is off the list.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_the_kit_refused_as_late_is_followed_by_another() {
+    let mut site = Ended::new().await;
+    (site.memory, site.clock) = MemoryHub::scripted();
+    site.memory.rights(&crate::rights(true));
+    site.memory.only("req.builder.override", &["operator"]);
+    site.h = Arc::new(site.memory.connect("builder.host-a"));
+    let places = tempfile::tempdir().unwrap();
+    undated(&site, places.path()).await;
+    site.build(FIRST, "pass", None, Some("first")).await;
+    left_doc(&site).await;
+
+    let op = site.memory.connect("operator");
+    let run = async |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+        crate::cli::client(&op, "override", &args, None).await
     };
-    let first = ask().await.0.as_str().unwrap().to_owned();
-    assert_eq!(ask().await.0, first);
-    let refused = async |id: &str| {
-        let name = format!("doc.builder.tree-result.{id}");
-        let value = json!({"refused":"in use"});
-        site.h.doc_create(&name, value).await.unwrap();
+    let bulk = ["tree-remove", "--left", "host-a", "--reason", "full"];
+    let asked = || {
+        let all = site.memory.stored().into_iter();
+        let all = all.filter_map(|s| s.decode().ok());
+        let all = all.filter(|m| m.env.kind == "req.builder.override");
+        all.map(|m| m.env.id).collect::<Vec<_>>()
     };
-    refused(&first).await;
-    let second = ask().await.0.as_str().unwrap().to_owned();
-    assert_eq!(second, format!("{}-1", first.strip_suffix("-0").unwrap()));
-    let plan = format!("doc.builder.salvage.{second}");
-    site.h.doc_create(&plan, json!({"key":TASK})).await.unwrap();
-    assert_eq!(ask().await.0, second);
-    refused(&second).await;
-    let (none, hold) = ask().await;
-    assert!(none.is_null());
-    assert!(hold.as_str().unwrap().contains(&second), "{hold}");
+    let silent = async |args: &[&str]| {
+        let before = asked().len();
+        let time = async {
+            site.memory.until(|_| asked().len() > before).await;
+            site.clock.advance(chrono::Duration::minutes(6));
+            std::future::pending::<()>().await
+        };
+        tokio::select! {
+            done = run(args) => assert!(done.is_err()),
+            () = time => unreachable!(),
+        }
+        asked().pop().unwrap()
+    };
+    let first = silent(&bulk).await;
+    // The kit binds an ID to the reason too.
+    let other = silent(&["tree-remove", "--left", "host-a", "--reason", "other"]).await;
+    assert_ne!(first, other);
+
+    let mut service = Builder::service(site.h.clone())
+        .start(Builder::new(
+            Contracts::built().unwrap(),
+            site.worker.clone(),
+        ))
+        .await
+        .unwrap();
+    site.worker.admit();
+    let record = async |id: &str| {
+        let name = format!("doc.builder.override.{id}");
+        site.h.doc_get(&name).await.unwrap().map(|d| d.value)
+    };
+    let recorded = |h: &MemoryHub| {
+        let all = h.stored().into_iter();
+        all.filter(|s| s.subject == "evt.builder.override").count()
+    };
+    site.memory.until(|h| recorded(h) == 2).await;
+    assert_eq!(record(&first).await.unwrap()["outcome"], "refused");
+    assert_eq!(site.place(), stands("first", 0));
+
+    let second = format!("{}-1", first.strip_suffix("-0").unwrap());
+    let result = format!("doc.builder.tree-result.{second}");
+    let mut results = site.h.doc_watch(&result).await.unwrap();
+    let removal = async {
+        // The kit asks for the outcome again after its wait.
+        results.next().await.unwrap().unwrap();
+        service.wait(|s| !s.deferred.is_empty()).await;
+        site.clock.advance(chrono::Duration::seconds(30));
+    };
+    let (done, ()) = tokio::join!(run(&bulk), removal);
+    let done = done.unwrap();
+    assert_eq!(done.value[0]["state"], "removed", "{}", done.text);
+    assert_eq!(asked().pop().unwrap(), second);
+    assert_eq!(record(&second).await.unwrap()["outcome"], "done");
+    site.script.tree.lock().unwrap().list = Some(json!([]));
+    assert_eq!(left_doc(&site).await["count"], 0);
+    let again = ["tree-remove", TASK, "--reason", "full", "--id", &second];
+    run(&again).await.unwrap();
+    assert_eq!(site.script.tree.lock().unwrap().removed.len(), 1);
+    service.stop().await.unwrap();
+}
+
+/// Where tree may have begun on a place, no other request follows.
+#[tokio::test(start_paused = true)]
+async fn a_place_whose_removal_has_no_recorded_answer_is_not_asked_for_again() {
+    let (_, h) = hub();
+    let body = json!({"reason":"full"});
+    let next = async || left::request_id(h.as_ref(), "left-1", &body).await.unwrap();
+    let first = next().await.unwrap();
+    let refused = json!({"outcome":"refused"});
+    let plan = format!("doc.builder.salvage.{first}");
+    h.doc_create(&plan, json!({"key":TASK})).await.unwrap();
+    assert_eq!(next().await.unwrap(), first);
+    let record = format!("doc.builder.override.{first}");
+    h.doc_create(&record, refused).await.unwrap();
+    assert!(next().await.unwrap_err().contains(&first));
+    let answered = json!({"key":TASK,"refused":"in use"});
+    owner::replace(h.as_ref(), &plan, answered).await.unwrap();
+    assert!(next().await.unwrap().ends_with("-1"));
 }
 
 /// The records of two places that stood on a full host (hgl-ai#7349): one has no event of its

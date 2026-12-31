@@ -1,5 +1,5 @@
 //! The program: the service with `serve`, else one command of `command.rs`.
-use crate::{Projector, Shown, redact::single_line};
+use crate::{BesideReads, Projector, Shown, redact::single_line};
 use anyhow::{Context, Result};
 use hgl_ai_kit::{
     Check, UtcClock,
@@ -20,19 +20,32 @@ struct Settings {
     /// As it stands in the file: only the service and the health look at it, so a
     /// bad one stops no command.
     usual_durations: Option<Value>,
+    /// The same.
+    beside_reads_per_second: Option<Value>,
 }
 impl Settings {
     fn load(ctx: &Ctx) -> Result<Self> {
         Ok(settings::load_from(&ctx.host_file()?, "state")?)
     }
     fn shown(&self) -> Result<Shown> {
-        let Some(given) = &self.usual_durations else {
-            return Ok(Shown::default());
-        };
-        let durations = given.as_i64();
-        Shown::new(durations.context("[state]: usual_durations is not a whole number")?)
-            .context("[state]")
+        number(&self.usual_durations, "usual_durations", Shown::new)
     }
+    fn beside(&self) -> Result<BesideReads> {
+        let name = "beside_reads_per_second";
+        number(&self.beside_reads_per_second, name, BesideReads::new)
+    }
+}
+fn number<T: Default>(
+    given: &Option<Value>,
+    name: &str,
+    new: impl Fn(i64) -> Result<T>,
+) -> Result<T> {
+    let Some(given) = given else {
+        return Ok(T::default());
+    };
+    let number = given.as_i64();
+    new(number.with_context(|| format!("[state]: {name} is not a whole number"))?)
+        .context("[state]")
 }
 
 pub struct Program;
@@ -48,12 +61,12 @@ impl Command for Program {
         let mut checks = Vec::with_capacity(3);
         match load_settings(ctx) {
             Ok(settings) => {
-                checks.push(match settings.shown() {
+                checks.push(match settings.shown().and_then(|_| settings.beside()) {
                     Ok(_) => Check::ok("settings", "[state.hub] loaded"),
                     Err(error) => Check::fail(
                         "settings",
                         single_line(&format!("{error:#}"), 256),
-                        "correct usual_durations in [state] of the host file, or take it out",
+                        "correct that key in [state] of the host file, or take it out",
                     ),
                 });
                 checks.push(check_credential(&settings.hub));
@@ -94,10 +107,11 @@ impl Command for Program {
                 // The service connects as itself, never by a turn's relay.
                 if ctx.args.is_empty() || ctx.args == ["serve"] {
                     let settings = Settings::load(ctx)?;
-                    let (cfg, shown) = (&settings.hub, settings.shown()?);
+                    let cfg = &settings.hub;
+                    let (shown, beside) = (settings.shown()?, settings.beside()?);
                     let clock = Arc::new(UtcClock);
                     let hub = NatsHub::connect(&cfg.url, &cfg.credential_path()?, clock).await?;
-                    let projector = Projector::showing(shown);
+                    let projector = Projector::configured(shown, beside);
                     let running = crate::start_with(Arc::new(hub), projector).await?;
                     running.join().await?;
                     return Ok(Done::new(Value::Null, ""));
@@ -271,24 +285,45 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_the_service_reads_usual_durations() {
-        let table = |line: &str| {
-            format!("[state]\n{line}\n[state.hub]\nurl = \"hub\"\ncredential = \"key\"\n")
+    /// `good` is a value that `key` takes and what it is then.
+    fn only_the_service_reads<T: Default + PartialEq + std::fmt::Debug>(
+        key: &str,
+        value: impl Fn(&Settings) -> Result<T>,
+        good: (i64, T),
+        bad: &[&str],
+    ) {
+        let read = |line: &str| {
+            let table =
+                format!("[state]\n{line}\n[state.hub]\nurl = \"hub\"\ncredential = \"key\"\n");
+            let path = std::path::Path::new("host.toml");
+            settings::parse_at::<Settings>(&table, path, "state").unwrap()
         };
-        let path = std::path::Path::new("host.toml");
-        let read =
-            |line: &str| settings::parse_at::<Settings>(&table(line), path, "state").unwrap();
-        assert_eq!(read("").shown().unwrap(), Shown::default());
-        let seven = read("usual_durations = 7").shown().unwrap();
-        assert_eq!(seven, Shown::new(7).unwrap());
-        for bad in ["0", "-3", "51", "1.5", "\"many\"", "[]"] {
+        assert_eq!(value(&read("")).unwrap(), T::default());
+        let given = read(&format!("{key} = {}", good.0));
+        assert_eq!(value(&given).unwrap(), good.1);
+        for bad in bad {
             // A command takes the hub from the same table.
-            let settings = read(&format!("usual_durations = {bad}"));
+            let settings = read(&format!("{key} = {bad}"));
             assert_eq!(settings.hub.url, "hub", "{bad}");
-            let why = format!("{:#}", settings.shown().unwrap_err());
-            assert!(why.contains("usual_durations"), "{bad}: {why}");
+            let why = format!("{:#}", value(&settings).unwrap_err());
+            assert!(why.contains(key), "{bad}: {why}");
         }
+    }
+
+    #[test]
+    fn a_command_ignores_what_only_the_service_reads() {
+        only_the_service_reads(
+            "usual_durations",
+            Settings::shown,
+            (7, Shown::new(7).unwrap()),
+            &["0", "-3", "51", "1.5", "\"many\"", "[]"],
+        );
+        only_the_service_reads(
+            "beside_reads_per_second",
+            Settings::beside,
+            (40, BesideReads::new(40).unwrap()),
+            &["0", "-3", "10001", "1.5", "\"many\"", "[]"],
+        );
     }
 
     #[test]

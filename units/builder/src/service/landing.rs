@@ -85,6 +85,8 @@ pub(super) struct EndScan {
 pub(super) const REMADE: &str = "EVT was made again after the end";
 const LOST: &str = "a landing is no longer in EVT, and its artifacts are not on record";
 const UNDATED: &str = "an earlier builder recorded the end, without the event of it";
+/// The present opening of the place is none of those on record.
+pub(super) const UNOPENED: &str = "no build has on record that the place was opened before the end";
 
 /// When EVT was made. Places of the EVT of another time do not compare with its own.
 pub(super) async fn evt_made(h: &dyn Hub) -> Result<hgl_ai_kit::Time> {
@@ -434,6 +436,12 @@ pub(super) fn docs_of<'a>(
         .collect()
 }
 
+/// By this the openings on record are in order.
+pub(super) fn opened(o: &Value) -> (Option<hgl_ai_kit::Time>, Option<u64>) {
+    let evt = serde_json::from_value(o["evt"].clone()).ok();
+    (evt, o["seen"].as_u64())
+}
+
 /// The openings of the place that the task had on `host`, by the records `docs` of its
 /// builds: those from before `end`, the newest first, and whether a build that had the place
 /// has none of them on record. That is one of `over`, which `end` ends, or one that nothing
@@ -449,8 +457,7 @@ pub(super) fn openings(
         .map(|doc| &doc.value["openings"][host])
         .filter(|opening| opening["id"].is_string() && end.follows(opening))
         .collect();
-    let evt = |o: &Value| serde_json::from_value::<hgl_ai_kit::Time>(o["evt"].clone()).ok();
-    before.sort_by_key(|o| std::cmp::Reverse((evt(o), o["seen"].as_u64())));
+    before.sort_by_key(|o| std::cmp::Reverse(opened(o)));
     let mut ids: Vec<String> = Vec::new();
     for id in before.iter().filter_map(|o| o["id"].as_str()) {
         if !ids.iter().any(|known| known == id) {

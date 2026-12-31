@@ -1214,7 +1214,7 @@ enum Removal {
     /// The builder, or the hub, does not answer: the next one would wait as long.
     Silent(String),
 }
-/// Ask for the left place `row` of `host` under the ID that its builder gave it. The builder
+/// Ask for the left place `row` of `host` under an ID that names it as listed. The builder
 /// judges under its own lock whether the place is still as listed.
 async fn remove_one(h: &dyn Hub, host: &str, row: &Value, args: &[String]) -> Result<Removal> {
     let repo = row["repo"]
@@ -1223,7 +1223,7 @@ async fn remove_one(h: &dyn Hub, host: &str, row: &Value, args: &[String]) -> Re
     let issue = row["issue"]
         .as_u64()
         .context("a left place without its issue")?;
-    let Some(id) = row["ask"].as_str() else {
+    let Some(ask_for) = row["ask"].as_str() else {
         let why = row["hold"].as_str().unwrap_or("its builder gives no ID");
         return Ok(Removal::Stays(why.into()));
     };
@@ -1231,12 +1231,25 @@ async fn remove_one(h: &dyn Hub, host: &str, row: &Value, args: &[String]) -> Re
         return Ok(Removal::Stays("its task is open".into()));
     }
     let (body, _) = override_body(args)?;
+    let id = match left::request_id(h, ask_for, &body).await? {
+        Ok(id) => id,
+        Err(why) => return Ok(Removal::Stays(why)),
+    };
+    let place = body["item"]["id"].as_str().unwrap_or_default().to_owned();
     let draft = Draft::new("req.builder.override", body).v(3);
-    let reply = match ask(h, draft.host(host).id(id)).await? {
+    let failed = match ask(h, draft.host(host).id(&id)).await {
+        Ok(Ok(reply)) => Ok(reply),
+        Ok(Err(_)) => Err("no answer".to_owned()),
+        Err(error) => Err(error.to_string()),
+    };
+    let reply = match failed {
         Ok(reply) => reply,
-        Err(id) => {
+        // The place can be off the list by the next look, and its request is still there.
+        Err(why) => {
             return Ok(Removal::Silent(format!(
-                "no answer to {id}: the same command goes on with this request"
+                "{why}: outcome unknown for {id}. Ask for it again by `hgl-ai build override \
+                 tree-remove {place} --id {id}` with the same --reason, also once the place is \
+                 off the list. `hgl-ai build status --salvage {id}` shows where work was saved"
             )));
         }
     };
