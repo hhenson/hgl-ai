@@ -63,8 +63,8 @@ struct Inner {
     away: bool,
     /// The hub does not even refuse.
     stalls: bool,
-    /// The service manager takes no start now, whatever the service.
-    locked: bool,
+    /// Another service holds up the service manager, so each start ends with a timeout.
+    held_up: bool,
     /// After this many looks at it an old process has done its work.
     drains: Option<usize>,
     /// Who takes the next request.
@@ -101,7 +101,7 @@ impl World {
                 only: None,
                 away: false,
                 stalls: false,
-                locked: false,
+                held_up: false,
                 drains: None,
                 turn: 0,
                 log: vec![],
@@ -290,7 +290,9 @@ impl Manager for World {
         let program = self.path(["a", "b"][index(service)]).join("unit.exe");
         let release = fs::read_to_string(program)?;
         let mut inner = self.inner.lock().unwrap();
-        ensure!(!inner.locked, "locked");
+        if inner.held_up {
+            return Ok(Started::of(std::io::Error::from_raw_os_error(1053))?);
+        }
         inner.log.push(format!("{service} start"));
         inner.pids += 1;
         let process = Process {
@@ -303,7 +305,7 @@ impl Manager for World {
             return Ok(Started::Yes);
         }
         if way == Some(Way::Refused) {
-            return Ok(Started::Refused("the logon failed".into()));
+            return Ok(Started::of(std::io::Error::from_raw_os_error(1069))?);
         }
         ensure!(svc.startup != Startup::Never, "disabled");
         (svc.runs, svc.failed) = (release.clone(), way == Some(Way::Crashes));
@@ -517,7 +519,7 @@ async fn a_file_with_another_digest_changes_nothing() {
 #[tokio::test(start_paused = true)]
 async fn a_version_that_does_not_get_healthy_goes_by_itself() {
     for (way, why) in [
-        (Way::Refused, "Windows does not start it: the logon failed"),
+        (Way::Refused, "Windows does not start it"),
         (Way::Crashes, "it ended"),
         (Way::Hangs, "does not report that it runs"),
         (Way::FailsACheck, "its check disk fails"),
@@ -860,18 +862,35 @@ async fn a_switch_to_a_version_that_windows_does_not_start_goes_back() {
     assert_eq!(world.startup(B), Startup::Never);
 }
 
+/// Only what the service itself is to blame for makes its version fail.
+#[test]
+fn a_start_error_that_another_service_can_cause_is_no_refusal() {
+    let of = |code| Started::of(std::io::Error::from_raw_os_error(code));
+    assert!(matches!(of(1056), Ok(Started::Yes)));
+    // No file, no path, no access, no program, a failed logon, a deleted service.
+    for code in [2, 3, 5, 193, 1069, 1072] {
+        assert!(matches!(of(code), Ok(Started::Refused(_))), "{code}");
+    }
+    // A timeout of the service manager, its locked database, a failed other service, a
+    // shutdown, no memory, a file in use, and one that nobody knows.
+    for code in [1053, 1055, 1068, 1115, 8, 32, 99_999] {
+        let error = of(code).err().map(|e| e.raw_os_error());
+        assert_eq!(error, Some(Some(code)));
+    }
+}
+
 /// It says nothing of the version, so that one is not judged.
 #[tokio::test(start_paused = true)]
 async fn a_service_manager_that_takes_no_start_now_is_no_failure_of_a_version() {
     let world = World::new();
     world.roll(V3).await.unwrap();
-    world.inner.lock().unwrap().locked = true;
+    world.inner.lock().unwrap().held_up = true;
     let e = world.call(Verb::Back).await.unwrap_err();
     assert!(format!("{e:#}").contains("`mend` is needed"), "{e:#}");
     let journal = world.files().unwrap().journal().unwrap();
     assert_eq!(journal, Some(Selection::Active(B)));
     assert_eq!(world.startup(A), Startup::Boot);
-    world.inner.lock().unwrap().locked = false;
+    world.inner.lock().unwrap().held_up = false;
     let done = world.call(Verb::Mend).await.unwrap();
     assert_eq!(done.value["in_charge"], "b");
     assert_eq!(done.value["b"]["release"], V2);

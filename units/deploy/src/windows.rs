@@ -160,14 +160,35 @@ enum Started {
     Refused(String),
 }
 
+/// `ERROR_SERVICE_ALREADY_RUNNING`.
+const RUNS_ALREADY: i32 = 1056;
+/// What only the service, its program or its account gives: `ERROR_FILE_NOT_FOUND`,
+/// `ERROR_PATH_NOT_FOUND`, `ERROR_ACCESS_DENIED`, `ERROR_BAD_EXE_FORMAT`,
+/// `ERROR_SERVICE_LOGON_FAILED` and `ERROR_SERVICE_MARKED_FOR_DELETE`.
+const REFUSALS: [i32; 6] = [2, 3, 5, 193, 1069, 1072];
+
+// Only Windows gives them.
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Started {
+    /// From the error of a start. One that can come from something else stays an error: after
+    /// `ERROR_SERVICE_REQUEST_TIMEOUT` another service may have held up the service manager.
+    fn of(error: std::io::Error) -> std::io::Result<Self> {
+        match error.raw_os_error() {
+            Some(RUNS_ALREADY) => Ok(Self::Yes),
+            Some(code) if REFUSALS.contains(&code) => Ok(Self::Refused(error.to_string())),
+            _ => Err(error),
+        }
+    }
+}
+
 /// The service manager. What a call changes is on the disk when it returns.
 trait Manager {
     /// All of one moment. `program`: what the service starts. It tells its process from any
     /// other while Windows does not vouch for the process ID.
     fn status(&self, service: &str, program: &Path) -> Result<Status>;
     fn set_startup(&self, service: &str, startup: Startup) -> Result<()>;
-    /// Also if it runs already: Windows can have started it after a crash. An error says
-    /// nothing of the service.
+    /// Also if it runs already: Windows can have started it after a crash. An error does not
+    /// say for sure that the service is at fault.
     fn start(&self, service: &str) -> Result<Started>;
     /// Tell it to stop. It is no error if it takes no such word now.
     fn stop(&self, service: &str) -> Result<()>;

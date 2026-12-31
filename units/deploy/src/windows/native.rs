@@ -1,5 +1,7 @@
 //! The service manager of Windows, and what else only Windows has.
-use super::{Manager, Process, SOON, Started, Startup, State, Status, Time, tell};
+use super::{
+    Manager, Process, REFUSALS, RUNS_ALREADY, SOON, Started, Startup, State, Status, Time, tell,
+};
 use anyhow::{Context as _, Result, bail, ensure};
 use std::ffi::OsStr;
 use std::io;
@@ -8,9 +10,8 @@ use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_PARAMETER, ERROR_NOT_ALL_ASSIGNED, ERROR_SERVICE_ALREADY_RUNNING,
-    ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DATABASE_LOCKED, ERROR_SERVICE_NEVER_STARTED,
-    ERROR_SERVICE_NOT_ACTIVE, ERROR_SHUTDOWN_IN_PROGRESS, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    ERROR_INVALID_PARAMETER, ERROR_NOT_ALL_ASSIGNED, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
+    ERROR_SERVICE_NEVER_STARTED, ERROR_SERVICE_NOT_ACTIVE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_DEBUG_NAME,
@@ -39,6 +40,17 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+};
+
+// The codes that the shared part has as numbers.
+const _: () = {
+    use windows_sys::Win32::Foundation::*;
+    let [file, path, access, format, logon, deleted] = REFUSALS;
+    assert!(RUNS_ALREADY as u32 == ERROR_SERVICE_ALREADY_RUNNING);
+    assert!(file as u32 == ERROR_FILE_NOT_FOUND && path as u32 == ERROR_PATH_NOT_FOUND);
+    assert!(access as u32 == ERROR_ACCESS_DENIED && format as u32 == ERROR_BAD_EXE_FORMAT);
+    assert!(logon as u32 == ERROR_SERVICE_LOGON_FAILED);
+    assert!(deleted as u32 == ERROR_SERVICE_MARKED_FOR_DELETE);
 };
 
 /// The most that `QueryServiceConfigW` gives, in bytes.
@@ -379,19 +391,11 @@ impl Manager for Windows {
     }
 
     fn start(&self, name: &str) -> Result<Started> {
-        /// Of Windows at this moment, and not of the service.
-        const PASSING: [u32; 2] = [ERROR_SERVICE_DATABASE_LOCKED, ERROR_SHUTDOWN_IN_PROGRESS];
         let service = self.service(name, SERVICE_START)?;
         // SAFETY: the service is open and gets no arguments.
         if unsafe { StartServiceW(service.0, 0, null()) } == 0 {
-            let error = io::Error::last_os_error();
-            let is = |code: u32| error.raw_os_error() == Some(code as i32);
-            if PASSING.into_iter().any(is) {
-                return Err(error).with_context(|| format!("cannot start {name}"));
-            }
-            if !is(ERROR_SERVICE_ALREADY_RUNNING) {
-                return Ok(Started::Refused(error.to_string()));
-            }
+            let started = Started::of(io::Error::last_os_error());
+            return started.with_context(|| format!("cannot start {name}"));
         }
         Ok(Started::Yes)
     }
