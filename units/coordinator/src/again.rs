@@ -21,7 +21,7 @@ use anyhow::Result;
 use futures::StreamExt;
 use hgl_ai_kit::{Check, Hub, HubError, Revision, Time};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
 
 /// What waits for an answer, and how it is tried again.
 pub(crate) struct List {
@@ -420,12 +420,12 @@ async fn update(list: &List, hub: &dyn Hub, edit: impl Fn(&mut Asks)) -> Result<
 
 /// Follow the list's document and wake each ask at its time. As in `wake`, a
 /// read follows the opened watch, and a restart resumes from the document.
-pub(crate) async fn watch(list: &List, hub: Arc<dyn Hub>) -> Result<()> {
+pub(crate) async fn watch(list: &List, hub: &dyn Hub) -> Result<()> {
     let mut docs = hub.doc_watch(list.doc).await?;
     let clock = hub.clock();
-    let (mut asks, _) = Asks::read(list, hub.as_ref()).await?;
+    let (mut asks, _) = Asks::read(list, hub).await?;
     loop {
-        let next = asks.wake(list, hub.as_ref()).await?;
+        let next = asks.wake(list, hub).await?;
         let due = async {
             match next {
                 Some(at) => clock.until(at).await,

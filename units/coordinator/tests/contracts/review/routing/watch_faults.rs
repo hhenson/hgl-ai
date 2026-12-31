@@ -25,7 +25,26 @@ async fn a_missing_retry_deadline_does_not_stop_timeline_wakes() {
     assert!(watch.as_mut().now_or_never().is_none());
     assert_eq!(wakes(&p).len(), 1);
     let kept = ctx.hub.doc_get(key).await.unwrap().unwrap();
-    assert_eq!((kept.revision, kept.value), (revision, bad));
+    assert_eq!((kept.revision, &kept.value), (revision, &bad));
+    let checks = service().checks(&ctx).await;
+    let check = checks.iter().find(|c| c.name == "land-asks").unwrap();
+    assert_eq!(check.level, hgl_ai_kit::Level::Warn);
+    assert!(check.detail.contains(key));
+
+    let mut repaired = bad;
+    repaired["asks"][0]["at"] = json!("2026-12-01T00:00:00Z");
+    ctx.hub.doc_update(key, repaired, revision).await.unwrap();
+    let retried = || {
+        all(&p, "evt.coordinator.decision")
+            .iter()
+            .any(|m| m.body["rule"] == "land-again")
+    };
+    assert!(watch.as_mut().now_or_never().is_none());
+    assert!(!retried());
+    let delay = hgl_ai_coordinator::Tuning::default().accounts_look_seconds;
+    p.clock.advance(chrono::Duration::seconds(delay as i64));
+    assert!(watch.as_mut().now_or_never().is_none());
+    assert!(retried());
 }
 
 #[tokio::test]
@@ -47,6 +66,26 @@ async fn a_failed_retained_read_is_not_a_missing_policy() {
 }
 
 #[tokio::test]
+async fn policy_read_failure_retries_the_ready_without_escalating() {
+    let (p, unit, ctx, ready) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut hub = Altered::new(&ctx);
+    hub.fail_revision = true;
+    let mut broken = ctx.clone();
+    broken.hub = Arc::new(hub);
+    let result = service().handle(&broken, &ready).await;
+    assert!(
+        matches!(&result, Handled::Stuck(why) if why.contains("doc.rules.rules")),
+        "{result:?}"
+    );
+    assert!(decisions(&p, "escalate").is_empty());
+    assert!(asks(&p).is_empty());
+    play(&ctx, &ready).await;
+    assert_eq!(asks(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
 async fn adding_a_wait_leaves_the_existing_reader_and_bound_alone() {
     let (_p, _, ctx, _) = setup().await;
     let key = "doc.coordinator.waits";
@@ -64,29 +103,56 @@ async fn adding_a_wait_leaves_the_existing_reader_and_bound_alone() {
         .await
         .unwrap();
     tokio::select! {
-        ended = &mut watch => panic!("{ended:?}"),
+        never = &mut watch => match never {},
         () = idle.notified() => (),
     }
     calls.lock().unwrap().clear();
-    ctx.hub
+    let revision = ctx
+        .hub
         .doc_update(key, json!({"waits":[first,second]}), revision)
         .await
         .unwrap();
     tokio::select! {
-        ended = &mut watch => panic!("{ended:?}"),
+        never = &mut watch => match never {},
+        () = idle.notified() => (),
+    }
+    {
+        let calls = calls.lock().unwrap();
+        for op in ["doc_watch", "doc_get"] {
+            assert!(
+                calls.contains(&format!("{op} doc.state.timeline.demo.13")),
+                "{calls:?}"
+            );
+            assert!(
+                !calls.contains(&format!("{op} doc.state.timeline.demo.12")),
+                "{calls:?}"
+            );
+        }
+    }
+    calls.lock().unwrap().clear();
+    let mut moved = first;
+    moved["through"] = json!(20);
+    ctx.hub
+        .doc_update(key, json!({"waits":[moved]}), revision)
+        .await
+        .unwrap();
+    tokio::select! {
+        never = &mut watch => match never {},
         () = idle.notified() => (),
     }
     let calls = calls.lock().unwrap();
-    for op in ["doc_watch", "doc_get"] {
-        assert!(
-            calls.contains(&format!("{op} doc.state.timeline.demo.13")),
-            "{calls:?}"
-        );
-        assert!(
-            !calls.contains(&format!("{op} doc.state.timeline.demo.12")),
-            "{calls:?}"
-        );
-    }
+    assert!(
+        calls
+            .iter()
+            .any(|c| c == "doc_get doc.state.timeline.demo.12"),
+        "{calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("doc_watch doc.state.timeline.")),
+        "{calls:?}"
+    );
 }
 
 #[tokio::test]

@@ -2247,10 +2247,8 @@ impl Handling<'_> {
                 host: binding.host.clone(),
                 login: binding.account.clone().unwrap_or_default(),
             };
-            (
-                doc.revision,
-                changes.get(&login).copied().unwrap_or_default(),
-            )
+            let change = changes.get(&login).copied().unwrap_or_default();
+            crate::events::OfferRevision(doc.revision, change.seq, change.origin)
         };
         refused.retain(|offer| offer.revision == revision(&offer.binding));
         let now = hub.clock().now();
@@ -3047,7 +3045,7 @@ impl Handling<'_> {
         // itself offers the room. What usage still holds back is listed then.
         let back = match &fact {
             Fact::Reading(reading) => {
-                if !allowance::heard(hub, reading, m.place.seq).await? {
+                if !allowance::heard(hub, reading, At::read(hub, m).await?).await? {
                     return Ok(Handled::Done);
                 }
                 true

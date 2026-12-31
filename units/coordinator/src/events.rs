@@ -910,7 +910,12 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
     }
 }
 
-pub(crate) type OfferRevision = (hgl_ai_kit::Revision, u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct OfferRevision(
+    pub hgl_ai_kit::Revision,
+    pub u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub Option<Origin>,
+);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Step {

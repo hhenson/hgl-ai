@@ -29,11 +29,19 @@ impl Manifest {
         self.parts.iter().chain(&self.comparisons)
     }
 
-    async fn read<T: DeserializeOwned>(self, hub: &dyn Hub) -> Result<T> {
-        let mut record = match self.inline {
-            Some(record) => record,
-            None => read_parts(hub, &self.parts).await?,
-        };
+    async fn metadata(&mut self, hub: &dyn Hub) -> Result<Value> {
+        match self.inline.take() {
+            Some(record) => Ok(record),
+            None => read_parts(hub, &self.parts).await,
+        }
+    }
+
+    async fn read<T: DeserializeOwned>(mut self, hub: &dyn Hub) -> Result<T> {
+        let record = self.metadata(hub).await?;
+        self.complete(hub, record).await
+    }
+
+    async fn complete<T: DeserializeOwned>(self, hub: &dyn Hub, mut record: Value) -> Result<T> {
         if !self.comparisons.is_empty() {
             *comparisons(&mut record).context("missing comparison slot")? =
                 read_parts(hub, &self.comparisons).await?;
@@ -106,6 +114,31 @@ async fn read_parts(hub: &dyn Hub, names: &[String]) -> Result<Value> {
         text.push_str(part);
     }
     Ok(serde_json::from_str(&text)?)
+}
+
+/// The owning record without its separately stored file comparison.
+/// Backfilling ownership must not require another task's comparison.
+pub(crate) async fn metadata(hub: &dyn Hub, value: Value) -> Result<Value> {
+    Manifest::load(value)?.metadata(hub).await
+}
+
+/// A lost stage CAS can leave a candidate for a different task. Check
+/// ownership before collecting parts or loading the comparison.
+pub(crate) async fn recover_if<T: DeserializeOwned>(
+    hub: &dyn Hub,
+    key: &str,
+    belongs: impl FnOnce(&Value) -> bool,
+) -> Result<Option<T>> {
+    let Some(doc) = hub.doc_get(key).await? else {
+        return Ok(None);
+    };
+    let mut live = Manifest::load(doc.value)?;
+    let record = live.metadata(hub).await?;
+    if !belongs(&record) {
+        return Ok(None);
+    }
+    collect(hub, &prefix(key), doc.revision, &live).await?;
+    live.complete(hub, record).await.map(Some)
 }
 
 pub(crate) async fn decode<T: DeserializeOwned>(hub: &dyn Hub, value: Value) -> Result<T> {

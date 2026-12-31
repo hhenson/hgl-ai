@@ -11,6 +11,7 @@
 //!
 //! A turn can end on a spent allowance long before the next reading shows it
 //! (#4135). Until a reading from after that turn, its account counts as spent.
+use crate::evt::{At, Origin};
 use crate::{Rules, Task, UsageRecord};
 use anyhow::Result;
 use futures::{FutureExt, StreamExt};
@@ -86,11 +87,28 @@ struct Signed {
     at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     observed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_origin: Option<Origin>,
     signed_in: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     initial: bool,
+}
+
+impl Signed {
+    fn change(&self) -> At {
+        At::of(self.at, self.origin)
+    }
+
+    fn last(&self) -> At {
+        match self.observed {
+            Some(seq) => At::of(seq, self.observed_origin),
+            None => self.change(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -139,7 +157,25 @@ impl Known {
     async fn read(hub: &dyn Hub) -> Result<(Self, Option<Revision>)> {
         Ok(match hub.doc_get(WAITS).await? {
             Some(d) if d.is_deleted() => (Self::default(), Some(d.revision)),
-            Some(d) => (Self::decode(d.value)?, Some(d.revision)),
+            Some(d) => {
+                let mut known = Self::decode(d.value)?;
+                // Date all legacy entries before any edit can move the document date.
+                if known.logins.values().any(|s| s.origin.is_none()) {
+                    let today = Origin::today(hub).await?;
+                    let origin = if today.after(d.created) {
+                        Origin::GONE
+                    } else {
+                        today
+                    };
+                    for signed in known.logins.values_mut() {
+                        signed.origin.get_or_insert(origin);
+                        if signed.observed.is_some() {
+                            signed.observed_origin.get_or_insert(origin);
+                        }
+                    }
+                }
+                (known, Some(d.revision))
+            }
             None => (Self::default(), None),
         })
     }
@@ -150,23 +186,26 @@ impl Known {
     }
 
     /// Order every observation, and advance the account revision only on a change.
-    fn hear(&mut self, reading: &Reading, at: u64) {
+    fn hear(&mut self, reading: &Reading, at: At) {
         let signed_in = reading.account.is_some();
         self.accounts.extend(reading.account.clone());
         match self.logins.get_mut(&reading.login) {
-            Some(old) if old.observed.unwrap_or(old.at) < at => {
+            Some(old) if at.newer(&old.last()) => {
                 if old.signed_in != signed_in
                     || (old.account.is_some() && old.account != reading.account)
                 {
                     *old = Signed {
-                        at,
+                        at: at.seq,
+                        origin: at.origin,
                         observed: None,
+                        observed_origin: None,
                         signed_in,
                         account: reading.account.clone(),
                         initial: false,
                     };
                 } else {
-                    old.observed = Some(at);
+                    old.observed = Some(at.seq);
+                    old.observed_origin = at.origin;
                     if old.account.is_none() {
                         old.account.clone_from(&reading.account);
                     }
@@ -176,8 +215,10 @@ impl Known {
                 self.logins.insert(
                     reading.login.clone(),
                     Signed {
-                        at,
+                        at: at.seq,
+                        origin: at.origin,
                         observed: None,
+                        observed_origin: None,
                         signed_in,
                         account: reading.account.clone(),
                         initial: true,
@@ -196,10 +237,10 @@ pub(crate) fn account(runtime: &str, account: &str) -> String {
 
 /// Record that an account has readings, and whether its login is signed in.
 /// A sign-in or account change offers work again, including on redelivery.
-pub(crate) async fn heard(hub: &dyn Hub, reading: &Reading, at: u64) -> Result<bool> {
+pub(crate) async fn heard(hub: &dyn Hub, reading: &Reading, at: At) -> Result<bool> {
     let known = update(hub, |known| known.hear(reading, at)).await?;
     let signed = known.logins.get(&reading.login);
-    Ok(signed.is_some_and(|s| s.signed_in && !s.initial && s.at == at))
+    Ok(signed.is_some_and(|s| s.signed_in && !s.initial && s.change().same_place(&at)))
 }
 
 /// The logins whose newest reading says that they are signed out.
@@ -223,12 +264,12 @@ pub(crate) async fn admission_state(
         .logins
         .iter()
         .filter(|(_, signed)| !signed.initial)
-        .map(|(login, signed)| (login.clone(), signed.at))
+        .map(|(login, signed)| (login.clone(), signed.change()))
         .collect();
     Ok((known.signed_out(), waiting(known.waits), changes))
 }
 
-type LoginChanges = BTreeMap<Login, u64>;
+type LoginChanges = BTreeMap<Login, At>;
 
 #[cfg(test)]
 #[test]
@@ -241,17 +282,17 @@ fn unchanged_observation_orders_delayed_account_changes() {
         },
         account: Some("account-a".into()),
     };
-    known.hear(&reading, 10);
-    known.hear(&reading, 30);
+    known.hear(&reading, At::of(10, None));
+    known.hear(&reading, At::of(30, None));
     reading.account = Some("account-b".into());
-    known.hear(&reading, 20);
+    known.hear(&reading, At::of(20, None));
     reading.account = None;
-    known.hear(&reading, 25);
+    known.hear(&reading, At::of(25, None));
     let signed = &known.logins[&reading.login];
     assert_eq!(signed.account.as_deref(), Some("account-a"));
     assert_eq!(signed.at, 10);
     assert_eq!(signed.observed, Some(30));
-    known.hear(&reading, 40);
+    known.hear(&reading, At::of(40, None));
     assert!(known.signed_out().contains(&reading.login));
     assert_eq!(known.logins[&reading.login].at, 40);
 }
