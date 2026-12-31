@@ -271,11 +271,10 @@ impl Ids {
 
     /// Each deletion advances along the indexed chain, independently of
     /// the retry budget for a stream replacement.
-    async fn retained<T>(
-        &mut self,
-        id: &str,
-        read: &impl AsyncFn(u64) -> Result<Option<T>>,
-    ) -> Result<Option<T>> {
+    async fn retained<T, F>(&mut self, id: &str, read: impl Fn(u64) -> F) -> Result<Option<T>>
+    where
+        F: Future<Output = Result<Option<T>>> + Send,
+    {
         while let Some(seq) = self.first(id) {
             if let Some(value) = read(seq).await? {
                 return Ok(Some(value));
@@ -1191,12 +1190,12 @@ impl NatsHub {
             }
             ids.previous = None;
             ids.drop_below(info.state.first_sequence);
-            let read = async |seq: u64| self.raw(stream, seq).await;
-            let mut raw = ids.retained(id, &read).await?;
+            let read = |seq| self.raw(stream, seq);
+            let mut raw = ids.retained(id, read).await?;
             if raw.is_none() && last > ids.through {
                 ids.previous = ids.anchor;
                 self.read_ids(stream, last, &mut ids).await?;
-                raw = ids.retained(id, &read).await?;
+                raw = ids.retained(id, read).await?;
             }
             let now = self.conn.stream_info(stream).await?;
             if now.created != info.created
@@ -2860,8 +2859,8 @@ mod tests {
         }
         let bytes = serde_json::to_vec(&ids).unwrap();
         let mut saved: Ids = serde_json::from_slice(&bytes).unwrap();
-        let read = async |seq: u64| Ok((seq == 6).then_some(seq));
-        assert_eq!(saved.retained("copy", &read).await.unwrap(), Some(6));
+        let read = |seq: u64| std::future::ready(Ok((seq == 6).then_some(seq)));
+        assert_eq!(saved.retained("copy", read).await.unwrap(), Some(6));
         assert_eq!(saved.first("copy"), Some(6));
         assert_eq!(saved.first("other"), Some(1));
     }
