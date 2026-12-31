@@ -131,6 +131,7 @@ bridge	tuning.quiet_beats	10	service	file	move: service policy #7613	kit/tuning:
 bridge	tuning.repositories_every_s	600	service	file	move: service policy #7613	kit/tuning:Tuning
 bridge	tuning.repositories_wait_s	30	service	file	move: service policy #7613	kit/tuning:Tuning
 bridge	tuning.return_after_s	1	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.seat_alive_s	600	service	file	move: validated on refresh, dispatch uses bridge.seat_alive_s #7613	kit/tuning:Tuning
 bridge	tuning.seat_lease_s	120	service	file	move: service policy #7613	kit/tuning:Tuning
 bridge	tuning.state_beats	20	service	file	move: service policy #7613	kit/tuning:Tuning
 bridge	tuning.tree_limit_s	600	service	file	move: service policy #7613	kit/tuning:Tuning
@@ -445,6 +446,7 @@ builder	waits.left_look	600s	service	file	move: service policy #7614	builder/wai
 builder	waits.left_measure	6 * 3600s	service	file	move: service policy #7614	builder/waits:Waits
 builder	waits.look_retry	30s	service	file	move: service policy #7614	builder/waits:Waits
 builder	waits.owner_retry	30s	service	file	move: service policy #7614	builder/waits:Waits
+builder	waits.progress_per_minute	4	service	file	move: ordinary progress events per rolling minute per build #7614	builder/waits:Waits
 builder	waits.ready_ask	30s	service	file	move: service policy #7614	builder/waits:Waits
 builder	waits.ready_mode	empty	service	file	move: service policy #7614	builder/waits:Waits
 builder	waits.ready_placement	false	service	file	move: service policy #7614	builder/waits:Waits
