@@ -9,6 +9,7 @@ use chrono::Duration;
 use hgl_ai_kit::{Hub, adaptor::stamp::sha256_hex, hub::new_id};
 use hgl_ai_release::{
     formula,
+    list::SHA256,
     prepare::Act,
     published::{self, Aim},
     run,
@@ -63,9 +64,12 @@ fn files(bench: &Bench, repo: &str) -> BTreeMap<String, (String, bool)> {
     for archive in archives {
         let name = &archive.name;
         let side = format!("{}  {name}\n", sha256_hex(name.as_bytes()));
-        files.insert(archive.sidecar(), (side, false));
-        for extension in &archive.companions {
-            files.insert(format!("{name}.{extension}"), ("bundle".into(), false));
+        for extension in &archive.beside {
+            let text = match extension == SHA256 {
+                true => side.clone(),
+                false => "bundle".to_owned(),
+            };
+            files.insert(format!("{name}.{extension}"), (text, false));
         }
         files.insert(name.clone(), (name.clone(), false));
     }
