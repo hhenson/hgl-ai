@@ -1713,6 +1713,25 @@ impl Executor for Local {
         self.sdk.keys().cloned().collect()
     }
 
+    fn resource_rustup(&self) -> std::io::Result<Option<PathBuf>> {
+        Ok(self.children_rustup_home(&crate::cache::service_home()?))
+    }
+    fn resource_git(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        remote: Option<&Path>,
+        cancel: &Cancel,
+    ) -> std::io::Result<Out> {
+        self.launcher
+            .start("git", &[dir], &remote.into_iter().collect::<Vec<_>>())?
+            .capture_within(
+                &self.git_command(dir, args),
+                self.waits.get().fetch_main,
+                cancel,
+            )
+            .map(Out::from)
+    }
     fn resource_sdks(&self) -> std::io::Result<super::ResourceSdks> {
         let prefixes = self
             .sdk_names()

@@ -259,6 +259,7 @@ impl Following {
                         *lane.serial_jobs.write().unwrap() = rules;
                     }
                     lane.artifact_limit.set(artifacts);
+                    lane.resource_limit.set(figures::resource_store(&cfg));
                     slots.resize(cfg.slots.unwrap_or(cfg.concurrency.max(1)), tests);
                     Ok(unknown)
                 },
@@ -271,7 +272,7 @@ impl Following {
                 None => {
                     let mib = figures::artifacts_mib(lane.artifact_limit.get());
                     let rules = lane.serial_jobs.read().unwrap();
-                    let mut active = json!({"step_artifacts_mib":mib, "step_jobs": rules.jobs, "slots":rules.slots});
+                    let mut active = json!({"resource_store_mib":figures::artifacts_mib(lane.resource_limit.get()),"step_artifacts_mib":mib, "step_jobs": rules.jobs, "slots":rules.slots});
                     if !rules.jobs_by_step.is_empty() {
                         active["jobs_by_step"] = json!(&*rules.jobs_by_step);
                     }
@@ -390,4 +391,33 @@ async fn test_slots_follow_rules_by_host_and_repo_without_taking_a_place_while_w
     change(json!(1)).await.unwrap();
     drop(two.await.unwrap());
     assert_eq!(slots.counts(), (3, 0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn resource_budget_changes_live_independently_of_step_artifacts() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"host":"build-a","root":root.path(),"tree":"unused","checks":"unused",
+        "toolchain":"example","resources":{"concurrency":0,"step_artifacts_mib":16}});
+    let lane = Lane::new(serde_json::from_value(cfg).unwrap())
+        .await
+        .unwrap();
+    let budget = lane.resource_limit.clone();
+    let following = Following::new(Worker::new(lane));
+    assert_eq!(budget.get(), 1024 << 20);
+    for (value, bytes) in [(4096, 4096u64 << 20), (0, u64::MAX)] {
+        let (accepted, (active, _)) = following
+            .apply(json!({"resource_store_mib":{"build-a":value}}))
+            .await
+            .unwrap();
+        assert!(accepted.unwrap().is_empty());
+        assert_eq!(active["resource_store_mib"], value);
+        assert_eq!(active["step_artifacts_mib"], 16);
+        assert_eq!(budget.get(), bytes);
+    }
+    let (refused, _) = following
+        .apply(json!({"resource_store_mib":{"build-a":1048577}}))
+        .await
+        .unwrap();
+    assert!(refused.is_err());
+    assert_eq!(budget.get(), u64::MAX);
 }

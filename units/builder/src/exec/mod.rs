@@ -805,6 +805,18 @@ pub trait Executor: Send + Sync {
     /// Every SDK configured on the executor's host, by name: steps see them all
     /// (`HGL_SDK_<NAME>`); `needs` only requires one.
     fn sdk_names(&self) -> Vec<String>;
+    fn resource_rustup(&self) -> std::io::Result<Option<PathBuf>> {
+        Ok(None)
+    }
+    fn resource_git(
+        &self,
+        _dir: &Path,
+        _args: &[&str],
+        _remote: Option<&Path>,
+        _cancel: &Cancel,
+    ) -> std::io::Result<Out> {
+        Err(std::io::Error::other("no local resource transport"))
+    }
     fn resource_sdks(&self) -> std::io::Result<ResourceSdks> {
         Err(std::io::Error::other("no local SDK grants"))
     }

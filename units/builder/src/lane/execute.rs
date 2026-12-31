@@ -40,12 +40,14 @@ impl Lane {
             total_steps: s.total_steps.map(|n| n + packs),
             ..s.clone()
         };
+        let mut opts = job.opts.clone();
+        let resources = crate::exec::resource::stage(self, job, &mut opts, cancel)?;
         let (driven, cxx_candidate) = driver::drive_for_pack(
             self.exec.as_ref(),
             &job.ws,
             &job.recipe,
             &job.meta,
-            &job.opts,
+            &opts,
             cancel,
             &mut |s| progress(&counted(s), false),
         );
@@ -99,7 +101,7 @@ impl Lane {
                 ));
             }
             progress(&start, true);
-            if let Err(error) = crate::pack::pack(self, job, &mut summary, cancel) {
+            if let Err(error) = crate::pack::pack(self, job, &mut summary, cancel, resources) {
                 // Its own files and copies are the builder's, not the change's.
                 let host = error.is::<crate::exec::HostFault>() || error.is::<std::io::Error>();
                 let (step, build) = if host {

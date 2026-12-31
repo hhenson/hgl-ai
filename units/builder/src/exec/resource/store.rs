@@ -8,7 +8,7 @@ fn shard(key: &str) -> &str {
     &key[..2]
 }
 
-fn digest(path: &Path) -> Result<String> {
+pub(super) fn digest(path: &Path) -> Result<String> {
     let mut hash = Sha256::new();
     io::copy(&mut File::open(path)?, &mut hash)?;
     Ok(hex::encode(hash.finalize()))
@@ -83,7 +83,7 @@ pub(super) fn obtain(
     root: &Path,
     key: &str,
     dest: &Path,
-    budget: u64,
+    budget: &crate::exec::ArtifactLimit,
     cancel: &Cancel,
     produce: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<(bool, String)> {
@@ -100,10 +100,10 @@ pub(super) fn obtain(
         fs::remove_dir_all(&pending)?;
     }
     if entry.symlink_metadata().is_ok() {
-        match take(&entry, key, dest, budget) {
+        match take(&entry, key, dest, budget.get()) {
             Ok(sum) => {
                 let _index = index()?;
-                if let Err(error) = trim(root, key, budget) {
+                if let Err(error) = trim(root, key, budget.get()) {
                     tracing::warn!(%key, %error, "could not trim resource cache after reuse");
                 }
                 return Ok((false, sum));
@@ -122,18 +122,26 @@ pub(super) fn obtain(
     produce(dest)?;
     wait.check().map_err(anyhow::Error::msg)?;
     let size = dest.metadata()?.len();
-    ensure!(size > 0 && size <= budget, "resource exceeds cache budget");
+    ensure!(size > 0, "empty resource");
     let sum = digest(dest)?;
     // The build owns a complete artifact now. Retention is optional, and
     // busy entries may leave too little room for another copy.
     let save = || -> Result<()> {
+        ensure!(size <= budget.get(), "resource exceeds cache budget");
         fs::create_dir(&pending)?;
         let payload = pending.join("payload");
         fs::copy(dest, &payload)?;
         fs::set_permissions(&payload, fs::Permissions::from_mode(0o400))?;
         fs::write(pending.join("digest"), format!("{key} {sum}"))?;
         let _index = index()?;
-        trim(root, key, budget - size)?;
+        trim(
+            root,
+            key,
+            budget
+                .get()
+                .checked_sub(size)
+                .context("resource exceeds cache budget")?,
+        )?;
         fs::rename(&pending, &entry)?;
         Ok(())
     };

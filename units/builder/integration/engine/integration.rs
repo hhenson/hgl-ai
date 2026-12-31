@@ -2657,3 +2657,160 @@ fn real_cap_fetches_main_with_the_settings_of_the_linked_checkout() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pinned_resource_is_reused_only_from_the_landed_producer() {
+    use crate::build::ResourceResult::{Made, Taken};
+    let repos = tempfile::tempdir().unwrap();
+    let tool = repos.path().join("tool");
+    let data = repos.path().join("data");
+    for dir in [&tool, &data] {
+        fs::create_dir(dir).unwrap();
+        git(dir, &["init", "-b", "main"]);
+    }
+    fs::write(data.join("value"), "one").unwrap();
+    git(&data, &["add", "."]);
+    git(&data, &["commit", "-m", "data"]);
+    git(
+        &tool,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "../data",
+            "data",
+        ],
+    );
+    fs::write(
+        tool.join("Cargo.toml"),
+        "[package]\nname='tool'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        tool.join("Cargo.lock"),
+        "version = 3\n[[package]]\nname = \"tool\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::create_dir(tool.join("src")).unwrap();
+    fs::write(
+        tool.join("src/main.rs"),
+        r#"fn main() {
+            if std::env::args().nth(1).as_deref() == Some("offline") {
+                let error = std::net::TcpListener::bind(("127.0.0.1",0)).unwrap_err();
+                assert_eq!(error.kind(),std::io::ErrorKind::PermissionDenied);
+            }
+            print!("{}",include_str!("../data/value"));
+        }"#,
+    )
+    .unwrap();
+    git(&tool, &["add", "."]);
+    git(&tool, &["commit", "-m", "tool"]);
+    let first = git(&tool, &["rev-parse", "HEAD"]);
+    let recipe = format!(
+        r#"repo='hgl-ai'
+unit='demo'
+[[git]]
+name='tool'
+repo='tool'
+rev='{first}'
+[[resource]]
+name='compiler'
+mode='plain'
+paths=[]
+git='tool'
+lock='Cargo.lock'
+platforms=['linux']
+output='bin'
+run='''
+set -eu
+cd "$HGL_AI_RESOURCE_SRC"
+test "$CARGO_NET_OFFLINE" = true
+cargo build --offline --locked
+"$CARGO_TARGET_DIR/debug/tool" offline
+mkdir "$HGL_AI_BUILD_DIR/bin"
+cp "$CARGO_TARGET_DIR/debug/tool" "$HGL_AI_BUILD_DIR/bin/"
+'''
+[[step]]
+name='use'
+needs=['resource:compiler/plain']
+run='test "$("$HGL_AI_RESOURCE_COMPILER/tool")" = one'
+"#
+    );
+    let mut fixture = LinkedFixture::with_recipe(&recipe).await;
+    // A recorded lane provisions its own Rustup home at service startup.
+    fixture.lane.exec.take_over(&Default::default()).unwrap();
+    // The producer runs under the real offline profile.
+    fs::write(fixture.lane.cfg.root.join("real-cap"), real_cap()).unwrap();
+    fixture.lane.cfg.git_urls = [
+        ("tool".into(), tool.display().to_string()),
+        ("data".into(), data.display().to_string()),
+    ]
+    .into();
+    let build = |issue: u64, head: &str| {
+        let id = format!("20261218-163500-4c2a{issue}");
+        let task = fixture.linked(
+            &format!("task{issue}"),
+            &format!(".tasks/hgl-ai#{issue}"),
+            head,
+        );
+        fixture.play("make", &format!("host-a=hgl-ai={issue}"), &task);
+        let record = json!({"id":id,"repo":"hgl-ai","issue":issue,"head":head,
+            "unit":"demo","purpose":"iterate","asked":{"request":{"body":{"issue":issue,
+            "repo":"hgl-ai","head":head,"unit":"demo","purpose":"iterate"}}}});
+        let cancel = crate::exec::Cancel::default();
+        let job = fixture.lane.prepare(&record, &[], &cancel).unwrap();
+        let summary = fixture
+            .lane
+            .execute_job(&job, &cancel, &mut |_| {})
+            .unwrap();
+        let log = |name: &str| fs::read_to_string(job.opts.log_dir.join(name)).unwrap_or_default();
+        assert_eq!(
+            summary.status,
+            crate::build::BuildStatus::Pass,
+            "{summary:?}\n{}\n{}\n{}",
+            log("@fetch-compiler-plain.log"),
+            log("@resource-compiler-plain.log"),
+            log("use.log")
+        );
+        summary.resources[0].clone()
+    };
+    let made = build(11, &fixture.head);
+    assert!(matches!(made.result, Made { .. }));
+    let taken = build(12, &fixture.head);
+    assert!(matches!(taken.result, Taken { .. }));
+    assert_eq!(taken.key, made.key);
+
+    git(&tool, &["commit", "--allow-empty", "-m", "another pin"]);
+    let next = recipe.replace(&first, &git(&tool, &["rev-parse", "HEAD"]));
+    let origin = fixture.root.join("origin");
+    let commit = |text: &str| {
+        fs::write(origin.join("units/demo/recipe.toml"), text).unwrap();
+        git(&origin, &["commit", "-am", "recipe"]);
+        let head = git(&origin, &["rev-parse", "HEAD"]);
+        git(&fixture.common, &["fetch", "origin"]);
+        head
+    };
+    let landed = commit(&next);
+    let changed = build(13, &landed);
+    assert!(matches!(changed.result, Made { .. }));
+    assert_ne!(changed.key, made.key);
+    git(&origin, &["switch", "-c", "topic"]);
+    let topic = commit(&next.replace("set -eu", "set -eu\necho private"));
+    let private = build(14, &topic);
+    assert!(matches!(private.result, Made { .. }));
+    assert!(
+        !fixture
+            .lane
+            .cfg
+            .root
+            .join("resource-store")
+            .join(private.key)
+            .exists()
+    );
+    assert!(matches!(build(15, &topic).result, Made { .. }));
+    let again = build(16, &landed);
+    assert_eq!(again.key, changed.key);
+    assert!(matches!(again.result, Taken { .. }));
+}

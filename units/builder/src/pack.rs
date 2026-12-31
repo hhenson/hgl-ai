@@ -137,7 +137,13 @@ pub(crate) fn cargo_executable(message: &Value) -> Option<&str> {
     }
 }
 
-pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Result<()> {
+pub(crate) fn pack(
+    lane: &Lane,
+    job: &Prepared,
+    s: &mut Summary,
+    cancel: &Cancel,
+    staged: Option<crate::exec::resource::Staged>,
+) -> Result<()> {
     let check = || {
         ensure!(!cancel.is_cancelled(), "packing ended");
         Ok::<_, anyhow::Error>(())
@@ -441,7 +447,10 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
             archived,
         )?;
     }
-    let resources = crate::exec::resource::prepare(lane, job, tmp.path(), cancel);
+    let resources = match staged {
+        Some(staged) => staged.publish(tmp.path())?,
+        None => crate::exec::resource::prepare(lane, job, tmp.path(), cancel),
+    };
     if !resources.is_empty() {
         s.wall_ms = s
             .wall_ms

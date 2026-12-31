@@ -80,6 +80,7 @@ pub struct CxxOrigin {
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    pub resources: BTreeMap<(String, String), String>,
     pub cxx_origin: Option<CxxOrigin>,
     pub sdk_authority: SdkAuthority,
     /// The site's step ceiling when the lane runs without a memory pool.
