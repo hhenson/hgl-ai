@@ -2,7 +2,7 @@
 //! reviewed entry point is an input, never a command line from the profile.
 pub(crate) mod build_home;
 pub(crate) mod deploy_setup;
-mod launch;
+pub(crate) mod launch;
 mod load;
 pub(crate) mod mac;
 pub(crate) mod mac_budget;
