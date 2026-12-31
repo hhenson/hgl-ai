@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.deploy, v2 (hgl-ai#7344): the ways of `req.deploy.override`, the body of the request: `override.v2` (contracts/common), by `$ref`, with what each way names. v1's ways are unchanged. New, which a closed list takes only with the next number: `hold` and `unhold`. The bounds are override.v2's. v1 stays while a unit.toml names it. `roll UNIT@VERSION` (override a constraint), VERSION the unit's version, the commit of `main` that last changed it: the version is rolled though a proof is missing or fails; it must have landed and have an artifact for each host's platform; one unit at a time, health checked, the version before put back when health fails. With `builds` (platform to build, `--build`), those artifacts are installed, which is the only way to roll an artifact made without a step; with none, the complete artifact. `end FLIGHT` (rewrite a record), FLIGHT the id of the order under way: deploy has one flight for all hosts, and this ends one that can no longer end by itself. `hold` and `unhold` set and end the operator's hold on the running service. `skip MESSAGE` and `unskip MESSAGE` are the kit's and name the message by its envelope id. Commands: `hgl-ai deploy override WAY ...`, each with `--reason TEXT [--thread ID] [--id ID]`: `roll UNIT@VERSION [--build BUILD ...]`, `end FLIGHT`, `hold`, `unhold`, `skip MESSAGE`, `unskip MESSAGE`. `hold` and `unhold` take no item: the command fills in `deploy`.",
+  "$ref": "../common/override.v2.schema.json",
+  "type": "object",
+  "properties": {
+    "way": {
+      "type": "string",
+      "enum": [
+        "roll",
+        "skip",
+        "unskip",
+        "end",
+        "hold",
+        "unhold"
+      ]
+    },
+    "item": {
+      "description": "roll: `id` is `UNIT@VERSION`. end: `id` is the flight's order id. skip, unskip: `id` is the message's envelope id. hold, unhold: `id` is `deploy`.",
+      "type": "object"
+    },
+    "builds": {
+      "description": "roll: platform to the build to install.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+      }
+    },
+    "thread": {
+      "description": "The thread of the owner's direction, where there is one.",
+      "type": "string",
+      "pattern": "^[qc]-[0-9a-f]{8}$"
+    }
+  },
+  "oneOf": [
+    {
+      "description": "`roll UNIT@VERSION`.",
+      "properties": {
+        "way": {
+          "const": "roll"
+        },
+        "item": {
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,31}@[0-9a-f]{40}$"
+            }
+          },
+          "type": "object"
+        }
+      }
+    },
+    {
+      "description": "`skip MESSAGE`, `unskip MESSAGE`: the kit's.",
+      "properties": {
+        "way": {
+          "enum": [
+            "skip",
+            "unskip"
+          ]
+        },
+        "item": {
+          "required": [
+            "id"
+          ],
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "`end FLIGHT`: the flight is ended where its unit is `broken` on its host, or where that host is gone. Broken: the host's agent inspects the unit again, and it is done only where the installed image is one of the flight's two and is healthy. Gone: the host has not reported within the limit of health's `missing-round`; the flight ends without its agent, which then refuses the order, and the host gets no new flight until it reports again with that unit no longer `broken`. Refused, with the reason, for a flight that is neither, for one that is not repaired and for an id that is not the flight under way: a later flight has another id and is not touched. The record comes once the outcome is known. It names the flight's host and unit: in `before` where it was done, in `refusal` where that flight was not ended. A build that failed stays failed, and a roll-back's pin stays.",
+      "required": [
+        "way"
+      ],
+      "properties": {
+        "way": {
+          "const": "end"
+        },
+        "item": {
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            }
+          },
+          "type": "object"
+        }
+      }
+    },
+    {
+      "description": "`hold` (override a constraint): deploy is held until `unhold`, also over a restart. Held: it reads events and answers status and health, but makes no order of its own and asks nothing of the builder or the tester. Overrides go on. It is held while the setting `[deploy] held` or this hold says so, and `deploy status` names which. The reason, the sender and the time are kept with the hold. A hold over a hold replaces them. Asked again under the same envelope id it is answered what was done, and a later `hold` or `unhold` stays.",
+      "required": [
+        "way"
+      ],
+      "properties": {
+        "way": {
+          "const": "hold"
+        },
+        "item": {
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "const": "deploy"
+            }
+          },
+          "type": "object"
+        }
+      }
+    },
+    {
+      "description": "`unhold` (override a constraint): the hold that `hold` set ends. Refused where there is none. It does not touch the setting `[deploy] held`: while that is true deploy stays held, and the answer says so. Asked again under the same envelope id it is answered what was done, and a later `hold` stays.",
+      "required": [
+        "way"
+      ],
+      "properties": {
+        "way": {
+          "const": "unhold"
+        },
+        "item": {
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "const": "deploy"
+            }
+          },
+          "type": "object"
+        }
+      }
+    }
+  ]
+}
