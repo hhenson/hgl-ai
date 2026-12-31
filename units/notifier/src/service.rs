@@ -70,7 +70,7 @@ pub(crate) fn is_override(kind: &str) -> bool {
 /// The contract and major version of an event that the unit reads.
 pub(crate) fn contract(kind: &str, version: u32) -> Option<(String, u32)> {
     match kind {
-        STALL if version == 4 => Some((format!("{kind}.v4"), 4)),
+        STALL if matches!(version, 4 | 6) => Some((format!("{kind}.v{version}"), version)),
         DECISION | STALL => Some((format!("{kind}.v2"), 2)),
         QUESTION | ROLLED_BACK | REPORT | FAULT | RELEASE | STOPPED | TICK | LANDED | ANSWER => {
             Some((format!("{kind}.v1"), 1))
@@ -293,6 +293,7 @@ async fn restore(
         }
     }
     digest::prune_overflow(hub, &keep_digest_overflow).await?;
+    stall::prune_told(hub).await?;
     if ledger.is_some() {
         stall::prune_rows_refs(hub, &keep_rows_refs).await?;
     }
@@ -828,6 +829,11 @@ impl Unit for Notify {
         };
         if msg.env.v != v || !schema::accepts(&id, &msg.body) {
             return Handled::Refused(format!("not {id}"));
+        }
+        if kind == STALL
+            && let Err(why) = stall::reader_check(msg)
+        {
+            return Handled::Refused(format!("not {id}: {why}"));
         }
         if kind == LANDED && digest::has_zero_head(msg) {
             return Handled::Refused("the head is no commit".into());
