@@ -49,8 +49,11 @@ const READER_IDLE: Duration = Duration::from_secs(30);
 const ANSWER: Duration = Duration::from_secs(10);
 
 pub async fn run(js: &Context) -> Result<()> {
+    let lock =
+        hgl_ai_kit::hub::nats::maintenance::BucketMaintenance::acquire(js, "builder").await?;
     let before = i128::from(UtcClock.now().timestamp() - KEPT_SECS) * 1_000_000_000;
     let (purged, keys) = clear(js, before, PAGE).await?;
+    lock.finish().await?;
     report!(
         "purged {purged} records of artifact and log reads; the builder's bucket now holds {keys} keys, markers included"
     );
