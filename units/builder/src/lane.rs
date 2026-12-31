@@ -82,6 +82,8 @@ pub struct Settings {
     pub toolchain: String,
     #[serde(default)]
     pub rust_default: Option<String>,
+    pub source_cache_bytes: Option<u64>,
+    pub cxx_history_rows: Option<std::num::NonZeroU16>,
     #[serde(default)]
     pub sdk: BTreeMap<String, String>,
     #[serde(default)]
@@ -350,6 +352,7 @@ impl Lane {
         }
         let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
             .cxx_cache_gib(8)
+            .cache_limits(cfg.source_cache_bytes, cfg.cxx_history_rows)
             .with_waits(cfg.waits.clone())
             .on_host(&cfg.host)
             .rust_default(cfg.rust_default.clone())

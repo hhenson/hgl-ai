@@ -471,7 +471,8 @@ If it asks again before the note is admitted, the bridge refuses that note, sinc
 
 ## Checking landing rules
 
-For changes requiring comparison, Rules sends `req.lander.check-rules.v1` with the
+For edits requiring comparison under `doc.rules.v2` (`lander`, #7605),
+Rules sends `req.lander.check-rules.v1` before publication with the
 complete `lander` and `flow` sections before and after the edit, including a revert.
 Omit absent sections and entries. Apply deletions first. Never fill in
 defaults at the writer. Use a fresh request id for each comparison. If the
@@ -487,13 +488,17 @@ work, write landing state or issue evidence.
   `doc.rules.v2` (#7605). Absence inherits. Explicit `off` and `full` override.
 * For a flow change also include every repository with effective `compile`
   on either side, including service defaults outside the train list.
-  Check whether any row with a `land` step can apply under Flow landing marks,
-  even with no queued change. Such a row conflicts with `compile` in either
-  order of activation.
-* Both modes require train membership. For compile ahead, including a hold
-  at zero, check the kept compile selection for test executable producers.
-  For `compile` check the group evidence requirements of #7606. A recipe
-  without test producers can satisfy that proof.
+  Use the union of `when.repo` globs of all rows with `steps.land`.
+  A missing repository condition covers every repository. Coverage
+  conflicts with `compile` in either order of activation, even with no
+  queued change (Flow landing marks).
+* Compile ahead and `compile` each require train membership. For `compile`,
+  require a valid nonempty plan per required target and platform under
+  [Compile group gates](#compile-group-gates), whether ahead or on demand.
+  Only compile ahead for `full` needs a test executable producer in each
+  kept compile selection, even at zero concurrency. Thus `held-ahead.json`
+  checks membership for both modes and `inherit.json` checks a full gate
+  with inherited compile ahead.
 
 Before checking plans, record the affected names in `value.scope` of
 `check-rules-answer.v1`. Determine scope from the snapshots and active
@@ -502,8 +507,8 @@ if its plan cannot be read. With no affected repositories send both
 `scope: []` and `repositories: []`.
 
 Compare faults by repository, setting and failed requirement for each
-mode independently. Report every reason, even
-when another check fails. A fault on both sides is existing, one added is
+mode independently. Report every reason, even when another check fails.
+A fault on both sides is existing, one added is
 introduced and one removed is resolved. Put an indeterminate comparison
 in unavailable. Refuse with a reason if the scope or common inputs cannot
 be established. A complete proposed pass has empty existing, introduced
@@ -514,16 +519,15 @@ to include every repository known to be affected from the edit. Lander
 supplies the names only it can determine from inherited defaults.
 Require exactly the same names in scope and results, once each in any
 order. Treat no answer, refusal, invalid replies and any mismatch as
-unavailable. Refuse introduced faults. Report existing faults
-as warnings. Require an available comparison to enable or change an active
-mode, to remove an override that could enable one, or to add or extend
-the reach of a flow landing step that could conflict with compile proof.
+unavailable. For edits requiring an answer under `doc.rules.v2`, refuse
+introduced faults and unavailable comparisons. Report existing faults
+as warnings. If Rules cannot establish the flow coverage or the explicit
+`full` exemption from the two documents, require an answer.
 An unrelated unavailable check cannot block recovery. Explicit `off`,
 `full`, `batch`, `review_wait` and `write_scoped` edits alone need no answer.
 For a mixed edit still check every possible activation.
 
-Publish v1 after `doc.rules.v2` defines `compile_ahead` and `group_proof`
-(#7605). Deploy the contracts, hub rights and responder before enabling the
+Deploy the contracts, hub rights and responder before enabling the
 validating writer (#7597). Disable that writer first on rollback.
 
 ## Flow at join and landing
@@ -638,7 +642,7 @@ readers. Enable the v5 lander writer only after those readers are live
 everywhere. Activate rows
 with a `land` step only after both deployments. Once any such row
 can apply to a repository, refuse every other mark with `by: rules` there
-(v1, v2, v4, v6 and v7). Existing override and fence paths retain their
+(v1, v2, v4, v6, v7 and v8). Existing override and fence paths retain their
 own checks. For rollback, remove those
 land steps through the rules first, then disable v5 writes. Retain v5
 readers while saved attempts or reachable marks can still name v5.
@@ -822,6 +826,92 @@ boot, or one without that evidence, is no running version.
 Until then the watcher keeps v2 and v4, and both stay for the readers and the stored
 events that have them.
 
+## Full runs of a fixed main
+
+The operator sends `req.builder.run.v4` once per recipe platform, with a common
+`batch`, repository and full commit SHA. For a unit under `units/`, the matrix
+is `platforms` in its `unit.toml` at that SHA. For `repository`, `kit` and
+`contracts`, the builder reads `builder.main_platforms.<repo>.units.<unit>`
+in its own host settings, falling back to `builder.main_platforms.<repo>.platforms`
+if the unit entry is absent. Each entry is an array of platform pairs maintained
+to match the corresponding landing settings. The builder reads its own table.
+An OS-only entry means `linux-x86_64`, `macos-arm64` (`mac` or `macos`), or
+`windows-x86_64`, respectively. Wire `aarch64` is platform suffix `arm64`.
+Refuse admission if the matrix cannot be resolved or omits the requested pair.
+Step filters do not supply pairs. A host may take a pair only if it can run it.
+The caller keeps one build ID per (unit, platform, arch) in the batch.
+
+The builder requires the hub-authenticated `operator` identity, and verifies that
+the requested head is the tip or an ancestor of the configured primary's
+`refs/heads/main` at admission. Refuse if identity or membership cannot be verified.
+Acceptance replies with the build ID. Copy the observed tip into `main_head`.
+Before replying or scheduling work, atomically claim the build ID with its
+authenticated request and admission. An exact replay uses the same envelope
+and build IDs, sender and body. Return the recorded acceptance, and resume any
+unfinished work under the same record and exclusive claim. A terminal record
+returns its stored admission without starting work again. Refuse a different
+request under either ID without changing the record. Store the tester
+reservation in the passing record before publishing, and reuse it on recovery
+or republication.
+Check out exactly `head` on every host and take the build recipe and test recipe
+from that commit even if main moves. Apply `main-envelope.v1` to every main
+request and outcome on the wire, including tester lifecycle messages. Where
+`about` gives a repository or head, it must agree with the body. Reject any
+issue or PR scope. Match persisted request and result identities, including
+the platform pair, before acting on them.
+
+Run all steps applicable to main and the requested OS and architecture, in
+recipe order with dependencies. An absent trigger includes main. Honor
+platform exclusions declared by the recipe and bypass changed-path filters.
+Use the same rules for the complete main test plan. Run each applicable test
+step once, or hand off an empty plan if the recipe defines no test steps.
+For pass, fail and skipped outcomes, reconcile the rows with the resolved recipe
+or test plan in order, with every step exactly once. Give reasons for trigger and
+platform skips and for work blocked by a dependency or an earlier failure.
+A not-run or stopped outcome records the rows it reached, or none if no recipe
+was resolved. No terminal outcome carries a running row. A pass
+requires every applicable step to pass and every skipped row to match a recipe
+skip. Dependency skips or unfinished applicable work cannot count as a pass.
+A skipped test verdict requires no applicable steps. Main work carries no merge,
+gate, compile-only reservation, reuse claim or release authority.
+
+The builder persists `doc.builder.build.v5`, publishes `evt.builder.built.v5`
+after pass or fail and uses `evt.builder.not_run.v2` for work that cannot run
+or is stopped. On pass it reserves one tester run ID, records the full test
+plan, and keeps the matching artifact pack available through the test run.
+Fail and not-run give no tester handoff. A pass or fail of the release unit
+names its packed inputs under `packing.v1`. The tester verifies the event sender
+and matches the event to the persisted passing build by ID, repository, fixed
+head, tree, unit, platform pair and originating ask. Require the full handoff
+to match, including the reserved run ID and ordered plan. Deduplicate and claim
+the run using the persisted reservation. The tester reads the resource inventory
+from that same build record and requires any event rows to agree. The record
+keeps the complete `summary.v1` resource rows, including missing resources, and
+may omit the inventory only if there are no rows. Fetch the pinned artifacts
+by build ID and verify their digests under `file.tester.tests.v3`.
+The test record `doc.tester.run.v3` retains the verified passing event. The
+tester emits `evt.tester.run.v2` for lifecycle and `evt.tester.verdict.v3`
+after pass, fail or a plan with no applicable tests, and `evt.tester.not_run.v2`
+when tests cannot run or are stopped. A plan with no applicable tests ends as
+`skipped` with its reason and any recipe skip rows. The platform's outcome
+includes both build and test state where a handoff exists.
+
+For each verdict, persist and publish the same `tests` summary. The tester
+totals the case counts it obtained from the final attempts and records how many
+executed steps supplied no case counts in `tests.unreported_steps`. Those
+steps still have execution outcomes. Recipe skips do not add test cases.
+An empty or wholly skipped plan has zero totals and zero unreported steps.
+Copy the three case totals into lifecycle `ended.counts` from the persisted
+summary, with `ended.passed` true only for a passing verdict. Readers use the
+recorded totals and never infer missing case counts from step outcomes.
+
+Deploy readers of these main-only versions before enabling the operator request
+and builder event writers. The tester consumes the new built event and writes
+the new run record and outcomes together. `req.tester.run.v1` remains a direct
+request for its existing kinds. Existing writers retain their versions for
+their existing purposes. Landing and release readers exclude main runs from
+proof. Scheduling, reporting and monitoring belong to hgl-ai#7595.
+
 ## Rights follow the names
 
 A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.
@@ -896,7 +986,7 @@ when it is empty. In order:
 
 ## Scoped landing marks
 
-These rules are part of `landing-attempt.v6` and `landing-attempt.v7`
+These rules are part of `landing-attempt.v6`, `landing-attempt.v7` and `landing-attempt.v8`
 (#6844). Version 5 uses the last check and refusal format below, with
 the evidence requirements under Flow landing marks above.
 Dispatch by `v` alone. Refuse unknown versions. For v1 through v4 every
@@ -908,11 +998,12 @@ later matching message still refuses the push, even with extra scope fields.
 | v7 `repository` | v2 repository gate, at least two members |
 | v7 `waiver` | v3 gate waiver, including the waiver document and remaining proof |
 | v7 `units` | v4 unit gate, including trains of one |
+| v8 | v7 repository or units train with Compile group gates below |
 
 Check eligibility against protected settings. Refuse a downgrade, a mixed
 mode or a missing proof. Keep v1 fences and individual overrides.
 Each mark binds the destination `land.repo`. For v6 take `issue` and `pr`
-from `land`, for v7 from **each** ordered member. The writer copies the
+from `land`, for v7 and v8 from **each** ordered member. The writer copies the
 task used for judgement, including the PR fallback when no task was named.
 The receiver checks the repository against the destination and the members
 against the locked PRs and merge chain. Compare repository names without
@@ -969,7 +1060,7 @@ last. Any failure refuses both refs.
    prove nothing. Pass only if every named (repository, number) differs
    from **both** the task and PR of **every** member in that repository.
    A relevant reviewer turn alone refuses, even before a withdrawal receipt.
-4. For any other bound event of a v5, v6 or v7 attempt apply the rule in
+4. For any other bound event of a v5, v6, v7 or v8 attempt apply the rule in
    `units/forge/README.md`, Later events (#7131). Anything uncertain refuses.
    An event that names an issue or a PR must give its repository in the
    envelope's `about`. A repository in the body alone is not enough. The body
@@ -990,8 +1081,8 @@ leaves both refs unchanged. If the first relevant turn is a review for
 The receipt at 4105 is one for a member, such as PR 12. A later receipt or
 `evt.forge.issue` that passes step 4 does not refuse the push.
 
-Use the line prefix `hgl-refused-v2 ` for refusals of recognized v5, v6 and
-v7 attempts with a readable nonce. Report the first blocking EVT message
+Use the line prefix `hgl-refused-v2 ` for refusals of recognized v5, v6,
+v7 and v8 attempts with a readable nonce. Report the first blocking EVT message
 in sequence order, skipping only events that pass by steps 3 and 4. Omit
 `hub` for a gap, unreadable place or lost stream. Keep `hgl-refused ` and
 `receiver-refusal.v1` for earlier marks and unreadable attempts. In v1
@@ -1013,3 +1104,115 @@ and settle from Git against the entire saved mark and exact merge chain.
 Never infer success from the nonce or tip alone. Never push a prefix or
 replay an uncertain push. Only after confirmed success resume landed
 events in order with the original IDs, once per member.
+
+## Compile group gates
+
+Only a rules train can use this proof (#7597, #7606). Resolve
+`doc.rules.v2` at its exact KV revision as in #7605. Use
+`lander.group_proof.REPO`, else the protected service default for
+that repository, else `full`. Both lander and receiver must have the
+same trusted defaults and train eligibility. Refuse ambiguous settings,
+unknown values or unavailable rules. An absent key within the rules
+document can inherit. A missing document cannot authorize compilation.
+
+For `full` keep the existing marks and gates. Require the passing release
+verdict, including after a kept compile. Neither `proof: compiled` on a
+pack nor the compilation below supplies that verdict. Keep Ready,
+individual landings, overrides, waivers and release work unchanged.
+
+### Selection and execution
+
+For `compile`, use `req.builder.compile.v1` for each required pair.
+This applies both ahead and on demand. Ahead changes scheduling only.
+It cannot add quick checks or reserve a pack on this path. At rules
+publication and again at dispatch check the effective settings, including
+inherited values. At both checks refuse `compile` for any repository
+where a flow row with a `land` step can apply. Such a row requires v5.
+Require a train and a valid nonempty compile plan on every required
+platform. Only full gates using kept packs require a test executable
+producer for compile ahead.
+
+1. Derive the normal train's repository platforms or union of unit and
+   platform pairs from every member as for v7. Keep changes undone later.
+   Read the activated build recipe at published base, never step roles
+   from the proposed change. Use the usual build revision (first 63 bits
+   of SHA-256 of the recipe bytes, big endian). Check out the exact staged
+   tip descended from base and verify its clean tree against the request.
+2. Apply the gate's OS, architecture, command availability and trigger
+   filters, including `train` alongside `pull-request` and the ordinary
+   repository trigger comparison. Take full path coverage. Select every
+   applicable `compile = "build"` or `"suites"` producer in recipe order.
+   For unmarked steps the builder, lander and receiver use one reviewed
+   command list in the kit, including the digests of pinned scripts.
+   The lander puts SHA-256 of the exact list bytes in `classifier`.
+   Each participant compares it with its own copy before using the plan.
+   Refuse a mismatch with the reason `compile command list differs`.
+   Verify script bytes against the list before execution.
+   Never infer a producer from a step name alone. Refuse an unclassified
+   Cargo or compile/build/pack candidate.
+3. Include transitive step prerequisites once in recipe order. A check
+   runs only as a prerequisite. Keep tool, source and SDK requirements.
+   Refuse unavailable or unclassified dependencies, unreviewed resources,
+   empty selection or any selected command that runs tests. Do not add
+   packing, built-in checks or test steps. A producer may itself emit an
+   archive. Require neither a test inventory nor a release plan.
+   In `group-build-only.json` the train runs `generate` then `build`.
+   The four `build-only.json` examples show the corresponding exchange.
+
+Only the lander sends the request. Bind `env.about` to the repository,
+tip, last PR and its task as for a train build. Use the ordinary build
+acceptance reply with the id. Save the request before sending. Keep one
+id per job across placement and redelivery, refuse conflicting reuse.
+Publish `evt.builder.progress.v1` under the job id during compilation.
+Persist `doc.builder.compile.v1` by id before publishing its exact
+`evt.builder.compiled.v1`. Recover publication with the same event id.
+State clears progress for that job on every compiled outcome.
+Report the actual executed rows. A failed command ends in `fail`.
+After acceptance, `not-run` requires a reason and a `not_run_cause`.
+
+- `invalid-request` means a refused plan, including a missing producer.
+  Stop that configuration and alarm once. Do not retry it unchanged.
+- `ended` means interrupted execution, including a builder restart.
+- `no-builder` means no builder can serve the requested platform.
+
+Only `invalid-request` stops and alarms. For either other cause the
+lander may ask again with a fresh id. Only a complete pass carries proof.
+No tester starts or issues a verdict for this event. Neither a kept gate
+nor a named program request can use this record.
+
+### Receiver and recovery
+
+Write `landing-attempt.v8` for compile trains only. Keep the v7 checks
+under Scoped landing marks, including mode, membership, review, settings,
+merge chain, evidence bounds, last locked check, atomic update and
+recovery. Publish `train_remaining` for each remaining suffix as in v7.
+Replace only the full gate proof as follows.
+
+- Require the mark's `rules_rev` to equal both the `$KV.doc_rules.rules`
+  bound and the current revision. Read it from the bound stream and
+  independently verify train eligibility and effective `compile` for
+  the destination. Recheck the bound under locks before moving either ref.
+  Each job retains its dispatch revision, which cannot exceed the mark's.
+  A rules change requires a fresh mark. If `compile` still applies, cite
+  the original jobs again where all work inputs still match. For example,
+  `ok/later-rules.json` at revision 32 cites the job dispatched at 31.
+  A switch to `full` ends use of those jobs.
+- Both lander and receiver recompute selection above. Require exactly one
+  row per required pair, including `repository` on each required platform.
+  Bind `evt.builder.compiled` in addition to the v7 subjects and each
+  exact `$KV.doc_builder.compile.<id>` revision. Read distinct original
+  EVT places through the bound. Verify subject, version, proved builder
+  identity for the host, envelope, matching stored event and lander
+  request, and unique job ids. Refuse later conflicting work.
+- Match all routing and job fields including base, tip, Git tree, pair
+  (write `aarch64` as `arm64` in the mark), recipe revision and purpose.
+  Require pass with exactly the expected ordered passing rows. Reject
+  omissions, extras, repeats, skips, jobs marked `reused`, superseded work, prefix
+  results and mixed proofs. A predicted job counts only if it proves
+  the exact final inputs. Never interpret an older mark as compile.
+
+Deploy hub rights, the same kit command list to all three participants,
+builder support, the state reader for `evt.builder.compiled`, the receiver
+and all mark and recovery readers before enabling writers and rules.
+Refuse unsupported versions and missing evidence. Never fall back to a
+weaker gate.

@@ -479,7 +479,11 @@ mod tests {
             assert_eq!(entry["maximum"], MAX_AFTER_FAILURE_MINUTES);
         }
         for (name, low, high) in HOST_FIGURES {
-            assert!(!rows.contains_key(name), "the document sets {name} now");
+            if let Some(prop) = rows.get(name) {
+                let row = &prop["additionalProperties"];
+                assert_eq!(row["minimum"], low, "tester.{name}");
+                assert_eq!(row["maximum"], high, "tester.{name}");
+            }
             let row = &schema["properties"]["builder"]["properties"][name];
             let row = &row["additionalProperties"];
             assert_eq!(

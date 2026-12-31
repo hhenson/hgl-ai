@@ -509,7 +509,7 @@ fn tree_verification_and_roles_use_the_selected_hosts_origin() {
     let opts = Options::load_host(&config("selected")).unwrap();
     let verify =
         Program::tree(&opts).command(&["verify-head", "--request", "request.json", "--json"]);
-    for command in [verify, Program::roles(&opts)] {
+    for command in [verify, Program::roles(&opts).command(&[])] {
         let path = host_file_from(|key| {
             command
                 .as_std()
@@ -542,7 +542,6 @@ fn another_users_adaptor_runs_through_installs_helper() {
         file: None,
         played: None,
         played_tree: None,
-        seat_alive_s: None,
     };
     let of = |opts: &Options, own| Program::of(opts, &login("hgl"), own);
     assert_eq!(

@@ -484,11 +484,22 @@ fn only_the_fixed_verbs_are_taken() {
 #[test]
 fn a_command_rolls_twice_and_goes_back() {
     let f = Fixture::new("");
+    let journal = f.place.base.join("private/live/journal");
+    let first = fs::read_to_string(&journal).unwrap();
+    fs::write(&journal, format!("install {TWO} over {ONE}\n{first}")).unwrap();
     f.installed(ONE, None);
     f.ok("verify");
     f.install("two", TWO, ONE);
     f.install("three", THREE, TWO);
+    assert_eq!(
+        fs::read_to_string(&journal).unwrap(),
+        format!("install {THREE} over {TWO}\n")
+    );
     f.ok("rollback");
+    assert_eq!(
+        fs::read_to_string(&journal).unwrap(),
+        format!("rollback {TWO} over {THREE}\n")
+    );
     f.installed(TWO, Some(THREE));
     assert_eq!(
         fs::read(f.sys.dir.join("bin/program")).unwrap(),

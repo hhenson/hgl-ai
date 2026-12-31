@@ -22,11 +22,20 @@ use super::{
     StepSpec, Takeover, Unremoved, Workspace, checkout, expand_vars, remove_job, wildcard,
 };
 
+struct SourceUse {
+    build: String,
+    tmp: String,
+    _holds: Vec<super::source::Hold>,
+    shared: Option<(PathBuf, Cancel)>,
+}
+
 pub struct Local {
     platform: Platform,
     /// `<work_root>/builder`: clones and job directories.
     root: PathBuf,
     cxx_cache_bytes: u64,
+    source_cache_bytes: u64,
+    cxx_history_rows: u16,
     sdk: BTreeMap<String, String>,
     sdk_adoption: hgraph_sdk::Adoption,
     git: Git,
@@ -36,7 +45,8 @@ pub struct Local {
     proxy_port: u16,
     /// The source directories claimed for live builds, by build directory
     /// (hgl-ai#636): each lock is held until the build's cleanup, or its process ends.
-    source_holds: std::sync::Mutex<Vec<(String, super::source::Hold)>>,
+    source_holds: std::sync::Mutex<Vec<SourceUse>>,
+    deferred_trims: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
     /// Starts every child that can change the executor (BUILD-19).
     launcher: Launcher,
     waits: crate::waits::Live,
@@ -76,6 +86,8 @@ impl Local {
             platform: Platform::current().unwrap_or(Platform::Linux),
             root,
             cxx_cache_bytes: 0,
+            source_cache_bytes: 8 << 30,
+            cxx_history_rows: 1024,
             sdk,
             sdk_adoption: Default::default(),
             git,
@@ -83,6 +95,7 @@ impl Local {
             require_seatbelt: false,
             proxy_port: 0,
             source_holds: Default::default(),
+            deferred_trims: Default::default(),
             launcher: Launcher::unrecorded(),
             generation: None,
             generation_hold: Default::default(),
@@ -124,6 +137,20 @@ impl Local {
     #[cfg(test)]
     pub(crate) fn on_platform(mut self, platform: Platform) -> Self {
         self.platform = platform;
+        self
+    }
+
+    pub(crate) fn cache_limits(
+        mut self,
+        bytes: Option<u64>,
+        rows: Option<std::num::NonZeroU16>,
+    ) -> Self {
+        if let Some(bytes) = bytes {
+            self.source_cache_bytes = bytes;
+        }
+        if let Some(rows) = rows {
+            self.cxx_history_rows = rows.get();
+        }
         self
     }
 
@@ -456,6 +483,141 @@ impl Local {
             Some(n) => self.root.join(format!("clone.{n}")),
             None => self.root.join("clones"),
         }
+    }
+
+    fn clean_generations(
+        &self,
+        include_current: bool,
+        keep: &std::collections::BTreeSet<String>,
+    ) -> Result<(), HostError> {
+        let current = self.jobs_dir();
+        let older = self.older_generations()?;
+        // An older generation another process holds (an outgoing builder's, hgl-ai#1122)
+        // is left whole until it ends: its slot-backed builds use its clones between their
+        // commands (#778 r3 F2). The cleanup is then retried.
+        let mut busy = std::collections::BTreeSet::new();
+        let mut held = Vec::new();
+        for k in older.iter().map(|(_, k, _)| *k).filter(|k| *k > 0) {
+            if held.iter().any(|(h, _)| *h == k) || busy.contains(&k) {
+                continue;
+            }
+            let path = generation_lock(&self.root, k);
+            match crate::lock::FileLock::try_lock_existing(&path) {
+                Ok(Some(l)) => held.push((k, l)),
+                Ok(None) if path.exists() => {
+                    busy.insert(k);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(HostError::Failed(format!("{}: {e}", path.display())));
+                }
+            }
+        }
+        // The job directories of this generation and older ones but those `keep` names;
+        // older generations (and `jobs/` from before them) go as a whole once emptied,
+        // and their other roots with them when that generation has no kept job.
+        let mut jobs_dirs = Vec::new();
+        if include_current {
+            jobs_dirs.push((None, current));
+        }
+        let mut old_roots = Vec::new();
+        for (name, k, path) in older {
+            if busy.contains(&k) {
+                continue;
+            }
+            if name == "jobs" || name.starts_with("jobs.") {
+                jobs_dirs.push((Some(k), path));
+            } else {
+                old_roots.push((k, name));
+            }
+        }
+        // What cannot be listed or removed stops none of the rest; all are reported.
+        let mut unremoved = Unremoved::default();
+        let mut kept_old = std::collections::BTreeSet::new();
+        for (generation, jobs) in &jobs_dirs {
+            if jobs.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+                unremoved.note(self.remove(&jobs.display().to_string()))?;
+                continue;
+            }
+            let rd = match std::fs::read_dir(jobs) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    let why = format!("listing {}: {e}", jobs.display());
+                    unremoved.note(Err(HostError::Failed(why)))?;
+                    // With nothing to keep, an older one goes whole.
+                    if let Some(k) = generation {
+                        if keep.is_empty() {
+                            unremoved.note(self.remove(&jobs.display().to_string()))?;
+                        } else {
+                            kept_old.insert(*k);
+                        }
+                    }
+                    continue;
+                }
+            };
+            let (mut kept, mut stuck) = (false, false);
+            for entry in rd {
+                let e = match entry {
+                    Ok(e) => e,
+                    Err(error) => {
+                        kept = true;
+                        unremoved.note(Err(HostError::Failed(format!(
+                            "listing {}: {error}",
+                            jobs.display()
+                        ))))?;
+                        continue;
+                    }
+                };
+                if keep.contains(&*e.file_name().to_string_lossy()) {
+                    kept = true;
+                    continue;
+                }
+                stuck |= !unremoved.note(self.remove(&e.path().display().to_string()))?;
+            }
+            if let Some(k) = generation {
+                if kept {
+                    kept_old.insert(*k);
+                } else if !stuck {
+                    unremoved.note(self.remove(&jobs.display().to_string()))?;
+                }
+            }
+        }
+        // Remove through directory handles even when a fetch changed modes.
+        for (k, name) in old_roots {
+            if !kept_old.contains(&k) {
+                unremoved.note(remove_root(&self.root, &name))?;
+            }
+        }
+        for (k, hold) in held {
+            if !kept_old.contains(&k) {
+                // Still held: nobody else has it open.
+                let _ = std::fs::remove_file(generation_lock(&self.root, k));
+            }
+            drop(hold);
+        }
+        // Worktrees of removed job directories, under each clone's lock: a cleanup retried
+        // beside this process's builds (hgl-ai#1250) must not prune while a checkout adds a
+        // worktree, or the prune removes the empty `worktrees` directory under the add
+        // (hgl-ai#1530: "git worktree add: fatal: Invalid path '<clone>/worktrees'"). A clone
+        // in use is skipped; its checkout or removal prunes under the lock.
+        if include_current && let Ok(rd) = std::fs::read_dir(self.clones_dir()) {
+            for e in rd
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            {
+                let clone = e.path().display().to_string();
+                if let Some(_guard) = unremoved.take(self.try_lock_clone(&clone))?.flatten() {
+                    let _ = self.git(&clone, &["worktree", "prune"]);
+                }
+            }
+        }
+        if include_current && let Some(k) = busy.first() {
+            unremoved.note(Err(HostError::Failed(format!(
+                "generation {k} of this builder's roots is still used by another builder process; it is removed once that ends"
+            ))))?;
+        }
+        unremoved.into_result()
     }
 
     /// The root directories of generations older than the current one, and of the layout
@@ -972,16 +1134,20 @@ impl Local {
         super::fetch::prepare_shared(&paths, &mut runs, log_dir, &mut runner)?;
         let step_home = step_cargo_home(&roots.cache, cargo);
         super::fetch::link_step_cargo_home(&step_home, &layout.cargo)?;
-        self.profiled_sources(&layout, inputs.sources, log_dir, cancel)
+        self.profiled_sources(ws, &layout, inputs.sources, log_dir, cancel)
     }
 
     fn profiled_sources(
         &self,
+        ws: &Workspace,
         layout: &crate::cache::FetchLayout,
         sources: &[crate::recipe::Source],
         log_dir: &Path,
         cancel: &Cancel,
     ) -> Result<Vec<(String, String)>, String> {
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut runs = super::fetch::LayoutRuns(layout);
         // Recipe sources (hgl-ai#636): each child under a fetch profile that grants
         // only its run directory, the download with network and the extraction without.
@@ -1004,7 +1170,8 @@ impl Local {
                 },
             }
         };
-        super::source::stage(
+        let staging = super::source::staging(&layout.sources, cancel)?;
+        let staged = super::source::stage(
             sources,
             &super::source::Store::Shared(&layout.sources),
             &tools,
@@ -1013,6 +1180,17 @@ impl Local {
             cancel,
             &mut source_runner,
         )
+        .and_then(|env| {
+            let readers = super::source::readers(&layout.sources, sources, cancel)?;
+            self.keep_sources(ws, readers, Some((layout.sources.clone(), cancel.clone())));
+            Ok(env)
+        });
+        drop(staging);
+        self.reclaim_sources(&layout.sources, cancel);
+        if cancel.is_cancelled() {
+            return Err("stopped".into());
+        }
+        staged
     }
 
     /// One fetch child (`cmd`, a fetcher) under a fresh fetch profile scoped to its run
@@ -1081,12 +1259,11 @@ impl Local {
                 ..StepRun::default()
             },
         };
+        let staging = super::source::staging(&archives, cancel)?;
         let mut holds = Vec::new();
         let staged = super::source::per_digest(sources, log_dir, |source| {
-            // This build's own directory, beside any other build sharing the build
-            // directory. One for each digest, so that its path does not depend on what
-            // else the build stages.
-            let claim = super::source::claim(&base, &source.sha256)?;
+            // One directory per digest keeps the path independent of other pins.
+            let claim = super::source::claim(&base, &source.sha256, cancel)?;
             let staged = super::source::stage(
                 std::slice::from_ref(source),
                 &super::source::Store::PerBuild {
@@ -1099,22 +1276,68 @@ impl Local {
                 cancel,
                 &mut runner,
             )?;
-            holds.push((ws.build.clone(), claim.hold));
+            holds.push(claim.hold);
             Ok(staged)
-        })?;
-        self.source_holds
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(holds);
+        });
+        drop(staging);
+        self.reclaim_sources(&archives, cancel);
+        if cancel.is_cancelled() {
+            return Err("stopped".into());
+        }
+        let staged = staged?;
+        self.keep_sources(ws, holds, None);
         Ok(staged)
     }
 
-    /// Give up what [`Self::plain_sources`] claimed for `ws`. The next claim removes it.
-    fn release_sources(&self, ws: &Workspace) {
+    fn keep_sources(
+        &self,
+        ws: &Workspace,
+        holds: Vec<super::source::Hold>,
+        shared: Option<(PathBuf, Cancel)>,
+    ) {
         self.source_holds
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(build, _)| *build != ws.build);
+            .push(SourceUse {
+                build: ws.build.clone(),
+                tmp: ws.tmp.clone(),
+                _holds: holds,
+                shared,
+            });
+    }
+
+    /// Release the SDK's claims before step staging, and step claims at cleanup.
+    fn release_sources(&self, ws: &Workspace) {
+        let mut shared = None;
+        self.source_holds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|usage| {
+                if usage.build != ws.build || usage.tmp != ws.tmp {
+                    return true;
+                }
+                if usage.shared.is_some() {
+                    shared.clone_from(&usage.shared);
+                }
+                false
+            });
+        if let Some((path, cancel)) = shared {
+            self.reclaim_sources(&path, &cancel.for_worker(&super::build_stop().stop));
+        }
+    }
+
+    /// A cancelled last reader must leave a trim for the periodic sweep.
+    pub(crate) fn reclaim_sources(&self, path: &Path, cancel: &Cancel) {
+        if let Err(error) = super::source::trim(path, self.source_cache_bytes, cancel) {
+            if cancel.is_cancelled() {
+                self.deferred_trims
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(path.to_owned());
+            } else {
+                tracing::warn!(%error, "could not trim source cache");
+            }
+        }
     }
 }
 
@@ -1475,7 +1698,7 @@ impl Local {
 /// Remove the directory `path` and everything below it. A test can leave directories
 /// their owner cannot change (hgl-ai#1594, hgl-ai#1707): this user's directories get
 /// those rights first, and no link is followed.
-pub(super) fn remove_dir(path: &Path) -> Result<(), HostError> {
+pub(crate) fn remove_dir(path: &Path) -> Result<(), HostError> {
     use std::os::unix::ffi::OsStrExt as _;
     let failed =
         |e: &dyn std::fmt::Display| HostError::Failed(format!("removing {}: {e}", path.display()));
@@ -2367,115 +2590,21 @@ cargo fetch --offline --locked --target "$host""#;
     }
 
     fn clean_all(&self, keep: &std::collections::BTreeSet<String>) -> Result<(), HostError> {
-        let current = self.jobs_dir();
-        let older = self.older_generations()?;
-        // An older generation another process holds (an outgoing builder's, hgl-ai#1122)
-        // is left whole until it ends: its slot-backed builds use its clones between their
-        // commands (#778 r3 F2). The cleanup is then retried.
-        let mut busy = std::collections::BTreeSet::new();
-        let mut held = Vec::new();
-        for k in older.iter().map(|(_, k, _)| *k).filter(|k| *k > 0) {
-            if held.iter().any(|(h, _)| *h == k) || busy.contains(&k) {
-                continue;
-            }
-            let path = generation_lock(&self.root, k);
-            match crate::lock::FileLock::try_lock_existing(&path) {
-                Ok(Some(l)) => held.push((k, l)),
-                Ok(None) if path.exists() => {
-                    busy.insert(k);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    return Err(HostError::Failed(format!("{}: {e}", path.display())));
-                }
-            }
+        self.clean_generations(true, keep)
+    }
+
+    fn clean_older(&self, keep: &std::collections::BTreeSet<String>) -> Result<(), HostError> {
+        let pending = std::mem::take(
+            &mut *self
+                .deferred_trims
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let stop = super::build_stop();
+        for path in pending {
+            self.reclaim_sources(&path, &stop.stop);
         }
-        // The job directories of this generation and older ones but those `keep` names;
-        // older generations (and `jobs/` from before them) go as a whole once emptied,
-        // and their other roots with them when no older job directory is kept.
-        let mut jobs_dirs = vec![current.clone()];
-        let mut old_roots = Vec::new();
-        for (name, k, path) in older {
-            if busy.contains(&k) {
-                continue;
-            }
-            if name == "jobs" || name.starts_with("jobs.") {
-                jobs_dirs.push(path);
-            } else {
-                old_roots.push(name);
-            }
-        }
-        // What cannot be listed or removed stops none of the rest; all are reported.
-        let mut unremoved = Unremoved::default();
-        let mut kept_old = false;
-        for jobs in &jobs_dirs {
-            let rd = match std::fs::read_dir(jobs) {
-                Ok(rd) => rd,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => {
-                    let why = format!("listing {}: {e}", jobs.display());
-                    unremoved.note(Err(HostError::Failed(why)))?;
-                    // With nothing to keep, an older one goes whole.
-                    if *jobs != current {
-                        if keep.is_empty() {
-                            unremoved.note(self.remove(&jobs.display().to_string()))?;
-                        } else {
-                            kept_old = true;
-                        }
-                    }
-                    continue;
-                }
-            };
-            let (mut kept, mut stuck) = (false, false);
-            for e in rd.flatten() {
-                if keep.contains(&*e.file_name().to_string_lossy()) {
-                    kept = true;
-                    continue;
-                }
-                stuck |= !unremoved.note(self.remove(&e.path().display().to_string()))?;
-            }
-            if *jobs != current {
-                if kept {
-                    kept_old = true;
-                } else if !stuck {
-                    unremoved.note(self.remove(&jobs.display().to_string()))?;
-                }
-            }
-        }
-        if !kept_old {
-            // Through directory handles: a fetch's or an install's files may have left
-            // their modes as they made them (hgl-ai#863).
-            for name in &old_roots {
-                unremoved.note(remove_root(&self.root, name))?;
-            }
-            for (k, hold) in held {
-                // Still held: nobody else has it open.
-                let _ = std::fs::remove_file(generation_lock(&self.root, k));
-                drop(hold);
-            }
-        }
-        // Worktrees of removed job directories, under each clone's lock: a cleanup retried
-        // beside this process's builds (hgl-ai#1250) must not prune while a checkout adds a
-        // worktree, or the prune removes the empty `worktrees` directory under the add
-        // (hgl-ai#1530: "git worktree add: fatal: Invalid path '<clone>/worktrees'"). A clone
-        // in use is skipped; its checkout or removal prunes under the lock.
-        if let Ok(rd) = std::fs::read_dir(self.clones_dir()) {
-            for e in rd
-                .flatten()
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            {
-                let clone = e.path().display().to_string();
-                if let Some(_guard) = unremoved.take(self.try_lock_clone(&clone))?.flatten() {
-                    let _ = self.git(&clone, &["worktree", "prune"]);
-                }
-            }
-        }
-        if let Some(k) = busy.first() {
-            unremoved.note(Err(HostError::Failed(format!(
-                "generation {k} of this builder's roots is still used by another builder process; it is removed once that ends"
-            ))))?;
-        }
-        unremoved.into_result()
+        self.clean_generations(false, keep)
     }
 
     fn take_over(&self, cancel: &Cancel) -> Result<Takeover, HostError> {
@@ -3245,6 +3374,33 @@ mod tests {
         assert!(kept.remove(&partial));
         assert_eq!(names(), kept);
         assert_eq!(std::fs::read(&outside).unwrap(), b"archive");
+    }
+
+    #[test]
+    fn a_kept_job_only_preserves_its_own_generation() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("builder");
+        for k in [1, 2] {
+            for name in ["fetch", "toolchain", "jobs"] {
+                std::fs::create_dir_all(root.join(format!("{name}.{k}"))).unwrap();
+            }
+            std::fs::write(generation_lock(&root, k), []).unwrap();
+        }
+        std::fs::create_dir(root.join("jobs.1/held")).unwrap();
+        write_generation(&root, 3).unwrap();
+        let local = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Scope)
+            .unwrap();
+        local
+            .clean_older(&std::collections::BTreeSet::from(["held".into()]))
+            .unwrap();
+        for name in ["fetch", "toolchain", "jobs"] {
+            assert!(root.join(format!("{name}.1")).exists());
+            assert!(!root.join(format!("{name}.2")).exists());
+        }
+        assert!(root.join("jobs.1/held").exists());
+        assert!(generation_lock(&root, 1).exists());
+        assert!(!generation_lock(&root, 2).exists());
     }
 
     /// BUILD-19: cleanup removes this generation's job directories and older generations

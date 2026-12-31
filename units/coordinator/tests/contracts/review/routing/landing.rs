@@ -1053,7 +1053,53 @@ async fn a_clean_review_that_the_stage_refuses_answers_no_finding() {
 }
 
 #[tokio::test]
-async fn no_request_goes_out_under_rules_that_changed_after_the_judgement() {
+async fn moving_the_architect_after_saving_asking_invalidates_the_signoff() {
+    for runtime in [false, true] {
+        let (p, unit, ctx, ready) = setup_route(14, true, true).await;
+        let mut signoff = arch(42, HEAD);
+        let key = "doc.rules.rules";
+        if runtime {
+            revise(&p, "rules", key, |r| {
+                r["seat"][1] = json!({"name":"arch","role":"architect","runtime":"claude",
+                    "profile":"architect-profile","family":"claude","tier":"frontier"});
+                r["fleet"]["bridge_hosts"] = json!({"host-a":["arch"]});
+            })
+            .await;
+            signoff.env.account = Some("architect-profile".into());
+            signoff.env.model = Some("claude-opus-5-5".into());
+        }
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &ready).await;
+        give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+        let original = altered::change_rules_during(
+            &p,
+            &ctx,
+            &lands(),
+            &signoff,
+            |_, value| value["row"]["routing"]["land"]["state"] == "Asking",
+            |r| {
+                if runtime {
+                    r["fleet"]["bridge_hosts"] = json!({"host-b":["arch"]});
+                } else {
+                    r["accounts"]["claude-a"]["host"] = json!("host-b");
+                }
+            },
+        )
+        .await;
+        assert!(decisions(&p, "land").is_empty());
+        assert!(asked(&p).is_empty());
+
+        // The saved ask can go out once the original signoff counts again.
+        revise(&p, "rules", key, |r| *r = original).await;
+        give(&ctx, &changed(43)).await;
+        assert_eq!(decisions(&p, "land").len(), 1);
+        assert_eq!(asked(&p).len(), 1);
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn landing_rechecks_its_join_requirements_and_ignores_the_task_cap() {
     // The rules were judged before the queue is read and the step saved.
     let queue_read = |name: &str, _: &Value| name == "doc.lander.queue.demo";
     let step_saved = |_: &str, v: &Value| v["row"]["routing"]["land"]["state"] == "Asking";
@@ -1061,7 +1107,7 @@ async fn no_request_goes_out_under_rules_that_changed_after_the_judgement() {
         ("read", queue_read as fn(&str, &Value) -> bool),
         ("save", step_saved),
     ] {
-        for decided in [false, true] {
+        for (decided, blocks) in [(false, false), (true, false), (false, true), (true, true)] {
             if decided && point == "save" {
                 // A saved step is not saved again before its request.
                 continue;
@@ -1075,25 +1121,22 @@ async fn no_request_goes_out_under_rules_that_changed_after_the_judgement() {
             let answering = p.answer_requests(&unit).await;
             assert_eq!(decisions(&p, "land").len(), usize::from(decided));
             let before = asked(&p).len();
-            let rules = p.connect("rules");
-            let raced = during(
-                &ctx,
-                call,
-                Box::pin(async move {
-                    let doc = rules.doc_get("doc.rules.rules").await.unwrap().unwrap();
-                    let mut value = doc.value;
+            altered::change_rules_during(&p, &ctx, &lands(), &m, call, |value| {
+                if blocks {
+                    value["flow"] =
+                        json!([{"id":"test-first","steps":{"join":{"needs":["tested"]}}}]);
+                } else {
                     value["tasks_in_hand"] = json!(9);
-                    rules
-                        .doc_update("doc.rules.rules", value, doc.revision)
-                        .await
-                        .unwrap();
-                }),
-            );
-            let outcome = lands().handle(&raced, &m).await;
-            assert!(matches!(outcome, Handled::Stuck(_)), "{point} {decided}");
-            assert_eq!(asked(&p).len(), before, "{point} {decided}");
-            give(&ctx, &m).await;
-            assert!(!asked(&p).is_empty());
+                }
+            })
+            .await;
+            if blocks {
+                assert_eq!(asked(&p).len(), before, "{point} {decided}");
+                assert_eq!(decisions(&p, "land").len(), usize::from(decided));
+            } else {
+                assert_eq!(decisions(&p, "land").len(), 1);
+                assert_eq!(standing(&ctx).await["routing"]["land"]["state"], "Queued");
+            }
             assert!(answering.findings().is_empty());
         }
     }
@@ -1801,7 +1844,7 @@ async fn a_waiver_after_a_console_refusal_starts_one_first_ask() {
     }
 }
 
-fn waive_join(r: &mut Value, need: &str) {
+pub(super) fn waive_join(r: &mut Value, need: &str) {
     r["waivers"] = json!({"once":{"repo":"demo","issue":12,"head":HEAD,
         "proof":need,"until":"20991230T120000Z",
         "set":{"rev":42,"at":"20261220T090000Z","by":"operator","reason":"urgent"}}});

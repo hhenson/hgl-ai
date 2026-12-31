@@ -3021,18 +3021,20 @@ mod tests {
             (rows.len(), rows[0]["message"].as_str().unwrap().to_owned())
         };
         let blocks: String = (0..5000).map(|n| format!("error: e{n}\n")).collect();
-        let closing = "[reasons 5001, shown 5000; output: LOG]";
-        let (rows, message) = fitted(200, &format!("why\n{blocks}{closing}"));
+        let closing = |n| {
+            format!(
+                "[reasons 5001, shown {n}; parser 1; block lines {}; output: LOG]",
+                vec!["1"; n].join(",")
+            )
+        };
+        let (rows, message) = fitted(200, &format!("why\n{blocks}{}", closing(5000)));
         let left = message.matches("error: ").count();
         assert!(rows == 200 && message.starts_with("why\nerror: e0\n"));
-        assert!(message.ends_with(&format!(
-            "\n[reasons 5001, shown at most {}; output: LOG]",
-            left + 1
-        )));
+        assert!(message.ends_with(&closing(left)));
         // The line that names the log goes after all other output, and before a test does.
-        let bare = format!("why\nerror: {}\n{closing}", "e".repeat(60));
-        let closed = "why\n[reasons 5001, shown at most 1; output: LOG]";
-        assert_eq!(fitted(10_300, &bare), (10_300, closed.to_owned()));
+        let bare = format!("why\nerror: {}\n{}", "e".repeat(60), closing(1));
+        let closed = "why\n[reasons 5001, shown 0; parser 1; block lines -; output: LOG]";
+        assert_eq!(fitted(8_000, &bare), (8_000, closed.to_owned()));
         assert_eq!(fitted(18_000, &bare), (18_000, "why".to_owned()));
 
         // Without more output to lose, the first tests stay.

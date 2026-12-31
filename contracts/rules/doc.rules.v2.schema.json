@@ -3740,7 +3740,7 @@
     },
     "lander": {
       "type": "object",
-      "description": "Added (hgl-ai#6694): figures of the lander by repository, that replace those of its host's file. One is set by `lander.<figure>.<repo>`. Only the owner's channel, after a tap, and the operator set it.",
+      "description": "Added (hgl-ai#6694, hgl-ai#7605). Only the operator and the owner's channel after a tap may set these keys. The lander reads overrides at its next look. Missing entries in batch, compile_ahead and group_proof inherit service settings for that repository. Missing write_scoped inherits the service switch. Rules checks repository keys with is_repo (1 to 100 ASCII letters, digits, underscores or hyphens, with dots also allowed after the first character). For combination checks before publication, rules asks the active lander via req.lander.check-rules.v1 (hgl-ai#7662) with the current and proposed lander and flow sections. The lander compares both using the same active defaults, train_repositories and landed recipes and returns reasons per affected repository. Compare the stored and proposed documents for both set and revert. Require an answer for each changed compile_ahead or group_proof entry whose proposed value is a whole entry or compile, or whose removal exposes a service default. This includes null and a revert that removes an override. Both modes require train membership. Require an answer if a flow edit adds or widens the set of repositories covered by any row with steps.land, unless the proposed document explicitly sets group_proof to full for every newly covered repository. Use the union of those rows' when.repo globs, with an absent condition covering every repository. An absent group_proof entry may inherit compile. If rules cannot establish coverage or the exemption from the documents alone, require an answer. Refuse a newly introduced fault with the repository and reason. Report known existing faults in the reply's warnings. Refuse a candidate edit requiring an answer if the check is unavailable or unanswered. Explicit off and full, batch, review_wait and write_scoped need no defaults or combination check and remain writable during a fault. Deploy the request and lander responder first, then the validating writer and lander readers before setting overrides.",
       "properties": {
         "review_wait": {
           "type": "object",
@@ -3755,6 +3755,35 @@
             "minimum": 0,
             "maximum": 64
           }
+        },
+        "compile_ahead": {
+          "type": "object",
+          "description": "Set lander.compile_ahead.REPO to one complete entry or off. Off stops compiling ahead and returns to ordinary group builds under the effective group proof. Without a service entry the default is off. Zero at_once holds new compiles. Length limits members, subject to batch. timeout_seconds bounds the wait for compilation. For full gates, keep_seconds sets pack retention and checks selects the built-in checks. For full gates on each target and platform the builder's kept compile selection on the landed recipe must include a test executable producer, even at zero concurrency. Rules refuses partial entries and unknown fields in a set request. Document readers ignore unknown fields.",
+          "additionalProperties": {
+            "oneOf": [
+              {"const": "off"},
+              {
+                "type": "object",
+                "required": ["at_once", "length", "keep_seconds", "timeout_seconds", "checks"],
+                "properties": {
+                  "at_once": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+                  "length": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+                  "keep_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+                  "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                  "checks": {"type": "boolean"}
+                }
+              }
+            ]
+          }
+        },
+        "group_proof": {
+          "type": "object",
+          "description": "Set lander.group_proof.REPO to full for the ordinary group gate or compile for the compile steps alone, without editing the recipes. Without a service setting the default is full. Compile needs the group evidence of hgl-ai#7606, which allows recipes without test executable producers. With compile ahead the same compile plan runs early, without a kept pack or added quick checks. Refuse compile where any flow row with a land step can apply to the repository, since that step requires a v5 mark with full gate evidence.",
+          "additionalProperties": {"enum": ["full", "compile"]}
+        },
+        "write_scoped": {
+          "type": "boolean",
+          "description": "Set lander.write_scoped for all repositories. Set true only after every reader of scoped landing marks is running. False disables scoped marks. Without a service setting the default is false."
         }
       }
     }

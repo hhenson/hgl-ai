@@ -13,7 +13,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-#[cfg(any(windows, test))]
 pub(crate) mod stream;
 
 // Hub reads must be bounded even if a different root reuses the build ID.

@@ -456,7 +456,11 @@ async fn an_owner_question_opened_after_save_blocks_the_push() -> Result<()> {
         )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("open owner question"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("owner thread set changed during gate"),
+        "{err}"
+    );
     assert!(run.journal.record().is_some());
     assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
     assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);

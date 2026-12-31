@@ -21,6 +21,8 @@ pub enum ReadyMode {
 pub struct Waits {
     /// Recent artifact inventories to retain.
     pub artifact_cache: usize,
+    /// Ordinary progress events per rolling minute, per build.
+    pub progress_per_minute: usize,
     /// Total room for unique reserved packs on this host. Zero disables new charges.
     pub kept_bytes: u64,
     #[serde(with = "text")]
@@ -146,6 +148,7 @@ impl Default for Waits {
             absent_for: Duration::from_secs(45 * 60),
             rules_retry: Duration::from_secs(30),
             artifact_cache: 16,
+            progress_per_minute: 4,
             kept_bytes: 64 << 30,
             keep_limit: Duration::from_secs(86400),
             keep_sweep: Duration::from_secs(60),
@@ -192,6 +195,13 @@ impl Waits {
                     .as_integer()
                     .and_then(|n| u64::try_from(n).ok())
                     .ok_or("waits.kept_bytes must be a nonnegative integer")?;
+                continue;
+            }
+            if key == "progress_per_minute" {
+                waits.progress_per_minute = value
+                    .as_integer()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or("waits.progress_per_minute must be a nonnegative integer")?;
                 continue;
             }
             let count = match key.as_str() {

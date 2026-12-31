@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "rs-lander-proof-unknown",
+    "kind": "req.rules.set",
+    "v": 1,
+    "time": "20261231T170000Z",
+    "sender": "operator",
+    "until": "20261231T170500Z",
+    "reply": "_INBOX.operator.rs-lander-proof-unknown"
+  },
+  "body": {
+    "key": "lander.group_proof.demo",
+    "value": "tests",
+    "reason": "adjust the landing gate",
+    "by": "operator"
+  }
+}

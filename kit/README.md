@@ -18,6 +18,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `ready` | Match platform alternatives and check the asking seat and notification target of a Ready build. |
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
+| `session` | Linux and macOS. Keep the child unreaped until `Session::cleanup` verifies its session empty. Dropping the guard also runs bounded cleanup. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
 | `tuning` | `[bridge.tuning]` of the host file, for the bridge and install: the defaults, the rules and their constants. `Tuning::from_table` reads and checks it; an error names the key and no value. |
 | `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM. |
@@ -49,12 +50,53 @@ one `Passed` by the filters, or a `Gap` that names the places whose events the s
 longer holds, as past its 14 days. A read that met a gap does not cover its range. Each
 step is one call to the hub.
 
+`Hub::event_batch(filters, &after, &through, limit)` returns up to `limit` steps in
+the same order. Use a nonzero step count. Resume after the last returned place,
+retry from the same cursor on error and stop on an empty batch. On a contiguous
+stream JetStream seeks the next match per filter and checks coverage with stream
+info. A quiet filter costs one subject lookup per batch. With interior deletions
+or a batch beyond the current tail the kit reads individual places to distinguish
+gaps. Neither API creates a reader.
+
+To reuse the first retained copy of each ID after a client restart, save
+`NatsHub::checkpoint_ids(&credential)` after fetching and pass the bytes to
+`NatsHub::with_id_checkpoint` on the new connection. Choose the checkpoint
+interval and keep the bytes private. They contain signed EVT and NOTE IDs and
+places. A stream is saved and reused only with read access to all its subjects.
+Otherwise the first lookup scans its headers again so a denied ID stays denied.
+Reuse requires the same key, server process and stream creation time. Fetch
+checks retention, the storage timestamp at the indexed boundary and whether
+a restore filled any gaps. One deletion list covers all gaps in a stream.
+Fetch reads new headers through a captured tail on a miss and checks the subject
+of the stored message. If the reader skips a missing header or loses a known
+copy while the tail advances, fetch checks the new suffix before reporting a miss.
+Reconnecting invalidates the in-memory index.
+
 `Hub::stream_state(of)` gives a stream as the hub has it at that call, in one answer:
 its name, `of` as that stream stores it, when the hub made it and its last sequence. `of`
 is an event filter, a document or a filter over one unit's documents, so no unit builds a
 NATS name: `doc.owner.thread.>` gives `KV_doc_owner` and `$KV.doc_owner.thread.>`. A
 stream that was deleted and made again has another `created`, whatever its sequence. In a
 test `MemoryHub::remake_stream` does that, and `cut("stream:<stream>", n)` fails a read.
+
+Use `Hub::doc_list(prefix, reads)` for current documents with revisions and creation
+times, in the same name order as `Hub::doc_keys(prefix)`. Both omit deletions.
+On NATS 2.11 and later (ADR-31, multi-subject requests)
+they ask once on `$JS.API.DIRECT.GET.KV_<bucket>` (imported as
+`JS.HUB.API.DIRECT.GET.KV_<bucket>`). This needs a streaming reply and whole-bucket
+read rights. A narrower grant keeps its filtered reader.
+
+A wildcard matching over 1,024 subjects gets a 413. The kit asks for 4 MiB
+per batch. The server otherwise uses `max_pending` (64 MiB by default).
+At either limit the kit starts over with a `STREAM.INFO` subject list and
+reads each piece at its `up_to_seq`. The bucket must retain those revisions.
+The stream creation time and connection generation must hold throughout.
+An incomplete batch is retried from scratch or fails.
+
+When the server or the identity refuses batching, the kit warns once per
+refused subject and uses a consumer. A refusal of `STREAM.INFO` affects
+only split reads. On fallback `reads` bounds concurrent gets. A key lost
+between listing and reading fails the call.
 
 `Hub::doc_watch` gives the revisions of one bucket. Where the bucket is deleted and made
 again, or put back from an older copy, its revisions start again, so the watch ends with
@@ -228,7 +270,7 @@ that limit. Expiry gives `Unreachable`. Requests keep their own deadlines.
 
 | Through the relay | |
 | --- | --- |
-| `doc_get`, `doc_get_at`, `doc_keys` | As on the hub, but `Doc::created` is the Unix epoch: the relay does not give it. |
+| `doc_get`, `doc_get_at`, `doc_keys`, `doc_list` | As on the hub, but `Doc::created` is the Unix epoch: the relay does not give it. |
 | `request` | The bridge gives the id and the version and stamps the seat; the draft's own are not sent. So a draft with an earlier id asks for the first time, and a command's `--id` has no use in a turn. Of the reply only the body is the unit's. |
 | No answer to a request | `NoAnswer` with the bridge's id. Where the relay closes or the wait ends with no line, it is an error: the request may have been sent and its id is not known, so look before it is repeated. |
 | A request to one host, and any other call | Refused, with nothing sent. |

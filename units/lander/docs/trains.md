@@ -192,8 +192,9 @@ lander), and Forge's, with `judge_repository`, in `[receiver.settings]`.
    ```
 
    The health check `settings` shows the list. Gates of single changes end first: line 5
-   says `waiting for individual gates to finish`, and none of them starts a
-   landing any more. Then one gate starts for the whole stack.
+   and the landing health check list the blocking builds. A passed build with
+   no automatic test claim waits separately from queued or running work.
+   None of these gates starts a landing any more. Then one gate starts for the whole stack.
 2. `[receiver]` in the settings file of Forge's receiver, before that gate ends:
 
    ```toml

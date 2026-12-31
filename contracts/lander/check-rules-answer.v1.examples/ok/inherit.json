@@ -10,7 +10,7 @@
         "repo": "demo",
         "existing": [],
         "introduced": [
-          "Inherited compile_ahead needs a test executable producer in the landed plan"
+          "Inherited compile_ahead with full proof needs a test executable producer in the landed plan"
         ],
         "resolved": [],
         "unavailable": []
