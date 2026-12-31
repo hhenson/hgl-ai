@@ -882,3 +882,38 @@ async fn reclose_during_pull_ref_read_cannot_bind_the_new_head_to_the_old_close(
     let event = bus.stored()[0].decode().unwrap();
     assert_eq!(event.env.about.unwrap().head.as_deref(), Some(C));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_signed_deletion_survives_a_failed_cursor_read_without_redelivery() {
+    let (bus, clock) = MemoryHub::scripted();
+    let hub = binding::skip::fault::FailReads::new(Arc::new(bus.connect(ROLE)));
+    hub.reads
+        .lock()
+        .unwrap()
+        .push_back(record::key("alpha", 12));
+    let ingress = fixture(Arc::new(hub), provider(Arc::new(Scripted::new(API))));
+    let hook = || {
+        signed(
+            "issue_comment",
+            json!({
+                "action":"deleted","issue":{"number":12},"is_pull":false,"comment":{"id":4}
+            }),
+        )
+    };
+    assert_eq!(
+        delivery(&ingress, hook()).await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    assert!(bus.stored().is_empty());
+    assert_eq!(ingress.kept.items().len(), 1);
+    let mut work = std::pin::pin!(resend::work(ingress.clone()));
+    assert!(futures::poll!(work.as_mut()).is_pending());
+    clock.advance(chrono::Duration::seconds(1));
+    assert!(futures::poll!(work.as_mut()).is_pending());
+    assert!(ingress.kept.items().is_empty());
+    let event = bus.stored()[0].decode().unwrap();
+    assert_eq!(event.body["kind"], "comment-deleted");
+    assert_eq!(event.body["comment"], 4);
+    delivery(&ingress, hook()).await.unwrap();
+    assert_eq!(bus.stored().len(), 1);
+}

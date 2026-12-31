@@ -261,3 +261,54 @@ async fn an_explicit_read_of_a_deleted_item_is_refused() {
     assert!(reason.contains("it is not on the forge"), "{reason}");
     running.stop().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn receipt_recovery_retries_a_transient_read_in_place() {
+    let (bus, clock) = MemoryHub::scripted();
+    let hub = binding::skip::fault::FailReads::new(Arc::new(bus.connect(ROLE)));
+    let key = "doc.forge.receipt.old";
+    hub.doc_create(key, json!({"settled":true})).await.unwrap();
+    hub.reads.lock().unwrap().push_back(key.into());
+    let ingress = fixture(Arc::new(hub), provider(Arc::new(Scripted::new(API))));
+    let mut load = std::pin::pin!(receipts::load(&ingress));
+    assert!(futures::poll!(load.as_mut()).is_pending());
+    clock.advance(chrono::Duration::seconds(1));
+    load.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_second_start_skips_settled_receipts() {
+    let (bus, _) = MemoryHub::scripted();
+    let hub = Arc::new(bus.connect(ROLE));
+    let key = "doc.forge.receipt.old";
+    hub.doc_create(key, json!({"settled":true})).await.unwrap();
+    receipts::load(&receiver(&bus)).await.unwrap();
+    let mut faults = binding::skip::fault::FailReads::new(hub);
+    faults.invalid = Some(key);
+    let ingress = fixture(Arc::new(faults), provider(Arc::new(Scripted::new(API))));
+    receipts::load(&ingress).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_forbidden_snapshots_back_off() {
+    let (bus, clock) = MemoryHub::scripted();
+    let script = Arc::new(
+        Scripted::new(API)
+            .page(OPEN, r#"[{"number":12}]"#, 1, None)
+            .status(ISSUE, 403),
+    );
+    let ingress = fixture(Arc::new(bus.connect(ROLE)), provider(script.clone()));
+    let deferred = ingress.reconcile().await.unwrap();
+    let [(repo, number)] = deferred.as_slice() else {
+        panic!("missing deferred item")
+    };
+    ingress.defer(repo, *number);
+    let mut refresh = std::pin::pin!(ingress.refresh(repo, *number));
+    assert!(futures::poll!(refresh.as_mut()).is_pending());
+    clock.advance(chrono::Duration::seconds(1));
+    assert!(futures::poll!(refresh.as_mut()).is_pending());
+    let calls = script.calls();
+    clock.advance(chrono::Duration::seconds(1));
+    assert!(futures::poll!(refresh.as_mut()).is_pending());
+    assert_eq!(script.calls(), calls);
+}

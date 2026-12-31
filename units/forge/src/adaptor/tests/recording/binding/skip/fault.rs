@@ -22,6 +22,7 @@ pub(in super::super::super) struct Late {
 pub(in super::super::super) struct FailReads {
     pub hub: Arc<dyn Hub>,
     pub invalid: Option<&'static str>,
+    pub lose_create: Option<&'static str>,
     pub reads: Mutex<VecDeque<String>>,
     /// For each next update of a document named here, whether its answer is lost.
     pub answers: Mutex<VecDeque<(String, bool)>>,
@@ -35,6 +36,7 @@ impl FailReads {
         Self {
             hub,
             invalid: None,
+            lose_create: None,
             reads: Default::default(),
             answers: Default::default(),
             late: Default::default(),
@@ -147,7 +149,15 @@ impl Hub for FailReads {
     }
 
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
-        self.hub.doc_create(name, value).await
+        let revision = self.hub.doc_create(name, value).await?;
+        if self.lose_create == Some(name) {
+            self.failed.notify_one();
+            return Err(HubError::Unreachable {
+                url: "memory".into(),
+                reason: "lost create reply".into(),
+            });
+        }
+        Ok(revision)
     }
 
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {

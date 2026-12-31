@@ -1603,3 +1603,20 @@ async fn a_close_that_can_still_arrive_is_not_sent_again() {
         assert_eq!(rig.trouble(), QUIET, "{status}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_with_a_verified_binding_ignores_an_unreadable_other_task() {
+    let rig = Rig::bound().await;
+    ready::load(&rig.ingress).await.unwrap();
+    let other = "doc.forge.binding.other";
+    rig.ingress.hub.doc_create(other, json!({})).await.unwrap();
+    let mut faults = FailReads::new(rig.ingress.hub.clone());
+    faults.invalid = Some(other);
+    let m = message(&rig.clock, event(None));
+    assert_eq!(
+        landings::handle(&rig.ingress, &faults, &m).await,
+        Handled::Done
+    );
+    rig.idle().await;
+    assert_eq!(rig.written(), [COMMENT, PULL, ISSUE]);
+}

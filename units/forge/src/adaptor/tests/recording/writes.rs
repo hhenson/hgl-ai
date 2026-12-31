@@ -1712,3 +1712,43 @@ async fn a_write_that_waits_does_not_hold_the_service_and_outlives_a_stop() {
     running.stop().await.unwrap();
     work.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn expiry_during_the_pre_send_save_leaves_no_attempt() {
+    let rig = Rig::new();
+    let doc = format!("doc.forge.write.{}", crate::fact::digest(&"k1"));
+    let saving = rig.bus.gate(&format!("wrote:{doc}"));
+    let body = comment("k1", 12);
+    let mut msg = rig.message("a", "operator", &body);
+    msg.env.until = Some(rig.clock.now() + chrono::Duration::seconds(1));
+    let mut asked = rig.begin(msg);
+    assert!(poll(&mut asked).is_none());
+    saving.reached().await;
+    rig.clock.advance(chrono::Duration::seconds(2));
+    saving.open();
+    let reply = poll(&mut asked).unwrap();
+    assert!(rig.writes().is_empty());
+    assert_eq!(reply.state, State::Refused);
+    let saved = rig.ingress.hub.doc_get(&doc).await.unwrap().unwrap();
+    assert!(saved.value["sent"].is_null());
+    assert_eq!(rig.done("b", "operator", &body)["outcome"], "posted");
+    assert_eq!(rig.writes().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_lookup_stops_at_the_deadline_before_binding() {
+    let mut rig = Rig::new();
+    let doc = format!("doc.forge.write.{}", crate::fact::digest(&"k1"));
+    let hub = binding::skip::fault::FailReads::new(rig.ingress.hub.clone());
+    hub.reads.lock().unwrap().extend([doc.clone(), doc.clone()]);
+    Arc::get_mut(&mut rig.ingress).unwrap().hub = Arc::new(hub);
+    let mut msg = rig.message("a", "operator", &comment("k1", 12));
+    msg.env.until = Some(rig.clock.now() + chrono::Duration::seconds(1));
+    let mut asked = rig.begin(msg);
+    assert!(poll(&mut asked).is_none());
+    rig.clock.advance(chrono::Duration::seconds(1));
+    let reply = poll(&mut asked).expect("lookup released the handler");
+    assert_eq!(reply.state, State::Refused);
+    assert!(rig.bus.connect(ROLE).doc_get(&doc).await.unwrap().is_none());
+    assert!(rig.writes().is_empty());
+}
