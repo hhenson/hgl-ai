@@ -10,6 +10,8 @@ pub(crate) type Call = fn(&str, &Value) -> bool;
 
 pub(super) struct Altered {
     pub hub: Arc<dyn hgl_ai_kit::Hub>,
+    pub fail_revision: bool,
+    pub fail_document: Option<String>,
     // The first write of the waits document lands while its watch opens,
     // after the watch found no key and before it began.
     pub race: Mutex<Option<Event>>,
@@ -38,6 +40,8 @@ impl Altered {
     pub fn new(ctx: &Ctx) -> Self {
         Self {
             hub: ctx.hub.clone(),
+            fail_revision: false,
+            fail_document: None,
             race: Mutex::new(None),
             during: Mutex::new(None),
             expired: Default::default(),
@@ -335,6 +339,9 @@ impl hgl_ai_kit::Hub for Altered {
     }
     async fn doc_get(&self, name: &str) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
         self.call("doc_get", name);
+        if self.fail_document.as_deref() == Some(name) {
+            return Err(hgl_ai_kit::HubError::Invalid("document read failed".into()));
+        }
         self.meet(name, &Value::Null).await;
         begin(&self.gets).await;
         let read = self.hub.doc_get(name).await;
@@ -347,6 +354,9 @@ impl hgl_ai_kit::Hub for Altered {
         revision: hgl_ai_kit::Revision,
     ) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
         self.call("doc_get_at", name);
+        if self.fail_revision {
+            return Err(hgl_ai_kit::HubError::Invalid("revision read failed".into()));
+        }
         self.meet(name, &json!(revision.0)).await;
         self.hub.doc_get_at(name, revision).await
     }
@@ -378,6 +388,7 @@ impl hgl_ai_kit::Hub for Altered {
         self.hub.doc_delete(name, revision).await
     }
     async fn doc_watch(&self, name: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
+        self.call("doc_watch", name);
         if let Some((_, idle)) = self.idle.as_ref().filter(|(n, _)| *n == name) {
             let idle = idle.clone();
             let mut docs = self.hub.doc_watch(name).await?;

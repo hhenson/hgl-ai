@@ -17,10 +17,11 @@ impl<'a> PolicyAt<'a> {
         }
     }
 
-    pub(in crate::dispatch) async fn get(&self, hub: &dyn Hub) -> &PolicyDoc {
+    pub(in crate::dispatch) async fn get(&self, hub: &dyn Hub) -> Result<&PolicyDoc> {
         self.policy
-            .get_or_init(|| PolicyDoc::verified(hub, self.rules))
+            .get_or_try_init(|| PolicyDoc::verified(hub, self.rules))
             .await
+            .map_err(anyhow::Error::msg)
     }
 }
 

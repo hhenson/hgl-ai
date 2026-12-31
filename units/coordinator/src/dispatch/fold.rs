@@ -473,7 +473,7 @@ impl Handling<'_> {
         // itself offers the room. What usage still holds back is listed then.
         let back = match &fact {
             Fact::Reading(reading) => {
-                if !allowance::heard(hub, reading, m.place.seq).await? {
+                if !allowance::heard(hub, reading, At::read(hub, m).await?).await? {
                     return Ok(Handled::Done);
                 }
                 true

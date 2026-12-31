@@ -1512,7 +1512,7 @@ impl Handling<'_> {
                 });
             }
             let doc = if c.assessment.review_receipt {
-                let doc = policy.get(hub).await;
+                let doc = policy.get(hub).await?;
                 inputs::check(
                     hub,
                     task,

@@ -1466,6 +1466,9 @@ mod contract_read;
 #[path = "routing/effort.rs"]
 mod effort_offers;
 
+#[path = "routing/watch_faults.rs"]
+mod watch_faults;
+
 async fn sixty_waiting(p: &Player, ctx: &Ctx, d: &Dispatch, risk: &str) {
     for n in 0..60 {
         let issue = 100 + n;

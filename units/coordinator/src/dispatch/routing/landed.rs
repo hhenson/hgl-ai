@@ -775,7 +775,7 @@ impl Handling<'_> {
         let (signed_out, waiting) = allowance::state(hub).await?;
         snapshot.waiting_offers = waiting;
         let now = hub.clock().now();
-        let doc = policy.get(hub).await;
+        let doc = policy.get(hub).await?;
         let step = inputs::Step::pick(&snapshot);
         inputs::check(hub, &task, revision, Some(&rules_doc.value), &step).await?;
         let pool = Pool {

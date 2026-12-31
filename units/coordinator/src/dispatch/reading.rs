@@ -603,7 +603,7 @@ impl Reading {
                 // Claims and the pick must use the same policy, even across
                 // a rules edit in a pass that shares this reading.
                 let doc = match policy {
-                    Some(at) => Some(at.get(hub).await),
+                    Some(at) => Some(at.get(hub).await?),
                     None => once
                         .review_policy
                         .get_or_init(|| crate::review_policy::PolicyDoc::read(hub))
