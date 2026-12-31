@@ -51,8 +51,9 @@ compile. A call that bypasses the cache, and a build without it, keeps the paths
 build system gave. A program that opens a file next to `__FILE__` from another directory
 than the one it was compiled in would so fail only with the cache. Compile such a source
 with `-DHGL_AI_ABSOLUTE_PATHS`, in one word, for example as a compile definition of its CMake
-target. The launcher then leaves the base folder out for that call: the program has its
-absolute paths with and without the cache, and the call misses in each new job.
+target. The launcher then leaves the base folder out for that call, and the program has the
+paths that the build system gave, with and without the cache. Where these hold the job's
+folder, the call misses in each new job. With private mounts they do not, and it can hit.
 
 An unpacked source lies below the build folder at
 `hgl-ai-sources/b-<digest prefix>-<n>/<digest>`. `n` is 0 where no live claim in that folder
