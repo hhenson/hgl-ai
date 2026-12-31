@@ -16,6 +16,9 @@ use std::process::Output;
 /// The groups of other units whose commands the prompts name, and which an install can lack.
 pub const NAMED: [&str; 3] = ["build", "test", "issues"];
 
+/// The errors with which `hgl-ai` ends a command without its unit.
+const REFUSALS: [&str; 3] = ["no program", "unknown group", "group of two units"];
+
 /// The answer of `hgl-ai help --json`. It exits 1 where two units claim one group, and that
 /// list is whole. It does so too where it cannot read the install, with the reason in
 /// `message` and no group.
@@ -32,11 +35,15 @@ pub fn listed(ok: bool, stdout: &[u8]) -> Result<Value> {
 }
 
 /// Whether the unit of a group was started for `hgl-ai GROUP --help --json`. Any answer of the
-/// unit will do: not each of them knows `--help`. Without its program `hgl-ai` itself answers.
+/// unit will do: not each of them knows `--help`. A refusal of `hgl-ai` itself, which reads the
+/// install again, is none, and neither is an end by a signal.
 pub fn started(asked: &Result<Output>) -> bool {
     asked.as_ref().is_ok_and(|out| {
         let said: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-        out.status.success() || said["error"] != "no program"
+        let refused = said["error"]
+            .as_str()
+            .is_some_and(|e| REFUSALS.contains(&e));
+        out.status.success() || (out.status.code().is_some() && !refused)
     })
 }
 
@@ -195,14 +202,21 @@ mod tests {
     }
 
     #[test]
-    fn a_unit_that_refuses_the_question_was_started_all_the_same() {
+    fn a_refusal_of_the_unit_counts_as_started_and_one_of_the_program_does_not() {
         assert!(started(&out(0, r#"{"help":"x"}"#)));
         assert!(started(&out(2, "")));
         assert!(started(&out(1, r#"{"error":"unknown build command"}"#)));
-        assert!(!started(&out(
-            1,
-            r#"{"error":"no program","group":"build"}"#
-        )));
+        for error in ["no program", "unknown group", "group of two units"] {
+            let said = json!({"error":error,"group":"build"}).to_string();
+            assert!(!started(&out(1, &said)), "{error}");
+        }
+        // SIGKILL, before it said anything.
+        let killed = Output {
+            status: ExitStatus::from_raw(9),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        assert!(!started(&Ok(killed)));
         assert!(!started(&Err(anyhow::anyhow!("no answer within 10s"))));
     }
 
