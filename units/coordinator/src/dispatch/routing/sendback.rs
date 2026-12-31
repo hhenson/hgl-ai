@@ -20,6 +20,22 @@ use hgl_ai_kit::{Place, hub};
 /// The rule of a send-back for review findings or an architect's objection.
 pub(super) const FINDINGS: &str = "receipt-findings";
 
+/// The architect's correction rounds delivered on this pull request.
+#[derive(Serialize, Deserialize)]
+pub(super) struct ArchitectRounds {
+    pub pr: u64,
+    pub count: usize,
+    pub last: Named,
+}
+
+impl Routing {
+    pub(super) fn architect_rounds(&self, pr: u64) -> Option<&ArchitectRounds> {
+        self.architect_rounds
+            .as_deref()
+            .filter(|rounds| rounds.pr == pr)
+    }
+}
+
 /// A conflict that the forge alone stated.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Clash {
@@ -304,6 +320,12 @@ async fn text(
     );
     let mut told = false;
     let mut items = Vec::new();
+    let sign_limit = if raised.objections.len() == 1 && faults.is_empty() && raised.edits.is_none()
+    {
+        max
+    } else {
+        max / 2
+    };
     for o in raised.objections {
         // The saved receipt keeps one bounded line. Give the author the whole
         // text while EVT still holds the original.
@@ -319,7 +341,14 @@ async fn text(
         let said = said.unwrap_or(&o.summary);
         // Blanks before an objection would use up its bound, and a Ready can
         // dispute only what is shown of it. A finding keeps its layout.
-        let evidence = shown(if signs { said.trim_start() } else { said });
+        let full = signs.then(|| quoted(said.trim_start(), usize::MAX));
+        let fits = full
+            .as_ref()
+            .is_some_and(|text| encoded(text) + encoded(&note) + 256 <= sign_limit);
+        let evidence = full
+            .filter(|_| fits)
+            .unwrap_or_else(|| shown(if signs { said.trim_start() } else { said }));
+        let reference = signs && (!fits || whole.is_none());
         let opening = opening(&evidence);
         let mut parts = vec![if signs && opening.is_none() {
             "\nIt has no text to show, so a Ready at this head does not dispute it.\n".to_owned()
@@ -333,8 +362,17 @@ async fn text(
             seq: o.seq,
             head: if signs {
                 format!(
-                    "\nObjection of {} (architect) at EVT {}:\n",
-                    o.reviewer, o.seq
+                    "\nObjection of {} (architect) at EVT {}:{}\n",
+                    o.reviewer,
+                    o.seq,
+                    if reference {
+                        format!(
+                            " Read the full text with {}.",
+                            contract_read::read_event(o.seq)
+                        )
+                    } else {
+                        String::new()
+                    }
                 )
             } else {
                 format!(
@@ -345,9 +383,8 @@ async fn text(
             parts,
         };
         if signs {
-            // It comes first, in up to half of the note: a Ready disputes only
-            // what the author was told, however long the findings are.
-            note = fit(note, std::slice::from_ref(&item), max / 2);
+            // Reserve space for other evidence. A Ready disputes what this note names.
+            note = fit(note, std::slice::from_ref(&item), sign_limit);
             told = opening.is_some_and(|text| note.contains(&format!("{}\n{text}", item.head)));
         } else {
             items.push(item);
@@ -389,7 +426,7 @@ async fn text(
             let parts = i.parts.iter().map(|p| encoded(p));
             encoded(&i.head) + encoded(CUT) + parts.sum::<usize>()
         };
-        let item = Item {
+        let mut item = Item {
             seq: e.seq,
             head,
             parts: vec![part.clone()],
@@ -398,6 +435,16 @@ async fn text(
         // The ordinary evidence budget yields to the designer's full text.
         // Leave room for both the transport envelope and the worker's turn.
         const TEXT_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
+        if said.is_none() || encoded(&note) + need(&item) > TEXT_LIMIT {
+            item.head += &format!(
+                "Read the full event with {}. In this turn, use `hgl-ai issues show {}#{}` \
+                 and find the designer's comment for EVT {}.\n",
+                contract_read::read_event(e.seq),
+                task.repo,
+                c.pr,
+                e.seq
+            );
+        }
         let required = encoded(&note) + need(&item);
         max = max.max(required + others).min(TEXT_LIMIT);
         let reserved = others.min(max.saturating_sub(required));
@@ -709,6 +756,18 @@ impl Row {
             && order.intent.recipient == Some(self.task.worker("impl").seat())
         {
             self.last_note = Some(order.note_id());
+        }
+        if order.intent.action == "sendback"
+            && let Some(last) = &order.intent.objected
+        {
+            let rounds = self.routing.architect_rounds(order.intent.pr);
+            if rounds.is_none_or(|rounds| last.at.newer(&rounds.last.at)) {
+                self.routing.architect_rounds = Some(Box::new(ArchitectRounds {
+                    pr: order.intent.pr,
+                    count: rounds.map_or(1, |rounds| rounds.count.saturating_add(1)),
+                    last: last.clone(),
+                }));
+            }
         }
         self.routing.returned(order);
     }

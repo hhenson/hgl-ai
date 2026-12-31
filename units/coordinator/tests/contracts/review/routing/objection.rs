@@ -70,6 +70,33 @@ async fn reviewed() -> (Player, UnitToml, Ctx, Answering) {
     (p, unit, ctx, answering)
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_withheld_signoff_escalates_after_the_author_round_limit() {
+    let (mut p, unit, ctx, answering) = reviewed().await;
+    let file = HostFile::new("architect-round-limit");
+    file.set("contract_rounds = 1");
+    let d = file.start(service());
+    let first = objects(&p, "architect-edits-1");
+    assert_eq!(d.handle(&ctx, &first).await, Handled::Done);
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+    let notes = requests(&p);
+    assert_eq!(notes.len(), 2);
+    let mut next = against("architect-edits-2");
+    next.env.about = notes[1].env.about.clone();
+    next.body["text"] = json!("Fix the boundary case and update the example.");
+    inject(&p, &mut next);
+    assert_eq!(d.handle(&ctx, &next).await, Handled::Done);
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    let shown = all(&p, "note.escalate");
+    assert_eq!(shown.len(), 1);
+    assert!(text(&shown[0]).contains("1 author round"));
+    assert!(text(&shown[0]).contains(&format!("nats stream get EVT {}", next.place.seq)));
+    assert!(asked(&p).is_empty());
+    assert!(answering.findings().is_empty());
+    assert!(p.check_published(&unit).is_empty());
+}
+
 #[tokio::test]
 async fn disputing_an_objection_keeps_the_review_that_is_out() {
     for reorder in [false, true] {
@@ -511,6 +538,9 @@ async fn long_findings_leave_room_for_the_objection_that_a_ready_disputes() {
 
         let (_, note) = sent_back(&p, ["note", "decision"]);
         assert!(note.body["text"].to_string().len() <= 4096 + 2);
+        if name == "long" {
+            assert!(text(&note).contains(&format!("nats stream get EVT {}", objection.place.seq)));
+        }
         for part in [
             "review findings, an architect's objection",
             at(&objection).as_str(),

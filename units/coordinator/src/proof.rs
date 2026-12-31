@@ -74,6 +74,8 @@ pub(crate) struct Withheld {
     pr: Option<u64>,
     head: String,
     text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
 }
 
 impl Withheld {
@@ -106,6 +108,7 @@ impl Withheld {
             repo,
             pr: about.pr,
             head: about.head.clone().filter(|h| commit(h))?,
+            step: about.step.clone(),
             // Blanks before the text would use up its bound.
             text: line(m.body["text"].as_str().unwrap_or_default().trim_start()),
         };

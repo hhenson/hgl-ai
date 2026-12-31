@@ -751,6 +751,7 @@ answer is kept in `doc.coordinator.move.<id>`, so the same request moves the rol
 | `history_reads` | 64 | 1 to 1024 | EVT places asked for at once while history is read |
 | `review_search_limit` | 100000 | 1 to 10000000 | Stage assignments the judge tries on one path. Past it the review is escalated, and the reason names the limit |
 | `round_evidence_bytes` | 1200 | 64 to 1200 | Evidence of one finding kept for a later round's note. `note.review.v2` allows no more |
+| `contract_rounds` | 4 | 0 to 1024 | Author correction rounds per pull request for each of the designer’s read and the architect’s sign-off |
 | `escalation_bytes` | 1024 | 64 to 16384 | Reason in an escalation's decision and note, or in the wait of a pin update's send-back |
 | `review_value_bytes` | 128 | 16 to 16384 | A seat, model or other value, or a list of them, in the judge's text |
 | `review_reason_bytes` | 256 | 16 to 16384 | One reason in the judge's text, such as a refused proof or a path's miss |
@@ -1066,8 +1067,8 @@ The read holds by two events of one bridge that is not revoked:
 | --- | --- |
 | has not finished | wait |
 | sends `evt.roles.blocked` with the same `about`, `ask` or not | `sendback` to the author once the turn is over, unless a later done of the same turn lifts it |
-| does so with a text that begins with `could not read` | `escalate` with its text, also once the turn is over |
-| does so again after the author had a send-back for an earlier read | `escalate` with its text |
+| begins with `could not read` or `needs a human decision` | `escalate` after the turn ends |
+| asks for further edits after `contract_rounds` author rounds | `escalate` with the round count |
 | ends the turn without that done, or the turn fails, also after a `blocked` | `escalate`, with the text of the `blocked` |
 | sends a `blocked` that is not from the bridge of that turn, or comes after its end | `escalate` with its text |
 | is not configured, or not alone in its role | `escalate` |
@@ -1084,9 +1085,9 @@ objection go with them. If a send-back for this head was out before the designer
 turn was over, one more takes its place, with the edits and what else still stands.
 The note can extend past `sendback_note_bytes` to carry the designer's full text
 within the note limit. Other findings keep up to a quarter of the ordinary
-budget when there is room after the designer’s text. If the text is cut or EVT no longer has it, the note says so and the round
-does not count as the author's. The send-back and escalation decisions name the
-EVT place of the text. An escalation whose reason cuts the designer's text starts
+budget when there is room after the designer’s text. A note with an excerpt names
+the EVT place and the command to retrieve it. A delivered note counts as one round.
+The send-back and escalation decisions name the EVT place of the text. An escalation whose reason cuts the designer's text starts
 with `Excerpt:`.
 
 On the pull request, look for a comment beginning with `Designer contract read`.
@@ -1099,9 +1100,10 @@ A later `done` in the same turn can lift a `blocked` reply. A successful
 read opens the gate without a send-back or escalation. When either decision
 cites a reply, use that reply's EVT position to find its comment.
 
-Only a new head gets a new request. A Ready at the same one disputes nothing
-and records one wait. The next refusal on this pull request then goes to a
-person, until a read has held.
+A new head gets a new request. A Ready at the same head records one wait.
+The designer’s count carries across heads of the pull request until a read passes.
+Architect sign-off has its own count on the pull request and uses the same live
+limit and escalation openings.
 
 A last review that was asked for before the read held does not count, and is
 asked for again, once: an answer to the early one that comes later asks for no

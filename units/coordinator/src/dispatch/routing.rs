@@ -111,6 +111,8 @@ pub(super) struct Routing {
     // The designer's read of the change, with what came of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<Box<contract_read::Read>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    architect_rounds: Option<Box<sendback::ArchitectRounds>>,
     // The review request whose turn ran out of allowance or failed, until one
     // is out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1111,7 +1113,7 @@ pub(super) fn review_claim_offers(
     let Ok(checked) = checks.check(main, None) else {
         return offers;
     };
-    let read = contract_read::claim_gate(row, &candidate, rules, landing, tuning.escalation_bytes);
+    let read = contract_read::claim_gate(row, &candidate, rules, landing, &tuning);
     let held = contract_read::held(read.as_ref(), &checked);
     let judgement = judge_held(Ok(doc), &checked.change, &checked.receipts, &tuning, &held);
     let _: Result<(), Refusal> = alternatives_for(
@@ -1836,6 +1838,39 @@ impl Handling<'_> {
             let withheld = withheld
                 .filter(|_| c.assessment.bar == Some(Bar::Architect))
                 .cloned();
+            let mut architect_stop = false;
+            if let Some(o) = &withheld {
+                let named = o.named();
+                let rounds = j.row.routing.architect_rounds(c.pr);
+                let count = rounds.map_or(0, |rounds| rounds.count);
+                let new = rounds.is_none_or(|rounds| named.at.newer(&rounds.last.at));
+                let source = crate::evt::event_at(hub, o.at()).await?;
+                let reason = source
+                    .as_ref()
+                    .and_then(|m| m.body["text"].as_str())
+                    .unwrap_or_else(|| o.text());
+                let needs_operator = contract_read::needs_operator(reason);
+                if needs_operator || (new && count >= tuning.contract_rounds) {
+                    let read = contract_read::read_event(named.at.seq);
+                    let count = contract_read::round_count(count);
+                    let why = format!("{count}; architect withheld sign-off. {read}. {}", o.text());
+                    let mut stop = Intent::escalate(c, &rules, why.into(), tuning.escalation_bytes);
+                    stop.rule = Some(sendback::FINDINGS.into());
+                    signoff = Some(stop);
+                    architect_stop = true;
+                } else if new
+                    && let Some(step) = &o.step
+                    && j.row
+                        .routing
+                        .signoff
+                        .as_ref()
+                        .is_some_and(|ask| ask.sent && ask.id == *step && j.row.visits(ask))
+                {
+                    // A response to this sign-off request also goes back when
+                    // other findings were already sent for the same head.
+                    sendback = None;
+                }
+            }
             if sendback.is_none() {
                 let mut objections: Vec<_> = checked
                     .as_ref()
@@ -1850,7 +1885,10 @@ impl Handling<'_> {
                     })
                     .unwrap_or_default();
                 let undisputed = |o: &&Withheld| !j.row.routing.in_dispute(&o.named());
-                let told = withheld.as_ref().filter(undisputed);
+                let told = withheld
+                    .as_ref()
+                    .filter(|_| !architect_stop)
+                    .filter(undisputed);
                 objections.extend(told.map(Withheld::objection));
                 let raised = sendback::Raised {
                     objections: &objections,
@@ -1904,7 +1942,7 @@ impl Handling<'_> {
                 || checked.as_ref().is_ok_and(|v| v.signed);
             // The author has an objection that no Ready disputes. The architect
             // is asked again at a new head, or once a Ready at this one does.
-            if !signed && (contested.is_some() || !objected) {
+            if !architect_stop && !signed && (contested.is_some() || !objected) {
                 signoff = Some(if independent {
                     let mut why = match &contested {
                         Some((o, ready)) => dispute::sign_again(o, ready.seq),
@@ -1924,6 +1962,7 @@ impl Handling<'_> {
                     if checked.as_ref().is_ok_and(|v| v.signoff_unproved) {
                         why += "; EVT no longer shows that an earlier signoff is new: sign again, in answer to this request";
                     }
+                    why += ". If you cannot read the change, begin your blocked answer with `could not read`. If you need a person to decide, begin with `needs a human decision`.";
                     Intent::new(c, "signoff", signer, why)
                 } else {
                     Intent::escalate(
