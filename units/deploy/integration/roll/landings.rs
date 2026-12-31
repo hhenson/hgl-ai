@@ -23,6 +23,7 @@ pub(super) async fn land(f: &Fleet, units: &[&str]) {
     let body = &mut landed["body"];
     body["merge"]["resulting_main"] = json!(NEXT);
     body["merge"]["merge_commit"] = json!(NEXT);
+    body["merge"]["previous_main"] = json!(MAIN);
     body["units"] = units
         .iter()
         .map(|unit| json!({"unit":unit,"platforms":["linux-x86_64"]}))
@@ -30,7 +31,11 @@ pub(super) async fn land(f: &Fleet, units: &[&str]) {
     f.check("evt.lander.landed.v1", body);
     let about = serde_json::from_value(landed["env"]["about"].clone()).unwrap();
     f.hub("lander")
-        .publish(Draft::new("evt.lander.landed", landed["body"].clone()).about(about))
+        .publish(
+            Draft::new("evt.lander.landed", landed["body"].clone())
+                .id(LANDED_NEXT)
+                .about(about),
+        )
         .await
         .unwrap();
 }
