@@ -143,13 +143,14 @@ impl Farm {
     async fn completed(&self, p: &Plan) {
         let op = p.flight.as_ref().unwrap().op();
         let hub = self.as_("deploy");
-        let doc = hub.doc_get(HOST).await.unwrap().unwrap();
+        let key = format!("doc.deploy.host.{}", op.host);
+        let doc = hub.doc_get(&key).await.unwrap().unwrap();
         let mut host: Host = serde_json::from_value(doc.value).unwrap();
         let r = host.units.get_mut(&op.unit).unwrap();
         r.prior = r.installed.replace(op.version.clone());
         r.prior_build = Some(std::mem::replace(&mut r.build, op.build.clone()));
         r.completed = Some(p.flight.as_ref().unwrap().id().into());
-        put(&hub, HOST, json!(host), doc.revision).await.unwrap();
+        put(&hub, &key, json!(host), doc.revision).await.unwrap();
     }
     async fn pin(&self, unit: &str, pin: Value) {
         let mut rules = example("rules/doc.rules.v2.examples/ok/empty");
@@ -1198,6 +1199,126 @@ async fn a_request_that_ended_takes_back_only_the_prior_version_that_it_named() 
             assert!(why.starts_with("installed is newer: "), "{ends:?} {why}");
         }
         running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn requests_that_end_together_leave_the_prior_version_of_the_last_roll() {
+    const LIMITS: &str = "limits = { landings = 5 }";
+    const THIRD: &str = "doc.deploy.host.third";
+    for left in [4, 2] {
+        let farm = Farm::new(false).await;
+        let hold = || farm.set(&format!("held = true\n{LIMITS}"));
+        farm.set(LIMITS);
+        for n in [1, 2, 4] {
+            farm.land("builder", n).await;
+        }
+        for host in [HOST, "doc.deploy.host.other", THIRD] {
+            farm.host(host, &[("builder", 4)]).await;
+        }
+        let running = farm.start().await;
+        farm.tick().await;
+        let hub = farm.as_("operator");
+        let request = async |id: &str, body| {
+            let draft = Draft::new("req.deploy.roll", body).id(id);
+            ask(&hub, Duration::from_secs(30), draft).await.unwrap();
+        };
+        request("z", json!({"unit":"builder","version":version(1)})).await;
+        let p = farm.tick().await;
+        assert_eq!(ordered(&p).2, "demo");
+        farm.completed(&p).await;
+        hold();
+        let body = json!({"unit":"builder","version":version(1),"prior":version(4)});
+        request("a", body).await;
+        let p = farm.tick().await;
+        assert!(p.asks["a"].set_at > p.asks["z"].set_at);
+        farm.set(LIMITS);
+        let p = farm.tick().await;
+        assert_eq!(ordered(&p).2, "other");
+        farm.completed(&p).await;
+        hold();
+        let p = farm.tick().await;
+        assert!(p.asks["a"].adopted && p.asks["z"].adopted);
+        farm.clock.advance(chrono::Duration::days(30));
+        let p = farm.tick().await;
+        assert!(p.asks.is_empty() && p.closed.len() == 2);
+
+        farm.host(THIRD, &[("builder", left)]).await;
+        farm.set(LIMITS);
+        let p = farm.tick().await;
+        if left == 4 {
+            assert_eq!(ordered(&p).2, "third");
+        } else {
+            assert!(p.flight.is_none());
+            let why = &p.stalled["builder"];
+            assert!(why.starts_with("installed is newer: "), "{why}");
+        }
+        running.stop().await.unwrap();
+    }
+}
+
+#[test]
+fn the_last_roll_keeps_its_own_prior_version_whichever_request_ends_first() {
+    // The first request has moved a host. The second one did too, or it did not.
+    for (first, second) in [("a", "z"), ("z", "a")] {
+        for (one, two) in [(None, Some(4)), (Some(4), None), (Some(4), Some(3))] {
+            for moved in [true, false] {
+                let mut p = Plan::default();
+                let platforms = Map::from([(version(1), vec![PLATFORM.into()])]);
+                p.landed.insert("builder".into(), platforms);
+                for (id, seq, prior, adopted) in [(first, 5, one, true), (second, 7, two, moved)] {
+                    let roll = proof::Roll {
+                        unit: "builder".into(),
+                        version: version(1),
+                        prior: prior.map(version),
+                        since: BOOT.into(),
+                        ..Default::default()
+                    };
+                    p.asks.insert(id.into(), roll);
+                    p.seq = seq;
+                    p.set_target(id);
+                    p.asks.get_mut(id).unwrap().adopted = adopted;
+                }
+                let now = parse_stamp(BOOT).unwrap() + chrono::Duration::days(30);
+                p.close_requests(&Map::new(), now);
+                assert!(p.asks.is_empty() && p.closed[0].id == "a");
+                // One that moved no host leaves the roll before it.
+                let last = if moved { two } else { one };
+                for n in [2, 3, 4] {
+                    let goes = p.rolling("builder", &version(1), &version(n));
+                    let named = last.is_none_or(|last| last == n);
+                    assert_eq!(goes, named, "{first} {one:?} {two:?} {moved} {n}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_roll_goes_back_to_the_last_request_that_still_waits() {
+    for order in [["c", "b"], ["b", "c"]] {
+        let mut p = Plan::default();
+        for (id, seq, prior) in [("a", 5, Some(4)), ("b", 6, None), ("c", 7, Some(3))] {
+            let roll = proof::Roll {
+                unit: "builder".into(),
+                version: version(1),
+                prior: prior.map(version),
+                ..Default::default()
+            };
+            p.asks.insert(id.into(), roll);
+            p.seq = seq;
+            p.set_target(id);
+        }
+        // Two end and moved no host. Then the first one moves one, and ends.
+        for id in order {
+            p.close(id, "late", "now");
+            let last = p.asks.values().max_by_key(|r| r.set_at).unwrap();
+            assert_eq!(p.prior_of("builder"), last.prior.as_ref(), "{id}");
+        }
+        p.asks.get_mut("a").unwrap().adopted = true;
+        p.close("a", "late", "now");
+        let goes = |n| p.rolling("builder", &version(1), &version(n));
+        assert_eq!([2, 3, 4].map(goes), [false, false, true], "{order:?}");
     }
 }
 

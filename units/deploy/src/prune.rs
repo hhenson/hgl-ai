@@ -489,13 +489,20 @@ impl Plan {
         };
         let same = |r: &Roll| r.unit == roll.unit && r.version == roll.version;
         let last = self.roll_of(&roll.unit);
-        if roll.set_at.is_none() || last.is_none_or(|(version, _)| *version != roll.version) {
+        // The last roll keeps the prior version that its own request named, whichever of
+        // those for this version ends first.
+        if roll.set_at.is_none()
+            || roll.adopted
+            || last.is_none_or(|(version, _)| *version != roll.version)
+        {
             return;
         }
-        if roll.adopted {
-            // Another request for this version can have named another one since.
-            self.set_prior(&roll.unit, roll.prior);
-        } else if !self.asks.values().any(|r| same(r) && r.set_at.is_some()) {
+        let others = self.asks.values().filter(|r| same(r) && r.set_at.is_some());
+        if let Some(last) = others.max_by_key(|r| r.set_at) {
+            // This one moved no host, so the roll is that of the last one that still waits.
+            let prior = last.prior.clone();
+            self.set_prior(&roll.unit, prior);
+        } else {
             let instead = roll.instead_of.zip(roll.instead_at);
             self.set_roll(&roll.unit, instead, roll.instead_prior);
         }
