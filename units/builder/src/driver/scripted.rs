@@ -852,8 +852,16 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
             pass()
         });
         let cancel = Cancel::default();
-        let (driven, pending) =
-            super::drive_for_pack(&ex, &ws, &b.recipe, &meta, &b.opts, &cancel, &mut |_| {});
+        let (driven, pending) = super::drive_for_pack(
+            &ex,
+            &ws,
+            &b.recipe,
+            &meta,
+            &b.opts,
+            None,
+            &cancel,
+            &mut |_| {},
+        );
         assert_eq!(driven.summary.status, BuildStatus::Pass);
         let pending = pending.expect("deferred candidate");
         // Not indexed before packing finishes.

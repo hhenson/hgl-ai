@@ -116,7 +116,7 @@ impl Worker {
                     json!({"tick":tick,"host":host,"state":SELECTING,
                         "time":utc_stamp(m.env.time),"place":m.place})
                 } else {
-                    select(h, &self.lane, m, &tick).await?
+                    select(h, self, m, &tick).await?
                 };
                 let plan = checked(plan)?;
                 match h.doc_create(&name, plan.clone()).await {
@@ -163,7 +163,7 @@ impl Worker {
             body: tick["body"].clone(),
             place: serde_json::from_value(doc.value["place"].clone())?,
         };
-        let selected = select(h, &self.lane, &m, tick).await;
+        let selected = select(h, self, &m, tick).await;
         match selected.and_then(checked) {
             Ok(mut plan) => {
                 if let Some(history) = doc.value.get("claims") {
@@ -343,16 +343,21 @@ fn checked(plan: Value) -> Result<Value> {
 }
 
 /// A run for the newest whole artifact of each unit.
-async fn select(h: &dyn Hub, lane: &Lane, m: &Message, tick: &Value) -> Result<Value> {
-    let mut newest = std::collections::BTreeMap::new();
-    for name in h.doc_keys(lane::BUILDS).await? {
-        let Some(doc) = h.doc_get(&name).await? else {
-            continue;
-        };
-        let build = doc.value;
+async fn select(h: &dyn Hub, worker: &Worker, m: &Message, tick: &Value) -> Result<Value> {
+    let lane = &worker.lane;
+    let held = worker
+        .builds
+        .get_or_try_init(|| h.doc_hold(lane::BUILDS))
+        .await?;
+    let builds = held.newest().await?;
+    // Rebuild the per-unit choices from the refreshed snapshot. A replacement
+    // or omission can make an older artifact the newest whole one again.
+    let mut newest = BTreeMap::new();
+    for (name, doc) in builds.iter() {
+        let build = &doc.value;
         if build["purpose"] != "artifact"
             || build["status"] != "pass"
-            || !lane.here.runs(&build)
+            || !lane.here.runs(build)
             || !build["replaced"].is_null()
             // An omission leaves the artifact incomplete, and no proof.
             || !build["without"].is_null()
@@ -360,12 +365,12 @@ async fn select(h: &dyn Hub, lane: &Lane, m: &Message, tick: &Value) -> Result<V
             continue;
         }
         // One bad document must not cost the other units their night.
-        if let Some(why) = lane.judge_build(&name, &build) {
+        if let Some(why) = lane.judge_build(name, build) {
             tracing::warn!(%name, %why, "build left out of the night");
             continue;
         }
         // No seat asks for an artifact, and a run for one could not be planned.
-        if !matches!(crate::asker::target(&build), Ok(None)) {
+        if !matches!(crate::asker::target(build), Ok(None)) {
             tracing::warn!(%name, "build with an asking seat left out of the night");
             continue;
         }
@@ -374,19 +379,16 @@ async fn select(h: &dyn Hub, lane: &Lane, m: &Message, tick: &Value) -> Result<V
             tracing::warn!(%name, "build without a unit left out of the night");
             continue;
         };
-        let k = (field(&build, "repo")?.to_owned(), unit.to_owned());
-        let stamp = (
-            field(&build, "started_at")?.to_owned(),
-            field(&build, "id")?.to_owned(),
-        );
+        let k = (field(build, "repo")?, unit);
+        let stamp = (field(build, "started_at")?, field(build, "id")?);
         if newest.get(&k).is_none_or(|(s, _)| &stamp > s) {
             newest.insert(k, (stamp, build));
         }
     }
     let mut runs = Vec::new();
     for ((_, build), b) in newest.into_values() {
-        let id = next_id(m, &build);
-        let run = plan::event(h, &lane.cfg.host, &id, m, &b)?;
+        let id = next_id(m, build);
+        let run = plan::event(h, &lane.cfg.host, &id, m, b)?;
         Worker::check_submission(&run).map_err(refusal)?;
         runs.push(run);
     }
