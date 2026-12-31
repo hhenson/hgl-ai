@@ -1,0 +1,38 @@
+{
+  "env": {
+    "kind": "evt.builder.built",
+    "v": 5,
+    "sender": "builder.build-a",
+    "id": "built-main-fail",
+    "time": "20261231T192000Z"
+  },
+  "body": {
+    "purpose": "main",
+    "batch": "main-20261231-02",
+    "repo": "demo",
+    "head": "1111111111111111111111111111111111111111",
+    "unit": "cli",
+    "platform": "linux",
+    "arch": "x86_64",
+    "id": "20261231-192000-aa0002",
+    "host": "build-a",
+    "ask": "ask-main-fail",
+    "main_head": "1111111111111111111111111111111111111111",
+    "steps": [
+      {
+        "name": "compile",
+        "status": "fail"
+      },
+      {
+        "name": "package",
+        "status": "skipped",
+        "reason": "compile dependency failed"
+      }
+    ],
+    "status": "fail",
+    "checkout_sha": "1111111111111111111111111111111111111111",
+    "tree": "2222222222222222222222222222222222222222",
+    "recipe_rev": 4,
+    "reason": "compile failed"
+  }
+}

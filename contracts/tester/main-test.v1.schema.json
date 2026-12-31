@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. Common main tester fields. Copy scope, ask, tree and reserved run id from the verified persisted build. Build and builder name that build and its host.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "$ref": "../builder/summary.v1.schema.json#/properties/id"
+    },
+    "tree": {
+      "$ref": "../builder/summary.v1.schema.json#/properties/tree"
+    },
+    "host": {
+      "$ref": "../builder/summary.v1.schema.json#/properties/host"
+    },
+    "status": {
+      "enum": [
+        "queued",
+        "paused",
+        "running",
+        "pass",
+        "fail",
+        "not-run",
+        "stopped",
+        "skipped"
+      ]
+    },
+    "recipe_rev": {
+      "$ref": "../builder/summary.v1.schema.json#/properties/recipe_rev"
+    },
+    "tests": {
+      "$ref": "../builder/summary.v1.schema.json#/properties/tests",
+      "properties": {
+        "unreported_steps": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "unreported_steps"
+      ]
+    },
+    "kind": {
+      "const": "main"
+    },
+    "build": {
+      "$ref": "../builder/summary.v1.schema.json#/properties/id"
+    },
+    "builder": {
+      "$ref": "../builder/summary.v1.schema.json#/properties/host"
+    },
+    "ask": {
+      "$ref": "../common/envelope.v1.schema.json#/properties/id"
+    },
+    "steps": {
+      "$ref": "../builder/main-build.v1.schema.json#/properties/steps",
+      "items": {
+        "properties": {
+          "tests": {
+            "$ref": "evt.tester.verdict.v1.schema.json#/properties/steps/items/properties/tests"
+          }
+        },
+        "oneOf": [
+          {},
+          {
+            "description": "Reject case counts on a step that never executed.",
+            "properties": {
+              "status": {"enum": ["skipped", "not-run"]}
+            },
+            "required": ["status", "tests"]
+          }
+        ]
+      }
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "set": {
+      "enum": []
+    },
+    "reused": {
+      "enum": []
+    },
+    "worktree": {
+      "enum": []
+    },
+    "worktree_trigger": {
+      "enum": []
+    },
+    "not_run_cause": {
+      "enum": [
+        "invalid-request",
+        "no-tester",
+        "ended"
+      ]
+    }
+  },
+  "required": [
+    "id",
+    "tree",
+    "host",
+    "status",
+    "kind",
+    "build",
+    "builder",
+    "ask",
+    "steps"
+  ],
+  "$ref": "../builder/main-scope.v1.schema.json"
+}

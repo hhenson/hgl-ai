@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. doc.builder.compile.<id>, immutable terminal record. Keep the original request and exact event together before publication. Readers check both envelopes and equal job and routing scope.",
+  "type": "object",
+  "properties": {
+    "request": {
+      "type": "object",
+      "properties": {
+        "env": {
+          "$ref": "../common/envelope.v1.schema.json",
+          "properties": {"kind": {"const": "req.builder.compile"}, "v": {"const": 1}, "sender": {"const": "lander"}},
+          "required": ["about", "until", "reply"]
+        },
+        "body": {"$ref": "req.builder.compile.v1.schema.json"}
+      },
+      "required": ["env", "body"]
+    },
+    "event": {
+      "type": "object",
+      "properties": {
+        "env": {
+          "$ref": "../common/envelope.v1.schema.json",
+          "properties": {"kind": {"const": "evt.builder.compiled"}, "v": {"const": 1}},
+          "required": ["about"]
+        },
+        "body": {"$ref": "evt.builder.compiled.v1.schema.json"}
+      },
+      "required": ["env", "body"]
+    }
+  },
+  "required": ["request", "event"]
+}

@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. Main test lifecycle. Ended follows a verdict, with passed true only for a passing verdict and false for fail or skipped. A skipped run has zero passed and failed tests. Work that could not run or was stopped publishes evt.tester.not_run instead of ended.",
+  "type": "object",
+  "properties": {
+    "run": {
+      "$ref": "../builder/summary.v1.schema.json#/properties/id"
+    },
+    "build": {
+      "$ref": "../builder/summary.v1.schema.json#/properties/id"
+    },
+    "ask": {
+      "$ref": "../common/envelope.v1.schema.json#/properties/id"
+    },
+    "event": {
+      "enum": [
+        "started",
+        "ended"
+      ]
+    },
+    "kind": {
+      "const": "main"
+    },
+    "asker": {
+      "enum": []
+    }
+  },
+  "required": [
+    "run",
+    "build",
+    "ask",
+    "event",
+    "kind"
+  ],
+  "$ref": "../builder/main-scope.v1.schema.json",
+  "oneOf": [
+    {
+      "properties": {
+        "event": {
+          "const": "started"
+        },
+        "by": {
+          "const": "operator"
+        },
+        "counts": {
+          "enum": []
+        },
+        "passed": {
+          "enum": []
+        }
+      },
+      "required": [
+        "by"
+      ]
+    },
+    {
+      "properties": {
+        "event": {
+          "const": "ended"
+        },
+        "by": {
+          "enum": []
+        },
+        "counts": {
+          "$ref": "evt.tester.run.v1.schema.json#/properties/counts"
+        },
+        "passed": {
+          "$ref": "evt.tester.run.v1.schema.json#/properties/passed"
+        }
+      },
+      "required": [
+        "counts",
+        "passed"
+      ]
+    }
+  ]
+}
