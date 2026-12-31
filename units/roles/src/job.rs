@@ -94,6 +94,14 @@ pub struct Job {
     /// The rules' `roles`, as the turn read them for its base. Null where it could not.
     #[serde(skip)]
     pub figures: std::cell::OnceCell<Value>,
+    /// Whether a builder has places for an author's builds of the repository, as the same read
+    /// of the rules has it. Not set where that failed.
+    #[serde(skip)]
+    pub places: std::cell::OnceCell<bool>,
+    /// Whether the author has Cargo directories, by the first look of the turn: its prompt and
+    /// its sandbox have to agree.
+    #[serde(skip)]
+    cargo: std::cell::OnceCell<bool>,
     /// The groups of the installed `hgl-ai`, as the turn read them for its prompt.
     #[serde(skip)]
     pub groups: std::cell::OnceCell<crate::groups::Groups>,
@@ -198,6 +206,12 @@ impl Job {
     /// What the turn read of the installed `hgl-ai`. Before that nothing counts as missing.
     pub fn installed(&self) -> &crate::groups::Groups {
         self.groups.get_or_init(Default::default)
+    }
+    pub fn build_places(&self) -> Option<bool> {
+        self.places.get().copied()
+    }
+    pub fn author_cargo(&self, limits: &crate::limits::Limits) -> bool {
+        *self.cargo.get_or_init(|| limits.author_cargo(self.repo()))
     }
     pub fn parse(v: &Value) -> Result<Self> {
         let mut j: Self = serde_json::from_value(v.clone()).context("invalid worker request")?;
