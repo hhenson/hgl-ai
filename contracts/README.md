@@ -956,3 +956,94 @@ and settle from Git against the entire saved mark and exact merge chain.
 Never infer success from the nonce or tip alone. Never push a prefix or
 replay an uncertain push. Only after confirmed success resume landed
 events in order with the original IDs, once per member.
+
+## Compile group gates
+
+Only a rules train can use this proof (#7597, #7606). Resolve
+`doc.rules.v2` at its exact KV revision as in #7605. Use
+`lander.group_proof.REPO`, else the protected service default for
+that repository, else `full`. Both lander and receiver must have the
+same trusted defaults and train eligibility. Refuse ambiguous settings,
+unknown values or unavailable rules. An absent key within the rules
+document can inherit. A missing document cannot authorize compilation.
+
+For `full` keep the existing marks and gates. Require the passing release
+verdict, including after a kept compile. Neither `proof: compiled` on a
+pack nor the compilation below supplies that verdict. Keep Ready,
+individual landings, overrides, waivers and release work unchanged.
+
+### Selection and execution
+
+For `compile`, use `req.builder.compile.v1` for each required pair.
+This applies both ahead and on demand. Ahead changes scheduling only.
+It cannot add quick checks or reserve a pack on this path. At rules
+publication and again at dispatch check the effective settings, including
+inherited values. Require a train and a valid nonempty compile plan on
+every required platform. Only full gates using kept packs require a
+test executable producer for compile ahead. Stop and alarm once on a
+configuration that returns `not-run`. Do not retry it unchanged.
+
+1. Derive the normal train's repository platforms or union of unit and
+   platform pairs from every member as for v7. Keep changes undone later.
+   Read the activated build recipe at published base, never step roles
+   from the proposed change. Use the usual build revision (first 63 bits
+   of SHA-256 of the recipe bytes, big endian). Check out the exact staged
+   tip descended from base and verify its clean tree against the request.
+2. Apply the gate's OS, architecture, command availability and trigger
+   filters, including `train` alongside `pull-request` and the ordinary
+   repository trigger comparison. Take full path coverage. Select every
+   applicable `compile = "build"` or `"suites"` producer in recipe order.
+   For unmarked steps use the builder's reviewed compile-ahead command
+   classification and script pinning. Never infer a producer from a step
+   name alone. Refuse an unclassified Cargo or compile/build/pack candidate.
+3. Include transitive step prerequisites once in recipe order. A check
+   runs only as a prerequisite. Keep tool, source and SDK requirements.
+   Refuse unavailable or unclassified dependencies, unreviewed resources,
+   empty selection or any selected command that runs tests. Do not add
+   packing, built-in checks or test steps. A producer may itself emit an
+   archive. Require neither a test inventory nor a release plan.
+   In `group-build-only.json` the train runs `generate` then `build`.
+   The four `build-only.json` examples show the corresponding exchange.
+
+Only the lander sends the request. Bind `env.about` to the repository,
+tip, last PR and its task as for a train build. Use the ordinary build
+acceptance reply with the id. Save the request before sending. Keep one
+id per job across placement and redelivery, refuse conflicting reuse.
+Persist `doc.builder.compile.v1` by id before publishing its exact
+`evt.builder.compiled.v1`. Recover publication with the same event id.
+Report the actual executed rows. A failed command ends in `fail`.
+A refused plan or interrupted execution after acceptance ends in
+`not-run`. Only a complete pass carries proof. No tester starts or
+issues a verdict for this event. Neither a kept gate nor a named program
+request can use this record.
+
+### Receiver and recovery
+
+Write `landing-attempt.v8` for compile trains only. Keep the v7 checks
+under Scoped landing marks, including mode, membership, review, settings,
+merge chain, evidence bounds, last locked check, atomic update and
+recovery. Replace only the full gate proof as follows.
+
+- Bind `rules_rev` to the exact `$KV.doc_rules.rules` bound. Read that
+  revision from the bound stream and independently resolve the destination's
+  effective rule and train eligibility. Require `compile` and the same
+  revision on the mark and every job. Recheck the rules bound under
+  locks before moving either ref. Any change, even back to the same
+  value, invalidates the attempt. Replan with fresh ids.
+- Both lander and receiver recompute selection above. Require exactly one
+  row per required pair, including `repository` on each required platform.
+  Bind `evt.builder.compiled` in addition to the v7 subjects and each
+  exact `$KV.doc_builder.compile.<id>` revision. Read distinct original
+  EVT places through the bound. Verify subject, version, proved builder
+  identity for the host, envelope, matching stored event and lander
+  request, and unique job ids. Refuse later conflicting work.
+- Match all routing and job fields including base, tip, Git tree, pair
+  (write `aarch64` as `arm64` in the mark), recipe revision and purpose.
+  Require pass with exactly the expected ordered passing rows. Reject
+  omissions, extras, repeats, skips, reused or superseded work, prefix
+  results and mixed proofs. A predicted job counts only if it proves
+  the exact final inputs. Never interpret an older mark as compile.
+
+Deploy hub rights, builder support, receiver and all mark and recovery
+readers before enabling writers and rules. Refuse unsupported versions
+and fail closed on missing evidence. Never fall back to a weaker gate.

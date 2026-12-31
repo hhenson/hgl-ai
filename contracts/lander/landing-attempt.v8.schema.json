@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. One rules train under group_proof compile. Keep v7 member, lock, push and recovery checks. Require Compile group gates in contracts/README.md. No full gate or waiver uses this version.",
+  "type": "object",
+  "properties": {
+    "v": {"const": 8},
+    "receiver": {"$ref": "landing-attempt.v2.schema.json#/properties/receiver"},
+    "nonce": {"$ref": "landing-attempt.v2.schema.json#/properties/nonce"},
+    "land": {
+      "type": "object",
+      "properties": {
+        "repo": {"$ref": "landing-attempt.v7.schema.json#/properties/land/properties/repo"},
+        "base": {"$ref": "landing-attempt.v7.schema.json#/properties/land/properties/base"},
+        "tip": {"$ref": "landing-attempt.v7.schema.json#/properties/land/properties/tip"},
+        "tree": {"$ref": "landing-attempt.v7.schema.json#/properties/land/properties/tree"},
+        "members": {"$ref": "landing-attempt.v7.schema.json#/properties/land/properties/members"},
+        "evidence": {"$ref": "landing-attempt.v7.schema.json#/properties/land/properties/evidence"},
+        "by": {"const": "rules"},
+        "mode": {"enum": ["repository", "units"]},
+        "group_proof": {"const": "compile"},
+        "rules_rev": {"$ref": "../builder/req.builder.compile.v1.schema.json#/properties/rules_rev"},
+        "gate": {
+          "description": "One original compilation event per required pair. Derive the complete set independently, including for repository gates.",
+          "type": "array",
+          "oneOf": [{"type": "array"}, {"const": []}],
+          "items": {
+            "type": "object",
+            "properties": {
+              "unit": {"$ref": "../builder/evt.builder.built.v2.schema.json#/properties/unit"},
+              "platform": {"$ref": "evt.lander.landed.v1.schema.json#/properties/units/items/properties/platforms/items"},
+              "compiled": {"description": "Original EVT place of evt.builder.compiled.v1.", "type": "integer", "minimum": 1}
+            },
+            "required": ["unit", "platform", "compiled"],
+            "oneOf": [{}, {"required": ["build"]}, {"required": ["verdict"]}]
+          }
+        }
+      },
+      "required": ["repo", "base", "tip", "tree", "members", "evidence", "by", "mode", "group_proof", "rules_rev", "gate"],
+      "oneOf": [{}, {"required": ["waiver"]}]
+    }
+  },
+  "required": ["v", "receiver", "nonce", "land"]
+}

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. Whole request. A train compilation from the lander only. Takes the gate scope of BuildJob, adds the expected tree and rules revision and leaves out step selection, packing and tests. See Compile group gates in contracts/README.md.",
+  "type": "object",
+  "properties": {
+    "id": {"$ref": "summary.v1.schema.json#/properties/id"},
+    "repo": {"$ref": "summary.v1.schema.json#/properties/repo"},
+    "issue": {"description": "Last PR of the train.", "type": "integer", "minimum": 1},
+    "head": {"$ref": "summary.v1.schema.json#/properties/head"},
+    "base_sha": {"$ref": "summary.v1.schema.json#/properties/base_sha"},
+    "tree": {"$ref": "summary.v1.schema.json#/properties/tree"},
+    "unit": {"$ref": "evt.builder.built.v2.schema.json#/properties/unit"},
+    "platform": {"$ref": "summary.v1.schema.json#/properties/platform"},
+    "arch": {"$ref": "summary.v1.schema.json#/properties/arch"},
+    "recipe_rev": {"$ref": "req.builder.gate.v1.schema.json#/properties/recipe_rev"},
+    "purpose": {"const": "gate"},
+    "group_proof": {"const": "compile"},
+    "rules_rev": {"description": "Exact KV revision of doc.rules.v2 used to select compile.", "type": "integer", "minimum": 1}
+  },
+  "required": ["id", "repo", "issue", "head", "base_sha", "tree", "unit", "platform", "arch", "recipe_rev", "purpose", "group_proof", "rules_rev"],
+  "oneOf": [{}, {"required": ["compile_only"]}, {"required": ["steps"]}, {"required": ["test"]}, {"required": ["quick_steps"]}]
+}
