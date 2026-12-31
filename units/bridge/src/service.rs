@@ -560,10 +560,28 @@ impl Drain {
                 && m.env.sender == bus.hub.identity()
                 && m.body["host"] == host
         };
+        // Rebuilding must fit in a single value even if years of old
+        // answers are still on the stream. Only this boot and live holds
+        // need their full published answers.
+        let rules = bus.hub.doc_get(RULES).await?;
+        let holds = rules.as_ref().map(|d| &d.value["dispatch_hold"]["holds"]);
+        let active: Vec<Hold> = holds
+            .and_then(|h| serde_json::from_value(h.clone()).ok())
+            .unwrap_or_default();
         for answer in feed.events.iter().filter(own) {
             if let Some(hold) = answer.body["hold"].as_u64() {
                 // A later answer to the same hold takes its row.
                 self.stopped |= boot.stopped_in(&answer.body);
+                if !boot.is_in(&answer.body) {
+                    if receipted(bus, host, hold).await? {
+                        continue;
+                    }
+                    let active = active.iter().any(|h| h.id == hold && h.restart_for(host));
+                    if !active {
+                        keep_receipt_id(bus, host, hold).await?;
+                        continue;
+                    }
+                }
                 let row = json!({"id":answer.env.id,"body":answer.body,"published":true});
                 self.rows.insert(hold, row);
             }
@@ -629,6 +647,21 @@ fn receipt(host: &str, id: u64) -> String {
     format!("doc.bridge.drain-receipt.{host}.{id}")
 }
 
+async fn receipted(bus: &Bus, host: &str, id: u64) -> kit::hub::Result<bool> {
+    match bus.hub.doc_get(&receipt(host, id)).await? {
+        None => Ok(false),
+        Some(doc) if doc.value == id => Ok(true),
+        Some(_) => Err(kit::HubError::Invalid("invalid drain receipt".into())),
+    }
+}
+
+async fn keep_receipt_id(bus: &Bus, host: &str, id: u64) -> kit::hub::Result<()> {
+    match bus.hub.doc_create(&receipt(host, id), json!(id)).await {
+        Err(kit::HubError::Conflict { .. }) if receipted(bus, host, id).await? => Ok(()),
+        result => result.map(drop),
+    }
+}
+
 impl Bridge {
     pub(super) async fn remember_holds(&mut self) -> Result<()> {
         let bus = self.bus.waiting();
@@ -654,20 +687,7 @@ impl Bridge {
                             .as_u64()
                             .is_none_or(|r| r <= self.state.revision)
                     {
-                        let key = receipt(host, id);
-                        match bus.hub.doc_create(&key, json!(id)).await {
-                            Ok(_) => {}
-                            Err(kit::HubError::Conflict { .. }) => {
-                                ensure!(
-                                    bus.hub
-                                        .doc_get(&key)
-                                        .await?
-                                        .is_some_and(|doc| doc.value == id),
-                                    "invalid drain receipt"
-                                );
-                            }
-                            Err(error) => return Err(error.into()),
-                        }
+                        keep_receipt_id(&bus, host, id).await?;
                         old.push(id);
                     }
                 }
@@ -677,10 +697,8 @@ impl Bridge {
                 }
             }
             for hold in self.state.holds.iter().filter(|h| h.restart_for(host)) {
-                if !self.drain.rows.contains_key(&hold.id)
-                    && let Some(doc) = bus.hub.doc_get(&receipt(host, hold.id)).await?
+                if !self.drain.rows.contains_key(&hold.id) && receipted(&bus, host, hold.id).await?
                 {
-                    ensure!(doc.value == hold.id, "invalid drain receipt");
                     continue;
                 }
                 self.drain.rows.entry(hold.id).or_insert_with(|| {
@@ -1239,26 +1257,27 @@ mod tests {
         let opts =
             serde_json::from_value(json!({"host":PLAYED_HOST,"roles":"roles","data_dir":"."}))
                 .unwrap();
-        (
-            Bridge {
-                drain: Drain::load(&bus, PLAYED_HOST, &boot).await.unwrap(),
-                opts,
-                bus,
-                boot,
-                shown: Default::default(),
-                waiting: Default::default(),
-                accounts: Default::default(),
-                claims: Default::default(),
-                seats: Default::default(),
-                state: Default::default(),
-                bound: Default::default(),
-                astray: Default::default(),
-                binds: Vec::new(),
-                chores: Default::default(),
-                turns: Turns::new(),
-            },
-            p,
-        )
+        (empty_bridge(bus, opts, boot).await, p)
+    }
+
+    async fn empty_bridge(bus: Bus, opts: Options, boot: Boot) -> Bridge {
+        Bridge {
+            drain: Drain::load(&bus, &opts.host, &boot).await.unwrap(),
+            opts,
+            bus,
+            boot,
+            shown: Default::default(),
+            waiting: Default::default(),
+            accounts: Default::default(),
+            claims: Default::default(),
+            seats: Default::default(),
+            state: Default::default(),
+            bound: Default::default(),
+            astray: Default::default(),
+            binds: Vec::new(),
+            chores: Default::default(),
+            turns: Turns::new(),
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1285,6 +1304,77 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_unverified_candidate_reserves_its_tree() {
+        let (mut bridge, _) = maintenance().await;
+        let name = "worker.impl.demo.1";
+        bridge.state.maintenance.push_back(name.into());
+        let tree = seat::tree(&seat::parts(name).unwrap(), &bridge.opts.host).unwrap();
+        assert!(bridge.trees().await.others(&tree, &[]) == bound::Tree::Busy);
+        bridge
+            .beat_bound(bridge.bus.hub.clock().now() + tuning::beat())
+            .await;
+        assert!(bridge.trees().await.others(&tree, &[]) == bound::Tree::Free);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_successful_reads_finish_tracking_over_several_beats() {
+        use kit::testing::player::PLAYED_HOST;
+        let (mut bridge, p) = maintenance().await;
+        let dir = tempfile::tempdir().unwrap();
+        bridge.opts.data_dir = dir.path().into();
+        let name = "worker.impl.demo.12";
+        let key = seat::document(name);
+        let seat = json!(seat::parts(name).unwrap());
+        let binding = json!({"number":1,"host":PLAYED_HOST,"account":"login","model":"model-a"});
+        let value = json!({"seat":seat,"repo":"demo","issue":12,"bindings":[binding]});
+        bridge.bus.hub.doc_create(&key, value).await.unwrap();
+        bridge.state.rules = json!({"models":{"model-a":{"family":"gpt"}},
+            "accounts":{"login":{"host":PLAYED_HOST,"runtime":"codex"}}});
+        // Observe, settle and recover each have a chance to finish.
+        // Keep the reads slow until the inbox itself has opened.
+        for _ in 0..3 {
+            let gates: Vec<_> = (0..3).map(|_| p.hub.gate(&format!("get:{key}"))).collect();
+            let until = bridge.worker_deadline(
+                p.clock.now() + tuning::beat(),
+                p.clock.now() + tuning::beat() + tuning::beat(),
+            );
+            let pass = bridge.beat_bound(until);
+            tokio::pin!(pass);
+            for gate in gates {
+                tokio::select! {
+                    ()=gate.reached()=>{p.clock.advance(chrono::Duration::seconds(10));gate.open();}
+                    ()=&mut pass=>panic!("worker did not reach slow read"),
+                }
+            }
+            pass.await;
+        }
+        assert!(bridge.bound[name].serves(PLAYED_HOST));
+        bridge.beat_bound(p.clock.now() + tuning::beat()).await;
+        assert!(bridge.astray.is_empty());
+
+        // Reporting an overdue helper is part of the same bounded sweep.
+        bridge.bound.get_mut(name).unwrap().seen["asks"] = json!([{
+            "id":"missing","kind":"debug","task":{"repo":"demo","issue":12}
+        }]);
+        let gate = p
+            .hub
+            .gate(&format!("get:{}", seat::document("worker.debug.demo.12")));
+        let until = p.clock.now() + tuning::beat();
+        {
+            let pass = bridge.beat_bound(until);
+            tokio::pin!(pass);
+            tokio::select! { ()=gate.reached()=>{}, ()=&mut pass=>panic!("missed helper check") }
+            p.clock.set(until);
+            assert!(futures::poll!(pass).is_ready());
+        }
+        assert!(bridge.bound[name].serves(PLAYED_HOST));
+        assert!(!bridge.state.told.contains("missing"));
+        gate.open();
+        bridge.beat_bound(p.clock.now() + tuning::beat()).await;
+        assert!(bridge.state.told.contains("missing"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn inventory_skips_remote_workers_before_the_live_read() {
         let (mut bridge, p) = maintenance().await;
         let key = seat::document("worker.impl.demo.1");
@@ -1295,6 +1385,16 @@ mod tests {
         let gate = p.hub.gate(&format!("get:{key}"));
         tokio::select! { ()=gate.reached()=>panic!("read a remote worker"), result=bridge.find_bound()=>assert!(result.unwrap().is_empty()) }
         assert!(bridge.bound.is_empty());
+        gate.open();
+        let invalid = seat::document("worker.impl.demo.2");
+        bridge
+            .bus
+            .hub
+            .doc_create(&invalid, json!({}))
+            .await
+            .unwrap();
+        let fallback = bridge.inventory_by_key().await.unwrap();
+        assert_eq!(fallback, ["worker.impl.demo.2"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1787,25 +1887,8 @@ mod tests {
             senders: Default::default(),
             link: None,
         };
-        let mut bridge = Bridge {
-            shown: Default::default(),
-            waiting: Default::default(),
-            accounts: Default::default(),
-            claims: Default::default(),
-            drain: Drain::load(&bus, host, &Boot::new(bus.hub.clock().now(), None))
-                .await
-                .unwrap(),
-            opts,
-            boot: Boot::new(bus.hub.clock().now(), None),
-            seats: BTreeMap::new(),
-            state: RunState::default(),
-            bound: BTreeMap::new(),
-            astray: Default::default(),
-            binds: Vec::new(),
-            chores: Default::default(),
-            turns: Turns::new(),
-            bus,
-        };
+        let boot = Boot::new(bus.hub.clock().now(), None);
+        let mut bridge = empty_bridge(bus, opts, boot).await;
         let key = "doc.bridge.seat.control.desk";
         let task = json!({"repo":"demo","issue":12});
         let ask = json!({"id":"pending","event_id":"pending","kind":"debug","task":task});
@@ -2045,25 +2128,8 @@ mod tests {
             senders: Default::default(),
             link: None,
         };
-        let mut bridge = Bridge {
-            shown: Default::default(),
-            waiting: Default::default(),
-            accounts: Default::default(),
-            claims: Default::default(),
-            drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
-                .await
-                .unwrap(),
-            opts,
-            bus,
-            boot: Boot::new(hub.clock().now(), None),
-            seats: BTreeMap::new(),
-            state: RunState::default(),
-            bound: BTreeMap::new(),
-            astray: Default::default(),
-            binds: Vec::new(),
-            chores: Default::default(),
-            turns: Turns::new(),
-        };
+        let boot = Boot::new(bus.hub.clock().now(), None);
+        let mut bridge = empty_bridge(bus, opts, boot).await;
         let key = "doc.bridge.seat.control.desk";
         let id = "20261218-170500-9c2e41";
         let mut ask =

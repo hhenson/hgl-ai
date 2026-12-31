@@ -208,9 +208,9 @@ struct History {
 }
 
 impl History {
-    fn add(&mut self, event: Message, wanted: Option<&Seat>) {
+    fn add(&mut self, event: Message) {
         if event.env.kind == "evt.bridge.note" {
-            self.note(&event, wanted);
+            self.note(&event);
             return;
         }
         let body = event.body;
@@ -227,7 +227,7 @@ impl History {
         }
     }
 
-    fn note(&mut self, event: &Message, wanted: Option<&Seat>) {
+    fn note(&mut self, event: &Message) {
         let body = &event.body;
         let Some(id) = body["note"].as_str() else {
             return;
@@ -241,10 +241,6 @@ impl History {
                 return;
             }
         };
-        if wanted.is_some_and(|s| seat_of(seat).as_ref() != Some(s)) {
-            self.notes.remove(id);
-            return;
-        }
         let note = Note {
             id: id.into(),
             seat: seat.clone(),
@@ -271,7 +267,8 @@ fn asks(value: &Value) -> impl Iterator<Item = &Value> {
 /// A worker with a waiting note also needs the seats that can hold
 /// its tree. A control seat can wait on any task. Only keep a desk
 /// with a matching ask or one serving a topic on this task.
-async fn blockers(hub: &dyn Hub, worker: &Seat, docs: &mut Vec<Doc>) -> Result<()> {
+async fn blockers(bus: &Bus, worker: &Seat, docs: &mut Vec<Doc>) -> Result<()> {
+    let hub = &*bus.hub;
     let task = seat::task(worker);
     let keys = hub.doc_keys(seat::SEATS).await?;
     let mut desks = BTreeSet::new();
@@ -304,7 +301,8 @@ async fn blockers(hub: &dyn Hub, worker: &Seat, docs: &mut Vec<Doc>) -> Result<(
         let name = seat::name_of(&doc.name);
         if seat::is_bound(name)
             || desks.contains(name)
-            || asks(&doc.value).any(|ask| dispatch::ask_task(&doc.value, ask) == task)
+            || asks(replies::scoped(bus, &doc.value).await?.as_ref())
+                .any(|ask| dispatch::ask_task(&doc.value, ask) == task)
         {
             docs.push(doc);
         }
@@ -313,7 +311,12 @@ async fn blockers(hub: &dyn Hub, worker: &Seat, docs: &mut Vec<Doc>) -> Result<(
 }
 
 impl View {
-    async fn read(bus: &Bus, wanted: Option<&Seat>, history: &mut History) -> Result<Self> {
+    async fn read(
+        bus: &Bus,
+        wanted: Option<&Seat>,
+        history: &mut History,
+        open: &[Open],
+    ) -> Result<Self> {
         let hub = &*bus.hub;
         let mut seats = BTreeMap::new();
         let mut places = Vec::new();
@@ -321,8 +324,8 @@ impl View {
             let key = seat::key(seat)?;
             let mut docs = Vec::new();
             docs.extend(hub.doc_get(&seat::document(&key)).await?);
-            if matches!(seat, Seat::Worker { .. }) && !history.notes.is_empty() {
-                blockers(hub, seat, &mut docs).await?;
+            if matches!(seat, Seat::Worker { .. }) && open.iter().any(|o| &o.seat == seat) {
+                blockers(bus, seat, &mut docs).await?;
             }
             let desk = match seat {
                 Seat::Control { name } => Some(name),
@@ -367,11 +370,8 @@ impl View {
 
     /// Find what the notes `open` answer, each only at a seat that takes it from where it
     /// waits, with the proof that its admission there needs.
-    async fn answer(&mut self, bus: &Bus, open: &[Open], wanted: Option<&Seat>) -> Result<()> {
+    async fn answer(&mut self, bus: &Bus, open: &[Open]) -> Result<()> {
         for (name, (value, _)) in &mut self.seats {
-            if wanted.is_some_and(|seat| !ways::ours(name, &json!(seat))) {
-                continue;
-            }
             let scoped = replies::scoped(bus, value).await?;
             for (ask, of) in asks(value).zip(asks(&scoped)) {
                 let Some(id) = ask["id"].as_str() else {
@@ -1143,7 +1143,7 @@ impl Open {
             unread,
             begun: read.is_some_and(|doc| topics::close_begun(&doc.value)),
             delivers: read.is_some_and(|doc| ways::delivers(&doc.value)),
-            msg: bus.hub.fetch(&note.id).await?,
+            msg: None,
             note,
         }))
     }
@@ -1313,22 +1313,45 @@ pub(super) async fn look(
             history.gone += last - first + 1;
         }
         for event in page.events {
-            history.add(event, wanted);
+            history.add(event);
         }
     })
     .await?;
-    let mut view = View::read(&bus, wanted, &mut history).await?;
-    let hosts = view.hosts()?;
+    // A move is durable before its event. Resolve destinations first,
+    // then fetch messages only for the selection and its dependencies.
     let mut open = Vec::new();
-    for note in history.notes.into_values() {
-        if let Some(note) = Open::read(&bus, note).await?
-            && wanted.is_none_or(|seat| seat == &note.seat)
-        {
-            open.push(note);
+    let notes = std::mem::take(&mut history.notes);
+    let mut reads = futures::stream::iter(notes.into_values())
+        .map(|note| Open::read(&bus, note))
+        .buffered(AHEAD);
+    while let Some(result) = reads.next().await {
+        open.extend(result?);
+    }
+    let mut view = View::read(&bus, wanted, &mut history, &open).await?;
+    let hosts = view.hosts()?;
+    open.retain(|o| {
+        wanted.is_none_or(|seat| seat == &o.seat)
+            || view
+                .seats
+                .keys()
+                .any(|name| ways::ours(name, &json!(o.seat)))
+    });
+    for note in &mut open {
+        note.msg = hub.fetch(&note.note.id).await?;
+        if matches!(wanted, Some(Seat::Control { .. })) && wanted == Some(&note.seat) {
+            let by = note.by(&view.rules)?;
+            if !view.seats.contains_key(&by)
+                && let Some(doc) = hub.doc_get(&seat::document(&by)).await?
+            {
+                view.seats.insert(by, (doc.value, doc.created));
+            }
         }
     }
-    view.answer(&bus, &open, wanted).await?;
-    let rows = open.into_iter().map(|open| note_row(&view, open));
+    view.answer(&bus, &open).await?;
+    let rows = open
+        .into_iter()
+        .filter(|o| wanted.is_none_or(|seat| seat == &o.seat))
+        .map(|open| note_row(&view, open));
     let notes = rows.collect::<Result<Vec<_>>>()?;
     let (hosts, notes) = filter_results(&view, filter, hosts, notes);
     let text = text(&view, &hosts, &notes, history.gone, filter);
@@ -2115,6 +2138,8 @@ mod tests {
         assert_eq!(note(&done, "tree")["waits"], "tree");
         assert_eq!(note(&done, "reply")["waits"], "held");
         let deliver = "`hgl-ai bridge override deliver reply --at none --reason REASON`";
+        let selected = rig.look_args(&["--seat", "worker.impl.demo.21"]).await;
+        assert_eq!(note(&selected, "tree"), note(&done, "tree"));
         for id in ["tree", "reply"] {
             let text = text_of(&done, id);
             assert!(text.contains("`hgl-ai hold clear 11`"), "{text}");
@@ -2146,6 +2171,8 @@ mod tests {
         assert!(!text_of(&done, "reply").contains("end wait"));
         assert_eq!(note(&done, "said")["waits"], "wait");
         assert_eq!(note(&done, "said")["ask"], "a-10");
+        let selected = rig.look_args(&["--seat", "desk"]).await;
+        assert_eq!(note(&selected, "said"), note(&done, "said"));
     }
 
     /// The `assign` gives up the build that was stopped, but not before the reply to the
@@ -2481,6 +2508,59 @@ mod tests {
             .iter()
             .map(|n| n["note"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_move_before_its_event_is_visible_at_the_new_seat_only() {
+        let mut rig = Rig::new().await;
+        rig.taken("moving", &worker("impl", 12)).await;
+        rig.doc(
+            "doc.bridge.note.moving",
+            json!({"note":"moving","seat":worker("review",12)}),
+        )
+        .await;
+        let old = rig.look_args(&["--seat", "worker.impl.demo.12"]).await;
+        assert!(note_ids(&old).is_empty());
+        let new = rig.look_args(&["--seat", "worker.review.demo.12"]).await;
+        assert_eq!(note_ids(&new), ["moving"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_siblings_proven_reply_releases_the_selected_tree() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let sibling = worker("impl", 21);
+        let (row, summary, record) = Rig::build(&sibling, "a-7", BUILD);
+        rig.bound("impl", 21, "one", json!({"asks":[row]})).await;
+        rig.recorded(record).await;
+        rig.replied(&sibling, "a-7", "reply", summary).await;
+        rig.bound("review", 21, "one", json!({})).await;
+        rig.taken("tree", &worker("review", 21)).await;
+        let all = rig.look().await;
+        let selected = rig.look_args(&["--seat", "worker.review.demo.21"]).await;
+        assert_ne!(note(&all, "tree")["waits"], "tree");
+        assert_eq!(note(&selected, "tree"), note(&all, "tree"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_legacy_desk_wait_is_scoped_before_selecting_tree_blockers() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let (mut row, _, mut record) = Rig::build(&worker("impl", 21), "a-7", BUILD);
+        row.as_object_mut().unwrap().remove("task");
+        let desk = rig.desk(json!([row])).await;
+        record.as_object_mut().unwrap().remove("notify_parts");
+        record["notify"] = desk["name"].clone();
+        let env = &mut record["asked"]["request"]["env"];
+        env.as_object_mut().unwrap().remove("seat_parts");
+        env["seat"] = desk["name"].clone();
+        env["role"] = json!("designer");
+        rig.recorded(record).await;
+        rig.bound("impl", 21, "one", json!({})).await;
+        rig.taken("tree", &worker("impl", 21)).await;
+        let selected = rig.look_args(&["--seat", "worker.impl.demo.21"]).await;
+        assert_eq!(note(&selected, "tree")["waits"], "tree");
+        assert!(text_of(&selected, "tree").contains("a-7"));
     }
 
     #[tokio::test(start_paused = true)]

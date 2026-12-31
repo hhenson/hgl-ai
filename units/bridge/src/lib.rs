@@ -560,6 +560,9 @@ struct SeatRt {
 struct RunState {
     workers: Option<kit::Held>,
     maintenance: std::collections::VecDeque<String>,
+    worker_until: Option<Time>,
+    proof_after: Option<String>,
+    proof_turn: bool,
     revision: u64,
     rules: Value,
     invalid: bool,
@@ -750,6 +753,7 @@ impl Bridge {
             // may acquire it. The hub revision still fences a late write.
             let expiry = beat + chrono::Duration::seconds(60);
             link.runs(self.runs_turn());
+            self.state.worker_until = Some(self.worker_deadline(beat, expiry));
             let step = async {
                 tokio::select! {
                     biased;
@@ -763,7 +767,16 @@ impl Bridge {
                         self.refresh_logins();
                         self.beat_seats(&bus).await?;
                         let until = self.worker_deadline(beat, expiry);
-                        self.beat_bound(until).await;
+                        self.state.worker_until = Some(until);
+                        // If maintenance used the whole allowance and proofs
+                        // still wait, give them the next beat. Never defer
+                        // maintenance for two consecutive beats.
+                        if self.state.proof_after.is_some() && !self.state.proof_turn {
+                            self.state.proof_turn = true;
+                        } else {
+                            self.state.proof_turn = false;
+                            self.beat_bound(until).await;
+                        }
                         follows.beat();
                         self.tell_unreported().await;
                         self.retry_binds().await;

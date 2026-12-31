@@ -898,18 +898,19 @@ async fn a_rebuilt_drain_record_has_the_answers_that_were_published() {
             .iter()
             .find(|w| w.name == key && w.revision > damaged)
             .expect("the damaged outbox was rebuilt");
-        assert_eq!(rebuilt.value["7"]["id"], "drain-seven");
-        assert_eq!(rebuilt.value["7"]["published"], true);
         assert!(rebuilt.value.get("9").is_none());
         let record = bridge.doc_get(&key).await.unwrap().unwrap();
         let receipt = format!("doc.bridge.drain-receipt.{PLAYED_HOST}.7");
         if of_this_boot {
+            assert_eq!(rebuilt.value["7"]["id"], "drain-seven");
+            assert_eq!(rebuilt.value["7"]["published"], true);
             assert_eq!(record.value, rebuilt.value);
             assert!(bridge.doc_get(&receipt).await.unwrap().is_none());
         } else {
             let mark = bridge.doc_get(&receipt).await.unwrap().unwrap();
             assert_eq!(mark.value, 7);
-            assert!(rebuilt.revision < mark.revision && mark.revision < record.revision);
+            assert!(damaged < mark.revision && mark.revision < rebuilt.revision);
+            assert_eq!(rebuilt.value, json!({}));
             assert_eq!(record.value, json!({}));
         }
         assert_eq!(h.events("evt.bridge.drain").len(), 1);
@@ -930,6 +931,13 @@ async fn a_gap_in_the_events_since_the_boot_counts_as_a_stopped_answer() {
     let key = format!("doc.bridge.drains.{PLAYED_HOST}");
     let bridge = h.p.connect(&h.p.identity("bridge"));
     bridge.doc_create(&key, json!("broken")).await.unwrap();
+    bridge
+        .doc_create(
+            &format!("doc.bridge.drain-receipt.{PLAYED_HOST}.8"),
+            json!(8),
+        )
+        .await
+        .unwrap();
     // The clock is set between the two starts.
     for set in [0, 1] {
         let seen = h.events("evt.bridge.seat").len();
@@ -941,7 +949,12 @@ async fn a_gap_in_the_events_since_the_boot_counts_as_a_stopped_answer() {
         let last = h.events("evt.bridge.seat").pop().unwrap();
         assert_eq!(last.body["state"], "stopped");
         running.stop().await.unwrap();
-        assert!(h.doc(&key).await["8"].is_object());
+        assert!(h.doc(&key).await.get("8").is_none());
+        assert_eq!(
+            h.doc(&format!("doc.bridge.drain-receipt.{PLAYED_HOST}.8"))
+                .await,
+            8
+        );
     }
     h.check();
 }

@@ -48,7 +48,8 @@ impl Bridge {
         let bound = self.bound.get_mut(name).unwrap();
         // A cleared topic still listed: its removal failed.
         let listed = lease && bound.seen.get("cleared_by").is_some();
-        if bound.chore != Chore::None
+        if bound.verifying()
+            || bound.chore != Chore::None
             || bound.running.is_some()
             || (!clears(&bound.seen, &host, lease)
                 && bindings::releasable(&bound.seen, &host).next().is_none()
@@ -150,14 +151,99 @@ async fn bounded_request<C>(
     }
 }
 
+/// Roles gives remote Git its own process group and passes it the
+/// claim. Keep both groups in a private session, even across exec.
+fn session(program: PathBuf) -> Command {
+    let mut command = Command::new(program);
+    // SAFETY: setsid is async-signal-safe. No allocation after fork.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
+#[cfg(target_os = "linux")]
+fn processes() -> std::io::Result<Vec<i32>> {
+    let mut ids = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        if let Some(pid) = entry?
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+        {
+            ids.push(pid);
+        }
+    }
+    Ok(ids)
+}
+
+#[cfg(target_os = "macos")]
+fn processes() -> std::io::Result<Vec<i32>> {
+    // SAFETY: a null buffer asks only for the number of processes.
+    let mut count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    loop {
+        if count <= 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut ids = vec![0i32; count as usize + 1];
+        let bytes =
+            i32::try_from(std::mem::size_of_val(ids.as_slice())).map_err(std::io::Error::other)?;
+        // SAFETY: ids is writable for bytes bytes. Retry a full listing.
+        count = unsafe { libc::proc_listallpids(ids.as_mut_ptr().cast(), bytes) };
+        if count > 0 && (count as usize) < ids.len() {
+            ids.truncate(count as usize);
+            return Ok(ids);
+        }
+    }
+}
+
+/// Until wait collects the leader its ID cannot be reused. Rescan to
+/// catch a helper forked during the previous scan. Never signal a group
+/// merely because a past listing associated it with this command.
+fn kill_session(leader: i32) -> std::io::Result<()> {
+    loop {
+        let mut found = false;
+        for pid in processes()? {
+            // SAFETY: these lookups take only a process ID.
+            if pid <= 0 || unsafe { libc::getsid(pid) } != leader || !kit::adaptor::proc::alive(pid)
+            {
+                continue;
+            }
+            // SAFETY: only a positive group in the private session is targeted.
+            unsafe {
+                let group = libc::getpgid(pid);
+                if group > 1 && libc::getsid(pid) == leader && libc::getpgid(pid) == group {
+                    found = true;
+                    if libc::killpg(group, libc::SIGKILL) != 0 {
+                        let error = std::io::Error::last_os_error();
+                        if error.raw_os_error() != Some(libc::ESRCH) {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+        }
+        if !found {
+            return Ok(());
+        }
+        std::thread::yield_now();
+    }
+}
+
 async fn terminate(child: &mut tokio::process::Child) -> Result<()> {
     if let Some(id) = child.id() {
         // SAFETY: the child leads its own group and has not been reaped.
-        // A descendant can still be writing the tree or holding stdout.
         if unsafe { libc::killpg(id as i32, libc::SIGKILL) } != 0 {
             child.start_kill()?;
         }
+        let cleanup = tokio::task::spawn_blocking(move || kill_session(id as i32)).await;
         child.wait().await?;
+        cleanup??;
     }
     Ok(())
 }
@@ -175,8 +261,7 @@ pub(super) async fn request_json(
     serde_json::to_writer(file.as_file(), request).context(NotStarted)?;
     let clock = bus.hub.clock();
     let until = clock.now() + limit;
-    let mut child = Command::new(program)
-        .process_group(0)
+    let mut child = session(program)
         .args(args)
         .arg("--request")
         .arg(file.path())

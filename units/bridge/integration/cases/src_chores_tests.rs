@@ -5,9 +5,8 @@ async fn a_request_deadline_kills_and_reaps_the_group_leader() {
     use kit::Clock;
     use std::os::unix::process::ExitStatusExt;
 
-    let mut child = Command::new("sh")
+    let mut child = session("sh".into())
         .args(["-c", "kill -STOP $$"])
-        .process_group(0)
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -35,4 +34,54 @@ async fn a_request_deadline_kills_and_reaps_the_group_leader() {
         child.try_wait().unwrap().unwrap().signal(),
         Some(libc::SIGKILL)
     );
+}
+
+/// Model roles starting Git in a second group. The descendant itself
+/// holds the claim and signals readiness only once the lock is held.
+#[tokio::test]
+async fn a_follow_deadline_releases_the_nested_groups_claim() {
+    use std::os::unix::process::CommandExt;
+    const MODE: &str = "BRIDGE_TEST_FOLLOW_GROUP";
+    let exe = std::env::current_exe().unwrap();
+    let case = "a_follow_deadline_releases_the_nested_groups_claim";
+    match std::env::var(MODE).as_deref() {
+        Ok("leader") => {
+            let status = std::process::Command::new(exe)
+                .arg(case)
+                .env(MODE, "nested")
+                .process_group(0)
+                .status()
+                .unwrap();
+            panic!("nested group ended early {status}");
+        }
+        Ok("nested") => {
+            let _claim = FileLock::try_exclusive(std::path::Path::new("claim"))
+                .unwrap()
+                .unwrap();
+            let _ready = std::os::unix::net::UnixStream::connect("ready").unwrap();
+            // SAFETY: stop only this test subprocess until cleanup kills it.
+            unsafe {
+                libc::raise(libc::SIGSTOP);
+            }
+        }
+        _ => {
+            let dir = tempfile::tempdir().unwrap();
+            let ready = tokio::net::UnixListener::bind(dir.path().join("ready")).unwrap();
+            let mut child = session(exe)
+                .arg(case)
+                .env(MODE, "leader")
+                .current_dir(dir.path())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            tokio::select! {
+                connected=ready.accept()=>drop(connected.unwrap()),
+                status=child.wait()=>panic!("leader ended early {status:?}"),
+            }
+            let claim = dir.path().join("claim");
+            assert!(!FileLock::is_free(&claim).unwrap());
+            terminate(&mut child).await.unwrap();
+            assert!(FileLock::is_free(&claim).unwrap());
+        }
+    }
 }

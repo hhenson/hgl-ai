@@ -1050,6 +1050,12 @@ pub(super) async fn recover(bus: &Bus, doc: &Document, rules: &Value) -> Result<
     let value = {
         let mut doc = doc.lock().await;
         seat::read(bus, &mut doc).await?;
+        if doc.value["seat"]["kind"] == "worker" {
+            ensure!(
+                bindings::host(&doc.value) == Some(bus.host()?),
+                "seat not held"
+            );
+        }
         publish_ends(bus, &mut doc).await?;
         sweep_handoff(bus, &mut doc).await?;
         doc.value.clone()

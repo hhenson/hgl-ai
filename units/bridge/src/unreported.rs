@@ -65,19 +65,25 @@ async fn tell<'a>(
         if here {
             continue;
         }
-        if asked_at(bus, ask, id).await?.is_some_and(|at| !overdue(at)) {
-            continue;
-        }
         let to: Seat = serde_json::from_value(value["seat"].clone())?;
         let digest = Sha256::digest(format!("{}\0{id}", seat::key(&to)?));
         let note = format!("no-report-{digest:x}");
-        if bus.hub.fetch(&note).await?.is_none() {
-            let task = dispatch::ask_task(value, ask);
+        // Independent reads for a possibly overdue ask share one round trip.
+        let task = dispatch::ask_task(value, ask);
+        let (asked, sent, assigned) = tokio::join!(
+            asked_at(bus, ask, id),
+            bus.hub.fetch(&note),
+            bound(bus, role, &task)
+        );
+        if asked?.is_some_and(|at| !overdue(at)) {
+            continue;
+        }
+        if sent?.is_none() {
             let mut text = format!(
                 "No report came from a {title} within {limit_s} s of the ask, so the wait for \
                  it is over."
             );
-            if !bound(bus, role, &task).await? {
+            if !assigned? {
                 text.push_str(&format!(" No {title} is bound to this task."));
             }
             text.push_str(" Go on without the report.");
@@ -130,6 +136,25 @@ fn open(value: &Value) -> bool {
 }
 
 impl Bridge {
+    /// Worker reports share the maintenance deadline and cursor.
+    pub(super) async fn tell_worker(&mut self, name: &str) {
+        let worker = self.bound.get_mut(name).unwrap();
+        let now = self.bus.hub.clock().now();
+        if let Some(pending) = worker.asks_here(&self.opts.host, now)
+            && open(&worker.seen)
+            && let Err(error) = tell(
+                &self.bus,
+                &worker.seen,
+                pending,
+                self.state.tuning.helper_report_s,
+                &mut self.state.told,
+            )
+            .await
+        {
+            tracing::warn!("{name} is told later that no report came: {error:#}");
+        }
+    }
+
     /// At each beat, by the figure in force now: every seat that this bridge
     /// serves, and its topics. A seat whose notes given before a restart are
     /// still to come may have its report among them, and waits. So does one that is
@@ -138,14 +163,6 @@ impl Bridge {
         let (bus, limit) = (&self.bus, self.state.tuning.helper_report_s);
         let now = bus.hub.clock().now();
         let (told, unread) = (&mut self.state.told, &self.state.unread);
-        for (name, worker) in &mut self.bound {
-            if let Some(pending) = worker.asks_here(&self.opts.host, now)
-                && open(&worker.seen)
-                && let Err(error) = tell(bus, &worker.seen, pending, limit, told).await
-            {
-                tracing::warn!("{name} is told later that no report came: {error:#}");
-            }
-        }
         for (name, seat) in &mut self.seats {
             if seat.retiring || seat.held.is_some() || !seat.owed.current(now) {
                 continue;
