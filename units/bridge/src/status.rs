@@ -122,6 +122,7 @@ async fn by_host(hub: &dyn Hub, prefix: &str) -> Result<BTreeMap<String, Value>>
 
 /// What the hub says of the bridges and their seats.
 struct View {
+    unknown_revisions: BTreeSet<String>,
     now: Time,
     rules: Value,
     alive: BTreeMap<String, Value>,
@@ -363,6 +364,11 @@ impl View {
             up: std::mem::take(&mut history.up),
             seats,
             places,
+            unknown_revisions: open
+                .iter()
+                .filter(|o| o.unread && o.revision.is_none())
+                .map(|o| o.note.id.clone())
+                .collect(),
             stated: std::mem::take(&mut history.stated),
             answers: BTreeMap::new(),
         })
@@ -1425,11 +1431,14 @@ fn text(view: &View, hosts: &[Value], notes: &[Value], gone: u64, filter: &Filte
         }
     }
     for note in notes {
-        let at = note["revision"].as_u64();
+        let id = note["note"].as_str().unwrap_or_default();
+        let at = match note["revision"].as_u64() {
+            Some(at) => format!(" --at {at}"),
+            None if view.unknown_revisions.contains(id) => String::new(),
+            None => " --at none".into(),
+        };
         lines.push(format!(
-            "note {} --at {} for {}, {}: {}",
-            note["note"].as_str().unwrap_or_default(),
-            at.map_or("none".into(), |at| at.to_string()),
+            "note {id}{at} for {}, {}: {}",
             name_of(&note["seat"]),
             note["waits"].as_str().unwrap_or_default(),
             note["text"].as_str().unwrap_or_default()
@@ -2559,8 +2568,19 @@ mod tests {
             ..bus
         };
         let mut history = History::default();
-        let view = View::read(&bus, None, &mut history, &[]).await.unwrap();
+        let view = View::read(&bus, None, &mut history, std::slice::from_ref(&open))
+            .await
+            .unwrap();
         let row = note_row(&view, open).unwrap();
+        let rendered = text(
+            &view,
+            &[],
+            std::slice::from_ref(&row),
+            0,
+            &Filter::default(),
+        );
+        assert!(rendered.contains("note bad for "));
+        assert!(!rendered.contains("--at"));
         let text = row["text"].as_str().unwrap();
         assert!(text.contains("revision is unknown"));
         assert!(!text.contains("override"));

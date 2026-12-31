@@ -10,6 +10,17 @@ use tokio::sync::watch;
 // The kit cannot see for how long this bridge takes its own seat as held.
 const _: () = assert!(LEAST_LEASE_S as i64 >= activity::GAP.num_seconds());
 
+/// The default of `[bridge]` `seat_alive_s`. That key is the bridge's own, as nothing else
+/// reads it, and stands beside the kit's figures.
+const SEAT_ALIVE_S: u32 = 600;
+
+impl RunState {
+    pub(super) fn seat_alive(&self) -> chrono::Duration {
+        let set = self.seat_alive_s.map_or(SEAT_ALIVE_S, |s| s.get());
+        chrono::Duration::seconds(set.into())
+    }
+}
+
 pub(super) fn beat() -> chrono::Duration {
     chrono::Duration::seconds(BEAT_S.into())
 }
@@ -120,6 +131,12 @@ impl Bridge {
                     }
                     self.state.tuning = opts.tuning;
                     self.opts.tuning = opts.tuning;
+                    if opts.seat_alive_s != self.state.seat_alive_s {
+                        self.state.seat_alive_s = opts.seat_alive_s;
+                        self.opts.seat_alive_s = opts.seat_alive_s;
+                        let every = self.state.seat_alive().num_seconds();
+                        tracing::info!("seat_alive_s in force is now {every}");
+                    }
                     self.accounts.set_base_logins(opts.logins);
                 }
                 Err(error) => {
@@ -344,6 +361,11 @@ pub(crate) mod tests {
             assert!(said.contains(key), "{bad}: {said}");
         }
         assert!(read("tuning=3\n").is_err());
+        assert!(read("seat_alive_s=60\n").is_ok());
+        for bad in ["seat_alive_s=0\n", "seat_alive_s='x'\n"] {
+            let said = read(bad).unwrap_err().to_string();
+            assert!(said.contains("seat_alive_s"), "{bad}: {said}");
+        }
         // A fault elsewhere in `[bridge]` keeps its key and where that is.
         for (bad, why) in [
             ("quite=3", "unknown key `quite`"),

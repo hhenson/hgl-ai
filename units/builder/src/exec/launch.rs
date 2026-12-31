@@ -291,6 +291,8 @@ pub struct Launch {
     released: bool,
     roots: Vec<PathBuf>,
     readable: Vec<PathBuf>,
+    #[cfg(target_os = "linux")]
+    offline: bool,
     profile: Profile,
     // Where Git's configuration is read from, if not the command's directory.
     config_dir: Option<PathBuf>,
@@ -455,7 +457,11 @@ impl Launcher {
                 let cgroups = r.cgroups.clone()?;
                 Some((cgroups, r.records.dir().to_owned()))
             }),
+            #[cfg(target_os = "linux")]
+            offline: what == "resource",
             profile: match what {
+                #[cfg(not(target_os = "linux"))]
+                "resource" => Profile::Source,
                 "fetch" | "toolchain" => Profile::Fetch,
                 "source" => Profile::Source,
                 _ => Profile::Build,
@@ -1230,6 +1236,10 @@ impl Launch {
         let mut gated = gate(&self.tag(&command));
         gated.stdin(Stdio::piped()).stdout(stdout);
         own_session(&mut gated);
+        #[cfg(target_os = "linux")]
+        if self.offline {
+            super::resource::offline::restrict(&mut gated);
+        }
         #[cfg(target_os = "linux")]
         if let Some(mounts) = &self.mounts
             && let Err(e) = mounts.install(&mut gated)

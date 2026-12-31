@@ -331,6 +331,7 @@ pub(super) async fn start(
         retiring_docs: hub.doc_keys(dispatch::CONTROL).await?,
         stopped: drain.stopped,
         tuning: opts.tuning,
+        seat_alive_s: opts.seat_alive_s,
         ..Default::default()
     };
     let programs = program::Programs::of(&opts);
@@ -1294,6 +1295,80 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_long_renewal_polls_the_admission_before_another_pass() {
+        let (bridge, p) = maintenance().await;
+        let bus = &bridge.bus;
+        let doc = bus.bound.open("desk");
+        let key = seat::document("desk");
+        let value = json!({"seat":{"kind":"control","name":"desk"}});
+        bus.hub.doc_create(&key, value).await.unwrap();
+        seat::read(bus, &mut *doc.lock().await).await.unwrap();
+        let admission = bound::Admission::with_control(doc.clone());
+        let controls = [("desk".into(), doc)];
+        let now = p.clock.now();
+        let leases = bound::Leases::new(now, bound::Leases::cutoff(now));
+        let first = p.hub.gate(&format!("put:{key}"));
+        let second = p.hub.gate(&format!("put:{key}"));
+        let pass = admission.during(bus, &leases, &controls, admission.hold(bus));
+        tokio::pin!(pass);
+        tokio::select! { ()=first.reached()=>{}, _=&mut pass=>panic!("missed renewal") }
+        p.clock.advance(tuning::beat());
+        first.open();
+        tokio::select! {
+            ()=second.reached()=>panic!("renewal starved the admission"),
+            result=&mut pass=>assert!(result.unwrap().is_some()),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_control_renewal_isolates_only_an_unreadable_replacement() {
+        for malformed in [true, false] {
+            let (mut bridge, p) = maintenance().await;
+            let dir = tempfile::tempdir().unwrap();
+            bridge.opts.data_dir = dir.path().into();
+            let cfg = SeatConfig {
+                name: "desk".into(),
+                role: "designer".into(),
+                text: String::new(),
+                binding: json!({"host":bridge.opts.host,"account":"login","runtime":"codex","family":"gpt","model":"model-a"}),
+            };
+            let seat = SeatRt::take_seat(&bridge.opts, &bridge.bus, cfg)
+                .await
+                .unwrap()
+                .unwrap();
+            let key = seat::document("desk");
+            let live = bridge.bus.hub.doc_get(&key).await.unwrap().unwrap();
+            let mut replacement = live.value;
+            if malformed {
+                replacement = json!({});
+            } else {
+                replacement["serving"] = json!("other");
+            }
+            bridge
+                .bus
+                .hub
+                .doc_update(&key, replacement, live.revision)
+                .await
+                .unwrap();
+            let controls = [("desk".into(), seat.doc.clone())];
+            bridge.seats.insert("desk".into(), seat);
+            let now = p.clock.now();
+            let leases = bound::Leases::new(now, bound::Leases::cutoff(now));
+            let failure = bound::Admission::default()
+                .during(
+                    &bridge.bus,
+                    &leases,
+                    &controls,
+                    std::future::pending::<()>(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(bridge.renewal_failed(failure).await.is_ok(), malformed);
+            assert_eq!(bridge.seats["desk"].held.is_some(), malformed);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_unfinished_worker_yields_and_the_next_gets_a_beat() {
         let (mut bridge, p) = maintenance().await;
         let first = "worker.impl.demo.1";
@@ -1582,6 +1657,7 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            seat_alive_s: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let hub = p.connect(&p.identity("bridge"));
@@ -1681,6 +1757,7 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            seat_alive_s: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
@@ -1899,6 +1976,7 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            seat_alive_s: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
@@ -2136,6 +2214,7 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            seat_alive_s: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let hub = p.connect(&p.identity("bridge"));

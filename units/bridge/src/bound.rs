@@ -440,7 +440,7 @@ impl Admission {
         leases: &Leases,
         controls: &[(String, Document)],
         work: impl Future<Output = T>,
-    ) -> Result<T> {
+    ) -> std::result::Result<T, (String, anyhow::Error)> {
         let clock = bus.hub.clock();
         tokio::pin!(work);
         loop {
@@ -462,16 +462,23 @@ impl Admission {
                     .unwrap()
                     .get(name)
                     .and_then(Weak::upgrade);
-                if let Some(held) = held {
-                    let mut record = held.lock().await;
-                    record.renew(&waiting).await?;
+                let renewed = if let Some(held) = held {
+                    held.lock().await.renew(&waiting).await
                 } else {
-                    doc.lock().await.renew(&waiting).await?;
-                }
+                    doc.lock().await.renew(&waiting).await
+                };
+                renewed.map_err(|error| (name.clone(), error))?;
             }
             let beat = start + tuning::beat();
             leases.schedule(beat);
             *leases.expiry.lock().unwrap() = Leases::cutoff(beat);
+            // An overdue beat must not win every select against ready work.
+            if clock.now() >= beat {
+                tokio::task::yield_now().await;
+                if let std::task::Poll::Ready(result) = futures::poll!(&mut work) {
+                    return Ok(result);
+                }
+            }
         }
     }
 }
@@ -518,15 +525,21 @@ impl Admission {
             .map(|d| (d, false))
             .chain(self.topics.iter().map(|d| (d, true)))
         {
-            let mut record = doc.clone().lock_owned().await;
+            // Never queue ahead of renewal or suspend with an unregistered
+            // control guard. Renewal reconciles any interrupted save before
+            // the next admission. Topics have no control lease.
+            let mut record = if all {
+                doc.clone().lock_owned().await
+            } else {
+                let guard = doc.clone().try_lock_owned().ok()?;
+                if guard.writing.is_some() {
+                    return None;
+                }
+                guard
+            };
             // An idle topic follows its desk at its next note only: until
             // then another host holds it, and its waits count as they are.
-            let read = if all {
-                seat::read(bus, &mut record).await
-            } else {
-                record.reconcile(bus).await
-            };
-            if let Err(error) = read {
+            if all && let Err(error) = seat::read(bus, &mut record).await {
                 tracing::warn!("{} is not read for an admission: {error:#}", record.name);
                 return None;
             }
@@ -2600,6 +2613,17 @@ impl Bridge {
         }
     }
 
+    pub(super) async fn renewal_failed(
+        &mut self,
+        (name, error): (String, anyhow::Error),
+    ) -> Result<()> {
+        self.seats
+            .get_mut(&name)
+            .context("missing control seat")?
+            .failed(&self.bus.waiting(), error)
+            .await
+    }
+
     pub(super) async fn reconcile_bound(
         &mut self,
         start: bool,
@@ -2646,7 +2670,14 @@ impl Bridge {
                 bound.advertise(bus, state).await
             };
             let done = match leases {
-                Some(leases) => admission.during(bus, leases, &controls, step).await?,
+                Some(leases) => match admission.during(bus, leases, &controls, step).await {
+                    Ok(done) => done,
+                    Err(failure) => {
+                        // The tree snapshot is no longer safe for admissions.
+                        bound.set_aside(&failure.1).await;
+                        return self.renewal_failed(failure).await;
+                    }
+                },
                 None => step.await,
             };
             if let Err(error) = done {
@@ -2827,6 +2858,25 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn admission_defers_to_a_control_writer_or_its_unsettled_save() {
+        let bus = Bus::test_bus();
+        let doc = bus.bound.open("desk");
+        let admission = Admission::with_control(doc.clone());
+        let mut writer = doc.lock().await;
+        assert!(matches!(
+            futures::poll!(Box::pin(admission.hold(&bus))),
+            std::task::Poll::Ready(None)
+        ));
+        writer.writing = Some(PendingWrite {
+            value: Value::Null,
+            fence_pending: false,
+        });
+        drop(writer);
+        assert!(admission.hold(&bus).await.is_none());
+        assert!(doc.try_lock().unwrap().writing.is_some());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn an_expired_sweep_cannot_reuse_an_old_proof() {

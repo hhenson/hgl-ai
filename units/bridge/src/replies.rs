@@ -57,39 +57,49 @@ impl Reads {
     }
 
     pub(super) async fn current(self, bus: &Bus) -> bool {
-        let index = &bus.bound.kin;
-        for ((of, key), names) in self.groups {
-            let followed = index.known.lock().unwrap().followed;
-            let current = if followed {
-                // A grant from an earlier pass cannot vouch for a new retry.
-                let Ok(state) = bus.hub.stream_state(&format!("{of}>")).await else {
-                    return false;
-                };
-                let known = index.known.lock().unwrap();
-                let Some(group) = known.of.get(&of) else {
-                    return false;
-                };
-                if group.created != Some(state.created) || group.through < state.last {
-                    return false;
-                }
-                group.of(&key)
-            } else {
-                let Ok(found) = index.listed(bus, &of, &key).await else {
-                    return false;
-                };
-                found
-            };
-            if current != names {
-                return false;
-            }
-        }
-        futures::stream::iter(self.docs)
+        // Reads can span beats. Check membership after the reads and
+        // compare every watched group and revision without yielding.
+        let valid = futures::stream::iter(self.docs.clone())
             .map(|(key, at)| async move {
                 matches!(bus.hub.doc_get(&key).await,Ok(doc) if doc.as_ref().map(|d|d.revision)==at)
             })
             .buffer_unordered(feed::AHEAD)
             .all(futures::future::ready)
-            .await
+            .await;
+        if !valid {
+            return false;
+        }
+        let index = &bus.bound.kin;
+        let followed = index.known.lock().unwrap().followed;
+        let mut buckets = BTreeMap::new();
+        for (of, key) in self.groups.keys() {
+            if followed {
+                if let std::collections::btree_map::Entry::Vacant(slot) = buckets.entry(of.clone())
+                {
+                    let Ok(created) = index.catch_up(bus, of).await else {
+                        return false;
+                    };
+                    slot.insert(created);
+                }
+            } else if index.listed(bus, of, key).await.is_err() {
+                return false;
+            }
+        }
+        let known = index.known.lock().unwrap();
+        self.groups.iter().all(|((of, key), names)| {
+            let Some(group) = known.of.get(of) else {
+                return !followed && names.is_empty();
+            };
+            if followed && group.created.as_ref() != buckets.get(of) {
+                return false;
+            }
+            group.of(key) == *names
+                && (!followed
+                    || names.iter().all(|name| {
+                        group.names.get(name).map(|(_, at)| Some(*at))
+                            == self.docs.get(name).copied()
+                    }))
+        })
     }
 }
 
@@ -184,7 +194,9 @@ fn needs_of(note: &str) -> Need {
 #[derive(Default)]
 struct Index {
     /// What each record is of, by its name, and the names by that.
-    names: BTreeMap<String, String>,
+    names: BTreeMap<String, (String, Revision)>,
+    /// Latest list by the request count at its start.
+    validation: watch::Sender<u64>,
     kin: BTreeMap<String, BTreeSet<String>>,
     /// When the hub made the bucket that these are of, once they are known to be all. One
     /// made again counts anew.
@@ -201,18 +213,21 @@ struct Index {
 }
 
 impl Index {
-    fn take(&mut self, name: &str, kin: Option<String>) {
-        if self.names.get(name) == kin.as_ref() {
+    fn take(&mut self, name: &str, kin: Option<String>, at: Revision) {
+        if let Some((old, revision)) = self.names.get_mut(name)
+            && Some(&*old) == kin.as_ref()
+        {
+            *revision = at;
             return;
         }
-        if let Some(old) = self.names.remove(name)
+        if let Some((old, _)) = self.names.remove(name)
             && let Some(names) = self.kin.get_mut(&old)
         {
             names.remove(name);
         }
         if let Some(kin) = kin {
             self.kin.entry(kin.clone()).or_default().insert(name.into());
-            self.names.insert(name.into(), kin);
+            self.names.insert(name.into(), (kin, at));
         }
     }
 
@@ -260,6 +275,7 @@ impl Kin {
         let index = known.of.entry(of.into()).or_default();
         index.created = Some(created);
         index.through = through;
+        index.validation.send_replace(asked);
         // One that asked since has a list of its own next.
         let awaited = std::mem::take(&mut index.awaited).into_iter();
         let (had, later): (BTreeMap<_, _>, _) = awaited.partition(|(_, n)| *n <= asked);
@@ -278,6 +294,24 @@ impl Kin {
             });
         }
         !notes.is_empty()
+    }
+
+    /// A resumed check needs its own grant. Later writes outside
+    /// the watched prefix do not invalidate the requested list.
+    async fn catch_up(&self, bus: &Bus, of: &str) -> Result<Time> {
+        let state = bus.hub.stream_state(&format!("{of}>")).await?;
+        let request = self.change(of, |index| {
+            if index.created == Some(state.created) && index.through >= state.last {
+                return None;
+            }
+            index.asks += 1;
+            Some((index.asks, index.validation.subscribe()))
+        });
+        if let Some((asked, mut grants)) = request {
+            self.looks.send_modify(|n| *n += 1);
+            drop(grants.wait_for(|given| *given >= asked).await?);
+        }
+        Ok(state.created)
     }
 
     /// The admission of `note` is decided: another one needs its own proof.
@@ -345,7 +379,7 @@ impl Kin {
             }
             if let Some(doc) = bus.hub.doc_get(&name).await? {
                 let own = kin_of(&doc.value);
-                self.change(of, |index| index.take(&name, Some(own)));
+                self.change(of, |index| index.take(&name, Some(own), doc.revision));
             }
         }
         let known = self.known.lock().unwrap();
@@ -491,7 +525,7 @@ async fn learn(
                 given.through = given.through.map(|through| through.max(given.newest));
                 let own = (!doc.is_deleted()).then(|| kin_of(&doc.value));
                 kin.change(of, |index| {
-                    index.take(&doc.name, own);
+                    index.take(&doc.name, own,doc.revision);
                     index.through = given.through.unwrap_or_default();
                 });
                 if doc.is_deleted() {
@@ -503,7 +537,7 @@ async fn learn(
             changed = looks.changed(), if given.list.is_none() => {
                 changed?;
                 // The look can have been at the other records.
-                if kin.change(of, |index| !index.awaited.is_empty()) {
+                if kin.change(of, |index| !index.awaited.is_empty() || index.validation.receiver_count()>0) {
                     given.list = Some(list_of(bus, of, created, given).await?);
                 }
             }
@@ -4093,6 +4127,53 @@ mod tests {
         });
         rig.put(RUNS, &answer).await;
         assert!(rig.proves(&ask, &of(&answer)).await.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_paused_validation_sees_a_new_fence() {
+        let rig = Rig::new();
+        let run = direct(LATER, LATER);
+        rig.put(RUNS, &run).await;
+        let (clear, reads) = tracked(sole(&rig.bus, RUNS, &run)).await;
+        assert!(clear.unwrap());
+        let gate = rig.memory.gate(&format!("get:{RUNS}{LATER}"));
+        let check = reads.current(&rig.bus);
+        tokio::pin!(check);
+        tokio::select! {
+            ()=gate.reached()=>{},
+            _=&mut check=>panic!("missed the validation read"),
+        }
+        let other = changed(&run, |r| {
+            r["id"] = json!(STRAY);
+            r["ready_rebuild"] = json!(true);
+        });
+        rig.put(RUNS, &other).await;
+        gate.open();
+        assert!(!check.await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn validation_gets_its_own_list_after_an_unwatched_write() {
+        let rig = Rig::new();
+        let run = direct(LATER, LATER);
+        rig.put(RUNS, &run).await;
+        let (clear, reads) = tracked(sole(&rig.bus, RUNS, &run)).await;
+        assert!(clear.unwrap());
+        let _index = follow(&rig.bus);
+        assert!(
+            rig.bus
+                .bound
+                .kin
+                .followed(&rig.bus, RUNS, &kin_of(&run))
+                .await
+                .is_err()
+        );
+        rig.bus.bound.kin.moved().await;
+        rig.tester
+            .doc_create("doc.tester.control.other", json!({}))
+            .await
+            .unwrap();
+        assert!(reads.current(&rig.bus).await);
     }
 
     #[tokio::test(start_paused = true)]
