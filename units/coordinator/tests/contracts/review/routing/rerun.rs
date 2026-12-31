@@ -1305,11 +1305,12 @@ async fn work_that_was_not_run_waits_while_its_repository_is_followed() {
 #[tokio::test]
 async fn due_retries_skip_unrelated_attempts() {
     use crate::review::routing::{
-        altered::counted,
+        altered::{counted, looks},
         sendbacks::tested::{build, run_doc},
     };
     let work = Work { test: true };
-    let (p, _, ctx, _a) = answered(&work, runs(&work, 1)).await;
+    let late = Reply::refused("late: received after its until");
+    let (p, _, ctx, _a) = answered(&work, late).await;
     let unrelated = work.id(2);
     build(&p, &unrelated, |b| {
         b["asked"]["request"]["env"]["id"] = json!("other")
@@ -1321,14 +1322,25 @@ async fn due_retries_skip_unrelated_attempts() {
     .await;
     play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
     let (counting, calls) = counted(&ctx);
-    after(&p, &counting, 60, true).await;
-    assert_eq!(work.asked(&p).len(), 1);
-    let calls = calls.lock().unwrap();
-    let reads = calls
-        .iter()
-        .filter(|c| c.starts_with("doc_get ") && c.ends_with(&unrelated))
-        .count();
-    assert_eq!(reads, 0);
+    let d = played(false);
+    let prefixes = ["doc.builder.build.", "doc.tester.run."];
+    // The first lookup populates both holds. The second uses those same
+    // snapshots. Each try checks freshness before and after its intent.
+    for (seconds, opened) in [(60, 1), (300, 0)] {
+        p.clock.advance(chrono::Duration::seconds(seconds));
+        let m = passing(&p);
+        let (done, refreshes) = looks(&p, prefixes, d.handle(&counting, &m)).await;
+        assert_eq!(done, Handled::Done);
+        assert_eq!(refreshes, [2, 2]);
+        let calls = std::mem::take(&mut *calls.lock().unwrap());
+        for prefix in prefixes {
+            let hold = format!("doc_hold {prefix}");
+            assert_eq!(calls.iter().filter(|c| **c == hold).count(), opened);
+            assert!(!calls.contains(&format!("doc_keys {prefix}")));
+            assert!(!calls.contains(&format!("doc_get {prefix}{unrelated}")));
+        }
+    }
+    stalled(run_health(&ctx).await, "late");
 }
 
 #[tokio::test]
@@ -1389,7 +1401,8 @@ async fn repeated_late_producer_replies_keep_the_request_and_show_the_wait() {
 #[tokio::test]
 async fn a_replacement_while_saving_the_retry_intent_stops_the_send() {
     let work = Work { test: false };
-    let (p, _, ctx, _a) = answered(&work, runs(&work, 1)).await;
+    let (p, _, ctx, _a) = answered(&work, runs(&work, 2)).await;
+    allow(&p, 1).await;
     play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
     let builder = p.connect(&p.identity("builder"));
     let id = work.id(1);
@@ -1400,10 +1413,7 @@ async fn a_replacement_while_saving_the_retry_intent_stops_the_send() {
     let replacement = async move {
         builder.doc_create(&key, doc).await.unwrap();
     };
-    let saving = |name: &str, pool: &Value| {
-        name == "doc.coordinator.pool" && pool["row"]["reruns"][0]["sent"] == true
-    };
-    let race = during(&ctx, saving, Box::pin(replacement));
+    let race = during(&ctx, saving_intent, Box::pin(replacement));
     after(&p, &race, 60, true).await;
     assert!(
         ctx.hub
@@ -1413,4 +1423,66 @@ async fn a_replacement_while_saving_the_retry_intent_stops_the_send() {
             .is_some()
     );
     assert!(work.asked(&p).is_empty());
+    // The replacement did not run either. Its one allowed try remains.
+    play(&ctx, &work.ends(&p, 1, |_| ()).await).await;
+    after(&p, &ctx, 60, false).await;
+    assert!(told(&p).is_empty());
+    let tries = work.asked(&p);
+    assert_eq!(tries.len(), 1);
+    assert_eq!(tries[0].body["id"], id);
+}
+
+fn saving_intent(name: &str, pool: &Value) -> bool {
+    name == "doc.coordinator.pool" && pool["row"]["reruns"][0]["sent"] == true
+}
+
+#[tokio::test]
+async fn a_fold_lost_while_saving_the_intent_leaves_the_retry_subject_to_limits() {
+    let work = Work { test: true };
+    let (p, _, ctx, _a) = answered(&work, runs(&work, 1)).await;
+    let event = work.ends(&p, 0, |_| ()).await;
+    play(&ctx, &event).await;
+    let state = p.connect("state");
+    let mut seat = state.doc_get(SEAT).await.unwrap().unwrap();
+    let visible = seat.value.clone();
+    seat.value["folded"]["place"] = json!(event.place.seq - 1);
+    let hide = async move {
+        state
+            .doc_update(SEAT, seat.value, seat.revision)
+            .await
+            .unwrap();
+    };
+    let race = during(&ctx, saving_intent, Box::pin(hide));
+    after(&p, &race, 60, true).await;
+    assert!(work.asked(&p).is_empty());
+    allow(&p, 0).await;
+    revise(&p, "state", SEAT, |seat| *seat = visible).await;
+    after(&p, &ctx, 300, false).await;
+    assert!(work.asked(&p).is_empty());
+    assert_eq!(told(&p).len(), 1);
+}
+
+#[tokio::test]
+async fn an_earlier_wake_does_not_hide_another_requests_late_replies() {
+    let work = Work { test: false };
+    let late = Reply::refused("late: received after its until");
+    let (p, _, ctx, _a) = answered(&work, late).await;
+    play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+    after(&p, &ctx, 60, true).await;
+    assert_eq!(run_health(&ctx).await.0, Level::Ok);
+    p.clock.advance(chrono::Duration::seconds(300));
+    play(&ctx, &work.ends(&p, 1, second).await).await;
+    stalled(run_health(&ctx).await, "late");
+    let timers = ctx
+        .hub
+        .doc_get("doc.coordinator.reruns")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        timers.value["asks"][0]["at"],
+        json!(p.clock.now() + chrono::Duration::seconds(60))
+    );
+    after(&p, &ctx, 60, true).await;
+    assert!(work.asked(&p).iter().any(|m| m.body["id"] == work.id(1)));
 }

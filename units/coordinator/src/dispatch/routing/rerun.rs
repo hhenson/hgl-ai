@@ -95,6 +95,10 @@ impl Rerun {
         if self.test { "tester" } else { "builder" }
     }
 
+    fn request_id(&self) -> String {
+        format!("again-{}", self.id)
+    }
+
     /// The same work again, for the same asker.
     fn request(&self) -> Draft {
         let (kind, v) = if self.test {
@@ -104,7 +108,7 @@ impl Rerun {
         };
         Draft::new(kind, json!({"id":self.id}))
             .v(v)
-            .id(format!("again-{}", self.id))
+            .id(self.request_id())
             .about(About {
                 repo: Some(self.worker.task.repo.clone()),
                 issue: Some(self.worker.task.issue),
@@ -287,7 +291,7 @@ impl Handling<'_> {
         trigger: u64,
     ) -> Result<()> {
         let task = j.row.task.clone();
-        let mut next: Option<Later> = None;
+        let mut pending = Vec::new();
         if j.row.work.ended {
             again::set(&RUN, hub, &task, trigger, None).await?;
             if !j.row.reruns.is_empty() {
@@ -302,10 +306,8 @@ impl Handling<'_> {
             return again::set(&RUN, hub, &task, trigger, None).await;
         }
         for i in 0..j.row.reruns.len() {
-            if let Some(later) = Box::pin(self.rerun(hub, j, rev, i, trigger)).await?
-                && next.is_none_or(|n| later.at() < n.at())
-            {
-                next = Some(later);
+            if let Some(later) = Box::pin(self.rerun(hub, j, rev, i, trigger)).await? {
+                pending.push(later);
             }
             if j.row.held {
                 return again::set(&RUN, hub, &task, trigger, None).await;
@@ -317,11 +319,9 @@ impl Handling<'_> {
         self.end_review_pause(hub, j, rev, now).await?;
         for pause in j.row.pauses(now) {
             crate::wake::not_run(hub, &task, pause.at, pause.why).await?;
-            if next.is_none_or(|n| pause.due < n.at()) {
-                next = Some(Later::NotRun(pause.due));
-            }
+            pending.push(Later::NotRun(pause.due));
         }
-        again::set(&RUN, hub, &task, trigger, next).await
+        again::set_all(&RUN, hub, &task, trigger, &pending).await
     }
 
     /// Stop a superseded retry, or leave it pending until the seat catches up.
@@ -332,11 +332,22 @@ impl Handling<'_> {
         rev: &mut Revision,
         i: usize,
         due: impl FnOnce() -> Time,
+        new_intent: bool,
     ) -> Result<ControlFlow<Option<Later>>> {
-        match j.row.reruns[i].wait(hub, &self.kept.sets).await? {
+        let wait = j.row.reruns[i].wait(hub, &self.kept.sets).await;
+        // An earlier send may still be taken. Only withdraw an intent
+        // created by this invocation, before it reached the producer.
+        if new_intent && !matches!(wait, Ok(Wait::Stands)) {
+            j.row.reruns[i].sent = false;
+            if !matches!(wait, Ok(Wait::Over)) {
+                *rev = j.save(hub, Some(*rev)).await?;
+            }
+        }
+        match wait? {
             Wait::Stands => Ok(ControlFlow::Continue(())),
             Wait::Hidden => Ok(ControlFlow::Break(Some(Later::Waiting(
                 due(),
+                j.row.reruns[i].request_id(),
                 "waiting for seat fold",
             )))),
             Wait::Over => {
@@ -370,7 +381,7 @@ impl Handling<'_> {
             return Ok(Some(Later::NotRun(at)));
         }
         let due = || clock.now() + chrono::Duration::seconds(tuning.land_retry_seconds as i64);
-        if let ControlFlow::Break(later) = self.retry_stands(hub, j, rev, i, due).await? {
+        if let ControlFlow::Break(later) = self.retry_stands(hub, j, rev, i, due, false).await? {
             return Ok(later);
         }
         // The figure can have dropped since the wait began. A request that went
@@ -391,12 +402,15 @@ impl Handling<'_> {
             return Ok(None);
         }
         // Saved first: the builder or the tester can take it after our wait.
-        if !j.row.reruns[i].sent {
+        let new_intent = !j.row.reruns[i].sent;
+        if new_intent {
             j.row.reruns[i].sent = true;
             *rev = j.save(hub, Some(*rev)).await?;
         }
         // Saving the intent can race a replacement or the end of a wait.
-        if let ControlFlow::Break(later) = self.retry_stands(hub, j, rev, i, due).await? {
+        if let ControlFlow::Break(later) =
+            self.retry_stands(hub, j, rev, i, due, new_intent).await?
+        {
             return Ok(later);
         }
         let sent = clock.now();
@@ -423,7 +437,11 @@ impl Handling<'_> {
             }
             // It answers an earlier try. The one just sent can still be taken.
             State::Refused if reply.reason.as_deref() == Some(LATE) => {
-                return Ok(Some(Later::Waiting(due(), "late producer reply")));
+                return Ok(Some(Later::Waiting(
+                    due(),
+                    j.row.reruns[i].request_id(),
+                    "late producer reply",
+                )));
             }
             State::Refused => {
                 let reason = reply.reason.unwrap_or_default();

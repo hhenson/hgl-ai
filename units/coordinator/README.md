@@ -133,8 +133,10 @@ from a complete archive listing. Reopening checkpoints completed EVT ranges of
 `history_reads` places, including skips, in the lifetime's own stream.
 
 Retries refresh held builder and tester documents by original ask and Ready
-fences by build. Repeated late replies and missing seat folds show the task,
-cause and age in `land-asks` or `run-asks`. An open step reports a masked error
+fences by build. The first lookup loads the prefix. A retry cancelled before
+sending leaves its budget intact. Each task has one wake at the earliest due
+time. Repeated late replies and missing seat folds show the task, cause and
+age per request in `land-asks` or `run-asks`. An open step reports a masked error
 bounded by `step_reason_bytes` when delivery fails after a bind.
 
 The other units' documents stay in memory too, in one held set of the kit
