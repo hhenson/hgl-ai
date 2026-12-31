@@ -3,6 +3,7 @@ use crate::pin::Want;
 use crate::{
     Env, Git, TaskFile, TreeError, Trees, ask, base, check_head,
     distil::document,
+    elsewhere,
     job::{Item, Job},
     launch::{self, Run},
     limits::{Limits, MERGE_MAIN},
@@ -23,7 +24,10 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
-use std::{cell::RefCell, fs::File, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
+use std::{
+    cell::RefCell, collections::BTreeMap, fs::File, io::Write, os::unix::fs::OpenOptionsExt,
+    path::PathBuf,
+};
 
 pub(crate) mod follow;
 pub(crate) mod probe;
@@ -414,23 +418,50 @@ impl Checkout {
             tracing::warn!("the next turn shows the task's comments again: {e}");
         }
     }
-    /// Keep the record of the pass for the author, whose session never sees this turn.
-    /// Without the build's own record its steps have no time.
-    async fn keep_pass(&self, pass: &Item, head: &str, control: &mut Control<'_>) {
-        let mut build = Value::Null;
+    /// The builder's record of the build that `item` tested, null where it cannot be read.
+    async fn build_of(&self, item: &Item, control: &mut Control<'_>) -> Value {
         if let (Some(bridge), Some(id)) =
-            (control.bridge.clone(), pass.note["body"]["build"].as_str())
+            (control.bridge.clone(), item.note["body"]["build"].as_str())
         {
             let name = format!("doc.builder.build.{id}");
             match control.step(document(&bridge, &name)).await {
-                Ok(record) => build = record,
-                Err(e) => tracing::warn!("the build's times are not kept for the author: {e}"),
+                Ok(record) => return record,
+                Err(e) => tracing::warn!("a result is shown without the build's record: {e}"),
             }
         }
-        let text = note_send::passed(pass, &build);
+        Value::Null
+    }
+    /// The line of each Ready result on the steps for another platform, by the note's place.
+    async fn elsewhere(&self, j: &Job, control: &mut Control<'_>) -> BTreeMap<u64, String> {
+        let mut lines = BTreeMap::new();
+        for item in j.items().iter().filter(|i| elsewhere::is_result(i)) {
+            if control.ended().is_some() {
+                break;
+            }
+            let build = self.build_of(item, control).await;
+            lines.extend(elsewhere::of(&self.trees, item, &build).map(|line| (item.seq, line)));
+        }
+        lines
+    }
+    /// Keep the record of the pass for the author, whose session never sees this turn.
+    /// Without the build's own record its steps have no time. Returns the line on the steps
+    /// that the run's platform left out.
+    async fn keep_pass(
+        &self,
+        pass: &Item,
+        head: &str,
+        control: &mut Control<'_>,
+    ) -> Option<String> {
+        let build = self.build_of(pass, control).await;
+        let elsewhere = elsewhere::of(&self.trees, pass, &build);
+        let mut text = note_send::passed(pass, &build);
+        if let Some(line) = &elsewhere {
+            text = format!("{text}\n{line}");
+        }
         if let Err(e) = self.journal(|rec| rec.passed = Some((head.to_owned(), text))) {
             tracing::warn!("the author is not shown the passing run: {e}");
         }
+        elsewhere
     }
     fn clear_active(&self) -> Result<()> {
         self.journal(|rec| {
@@ -1352,9 +1383,10 @@ async fn run_held(
                 Err(anyhow::anyhow!(why))
             }
         };
-        if let (Ok(()), Cause::Pass(pass)) = (&fits, &cause) {
-            ck.keep_pass(pass, &start, control).await;
-        }
+        let elsewhere = match (&fits, &cause) {
+            (Ok(()), Cause::Pass(pass)) => ck.keep_pass(pass, &start, control).await,
+            _ => None,
+        };
         match (fits, &ck.file.branch) {
             (Err(e), _) => fail(j, &mut result, &e.to_string(), None),
             // The answer starts a turn of the model, which can change the work or ask again.
@@ -1381,8 +1413,12 @@ async fn run_held(
                     (Some((why, ending)), _) => fail(j, &mut result, &why, Some(ending)),
                     (None, Err(why)) => fail(j, &mut result, &why.to_string(), None),
                     (None, Ok(remarks)) => {
-                        let ready =
+                        let mut ready =
                             note_send::stamp_ready(j, &cause, branch, &start, said, headline);
+                        if let Some(line) = &elsewhere {
+                            let text = ready["body"]["text"].as_str().unwrap_or_default();
+                            ready["body"]["text"] = json!(format!("{text}\n{line}"));
+                        }
                         result["messages"] = json!([with_merge_remarks(ready, &remarks)]);
                     }
                 }
@@ -1397,6 +1433,7 @@ async fn run_held(
     }
     // Only a read, so it waits for no leave, and an end meanwhile leaves no debt.
     let base = base::start(env, j, control).await;
+    let elsewhere = ck.elsewhere(j, control).await;
     if control.ended().is_some() {
         return Ok(ck.held_back(j, result, draft, &start, "", control));
     }
@@ -1448,6 +1485,7 @@ async fn run_held(
                 formatted: kept.formatted.as_deref(),
                 format_errors: kept.format_errors(&start),
                 passed: kept.passed(&start),
+                elsewhere: &elsewhere,
                 build: kept.build.as_ref(),
                 merge: merge.as_ref(),
                 ready: &ready,

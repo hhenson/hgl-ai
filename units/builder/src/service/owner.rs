@@ -769,8 +769,10 @@ impl Worker {
                     }
                     if look.queue {
                         let moved = worker.stop_moved(h.as_ref()).await;
+                        let superseded = worker.stop_superseded(h.as_ref()).await;
                         let adopted = worker.adopt(&h).await;
-                        look.queue = worker.looked("queue", moved.and(adopted));
+                        let queue = moved.and(superseded).and(adopted);
+                        look.queue = worker.looked("queue", queue);
                     }
                     if look.checkouts {
                         look.checkouts = worker.look_at_checkouts(h.as_ref()).await;

@@ -88,6 +88,7 @@ pub(crate) use routing::check_identity;
 mod stalls;
 pub(crate) mod standby;
 pub(crate) use stalls::note_written;
+mod superseded;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -508,7 +509,7 @@ impl Worker {
         }
         match existing {
             None => match r["status"] == "queued" {
-                true => self.start_queued(h, id).await?,
+                true => self.start_queued(h.clone(), id).await?,
                 false => publish(h.as_ref(), &r, &self.lane).await?,
             },
             Some(old) => {
@@ -518,13 +519,14 @@ impl Worker {
                 if old.value["host"] != self.lane.cfg.host {
                     // A peer has it since. It was accepted all the same.
                 } else if old.value["status"] == "queued" {
-                    self.start_queued(h, id).await?;
+                    self.start_queued(h.clone(), id).await?;
                 } else if old.value["status"] == "not-run" {
                     publish(h.as_ref(), &old.value, &self.lane).await?;
                 }
                 reply.repeated = true;
             }
         }
+        self.end_older(h.as_ref(), &r).await;
         Ok(reply)
     }
     async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
@@ -615,6 +617,7 @@ impl Worker {
                 }
                 self.check_deadline(h.as_ref(), &r)?;
                 self.stamp(h.as_ref(), &mut r).await?;
+                self.note_order(h.as_ref(), m, &mut r).await?;
                 if h.host().is_some() {
                     self.admit_request(h.as_ref(), m, &mut r).await?;
                     if !pending(&r) {

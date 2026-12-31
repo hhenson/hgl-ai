@@ -219,6 +219,9 @@ impl Worker {
             });
         }
         let mut r = self.initial(h.as_ref(), &id, old["asked"].clone());
+        if !old["asked_order"].is_null() {
+            r["asked_order"] = old["asked_order"].clone();
+        }
         if r["compile_only"]["keep"].is_object() {
             r["reservation_parent"] = old["id"].clone();
         }
@@ -255,6 +258,11 @@ impl Worker {
         let saved = h.doc_get(&key(&id)).await?;
         let known = saved.is_some_and(|s| same_build(&s.value, &r, &self.lane.cfg.host));
         if !known {
+            if way == "again"
+                && let Some(by) = self.superseded(h.as_ref(), old).await?
+            {
+                bail!(superseded::reason(&by));
+            }
             self.stamp(h.as_ref(), &mut r).await?;
         }
         if known {
