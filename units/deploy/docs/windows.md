@@ -33,7 +33,8 @@ Only where the slot in charge is unhealthy, a `roll` may follow at once.
 - A `mend` that is cut off is repeated.
 - A restart of the host at any moment starts a slot that may serve, if one of the two had a program before the `roll`.
 - On an empty pair, with no program in either slot, nothing served before the `roll`. A restart starts nothing until the new version is healthy and set to start at boot. A `mend` before the journal says `switch` leaves the pair empty: `roll` again.
-- Where the new version has to go, `mend` first writes `fail`. From then on neither a restart of the host nor another `mend` starts that version, and one that was proved stays proved.
+- Where the new version has to go, `mend` writes `fail` first, but for the one step below. If the version fails in the check that `mend` itself makes after `switch`, that check writes it. From then on neither a restart of the host nor another `mend` starts that version, and one that was proved stays proved.
+- One step can come before that word: if somebody turned off the old slot's start at boot during the switch, `mend` first turns it on again. A restart between the two still starts the new version.
 - A failure that no `mend` has written down yet is not known after a restart. If the journal says `switch`, the new version then starts and is checked once more.
 - The old slot keeps its start at boot until the switch is over. So that one word is enough to let it serve again.
 - A new version that was not proved is removed. The version before stays on the host until a `roll` has put another one in its place.

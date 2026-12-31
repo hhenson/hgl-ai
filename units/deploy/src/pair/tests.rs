@@ -99,6 +99,13 @@ impl World {
                 self.slot(*at).health = if good { Good } else { Bad };
                 return good;
             }
+            Confirm(at) => {
+                let good = self.step(&Healthy(*at));
+                if !good {
+                    self.seen.journal = Some(Failed(*at));
+                }
+                return good;
+            }
             Stop(at) => self.that(*at, Runs, step).service = Stopping,
             Ended(at) | End(at) => {
                 let found = self.slot(*at);
@@ -149,16 +156,23 @@ impl World {
 /// Where a cut can leave the host: after each step but the last, or after the one that failed.
 /// Each with and without a restart of the host.
 fn cuts(world: &World, steps: &[Step]) -> Vec<(String, World)> {
+    let mut all = states(world, steps);
+    if world.clone().run(steps) {
+        all.truncate(all.len().saturating_sub(2));
+    }
+    all
+}
+
+/// The same, and also after the last step.
+fn states(world: &World, steps: &[Step]) -> Vec<(String, World)> {
     let mut all = vec![];
     let mut now = world.clone();
-    for (n, step) in steps.iter().enumerate() {
+    for step in steps {
         let went_on = now.step(step);
-        if n + 1 < steps.len() || !went_on {
-            let mut booted = now.clone();
-            booted.reboot();
-            all.push((format!("cut after {step:?}"), now.clone()));
-            all.push((format!("restart after {step:?}"), booted));
-        }
+        let mut booted = now.clone();
+        booted.reboot();
+        all.push((format!("cut after {step:?}"), now.clone()));
+        all.push((format!("restart after {step:?}"), booted));
         if !went_on {
             break;
         }
@@ -328,43 +342,6 @@ fn a_roll_of_an_empty_pair_that_is_cut_off_takes_over_or_leaves_it_empty() {
     }
 }
 
-/// It is healthy at first, and fails once the journal has selected it.
-#[test]
-fn no_mend_starts_a_first_version_again_that_failed_in_the_switch() {
-    let mut seen = 0;
-    let world = World::new(empty(), &[]);
-    for (cut, mut found) in cuts(&world, &roll(&empty(), "v3").unwrap()) {
-        if found.seen.journal != Some(Switching(B)) {
-            continue;
-        }
-        seen += 1;
-        found.bad.push("v3");
-        found.seen.b.health = Bad;
-        let steps = mend(&found.seen).unwrap();
-        assert_eq!(steps[0], Journal(Failed(B)), "{cut}");
-        for (again, found) in cuts(&found, &steps) {
-            if again.starts_with("restart") {
-                assert_eq!(found.seen.b.service, Stopped, "{cut}, {again}");
-            }
-            let steps = mend(&found.seen).unwrap_or_default();
-            assert!(
-                !steps.iter().any(|s| matches!(s, Start(_) | Copy(_))),
-                "{again}"
-            );
-            for (third, found) in cuts(&found, &steps) {
-                if third.starts_with("restart") {
-                    assert_eq!(found.seen.b.service, Stopped, "{again}, {third}");
-                }
-                let after = found.mended();
-                assert_eq!((&after.a.release, &after.b.release), (&None, &None));
-            }
-            let after = found.mended();
-            assert_eq!((&after.a.release, &after.b.release), (&None, &None));
-        }
-    }
-    assert!(seen > 0);
-}
-
 #[test]
 fn each_cut_of_a_roll_leads_to_mend_and_mend_to_one_slot_in_charge() {
     for bad in [&[][..], &["v3"]] {
@@ -393,73 +370,87 @@ fn each_cut_of_a_roll_leads_to_mend_and_mend_to_one_slot_in_charge() {
     }
 }
 
-/// The new version is healthy at first and fails after the journal has selected it.
-#[test]
-fn a_new_slot_that_fails_in_the_switch_goes_and_the_old_one_serves_again() {
+/// Slot b fails once the journal says `switch b`, at each cut of `steps` there: before the
+/// `mend`, or in its own check. `want` is the pair after the repair. No restart starts b from
+/// the first step on, also in a second `mend` and once the repair is complete.
+fn fails_in_the_switch(start: &Seen, steps: &[Step], bad: &'static str, want: &Seen) {
+    let same = |found: &Found, want: &Found| {
+        assert_eq!(found.release, want.release);
+        assert_eq!((found.service, found.boots), (want.service, want.boots));
+        assert!(found.release.is_none() || found.mark == want.mark);
+    };
+    let check = |case: &str, found: &World| {
+        println!("{case}");
+        if case.contains("restart") {
+            assert_eq!(found.seen.a.service, want.a.service);
+            assert_eq!(found.seen.b.service, Stopped);
+        }
+        let next = mend(&found.seen).unwrap_or_default();
+        assert!(!next.iter().any(|s| matches!(s, Start(B) | Copy(_))));
+        let after = found.clone().mended();
+        assert_eq!(after.journal, want.journal);
+        same(&after.a, &want.a);
+        same(&after.b, &want.b);
+        next
+    };
     let mut seen = 0;
-    let world = World::new(rest(), &[]);
-    for (cut, mut found) in cuts(&world, &roll(&rest(), "v3").unwrap()) {
-        if !matches!(found.seen.journal, Some(Switching(_))) {
+    for (cut, mut world) in cuts(&World::new(start.clone(), &[]), steps) {
+        if world.seen.journal != Some(Switching(B)) {
             continue;
         }
         seen += 1;
-        found.bad.push("v3");
-        found.seen.b.health = Bad;
-        let steps = mend(&found.seen).unwrap();
-        assert_eq!(steps[0], Journal(Failed(B)), "{cut}");
-        for (again, found) in cuts(&found, &steps) {
-            // From the first step on a restart starts the old slot, and not the bad one.
-            if again.starts_with("restart") {
-                let services = (found.seen.a.service, found.seen.b.service);
-                assert_eq!(services, (Runs, Stopped), "{cut}, {again}");
+        world.bad.push(bad);
+        for (health, first) in [(Bad, Journal(Failed(B))), (Unknown, Confirm(B))] {
+            world.seen.b.health = health;
+            let steps = mend(&world.seen).unwrap();
+            assert_eq!(steps[0], first, "{cut}");
+            for (again, found) in states(&world, &steps) {
+                println!("{cut}, {health:?}:");
+                let next = check(&again, &found);
+                for (third, found) in states(&found, &next) {
+                    check(&third, &found);
+                }
             }
-            let next = mend(&found.seen).unwrap();
-            assert!(!next.contains(&Start(B)), "{cut}, {again}");
-            let after = found.mended();
-            assert_eq!(after.journal, Some(Active(A)), "{cut}, {again}");
-            assert_eq!(after.a.release.as_deref(), Some("v2"), "{cut}, {again}");
-            assert_eq!(after.a.service, Runs, "{cut}, {again}");
-            assert_eq!(after.b.release, None, "{cut}, {again}");
         }
     }
     assert!(seen > 0);
 }
 
-/// `back` to a version that was proved, which fails in the switch. It stays proved.
 #[test]
-fn a_failure_in_the_switch_does_not_cost_a_version_its_proof() {
-    // Also where the slot in charge did not start at boot before.
-    for boots in [true, false] {
-        let start = rest_but(|s| s.a.boots = boots);
-        let world = World::new(start.clone(), &[]);
-        let mut seen = 0;
-        for (cut, mut found) in cuts(&world, &back(&start).unwrap()) {
-            if found.seen.journal != Some(Switching(B)) {
-                continue;
-            }
-            seen += 1;
-            found.bad.push("v1");
-            found.seen.b.health = Bad;
-            let steps = mend(&found.seen).unwrap();
-            assert_eq!(steps[0], Journal(Failed(B)), "{cut}");
-            for (again, found) in cuts(&found, &steps) {
-                if again.starts_with("restart") {
-                    let services = (found.seen.a.service, found.seen.b.service);
-                    assert_eq!(services, (Runs, Stopped), "{cut}, {again}");
-                }
-                let after = found.mended();
-                assert_eq!(after.journal, Some(Active(A)), "{cut}, {again}");
-                // After a restart nobody has asked for its health yet.
-                let a = Found {
-                    health: Good,
-                    ..after.a
-                };
-                assert_eq!(a, rest().a, "{cut}, {again}");
-                assert_eq!(after.b, rest().b, "{cut}, {again}");
-            }
-        }
-        assert!(seen > 0);
+fn a_version_that_fails_in_the_switch_goes_and_no_restart_starts_it_again() {
+    let gone = rest_but(|s| s.b.release = None);
+    // The slot in charge did not start at boot before.
+    let off = rest_but(|s| s.a.boots = false);
+    for (start, steps, bad, want) in [
+        (empty(), roll(&empty(), "v3"), "v3", empty()),
+        (rest(), roll(&rest(), "v3"), "v3", gone.clone()),
+        (off.clone(), roll(&off, "v3"), "v3", gone),
+        // It was proved, and stays so.
+        (rest(), back(&rest()), "v1", rest()),
+        (off.clone(), back(&off), "v1", rest()),
+    ] {
+        fails_in_the_switch(&start, &steps.unwrap(), bad, &want);
     }
+}
+
+/// Somebody turned it off during the switch.
+#[test]
+fn mend_turns_on_the_start_of_the_old_slot_before_it_checks_the_new_one() {
+    let mut seen = rest_but(|s| (s.a.boots, s.a.service) = (false, Stopping));
+    seen.b = slot("v3", Runs, true, Unknown);
+    (seen.b.mark, seen.journal) = (Fresh, Some(Switching(B)));
+    let steps = mend(&seen).unwrap();
+    assert_eq!(steps[..2], [Boots(A, true), Confirm(B)]);
+    let mut world = World::new(seen.clone(), &["v3"]);
+    assert!(!world.run(&steps));
+    world.reboot();
+    assert_eq!(
+        (world.seen.a.service, world.seen.b.service),
+        (Runs, Stopped)
+    );
+    let mut world = World::new(seen, &[]);
+    assert!(world.run(&steps));
+    assert!(!world.seen.a.boots);
 }
 
 #[test]

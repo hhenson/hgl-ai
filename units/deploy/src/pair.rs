@@ -91,6 +91,9 @@ pub enum Step {
     Start(Slot),
     /// Wait until it is healthy. This fails once health is `Bad`.
     Healthy(Slot),
+    /// The same for a slot that the journal is switching to. Once health is `Bad`, the journal
+    /// says `Failed` for it before this fails, so that the failure outlasts a restart.
+    Confirm(Slot),
     /// Tell it to stop, and do not wait for its end.
     Stop(Slot),
     /// Wait until it has ended by itself.
@@ -216,7 +219,12 @@ pub fn mend(seen: &Seen) -> Result<Vec<Step>, Refused> {
     if !switching || found.release.is_none() || found.health == Health::Bad {
         return Ok(take_back(seen, new));
     }
-    let mut steps = up(found, new);
+    let (old, mut steps) = (new.other(), vec![]);
+    // Only after a change by hand. If the check fails, a boot has to start the old slot.
+    if !seen.at(old).boots && seen.at(old).release.is_some() {
+        steps.push(Step::Boots(old, true));
+    }
+    steps.extend(up(found, new, Step::Confirm(new)));
     steps.extend(take_over(seen, new, found.mark == Mark::Proved));
     Ok(steps)
 }
@@ -267,15 +275,13 @@ fn way_back(seen: &Seen) -> Result<(Slot, &str), Refused> {
 fn take_over(seen: &Seen, new: Slot, proved: bool) -> Vec<Step> {
     let old = new.other();
     let old_found = seen.at(old);
-    let mut old_boots = old_found.boots;
     let mut steps = vec![];
     if !seen.at(new).boots {
         steps.push(Step::Boots(new, true));
     }
     if seen.journal != Some(Selection::Switching(new)) {
-        if !old_boots && old_found.release.is_some() {
+        if !old_found.boots && old_found.release.is_some() {
             steps.push(Step::Boots(old, true));
-            old_boots = true;
         }
         steps.push(Step::Journal(Selection::Switching(new)));
     }
@@ -283,7 +289,8 @@ fn take_over(seen: &Seen, new: Slot, proved: bool) -> Vec<Step> {
         steps.push(Step::Stop(old));
     }
     steps.push(Step::Journal(Selection::Active(new)));
-    if old_boots {
+    // Here or in `mend`, it was turned on if the slot has a program.
+    if old_found.boots || old_found.release.is_some() {
         steps.push(Step::Boots(old, false));
     }
     if !proved {
@@ -321,7 +328,7 @@ fn take_back(seen: &Seen, new: Slot) -> Vec<Step> {
     // Before the start: if the old version does not start either, a roll is possible again.
     steps.push(Step::Journal(Selection::Active(old)));
     if !empty && old_found.service != Service::Runs {
-        steps.extend(up(old_found, old));
+        steps.extend(up(old_found, old, Step::Healthy(old)));
     }
     steps
 }
@@ -350,7 +357,7 @@ fn settle(seen: &Seen, slot: Slot) -> Result<Vec<Step>, Refused> {
     }
     let unproved = found.mark != Mark::Proved;
     if found.service != Service::Runs || (unproved && found.health != Health::Bad) {
-        steps.extend(up(found, slot));
+        steps.extend(up(found, slot, Step::Healthy(slot)));
         if unproved {
             steps.push(Step::Mark(slot, Mark::Proved));
         }
@@ -384,8 +391,8 @@ fn retire(seen: &Seen, slot: Slot) -> Vec<Step> {
     steps
 }
 
-/// Until the slot runs and is healthy. Windows starts no service that is still stopping.
-fn up(found: &Found, slot: Slot) -> Vec<Step> {
+/// Until the slot runs and is healthy, by `check`. Windows starts no service that is still stopping.
+fn up(found: &Found, slot: Slot, check: Step) -> Vec<Step> {
     let mut steps = vec![];
     if found.service == Service::Stopping {
         steps.push(Step::Ended(slot));
@@ -395,7 +402,7 @@ fn up(found: &Found, slot: Slot) -> Vec<Step> {
     } else if found.health == Health::Good {
         return steps;
     }
-    steps.push(Step::Healthy(slot));
+    steps.push(check);
     steps
 }
 
