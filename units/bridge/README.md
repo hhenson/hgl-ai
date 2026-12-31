@@ -242,6 +242,11 @@ drained seats do not stop it.
   `load_history_every_s`, which ends at a whole multiple of it (12:10:00). A
   start goes on from the rows of the document. The samples of a stretch that a
   stop cuts short are lost: its row is of those after the start.
+- `history` has at most `load_history_rows` rows, and fewer where the document would
+  pass 1 MiB: the oldest go.
+- `silent_after` is `load_silent_after`: the machine is silent once `at` is older than so
+  many times `every_s`. `hgl-ai bridge status` goes by it, and by that of `alive.v1`, and
+  takes 3 where a record states none.
 - A write that fails is made again with the next sample, and no sample is lost.
   Health's `load` warns with the reason, and where the host file has no
   `[tree] work_root`: then no disk is reported.
@@ -262,9 +267,9 @@ drained seats do not stop it.
   ```
 
   A name is 1 to 32 of `a-z`, `0-9` and `-`, a path is absolute or starts with `~/`, and
-  there are at most 8. The list is read again at each sample; a bad one keeps the last good
-  one. Health's `load` says why, and shows the list in force. Two paths on one volume, one
-  ZFS pool or one APFS container are one, under the first name; two subvolumes of btrfs
+  there are at most `load_volumes`. The list is read again at each sample; a bad one keeps the
+  last good one, of which no more than `load_volumes` count. Health's `load` says why, and
+  shows the list in force. Two paths on one volume, one ZFS pool or one APFS container are one, under the first name; two subvolumes of btrfs
   are two. One that is not there, or gives no answer within `volume_wait_s`, is left out
   alone: the log says so once and health's `load` warns. While its look hangs it is not
   asked again.
@@ -323,8 +328,9 @@ of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a te
 its last write), `usage_every_s` (900),
 `usage_min_s` (60), `usage_limit_s` (300), `usage_age_s` (3600), `load_every_s` (30, at
 most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
-most 288 times `load_history_every_s`), `host_every_s` (600), `hub_store_wait_s` (5, in
-force at most `load_every_s`), `hub_store_answer_bytes` (1048576), `volume_wait_s`
+most `load_history_rows` times `load_history_every_s`), `load_history_rows` (288),
+`load_volumes` (8, at most 64), `load_silent_after` (3, from 2 to 100), `host_every_s` (600),
+`hub_store_wait_s` (5, in force at most `load_every_s`), `hub_store_answer_bytes` (1048576), `volume_wait_s`
 (5, in force at most `load_every_s`), `helper_report_s` (3600), `repositories_every_s` (600),
 `repositories_wait_s` (30), `tree_limit_s` (600), `override_wait_s` (300) and
 `wait_receipts` (32, at most 64). The file is

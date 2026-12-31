@@ -132,10 +132,10 @@ fn a_row_is_the_mean_of_its_stretch_and_the_oldest_go() {
 }
 
 #[test]
-fn a_new_step_keeps_the_samples_and_never_more_rows_than_the_contract_takes() {
+fn a_new_step_keeps_the_samples_and_never_more_rows_than_the_setting() {
     let mut tuning = Tuning {
         load_history_every_s: 60,
-        load_history_s: 60 * MOST_ROWS,
+        load_history_s: 60 * 288,
         ..Default::default()
     };
     let mut history = History::default();
@@ -152,6 +152,41 @@ fn a_new_step_keeps_the_samples_and_never_more_rows_than_the_contract_takes() {
     assert_eq!(history.rows.len(), 288);
     let last = json!({"at":"20261218T050000Z","load_1":2.0});
     assert_eq!(history.rows.last(), Some(&last));
+    tuning.load_history_rows = 144;
+    history.trim(at(300 * 60), &tuning);
+    assert_eq!(history.rows.len(), 144);
+    assert_eq!(history.rows.last(), Some(&last));
+}
+
+#[test]
+fn more_rows_than_the_default_stay_where_the_setting_has_them() {
+    let tuning = Tuning {
+        load_history_every_s: 60,
+        load_history_s: 60 * 400,
+        load_history_rows: 400,
+        ..Default::default()
+    };
+    let mut history = History::default();
+    let start = time("20261218T000000Z");
+    for minute in 0..500 {
+        let at = start + chrono::Duration::minutes(minute);
+        history.take(at, &load_of(1.0), &tuning);
+    }
+    assert_eq!(history.rows.len(), 400);
+}
+
+#[test]
+fn the_rows_that_fit_are_the_newest_to_the_byte() {
+    // Each is 10 bytes long, and a comma stands between two.
+    let rows = [11, 12, 13].map(|n| json!({"row":n}));
+    for (room, left) in [(32, 3), (31, 2), (21, 2), (20, 1), (10, 1), (9, 0), (0, 0)] {
+        let mut history = History {
+            rows: rows.to_vec(),
+            ..Default::default()
+        };
+        history.fit(room).unwrap();
+        assert_eq!(history.rows, rows[3 - left..], "{room}");
+    }
 }
 
 /// Gives the next reading at each look.
@@ -456,15 +491,55 @@ async fn the_document_goes_on_from_its_history_after_a_restart() {
 async fn a_new_interval_holds_from_the_last_sample_without_a_restart() {
     let t = T::new("[tree]\nwork_root = '/work'\n");
     let _load = t.start();
-    t.written("20261218T120910Z").await;
+    let first = t.written("20261218T120910Z").await;
+    assert_eq!(first["silent_after"], 3);
     let tuning = Tuning {
         load_every_s: 5,
+        load_silent_after: 4,
         ..Default::default()
     };
     t.tuning.set(tuning, None);
     t.advance(5);
     let next = t.written("20261218T120915Z").await;
     assert_eq!(next["every_s"], 5);
+    assert_eq!(next["silent_after"], 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_oldest_rows_go_where_the_document_would_pass_its_limit() {
+    const ROWS: i64 = 9000;
+    let t = T::new("[tree]\nwork_root = '/work'\n");
+    let tuning = Tuning {
+        load_every_s: 10,
+        load_history_every_s: 10,
+        load_history_s: 100_000,
+        load_history_rows: 10_000,
+        ..Default::default()
+    };
+    t.tuning.set(tuning, None);
+    let stamp = "20261218T120910Z";
+    let before = |rows: i64| utc_stamp(time(stamp) - chrono::Duration::seconds(10 * rows));
+    let row = |n: i64| {
+        json!({"at":before(n),"load_1":1.0,
+            "volumes":[{"name":"a".repeat(32),"used_bytes":1_000_000_000_000_u64,
+                "busy_pct":10.0,"bytes_per_s":1_000_000_000}]})
+    };
+    let rows: Vec<Value> = (1..=ROWS).rev().map(row).collect();
+    let size = |value: &Value| serde_json::to_vec(value).unwrap().len();
+    let old = json!({"host":PLAYED_HOST,"at":before(1),"every_s":10,"now":{},
+        "history_every_s":10,"history":rows});
+    assert!(size(&old) > MAX_MESSAGE_BYTES);
+    t.bus.put(NAME, old, None).await.unwrap();
+
+    let _load = t.start();
+    let doc = t.written(stamp).await;
+    let left = doc["history"].as_array().unwrap();
+    // The newest are all there, and one more would not fit.
+    assert_eq!(left.last().unwrap()["at"], stamp);
+    assert_eq!(left[0]["at"], before(left.len() as i64 - 1));
+    let whole = size(&doc);
+    assert!(whole <= MAX_MESSAGE_BYTES, "{whole}");
+    assert!(whole + size(&row(1)) + 1 > MAX_MESSAGE_BYTES, "{whole}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -763,11 +838,11 @@ async fn each_queued_volume_reply_is_judged_by_when_it_finished() {
                 });
                 (Some(release), answered)
             });
-            let named = volumes::read(&t.dir.path().join("host.toml")).unwrap();
+            let named = volumes::read(&t.dir.path().join("host.toml"), 8).unwrap();
             let clock = t.bus.hub.clock();
             let machine: Arc<dyn Machine> = t.machine.clone();
             let mut volumes = volumes::Volumes::default();
-            let mut sample = std::pin::pin!(volumes.sample(&named, None, &machine, &clock, 5));
+            let mut sample = std::pin::pin!(volumes.sample(&named, None, &machine, &clock, 5, 8));
             let mut cx = Context::from_waker(Waker::noop());
             assert!(sample.as_mut().poll(&mut cx).is_pending());
 
@@ -820,7 +895,7 @@ async fn a_queued_work_root_reply_is_judged_by_when_it_finished() {
         let clock = t.bus.hub.clock();
         let mut volumes = volumes::Volumes::default();
         let work = Some(Path::new("/work"));
-        let mut sample = std::pin::pin!(volumes.sample(&[], work, &machine, &clock, 5));
+        let mut sample = std::pin::pin!(volumes.sample(&[], work, &machine, &clock, 5, 8));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(sample.as_mut().poll(&mut cx).is_pending());
 
@@ -1061,6 +1136,46 @@ async fn the_list_is_read_at_each_sample_and_a_bad_one_keeps_the_last() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_setting_says_how_many_volumes_the_list_may_have() {
+    let t = T::new(&two_volumes("/", "/builds"));
+    t.machine.has("/", "a", 100);
+    t.machine.has("/builds", "b", 400);
+    let most = |load_volumes: u32| {
+        let tuning = Tuning {
+            load_volumes,
+            ..Default::default()
+        };
+        t.tuning.set(tuning, None);
+    };
+    most(1);
+    let load = t.start();
+    let (volumes, health) = t.volumes(&load, "20261218T120910Z").await;
+    assert_eq!(volumes, Value::Null);
+    let why = "volumes has more than 1, by load_volumes";
+    assert!(
+        health.starts_with("warn") && health.contains(why),
+        "{health}"
+    );
+
+    most(2);
+    t.advance(30);
+    let (volumes, health) = t.volumes(&load, "20261218T120940Z").await;
+    assert_eq!(volumes.as_array().unwrap().len(), 2);
+    assert!(health.starts_with("ok"), "{health}");
+
+    // Of the last good list, no more than the setting now has.
+    most(1);
+    t.advance(30);
+    let (volumes, health) = t.volumes(&load, "20261218T121010Z").await;
+    assert_eq!(volumes.as_array().unwrap().len(), 1);
+    assert_eq!(volumes[0]["name"], "system");
+    assert!(
+        health.starts_with("warn") && health.contains(why),
+        "{health}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_stalled_work_root_and_volume_leave_other_samples_running() {
     let host = hub_host(60, 85).replace("/work", "/builds/work");
     let t = T::new(&format!(
@@ -1165,7 +1280,7 @@ async fn the_work_directory_and_whole_volume_answer_independently_at_one_path() 
     }
 
     let t = T::new("[load]\nvolumes = [{name='builds',path='/builds'}]\n");
-    let named = volumes::read(&t.dir.path().join("host.toml")).unwrap();
+    let named = volumes::read(&t.dir.path().join("host.toml"), 8).unwrap();
     let work = Some(Path::new("/builds"));
     let clock = t.bus.hub.clock();
     for work_stalls in [true, false] {
@@ -1193,9 +1308,10 @@ async fn the_work_directory_and_whole_volume_answer_independently_at_one_path() 
             answered.notified().await;
             t.advance(6);
         };
-        let (first, ()) = tokio::join!(sampler.sample(&named, work, &machine, &clock, 5), expire);
+        let (first, ()) =
+            tokio::join!(sampler.sample(&named, work, &machine, &clock, 5, 8), expire);
         t.advance(24);
-        let second = sampler.sample(&named, work, &machine, &clock, 5).await;
+        let second = sampler.sample(&named, work, &machine, &clock, 5, 8).await;
         for seen in [first, second] {
             if work_stalls {
                 assert!(seen.work_error.unwrap().contains("gave no answer"));
