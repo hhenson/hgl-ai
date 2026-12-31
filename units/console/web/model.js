@@ -106,9 +106,9 @@ export function step(name, reason) {
 
 const labelledBlocked = (t) => t.labels?.some((l) => l.toLowerCase() === "blocked");
 
-/** While nothing runs, a reported block has the word "blocked" or, with the label, the note itself. */
+/** A label can also accompany a coordinator decision. Only the marker identifies a report. */
 const reported = (t) => t.state?.name === "WAITING" && t.state.for === "owner"
-  && (t.state.detail === "blocked" || labelledBlocked(t));
+  && t.state.detail === "blocked";
 
 /**
  * The task's state, with a reported block by a word of its own. `asked`: a question about the
@@ -338,7 +338,7 @@ export function row(key, t, status, title = "", asked = false, locale = [], docs
       : step(stateName, state?.for),
     part: part(state),
     waits: stateName === "WAITING",
-    detail: blocked && state.detail === "blocked" ? "" : detail(state),
+    detail: blocked ? "" : detail(state),
     blocked,
     person: person(t, asked),
     act: person(t, asked) ? act(state, asked) : "",

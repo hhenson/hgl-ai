@@ -1478,8 +1478,9 @@ test("owner waits and blocked tasks without a turn show the reason instead of a 
       task(2, stopped("blocked")),
       task(3, { name: "WAITING", for: "review", detail, since: "20261223T100000Z" }, { labels: ["blocked"] }),
       task(4, { name: "CODING", since: "20261223T100000Z" }, { labels: ["blocked"] }),
-      task(5, stopped(detail), { labels: ["blocked"] }),
-      task(6, stopped(detail), { labels: ["blocked"] }),
+      task(5, stopped("blocked"), { labels: ["blocked"] }),
+      task(6, stopped("blocked"), { labels: ["blocked"] }),
+      task(7, stopped("rules r7: merge conflict"), { labels: ["blocked"] }),
     ),
     ...asks("q-1", "demo#2"),
     ...asks("q-2", "demo#6"),
@@ -1497,19 +1498,21 @@ test("owner waits and blocked tasks without a turn show the reason instead of a 
     "demo#2": ["blocked", "", null, false],
     "demo#3": [detail, "", null, false],
     "demo#4": ["", "30 min", 1_800_000, true],
-    "demo#5": [detail, "", null, false],
-    "demo#6": [detail, "", null, false],
+    "demo#5": ["", "", null, false],
+    "demo#6": ["blocked", "", null, false],
+    "demo#7": ["rules r7: merge conflict", "", null, false],
   });
   assert.deepEqual(by(model.task(all, "demo.1", STATUS, [], NOW)), [detail, "", null, false]);
   const status = (r) => [r.step, r.blocked, r.person, r.act, r.detail];
   for (const [key, expected] of [
-    ["demo.5", ["Reported as blocked", true, false, "", detail]],
-    ["demo.6", ["Waits for the owner’s answer", false, true, "Answer its question", detail]],
+    ["demo.5", ["Reported as blocked", true, false, "", ""]],
+    ["demo.6", ["Waits for the owner’s answer", false, true, "Answer its question", "blocked"]],
+    ["demo.7", ["Waits for a person", false, true, "Read why it stopped and decide", "rules r7: merge conflict"]],
   ]) {
     assert.deepEqual(status(rows.find((r) => r.key === key)), expected);
     assert.deepEqual(status(model.task(all, key, STATUS, [], NOW)), expected);
   }
-  assert.deepEqual(forPerson(all).tasks.map((r) => r.name), ["demo#1"]);
+  assert.deepEqual(forPerson(all).tasks.map((r) => r.name), ["demo#1", "demo#7"]);
 });
 
 test("a task has the time of its present turn and the limit, not of its whole state", () => {
