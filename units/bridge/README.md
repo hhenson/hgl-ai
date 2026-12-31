@@ -380,10 +380,12 @@ and why the file's are not taken.
 A worker that is served here states what it does now at once when that changes, and
 again after `state_beats` beats without a change (hgl-ai#4679). No reader takes the
 repeat for a lease: a binding is in force by `doc.bridge.seat.<seat>`. A control seat
-announces its state at startup and on a change, including any turn it runs in a topic.
-It repeats unchanged state on the first check at or after `seat_alive_s` seconds
-since its last announcement. The bridge checks at least once per beat while serving
-the seat. Topics do not publish their own state.
+announces its state at startup and on changes, including any turn it runs in a topic.
+It repeats unchanged state for `bridge status` on the first loop pass at or after
+`seat_alive_s` seconds since the last announcement. Work can prompt a pass, and an idle
+bridge makes one each beat. The end of a turn changes `activity.last_turn_ended_at`.
+The legacy `[bridge]` key supplies the interval when `[bridge.tuning]` omits it.
+Topics do not publish their own state.
 Legacy tier rows use `models.<family>.<tier>` pins.
 
 The host loop watches `doc.rules.rules` in order. A control seat consumes

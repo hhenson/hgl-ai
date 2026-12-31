@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "ov-20261231-734411",
+    "kind": "req.deploy.override",
+    "v": 2,
+    "time": "20261231T150000Z",
+    "sender": "operator",
+    "until": "20261231T150500Z"
+  },
+  "body": {
+    "way": "skip",
+    "item": {
+      "id": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    "reason": "a skip names a message by its envelope id"
+  }
+}

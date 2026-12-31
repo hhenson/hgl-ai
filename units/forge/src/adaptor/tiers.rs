@@ -6,7 +6,7 @@ use super::{
     ForgejoForge, Ingress,
     due::{Due, Job, Trouble},
     figures::Source,
-    missed::{Missed, Which},
+    missed::{Missed, Scan, Which},
     ready,
 };
 use crate::{
@@ -163,7 +163,7 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
         Ok(None) => return Handled::Done,
         Err(refused) => return refused,
     };
-    match take(ingress, hub, &wanted).await {
+    match take(ingress, hub, &wanted, None).await {
         Ok(()) => {
             ingress.tiers.missed.passed(hub, &msg.place).await;
             Handled::Done
@@ -172,10 +172,17 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
     }
 }
 
-async fn take(ingress: &Ingress, hub: &dyn Hub, wanted: &Wanted) -> Result<(), HubError> {
+async fn take(
+    ingress: &Ingress,
+    hub: &dyn Hub,
+    wanted: &Wanted,
+    scan: Option<&mut Scan<'_>>,
+) -> Result<(), HubError> {
     // Without a row here the repository is another's to write, as for a Ready.
     if ready::ours(ingress, &wanted.repo).is_some() && save(hub, wanted).await? {
-        ingress.tiers.due.add(wanted.key(), hub.clock().now());
+        let key = wanted.key();
+        Scan::renew(scan, hub, &key).await?;
+        ingress.tiers.due.add(key, hub.clock().now());
     }
     Ok(())
 }
@@ -186,12 +193,16 @@ async fn save(hub: &dyn Hub, wanted: &Wanted) -> Result<bool, HubError> {
     let key = wanted.key();
     loop {
         let written = match hub.doc_get(&key).await? {
-            None => hub.doc_create(&key, json!(wanted)).await,
+            None => {
+                super::recovery::mark(hub, &key).await?;
+                hub.doc_create(&key, json!(wanted)).await
+            }
             Some(doc) => {
                 let saved = serde_json::from_value::<Wanted>(doc.value).ok();
                 if let Some(saved) = saved.filter(|saved| saved.at >= wanted.at) {
                     return Ok(!saved.settled);
                 }
+                super::recovery::mark(hub, &key).await?;
                 hub.doc_update(&key, json!(wanted), doc.revision).await
             }
         };
@@ -208,29 +219,33 @@ async fn save(hub: &dyn Hub, wanted: &Wanted) -> Result<bool, HubError> {
 /// one that was saved. The consumer does not give one that it passed before this kind
 /// was among its filters (#3469).
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
+    catch_up(ingress, Which::All).await?;
     let hub = ingress.hub.as_ref();
-    let unread = |_| crate::invalid("could not read the tier decisions");
-    for key in hub.doc_keys(PREFIX).await.map_err(unread)? {
-        let doc = hub.doc_get(&key).await.map_err(unread)?;
-        if doc.is_some_and(|doc| doc.value["settled"] != true) {
-            ingress.tiers.due.add(key, hub.clock().now());
-        }
+    for doc in ingress.unfinished(PREFIX).await? {
+        ingress.tiers.due.add(doc.name, hub.clock().now());
     }
-    catch_up(ingress, Which::All).await
+    Ok(())
 }
 
 /// Save each tier decision in EVT since the last one that was saved.
 pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<()> {
-    let hub = ingress.hub.as_ref();
-    let unread = |_| crate::invalid("could not read the tier decisions");
-    let scan = ingress.tiers.missed.scan(hub, which).await;
-    let Some(mut scan) = scan.map_err(unread)? else {
+    let hub = &super::later::ServiceHub::startup(ingress);
+    let unread = |error: hgl_ai_kit::HubError| {
+        hub.failure(format!(
+            "save tiers recovery progress: {}",
+            hgl_ai_kit::redact::redact(&error.to_string())
+        ))
+    };
+    let scan = ingress.tiers.missed.scan(ingress, which).await?;
+    let Some(mut scan) = scan else {
         return Ok(());
     };
-    while let Some(msg) = scan.next().await.map_err(unread)? {
+    while let Some(msg) = scan.next().await? {
         // One that is not valid is refused when it is delivered.
         if let Ok(Some(wanted)) = wanted(&msg) {
-            take(ingress, hub, &wanted).await.map_err(unread)?;
+            take(ingress, hub, &wanted, Some(&mut scan))
+                .await
+                .map_err(unread)?;
         }
     }
     scan.finish().await.map_err(unread)
@@ -258,6 +273,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     const HUB: &str = "the hub could not be read or written";
     let hub = ingress.hub.as_ref();
     let failed = |_| (key.to_owned(), HUB.to_owned());
+    let ticket = super::recovery::ticket(hub, key).await.map_err(failed)?;
     let Some(doc) = hub.doc_get(key).await.map_err(failed)? else {
         return Ok(());
     };
@@ -265,6 +281,8 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         return Err((key.to_owned(), "its document is not readable".into()));
     };
     if wanted.settled {
+        // A writer may have marked the next decision before updating this
+        // document. Only startup can prune a previously settled marker.
         return Ok(());
     }
     let failed = |why: String| (wanted.name(), why);
@@ -281,7 +299,11 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     wanted.settled = true;
     match hub.doc_update(key, json!(wanted), doc.revision).await {
         // A newer decision, which made itself due.
-        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Ok(_) => {
+            super::recovery::clear(hub, key, ticket).await;
+            Ok(())
+        }
+        Err(HubError::Conflict { .. }) => Ok(()),
         Err(_) => Err((wanted.name(), HUB.into())),
     }
 }

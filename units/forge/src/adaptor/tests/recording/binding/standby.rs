@@ -204,6 +204,62 @@ async fn two_that_read_the_same_kind_at_once_both_go_on() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_standbys_read_survives_an_overlapping_start_and_a_stop_before_takeover() {
+    let rig = Rig::new();
+    rig.state.lock().unwrap().pulls.push(pull(40, BRANCH));
+    rig.bus
+        .rights(&json!({"unit":"bridge","identity":"bridge","per_host":true}));
+    rig.bus.grant("bridge", "evt.roles.>");
+    let read = designer_read(receipts::DONE, "overlap", 0, "Earlier approval.");
+    let bridge = rig.bus.connect("bridge.host-a");
+    let place = bridge.publish(read_draft(read)).await.unwrap().place;
+    let key = format!("doc.forge.receipt.{}", crate::fact::digest("overlap"));
+    let active = start(&rig.bus, &rig.state);
+
+    // The standby has marked the receipt but has yet to create it.
+    let create = rig.bus.gate(&format!("create:{key}"));
+    let mut scan = std::pin::pin!(receipts::catch_up(&rig.ingress, missed::Which::New));
+    assert!(futures::poll!(scan.as_mut()).is_pending());
+    create.reached().await;
+    // Hold the active adaptor at the preceding kind until the standby
+    // has committed both the receipt and the position of the done kind.
+    let preceding = rig.bus.gate("get:doc.forge.contract-read-blocked");
+    let mut load = std::pin::pin!(receipts::load(&active));
+    assert!(futures::poll!(load.as_mut()).is_pending());
+    preceding.reached().await;
+    create.open();
+    scan.await.unwrap();
+    let position = rig
+        .ingress
+        .hub
+        .doc_get("doc.forge.contract-read-done")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(position.value["seq"], place.seq);
+    preceding.open();
+    load.await.unwrap();
+    assert!(rig.saved(&key).await);
+
+    // Neither process runs a worker. A fresh start must find the read
+    // even though the saved position now excludes it from catch-up.
+    let restarted = start(&rig.bus, &rig.state);
+    receipts::load(&restarted).await.unwrap();
+    let worker = tokio::spawn(receipts::work(restarted.clone()));
+    restarted.receipts.idle(rig.clock.now()).await;
+    worker.abort();
+    let forge = rig.state.lock().unwrap();
+    let comments = forge.comments.as_array().unwrap();
+    assert_eq!(comments.len(), 1);
+    assert!(
+        comments[0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Earlier approval.")
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_address_that_is_free_or_cannot_be_bound_makes_no_standby() {
     let rig = Rig::new();
     *rig.taken.lock().unwrap() = None;

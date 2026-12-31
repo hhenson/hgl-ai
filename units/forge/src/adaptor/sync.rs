@@ -64,7 +64,7 @@ struct Push {
 
 async fn timeline(repo: &ForgejoForge, api: &str, pr: u64) -> Result<Value, StatusCode> {
     let rows = repo.timeline(&format!("{api}/issues/{pr}")).await;
-    rows.map(Value::Array).map_err(|_| UPSTREAM)
+    rows.map(Value::Array).map_err(super::read::provider_error)
 }
 
 /// Every record that the forge shows of the pull request.
@@ -137,7 +137,7 @@ pub(super) async fn close_id(
         let current = repo
             .pr_value(&repo.repo, pr, MAX_JSON)
             .await
-            .map_err(|_| UPSTREAM)?;
+            .map_err(super::read::provider_error)?;
         if current["number"] != pr
             || current["state"] != "closed"
             || current["merged"] == true

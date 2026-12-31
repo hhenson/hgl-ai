@@ -529,11 +529,11 @@ impl RunningTurn {
 }
 
 struct SeatRt {
-    // The last successful seat announcement, with the body used to detect changes.
-    announced: Option<(Time, Value)>,
     cfg: SeatConfig,
     _lock: Serving,
     activity: Activity,
+    /// What it last stated of itself, as [`SeatRt::beat`] compares it, and when.
+    said: Option<(Value, Time)>,
     doc: Document,
     topics: BTreeMap<String, Document>,
     /// The topics whose documents cannot be read, opened again at each beat.

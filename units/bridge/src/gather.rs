@@ -1183,7 +1183,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let first = bus.hub.fetch("one").await.unwrap().unwrap();
         let mut seat = SeatRt {
-            announced: None,
             unread: Default::default(),
             ends: Default::default(),
             held: None,
@@ -1196,6 +1195,7 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             activity: Activity::default(),
+            said: None,
             doc: Arc::new(tokio::sync::Mutex::new(Record {
                 name: seat::document("architect"),
                 revision: None,
@@ -1316,7 +1316,6 @@ mod tests {
             let revision = bus.hub.doc_create(&name, value.clone()).await.unwrap();
             let dir = tempfile::tempdir().unwrap();
             let seat = SeatRt {
-                announced: None,
                 unread: Default::default(),
                 ends: Default::default(),
                 held: None,
@@ -1329,6 +1328,7 @@ mod tests {
                     .unwrap()
                     .unwrap(),
                 activity: Activity::default(),
+                said: None,
                 doc: Arc::new(tokio::sync::Mutex::new(Record {
                     name,
                     revision: Some(revision),
