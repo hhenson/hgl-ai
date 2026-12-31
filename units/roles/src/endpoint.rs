@@ -3,12 +3,11 @@
 //! What a run reads and requests through its relay goes to the bridge at once ([`relay`]).
 use crate::{
     ask::Words,
-    debug,
     merge_again::Again,
     note_send::{Draft, TurnHandler},
     open::Wanted,
     prepared::Bridge,
-    relay, test_writer, texts,
+    relay, run_build, test_writer, texts,
 };
 use futures::FutureExt as _;
 use hgl_ai_kit::command::MAX_REQUEST_BYTES as MAX_NOTE_BYTES;
@@ -200,7 +199,11 @@ impl Endpoint {
             "act" => handler.act(value, bridge, gone).await?,
             "merge_again" => handler.merge_again(given::<Again>(value)?, gone).await?,
             "run_tests" => handler.run_tests(given::<test_writer::Wanted>(value)?)?,
-            "run_build" => handler.run_build(given::<debug::Wanted>(value)?)?,
+            "run_build" => {
+                handler
+                    .run_build(given::<run_build::Wanted>(value)?)
+                    .await?
+            }
             "record" => handler.record(given::<Wanted>(value)?, gone).await?,
             "text" => handler.text(&given::<texts::Wanted>(value)?)?,
             "read" | "list" | "send" => {
