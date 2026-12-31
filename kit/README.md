@@ -21,7 +21,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
 | `tuning` | `[bridge.tuning]` of the host file, for the bridge and install: the defaults, the rules and their constants. `Tuning::from_table` reads and checks it; an error names the key and no value. |
 | `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM. |
-| `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. |
+| `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. In a stamped build its JSON health states `running_commit`, as a service's does. |
 | `command_path` | Lexical slash paths for comparing command words with tracked or packed files. |
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
@@ -215,6 +215,19 @@ oversized reply leaves the outcome of a send unknown.
 `testing::relay::PlayedRelay` is that endpoint in front of a hub in memory. Give a command
 its `env()` as `ctx.env`; `exchanges()` has the lines, in the contract's form.
 
+## Starting a new event reader
+
+`Service::start_back(StartBack::new(platform, peers))` starts a new EVT
+durable two hours back by hub acceptance time. Pass the local OS and
+architecture together and each configured peer's host and platform.
+`StartBack::window` changes the interval. All event filters start together.
+Only another host of the same unit and platform with that durable on EVT
+counts. Without one, on a failed lookup or without the setting, replay
+starts at the first retained event. Existing names keep their place.
+If a pull loses its reader, the kit recreates it from the first retained
+event because the peer may also be gone.
+Standby wrappers must forward `Hub::consume_with_start` on activation.
+
 ## Inspecting a durable reader
 
 `Hub::reader_state("state", "state", EVENTS)` reads the state of `state~state`
@@ -391,8 +404,9 @@ stop_for = "60s"   # the default; from 1s to 3600s
   `stop_in_time` at the signal: the same stop, with `stop_for` (hgl-ai#5062). `stop` has no
   limit, and `stop_unless` has the program's own. To begin a stop without a limit and
   start `stop_for` if SIGTERM arrives during it, pass the signal future to
-  `stop_in_time_on`. Only `join` installs a listener. One that only
-  awaits `Running::wait` is ended by the signal at once.
+  `stop_in_time_on`. To drain with `stop_for` and still end at once where a lease
+  is lost, pass the loss to `stop_in_time_unless`: `None` says that it ended so. Only `join`
+  installs a listener. One that only awaits `Running::wait` is ended by the signal at once.
 - Where a former process still holds a message, as where it was killed, or the hub gave one
   to its last pull after its end, the check `messages` of health warns: `waits for a message
   that the former process holds, until TIME`. That is for what the service consumes, once a
