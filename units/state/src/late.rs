@@ -129,7 +129,7 @@ impl Picture {
                 continue;
             }
             let mut event = Event::new(&entry.msg, entry.at.clone());
-            if !self.fold(hub, &mut event).await? {
+            if !self.fold(hub, &mut event, reading).await? {
                 let named = named(&entry.msg);
                 return Ok(Some(format!("{named} contradicts earlier NOTE evidence")));
             }
@@ -189,6 +189,7 @@ pub(super) async fn refold(
     new.writer = old.writer;
     new.epoch = old.epoch;
     new.last_excluded = old.last_excluded;
+    new.skipped = old.skipped;
     // A copy made while a retry was folded has the mark of that delivery.
     new.retry_after = None;
     let why = new.fold_later(hub, later, delivering, reading).await?;
