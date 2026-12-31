@@ -2842,6 +2842,16 @@ impl Hub for Fence {
         self.hub.event_next(filters, after, through).await
     }
 
+    async fn event_batch(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<Vec<crate::EventStep>> {
+        self.hub.event_batch(filters, after, through, limit).await
+    }
+
     async fn reader_state(
         &self,
         identity: &str,
