@@ -353,7 +353,7 @@ fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
             assert_eq!(var("CCACHE_SLOPPINESS"), None);
             if stage && (available || step.name == "runtime-plain") {
                 assert_eq!(var("CCACHE_COMPILERCHECK"), Some("content"));
-                assert_eq!(var("CCACHE_BASEDIR"), None);
+                assert_eq!(var("CCACHE_BASEDIR"), root.to_str());
                 assert_eq!(var("CCACHE_DIR"), root.join("ccache").to_str());
                 assert_eq!(var("CCACHE_MAXSIZE"), Some("32G"));
                 let log = Path::new(var("CCACHE_STATSLOG").unwrap());

@@ -1,6 +1,7 @@
 //! State is a single writer. The stream position orders all folds, including
 //! a delivery restored by unskip. There is no subscription to NOTE.
 mod beside;
+pub mod builds;
 pub mod command;
 mod days;
 mod delivery;
@@ -353,6 +354,7 @@ impl<'a> Event<'a> {
             "evt.bridge.seat" => {
                 b["binding"]["host"].is_null() || b["binding"]["host"] == b["host"]
             }
+            "evt.watcher.stall" if self.msg.env.v == 6 => valid_stall(b),
             _ => true,
         }
     }
@@ -381,6 +383,36 @@ fn valid_tree(host: &str, tree: &Value) -> bool {
         write!(expected, "={kind}").unwrap();
     }
     key == expected
+}
+// The reader checks of evt.watcher.stall.v6. The schema cannot make them.
+fn valid_stall(b: &Value) -> bool {
+    match text(&b["kind"]) {
+        "version_drift" => {
+            let hosts = rows(&b["hosts"]);
+            let distinct = |field: &str| {
+                hosts
+                    .iter()
+                    .map(|h| text(&h[field]))
+                    .collect::<BTreeSet<_>>()
+            };
+            distinct("host").len() == hosts.len() && distinct("version").len() >= 2
+        }
+        "disk" => {
+            let budget = u128::from(b["target_budget_gb"].as_u64().unwrap_or(0)) * 1_000_000_000;
+            rows(&b["over_budget"])
+                .iter()
+                .all(|tree| tree["build_bytes"].as_u64().map(u128::from) > Some(budget))
+        }
+        "turns_at_limit" => {
+            let tasks = rows(&b["tasks"]);
+            let distinct: BTreeSet<_> = tasks
+                .iter()
+                .map(|task| (text(&task["repo"]), task["issue"].as_u64()))
+                .collect();
+            b["turns"].as_u64() >= b["limit"]["turns"].as_u64() && distinct.len() == tasks.len()
+        }
+        _ => true,
+    }
 }
 fn valid_turn(b: &Value) -> bool {
     let notes = rows(&b["notes"]);
@@ -726,6 +758,12 @@ struct Picture {
     // The builds that have a result, or whose PR closed while they ran. Progress can
     // be delivered after that, also once the PR is open again.
     ended_builds: BTreeSet<String>,
+    // The builds whose result a skip leaves out: nothing else may end them. A skip or an
+    // unskip reads everything, which finds them again.
+    skipped_ends: BTreeSet<String>,
+    // By place, the builds that ended after that event with no entry that says so: the
+    // time of each end and the build, in the order of the ends.
+    over_at: BTreeMap<u64, BTreeSet<(String, String)>>,
     usual: usual::Usual,
     #[serde(skip)]
     days: days::Days,
@@ -1025,6 +1063,17 @@ impl Picture {
                 self.ended_builds.insert(text(&e.b["work"]["id"]).into());
             }
         }
+        // A build of a pull request without an issue has its number as the task.
+        // The forge states its end for the pull request alone.
+        if let Some((repo, number)) = &pr {
+            let own = Task {
+                repo: repo.clone(),
+                issue: *number,
+            };
+            if self.work.contains_key(&own) {
+                refresh.insert(own);
+            }
+        }
         if e.kind == "evt.builder.progress" {
             e.over = self.ended_builds.contains(text(&e.b["work"]["id"]));
         }
@@ -1129,6 +1178,22 @@ impl Picture {
                 let thread = self.threads.entry(t.clone()).or_default();
                 Arc::make_mut(thread).fold(&t, e, &mut changes);
             }
+        }
+        // Also one whose own event this read left out.
+        let later = self.over_at.split_off(&(self.through + 1));
+        let due = std::mem::replace(&mut self.over_at, later);
+        for (at, id) in due.into_values().flatten() {
+            let end = Event::new(e.msg, at.max(e.at.clone()));
+            let key = ("builder".to_owned(), id.clone());
+            for t in self.running.remove(&key).into_iter().flatten() {
+                if let Some(work) = self.work.get_mut(&t)
+                    && let Some(step) =
+                        Arc::make_mut(work).end_build(&t, &id, &end, &self.fleet, &mut changes)
+                {
+                    self.usual.add(&t.repo, step, &end);
+                }
+            }
+            self.ended_builds.insert(id);
         }
         // After the tasks: a landing's line has its task's words as of now.
         let landed = (e.kind == "evt.lander.landed")
@@ -1284,6 +1349,14 @@ async fn restore(
                 && let Some(key) = mend_other(hub, &mut picture, reading).await?
             {
                 format!("another build wrote {key} otherwise")
+            } else if let Some(build) = builds::ended(hub, &picture, picture.through, false)
+                .await?
+                .first()
+            {
+                format!(
+                    "build {} has ended, and the saved picture has it running",
+                    build.id
+                )
             } else {
                 return Ok(picture);
             }
@@ -1473,7 +1546,7 @@ async fn replay(
         history.push((at, msg, applied, retried));
         reading.step("events read", history.len(), total).await;
     }
-    let total = history.len();
+    let mut total = history.len();
     picture.whole = true;
     // Resolve skips before discovering links. An unskip puts the original
     // event at its place, even if its first attempt never committed.
@@ -1517,6 +1590,13 @@ async fn replay(
     // If it rejects a discovered link, discard the provisional picture and
     // discover again. Each such pass removes at least one event permanently
     // from this replay. No rows are published until the links agree.
+    let mut looked = before.is_some() || picture.writer == 0;
+    let mut over = BTreeMap::<u64, BTreeSet<(String, String)>>::new();
+    let left_out = decisions.iter().filter(|(_, (take, ..))| !take);
+    let skipped_ends: BTreeSet<String> = left_out
+        .filter_map(|(id, _)| id.strip_prefix(builds::RESULT).map(str::to_owned))
+        .collect();
+    picture.skipped_ends.clone_from(&skipped_ends);
     loop {
         let mut heads = pipeline::Heads::default();
         let mut ids = BTreeSet::new();
@@ -1550,12 +1630,46 @@ async fn replay(
             }
         }
         if !rediscover {
-            break;
+            // Only the writer adds to the index, and once in a read.
+            if std::mem::replace(&mut looked, true) {
+                break;
+            }
+            let last = history.last().map_or(0, |(_, msg, ..)| msg.place.seq);
+            let ended = builds::ended(hub, picture, last, true).await?;
+            if ended.is_empty() {
+                break;
+            }
+            for build in ended {
+                if let Some(msg) = build.taken() {
+                    let seq = msg.place.seq;
+                    match history.binary_search_by_key(&seq, |(_, m, ..)| m.place.seq) {
+                        Err(n) if builds::index(hub, &build.at, msg).await? => {
+                            history.insert(n, (build.at.clone(), msg.clone(), true, None));
+                            continue;
+                        }
+                        // Its delivery did not commit yet, and comes again.
+                        Ok(n) if !history[n].2 && !excluded.contains_key(&msg.env.id) => continue,
+                        _ => {}
+                    }
+                }
+                let place = build.place(&history);
+                over.entry(place).or_default().insert((build.at, build.id));
+            }
+            total = history.len();
         }
         *picture = Picture {
             writer: picture.writer,
             epoch: std::mem::take(&mut picture.epoch),
             retry_after: picture.retry_after,
+            // Of a build that ended before every event, all progress is late.
+            ended_builds: over
+                .get(&0)
+                .into_iter()
+                .flatten()
+                .map(|(_, id)| id.clone())
+                .collect(),
+            skipped_ends: skipped_ends.clone(),
+            over_at: over.clone(),
             whole: true,
             ..Default::default()
         };

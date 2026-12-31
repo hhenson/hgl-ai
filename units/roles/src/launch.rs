@@ -82,7 +82,7 @@ pub struct InUse {
     pub holder: Option<Value>,
 }
 
-/// One command of another unit. It has no limit, and `stop` ends it.
+/// One command of another unit. Preparation also has its own deadline.
 pub async fn request(
     env: &Env,
     program: &str,
@@ -137,12 +137,51 @@ async fn local(env: &Env, words: &[&str], stop: &Stop) -> Result<Output> {
         .map_err(|why| anyhow::anyhow!("hgl-ai {} {why}", words.join(" ")))
 }
 
-async fn answered(mut cmd: Command, program: &str, words: &[&str], stop: &Stop) -> Result<Value> {
-    let out = crate::child::output(&mut cmd, stop, None)
+/// A started command gave no reliable reply. A make may already have
+/// recorded its user, so both turn and follow must attempt release.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct Interrupted(String);
+
+fn preparation_limit(words: &[&str]) -> Option<&'static crate::limits::Wait> {
+    matches!(words, ["tree", "make"] | ["where"]).then_some(&crate::limits::PREPARE_ANSWER)
+}
+
+async fn response(
+    mut cmd: Command,
+    program: &str,
+    words: &[&str],
+    stop: &Stop,
+) -> Result<(Output, Value)> {
+    let operation = format!("{program} {}", words.join(" "));
+    let limit = preparation_limit(words);
+    let out = crate::child::first(&mut cmd, stop, limit, crate::child::Prefix::All)
         .await
-        .with_context(|| format!("running {program}"))?
-        .map_err(|why| anyhow::anyhow!("{program} {} {why}", words.join(" ")))?;
-    let value: Value = serde_json::from_slice(&out.stdout).context("bad command response")?;
+        .map_err(|e| anyhow::anyhow!("running {operation}: {e}"))?
+        .map_err(|why| Interrupted(format!("{operation} {why}")))?;
+    let value = decode_response(&out, &operation, words == ["tree", "make"], stop)?;
+    Ok((out, value))
+}
+
+fn decode_response(out: &Output, operation: &str, making: bool, stop: &Stop) -> Result<Value> {
+    let lost = |why: &str| {
+        let bytes = Limits::read(&stop.env).count(&crate::limits::DIAGNOSTIC_BYTES);
+        let stderr = single_line(&String::from_utf8_lossy(&out.stderr), bytes as usize);
+        Interrupted(format!(
+            "{operation} ({}), bad command response: {why}: {stderr}",
+            out.status
+        ))
+    };
+    let value: Value = serde_json::from_slice(&out.stdout).map_err(|e| lost(&e.to_string()))?;
+    if making && !out.status.success() && !value["error"].is_string() && !value["code"].is_string()
+    {
+        return Err(lost("missing refusal").into());
+    }
+    Ok(value)
+}
+
+async fn answered(cmd: Command, program: &str, words: &[&str], stop: &Stop) -> Result<Value> {
+    let (out, value) = response(cmd, program, words, stop).await?;
     if !out.status.success() {
         if value["code"] == "in-use" {
             let holder = value.get("holder").filter(|h| h.is_object()).cloned();
@@ -160,14 +199,10 @@ async fn answered(mut cmd: Command, program: &str, words: &[&str], stop: &Stop) 
 }
 
 /// `hgl-ai tree remove PLACE --json`: its exit code, and its result.
-pub async fn remove(env: &Env, key: &str) -> Result<(Option<i32>, Value)> {
-    let out = command(env, "hgl-ai")?
-        .args(["tree", "remove", key, "--json"])
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .context("running hgl-ai")?;
-    let value = serde_json::from_slice(&out.stdout).context("bad tree remove response")?;
+pub async fn remove(env: &Env, key: &str, stop: &Stop) -> Result<(Option<i32>, Value)> {
+    let mut cmd = command(env, "hgl-ai")?;
+    cmd.args(["tree", "remove", key, "--json"]);
+    let (out, value) = response(cmd, "hgl-ai", &["tree", "remove"], stop).await?;
     Ok((out.status.code(), value))
 }
 
@@ -796,6 +831,43 @@ pub async fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_lost_make_reply_requires_release_after_failure() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let host = crate::limits::HostFile::new();
+        let stop = Stop::new(&host.env);
+        let mut out = Output {
+            status: std::process::ExitStatus::from_raw(17 << 8),
+            stdout: vec![],
+            stderr: b"broken reply".to_vec(),
+        };
+        for reply in ["", "{", "{}"] {
+            out.stdout = reply.as_bytes().to_vec();
+            let error = decode_response(&out, "tree make", true, &stop).unwrap_err();
+            assert!(error.is::<Interrupted>());
+            assert!(error.to_string().contains("broken reply"));
+        }
+        out.stdout = br#"{"code":"in-use","error":"held"}"#.to_vec();
+        let refusal = decode_response(&out, "tree make", true, &stop).unwrap();
+        assert_eq!(refusal["code"], "in-use");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_preparation_commands_use_the_configured_deadline() {
+        let host = crate::limits::HostFile::new();
+        host.roles("prepare_answer = \"7s\"");
+        let stop = Stop::new(&host.env);
+        for words in [&["tree", "make"][..], &["where"]] {
+            let limit = preparation_limit(words).expect("preparation deadline");
+            let deadline = crate::child::over(&stop, Some(limit));
+            tokio::pin!(deadline);
+            assert!(futures::poll!(&mut deadline).is_pending());
+            tokio::time::advance(std::time::Duration::from_secs(7)).await;
+            assert!(deadline.await.contains("prepare_answer is 7s"));
+        }
+    }
+
     #[tokio::test]
     async fn an_oversized_line_fails_but_the_pipe_is_drained() {
         let s = format!(

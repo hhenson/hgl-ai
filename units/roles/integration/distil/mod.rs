@@ -77,7 +77,7 @@ impl Fixture {
 
     fn kept_close(&self) -> PathBuf {
         let name = format!("closing-{}.json", closing_note());
-        self.root.join("state/hgl-ai/roles").join(name)
+        self.root.join("state/hgl-ai/roles/expiring").join(name)
     }
 
     fn settled(&self) -> bool {

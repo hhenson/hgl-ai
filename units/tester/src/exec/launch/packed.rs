@@ -25,6 +25,10 @@ pub(super) const REFUSED: &str = "tester-packed-refused=";
 /// The same, where `run` names what the pack does not have. No host can start it.
 pub(super) const ABSENT: &str = "tester-packed-absent=";
 
+/// The path of the workspace that it was refused for, in bytes, and the cause, as JSON,
+/// before that line.
+pub(super) const UNFIT: &str = "tester-packed-unfit=";
+
 /// The need whose compiler neither this host nor the step has.
 pub(super) const BLOCKED: &str = "tester-packed-blocked=";
 
@@ -37,6 +41,19 @@ impl std::fmt::Display for Blocked {
     }
 }
 impl std::error::Error for Blocked {}
+
+/// A path of the workspace, relative to it, that keeps the tests from being unpacked.
+#[derive(Debug)]
+struct Unfit {
+    path: PathBuf,
+    cause: String,
+}
+impl std::fmt::Display for Unfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.cause)
+    }
+}
+impl std::error::Error for Unfit {}
 
 /// What `run` names and the pack does not have.
 #[derive(Debug)]
@@ -160,15 +177,62 @@ pub(crate) fn command_in(
 }
 
 /// The unpacked workspace. A path can be relative and free of `..` and still
-/// lead out through a link, so the boundary holds for what a path resolves to.
-struct Boundary(PathBuf);
+/// lead out through a link, so the boundary holds for what a path resolves to. Its
+/// device and inode tell it under another name.
+struct Boundary(PathBuf, (u64, u64));
+
+fn identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// Read the link `path`, which no other link leads to. The system takes a path of a
+/// limited length, so a longer one is opened by its parts.
+fn read_link(path: &Path) -> io::Result<PathBuf> {
+    use rustix::fs::{Mode, OFlags, open, openat, readlinkat};
+    /// Below the limit of each system.
+    const SHORT: usize = 1000;
+    let long = |e: &io::Error| e.raw_os_error() == Some(libc::ENAMETOOLONG);
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return std::fs::read_link(path);
+    };
+    match std::fs::read_link(path) {
+        Err(e) if long(&e) => {}
+        other => return other,
+    }
+    let mut start = parent.ancestors();
+    let start = start.find(|p| p.as_os_str().len() < SHORT);
+    let start = start.unwrap_or(Path::new("/"));
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    // Only to pass through: as for a path, the right to search is enough.
+    #[cfg(target_os = "linux")]
+    let flags = flags | OFlags::PATH;
+    #[cfg(target_os = "macos")]
+    let flags = flags | OFlags::from_bits_retain(libc::O_SEARCH as _);
+    let mut dir = open(start, flags, Mode::empty())?;
+    for part in parent.strip_prefix(start).map_err(io::Error::other)? {
+        dir = openat(&dir, part, flags, Mode::empty())?;
+    }
+    let target = readlinkat(&dir, name, Vec::new())?;
+    Ok(std::ffi::OsStr::from_bytes(target.as_bytes()).into())
+}
 
 /// Where each link followed by hand ends; `None` while that is not known.
 type Ends = BTreeMap<PathBuf, Option<PathBuf>>;
 
 impl Boundary {
     fn new(root: &Path) -> io::Result<Self> {
-        Ok(Self(root.canonicalize()?))
+        let root = root.canonicalize()?;
+        let id = identity(&root)?;
+        Ok(Self(root, id))
+    }
+
+    /// Whether `path`, which no link is part of, is in the workspace. A file system that
+    /// folds case has other names for it.
+    fn holds(&self, path: &Path) -> bool {
+        let same = |above: &Path| identity(above).is_ok_and(|id| id == self.1);
+        path.starts_with(&self.0) || path.ancestors().any(same)
     }
 
     /// A path that `run` names, from its directory `cwd`. A missing one is named as
@@ -195,7 +259,8 @@ impl Boundary {
 
     /// Refuse a link that leads out. One already there would redirect an
     /// entry about to be unpacked, and one just unpacked would redirect a
-    /// later use. A dangling link counts by where its target would be.
+    /// later use. A dangling link counts by where its target would be, and one
+    /// that can lead nowhere is no danger.
     fn check_links(&self) -> io::Result<()> {
         self.walk_links(|_| {})
     }
@@ -246,7 +311,9 @@ impl Boundary {
         } else {
             relative
         };
-        io::Error::new(error.kind(), format!("{}: {error}", name.display()))
+        let path = name.to_owned();
+        let cause = error.to_string();
+        io::Error::new(error.kind(), Unfit { path, cause })
     }
 
     fn open_dir(&self, dir: &Path, ends: &mut Ends) -> io::Result<Option<rustix::fs::Dir>> {
@@ -287,17 +354,11 @@ impl Boundary {
         Ok(metadata.is_dir())
     }
 
-    fn check_link(&self, path: &Path, ends: &mut Ends) -> io::Result<()> {
-        match self.resolve(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => self.check_dangling(path, ends),
-            other => other.map(drop),
-        }
-    }
-
-    /// Follow `link` by hand. A name that does not exist yet stands for a
-    /// file or directory that can still be made there. Each link is followed
-    /// once, and one that needs its own end has none, so no count is needed.
-    fn check_dangling(&self, link: &Path, ends: &mut Ends) -> io::Result<()> {
+    /// Read where `link` leads, name by name, so that the system follows no link. A
+    /// name that does not exist yet, or is below a file, stands for a file or directory
+    /// that can still be made there. Each link is read once, and one that needs its own
+    /// end leads nowhere, so no count is needed.
+    fn check_link(&self, link: &Path, ends: &mut Ends) -> io::Result<()> {
         use std::path::Component;
         let mut at = PathBuf::new();
         // What is left of each path, and the link whose target it is.
@@ -319,10 +380,11 @@ impl Boundary {
             if !matches!(part, Component::Normal(_)) {
                 continue;
             }
-            match std::fs::read_link(&at) {
+            match read_link(&at) {
                 Ok(target) => match ends.get(&at) {
                     Some(Some(end)) => at = end.clone(),
-                    Some(None) => return Err(io::Error::other("link leads to itself")),
+                    // Without an end, neither has any link that is still open here.
+                    Some(None) => return Ok(()),
                     None => {
                         ends.insert(at.clone(), None);
                         let link = at.clone();
@@ -333,12 +395,16 @@ impl Boundary {
                 Err(e)
                     if matches!(
                         e.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::NotADirectory
+                            | io::ErrorKind::InvalidInput
                     ) => {}
+                // The name alone is too long, so nothing can have it.
+                Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => return Ok(()),
                 Err(e) => return Err(e),
             }
         }
-        if at.starts_with(&self.0) {
+        if self.holds(&at) {
             Ok(())
         } else {
             Err(io::Error::other("link leaves the test workspace"))
@@ -512,6 +578,12 @@ pub fn run() -> ExitCode {
                 Some(e) if e.is::<Blocked>() => BLOCKED,
                 _ => REFUSED,
             };
+            if let Some(Unfit { path, cause }) = e.get_ref().and_then(|e| e.downcast_ref()) {
+                eprintln!(
+                    "{UNFIT}{}",
+                    serde_json::json!([path.as_os_str().as_bytes(), cause])
+                );
+            }
             eprintln!("{mark}{}", crate::redact::single_line(&e.to_string(), 240));
             ExitCode::from(125)
         }
@@ -546,7 +618,7 @@ fn walk_rechecks_a_listed_directory_before_opening_it() {
             Some("../../..") => {
                 assert_eq!(
                     result.unwrap_err().to_string(),
-                    "parent/work: path leaves the test workspace"
+                    "parent/work: link leaves the test workspace"
                 );
                 fs::remove_file(&dir).unwrap();
             }
@@ -555,6 +627,134 @@ fn walk_rechecks_a_listed_directory_before_opening_it() {
                 fs::remove_file(&dir).unwrap();
             }
         }
+    }
+}
+
+/// hgl-ai#7509: a link through a file, which a test had left, stopped the next step.
+#[test]
+fn a_link_that_leads_nowhere_stops_no_step_and_one_that_leads_out_is_named() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("pack");
+    fs::create_dir_all(root.join("left")).unwrap();
+    fs::create_dir(tmp.path().join("outside")).unwrap();
+    fs::write(root.join("left/file"), []).unwrap();
+    let boundary = Boundary::new(&root).unwrap();
+    let long = "x".repeat(300);
+    for (name, target) in [
+        ("nothing", "none"),
+        ("through", "file/none"),
+        ("through-up", "file/../none"),
+        ("self", "self"),
+        ("one", "two/more"),
+        ("two", "./one"),
+        ("to-loop", "one/../../.."),
+        ("long", &long),
+        ("inside", ".."),
+    ] {
+        symlink(target, root.join("left").join(name)).unwrap();
+    }
+    boundary.check_links().unwrap();
+    let link = root.join("left/away");
+    for target in ["../../outside", "../../none", "file/../../../none"] {
+        symlink(target, &link).unwrap();
+        let error = boundary.check_links().unwrap_err();
+        let Unfit { path, cause } = error.get_ref().unwrap().downcast_ref().unwrap();
+        assert_eq!(path, Path::new("left/away"), "{target}");
+        assert_eq!(cause, "link leaves the test workspace", "{target}");
+        fs::remove_file(&link).unwrap();
+    }
+}
+
+/// macOS folds case, and a link can spell the workspace in another one.
+#[test]
+fn a_link_is_inside_by_the_identity_of_the_workspace() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let at = tmp.path().canonicalize().unwrap();
+    let (root, other) = (at.join("pack"), at.join("PACK"));
+    fs::create_dir(&root).unwrap();
+    let folds = other.symlink_metadata().is_ok();
+    let boundary = Boundary::new(&root).unwrap();
+    for (target, inside) in [
+        (other.clone(), folds),
+        (other.join("missing/file"), folds),
+        (other.join("../outside"), false),
+    ] {
+        let link = root.join("link");
+        symlink(&target, &link).unwrap();
+        assert_eq!(boundary.check_links().is_ok(), inside, "{target:?}");
+        fs::remove_file(&link).unwrap();
+    }
+    // The same directory by another name, on any file system.
+    let moved = at.join("moved");
+    fs::rename(&root, &moved).unwrap();
+    assert!(boundary.holds(&moved.join("missing/file")));
+    assert!(!boundary.holds(&at.join("outside")));
+}
+
+#[test]
+fn a_link_is_followed_past_the_longest_path_of_the_system() {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    let limit = libc::PATH_MAX as usize;
+    let tmp = tempfile::tempdir().unwrap();
+    let at = tmp.path().canonicalize().unwrap();
+    let root = at.join("pack");
+    fs::create_dir(&root).unwrap();
+    let boundary = Boundary::new(&root).unwrap();
+    let chain = |name: &str, len: usize| {
+        let part = name.repeat(100);
+        vec![part; len / 101].join("/")
+    };
+    // Nothing is there. Each name and the target are short enough, the whole path is not.
+    let mut target = chain("m", limit - 110) + "/";
+    target += &"m".repeat(limit - 2 - target.len());
+    assert!(root.as_os_str().len() + target.len() > limit);
+    symlink(target, root.join("missing")).unwrap();
+    boundary.check_links().unwrap();
+    // Two directories, each with a short path, and then one below the other.
+    let (upper, lower) = (chain("u", limit * 3 / 5), chain("l", limit * 3 / 5));
+    fs::create_dir_all(root.join(&upper)).unwrap();
+    fs::create_dir_all(at.join(&lower)).unwrap();
+    symlink(at.join("outside"), at.join(&lower).join("out")).unwrap();
+    symlink(&root, at.join(&lower).join("in")).unwrap();
+    let top = "l".repeat(100);
+    let (short, deep) = (at.join(&top), root.join(&upper).join(&top));
+    symlink(&upper, root.join("upper")).unwrap();
+    let cases = [("in", true), ("out", false), ("none", true)];
+    for (name, _) in cases {
+        symlink(format!("upper/{lower}/{name}"), root.join(name)).unwrap();
+    }
+    // A path leads through a directory that can be searched and not listed.
+    let set =
+        |dir: &Path, mode| fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    let below: Vec<_> = at.join(&lower).ancestors().map(Path::to_owned).collect();
+    let below = below.iter().take_while(|dir| **dir != short);
+    let below: Vec<_> = below.collect();
+    let mut got = Vec::new();
+    for mode in [0o700, 0o100] {
+        below.iter().for_each(|dir| set(dir, mode));
+        fs::rename(&short, &deep).unwrap();
+        set(&deep, mode);
+        set(deep.parent().unwrap(), mode);
+        for (name, inside) in cases {
+            let ends = boundary.check_link(&root.join(name), &mut Ends::new());
+            got.push((mode, name, inside, ends));
+        }
+        // Back to where each path is short, and open, so that all can be removed.
+        set(deep.parent().unwrap(), 0o700);
+        set(&deep, 0o700);
+        fs::rename(&deep, &short).unwrap();
+        below.iter().rev().for_each(|dir| set(dir, 0o700));
+    }
+    for (mode, name, inside, ends) in got {
+        assert_eq!(ends.is_ok(), inside, "{mode:o} {name}: {ends:?}");
     }
 }
 

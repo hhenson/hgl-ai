@@ -252,6 +252,7 @@ async fn give_again(f: &Fleet, m: &Message) {
         hub: String::new(),
         credential: PathBuf::new(),
         agent: None,
+        held: false,
         signer: None,
         installer: None,
         file: f.opts.file.clone(),
