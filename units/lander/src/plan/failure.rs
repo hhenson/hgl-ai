@@ -3,8 +3,6 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
-mod reason;
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct TrainFailure {
     /// Of a unit train. A train of the whole repository has one target: [Self::unit].
@@ -86,41 +84,41 @@ fn describe(record: &Value, step: &Value, room: usize) -> String {
     })
 }
 
+/// Older records have only the tester's flattened excerpt. Keep its order and
+/// report the total without claiming a boundary the record doesn't contain.
 fn reasons(prefix: &str, message: &str, room: usize) -> String {
-    let (blocks, total) = reason::blocks(message);
-    // Count only blocks with space for text. Reserve the count before the label.
-    for shown in (0..=blocks.len()).rev() {
-        let more = total.saturating_sub(shown);
-        let suffix = if more == 0 {
-            String::new()
-        } else {
-            format!(" (+{more} more)")
-        };
-        let need = suffix.len() + shown + 2 * shown.saturating_sub(1);
-        if need > room {
-            continue;
+    let excerpt = message
+        .lines()
+        .take_while(|line| {
+            *line != "[the last lines]"
+                && !line.starts_with("[reasons ")
+                && !line.starts_with("[no reason found;")
+        })
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let counts = message
+        .lines()
+        .last()
+        .and_then(|line| line.strip_prefix("[reasons "))
+        .and_then(|line| line.split_once(", shown "))
+        .and_then(|(n, shown)| Some((n.parse::<usize>().ok()?, shown.split_once(';')?.0)));
+    let suffix = match counts {
+        Some((n, "1" | "at most 1")) if n > 1 && !excerpt.is_empty() => {
+            format!(" (+{} more)", n - 1)
         }
-        // A long test name should leave room for the reason itself.
-        let mut text = cut(prefix, (room - need).min(room / 2));
-        let available = room - text.len() - suffix.len();
-        match &blocks[..shown] {
-            [first, second] => {
-                // Reserve the second block's share, returning any unused space
-                // to the first before cutting it.
-                let space = available - 2;
-                let reserved = second.len().min(space / 2);
-                let first = cut(first, space - reserved);
-                text.push_str(&first);
-                text.push_str("; ");
-                text.push_str(&cut(second, space - first.len()));
-            }
-            [first] => text.push_str(&cut(first, available)),
-            _ => {}
-        }
-        text.push_str(&suffix);
-        return text;
+        Some((n, _)) if n > 1 => format!(" ({n} reasons)"),
+        _ => String::new(),
+    };
+    let space = room.saturating_sub(suffix.len());
+    if space == 0 {
+        return String::new();
     }
-    String::new()
+    let mut text = cut(prefix, space / 2);
+    text.push_str(&cut(&excerpt, space - text.len()));
+    text.push_str(&suffix);
+    text
 }
 
 struct Step<'a> {
@@ -317,6 +315,9 @@ impl TrainFailure {
             }
         }
         let required: usize = steps.iter().map(|s| s.head.len() + s.command.len()).sum();
+        if required > standing::LINE {
+            return Self::compact(records, ask);
+        }
         let mut why = String::new();
         if context.len() + required <= standing::LINE {
             why.push_str(context);
@@ -330,6 +331,41 @@ impl TrainFailure {
             why.push_str(&step.command);
         }
         standing::line(&why)
+    }
+
+    /// When even the headers fill the line, use the log command itself as the
+    /// identifier. Keep each command and step name whole, including on overflow.
+    fn compact(records: &[(&Self, Value)], ask: &LandAsk) -> String {
+        let mut parts = Vec::new();
+        for (failure, record) in records {
+            let command = failure.command(record, ask);
+            let id = command
+                .strip_prefix(". ")
+                .unwrap_or_else(|| failure.failed_id());
+            let target = failure.unit.as_deref().unwrap_or_default();
+            let head = format!("{target} {} {id}:", failure.platform);
+            parts.push(head.trim_start().to_owned());
+            for step in rows(&record["steps"]).filter(|s| s["status"] == "fail") {
+                parts.push(step["name"].as_str().unwrap_or_default().to_owned());
+            }
+        }
+        let line = parts.join(" ");
+        if line.len() <= standing::LINE {
+            return standing::line(&line);
+        }
+        const OMITTED: &str = " [more failures omitted]";
+        let mut line = String::new();
+        for part in parts {
+            if line.len() + 1 + part.len() + OMITTED.len() > standing::LINE {
+                break;
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(&part);
+        }
+        line.push_str(OMITTED);
+        standing::line(&line)
     }
 
     /// Recheck the failed upper bound even after a passing probe.
@@ -364,24 +400,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_parser_lead_is_separate_from_the_two_comparisons() {
+    fn flattened_reports_keep_their_first_line_and_the_testers_count() {
+        for report in ["it is\nerror: so", "m\nerror: e"] {
+            let message = format!("{report}\n[reasons 2, shown 2; output: LOG]");
+            let expected = format!("case: {} (2 reasons)", report.replace('\n', " "));
+            assert_eq!(reasons("case: ", &message, 100), expected);
+        }
         let message = "parser lead\n  left: 1\n right: 2\n  left: 3\n right: 4\n\
                        error: later\n[reasons 3, shown 3; output: LOG]";
         assert_eq!(
             reasons("case: ", message, 100),
-            "case:   left: 1  right: 2;   left: 3  right: 4 (+1 more)"
+            "case: parser lead left: 1 right: 2 left: 3 right: 4 error: later (3 reasons)"
         );
         let panic = "thread 'a' panicked at a.rs:1:1:\nassertion failed: a\n\
                      left: 1\n right: 2\nerror: b\nerror: c\n[reasons 3, shown 3; output: LOG]";
         let shown = reasons("", panic, 100);
-        assert!(shown.ends_with("right: 2; error: b (+1 more)"), "{shown}");
+        assert!(
+            shown.ends_with("right: 2 error: b error: c (3 reasons)"),
+            "{shown}"
+        );
     }
 
     #[test]
-    fn the_count_uses_the_blocks_that_fit_and_the_blocks_saved() {
-        let message = "error: a\nerror: b\n[reasons 5, shown 2; output: LOG]";
-        let short = reasons(&"long".repeat(100), message, 11);
-        assert!(short.ends_with("e (+4 more)"), "{short}");
+    fn a_shortened_message_keeps_its_total_and_indentation_uses_no_room() {
+        let message =
+            "  left: 1\n right: 2\n  left: 3\n right: 4\n[reasons 2, shown 2; output: LOG]";
+        assert_eq!(reasons("", message, 4), "");
+        assert_eq!(reasons("", message, 16), "left (2 reasons)");
         let saved = "error: a\n[reasons 5, shown at most 1; output: LOG]";
         assert_eq!(reasons("case: ", saved, 100), "case: error: a (+4 more)");
     }

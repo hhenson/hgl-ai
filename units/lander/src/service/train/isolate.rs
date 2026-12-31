@@ -434,14 +434,13 @@ mod tests {
             "tests failed: run-1",
             "step unit: suite:",
             "executable  one",
-            "executable  two",
-            "(+3 more)",
+            "(5 reasons)",
             "step check: exit 1",
             "step doc: case: error: missing link",
         ] {
             assert!(why.contains(text), "{why}");
         }
-        assert!(!why.contains("executable  three"), "{why}");
+        assert!(!why.contains("[the last lines]"), "{why}");
         assert!(!why.contains("step fmt"), "{why}");
         assert!(why.ends_with("hgl-ai test log run-1"), "{why}");
         ask.issue = Some(13);
@@ -450,6 +449,51 @@ mod tests {
             other.contains("run-1") && !other.contains("hgl-ai test log"),
             "{other}"
         );
+    }
+
+    #[test]
+    fn the_compact_refusal_keeps_all_ids_and_names_or_marks_overflow() {
+        let (mut ask, _) = member(7, "bravo");
+        ask.issue = Some(12);
+        let failures: Vec<_> = (0..3)
+            .map(|n| {
+                let mut saved = json!(failure("bravo"));
+                saved["run"] = json!([format!("20261220-090000-ab000{n}"), 4]);
+                serde_json::from_value::<plan::TrainFailure>(saved).unwrap()
+            })
+            .collect();
+        let names = ["unit", "contracts", "check", "fmt"];
+        let steps: Vec<_> = names
+            .iter()
+            .map(|name| json!({"name":name,"status":"fail"}))
+            .collect();
+        let mut records: Vec<_> = failures
+            .iter()
+            .map(|f| {
+                (
+                    f,
+                    json!({"repo":"demo", "about":{"issue":12}, "steps":steps}),
+                )
+            })
+            .collect();
+        let why = plan::TrainFailure::told(&records, &ask, "");
+        assert!(why.len() <= LINE && !why.contains("omitted"), "{why}");
+        for failure in &failures {
+            assert!(
+                why.contains(&format!("hgl-ai test log {}", failure.failed_id())),
+                "{why}"
+            );
+        }
+        for name in names {
+            assert_eq!(why.matches(name).count(), 3, "{why}");
+        }
+        records[2].1["steps"][3]["name"] = json!("x".repeat(LINE));
+        let why = plan::TrainFailure::told(&records, &ask, "");
+        assert!(
+            why.len() <= LINE && why.ends_with("[more failures omitted]"),
+            "{why}"
+        );
+        assert!(!why.contains("xxx"), "{why}");
     }
 
     #[tokio::test(start_paused = true)]
