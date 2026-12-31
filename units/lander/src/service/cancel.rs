@@ -152,7 +152,8 @@ impl Work {
     /// AskedOn remembers bases, including expired and completed ones. Check
     /// the physical gates instead, including retries and the gap between a
     /// build passing and the tester taking its release run.
-    pub(super) async fn gates_running(&self, h: &dyn Hub, repo: &str) -> Result<bool> {
+    pub(super) async fn gate_wait(&self, h: &dyn Hub, repo: &str) -> Result<Option<String>> {
+        let mut running = BTreeSet::new();
         let builds = self.builds(h).await?;
         let mut tests = BTreeSet::new();
         for doc in builds.values() {
@@ -170,7 +171,7 @@ impl Work {
                 continue;
             }
             if pending(b) {
-                return Ok(true);
+                running.insert(b["id"].as_str().context("missing gate build id")?);
             }
             if b["status"] == "pass" && b["test"].is_object() {
                 tests.insert(b["id"].as_str().context("missing gate build id")?);
@@ -186,14 +187,31 @@ impl Work {
             let r = &doc.value;
             if r["repo"] == repo && r["purpose"] == "gate" && plan::automatic_release(r) {
                 if pending(r) {
-                    return Ok(true);
+                    running.insert(r["build"].as_str().context("missing test build id")?);
                 }
                 if let Some(id) = r["build"].as_str() {
                     tests.remove(id);
                 }
             }
         }
-        Ok(!tests.is_empty())
+        let mut reasons = Vec::new();
+        for (what, ids) in [
+            ("no automatic test claimed", tests),
+            ("queued or running", running),
+        ] {
+            if !ids.is_empty() {
+                reasons.push(format!(
+                    "{what} for {}",
+                    ids.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
+        Ok((!reasons.is_empty()).then(|| {
+            format!(
+                "waiting for individual gates to finish, {}",
+                reasons.join("; ")
+            )
+        }))
     }
 
     /// A changed base or policy invalidates a decision, but leaves its
