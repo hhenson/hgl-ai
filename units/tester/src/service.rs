@@ -304,7 +304,7 @@ impl Tester {
             }
             "evt.builder.built" => {
                 // Validate the declared version without falling back to an older reader.
-                ensure!(matches!(m.env.v, 1..=3), "unsupported version");
+                ensure!(matches!(m.env.v, 1..=4), "unsupported version");
                 format!("evt.builder.built.v{}", m.env.v)
             }
             kind => format!("{kind}.v1"),
