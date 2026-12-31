@@ -1178,8 +1178,11 @@ async fn begin(
     };
     let now = step(hub, thread, id, &Step::Begin(made), limits).await?;
     if now.state != ProposalState::Doing {
-        // It has its end, so nothing goes out any more.
-        forget(hub, &name).await?;
+        // It has its end, so nothing goes out any more. The question of its tap can be open, and
+        // [`send`] deletes the document after that.
+        if !(resumed && was_taken(now.state) && judged_by_its_tap(s, &doing)) {
+            forget(hub, &name).await?;
+        }
         return Ok(not_asked(thread, &now));
     }
     tell(hub, thread, id, &doing, resumed, limits).await?;
@@ -1302,6 +1305,36 @@ async fn end(
     how: std::result::Result<Option<Change>, String>,
     limits: &Limits,
 ) -> Result<()> {
+    record_end(hub, thread, id, doing, how, limits).await?;
+    forget(hub, &doing_name(thread, id)).await
+}
+
+/// [`end`] of what [`send`] sent. The document of a rule that is [`judged_by_its_tap`] stays until
+/// the question of its tap is over: by it another instance asks that again after a stop.
+async fn end_sent(
+    hub: &dyn Hub,
+    thread: &str,
+    s: &Proposed,
+    doing: &Doing,
+    how: std::result::Result<Option<Change>, String>,
+    limits: &Limits,
+) -> Result<()> {
+    let id = &s.proposal.id;
+    match judged_by_its_tap(s, doing) {
+        true => record_end(hub, thread, id, doing, how, limits).await,
+        false => end(hub, thread, id, doing, how, limits).await,
+    }
+}
+
+/// Write the end of an act on the record.
+async fn record_end(
+    hub: &dyn Hub,
+    thread: &str,
+    id: &str,
+    doing: &Doing,
+    how: std::result::Result<Option<Change>, String>,
+    limits: &Limits,
+) -> Result<()> {
     let (state, change, reason) = match how {
         Ok(change) => (ProposalState::Done, change, None),
         Err(why) => (ProposalState::Refused, None, Some(why)),
@@ -1315,7 +1348,7 @@ async fn end(
         change,
     };
     step(hub, thread, id, &Step::End(&end), limits).await?;
-    forget(hub, &doing_name(thread, id)).await
+    Ok(())
 }
 
 /// Delete the document of an act that has its end.
@@ -1614,7 +1647,7 @@ async fn stale(
     let leave = match row(&rules, s).and_then(|leave| free.map(|()| leave)) {
         Ok(leave) => leave,
         Err(why) => {
-            end(hub, thread, id, doing, Err(why.0), limits).await?;
+            end_sent(hub, thread, s, doing, Err(why.0), limits).await?;
             return Ok(Sent::Ended);
         }
     };
@@ -2322,15 +2355,15 @@ fn is_late(reply: &Reply) -> bool {
 async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent> {
     let tuning = live.refresh();
     let limits = &tuning.limits();
+    let until = hub.clock().now() + tuning.act_wait();
     // The state before the act: one that is left over is then seen as that also where the
     // owner taps again meanwhile.
     let now = thread_doc(hub, thread).await?;
     let now = now.and_then(|(t, _)| t.proposal(id).map(|p| p.state));
     let name = doing_name(thread, id);
-    // An end is final. The document goes unread, since one that cannot be read is ended so.
-    if now.is_some_and(ProposalState::ended) {
-        forget(hub, &name).await?;
-        return Ok(Sent::Ended);
+    // An end is final. The document goes, also one that cannot be read.
+    if let Some(now) = now.filter(|now| now.ended()) {
+        return clear_up(hub, thread, id, now, until).await;
     }
     let doing = match read::<Doing>(hub, &name).await {
         Ok(Some(doing)) => doing,
@@ -2369,11 +2402,8 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
         Some(ProposalState::Doing) => {}
         // The record does not say so yet: what let it through comes again, and goes on with it.
         None | Some(ProposalState::Waiting) => return Ok(Sent::Ended),
-        // The unit was stopped before the document went. Nothing goes out any more.
-        Some(_) => {
-            forget(hub, &name).await?;
-            return Ok(Sent::Ended);
-        }
+        // The unit was stopped before the document went. The act goes out no more.
+        Some(now) => return clear_up(hub, thread, id, now, until).await,
     }
     let (draft, body) = match &doing.out {
         Out::Write { body } => (Draft::new(WRITE, body.clone()).v(WRITE_V), body),
@@ -2393,26 +2423,72 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
             return Ok(Sent::Ended);
         }
     };
-    let until = hub.clock().now() + tuning.act_wait();
     let act = asks(hub, thread, &s, &doing, draft, until, limits);
-    let tapped = doing.by == Leave::Tap && s.proposal.act == Act::Rule;
-    // A button has no card that is counted.
-    if !tapped || s.button || s.since.free.is_some() {
+    if !judged_by_its_tap(&s, &doing) {
         return act.await;
     }
     // Only the cards are counted by it, so the act waits for no part of it.
-    let question = needs_a_tap(hub, thread, id, &doing, body, until);
+    let question = async {
+        if s.since.free.is_none() {
+            needs_a_tap(hub, thread, id, &doing, body, until).await;
+        }
+    };
     tokio::pin!(act, question);
-    let sent = tokio::select! {
+    let (sent, asked) = tokio::select! {
         // The question goes first: after the change it has no answer.
         biased;
-        () = &mut question => return act.await,
-        sent = &mut act => sent?,
+        () = &mut question => (act.await?, true),
+        sent = &mut act => (sent?, false),
     };
     if matches!(sent, Sent::Ended) {
-        question.await;
+        if !asked {
+            question.await;
+        }
+        forget(hub, &name).await?;
     }
     Ok(sent)
+}
+
+/// Whether the card of `doing` is counted by whether its change needed the tap. A button has no
+/// card that is counted.
+fn judged_by_its_tap(s: &Proposed, doing: &Doing) -> bool {
+    doing.by == Leave::Tap && s.proposal.act == Act::Rule && !s.button
+}
+
+/// Whether an act in the state `now` was let through and has its end.
+fn was_taken(now: ProposalState) -> bool {
+    matches!(now, ProposalState::Done | ProposalState::Refused)
+}
+
+/// Delete the document of an act that has its end, `now`. Where a stop came before it was written
+/// down whether a rule needed its tap, that is asked again first, until `until`. It is the same
+/// request, so the hub gives the reply from before the change; one that never went out before the
+/// change says nothing now ([`without_a_tap`]).
+async fn clear_up(
+    hub: &dyn Hub,
+    thread: &str,
+    id: &str,
+    now: ProposalState,
+    until: Time,
+) -> Result<Sent> {
+    let name = doing_name(thread, id);
+    if was_taken(now) {
+        let doing = match read::<Doing>(hub, &name).await {
+            Err(Error::Hub(HubError::Invalid(_))) => None,
+            doing => doing?,
+        };
+        if let Some(doing) = doing
+            && let Out::Rule { body } = &doing.out
+            && let Some(s) = known(hub, thread, id).await?
+            && judged_by_its_tap(&s, &doing)
+            && s.since.free.is_none()
+            && s.tries <= doing.tries
+        {
+            needs_a_tap(hub, thread, id, &doing, body, until).await;
+        }
+    }
+    forget(hub, &name).await?;
+    Ok(Sent::Ended)
 }
 
 /// Send the request `draft` of `doing`, and go on with its answer.
@@ -2480,7 +2556,7 @@ async fn asks(
         },
         State::Done => change(doing, body, &value, at).map(Some),
     };
-    end(hub, thread, id, doing, how, limits).await?;
+    end_sent(hub, thread, s, doing, how, limits).await?;
     Ok(Sent::Ended)
 }
 
