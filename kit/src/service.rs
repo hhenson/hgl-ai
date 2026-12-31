@@ -2567,6 +2567,40 @@ impl Hub for Fence {
         self.hub.control_inbox(durable, name).await
     }
 
+    async fn expiring_note_inbox(
+        &self,
+        durable: &str,
+        seat: &Seat,
+        idle: std::time::Duration,
+    ) -> Result<crate::NoteInbox> {
+        self.hub.expiring_note_inbox(durable, seat, idle).await
+    }
+
+    async fn expiring_control_inbox(
+        &self,
+        durable: &str,
+        name: &str,
+        idle: std::time::Duration,
+    ) -> Result<crate::NoteInbox> {
+        self.hub.expiring_control_inbox(durable, name, idle).await
+    }
+
+    async fn note_readers(&self) -> Result<Vec<(String, Vec<String>)>> {
+        self.hub.note_readers().await
+    }
+
+    async fn retire_note_reader(
+        &self,
+        durable: &str,
+        after: std::time::Duration,
+        empty_only: bool,
+    ) -> Result<bool> {
+        self.open(durable)?;
+        self.hub
+            .retire_note_reader(durable, after, empty_only)
+            .await
+    }
+
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
         self.hub.fetch(id).await
     }

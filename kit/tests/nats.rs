@@ -14,12 +14,15 @@ mod sample;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_nats::jetstream::{consumer::DeliverPolicy, stream::Stream};
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use hgl_ai_kit::hub::cred::Credential;
-use hgl_ai_kit::hub::nats::{MAX_MESSAGE_BYTES, NatsHub, bucket, reply_subject, request_consumer};
+use hgl_ai_kit::hub::nats::{
+    MAX_MESSAGE_BYTES, NatsHub, bucket, consumer_name, reply_subject, request_consumer,
+};
 use hgl_ai_kit::hub::{Answer, Draft, Hub, HubError};
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 use hgl_ai_kit::testing::hub_suite::{self, Fixture};
@@ -195,6 +198,18 @@ impl Fixture for Nats {
             .timestamp_nanos_opt()
             .unwrap();
         assert_eq!(i128::from(nanos), raw.time.unix_timestamp_nanos());
+    }
+
+    async fn end_note_reader(&self, reader: &dyn Hub, durable: &str, after: Duration) {
+        // The hub says that it removed the consumer.
+        let name = consumer_name(reader.identity(), durable);
+        let client = self.hub.admin_client();
+        let ended = format!("$JS.EVENT.ADVISORY.CONSUMER.DELETED.NOTE.{name}");
+        let mut ended = client.subscribe(ended).await.unwrap();
+        client.flush().await.unwrap();
+        let retired = reader.retire_note_reader(durable, after, false).await;
+        assert!(retired.unwrap());
+        ended.next().await.expect("the end of the consumer");
     }
 
     fn clock(&self) -> &ScriptedClock {

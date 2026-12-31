@@ -39,9 +39,9 @@ use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
     Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
     Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
-    check_durable, check_event_filters, check_inbox_filters, check_message_stream, check_name,
-    control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_token, matches,
-    needs_host, reply_kind, stream_and_subject, unit_of,
+    check_durable, check_event_filters, check_inbox_filters, check_limit, check_message_stream,
+    check_name, control_inbox_filters, covers, event_step, first_after, gap_before, is_host,
+    is_token, matches, needs_host, reply_kind, stream_and_subject, unit_of,
 };
 use crate::testing::layout::DUPLICATE_WINDOW;
 use crate::way::is_late;
@@ -125,6 +125,11 @@ struct Reader {
     initial_floor: u64,
     /// Last sequence delivered, preserved through filter changes and redelivery.
     through: u64,
+    /// Of a reader of notes: it is removed once no stream of it was open for so long,
+    /// counted from `active`. An open stream is one that pulls. Zero is no limit.
+    idle: Duration,
+    /// When it was opened, its limit was set, or its last stream was dropped.
+    active: Time,
 }
 
 struct RecordedEvent {
@@ -296,7 +301,15 @@ impl State {
     }
 
     // A mixed durable has a separate JetStream consumer on each stream.
-    fn open_readers(&mut self, name: &str, filters: &[String], now: Time, update: bool) {
+    // An update sets the inactivity limit of the notes' one to `idle`, as on NATS.
+    fn open_readers(
+        &mut self,
+        name: &str,
+        filters: &[String],
+        idle: Duration,
+        now: Time,
+        update: bool,
+    ) {
         let c = self.consumers.entry(name.to_owned()).or_default();
         for stream in [EVENTS, NOTES] {
             if !update && c.readers.contains_key(stream) {
@@ -332,9 +345,67 @@ impl State {
                     filters: Vec::new(),
                     initial_floor,
                     through: initial_floor,
+                    idle: Duration::ZERO,
+                    active: now,
                 }
             });
             reader.filters = selected;
+            if stream == NOTES {
+                reader.idle = idle;
+                reader.active = now;
+            }
+        }
+    }
+
+    /// Delete one durable of the consumer `name`, leaving the messages.
+    fn remove_reader(&mut self, name: &str, stream: &str) {
+        let Some(c) = self.consumers.get_mut(name) else {
+            return;
+        };
+        let Some(reader) = c.readers.remove(stream) else {
+            return;
+        };
+        for ((s, _), order) in &self.orders {
+            if *s == stream {
+                c.acked.remove(order);
+                c.taken.remove(order);
+                let delivered = c.delivered.remove(order);
+                if stream == NOTES
+                    && let Some(count) = delivered
+                {
+                    c.past_note_deliveries
+                        .insert((reader.created, *order), count);
+                }
+            }
+        }
+        if stream == NOTES {
+            c.note_filters.clear();
+            c.pending_notes.clear();
+        }
+    }
+
+    /// Delete each note reader whose inactivity limit has passed.
+    fn expire(&mut self, clock: &dyn Clock) {
+        let limited = |c: &Consumer| {
+            let reader = c.readers.get(NOTES)?;
+            (c.open_notes.is_empty() && !reader.idle.is_zero())
+                .then_some((reader.active, reader.idle))
+        };
+        // The clock is read only where a reader can end.
+        if !self.consumers.values().any(|c| limited(c).is_some()) {
+            return;
+        }
+        let now = clock.now();
+        let over: Vec<String> = (self.consumers.iter())
+            .filter(|(_, c)| {
+                limited(c).is_some_and(|(active, idle)| {
+                    (now - active).to_std().is_ok_and(|quiet| quiet >= idle)
+                })
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in over {
+            self.remove_reader(&name, NOTES);
         }
     }
 
@@ -728,31 +799,8 @@ impl MemoryHub {
 
     /// Delete just one durable, leaving the messages available to a new reader.
     pub fn remove_reader(&self, identity: &str, durable: &str, stream: &str) {
-        let mut state = self.lock();
-        let state = &mut *state;
-        let Some(c) = state.consumers.get_mut(&format!("{identity}\0{durable}")) else {
-            return;
-        };
-        let Some(reader) = c.readers.remove(stream) else {
-            return;
-        };
-        for ((s, _), order) in &state.orders {
-            if *s == stream {
-                c.acked.remove(order);
-                c.taken.remove(order);
-                let delivered = c.delivered.remove(order);
-                if stream == NOTES
-                    && let Some(count) = delivered
-                {
-                    c.past_note_deliveries
-                        .insert((reader.created, *order), count);
-                }
-            }
-        }
-        if stream == NOTES {
-            c.note_filters.clear();
-            c.pending_notes.clear();
-        }
+        self.lock()
+            .remove_reader(&format!("{identity}\0{durable}"), stream);
     }
 
     /// Delete `stream` with all that it holds and make it again, as an administrator may:
@@ -939,8 +987,11 @@ impl MemoryHub {
         self.lock().replies.get(subject).cloned()
     }
 
+    /// The state as it is at this time of the clock.
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.expire(self.clock.as_ref());
+        state
     }
 
     fn bump(&self) {
@@ -948,12 +999,13 @@ impl MemoryHub {
     }
 
     /// All filters start with a literal stream prefix. A seat inbox also
-    /// checks its durable and inherited deliveries on every pull.
+    /// checks its durable and inherited deliveries on every pull; `inbox` is its
+    /// name and its inactivity limit.
     fn deliveries(
         &self,
         consumer: String,
         filters: Vec<String>,
-        inbox: Option<String>,
+        inbox: Option<(String, Duration)>,
     ) -> Deliveries {
         let rx = self.changed.subscribe();
         if inbox.is_none()
@@ -961,8 +1013,9 @@ impl MemoryHub {
                 .iter()
                 .any(|f| matches!(stream_of(f), Some(EVENTS | NOTES)))
         {
+            let now = self.clock.now();
             self.lock()
-                .open_readers(&consumer, &filters, self.clock.now(), true);
+                .open_readers(&consumer, &filters, Duration::ZERO, now, true);
         }
         let open = Open::new(self, &consumer, &filters);
         futures::stream::try_unfold((self.clone(), rx, open), move |(hub, mut rx, open)| {
@@ -980,10 +1033,11 @@ impl MemoryHub {
                                 .any(|s| s != REQUESTS && !c.readers.contains_key(s))
                         });
                         if lost {
-                            state.open_readers(&consumer, &filters, hub.clock.now(), false);
+                            let idle = inbox.as_ref().map_or(Duration::ZERO, |(_, idle)| *idle);
+                            state.open_readers(&consumer, &filters, idle, hub.clock.now(), false);
                         }
                         let c = state.consumers.entry(consumer.clone()).or_default();
-                        if let Some(durable) = &inbox {
+                        if let Some((durable, _)) = &inbox {
                             check_inbox_filters(durable, &c.note_filters, &filters)?;
                         }
                         let found = state
@@ -1107,6 +1161,9 @@ impl Open {
             let mut state = self.hub.lock();
             let c = state.consumers.entry(self.consumer.clone()).or_default();
             f(&mut c.open_notes, &self.notes);
+            if let Some(reader) = c.readers.get_mut(NOTES) {
+                reader.active = self.hub.clock.now();
+            }
         }
         self.hub.bump();
     }
@@ -1607,8 +1664,9 @@ impl MemoryClient {
         .boxed()
     }
 
-    /// The inbox `durable` on the note subjects `filters`.
-    fn inbox(&self, durable: &str, filters: Vec<String>) -> Result<NoteInbox> {
+    /// The inbox `durable` on the note subjects `filters`, with the inactivity limit
+    /// `idle`; zero is none.
+    fn inbox(&self, durable: &str, filters: Vec<String>, idle: Duration) -> Result<NoteInbox> {
         check_durable(durable)?;
         for f in &filters {
             self.check_read(f)?;
@@ -1620,14 +1678,23 @@ impl MemoryClient {
             check_inbox_filters(durable, &c.note_filters, &filters)?;
         }
         let opened_pending = c.pending_notes.len();
-        state.open_readers(&name, &filters, self.hub.clock.now(), true);
+        state.open_readers(&name, &filters, idle, self.hub.clock.now(), true);
         let opened_through = state.consumers[&name].readers[NOTES].through;
         drop(state);
         Ok(NoteInbox {
             opened_pending,
             opened_through,
-            deliveries: self.hub.deliveries(name, filters, Some(durable.to_owned())),
+            deliveries: (self.hub).deliveries(name, filters, Some((durable.to_owned(), idle))),
         })
+    }
+
+    /// Refuse what the hub's API `call` tells of the note readers to who reads no note.
+    fn check_note_readers(&self, call: &str) -> Result<()> {
+        let subject = format!("$JS.API.CONSUMER.{call}");
+        if self.row_allows(&[&subject]) || self.hub.lock().reads_notes(&self.identity) {
+            return Ok(());
+        }
+        Err(State::denied(&self.identity, &subject))
     }
 }
 
@@ -1849,11 +1916,84 @@ impl Hub for MemoryClient {
     }
 
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<NoteInbox> {
-        self.inbox(durable, seat.note_filters().map_err(HubError::Invalid)?)
+        let filters = seat.note_filters().map_err(HubError::Invalid)?;
+        self.inbox(durable, filters, Duration::ZERO)
     }
 
     async fn control_inbox(&self, durable: &str, name: &str) -> Result<NoteInbox> {
-        self.inbox(durable, control_inbox_filters(name)?)
+        self.inbox(durable, control_inbox_filters(name)?, Duration::ZERO)
+    }
+
+    async fn expiring_note_inbox(
+        &self,
+        durable: &str,
+        seat: &Seat,
+        idle: Duration,
+    ) -> Result<NoteInbox> {
+        check_limit("the idle time", idle)?;
+        self.inbox(
+            durable,
+            seat.note_filters().map_err(HubError::Invalid)?,
+            idle,
+        )
+    }
+
+    async fn expiring_control_inbox(
+        &self,
+        durable: &str,
+        name: &str,
+        idle: Duration,
+    ) -> Result<NoteInbox> {
+        check_limit("the idle time", idle)?;
+        self.inbox(durable, control_inbox_filters(name)?, idle)
+    }
+
+    async fn note_readers(&self) -> Result<Vec<(String, Vec<String>)>> {
+        self.check_note_readers(&format!("LIST.{NOTES}"))?;
+        let own = format!("{}\0", self.identity);
+        let state = self.hub.lock();
+        let mut readers: Vec<_> = (state.consumers.iter())
+            .filter_map(|(name, c)| {
+                let durable = name.strip_prefix(&own)?.to_owned();
+                Some((durable, c.readers.get(NOTES)?.filters.clone()))
+            })
+            .collect();
+        readers.sort();
+        Ok(readers)
+    }
+
+    async fn retire_note_reader(
+        &self,
+        durable: &str,
+        after: Duration,
+        empty_only: bool,
+    ) -> Result<bool> {
+        check_durable(durable)?;
+        check_limit("the time to its end", after)?;
+        let consumer = super::nats::consumer_name(&self.identity, durable);
+        self.check_note_readers(&format!("INFO.{NOTES}.{consumer}"))?;
+        let now = self.hub.clock.now();
+        let mut state = self.hub.lock();
+        let State {
+            consumers,
+            messages,
+            ..
+        } = &mut *state;
+        let Some(c) = consumers.get_mut(&format!("{}\0{durable}", self.identity)) else {
+            return Ok(false);
+        };
+        let Some(reader) = c.readers.get(NOTES) else {
+            return Ok(false);
+        };
+        let has_note = !c.pending_notes.is_empty()
+            || (messages.iter()).any(|m| m.place.stream == NOTES && c.waiting(reader, m));
+        if empty_only && has_note {
+            return Ok(false);
+        }
+        if let Some(reader) = c.readers.get_mut(NOTES) {
+            (reader.idle, reader.active) = (after, now);
+        }
+        Ok(true)
     }
 
     async fn reader_state(
@@ -2563,6 +2703,58 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn a_note_reader_ends_by_the_clock_once_no_stream_of_it_is_open() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.grant("reader", "note.>");
+        let reader = hub.connect("reader");
+        let seat = Seat::from_key("control.desk").unwrap();
+        let idle = Duration::from_secs(14 * 86_400);
+        let days = chrono::Duration::days;
+        let there = async || !reader.note_readers().await.unwrap().is_empty();
+        let mut inbox = reader
+            .expiring_note_inbox("desk", &seat, idle)
+            .await
+            .unwrap();
+        let note = Draft::new("note.note", json!({}));
+        let place = reader.send_note_to(&seat, note).await.unwrap().place;
+        // An open stream pulls, however long no note comes.
+        clock.advance(days(20));
+        let held = inbox.deliveries.next().await.unwrap().unwrap();
+        drop(inbox);
+        clock.advance(days(14) - chrono::Duration::seconds(1));
+        assert!(there().await);
+        clock.advance(chrono::Duration::seconds(1));
+        assert!(!there().await);
+
+        // What was held of the one that is gone settles nothing of the next.
+        let mut inbox = reader
+            .expiring_note_inbox("desk", &seat, idle)
+            .await
+            .unwrap();
+        assert_eq!(inbox.opened_pending, 0);
+        held.ack().await.unwrap();
+        let again = inbox.deliveries.next().await.unwrap().unwrap();
+        assert_eq!((again.place(), again.delivered), (&place, 1));
+        again.ack().await.unwrap();
+        drop(inbox);
+
+        // An open without a limit takes it away.
+        drop(reader.note_inbox("desk", &seat).await.unwrap());
+        clock.advance(days(100));
+        assert!(there().await);
+
+        hub.reads("blind", &["evt.a.said".into()]);
+        let blind = hub.connect("blind");
+        let refused = [
+            blind.note_readers().await.map(drop),
+            (blind.retire_note_reader("desk", idle, false).await).map(drop),
+        ];
+        for refused in refused {
+            assert!(matches!(refused, Err(HubError::Denied { .. })));
+        }
     }
 
     /// hgl-ai#3256: a note that was given back and is removed before it is given again is no
