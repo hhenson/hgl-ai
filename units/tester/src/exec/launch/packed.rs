@@ -197,12 +197,34 @@ fn search_flags() -> rustix::fs::OFlags {
     DIRECTORY_FLAGS | search
 }
 
-/// A resolved prefix. A missing or non-directory component has no descriptor,
-/// but its parent remains available for a subsequent `..`.
+/// A resolved prefix. Cache directory identities without holding descriptors
+/// for ancestors or for branches that the resolution has left.
 struct Prefix {
     parent: Option<Rc<Self>>,
-    dir: Option<OwnedFd>,
+    dir: Option<rustix::fs::Stat>,
     inside: bool,
+}
+
+impl Prefix {
+    fn reopen(&self, path: &Path) -> io::Result<OwnedFd> {
+        use rustix::fs::{Mode, fstat, open, openat};
+
+        let chain: Vec<_> =
+            std::iter::successors(Some(self), |&prefix| prefix.parent.as_deref()).collect();
+        let mut fd = open("/", search_flags(), Mode::empty())?;
+        for (name, prefix) in path.iter().zip(chain.into_iter().rev()) {
+            if name != "/" {
+                fd = openat(&fd, name, search_flags(), Mode::empty())?;
+            }
+            let actual = fstat(&fd)?;
+            if !prefix.dir.as_ref().is_some_and(|expected| {
+                expected.st_dev == actual.st_dev && expected.st_ino == actual.st_ino
+            }) {
+                return Err(io::Error::other("directory changed during link resolution"));
+            }
+        }
+        Ok(fd)
+    }
 }
 
 impl Boundary {
@@ -372,18 +394,20 @@ impl Boundary {
         self.resolve_link(link, |_| {})
     }
 
-    fn resolve_link(&self, link: &Path, mut before_open: impl FnMut(&Path)) -> io::Result<()> {
+    fn resolve_link(&self, link: &Path, mut before_access: impl FnMut(&Path)) -> io::Result<()> {
         use rustix::{
             fs::{AtFlags, FileType, Mode, fstat, open, openat, readlinkat, statat},
             io::Errno,
         };
         use std::path::Component;
 
-        let root = open("/", search_flags(), Mode::empty())?;
+        let root_fd = open("/", search_flags(), Mode::empty())?;
+        let meta = fstat(&root_fd)?;
+        let mut current = Some(root_fd);
         let root = Rc::new(Prefix {
-            inside: self.is_workspace(&fstat(&root)?),
+            inside: self.is_workspace(&meta),
             parent: None,
-            dir: Some(root),
+            dir: Some(meta),
         });
         let mut prefix = root.clone();
         let mut at = PathBuf::from("/");
@@ -402,6 +426,9 @@ impl Boundary {
             let name = match part {
                 Component::RootDir => {
                     at = PathBuf::from("/");
+                    if prefix.parent.is_some() {
+                        current = None;
+                    }
                     prefix = root.clone();
                     continue;
                 }
@@ -409,36 +436,64 @@ impl Boundary {
                     if let Some(parent) = &prefix.parent {
                         at.pop();
                         prefix = parent.clone();
+                        current = None;
                     }
                     continue;
                 }
                 Component::Normal(name) => name,
                 _ => continue,
             };
+            if current.is_none() && prefix.dir.is_some() {
+                current = Some(prefix.reopen(&at)?);
+            }
             at.push(name);
-            let dir = if let Some(parent) = &prefix.dir {
+            let dir = if let Some(parent) = &current {
                 match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(meta) => match FileType::from_raw_mode(meta.st_mode) {
                         FileType::Symlink => {
-                            match ends.get(&at) {
-                                Some(Some((end, resolved))) => {
-                                    at = end.clone();
-                                    prefix = Rc::clone(resolved);
+                            before_access(&at);
+                            match readlinkat(parent, name, Vec::new()) {
+                                Ok(target) => {
+                                    match ends.get(&at) {
+                                        Some(Some((end, resolved))) => {
+                                            at = end.clone();
+                                            prefix = Rc::clone(resolved);
+                                            current = None;
+                                        }
+                                        Some(None) => return Ok(()),
+                                        None => {
+                                            let target =
+                                                std::ffi::OsStr::from_bytes(target.as_bytes());
+                                            ends.insert(at.clone(), None);
+                                            let link = at.clone();
+                                            at.pop();
+                                            rest.push((target.into(), Some(link)));
+                                        }
+                                    }
+                                    continue;
                                 }
-                                Some(None) => return Ok(()),
-                                None => {
-                                    let target = readlinkat(parent, name, Vec::new())?;
-                                    let target = std::ffi::OsStr::from_bytes(target.as_bytes());
-                                    ends.insert(at.clone(), None);
-                                    let link = at.clone();
-                                    at.pop();
-                                    rest.push((target.into(), Some(link)));
+                                Err(Errno::NOENT) => None,
+                                Err(Errno::INVAL) => {
+                                    match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+                                        Ok(meta) => match FileType::from_raw_mode(meta.st_mode) {
+                                            FileType::Directory => Some(openat(
+                                                parent,
+                                                name,
+                                                search_flags(),
+                                                Mode::empty(),
+                                            )?),
+                                            FileType::Symlink => return Err(Errno::INVAL.into()),
+                                            _ => None,
+                                        },
+                                        Err(Errno::NOENT) => None,
+                                        Err(e) => return Err(e.into()),
+                                    }
                                 }
+                                Err(e) => return Err(e.into()),
                             }
-                            continue;
                         }
                         FileType::Directory => {
-                            before_open(&at);
+                            before_access(&at);
                             // ENOTDIR can mean that the directory was replaced by a link.
                             match openat(parent, name, search_flags(), Mode::empty()) {
                                 Ok(fd) => Some(fd),
@@ -456,11 +511,9 @@ impl Boundary {
             } else {
                 None
             };
-            let inside = prefix.inside
-                || match &dir {
-                    Some(fd) => self.is_workspace(&fstat(fd)?),
-                    None => false,
-                };
+            current = dir;
+            let dir = current.as_ref().map(fstat).transpose()?;
+            let inside = prefix.inside || dir.as_ref().is_some_and(|meta| self.is_workspace(meta));
             prefix = Rc::new(Prefix {
                 parent: Some(prefix),
                 dir,
@@ -738,6 +791,33 @@ fn link_resolution_rejects_an_ancestor_replaced_after_classification() {
     });
     assert!(replaced);
     assert!(result.is_err());
+}
+
+#[test]
+fn link_resolution_allows_a_link_to_disappear_after_classification() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("pack");
+    fs::create_dir(&root).unwrap();
+    let boundary = Boundary::new(&root).unwrap();
+    let link = boundary.0.join("link");
+    for replace_with_file in [false, true] {
+        symlink("../outside", &link).unwrap();
+        let mut changed = false;
+        boundary
+            .resolve_link(&link, |path| {
+                if path == link {
+                    fs::remove_file(path).unwrap();
+                    if replace_with_file {
+                        fs::write(path, []).unwrap();
+                    }
+                    changed = true;
+                }
+            })
+            .unwrap();
+        assert!(changed);
+    }
 }
 
 #[test]
