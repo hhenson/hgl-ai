@@ -202,7 +202,11 @@ fn number(key: &str, before: char) -> Result<u64> {
 fn subjects(m: &Message) -> Vec<String> {
     let (home, named) = names(m);
     if named.is_empty() {
-        return vec![subject(home, None)];
+        return if UNNAMED.contains(&m.env.kind.as_str()) {
+            vec![subject(home, None)]
+        } else {
+            vec!["archive".into()]
+        };
     }
     let named = named.iter();
     named
@@ -247,6 +251,9 @@ struct Head {
     /// Older readers counted detached writer decisions as passed places.
     #[serde(default)]
     writer_decisions: bool,
+    /// Non-news is kept under fact!archive! for repair only.
+    #[serde(default)]
+    archived: bool,
     /// The index of the facts in all earlier pages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root: Option<Ref>,
@@ -277,6 +284,7 @@ impl Head {
             through: 0,
             missing: Vec::new(),
             writer_decisions: true,
+            archived: true,
             root: None,
             pages: Vec::new(),
             facts: 0,
@@ -602,6 +610,7 @@ pub struct History {
     head_revision: Revision,
     index: Index,
     figures: Figures,
+    verify_index: bool,
     recovery: decisions::Recovery,
     /// The facts of the pages that the head names, each with its page.
     recent: BTreeMap<u64, (String, Message)>,
@@ -757,38 +766,36 @@ impl History {
     }
 
     /// [Self::saved], where each part of the index is there and unchanged too. Without one,
-    /// no later page can be put away. The flag defers recovery when repeated
-    /// index rotations have exhausted this startup's traversal budget.
-    async fn whole(hub: Arc<dyn Hub>, figures: &Figures) -> Result<(Self, bool)> {
+    /// no later page can be put away. A transient read error or repeated
+    /// rotation leaves verification pending for the next maintenance pass.
+    async fn whole(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
         let mut remaining = figures.decision_recovery_tries.max(1);
         loop {
             let mut history = Self::saved(hub.clone(), figures).await?;
             let root = history.head.root.clone();
             let Err(e) = history.index.check(root.as_ref()).await else {
-                return Ok((history, false));
+                return Ok(history);
             };
             if !unread::is_unreadable(&e) {
                 // It shows no fault of the index. What rests on that part fails by itself.
                 let why = crate::redact::redact(&e.to_string());
                 tracing::warn!(%why, "the evidence index is not checked");
-                return Ok((history, false));
+                history.verify_index = true;
+                return Ok(history);
             }
             // Another instance can have made a new root since, and taken the old parts away.
             let now = hub.doc_get(HEAD).await?;
             if now.is_some_and(|doc| doc.revision == history.head_revision) {
                 return Err(e);
             }
-            if history.recovery_pending() {
-                remaining -= 1;
-                if remaining == 0 {
-                    // The old root is gone. Take a fresh readable head and pages
-                    // without starting another traversal before readiness.
-                    let latest = Self::saved(hub, figures).await?;
-                    tracing::warn!(
-                        "evidence index changed during startup, writer decision recovery deferred"
-                    );
-                    return Ok((latest, true));
-                }
+            remaining -= 1;
+            if remaining == 0 {
+                // The old root is gone. Take a fresh readable head and pages
+                // without starting another traversal before readiness.
+                let mut latest = Self::saved(hub, figures).await?;
+                latest.verify_index = true;
+                tracing::warn!("evidence index keeps changing, verification deferred");
+                return Ok(latest);
             }
         }
     }
@@ -796,14 +803,14 @@ impl History {
     /// [Self::load], where a head that cannot be read, or a page or a part of the index
     /// that it rests on, is made anew first.
     pub async fn reload(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
-        let (mut history, deferred) = Self::checked(hub, figures).await?;
-        if !deferred {
+        let mut history = Self::checked(hub, figures).await?;
+        if !history.verify_index {
             history.try_recovery().await?;
         }
         Ok(history)
     }
 
-    async fn checked(hub: Arc<dyn Hub>, figures: &Figures) -> Result<(Self, bool)> {
+    async fn checked(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
         let why = match Self::whole(hub.clone(), figures).await {
             Err(e) if e.is::<Remade>() => return Err(e),
             Err(why) if unread::is_unreadable(&why) => why,
@@ -816,13 +823,22 @@ impl History {
             Err(e) => return Err(e.context(format!("{why:#}, and it is not rebuilt"))),
         };
         let mut history = Self::saved(hub, figures).await?;
+        // A competing write does not prove that its index was repaired.
+        history.verify_index = mended.is_none();
         history.mended = mended;
-        Ok((history, false))
+        Ok(history)
     }
 
     /// The document that was made anew for this one, and what the health check says of it.
     pub(crate) fn mended(&self) -> Option<(&'static str, &str)> {
         self.mended.as_deref().map(|how| (HEAD, how))
+    }
+
+    pub(crate) fn report_mend(&mut self, registry: &unread::Mended) {
+        if let Some((name, how)) = self.mended() {
+            registry.add(name, how);
+            self.mended = None;
+        }
     }
 
     /// A page is written before the head that counts it. A row the head does
@@ -837,9 +853,20 @@ impl History {
     /// A racing delivery also reloads the copy. Keep the retained read across
     /// that replacement, just as for a conflict on the marker itself.
     pub(crate) async fn refresh(&mut self, figures: &Figures) -> Result<()> {
-        let (saved, deferred) = Self::checked(self.hub.clone(), figures).await?;
+        let saved = Self::checked(self.hub.clone(), figures).await?;
         self.adopt(saved)?;
-        if !deferred {
+        if !self.verify_index {
+            self.try_recovery().await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn maintain(&mut self, figures: &Figures) -> Result<()> {
+        if self.verify_index {
+            return self.refresh(figures).await;
+        }
+        if self.recovery_pending() || !self.head.archived {
+            self.configure(figures);
             self.try_recovery().await?;
         }
         Ok(())
@@ -888,6 +915,7 @@ impl History {
             ),
             figures: figures.clone(),
             health: None,
+            verify_index: false,
             recovery: Default::default(),
             hub,
             head,
@@ -1097,9 +1125,10 @@ impl History {
             let mut revision = self.page_revision;
             let mut away = BTreeSet::new();
             let mut old = Nodes::new();
+            let mut created = Nodes::new();
             if head.pages.is_empty() || !fits {
                 if head.pages.len() >= self.figures.evidence_head_pages.max(1) {
-                    (away, old) = self.put_away(&mut head).await?;
+                    (away, old) = self.put_away(&mut head, &mut created).await?;
                 }
                 // Under a new id, so that two readers never write one page
                 // from different heads. The head decides whose counts.
@@ -1111,8 +1140,14 @@ impl History {
             head.facts += 1;
             let id = head.pages.last().expect("page").clone();
             let name = format!("{PAGES}{id}");
-            let written = write(self.hub.as_ref(), &name, value, revision).await?;
-            self.save_head(head).await?;
+            let written = match write(self.hub.as_ref(), &name, value, revision).await {
+                Ok(revision) => revision,
+                Err(e) => {
+                    self.index.forget(created).await;
+                    return Err(e.into());
+                }
+            };
+            self.publish_index(head, created).await?;
             self.page_revision = Some(written);
             self.page = rows;
             self.recent.retain(|_, (page, _)| !away.contains(page));
@@ -1126,7 +1161,11 @@ impl History {
 
     /// Move the first pages that this next head names into its index. A head
     /// from before there was one can name many: some go each time.
-    async fn put_away(&mut self, head: &mut Head) -> Result<(BTreeSet<String>, Nodes)> {
+    async fn put_away(
+        &mut self,
+        head: &mut Head,
+        created: &mut Nodes,
+    ) -> Result<(BTreeSet<String>, Nodes)> {
         let count = self
             .figures
             .evidence_head_pages
@@ -1143,9 +1182,70 @@ impl History {
             pull.add(&new);
             pull_rows(&mut changes, &name, &pull);
         }
-        let (root, old) = self.index.update(head.root.as_ref(), changes).await?;
-        head.root = root;
+        let old = self.stage_index(head, changes, created).await?;
         Ok((away, old))
+    }
+
+    async fn stage_index(
+        &mut self,
+        head: &mut Head,
+        changes: Changes,
+        created: &mut Nodes,
+    ) -> Result<Nodes> {
+        match self.index.stage(head.root.as_ref(), changes, created).await {
+            Ok((root, old)) => {
+                head.root = root;
+                Ok(old)
+            }
+            Err(e) => {
+                self.index.forget(std::mem::take(created)).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn publish_index(&mut self, head: Head, created: Nodes) -> Result<()> {
+        if let Err(e) = self.save_head(head).await {
+            // A lost acknowledgement can mean the new root is already live.
+            if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) {
+                self.index.forget(created).await;
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Older writers put non-news under a repository or global wildcard.
+    /// Preserve every page reference for mend, including unnamed gate evidence.
+    async fn archive_controls(&mut self) -> Result<()> {
+        let mut head = self.head.clone();
+        let mut changes = Changes::new();
+        for (key, page) in self.index.under(head.root.as_ref(), FACT).await? {
+            if !key.contains("#*!") {
+                continue;
+            }
+            let seq = number(&key, '!')?;
+            let facts = self
+                .page(page.as_str().context("invalid evidence index")?)
+                .await?;
+            let fact = facts
+                .get(&seq)
+                .with_context(|| format!("lost evidence at EVT {seq}"))?;
+            if !is_news(fact) {
+                changes.insert(key, None);
+                changes.insert(fact_key("archive", seq), Some(page));
+            }
+        }
+        let mut created = Nodes::new();
+        let old = if changes.is_empty() {
+            Nodes::new()
+        } else {
+            self.stage_index(&mut head, changes, &mut created).await?
+        };
+        head.archived = true;
+        self.publish_index(head, created).await?;
+        self.index.forget(old).await;
+        Ok(())
     }
 
     /// When the EVT that this is a copy of was made.

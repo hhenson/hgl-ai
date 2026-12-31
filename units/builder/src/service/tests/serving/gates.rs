@@ -67,6 +67,77 @@ async fn kept_compile(
 }
 
 #[tokio::test(start_paused = true)]
+async fn kept_compile_without_a_test_producer_records_an_invalid_request() {
+    let site = compile_site(
+        "demo",
+        r#"
+[[step]]
+name = "build"
+run = "cargo build --locked"
+parser = "cargo"
+"#,
+        "test-programs",
+    )
+    .await;
+    let row = kept_compile(&site, FIRST, "demo", |body| body["full"] = true.into()).await;
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+    assert_eq!(
+        row["reason"], "recipe: no test executable producer",
+        "{row}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn kept_compile_distinguishes_unreviewed_packers_from_checkout_errors() {
+    let steps = r#"
+[[step]]
+name = "compile"
+run = "sh pack.sh"
+parser = "cargo"
+"#;
+    for readable in [false, true] {
+        let site = compile_site("demo", steps, "compile").await;
+        if readable {
+            fs::write(site.root.path().join("task/src/units/demo/pack.sh"), "true").unwrap();
+        }
+        let row = kept_compile(&site, FIRST, "demo", |body| body["full"] = true.into()).await;
+        assert_eq!(row["status"], "not-run", "{row}");
+        if readable {
+            assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+            assert_eq!(
+                row["reason"], "recipe: unreviewed compile-only pack script for demo",
+                "{row}"
+            );
+        } else {
+            assert!(row["not_run_cause"].is_null(), "{row}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn kept_compile_rejects_an_approved_omission_of_the_producer() {
+    let steps = r#"
+[[step]]
+name = "compile"
+run = "cargo test --no-run --message-format=json"
+parser = "cargo"
+package = "binary"
+[[left_out]]
+what = "package"
+package = "binary"
+by = "owner"
+why = "unavailable"
+on = "2026-12-01"
+"#;
+    let site = compile_site("demo", steps, "compile").await;
+    let row = kept_compile(&site, FIRST, "demo", |body| body["full"] = true.into()).await;
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+    assert_eq!(row["reason"], "recipe: compile step omitted", "{row}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn kept_full_gates_publish_main_only_build_skips() {
     let steps = r#"
 [[step]]
@@ -218,6 +289,7 @@ run = "build-macos"
         })
         .await;
         if !activated_roles {
+            assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
             assert!(
                 row["reason"].as_str().is_some_and(|reason| reason
                     .contains("unknown compile producer clippy: recipe step lacks compile")),

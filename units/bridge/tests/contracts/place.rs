@@ -209,12 +209,13 @@ async fn a_note_that_waits_for_room_is_done_once_at_the_new_place() {
     };
     let hub = &two.h.p.hub;
     hub.until(|hub| hub.writes().iter().any(stands)).await;
-    // Two beats of the bridge that has the desk look at the note again.
-    for _ in 0..2 {
-        let stated = messages(hub, "evt.bridge.seat").len();
+    // Two beats of the bridge that has the desk look at the note again. The third one's
+    // refresh of the seat comes after them.
+    let refreshes = |hub: &MemoryHub| hub.writes().iter().filter(|w| w.name == SEAT).count();
+    for _ in 0..3 {
+        let before = refreshes(hub);
         two.beat();
-        hub.until(|hub| messages(hub, "evt.bridge.seat").len() > stated)
-            .await;
+        hub.until(|hub| refreshes(hub) > before).await;
     }
     assert!(two.h.events("evt.bridge.turn").is_empty());
     put(&two.h.p, at(2, second_place())).await;

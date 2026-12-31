@@ -997,6 +997,43 @@ impl LinkedFixture {
         fs::write(self.common.join("real-cap"), real_cap()).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    fn resource_build(
+        &self,
+        issue: u64,
+        head: &str,
+        expected: crate::build::BuildStatus,
+    ) -> (std::path::PathBuf, crate::build::Summary) {
+        let id = format!("20261218-163500-4c2a{issue}");
+        let task = self.linked(
+            &format!("task{issue}"),
+            &format!(".tasks/hgl-ai#{issue}"),
+            head,
+        );
+        self.play("make", &format!("host-a=hgl-ai={issue}"), &task);
+        let record = json!({"id":id,"repo":"hgl-ai","issue":issue,"head":head,
+            "unit":"demo","purpose":"iterate","asked":{"request":{"body":{"issue":issue,
+            "repo":"hgl-ai","head":head,"unit":"demo","purpose":"iterate"}}}});
+        let cancel = crate::exec::Cancel::default();
+        let job = self.lane.prepare(&record, &[], &cancel).unwrap();
+        let mut starts = Vec::new();
+        let summary = self
+            .lane
+            .execute_job(&job, &cancel, &mut |s| starts.push(s.started_at.clone()))
+            .unwrap();
+        assert!(!starts.is_empty() && starts.iter().all(|stamp| stamp == &summary.started_at));
+        let log = |name: &str| fs::read_to_string(job.opts.log_dir.join(name)).unwrap_or_default();
+        assert_eq!(
+            summary.status,
+            expected,
+            "{summary:?}\n{}\n{}\n{}",
+            log("@fetch-compiler-plain.log"),
+            log("@resource-compiler-plain.log"),
+            log("use.log")
+        );
+        (task, summary)
+    }
+
     pub fn play(&self, command: &str, key: &str, src: &Path) {
         fs::write(
             self.root.join(format!("{command}-response.json")),
@@ -1649,20 +1686,9 @@ cp unit.toml "$HGL_AI_BUILD_DIR/out/data"
         lane.cfg.root.join("real-cap"),
     )
     .unwrap();
-    let task = fixture.linked("task", ".tasks/hgl-ai#12", &fixture.head);
-    fixture.play("make", "host-a=hgl-ai=12", &task);
-    let id = "20261218-163500-4c2a40";
-    let record = json!({"id":id,"repo":"hgl-ai","issue":12,"head":fixture.head,
-        "unit":"demo","purpose":"iterate","asked":{"request":{"body":{"issue":12,
-        "repo":"hgl-ai","head":fixture.head,"unit":"demo","purpose":"iterate"}}}});
-    let cancel = crate::exec::Cancel::default();
-    let job = lane.prepare(&record, &[], &cancel).unwrap();
-    let summary = lane.execute_job(&job, &cancel, &mut |_| {}).unwrap();
-    assert_eq!(
-        summary.status,
-        crate::build::BuildStatus::Pass,
-        "{summary:?}"
-    );
+    let (task, summary) =
+        fixture.resource_build(12, &fixture.head, crate::build::BuildStatus::Pass);
+    let id = &summary.id;
     let row = &summary.resources[0];
     assert!(
         matches!(&row.result, crate::build::ResourceResult::Made { .. }),
@@ -2655,5 +2681,269 @@ fn real_cap_fetches_main_with_the_settings_of_the_linked_checkout() {
         if holds {
             assert_eq!(git(&clone, &["rev-parse", "origin/main"]), commit);
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pinned_resource_is_reused_only_from_the_landed_producer() {
+    use crate::build::ResourceResult::{Made, Taken};
+    let repos = tempfile::tempdir().unwrap();
+    let tool = repos.path().join("tool");
+    let data = repos.path().join("data");
+    for dir in [&tool, &data] {
+        fs::create_dir(dir).unwrap();
+        git(dir, &["init", "-b", "main"]);
+    }
+    fs::write(data.join("value"), "one").unwrap();
+    git(&data, &["add", "."]);
+    git(&data, &["commit", "-m", "data"]);
+    git(
+        &tool,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "../data",
+            "data",
+        ],
+    );
+    // Build a real locked registry dependency without a public registry.
+    registry_crate(&tool);
+    fs::remove_dir_all(tool.join(".cargo")).unwrap();
+    let registry = repos.path().join("registry");
+    fs::rename(tool.join("registry"), &registry).unwrap();
+    let manifest = tool.join("Cargo.toml");
+    let package = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        manifest,
+        format!("{package}\n[workspace]\nmembers=['member']\n"),
+    )
+    .unwrap();
+    fs::create_dir_all(tool.join("member/src")).unwrap();
+    fs::write(
+        tool.join("member/Cargo.toml"),
+        "[package]\nname='member'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    fs::write(tool.join("member/src/lib.rs"), "").unwrap();
+    let lock = tool.join("Cargo.lock");
+    let mut text = fs::read_to_string(&lock).unwrap();
+    text.push_str("\n[[package]]\nname='member'\nversion='0.1.0'\n");
+    fs::write(&lock, &text).unwrap();
+    fs::write(tool.join("member/Cargo.lock"), &text).unwrap();
+    fs::write(
+        tool.join("src/main.rs"),
+        r#"fn main() {
+            if std::env::args().nth(1).as_deref() == Some("offline") {
+                let error = std::net::TcpListener::bind(("127.0.0.1",0)).unwrap_err();
+                assert_eq!(error.kind(),std::io::ErrorKind::PermissionDenied);
+            }
+            assert_eq!(dep::one(),1);
+            print!("{}",include_str!("../data/value"));
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        tool.join("standalone.rs"),
+        r#"fn main() { print!("{}", include_str!("data/value")); }"#,
+    )
+    .unwrap();
+    git(&tool, &["add", "."]);
+    git(&tool, &["commit", "-m", "tool"]);
+    let first = git(&tool, &["rev-parse", "HEAD"]);
+    let recipe = format!(
+        r#"repo='hgl-ai'
+unit='demo'
+[[git]]
+name='tool'
+repo='tool'
+rev='{first}'
+[[resource]]
+name='compiler'
+mode='plain'
+paths=[]
+git='tool'
+lock='Cargo.lock'
+platforms=['linux']
+output='bin'
+run='''
+set -eu
+cd "$HGL_AI_RESOURCE_SRC"
+test "$CARGO_NET_OFFLINE" = true
+cargo build --offline --locked
+"$CARGO_TARGET_DIR/debug/demo" offline
+mkdir "$HGL_AI_BUILD_DIR/bin"
+cp "$CARGO_TARGET_DIR/debug/demo" "$HGL_AI_BUILD_DIR/bin/tool"
+'''
+[[step]]
+name='use'
+needs=['resource:compiler/plain']
+run='test "$("$HGL_AI_RESOURCE_COMPILER/tool")" = one'
+"#
+    );
+    let mut fixture = LinkedFixture::with_recipe(&recipe).await;
+    // A recorded lane provisions its own Rustup home at service startup.
+    fixture.lane.exec.take_over(&Default::default()).unwrap();
+    // The fetch fixture supplies the crate and its sparse index entry.
+    let seed = fixture.lane.cfg.root.join("registry-seed");
+    let entry = fs::read_to_string(registry.join("index/3/d/dep")).unwrap();
+    let registry_id = crate::exec::fetch::tests::sparse_index(
+        &seed,
+        "3/d/dep",
+        "0.1.0",
+        entry.trim(),
+        "https://example.invalid",
+    );
+    let cache = seed.join("cache").join(registry_id);
+    fs::create_dir_all(&cache).unwrap();
+    fs::copy(
+        registry.join("dep-0.1.0.crate"),
+        cache.join("dep-0.1.0.crate"),
+    )
+    .unwrap();
+    // The producer runs under the real offline profile.
+    fs::write(fixture.lane.cfg.root.join("real-cap"), real_cap()).unwrap();
+    fixture.lane.cfg.git_urls = [
+        ("tool".into(), tool.display().to_string()),
+        ("data".into(), data.display().to_string()),
+    ]
+    .into();
+    let build = |issue, head: &str| {
+        fixture
+            .resource_build(issue, head, crate::build::BuildStatus::Pass)
+            .1
+            .resources[0]
+            .clone()
+    };
+    let made = build(11, &fixture.head);
+    assert!(matches!(made.result, Made { .. }));
+    let taken = build(12, &fixture.head);
+    assert!(matches!(taken.result, Taken { .. }));
+    assert_eq!(taken.key, made.key);
+
+    git(&tool, &["commit", "--allow-empty", "-m", "another pin"]);
+    let next = recipe.replace(&first, &git(&tool, &["rev-parse", "HEAD"]));
+    let origin = fixture.root.join("origin");
+    let commit = |text: &str| {
+        fs::write(origin.join("units/demo/recipe.toml"), text).unwrap();
+        git(&origin, &["commit", "-am", "recipe"]);
+        let head = git(&origin, &["rev-parse", "HEAD"]);
+        git(&fixture.common, &["fetch", "origin"]);
+        head
+    };
+    let landed = commit(&next);
+    let changed = build(13, &landed);
+    assert!(matches!(changed.result, Made { .. }));
+    assert_ne!(changed.key, made.key);
+    git(&origin, &["switch", "-c", "topic"]);
+    let topic = commit(&next.replace("set -eu", "set -eu\necho private"));
+    let private = build(14, &topic);
+    assert!(matches!(private.result, Made { .. }));
+    assert!(
+        !fixture
+            .lane
+            .cfg
+            .root
+            .join("resource-store")
+            .join(private.key)
+            .exists()
+    );
+    assert!(matches!(build(15, &topic).result, Made { .. }));
+    let again = build(16, &landed);
+    assert_eq!(again.key, changed.key);
+    assert!(matches!(again.result, Taken { .. }));
+
+    let bad = commit(
+        &next
+            .replace("lock='Cargo.lock'", "lock='member/Cargo.lock'")
+            .replace(
+                "run='test",
+                "run='test -z \"$HGL_AI_RESOURCE_COMPILER\" || test",
+            ),
+    );
+    let (_, summary) = fixture.resource_build(17, &bad, crate::build::BuildStatus::Pass);
+    assert!(matches!(
+        summary.resources[0].result,
+        crate::build::ResourceResult::Missing
+    ));
+    let log =
+        fs::read_to_string(Path::new(&summary.log_dir).join("@fetch-compiler-plain.log")).unwrap();
+    assert!(log.contains("not the workspace lock"), "{log}");
+
+    // A standalone compiler invocation needs the lane's Rustup home without a fetch.
+    let (before, rest) = next.split_once("run='''").unwrap();
+    let (_, after) = rest.split_once("'''").unwrap();
+    let before = before.replace("lock='Cargo.lock'\n", "");
+    let head = commit(&format!(
+        r#"{before}run='''
+set -eu
+cd "$HGL_AI_RESOURCE_SRC"
+mkdir "$HGL_AI_BUILD_DIR/bin"
+rustc standalone.rs -o "$HGL_AI_BUILD_DIR/bin/tool"
+'''{after}"#
+    ));
+    let (_, summary) = fixture.resource_build(18, &head, crate::build::BuildStatus::Pass);
+    assert!(matches!(summary.resources[0].result, Made { .. }));
+    assert!(
+        !Path::new(&summary.log_dir)
+            .join("@fetch-compiler-plain.log")
+            .exists()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn skipped_and_test_only_resources_wait_for_packing() {
+    let recipe = r#"repo='hgl-ai'
+unit='demo'
+[[step]]
+name='use'
+needs=['resource:used/plain']
+run='test -f "$HGL_AI_RESOURCE_USED/data"'
+[[step]]
+name='other'
+on=['release']
+needs=['resource:omitted/plain']
+run='exit 2'
+"#;
+    let mut text = recipe.to_owned();
+    for name in ["omitted", "used", "test_only"] {
+        text.push_str(&format!(
+            r#"
+[[resource]]
+name='{name}'
+mode='plain'
+output='out'
+platforms=['linux']
+paths=['units/demo/unit.toml']
+run='mkdir "$HGL_AI_BUILD_DIR/out" && cp unit.toml "$HGL_AI_BUILD_DIR/out/data"'
+"#
+        ));
+    }
+    let failed = LinkedFixture::with_recipe(&text.replace("test -f", "false && test -f")).await;
+    let (_, summary) = failed.resource_build(18, &failed.head, crate::build::BuildStatus::Fail);
+    let log = |name: &str| Path::new(&summary.log_dir).join(format!("@resource-{name}-plain.log"));
+    assert!(log("used").is_file());
+    assert!(!log("omitted").exists());
+    assert!(!log("test_only").exists());
+    let passed = LinkedFixture::with_recipe(&text).await;
+    let (_, summary) = passed.resource_build(19, &passed.head, crate::build::BuildStatus::Pass);
+    assert_eq!(summary.resources.len(), 3);
+    for row in summary.resources {
+        let crate::build::ResourceResult::Made { .. } = row.result else {
+            panic!("{row:?}")
+        };
+        assert!(
+            passed
+                .lane
+                .cfg
+                .root
+                .join("artifacts")
+                .join(&summary.id)
+                .join(format!("@resource/{}/plain.tar", row.name))
+                .is_file()
+        );
     }
 }

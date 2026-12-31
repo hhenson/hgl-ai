@@ -851,6 +851,38 @@ impl Local {
         MacStepMode::select(needs_profile, foreground, || Ok(false))
     }
 
+    /// Install a checkout pin before entering a profile with read-only Rustup grants.
+    fn provision_rust<'a>(
+        &self,
+        paths: &'a super::fetch::Paths,
+        cargo: Option<&Path>,
+        home: &Path,
+        path: &std::ffi::OsStr,
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<&'a Path, String> {
+        use super::toolchain;
+        // A lane's own rustup home holds its lock: a new root, a new lock (BUILD-19).
+        let lock = match self.toolchain_dir() {
+            Some(dir) => dir.join(toolchain::INSTALL_LOCK),
+            None => paths.layout.root.join("rustup-toolchain.lock"),
+        };
+        let src = toolchain::pin_dir(&paths.src, &paths.checkout);
+        let selection = toolchain::Ensure {
+            src,
+            cargo,
+            home,
+            rustup_home: paths.rust.rustup_home.as_deref(),
+            path,
+            root: &paths.layout.root,
+            lock: &lock,
+            log_dir,
+            launcher: &self.launcher,
+        };
+        toolchain::ensure(&selection, cancel)?;
+        Ok(src)
+    }
+
     /// The fetch phase of profiled steps (hgl-ai#555, #559 invariants A): every fetcher
     /// a child under the fetch profile in a fresh run directory, the directories steps
     /// link to made the same way, then the steps' Cargo home linked to them. Other modes
@@ -882,27 +914,7 @@ impl Local {
             cargo: find_on_path("cargo"),
             npm: find_on_path("npm"),
         };
-        // The checkout's pinned toolchain, installed here, unconfined and as the builder
-        // user, so that no step's profile needs to write the rustup home (hgl-ai#703).
-        let rustup_home = roots.rustup_home.clone();
-        // A lane's own rustup home holds its lock: a new root, a new lock (BUILD-19).
-        let lock = match self.toolchain_dir() {
-            Some(dir) => dir.join(super::toolchain::INSTALL_LOCK),
-            None => layout.root.join("rustup-toolchain.lock"),
-        };
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let ensure = super::toolchain::Ensure {
-            src: super::toolchain::pin_dir(&src, &checkout),
-            cargo: tools.cargo.as_deref(),
-            home: &home,
-            rustup_home: rustup_home.as_deref(),
-            path: &path,
-            root: &layout.root,
-            lock: &lock,
-            log_dir,
-            launcher: &self.launcher,
-        };
-        super::toolchain::ensure(&ensure, cancel)?;
         // Resolved once, outside the profile, from a directory with no toolchain file
         // (hgl-ai#611), where a Cargo fetch is planned; a rustup proxy without a default
         // stops here, named. Every fetch launch grants this one rustup home and its
@@ -912,10 +924,18 @@ impl Local {
             src,
             layout: layout.clone(),
             rust: crate::cache::fetch_env::Rust {
-                rustup_home,
+                rustup_home: roots.rustup_home,
                 toolchain: None,
             },
         };
+        self.provision_rust(
+            &paths,
+            tools.cargo.as_deref(),
+            &home,
+            &path,
+            log_dir,
+            cancel,
+        )?;
         let fetches = super::fetch::plan(&paths, &tools, inputs.steps, log_dir)?;
         if let Some(super::fetch::Tool::Cargo(cargo, _)) = fetches.first().map(|f| &f.tool) {
             paths.rust = crate::cache::fetch_env::resolve_rust(
@@ -1731,6 +1751,67 @@ impl Executor for Local {
         self.sdk.keys().cloned().collect()
     }
 
+    fn resource_rust(
+        &self,
+        checkout: &Path,
+        locked: Option<(&Path, &Path)>,
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<crate::cache::fetch_env::Rust, String> {
+        use super::toolchain;
+        use crate::cache::fetch_env;
+        let home = crate::cache::service_home().map_err(|e| e.to_string())?;
+        let rust = fetch_env::Rust {
+            rustup_home: self.children_rustup_home(&home),
+            toolchain: None,
+        };
+        let Some((manifest, cargo)) = locked else {
+            return Ok(rust);
+        };
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let paths = super::fetch::Paths {
+            checkout: checkout.to_owned(),
+            src: manifest.parent().unwrap().to_owned(),
+            layout: self.fetch_layout()?,
+            rust,
+        };
+        let src = self.provision_rust(&paths, Some(cargo), &home, &path, log_dir, cancel)?;
+        // Resolve a proxy outside the sandbox. A checkout pin overrides the
+        // host default for both the neutral fetch cwd and the producer.
+        if fetch_env::rustup_proxy(cargo, &path).is_some()
+            && let Some(pin) = toolchain::read_pin(src)?
+        {
+            return Ok(fetch_env::Rust {
+                toolchain: Some(pin.channel),
+                ..paths.rust
+            });
+        }
+        fetch_env::resolve_rust(
+            &home,
+            paths.rust.rustup_home,
+            cargo,
+            &path,
+            &paths.layout.root,
+            fetch_env::RESOLVE_LIMIT,
+        )
+        .map_err(|e| e.to_string())
+    }
+    fn resource_git(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        remote: Option<&Path>,
+        cancel: &Cancel,
+    ) -> std::io::Result<Out> {
+        self.launcher
+            .start("git", &[dir], &remote.into_iter().collect::<Vec<_>>())?
+            .capture_within(
+                &self.git_command(dir, args),
+                self.waits.get().fetch_main,
+                cancel,
+            )
+            .map(Out::from)
+    }
     fn resource_sdks(&self) -> std::io::Result<super::ResourceSdks> {
         let prefixes = self
             .sdk_names()
