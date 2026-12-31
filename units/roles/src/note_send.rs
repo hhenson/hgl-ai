@@ -755,26 +755,6 @@ pub(crate) fn work_result(item: &Item) -> String {
     text
 }
 
-/// What a build's document may show where the bridge's match has no result. A free-form
-/// `reason` can hold private text, so it stays out.
-fn displayed(build: &Value) -> Value {
-    let picked = |from: &Value, keys: &[&str]| {
-        let mut out = json!({});
-        for key in keys {
-            if let Some(value) = from.get(*key) {
-                out[*key] = value.clone();
-            }
-        }
-        out
-    };
-    let mut out = picked(build, &["id", "platform", "arch", "host", "status"]);
-    if let Some(steps) = build["steps"].as_array() {
-        let keys = ["name", "status", "selection", "trigger_skip", "left_for"];
-        out["steps"] = steps.iter().map(|step| picked(step, &keys)).collect();
-    }
-    out
-}
-
 /// The record of a passing run for the author's later turns (hgl-ai#7200). It is as whole as
 /// the note that it is from. The bridge's match states no time of the build, so that comes
 /// from `build`, the builder's document, if it is the build that was tested. Every other
@@ -788,7 +768,13 @@ pub(crate) fn passed(pass: &Item, build: &Value) -> String {
         && (run["tree"].is_null() || same("tree"));
     let mut matched = pass.matched.clone().unwrap_or_default();
     if tested && !matched["result"]["build"].is_object() {
-        matched["result"]["build"] = displayed(build);
+        // `result_line` shows only what it names. Of that a free-form `reason` alone can hold
+        // private text.
+        let mut record = build.clone();
+        for step in record["steps"].as_array_mut().into_iter().flatten() {
+            step["reason"].take();
+        }
+        matched["result"]["build"] = record;
     }
     if tested && let Some(own) = matched.pointer_mut("/result/build") {
         for key in ["wall_ms", "tree", "base_sha"] {
