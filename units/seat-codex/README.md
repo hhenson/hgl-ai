@@ -64,7 +64,8 @@ in a length diagnostic. Unknown text gives a generic failure.
 
 A result is `refused`, with the recognized reason in `error`, where the provider refused
 the content, also after work (#3278), or rejected the turn before any work. Another failure
-after work is a crash. A structured usage limit can include its retry interval.
+after work is a crash. Quota messages give a fixed reason. Retry classification
+uses the masked stderr tail even after an answer.
 
 Each binding keeps its own dated rollouts, session tag and captures.
 

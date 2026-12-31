@@ -120,6 +120,14 @@ if [ "$prompt" = multiline-error ]; then
   echo 'cleanup complete' >&2
   exit 1
 fi
+if [ "$prompt" = dns-error ]; then
+  echo 'Error: could not resolve host: private.example' >&2
+  exit 1
+fi
+if [ "$prompt" = "You've hit your usage limit. Try again in 31415 seconds." ]; then
+  echo "{\"type\":\"error\",\"message\":\"$prompt\"}"
+  exit 1
+fi
 if [ "$prompt" = 'Input exceeds the maximum length of 654321 characters.' ]; then
   echo 'user' >&2
   echo "$prompt" >&2
@@ -175,6 +183,11 @@ case "$prompt" in
   hang) exec cat "$CODEX_HOME/block" ;;
   quota) echo "{\"type\":\"turn.failed\",\"error\":{\"message\":\"You've hit your usage limit. Try again in 2 days.\"}}"; exit 1 ;;
   refuse) echo '{"type":"turn.failed","error":{"message":"model unavailable"}}'; exit 1 ;;
+  policy) echo '{"type":"turn.failed","error":{"message":"Request blocked by policy."}}'; exit 1 ;;
+  network-after-answer)
+    echo '{"type":"item.completed","item":{"type":"agent_message","text":"some work"}}'
+    echo 'Error: connection reset by peer' >&2
+    exit 1 ;;
   flagged|.)
     echo '{"type":"item.completed","item":{"type":"agent_message","text":"some work"}}'
     if [ "$prompt" = . ]; then rm "$CODEX_HOME/auth.json"; fi

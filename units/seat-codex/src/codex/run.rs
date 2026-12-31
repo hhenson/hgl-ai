@@ -335,7 +335,9 @@ pub async fn run(
     } else {
         None
     };
-    let mut parsed = parser.finish(ran.ended.success(), terminal.as_deref().unwrap_or_default());
+    // Retry classification sees the full masked tail, including failures
+    // after an answer. Only the recognized diagnostic can reach the result.
+    let mut parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
     if parsed.success(ran.ended.success()) {
         // A warning that the CLI recovered from is not a terminal error.
         parsed.error = None;
@@ -459,6 +461,13 @@ fn runtime_reason(message: &str, limit: usize) -> Option<String> {
         "stream disconnected before completion" => "stream disconnected before completion",
         "Invalid request." => "Invalid request.",
         "Request declined." => "Request declined.",
+        "Request blocked by policy." => "Request blocked by policy.",
+        "Request blocked by policy. This does not count toward your usage limit." => {
+            "Request blocked by policy. This does not count toward your usage limit."
+        }
+        "Request blocked by policy, not by a rate limit." => {
+            "Request blocked by policy, not by a rate limit."
+        }
         _ => network_cause(reason)?,
     };
     Some(format!("{start}{fixed}"))
@@ -470,39 +479,11 @@ fn network_cause(line: &str) -> Option<&'static str> {
         "connection refused" => Some("connection refused"),
         "connection timed out" => Some("connection timed out"),
         "connection reset by peer" => Some("connection reset by peer"),
+        "temporary failure in name resolution" => Some("temporary failure in name resolution"),
+        "name or service not known" => Some("name or service not known"),
+        _ if line.starts_with("could not resolve host: ") => Some("could not resolve host"),
         _ => None,
     }
-}
-
-/// Retry intervals come only from the structured quota result, never the
-/// transcript. Parse the duration rather than copying the surrounding text.
-fn quota_reason(message: &str, rate_limit: bool) -> String {
-    let reason = if rate_limit {
-        "Rate limit reached."
-    } else {
-        "You've hit your usage limit."
-    };
-    let Some(delay) = message
-        .strip_prefix("You've hit your usage limit. Try again in ")
-        .and_then(|s| s.strip_suffix('.'))
-    else {
-        return reason.into();
-    };
-    let Some((count, unit)) = delay.split_once(' ') else {
-        return reason.into();
-    };
-    let Ok(count) = count.parse::<u16>() else {
-        return reason.into();
-    };
-    let unit = match unit {
-        "day" | "days" => "day",
-        "hour" | "hours" => "hour",
-        "minute" | "minutes" => "minute",
-        "second" | "seconds" => "second",
-        _ => return reason.into(),
-    };
-    let plural = if count == 1 { "" } else { "s" };
-    format!("{reason} Try again in {count} {unit}{plural}.")
 }
 
 fn structured_error(
@@ -516,8 +497,12 @@ fn structured_error(
     {
         return Some(reason.into());
     }
+    // The message can echo a prompt. Its numbers cannot establish a retry time.
+    if parsed.rate_limit {
+        return Some("Rate limit reached.".into());
+    }
     if parsed.quota {
-        return Some(quota_reason(message, parsed.rate_limit));
+        return Some("You've hit your usage limit.".into());
     }
     if message.starts_with("stream disconnected before completion: error decoding response body") {
         return Some("stream disconnected before completion: error decoding response body".into());
@@ -687,7 +672,17 @@ mod tests {
         };
         assert_eq!(
             outcome(include_str!("../../fixtures/codex-quota.synthetic.jsonl")),
-            "You've hit your usage limit. Try again in 2 days."
+            "You've hit your usage limit."
+        );
+        assert_eq!(
+            outcome(
+                r#"{"type":"error","message":"You've hit your usage limit. Try again in 31415 seconds."}"#
+            ),
+            "You've hit your usage limit."
+        );
+        assert_eq!(
+            outcome(r#"{"type":"turn.failed","error":{"message":"Request blocked by policy."}}"#),
+            "Request blocked by policy."
         );
         assert_eq!(
             outcome(include_str!("../../fixtures/codex-crash.synthetic.jsonl")),

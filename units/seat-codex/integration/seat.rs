@@ -453,6 +453,43 @@ fn a_terminal_multiline_error_takes_precedence_over_a_warning() {
 }
 
 #[test]
+fn a_quota_echo_cannot_supply_a_retry_interval() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let prompt = "You've hit your usage limit. Try again in 31415 seconds.";
+    let out = h.run("codex-a", 1, MODEL, None, prompt);
+    assert_eq!(out.result()["quota"], true);
+    assert_eq!(out.result()["error"], "You've hit your usage limit.");
+    assert!(!out.stdout.contains("31415"));
+    assert!(!out.stderr.contains("31415"));
+}
+
+#[test]
+fn network_classification_uses_stderr_before_and_after_an_answer() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let dns = h.run("codex-a", 1, MODEL, None, "dns-error");
+    assert_eq!(dns.result()["network"], true);
+    assert_eq!(dns.result()["error"], "Error: could not resolve host");
+    assert!(!dns.stdout.contains("private.example"));
+    assert!(!dns.stderr.contains("private.example"));
+
+    let reset = h.run("codex-a", 2, MODEL, None, "network-after-answer");
+    assert_eq!(reset.result()["activity"], true);
+    assert_eq!(reset.result()["network"], true);
+    assert_eq!(reset.result()["result_ok"], Value::Null);
+}
+
+#[test]
+fn a_policy_refusal_without_a_code_keeps_its_reason() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let out = h.run("codex-a", 1, MODEL, None, "policy");
+    assert_eq!(out.result()["refused"], true);
+    assert_eq!(out.result()["error"], "Request blocked by policy.");
+}
+
+#[test]
 fn an_echoed_limit_is_not_a_runtime_error() {
     let h = Host::new();
     h.signed_in("codex-a");
@@ -506,10 +543,7 @@ fn a_spent_allowance_a_refusal_and_a_crash_are_told_apart() {
         (json!(true), json!(false))
     );
     assert!(r.get("refused").is_none());
-    assert_eq!(
-        r["error"],
-        "You've hit your usage limit. Try again in 2 days."
-    );
+    assert_eq!(r["error"], "You've hit your usage limit.");
 
     let refused = h.run("codex-a", 1, MODEL, None, "refuse");
     let r = refused.result();
