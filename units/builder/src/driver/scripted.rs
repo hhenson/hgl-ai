@@ -353,7 +353,7 @@ fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
             assert_eq!(var("CCACHE_SLOPPINESS"), None);
             if stage && (available || step.name == "runtime-plain") {
                 assert_eq!(var("CCACHE_COMPILERCHECK"), Some("content"));
-                assert_eq!(var("CCACHE_BASEDIR"), None);
+                assert_eq!(var("CCACHE_BASEDIR"), root.to_str());
                 assert_eq!(var("CCACHE_DIR"), root.join("ccache").to_str());
                 assert_eq!(var("CCACHE_MAXSIZE"), Some("32G"));
                 let log = Path::new(var("CCACHE_STATSLOG").unwrap());
@@ -852,8 +852,16 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
             pass()
         });
         let cancel = Cancel::default();
-        let (driven, pending) =
-            super::drive_for_pack(&ex, &ws, &b.recipe, &meta, &b.opts, &cancel, &mut |_| {});
+        let (driven, pending) = super::drive_for_pack(
+            &ex,
+            &ws,
+            &b.recipe,
+            &meta,
+            &b.opts,
+            None,
+            &cancel,
+            &mut |_| {},
+        );
         assert_eq!(driven.summary.status, BuildStatus::Pass);
         let pending = pending.expect("deferred candidate");
         // Not indexed before packing finishes.

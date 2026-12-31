@@ -1,6 +1,7 @@
 //! What a run's platform, processor and trigger leave out, and what that does
 //! to the steps that remain.
 use super::*;
+use crate::build::NotRunCause;
 use serde_json::json;
 
 const OTHER_ARCH: &str = if cfg!(target_arch = "x86_64") {
@@ -151,14 +152,83 @@ fn a_named_step_that_the_trigger_leaves_out_has_a_row() {
 fn a_named_step_for_another_processor_or_platform_is_refused() {
     let arch = format!("arch = ['{OTHER_ARCH}']");
     let this = std::env::consts::ARCH;
-    for (line, place) in [(arch.as_str(), this), ("platforms = ['macos']", "linux")] {
+    for (line, places) in [
+        (arch.as_str(), format!("not on {this} but on {OTHER_ARCH}")),
+        (
+            "platforms = ['macos', 'windows']",
+            "not on linux but on macos or windows".into(),
+        ),
+    ] {
         let s = named(line, Trigger::Full);
         assert_eq!(s.status, BuildStatus::NotRun);
         assert!(s.steps.is_empty());
-        let reason = s.reason.unwrap();
-        let want = format!("step \"night\" does not run on {place}");
-        assert!(reason.contains(&want), "{reason}");
+        assert_eq!(s.not_run_cause, Some(NotRunCause::InvalidRequest));
+        // `unit` is right, so only the list has it.
+        let want = format!(
+            "asking again with the same names cannot succeed: {places}: night; \
+             steps on linux {this}: unit"
+        );
+        assert_eq!(s.reason.unwrap(), want);
     }
+}
+
+/// hgl-ai#7431: `unit`, `night` by its trigger, `mac` elsewhere, and `names` asked for.
+fn asked(names: &[&str]) -> Summary {
+    let mut build = Build::from_recipe(
+        Recipe::parse(
+            "repo = 'fixture'\n[[step]]\nname = 'unit'\nrun = 'unit'\n\
+             [[step]]\nname = 'night'\nrun = 'night'\non = ['nightly']\n\
+             [[step]]\nname = 'mac'\nrun = 'mac'\nplatforms = ['macos']\n",
+        )
+        .unwrap(),
+    );
+    build.opts.only = Some(names.iter().map(|n| (*n).to_owned()).collect());
+    run(&build)
+}
+
+#[test]
+fn a_run_refuses_wrong_names_by_name_and_for_good() {
+    let here = format!(
+        "steps on linux {}: unit; only on nightly: night",
+        std::env::consts::ARCH
+    );
+    for (names, wrong) in [
+        (&["unti"][..], "no step unti"),
+        (&["mac"], "not on linux but on macos: mac"),
+        (&["unit", "unti"], "no step unti"),
+        (
+            &["unti", "unit", "mac", "nihgt"],
+            "no step unti, nihgt; not on linux but on macos: mac",
+        ),
+        (
+            &["night", "unti"],
+            "no step unti; left out by this run's trigger: night",
+        ),
+        (&["night"], "left out by this run's trigger: night"),
+    ] {
+        let s = asked(names);
+        assert_eq!(s.status, BuildStatus::NotRun, "{names:?}");
+        assert!(s.steps.is_empty(), "{names:?}");
+        assert_eq!(s.not_run_cause, Some(NotRunCause::InvalidRequest));
+        let want = format!("asking again with the same names cannot succeed: {wrong}; {here}");
+        assert_eq!(s.reason.unwrap(), want);
+    }
+    for names in [&["unit"][..], &["unit", "night"]] {
+        let s = asked(names);
+        assert_eq!((s.status, s.not_run_cause), (BuildStatus::Pass, None));
+    }
+}
+
+#[test]
+fn a_run_without_names_that_has_no_step_here_blames_no_request() {
+    let mut build = scoped("platforms = ['macos']");
+    build.recipe.steps.truncate(1);
+    let s = run(&build);
+    assert_eq!((s.status, s.not_run_cause), (BuildStatus::NotRun, None));
+    assert_eq!(
+        s.reason.as_deref(),
+        Some("no matching test plan for this platform")
+    );
 }
 
 #[test]

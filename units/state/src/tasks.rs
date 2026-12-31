@@ -166,6 +166,28 @@ struct ActiveTurn {
     kept: Vec<Wait>,
 }
 
+// A held seat. The task waits for it only while a note of the task does.
+#[derive(Clone, Serialize, Deserialize)]
+struct Hold {
+    inbox: String,
+    since: String,
+}
+
+// What a blocked note says, and its place.
+#[derive(Clone, Serialize, Deserialize)]
+struct BlockedNote {
+    place: u64,
+    text: String,
+}
+
+// The newest blocked turn: the place of its word, and that of the owner's wait
+// that stands for it. An escalation of that word begins a new wait.
+#[derive(Clone, Serialize, Deserialize)]
+struct Stopped {
+    said: u64,
+    wait: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct ReportedBlock {
     ask: Option<String>,
@@ -322,11 +344,22 @@ pub(super) struct Work {
     refused_commits: BTreeSet<u64>,
     // The ends of turns that a restart cut short before any commit.
     cut_ends: BTreeSet<String>,
-    holds: BTreeMap<String, String>,
+    holds: BTreeMap<String, Hold>,
     had_pr: bool,
     landing: Option<String>,
     fixing: bool,
+    // The place of the newest Ready since the task began or began again. Only
+    // a task that has one can wait for a review.
+    ready_at: Option<u64>,
+    // The place of the event that last began the task again after an end.
+    revived: u64,
+    // What the last blocked note says, until the next Ready.
+    blocked_note: Option<BlockedNote>,
+    stopped: Option<Stopped>,
     done: bool,
+    // The task's number is a pull request's, and that is closed. It is apart from
+    // `done`, whose causes a reopening of the pull request does not undo.
+    pull_closed: bool,
     // The queue entry that the last label event allows, kept while the
     // issue is closed: a reopen with the same labels has no label event.
     #[serde(with = "saved::one")]
@@ -357,9 +390,18 @@ impl Work {
             }
         }
     }
+    fn is_done(&self) -> bool {
+        self.done || self.pull_closed
+    }
     fn finish(&mut self) {
         self.done = true;
+        self.settle();
+    }
+    fn settle(&mut self) {
         self.landing = None;
+        self.ready_at = None;
+        self.blocked_note = None;
+        self.stopped = None;
         self.waiting.clear();
         self.reviews.clear();
         remove(&mut self.row, &["slot", "queue"]);
@@ -423,8 +465,10 @@ impl Work {
         let a = self.pending.entry(seq).or_default();
         if a.row.is_null() {
             a.row = json!({"seat":seat,"seq":seq});
-            a.ended =
-                evidence.ended || seq <= self.closed_through || self.row.get("closed_at").is_some();
+            a.ended = evidence.ended
+                || seq <= self.closed_through
+                || self.pull_closed
+                || self.row.get("closed_at").is_some();
             if !a.ended {
                 self.done = false;
                 if self.row.get("slot").is_none() {
@@ -595,6 +639,9 @@ impl Work {
             .filter(move |((unit, _), p)| unit == "builder" && p.pr == Some(number))
             .map(|((_, id), _)| id.as_str())
     }
+    pub fn shows_build(&self, id: &str) -> bool {
+        self.progress.contains_key(&("builder".into(), id.into()))
+    }
     fn block(&mut self, e: &Event, on: &str, detail: &str, fleet: &Fleet) {
         let place = e.msg.place.seq;
         let mut ask = e.about["ask"].as_str().map(str::to_owned);
@@ -654,6 +701,17 @@ impl Work {
             | Wait::ReviewAllowance(at) => *at >= place,
             _ => true,
         });
+        if e.kind != "evt.coordinator.decision" {
+            self.stopped = Some(Stopped {
+                said: place,
+                wait: place,
+            });
+        } else if let Some(stopped) = &mut self.stopped
+            && e.b["action"] == "escalate"
+            && e.b["trigger"] == stopped.said
+        {
+            stopped.wait = place;
+        }
         let key = if on == "allowance" && e.b["action"] == "park" && e.pr().is_some() {
             Wait::ReviewAllowance(place)
         } else {
@@ -732,7 +790,13 @@ impl Work {
         self.had_pr && matches!(kind, "sendback" | "review" | "signoff")
     }
     fn ready(&mut self, ready: &PendingReady) {
+        if ready.place < self.revived {
+            return;
+        }
         self.unblock(ready.place);
+        self.ready_at = self.ready_at.max(Some(ready.place));
+        // The forge can confirm a Ready after a newer block.
+        self.blocked_note.take_if(|note| note.place < ready.place);
         self.fixing = false;
         let mut authors = self.turns.values_mut().filter(|turn| {
             turn.state == "CODING"
@@ -764,6 +828,19 @@ impl Work {
         self.waiting.retain(|key, _| {
             !matches!(key, Wait::Owner { question_trigger: Some(at), .. } if *at < trigger)
         });
+    }
+    // What a park waits for: the contract has `for` on a park alone. Without a
+    // Ready there is no review to wait for, so a person has to look.
+    fn cause<'a>(&self, b: &'a Value) -> &'a str {
+        b["for"]
+            .as_str()
+            .filter(|on| *on != "review" || self.ready_at.is_some())
+            .unwrap_or("owner")
+    }
+    // Whether such a note takes up the work again, so that a block before it is
+    // over. A review without a Ready does not.
+    fn resumes(&self, kind: &str) -> bool {
+        kind != "review" || self.ready_at.is_some()
     }
     fn decision(&mut self, e: &Event, current: bool, fleet: &Fleet) {
         let b = e.b;
@@ -834,9 +911,10 @@ impl Work {
                     self.waiting
                         .retain(|key, _| !matches!(key, Wait::Admission { .. }));
                     let paused = b["paused"] == true;
+                    let on = self.cause(b);
                     self.wait(
                         Wait::Admission { place, paused },
-                        b["for"].as_str().unwrap_or("owner"),
+                        on,
                         text(&b["reason"]),
                         &e.at,
                     );
@@ -848,13 +926,14 @@ impl Work {
                 }
             }
             "block" | "park" | "escalate" => {
-                // The contract has `for` on a park alone.
-                let on = b["for"].as_str().unwrap_or("owner");
+                let on = self.cause(b);
                 self.block(e, on, text(&b["reason"]), fleet)
             }
             "unblock" => self.unblock(place),
             action if directed(action) => {
-                let confirmed = current && (!self.requires_target(action) || e.head().is_some());
+                let confirmed = current
+                    && self.resumes(action)
+                    && (!self.requires_target(action) || e.head().is_some());
                 if action == "review" {
                     self.row["round"] = json!(self.row["round"].as_u64().unwrap_or_default() + 1);
                 }
@@ -959,7 +1038,7 @@ impl Work {
                     report_for = Some(seat.clone());
                 }
                 match kind {
-                    _ if !started || (primary && !current) => {}
+                    _ if !started || (primary && !current) || !self.resumes(kind) => {}
                     _ if self.requires_target(kind) => {
                         if target.head.is_some() || (primary && e.head().is_some()) {
                             self.unblock(origin);
@@ -1181,7 +1260,7 @@ impl Work {
                         queue["bundle"] = json!(true);
                     }
                     match &self.claimable {
-                        Some(queue) if !self.done => {
+                        Some(queue) if !self.is_done() => {
                             if !self.row["queue"].is_object() {
                                 self.admit_from = e.msg.place.seq;
                             }
@@ -1216,7 +1295,9 @@ impl Work {
                 match text(&b["state"]) {
                     "bound" => {
                         if let Some(binding) = fleet.binding(&b["seat"]) {
-                            self.unblock(binding.place);
+                            if self.resumes(first_note(b, self.fixing).0) {
+                                self.unblock(binding.place);
+                            }
                             self.bind(&b["seat"], &binding.row);
                         }
                         self.end_turns_of(&seat);
@@ -1229,7 +1310,10 @@ impl Work {
                             });
                     }
                     "held" => {
-                        self.holds.entry(seat).or_insert_with(|| e.at.clone());
+                        self.holds.entry(seat).or_insert_with(|| Hold {
+                            inbox,
+                            since: e.at.clone(),
+                        });
                     }
                     "cleared" => {
                         self.end(&seat);
@@ -1273,7 +1357,15 @@ impl Work {
                 self.refused_commits.insert(place);
                 self.refuse(e, turn, &refused_commit(refused))
             }
-            "evt.roles.blocked" => self.block(e, "owner", "blocked", fleet),
+            "evt.roles.blocked" => {
+                let said: Vec<_> = text(&b["text"]).split_whitespace().collect();
+                self.blocked_note = Some(BlockedNote {
+                    place: e.msg.place.seq,
+                    text: single_line(&said.join(" "), 200),
+                });
+                // The console knows a report that nobody has judged by this word.
+                self.block(e, "owner", "blocked", fleet)
+            }
             // Helper done closes the helper's assignment. The requester
             // still awaits admission of the corresponding report.
             "evt.roles.asked" => {
@@ -1488,7 +1580,7 @@ impl Work {
         })
     }
     fn state(&self) -> (&str, &str, &str, bool) {
-        if self.done {
+        if self.is_done() {
             return ("DONE", "", "", false);
         }
         if self.landing.is_some() {
@@ -1514,7 +1606,7 @@ impl Work {
         if !self.tests.is_empty() || !self.progress.is_empty() {
             return ("TESTING", "", "", false);
         }
-        if !self.holds.is_empty() {
+        if self.open_holds().next().is_some() {
             return ("WAITING", "hold", "", false);
         }
         if let Some((key, wait)) = self.primary_wait() {
@@ -1525,6 +1617,10 @@ impl Work {
                 && let Some(landing) = self.waiting.get(&Wait::Landing)
             {
                 &landing.detail
+            } else if self.stands_for_block(key)
+                && let Some(said) = self.block_named()
+            {
+                said
             } else {
                 &wait.detail
             };
@@ -1535,11 +1631,45 @@ impl Work {
                 matches!(key, Wait::Admission { paused: true, .. }),
             );
         }
+        // The label outlasts the wait that the note began.
+        if let Some(said) = self.block_named() {
+            return ("WAITING", "owner", said, false);
+        }
         ("QUEUED", "", "", false)
     }
+    /// Whether this is the owner's wait of the newest blocked turn.
+    fn stands_for_block(&self, key: &Wait) -> bool {
+        let stopped = self.stopped.as_ref();
+        matches!(key, Wait::Owner { place, .. } if stopped.is_some_and(|s| s.wait == *place))
+    }
+    /// What the last blocked note says, while the issue has the label `blocked`.
+    fn block_named(&self) -> Option<&String> {
+        let blocked = |name: &Value| text(name).eq_ignore_ascii_case("blocked");
+        let labelled = rows(&self.row["labels"]).iter().any(blocked);
+        self.blocked_note
+            .as_ref()
+            .filter(|_| labelled)
+            .map(|note| &note.text)
+    }
+    /// Whether a note or a binding that the task waits for is the seat's.
+    fn awaits(&self, inbox: &str) -> bool {
+        self.open_waits()
+            .any(|(key, _)| matches!(key, Wait::Note(_, to) | Wait::Bound(to) if to == inbox))
+    }
+    // A seat can be held while it has nothing to run for this task, such as
+    // after its turn. That changes nothing about what the task waits for.
+    fn open_holds(&self) -> impl Iterator<Item = (&String, &Hold)> {
+        self.holds
+            .iter()
+            .filter(|(_, hold)| self.awaits(&hold.inbox))
+    }
     fn open_waits(&self) -> impl Iterator<Item = (&Wait, &OpenWait)> {
-        self.waiting.iter().filter(|(key, _)| {
+        self.waiting.iter().filter(|(key, wait)| {
             if self.landing.is_some() && **key == Wait::Landing {
+                return false;
+            }
+            // Without a Ready there is nothing to review.
+            if wait.on == "review" && self.ready_at.is_none() {
                 return false;
             }
             // A seat can be limited while it has nothing to run for this task.
@@ -1557,10 +1687,16 @@ impl Work {
             .waiting
             .get(&Wait::Landing)
             .is_some_and(|wait| matches!(wait.on.as_str(), "queue" | "change"));
+        // A turn that ended blocked after the last Ready says more than a
+        // review from before it.
+        let said = self.stopped.as_ref().map(|stopped| stopped.said);
+        let blocked =
+            said > self.ready_at && self.waiting.keys().any(|key| self.stands_for_block(key));
         self.open_waits()
             .min_by_key(|(key, wait)| match wait.on.as_str() {
                 "hold" => 0,
                 "allowance" | "push" => 1,
+                "review" if blocked => 4,
                 "review" | "signoff" => 2,
                 "change" if **key == Wait::Landing && wait.detail.starts_with(LANDING_CONFLICT) => {
                     2
@@ -1574,18 +1710,18 @@ impl Work {
     }
     fn publish_waits(&mut self, held: bool) {
         let state = &self.row["state"];
-        let primary = (state["name"] == "WAITING" && self.holds.is_empty())
+        let primary = (state["name"] == "WAITING" && self.open_holds().next().is_none())
             .then(|| self.primary_wait())
             .flatten();
         let primary_hold = (state["name"] == "WAITING")
-            .then(|| self.holds.iter().min_by_key(|(_, since)| *since))
+            .then(|| self.open_holds().min_by_key(|(_, hold)| &hold.since))
             .flatten();
         let mut open = Vec::new();
         let mut legacy = None;
         if state["name"] == "WAITING" {
             let since = primary
                 .map(|(_, wait)| wait.since.as_str())
-                .or_else(|| primary_hold.map(|(_, since)| since.as_str()))
+                .or_else(|| primary_hold.map(|(_, hold)| hold.since.as_str()))
                 .unwrap_or_else(|| text(&state["since"]));
             let mut wait = json!({"on":state["for"],"since":since});
             extend(&mut wait, pick(state, &["detail"]));
@@ -1596,15 +1732,14 @@ impl Work {
             wait["since"] = state["since"].clone();
             legacy = Some(wait);
         }
-        if !self.done {
+        if !self.is_done() {
             if let Some(since) = &self.landing {
                 open.push(OpenWait::new("landing", "", since).value());
             }
             open.extend(
-                self.holds
-                    .iter()
+                self.open_holds()
                     .filter(|&(seat, _)| primary_hold.is_none_or(|(first, _)| first != seat))
-                    .map(|(_, since)| OpenWait::new("hold", "", since).value()),
+                    .map(|(_, hold)| OpenWait::new("hold", "", &hold.since).value()),
             );
             open.extend(
                 self.open_waits()
@@ -1620,7 +1755,9 @@ impl Work {
                     .skip(usize::from(primary_gate))
                     .map(OpenWait::value),
             );
-            open.extend(self.reviews.values().map(OpenWait::value));
+            if self.ready_at.is_some() {
+                open.extend(self.reviews.values().map(OpenWait::value));
+            }
         }
         if let Some(wait) = legacy {
             self.row["waits"] = wait;
@@ -1629,7 +1766,21 @@ impl Work {
         }
         self.row["open_waits"] = json!(open);
     }
+    // Whether the task's number is that of a pull request which closed or opened
+    // again since. No issue event tells of either.
+    fn follow_own_pull(&mut self, t: &Task, table: &Table) -> bool {
+        let closed = table.closed(&(t.repo.clone(), t.issue));
+        if closed == self.pull_closed {
+            return false;
+        }
+        self.pull_closed = closed;
+        if closed {
+            self.settle();
+        }
+        true
+    }
     fn update_pr(&mut self, t: &Task, e: &Event, table: &Table) -> bool {
+        let own = self.follow_own_pull(t, table);
         let current = table.task_pr(t);
         if !self.had_pr {
             self.had_pr = current.is_some() || table.closed_for(t, e);
@@ -1649,7 +1800,7 @@ impl Work {
             }
             _ => true,
         });
-        let retired = self.waiting.len() != prior_count || self.progress.len() != shown;
+        let retired = own || self.waiting.len() != prior_count || self.progress.len() != shown;
         // The PR fold already handles replacement, held bases and fresh
         // attempts with new IDs. Follow its active platform even on the
         // same PR and head, independently of non-gate work waits.
@@ -1713,6 +1864,19 @@ impl Work {
         }
         self.publish(t, e, fleet, false, out)
     }
+    // A build ended, and no event of it says so. `e` is the last one before that,
+    // with the time of the end.
+    pub fn end_build(
+        &mut self,
+        t: &Task,
+        id: &str,
+        e: &Event,
+        fleet: &Fleet,
+        out: &mut BTreeMap<String, Value>,
+    ) -> Option<Step> {
+        self.progress.remove(&("builder".into(), id.into()))?;
+        self.publish(t, e, fleet, false, out)
+    }
     // The step that the event ended, if it ended one.
     pub fn fold(
         &mut self,
@@ -1725,15 +1889,17 @@ impl Work {
         if self.row.is_null() {
             self.row = t.value();
         }
-        // The newest that states one counts, whichever head it is for.
-        if e.kind == "evt.roles.ready"
-            && e.task().is_none_or(|named| named == *t)
-            && let Some(headline) = e.b["headline"].as_str()
-        {
-            self.row["headline"] = json!(headline);
+        if e.kind == "evt.roles.ready" && e.task().is_none_or(|named| named == *t) {
+            // Also one that waits for the forge to confirm its head.
+            self.ready_at = self.ready_at.max(Some(e.msg.place.seq));
+            // The newest that states one counts, whichever head it is for.
+            if let Some(headline) = e.b["headline"].as_str() {
+                self.row["headline"] = json!(headline);
+            }
         }
         self.update_pr(t, e, table);
         let current = table.current(t, e);
+        let over = self.done;
         if current
             && let Some(ready) = &e.confirmed_ready
             && &ready.task == t
@@ -1780,6 +1946,13 @@ impl Work {
             // Delivery can precede the Forge push. Retain its original place
             // and request for admission without starting a wait on another head.
             self.observe_note(text(&e.b["note"]), e);
+        }
+        // A Ready from before the end, or from while it was over, is of the
+        // earlier work.
+        if over && !self.done {
+            self.revived = e.msg.place.seq;
+            self.ready_at = None;
+            self.waiting.remove(&Wait::Ready);
         }
         self.publish(t, e, fleet, current || e.kind != "evt.lander.landed", out)
     }
@@ -1910,7 +2083,7 @@ impl Work {
         }
         self.first["parts"] = json!(self.part + 1);
         self.first["folded"] = e.folded.clone();
-        if self.done {
+        if self.is_done() {
             if self.first.get("done_at").is_none() {
                 self.first["done_at"] = json!(e.at);
             }
@@ -2061,6 +2234,7 @@ mod tests {
             landing: Some(landing_since.into()),
             ..Default::default()
         };
+        work.ready_at = Some(1);
         work.wait(Wait::Ready, "review", "", review_since);
         let mut start: Value = serde_json::from_str(include_str!(
             "../../../contracts/bridge/evt.bridge.turn.v2.examples/ok/started.json"

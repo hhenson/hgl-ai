@@ -184,6 +184,34 @@ async fn a_broken_order_whose_outcome_made_room_still_ends_with_its_pin() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn repair_on_the_candidate_clears_the_timed_out_install() {
+    let (f, mut running) = memory().await;
+    f.seed_builder().await;
+    let p = f.tick().await;
+    let flight = p.flight.as_ref().unwrap().id().to_owned();
+    let mut local = Fake::new(false);
+    local.install_timeout = true;
+    local.busy = true;
+    f.apply(&p, &local).await.unwrap();
+    let limit = hgl_ai_deploy::limits::Limits::default().helper_seconds * 2;
+    advance(&f, limit.try_into().unwrap());
+    f.apply(&p, &local).await.unwrap();
+    let broken = unit(&f).await;
+    assert_eq!(broken["state"], "broken");
+    assert_eq!(broken["install_failure"], "install timed out");
+    local.busy = false;
+    put(&local, true);
+    asked(&f, &mut running, "e1", &flight).await;
+    f.apply(&f.tick().await, &local).await.unwrap();
+    let repaired = unit(&f).await;
+    assert_eq!(repaired["state"], "idle");
+    assert_eq!(repaired["build"], BUILD);
+    assert!(repaired["reason"].is_null());
+    assert!(repaired["install_failure"].is_null());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_unit_repaired_on_the_new_version_ends_its_flight_as_rolled() {
     let (f, mut running) = memory().await;
     let (_, flight, _) = broken(&f).await;

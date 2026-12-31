@@ -1154,6 +1154,8 @@ mod tests {
         for never in [
             "req.lander.land",
             "JS.HUB.API.$KV.doc_coordinator.>",
+            "JS.HUB.API.STREAM.PURGE.KV_doc_coordinator",
+            "JS.HUB.API.STREAM.PURGE.KV_doc_lander",
             "JS.HUB.API.CONSUMER.CREATE.REQ.>",
             "JS.HUB.API.CONSUMER.CREATE.REQ",
         ] {
