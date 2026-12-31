@@ -3,11 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use hgl_ai_kit::hub::{Held, HeldDocs};
-use hgl_ai_kit::{Hub, HubError, key_token};
+use hgl_ai_kit::{Hub, HubError, Seat, Time, key_token};
 use serde_json::Value;
 
 use super::{HOST_PREFIX, PR_PREFIX, Picture, SEAT_PREFIX, TASK_PREFIX};
-use crate::{ledger, schema};
+use crate::{checks, ledger, schema};
 
 #[derive(Default)]
 struct Prefix {
@@ -68,6 +68,7 @@ pub(super) struct Unknown {
     pub faults: BTreeMap<String, String>,
     // PR and head for which the current task join cannot be established.
     uncertain_reviews: BTreeSet<String>,
+    uncertain_rounds: BTreeSet<String>,
 }
 
 impl Unknown {
@@ -87,21 +88,85 @@ impl Unknown {
     }
 
     pub fn seat_known(&self, seat: &str) -> bool {
-        // Structured seats already carry their canonical key. Legacy names
-        // can contain underscores, escaped in the document key.
-        if seat.contains('.') {
-            !self.row(SEAT_PREFIX, seat)
-        } else {
-            key_token(seat).is_ok_and(|token| !self.row(SEAT_PREFIX, &token))
-        }
+        // State accepts both raw and escaped legacy names. Structured
+        // seats already carry the canonical key.
+        !self.row(SEAT_PREFIX, seat)
+            && (seat.contains('.')
+                || key_token(seat).is_ok_and(|token| !self.row(SEAT_PREFIX, &token)))
     }
 
-    fn worker_known(&self, worker: &str) -> bool {
-        let Ok(hgl_ai_kit::Seat::Worker { repo, issue, .. }) = hgl_ai_kit::Seat::from_key(worker)
-        else {
+    fn worker_known(&self, worker: &str, round: bool) -> bool {
+        let Ok(Seat::Worker { repo, issue, .. }) = Seat::from_key(worker) else {
             return !self.any(TASK_PREFIX) && !self.any(SEAT_PREFIX);
         };
-        self.seat_known(worker) && self.task_known(&format!("{repo}#{issue}"))
+        let task = format!("{repo}#{issue}");
+        self.task_known(&task)
+            && if round {
+                !self.uncertain_rounds.contains(&task)
+            } else {
+                self.seat_known(worker)
+            }
+    }
+
+    // The first matching seat in document order wins. An unreadable row
+    // cannot change that choice if a readable worker already preceded it.
+    pub fn index_rounds(
+        &mut self,
+        tasks: &[Value],
+        seats: &[Value],
+        now: Time,
+        limit: Option<chrono::TimeDelta>,
+    ) {
+        self.uncertain_rounds.clear();
+        let Some(limit) = limit else { return };
+        if !self.any(SEAT_PREFIX) {
+            return;
+        }
+        let mut missing = BTreeMap::new();
+        for name in self
+            .faults
+            .keys()
+            .filter_map(|key| key.strip_prefix(SEAT_PREFIX))
+        {
+            if let Ok(Seat::Worker { repo, issue, .. }) = Seat::from_key(name) {
+                missing.entry(format!("{repo}#{issue}")).or_insert(name);
+            }
+        }
+        let all = self.faults.contains_key(SEAT_PREFIX);
+        for seat in seats {
+            if missing.is_empty() {
+                break;
+            }
+            let parts = &seat["parts"];
+            let (Some(repo), Some(issue)) = (parts["repo"].as_str(), parts["issue"].as_u64())
+            else {
+                continue;
+            };
+            let task = format!("{repo}#{issue}");
+            if parts["kind"] == "worker"
+                && let Some(failed) = missing.get(&task)
+                && let Some(key) = checks::parts_key(parts)
+                && key.as_str() < *failed
+            {
+                missing.remove(&task);
+            }
+        }
+        if !all && missing.is_empty() {
+            return;
+        }
+        for task in tasks {
+            if task["workers"].as_array().is_some_and(|ws| !ws.is_empty())
+                || checks::overdue_push(task, now, limit).is_none()
+            {
+                continue;
+            }
+            if let (Some(repo), Some(issue)) = (task["repo"].as_str(), task["issue"].as_u64()) {
+                let id = format!("{repo}#{issue}");
+                if all || missing.contains_key(&id) {
+                    self.uncertain_rounds.insert(id);
+                }
+            }
+        }
     }
 
     fn review_id(pr: &Value) -> Option<String> {
@@ -181,7 +246,12 @@ impl Unknown {
                 .nth(1)
                 .is_some_and(|seat| self.seat_known(seat)),
             "forge-aside" => !self.any("doc.state.unit.forge"),
-            "unread-inbox" => self.seat_known(tail) && !self.any(TASK_PREFIX),
+            "unread-inbox" => {
+                self.seat_known(tail)
+                    && key_token(tail)
+                        .is_ok_and(|token| !self.row(SEAT_PREFIX, &format!("control.{token}")))
+                    && !self.any(TASK_PREFIX)
+            }
             "unbound-work" => tail.rsplit_once(':').is_some_and(|(task, role)| {
                 !self.any(SEAT_PREFIX)
                     && if role == "impl" {
@@ -193,7 +263,7 @@ impl Unknown {
             "bound-after-task" | "handover-open" | "round-end-owed" => tail
                 .split(':')
                 .next()
-                .is_some_and(|worker| self.worker_known(worker)),
+                .is_some_and(|worker| self.worker_known(worker, kind == "round-end-owed")),
             "priority-evidence" => self.task_known(tail),
             "assigned-idle" => {
                 !self.any(HOST_PREFIX)

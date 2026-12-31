@@ -916,6 +916,20 @@ pub fn check_unread_inbox(
     stalls
 }
 
+/// A round can depend on a seat only while its push is overdue and the
+/// task carries no worker of its own.
+pub(crate) fn overdue_push(task: &Value, now: DateTime<Utc>, limit: TimeDelta) -> Option<&str> {
+    if task["closed_at"].is_string()
+        || task["landed"].is_object()
+        || task["state"]["name"] != "WAITING"
+        || task["state"]["for"] != "push"
+    {
+        return None;
+    }
+    let stamp = task["state"]["since"].as_str()?;
+    (now - parse_stamp(stamp)? >= limit).then_some(stamp)
+}
+
 /// Check the four v3 worker stalls (#2445):
 /// `unbound_work`, `bound_after_task`, `handover_open`, `round_end_owed`.
 pub fn check_v3_workers(
@@ -1301,27 +1315,13 @@ pub(crate) fn check_workers_scoped(
     // 4. round_end_owed
     if let Some(limit) = limits.round_end_owed {
         for t in tasks {
-            if t["closed_at"].is_string() || t["landed"].is_object() {
-                continue;
-            }
-            if t["state"]["name"].as_str() != Some("WAITING")
-                || t["state"]["for"].as_str() != Some("push")
-            {
-                continue;
-            }
             let (Some(repo), Some(issue), Some(since_str)) = (
                 t["repo"].as_str(),
                 t["issue"].as_u64(),
-                t["state"]["since"].as_str(),
+                overdue_push(t, now, limit),
             ) else {
                 continue;
             };
-            let Some(since) = parse_stamp(since_str) else {
-                continue;
-            };
-            if now - since < limit {
-                continue;
-            }
             // Locate the task's worker (impl first, else any worker of the task).
             let worker_entry = t["workers"].as_array().and_then(|ws| {
                 ws.iter()
@@ -1356,6 +1356,10 @@ pub(crate) fn check_workers_scoped(
             let Some(wkey) = parts_key(&parts) else {
                 continue;
             };
+            let key = format!("round-end-owed:{wkey}:{binding}");
+            if worker_entry.is_none() && !known(&key) {
+                continue;
+            }
             let body = json!({
                 "kind": "round_end_owed",
                 "worker": parts,
@@ -1365,7 +1369,7 @@ pub(crate) fn check_workers_scoped(
                 "limit": limit_secs("round_end_owed", limit),
             });
             stalls.push(Stall::simple(
-                format!("round-end-owed:{wkey}:{binding}"),
+                key,
                 Some(About {
                     repo: Some(repo.to_owned()),
                     issue: Some(issue),

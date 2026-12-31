@@ -3065,7 +3065,7 @@ async fn partial_task_set_keeps_inline_worker_and_priority_checks_live() {
         "state":{"name":"WAITING","for":"push","since":"20261220T110000Z","place":3},
         "workers":[{"worker":{"kind":"worker","role":"impl","repo":"demo","issue":20},
                     "number":2,"host":"host-b","account":"acct-a","model":"model-a"}],
-        "trees":[{"host":"host-b","seat":"impl-3","review":false,"created_at":"20261220T110000Z"}],
+        "trees":[{"host":"host-b","seat":"impl_a","review":false,"created_at":"20261220T110000Z"}],
         "folded":{"place":3,"id":"t3"}
     });
     assert!(schema::accepts("doc.state.task.v1", &row));
@@ -3073,7 +3073,7 @@ async fn partial_task_set_keeps_inline_worker_and_priority_checks_live() {
     let mut host = state_example("state/doc.state.host.v1.examples/ok/draining.json");
     host["host"] = json!("host-b");
     host["updated_at"] = json!("20261220T120000Z");
-    host["seats"][0]["seat"] = json!("impl-3");
+    host["seats"][0]["seat"] = json!("impl_a");
     host["seats"][0].as_object_mut().unwrap().remove("held");
     for field in ["bridge", "drain"] {
         host.as_object_mut().unwrap().remove(field);
@@ -3094,6 +3094,28 @@ async fn partial_task_set_keeps_inline_worker_and_priority_checks_live() {
         )
         .await
         .unwrap();
+    row["state"]["for"] = json!("review");
+    let task_rev = state.doc_update(task, row.clone(), task_rev).await.unwrap();
+    let ended = pair.checked_tick(&mut running, "ended").await;
+    assert_eq!(ended.active.len(), 1);
+    assert!(
+        ended
+            .active
+            .keys()
+            .all(|key| key.starts_with("assigned-idle:"))
+    );
+    row["state"]["for"] = json!("push");
+    let task_rev = state.doc_update(task, row.clone(), task_rev).await.unwrap();
+    let reopened = pair.checked_tick(&mut running, "reopened").await;
+    assert_eq!(
+        pair.kinds(),
+        ["idle_priority_seat", "round_end_owed", "round_end_owed"]
+    );
+    let round = "round-end-owed:worker.impl.demo.20:2";
+    assert_ne!(
+        first.active[round].event_id,
+        reopened.active[round].event_id
+    );
     let mut seat = state_example("state/doc.state.seat.v2.examples/ok/v3-worker-bound.json");
     seat["parts"] = row["workers"][0]["worker"].clone();
     seat["task"] = json!({"repo":"demo","issue":20});
@@ -3101,20 +3123,146 @@ async fn partial_task_set_keeps_inline_worker_and_priority_checks_live() {
     assert!(schema::accepts("doc.state.seat.v2", &seat));
     state.doc_update(worker, seat, seat_rev).await.unwrap();
     let repaired = pair.checked_tick(&mut running, "repair").await;
-    assert_eq!(first.active, repaired.active);
-    assert_eq!(pair.kinds().len(), 2);
+    assert_eq!(reopened.active, repaired.active);
+    assert_eq!(pair.kinds().len(), 3);
     state
         .doc_create("doc.state.task.demo.44", json!({}))
         .await
         .unwrap();
     row["priority"] = json!(false);
     row["state"]["for"] = json!("review");
-    state.doc_update(task, row, task_rev).await.unwrap();
+    let task_rev = state.doc_update(task, row.clone(), task_rev).await.unwrap();
     assert!(
         pair.checked_tick(&mut running, "resolved")
             .await
             .active
             .is_empty()
     );
+    // The host alone cannot establish idle activity when the seat that
+    // could supply its running turn is unreadable.
+    row["priority"] = json!(true);
+    state.doc_update(task, row, task_rev).await.unwrap();
+    let raw = "doc.state.seat.impl_a";
+    let broken = state.doc_create(raw, json!({})).await.unwrap();
+    assert!(
+        pair.checked_tick(&mut running, "no-turn-evidence")
+            .await
+            .active
+            .is_empty()
+    );
+    state.doc_delete(raw, broken).await.unwrap();
+    assert_eq!(
+        pair.checked_tick(&mut running, "idle").await.active.len(),
+        1
+    );
+    running.stop().await.unwrap();
+}
+
+async fn seat_wait_survives_repair(suffix: &str, row: Value, kind: &str) {
+    let pair = Pair::new().await;
+    pair.mem
+        .connect("rules")
+        .doc_update(
+            "doc.rules.rules",
+            json!({
+                "stall_limits":{"controller_inbox_overdue":"15m","not_run_wait":"15m"}
+            }),
+            pair.rules,
+        )
+        .await
+        .unwrap();
+    let state = pair.mem.connect("state");
+    let key = format!("doc.state.seat.{suffix}");
+    assert!(schema::accepts("doc.state.seat.v2", &row));
+    let rev = state.doc_create(&key, row.clone()).await.unwrap();
+    let mut running = pair.start().await;
+    let first = pair.checked_tick(&mut running, "waiting").await;
+    assert_eq!(pair.kinds(), [kind]);
+    let bad = state.doc_update(&key, json!({}), rev).await.unwrap();
+    let unknown = pair.checked_tick(&mut running, "unknown").await;
+    assert_eq!(unknown.active, first.active, "{suffix}");
+    state.doc_update(&key, row, bad).await.unwrap();
+    let repaired = pair.checked_tick(&mut running, "repaired").await;
+    assert_eq!(repaired.active, first.active);
+    assert_eq!(pair.kinds(), [kind]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn unread_control_inbox_survives_corruption_and_repair() {
+    let mut row =
+        state_example("state/doc.state.seat.v2.examples/ok/v3-control-seat-with-topics.json");
+    row["state"] = json!("waiting");
+    row["waits"] = json!({"on":"seat","since":"20261220T110000Z"});
+    seat_wait_survives_repair("control.designer", row, "unread_inbox").await;
+}
+
+#[tokio::test]
+async fn both_legacy_seat_spellings_preserve_build_waits() {
+    let mut row = state_example("state/doc.state.seat.v2.examples/ok/waits-build-not-run.json");
+    row["seat"] = json!("impl_a");
+    for suffix in ["impl_5fa", "impl_a"] {
+        seat_wait_survives_repair(suffix, row.clone(), "not_run_wait").await;
+    }
+}
+
+#[tokio::test]
+async fn round_fallback_does_not_switch_workers_during_seat_repair() {
+    let pair = Pair::new().await;
+    pair.mem
+        .connect("rules")
+        .doc_update(
+            "doc.rules.rules",
+            json!({"stall_limits":{"round_end_owed":"15m"}}),
+            pair.rules,
+        )
+        .await
+        .unwrap();
+    let state = pair.mem.connect("state");
+    state
+        .doc_create(
+            "doc.state.task.demo.20",
+            json!({
+                "repo":"demo","issue":20,
+                "state":{"name":"WAITING","for":"push","since":"20261220T110000Z","place":3},
+                "folded":{"place":3,"id":"t3"}
+            }),
+        )
+        .await
+        .unwrap();
+    let mut seat = state_example("state/doc.state.seat.v2.examples/ok/v3-worker-bound.json");
+    seat["parts"]["repo"] = json!("demo");
+    seat["parts"]["issue"] = json!(20);
+    seat["task"] = json!({"repo":"demo","issue":20});
+    let key = "doc.state.seat.worker.impl.demo.20";
+    let rev = state.doc_create(key, seat.clone()).await.unwrap();
+    let mut reviewer = seat.clone();
+    reviewer["parts"]["role"] = json!("review");
+    reviewer["role"] = json!("reviewer");
+    assert!(schema::accepts("doc.state.seat.v2", &reviewer));
+    let review_key = "doc.state.seat.worker.review.demo.20";
+    // A later candidate cannot displace the first worker.
+    let broken = state.doc_create(review_key, json!({})).await.unwrap();
+    let mut running = pair.start().await;
+    let first = pair.checked_tick(&mut running, "impl").await;
+    state
+        .doc_update(review_key, reviewer, broken)
+        .await
+        .unwrap();
+    assert!(
+        first
+            .active
+            .contains_key("round-end-owed:worker.impl.demo.20:2")
+    );
+    let bad = state.doc_update(key, json!({}), rev).await.unwrap();
+    let during = pair.checked_tick(&mut running, "missing").await;
+    assert_eq!(during.active, first.active);
+    pair.mem.cut("newest:doc.state.seat.", 0);
+    let unreadable = pair.checked_tick(&mut running, "unreadable").await;
+    assert_eq!(unreadable.active, first.active);
+    state.doc_update(key, seat, bad).await.unwrap();
+    let after = pair.checked_tick(&mut running, "restored").await;
+    assert_eq!(after.active, first.active);
+    assert_eq!(pair.kinds(), ["round_end_owed"]);
     running.stop().await.unwrap();
 }

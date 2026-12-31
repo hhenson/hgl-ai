@@ -66,6 +66,7 @@ async fn read_picture(
     placements: &Placements,
     cache: &mut state::Cache,
     live: bool,
+    now: DateTime<Utc>,
 ) -> Result<(), HubError> {
     let rules_doc = hub
         .doc_get(RULES_KEY)
@@ -75,7 +76,11 @@ async fn read_picture(
     let heartbeat = heartbeat::read(hub).await?;
     cache.refresh(hub, live).await;
     let picture = &mut cache.picture;
-    picture.readers = if rules.limits().reader_stopped.is_some() {
+    let limits = rules.limits();
+    picture
+        .unknown
+        .index_rounds(&picture.tasks, &picture.seats, now, limits.round_end_owed);
+    picture.readers = if limits.reader_stopped.is_some() {
         readers::read(hub, placements).await
     } else {
         Observations::default()
@@ -211,7 +216,7 @@ pub async fn check_once_with_placements(
 ) -> Result<(Vec<Stall>, Picture), HubError> {
     let now = hub.clock().now();
     let mut cache = state::Cache::default();
-    read_picture(hub, placements, &mut cache, false).await?;
+    read_picture(hub, placements, &mut cache, false, now).await?;
     let picture = cache.picture;
     let (mut ledger, _) = ledger::load(hub).await?;
     let stalls = evaluate_picture(&picture, &mut ledger, now);
@@ -291,7 +296,7 @@ impl Watcher {
             return Ok(());
         }
         let mut cache = self.state.lock().await;
-        read_picture(hub, &self.placements, &mut cache, true).await?;
+        read_picture(hub, &self.placements, &mut cache, true, now).await?;
         let picture = &cache.picture;
         let before_meta = (
             ledger.first_seen.clone(),
