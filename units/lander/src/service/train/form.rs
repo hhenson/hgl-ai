@@ -619,13 +619,12 @@ impl Lander {
             let h = self.hub.as_ref();
             let drains = if carried {
                 false
-            } else if left
-                && gate.is_some()
-                && let Some(stop) = stop
-            {
+            } else if left && let Some(stop) = stop {
+                // Also where nothing replaces it yet: a member that is back must not find
+                // a search whose work was stopped.
                 let ends = self
                     .cancellations
-                    .give_up(h, &lane.repo, old, (&jobs, &answers), stop);
+                    .give_up(&self.hub, &lane.repo, old, &jobs, stop);
                 Box::pin(ends).await?;
                 false
             } else {

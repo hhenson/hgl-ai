@@ -1185,7 +1185,11 @@ async fn a_probe_at_fault_is_named_to_a_person() -> Result<()> {
 /// The label `hold` on this pull request, as the operator puts it.
 async fn is_held(play: &Play, pr: u64) -> Result<()> {
     let fleet = &play.run.fleet;
-    let on = pull_labelled(&fleet.facts().await?, "held", &["tier-2", "hold"]);
+    let on = pull_labelled(
+        &fleet.facts().await?,
+        &format!("held-{pr}"),
+        &["tier-2", "hold"],
+    );
     let head = fleet.on(&format!("refs/pull/{pr}/head")).await?;
     let on = for_other(&[on], &fleet.rig.staged.head, &head, pr - 34);
     fleet.publish(&on).await
@@ -1206,7 +1210,8 @@ fn waited_for_a_gate(play: &Play) -> bool {
 
 const FOUR: [&str; 4] = ["src/a", "src/b", "src/c", "src/d"];
 
-/// #7313: the ask stays under a hold, and is gone after a drop. The probe never ends here.
+/// #7313: the ask stays under a hold, and is gone after a drop. The probe never ends here, and
+/// the builder does not answer that it is to stop.
 #[tokio::test]
 async fn a_search_that_a_member_left_is_given_up_and_the_rest_has_its_gate_at_once() -> Result<()> {
     for held in [true, false] {
@@ -1219,6 +1224,8 @@ async fn a_search_that_a_member_left_is_given_up_and_the_rest_has_its_gate_at_on
         assert!(!is_given_up(&play, &probe).await?);
 
         play.done.insert(probe.env.id.clone());
+        let builder = play.run.fleet.hub("builder");
+        builder.doc_create(MUTE, json!({})).await?;
         match held {
             true => is_held(&play, 35).await?,
             false => stack::leaves(&play.run, 35).await?,
@@ -1316,5 +1323,29 @@ async fn a_search_goes_on_when_a_member_joins_behind_it() -> Result<()> {
     assert_eq!(last_of(&play.run.hub, KEY)["train_gate"], gate);
     assert_eq!(requests(&play.run).len(), before.len());
     assert!(!is_given_up(&play, before.last().unwrap()).await?);
+    play.stop().await
+}
+
+/// Nothing replaces the search, and it does not come back with its stopped probe.
+#[tokio::test]
+async fn a_search_whose_members_are_all_held_ends_without_a_replacement() -> Result<()> {
+    let red: Rule = |prs, _| prs.contains(&35);
+    let mut play = whole_stack_of(&FOUR[..2], Work::BuildFails, 24, red).await?;
+    assert!(!play.step(|_| false).await?);
+    let before = requests(&play.run);
+    let probe = before.last().unwrap().clone();
+    let gone = |hub: &MemoryHub| last_of(hub, KEY)["train_gate"].is_null();
+    assert!(!gone(&play.run.hub));
+    // Its record is lost to the lander: accepted, and not written yet.
+    let builder = play.run.fleet.hub("builder");
+    let key = format!("doc.builder.build.{}", probe.body["id"].as_str().unwrap());
+    let doc = builder.doc_get(&key).await?.unwrap();
+    builder.doc_delete(&key, doc.revision).await?;
+    for pr in [34, 35] {
+        is_held(&play, pr).await?;
+    }
+    play.run.until(gone).await?;
+    assert!(is_given_up(&play, &probe).await?);
+    assert_eq!(requests(&play.run).len(), before.len());
     play.stop().await
 }

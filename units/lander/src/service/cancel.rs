@@ -65,6 +65,17 @@ pub(super) fn train_retry<'a>(
     .then_some(id)
 }
 
+/// Whether this build answers a request of these jobs, also as a repeat of it.
+fn gate_owns(b: &Value, repo: &str, gate: &TrainGate, jobs: &TrainJobs) -> bool {
+    let tip = &gate.tip().merge;
+    let base = &gate.members[0].staged.main;
+    let Some(id) = b["asked"]["request"]["env"]["id"].as_str() else {
+        return false;
+    };
+    jobs.get(id)
+        .is_some_and(|job| plan::owns_gate(b, repo, tip, base, job.target(), &job.build, id))
+}
+
 pub(super) async fn interrupt(
     h: &dyn Hub,
     unit: &str,
@@ -204,14 +215,7 @@ impl Work {
             "missing train request record"
         );
         gate.check_jobs(jobs)?;
-        let owns = |b: &Value| {
-            let Some(id) = b["asked"]["request"]["env"]["id"].as_str() else {
-                return false;
-            };
-            jobs.get(id).is_some_and(|job| {
-                plan::owns_gate(b, repo, tip, base, job.target(), &job.build, id)
-            })
-        };
+        let owns = |b: &Value| gate_owns(b, repo, gate, jobs);
         let builds = self.builds(h).await?;
         let mut tests = BTreeSet::new();
         let mut pending = false;
@@ -351,23 +355,39 @@ impl Work {
     }
 
     /// Stop the work of a search that has no purpose any more. Unlike [Self::train_ended] this
-    /// is not waited for: each job has its durable stop, also one still being admitted.
+    /// waits for no work and no reply: once this returns, each job has its durable stop, also
+    /// one still being admitted, which its host reads by itself. The request to interrupt it
+    /// only frees the host earlier.
     pub(super) async fn give_up(
         &self,
-        h: &dyn Hub,
+        h: &Arc<dyn Hub>,
         repo: &str,
         gate: &TrainGate,
-        (jobs, answers): (&TrainJobs, &plan::Asked),
-        stop: (&str, chrono::Duration),
+        jobs: &TrainJobs,
+        (reason, wait): (&str, chrono::Duration),
     ) -> Result<()> {
+        let owns = |b: &Value| gate_owns(b, repo, gate, jobs);
         // Before the scan, so that each is either stopped here or in its snapshot.
         for job in jobs.values() {
-            if !plan::recorded(h, &job.build).await? {
-                mark(h, &job.build, stop.0).await?;
+            // The ID can be of other work, which goes on.
+            let doc = h
+                .doc_get(&format!("doc.builder.build.{}", job.build))
+                .await?;
+            if doc.is_none_or(|doc| owns(&doc.value)) {
+                mark(h.as_ref(), &job.build, reason).await?;
             }
         }
-        self.train_ended(h, repo, gate, jobs, answers, Some(stop))
-            .await?;
+        let stops = self.mark_all(h.as_ref(), reason, owns).await?;
+        let until = h.clock().now() + wait;
+        for (unit, work, why) in stops {
+            let h = h.clone();
+            tokio::spawn(async move {
+                if let Err(e) = interrupt(h.as_ref(), unit, &work, &why, until).await {
+                    let id = &work["id"];
+                    tracing::warn!(%id, "work given up is not interrupted: {e:#}");
+                }
+            });
+        }
         Ok(())
     }
 
@@ -380,6 +400,24 @@ impl Work {
         matches: impl Fn(&Value) -> bool,
         wait: chrono::Duration,
     ) -> Result<()> {
+        let stops = self.mark_all(h, reason, matches).await?;
+        let until = h.clock().now() + wait;
+        let requests = stops
+            .iter()
+            .map(|(unit, work, why)| interrupt(h, unit, work, why, until));
+        for result in join_all(requests).await {
+            result?;
+        }
+        Ok(())
+    }
+
+    /// Write each durable stop. Gives the unit, the record and the reason of what is under way.
+    async fn mark_all(
+        &self,
+        h: &dyn Hub,
+        reason: &str,
+        matches: impl Fn(&Value) -> bool,
+    ) -> Result<Vec<(&'static str, Value, String)>> {
         let builds = self.builds(h).await?;
         let mut stopped = BTreeMap::new();
         for (name, doc) in builds.iter() {
@@ -393,7 +431,7 @@ impl Work {
             stopped.insert(id, (b, why));
         }
         if stopped.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         // A test queued after this snapshot reads its stop at admission.
         let runs = self
@@ -402,11 +440,10 @@ impl Work {
             .await?
             .newest()
             .await?;
-        let until = h.clock().now() + wait;
-        let mut requests = Vec::new();
+        let mut under_way = Vec::new();
         for (b, why) in stopped.values() {
             if pending(b) {
-                requests.push(interrupt(h, "builder", b, why, until));
+                under_way.push(("builder", (*b).clone(), why.clone()));
             }
         }
         for doc in runs.values() {
@@ -420,13 +457,10 @@ impl Work {
                 && let Some((b, why)) = r["build"].as_str().and_then(|id| stopped.get(id))
                 && ["repo", "head", "purpose"].iter().all(|k| r[k] == b[k])
             {
-                requests.push(interrupt(h, "tester", r, why, until));
+                under_way.push(("tester", r.clone(), why.clone()));
             }
         }
-        for result in join_all(requests).await {
-            result?;
-        }
-        Ok(())
+        Ok(under_way)
     }
 
     /// The scans see no build that the builder is still admitting. Stop those by their IDs
