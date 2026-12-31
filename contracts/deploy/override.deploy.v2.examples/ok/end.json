@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "ov-20261231-734402",
+    "kind": "req.deploy.override",
+    "v": 2,
+    "time": "20261231T150000Z",
+    "sender": "operator",
+    "until": "20261231T150500Z"
+  },
+  "body": {
+    "way": "end",
+    "item": {
+      "id": "000000000042-7d1a0c4be2f359687d1a0c4be2f359687d1a0c4be2f359687d1a0c4be2f35968"
+    },
+    "reason": "the unit is broken on its host, and the old image was put back by hand"
+  }
+}
