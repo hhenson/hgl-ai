@@ -159,7 +159,7 @@ pub(crate) async fn recover_if<T: DeserializeOwned>(
     if !belongs(&record) {
         return Ok(None);
     }
-    collect(hub, &prefix(key), doc.revision, &live).await?;
+    collect(hub, key, doc.revision, &live).await?;
     live.complete(hub, record).await.map(Some)
 }
 
@@ -277,6 +277,36 @@ pub(crate) async fn save(
     };
     collect(hub, key, revision, &live).await?;
     Ok(revision)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn only_the_matching_task_resumes_collection_on_a_frozen_stage() {
+    let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let hub = memory.connect("coordinator");
+    let key = "doc.coordinator.pull.demo.40";
+    let large = json!({"pull":{"number":40,"files":["x".repeat(MAX_DOC_BYTES / 2)]}});
+    let first = save(&hub, key, None, large).await.unwrap();
+    let parts = prefix(key);
+    let old = hub.doc_keys(&parts).await.unwrap();
+    memory.cut(&old[0], 0);
+    let bound = json!({"issue":12,"pull":{"number":40,"files":[]}});
+    assert!(save(&hub, key, Some(first), bound.clone()).await.is_err());
+
+    // A stale candidate must leave the owner's interrupted cleanup alone.
+    let other = recover_if::<Value>(&hub, key, |s| s["issue"] == 13)
+        .await
+        .unwrap();
+    assert!(other.is_none());
+    assert!(hub.doc_get(&old[0]).await.unwrap().is_some());
+    assert!(hub.doc_get(&mark(key)).await.unwrap().is_some());
+
+    let found = recover_if::<Value>(&hub, key, |s| s["issue"] == 12)
+        .await
+        .unwrap();
+    assert_eq!(found, Some(bound));
+    assert!(hub.doc_keys(&parts).await.unwrap().is_empty());
+    assert!(hub.doc_get(&mark(key)).await.unwrap().is_none());
 }
 
 /// Most records never have a part, and each is read and saved many times for one event.
