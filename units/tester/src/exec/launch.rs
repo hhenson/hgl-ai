@@ -521,16 +521,21 @@ pub(crate) fn new_nonce() -> io::Result<String> {
 fn copy(cmd: &Command) -> Command {
     let mut c = Command::new(cmd.get_program());
     c.args(cmd.get_args());
-    for (k, v) in cmd.get_envs() {
+    copy_settings(cmd, &mut c);
+    c
+}
+
+/// Give `to` the environment changes of `from`, removals too, and its working directory.
+fn copy_settings(from: &Command, to: &mut Command) {
+    for (k, v) in from.get_envs() {
         match v {
-            Some(v) => c.env(k, v),
-            None => c.env_remove(k),
+            Some(v) => to.env(k, v),
+            None => to.env_remove(k),
         };
     }
-    if let Some(d) = cmd.get_current_dir() {
-        c.current_dir(d);
+    if let Some(d) = from.get_current_dir() {
+        to.current_dir(d);
     }
-    c
 }
 
 impl Launch {
@@ -554,15 +559,7 @@ impl Launch {
             c.arg("-i")
                 .arg(format!("{NONCE_ENV}={nonce}"))
                 .args(cmd.get_args().skip(1));
-            for (k, v) in cmd.get_envs() {
-                match v {
-                    Some(v) => c.env(k, v),
-                    None => c.env_remove(k),
-                };
-            }
-            if let Some(d) = cmd.get_current_dir() {
-                c.current_dir(d);
-            }
+            copy_settings(cmd, &mut c);
             c
         } else {
             copy(cmd)
@@ -1209,15 +1206,7 @@ fn gate(cmd: &Command) -> Command {
         .arg("hgl-ai-gate")
         .arg(cmd.get_program())
         .args(cmd.get_args());
-    for (k, v) in cmd.get_envs() {
-        match v {
-            Some(v) => g.env(k, v),
-            None => g.env_remove(k),
-        };
-    }
-    if let Some(d) = cmd.get_current_dir() {
-        g.current_dir(d);
-    }
+    copy_settings(cmd, &mut g);
     g
 }
 
@@ -1373,18 +1362,43 @@ mod tests {
         assert_eq!(own.exit, Some(125));
     }
 
+    /// What `cmd` does to the variable `name`: `Some(None)` removes it.
+    fn change<'a>(cmd: &'a Command, name: &str) -> Option<Option<&'a str>> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.map(|v| v.to_str().unwrap()))
+    }
+
+    /// Let `cmd` set one variable, remove another and name `dir`.
+    fn set_up(cmd: &mut Command, dir: &Path) {
+        cmd.env("SET", "value")
+            .env_remove("REMOVED")
+            .current_dir(dir);
+    }
+
+    fn assert_set_up(cmd: &Command, dir: &Path) {
+        assert_eq!(change(cmd, "SET"), Some(Some("value")));
+        assert_eq!(change(cmd, "REMOVED"), Some(None));
+        assert_eq!(cmd.get_current_dir(), Some(dir));
+    }
+
     #[test]
     fn only_a_pooled_step_tells_cap_so_and_the_gate_keeps_it() {
         for (pooled, value) in [(true, Some("1")), (false, None)] {
             let mut cap = Command::new("cap");
-            cap.env(POOLED_ENV, "forged");
+            cap.args(["1G", "--", "true"]).env(POOLED_ENV, "forged");
+            set_up(&mut cap, Path::new("/"));
             mark_pooled(&mut cap, pooled);
             // Pooled or not, its scope goes into the slice of all steps.
             join_slice(&mut cap, Some("app-x.slice"));
             let gated = gate(&cap);
-            let of = |name: &str| gated.get_envs().find(|(k, _)| *k == name).unwrap().1;
-            assert_eq!(of(POOLED_ENV).and_then(|v| v.to_str()), value);
-            assert_eq!(of(SLICE_ENV).and_then(|v| v.to_str()), Some("app-x.slice"));
+            // Not pooled is an explicit removal: cap would else inherit the variable.
+            assert_eq!(change(&gated, POOLED_ENV), Some(value));
+            assert_eq!(change(&gated, SLICE_ENV), Some(Some("app-x.slice")));
+            assert_set_up(&gated, Path::new("/"));
+            // After `-c`, the script and its name.
+            let args: Vec<_> = gated.get_args().skip(3).collect();
+            assert_eq!(args, ["cap", "1G", "--", "true"]);
         }
     }
 
@@ -1431,12 +1445,6 @@ mod tests {
         "Process::open(",
     ];
 
-    /// Starts that are not builder commands: `build shell` (BUILD-14), which is never
-    /// recorded nor killed, and the read-only probe of a tool's version. (The rustup
-    /// query `crate::cache::fetch_env::resolve_rust` makes is read-only too:
-    /// `RUSTUP_AUTO_INSTALL=0`.)
-    const ALLOWED: [(&str, &str); 2] = [("exec/local.rs", "shell"), ("exec/local.rs", "version")];
-
     /// `(module, function, line)` of each start outside the launcher.
     fn direct_starts(module: &str, text: &str) -> Vec<(String, String, String)> {
         let mut found = Vec::new();
@@ -1479,7 +1487,7 @@ mod tests {
                             && (after.starts_with("async") || after.starts_with("move")))
                 })
             });
-            if start && !ALLOWED.contains(&(module, function.as_str())) {
+            if start {
                 found.push((module.to_owned(), function.clone(), t.to_owned()));
             }
         }
@@ -1498,7 +1506,7 @@ mod tests {
         );
     }
 
-    /// The check itself finds each way a child could start, and leaves the allowed ones.
+    /// The check itself finds each way a child could start, in any module and function.
     #[test]
     fn the_spawn_check_finds_a_direct_start() {
         let text = r#"
@@ -1525,18 +1533,18 @@ mod tests {
     fn t() { Command::new("x").status(); }
 }
 "#;
-        let found = direct_starts("exec/local.rs", text);
-        let functions: Vec<_> = found.iter().map(|(_, f, _)| f.as_str()).collect();
-        assert_eq!(
-            functions,
-            ["checkout", "evict", "evict", "stop"],
-            "{found:#?}"
-        );
-        assert_eq!(
-            direct_starts("exec/mod.rs", text).len(),
-            5,
-            "shell is allowed in local.rs only"
-        );
+        for name in ["shell", "version"] {
+            let text = text.replace("fn shell()", &format!("fn {name}()"));
+            for module in ["exec/mod.rs", "exec/local.rs"] {
+                let found = direct_starts(module, &text);
+                let functions: Vec<_> = found.iter().map(|(_, f, _)| f.as_str()).collect();
+                assert_eq!(
+                    functions,
+                    ["checkout", "evict", "evict", "stop", name],
+                    "{module}: {found:#?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1547,9 +1555,12 @@ mod tests {
         let nonce = launch.nonce().unwrap().to_owned();
         assert!(container::valid_nonce(&nonce));
         let mut env_i = Command::new("/usr/bin/env");
-        env_i
-            .args(["-i", "PATH=/bin", "/bin/sh", "-c", "true"])
-            .current_dir(dir.path());
+        env_i.args(["-i", "PATH=/bin", "/bin/sh", "-c", "true"]);
+        set_up(&mut env_i, dir.path());
+        let copied = copy(&env_i);
+        assert_eq!(copied.get_program(), env_i.get_program());
+        assert!(copied.get_args().eq(env_i.get_args()));
+        assert_set_up(&copied, dir.path());
         let tagged = launch.tag(&env_i);
         let args: Vec<_> = tagged
             .get_args()
@@ -1557,7 +1568,8 @@ mod tests {
             .collect();
         assert_eq!(args[..2], ["-i".to_owned(), format!("{NONCE_ENV}={nonce}")]);
         assert_eq!(args[2..], ["PATH=/bin", "/bin/sh", "-c", "true"]);
-        assert_eq!(tagged.get_current_dir(), Some(dir.path()));
+        assert_set_up(&tagged, dir.path());
+        assert_eq!(change(&tagged, NONCE_ENV), Some(Some(nonce.as_str())));
         let plain = launch.tag(&Command::new("git"));
         assert!(plain.get_args().next().is_none());
         assert!(
