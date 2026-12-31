@@ -481,6 +481,8 @@ pub struct Host {
     known: std::sync::Condvar,
     #[cfg(test)]
     pub(crate) blocked: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(crate) idle: tokio::sync::Notify,
 }
 
 // The cap command owns the cgroup name. The private record nonce
@@ -816,6 +818,8 @@ impl Host {
             known: Default::default(),
             #[cfg(test)]
             blocked: Default::default(),
+            #[cfg(test)]
+            idle: Default::default(),
         })
     }
 

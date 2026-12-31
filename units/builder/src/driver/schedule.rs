@@ -613,6 +613,14 @@ pub(super) fn run(
                         {
                             state.publish(progress);
                         }
+                        // Progress writes and running siblings still use the budget.
+                        let _idle = (running == 0).then(crate::service::suspend_budget);
+                        #[cfg(test)]
+                        if running == 0
+                            && let Some((policy, _)) = admission
+                        {
+                            policy.host.idle.notify_one();
+                        }
                         // Another builder process's release wakes nobody here: a shared
                         // pool looks again each `step_poll_ms` (hgl-ai#1530).
                         let event = if poll_ledger {

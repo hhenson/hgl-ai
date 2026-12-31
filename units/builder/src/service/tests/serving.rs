@@ -1731,6 +1731,28 @@ async fn a_new_recipe_keeps_the_units_longer_limit_until_its_first_pass() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_build_can_wait_for_memory_longer_than_its_overall_limit() {
+    let site = Site::with("[[step]]\nname='lint'\nrun='true'\n", |r| {
+        r.step_pool_gib = Some(32);
+        r.step_reserve_gib = Some(0);
+    })
+    .await;
+    let pool = site.worker.lane.pool().unwrap();
+    let wait = crate::exec::ResourceWait::unbounded("the test", &Cancel::default());
+    let held = pool.build().provision(1 << 30, &wait, &mut |_| ()).unwrap();
+    site.submit(FIRST).await;
+    tokio::select! {
+        () = pool.idle.notified() => {},
+        row = site.ended(FIRST) => panic!("no idle wait: {row}"),
+    }
+    site.clock.advance(chrono::Duration::hours(1));
+    drop(held);
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn overall_limit_counts_from_the_slot_through_driver_progress() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
     let (started, _release) = site.hold_step();
