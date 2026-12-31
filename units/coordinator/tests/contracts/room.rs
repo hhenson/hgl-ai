@@ -202,6 +202,127 @@ async fn lends_its_place(own: bool) {
     assert!(answering.findings().is_empty());
 }
 
+/// The first task has its worker, and one review at a time has room. The author is
+/// of one family, and the only reviewer's account of the other.
+async fn one_review_place() -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, m) = setup().await;
+    roomy(&p, 9).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        let codex = json!([{"model":"gpt-6.2-sol","accounts":["codex-b"]}]);
+        for row in r["mix"].as_array_mut().unwrap() {
+            if row["role"] == "impl" {
+                row["models"].as_array_mut().unwrap().truncate(1);
+            } else {
+                row["models"] = codex.clone();
+            }
+        }
+        // The designer's seat has the other one.
+        r["accounts"]["codex-b"]["workers"] = json!(2);
+    })
+    .await;
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST]);
+    assert!(answering.findings().is_empty());
+    (p, unit, ctx, m)
+}
+
+/// The bridge's document of the first task's worker, with this put in.
+async fn first_seat(p: &Player, with: Value) {
+    let mut binding = bind_requests(p)[0].body.clone();
+    binding.as_object_mut().unwrap().remove("worker");
+    seat_doc(p, FIRST, json!([binding]), with).await;
+}
+
+fn first_turn_over(seq: u64) -> Message {
+    let mut over = example("bridge/evt.bridge.turn.v2.examples/ok/ended.json");
+    over["body"]["seat"]["repo"] = json!("hgl-ai");
+    over["body"]["seat"]["issue"] = json!(FIRST);
+    over["body"]["task"] = json!({"repo":"hgl-ai","issue":FIRST});
+    over["env"]["about"] = over["body"]["task"].clone();
+    let over = serde_json::to_vec(&over).unwrap();
+    Message::decode(&over, Place::new("EVT", seq)).unwrap()
+}
+
+fn last_park(p: &Player) -> String {
+    let mut sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    let last = sent.rfind(|m| m.body["action"] == "park").unwrap();
+    last.body["reason"].as_str().unwrap().to_owned()
+}
+
+/// A turn that leaves nothing asked for parks its task, and the room that was kept
+/// for its review goes to the task that waits (#7194).
+#[tokio::test]
+async fn a_task_keeps_a_review_place_only_until_it_is_parked() {
+    let (p, unit, ctx, m) = one_review_place().await;
+    let running = example("bridge/doc.bridge.seat.v2.examples/ok/worker-running.json");
+    first_seat(&p, json!({"turn":running["turn"]})).await;
+    let mut note = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    let note = note.find(|m| m.env.kind == "note.assign");
+    super::step::over(&p, &note.unwrap()).await;
+    let answering = p.answer_requests(&unit).await;
+    let next = label(&p, &m, 2, ("hgl-ai", 77)).await;
+    assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST]);
+    let why = last_park(&p);
+    assert!(
+        why.contains("held for hgl-ai#2385 review-final (in work)"),
+        "{why}"
+    );
+
+    revise(&p, "bridge.host-a", IMPL_DOC, |d| {
+        d.as_object_mut().unwrap().remove("turn");
+    })
+    .await;
+    let over = first_turn_over(9);
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &over).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST, 77]);
+    }
+    assert!(answering.findings().is_empty());
+}
+
+/// Its author is idle in each case.
+#[tokio::test]
+async fn an_idle_author_keeps_a_review_place_for_a_note_or_a_ready() {
+    for (ready, held, want) in [
+        (false, false, Some("(in work)")),
+        // A hold keeps the turn of its note from starting.
+        (false, true, None),
+        (true, false, Some("(review asked for)")),
+    ] {
+        let (p, unit, ctx, m) = one_review_place().await;
+        first_seat(&p, json!({})).await;
+        let answering = p.answer_requests(&unit).await;
+        if ready {
+            let mut m = example("roles/evt.roles.ready.v1.examples/ok/v3-no-authors.json");
+            m["env"]["about"] = json!({"repo":"hgl-ai","issue":FIRST,
+                "head":"0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"});
+            let m = serde_json::to_vec(&m).unwrap();
+            let m = Message::decode(&m, Place::new("EVT", 2)).unwrap();
+            assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+        }
+        if held {
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                r["dispatch_hold"]["holds"] = json!([{"covers":
+                    {"kind":"task","task":{"repo":"hgl-ai","issue":FIRST}}}]);
+            })
+            .await;
+        }
+        let next = label(&p, &m, 3, ("hgl-ai", 77)).await;
+        assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+        if let Some(want) = want {
+            assert_eq!(assigned(&p), [FIRST]);
+            let why = last_park(&p);
+            let want = format!("held for hgl-ai#2385 review-final {want}");
+            assert!(why.contains(&want), "{why}");
+        } else {
+            assert_eq!(assigned(&p), [FIRST, 77]);
+        }
+        assert!(answering.findings().is_empty());
+    }
+}
+
 /// The first refusal says `room`, which keeps the task from the owner. Once
 /// that is not what it waits for, it must say so (#3886).
 #[tokio::test]

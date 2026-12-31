@@ -2,8 +2,8 @@
 //! admission across tasks. Write the reservation before asking, then keep
 //! the same step and note ids through redelivery. Each attempt asks anew.
 use crate::{
-    Binding, Complexity, For, Pool, Refusal, Request, Requirement, Rules, Snapshot, Task, Work,
-    Worker,
+    Binding, Complexity, For, Pool, Refusal, Request, Requirement, Rules, Snapshot, Stand, Task,
+    Work, Worker,
     again::{self, BIND},
     allowance::{self, Short},
     events::{Bind, Fact, Step, fact},
@@ -1298,9 +1298,18 @@ fn moved(m: &Message) -> bool {
         && b["binding"]["number"].as_u64().is_some_and(|n| n > 1)
 }
 
-/// Whether the end of this turn, or this new question, leaves its task waiting
-/// for the owner, which frees the task's place in `tasks_in_hand`.
-async fn left_to_owner(hub: &dyn Hub, reading: &Reading, m: &Message) -> Result<bool> {
+/// What an event leaves free for other tasks.
+#[derive(Clone, Copy, PartialEq)]
+enum Left {
+    Nothing,
+    /// The places kept for its reviews: the task is parked.
+    Reviews,
+    /// Its place in `tasks_in_hand` too: it waits for the owner.
+    Task,
+}
+
+/// What the end of this turn, or this new question, leaves free.
+async fn left_free(hub: &dyn Hub, reading: &Reading, m: &Message) -> Result<Left> {
     let b = &m.body;
     let task = if let Some(task) = crate::question::asked(m) {
         task
@@ -1311,14 +1320,27 @@ async fn left_to_owner(hub: &dyn Hub, reading: &Reading, m: &Message) -> Result<
     {
         w.task
     } else {
-        return Ok(false);
+        return Ok(Left::Nothing);
     };
     let mut s = reading.seats(hub, &[&task]).await?;
     let row = Box::pin(Row::newest(hub, &task)).await?;
     if !row.asks_owner(hub, reading).await?.is_empty() {
         s.asked.insert(task.clone());
     }
-    Ok(s.waits_for_owner(&task))
+    if s.waits_for_owner(&task) {
+        return Ok(Left::Task);
+    }
+    s.set_aside(&task, &row.work.prior, row.reopened());
+    if row.work.ended || s.bindings(&task.worker("impl")).next().is_none() {
+        return Ok(Left::Nothing);
+    }
+    s.tasks.insert(task, row.work.clone());
+    let stand = reading.stand(hub, &row, &s, None).await?;
+    Ok(if stand == Stand::Parked {
+        Left::Reviews
+    } else {
+        Left::Nothing
+    })
 }
 
 /// A concurrent rotation invalidates a read of all rows.
@@ -1748,19 +1770,22 @@ impl Handling<'_> {
         Ok(())
     }
 
-    /// Offer the place that a worker left on its old account to what waits for
-    /// one: first the reviews of work in hand, then new tasks.
-    ///
-    /// `task`: the place is one of `tasks_in_hand`. A task that waits for it
-    /// can have another word, as where its account is spent too.
-    async fn fill_moved(&self, hub: &dyn Hub, trigger: u64, task: bool) -> Result<()> {
+    /// Offer what an event left free, or the place that a worker left on its old
+    /// account, to what waits for one: first the reviews of work in hand, then new
+    /// tasks. A task that waits for a place of `tasks_in_hand` can have another
+    /// word, as where its account is spent too.
+    async fn fill_moved(&self, hub: &dyn Hub, trigger: u64, left: Left) -> Result<()> {
         let Some((all, _)) = self.reading.rows(hub).await? else {
             return Ok(());
         };
         let reviews = all.iter().any(|r| r.routing.waits_for_room());
-        let room = |r: &Row| r.wants_room && (task || r.parked == Some(For::Room));
+        let room = |r: &Row| r.wants_room && (left == Left::Task || r.parked == Some(For::Room));
         // The review of a landed change is not among the reviews above.
-        let landed = |r: &Row| r.routing.landed.is_some() && r.routing.quota.is_some();
+        let landed = |r: &Row| {
+            r.routing.landed.is_some()
+                && r.routing.quota.is_some()
+                && (left != Left::Reviews || r.routing.waits_for_room())
+        };
         let starts = all.iter().any(|r| room(r) || landed(r));
         if reviews {
             self.route_reviews(hub, trigger, None, None, None).await?;
@@ -3743,11 +3768,11 @@ impl Handling<'_> {
             // the stack of a test's thread.
             match self.boxed_handle_fact(hub, &m, fact).await {
                 Ok(Handled::Done) => {
-                    let left = match Box::pin(left_to_owner(hub, &self.reading, &m)).await {
+                    let left = match Box::pin(left_free(hub, &self.reading, &m)).await {
                         Ok(left) => left,
                         Err(e) => return Handled::Stuck(e.to_string()),
                     };
-                    if (left || moved(&m))
+                    if (left != Left::Nothing || moved(&m))
                         && let Err(e) = Box::pin(self.fill_moved(hub, m.place.seq, left)).await
                     {
                         return Handled::Stuck(e.to_string());

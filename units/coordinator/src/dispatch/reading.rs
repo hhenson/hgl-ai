@@ -456,6 +456,41 @@ impl Reading {
         Ok(read.await?.clone())
     }
 
+    /// How this task stands, with its places in the snapshot. A note that waits
+    /// behind a hold starts no turn.
+    pub(super) async fn stand(
+        &self,
+        hub: &dyn Hub,
+        row: &Row,
+        s: &Snapshot,
+        rules: Option<&Rules>,
+    ) -> Result<Stand> {
+        let worker = row.task.worker("impl");
+        // A control seat's work shows in no worker's document.
+        let Some(bound) = s.bindings(&worker).last() else {
+            return Ok(Stand::Works);
+        };
+        if s.at_work(&row.task) {
+            return Ok(Stand::Works);
+        }
+        if row.waits_for_review() {
+            return Ok(Stand::Asked);
+        }
+        if rules.is_some_and(|r| {
+            let login = bound.account.as_deref();
+            r.dispatch_hold.covers(&worker, &bound.host, login)
+        }) {
+            return Ok(Stand::Parked);
+        }
+        let key = closing::doc_key(&worker.seat())?;
+        let seats = self.seat_documents(hub).await?;
+        let doc = seats.docs.get(&key).map_or(&Value::Null, |d| &d.value);
+        Ok(match row.open_note(hub, doc).await? {
+            Some(_) => Stand::Works,
+            None => Stand::Parked,
+        })
+    }
+
     pub(super) async fn restore(
         &self,
         hub: &dyn Hub,
@@ -504,6 +539,11 @@ impl Reading {
             work.control = row.control(s);
             ends.insert(task.clone(), row);
             s.tasks.insert(task, work);
+        }
+        for task in s.in_hand().into_iter().filter(|task| task != current) {
+            let rules = review.map(|(rules, _, _)| rules);
+            let stand = self.stand(hub, &ends[&task], s, rules).await?;
+            s.stands.insert(task, stand);
         }
         if let Some((rules, landing, tuning)) =
             review.filter(|(rules, _, _)| rules.review.is_some())

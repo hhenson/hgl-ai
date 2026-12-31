@@ -871,7 +871,7 @@ impl Pool<'_> {
         if current.is_none() || s.worked(&w.task) {
             active.insert(w.task.clone());
         }
-        let active = self.snapshot.readable(active);
+        let active = self.snapshot.keeping(active, &w.task);
         let counts = self.counts(Some(w), &BTreeSet::new());
         let own = self.kept(&w.task, w, None);
         let none = BTreeSet::new();
@@ -1129,7 +1129,7 @@ impl Pool<'_> {
         if start || s.worked(&w.task) {
             active.insert(w.task.clone());
         }
-        let active = self.snapshot.readable(active);
+        let active = self.snapshot.keeping(active, &w.task);
         let choice = self.choose(w, class, request, host, &active, filter);
         let Some(full) = admission else {
             return choice;
@@ -1453,6 +1453,18 @@ impl Pool<'_> {
             .join(", ")
     }
 
+    /// The stages of other tasks that keep a place, each with how its task stands.
+    fn format_claims(&self, stages: &BTreeSet<Worker>, own: &Task) -> String {
+        let others = stages.iter().filter(|w| w.task != *own);
+        let shown = others.map(|w| {
+            let Task { repo, issue } = &w.task;
+            let stand = self.snapshot.stands.get(&w.task);
+            let stand = stand.map_or_else(String::new, |s| format!(" ({})", s.text()));
+            format!("{repo}#{issue} {}{stand}", w.role)
+        });
+        shown.collect::<Vec<_>>().join(", ")
+    }
+
     fn offered_in(b: &Binding, allowed: &BTreeSet<Offered>) -> bool {
         let (Some(account), Some(model)) = (&b.account, &b.model) else {
             return false;
@@ -1654,7 +1666,7 @@ impl Pool<'_> {
         }
         if !displaced.is_empty() {
             let login = binding.account.as_deref().unwrap_or_default();
-            let holders = Self::format_holders(&displaced, &worker.task);
+            let holders = self.format_claims(&displaced, &worker.task);
             let why = format!("{} {class:?}: {login} is held for {holders}", worker.role);
             return Err(Refusal::new(Cause::Full, why));
         }
@@ -1665,7 +1677,7 @@ impl Pool<'_> {
                 if let Err(blockers) =
                     shared.reserve_claim(self.rules, &counts_after, stage, 0, options)
                 {
-                    let holders = Self::format_holders(&blockers, &worker.task);
+                    let holders = self.format_claims(&blockers, &worker.task);
                     let detail = self.shared(&counts_after, options);
                     let why = if holders.is_empty() {
                         format!(
