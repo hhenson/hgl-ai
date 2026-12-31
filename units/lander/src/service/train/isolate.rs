@@ -25,12 +25,7 @@ fn searched(gate: &TrainGate, mut failures: Vec<plan::TrainFailure>) -> Vec<plan
 
 /// What the member at fault is told: each failure, and the earlier changes with which alone
 /// the same passes. Nobody built this change without those, so it can be at fault by itself.
-async fn blame(h: &dyn Hub, gate: &TrainGate, search: &Search) -> Result<String> {
-    let mut why = Vec::new();
-    for failure in std::iter::once(&search.failure).chain(&search.siblings) {
-        let told = failure.told(&failure.evidence(h).await?);
-        why.push(format!("{failure}, {told}"));
-    }
+async fn blame(h: &dyn Hub, gate: &TrainGate, search: &Search, ask: &LandAsk) -> Result<String> {
     let before = &gate.members[..search.good];
     let without = match before {
         [] => String::new(),
@@ -41,7 +36,18 @@ async fn blame(h: &dyn Hub, gate: &TrainGate, search: &Search) -> Result<String>
         ),
     };
     let tip = &gate.members[search.bad - 1].staged.merge[..12];
-    Ok(format!("on train tip {tip}{without}: {}", why.join(". ")))
+    let mut why = format!("on train tip {tip}{without}: ");
+    let failures = std::iter::once(&search.failure).chain(&search.siblings);
+    let mut left = 1 + search.siblings.len();
+    for failure in failures {
+        let room = LINE.saturating_sub(why.len() + 2 * (left - 1)) / left;
+        why.push_str(&failure.told(&failure.evidence(h).await?, ask, room));
+        left -= 1;
+        if left > 0 {
+            why.push_str(". ");
+        }
+    }
+    Ok(why)
 }
 
 /// These changes, on a line that also has to have the failed work: of many, the last ones.
@@ -244,7 +250,7 @@ impl Lander {
         }
         let decision = if search.good + 1 == search.bad {
             let Candidate { ask, answered, .. } = &candidates[search.good];
-            let why = blame(h, gate, &search).await?;
+            let why = blame(h, gate, &search, ask).await?;
             let aside = aside::set_aside(ask, &answered.visit, (through, made), &why)?;
             Err((*ask, refused(ask, FAILED, &why, Some(main)), Some(aside)))
         } else {
@@ -261,7 +267,7 @@ impl Lander {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::train::formation::tests::{gated, whole};
+    use crate::service::train::formation::tests::{gated, member, whole};
 
     fn failure(unit: &str) -> plan::TrainFailure {
         serde_json::from_value(json!({
@@ -377,6 +383,7 @@ mod tests {
     #[test]
     fn the_author_is_told_the_step_and_what_the_record_says_of_it() {
         let failed = failure("bravo");
+        let (ask, _) = member(7, "bravo");
         let mut record = json!({
             "steps":[{"name":"fmt","status":"pass"}, {"name":"test","status":"fail"}],
             "tests":{"failures":[
@@ -386,11 +393,66 @@ mod tests {
             "errors":[{"step":"test","file":"src/a.rs","message":"no such name"}]
         });
         let said = "step test: a::one: left is not right; src/a.rs: no such name";
-        assert_eq!(failed.told(&record), said);
+        assert_eq!(
+            failed.told(&record, &ask, LINE),
+            format!("{failed}: {said}")
+        );
         record["tests"] = json!(null);
         record["errors"] = json!([]);
         record["steps"][1]["reason"] = json!("exit code 101");
-        assert_eq!(failed.told(&record), "step test: exit code 101");
-        assert_eq!(failed.told(&json!({})), "no step is named");
+        assert_eq!(
+            failed.told(&record, &ask, LINE),
+            format!("{failed}: step test: exit code 101")
+        );
+        assert_eq!(
+            failed.told(&json!({}), &ask, LINE),
+            format!("{failed}: no step is named")
+        );
+    }
+
+    #[test]
+    fn three_failed_steps_share_the_refusal_and_only_the_owners_get_log_commands() {
+        let (mut ask, _) = member(7, "bravo");
+        ask.issue = Some(12);
+        let mut saved = json!(failure("bravo"));
+        saved["run"] = json!(["run-1", 4]);
+        let failed: plan::TrainFailure = serde_json::from_value(saved).unwrap();
+        let message = format!(
+            "FAILED   executable  one\n    {}\nFAILED   executable  two\n    why\n\
+             FAILED   executable  three\n[the last lines]\nend\n\
+             [reasons 5, shown 3; left out: passed lines 0, warnings 0; output: `hgl-ai test log run-1 --step unit`]",
+            "x".repeat(LINE)
+        );
+        let record = json!({
+            "repo":"demo", "about":{"issue":12,"pr":7},
+            "steps":[{"name":"unit","status":"fail"}, {"name":"fmt","status":"pass"},
+                     {"name":"check","status":"fail","reason":"exit 1"},
+                     {"name":"doc","status":"fail"}],
+            "tests":{"failures":[{"step":"unit","name":"suite","message":message},
+                {"step":"doc","name":"case","message":"error: missing link"}]}
+        });
+        let room = LINE - "on train tip 123456789abc: ".len();
+        let why = failed.told(&record, &ask, room);
+        assert!(why.len() <= room, "{why}");
+        for text in [
+            "tests failed: run-1",
+            "step unit: suite:",
+            "executable  one",
+            "executable  two",
+            "(+3 more)",
+            "step check: exit 1",
+            "step doc: case: error: missing link",
+        ] {
+            assert!(why.contains(text), "{why}");
+        }
+        assert!(!why.contains("executable  three"), "{why}");
+        assert!(!why.contains("step fmt"), "{why}");
+        assert!(why.ends_with("hgl-ai test log run-1"), "{why}");
+        ask.issue = Some(13);
+        let other = failed.told(&record, &ask, room);
+        assert!(
+            other.contains("run-1") && !other.contains("hgl-ai test log"),
+            "{other}"
+        );
     }
 }

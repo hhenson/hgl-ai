@@ -1,7 +1,9 @@
 //! A failed event can narrow a train only with the exact work behind it.
 //! Never interpret the text of a log or a refusal as a work identifier.
 use super::*;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct TrainFailure {
@@ -31,6 +33,128 @@ impl std::fmt::Display for TrainFailure {
     }
 }
 impl std::error::Error for TrainFailure {}
+
+fn rows(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
+fn cut(text: &str, room: usize) -> String {
+    let mut line = standing::line(text);
+    line.truncate(room);
+    line
+}
+
+/// Give each row its share of the remaining line, passing unused space on.
+fn share<T>(items: &[T], room: usize, render: impl Fn(&T, usize) -> String) -> String {
+    let mut out = String::new();
+    let mut spare = room.saturating_sub(items.len().saturating_sub(1) * 2);
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str("; ");
+        }
+        let part = render(item, spare / (items.len() - i));
+        spare -= part.len();
+        out.push_str(&part);
+    }
+    out.truncate(room);
+    out
+}
+
+fn describe(record: &Value, step: &Value, room: usize) -> String {
+    let of = |row: &&Value| row["step"] == step["name"];
+    let name = step["name"].as_str().unwrap_or_default();
+    let mut head = cut(&format!("step {name}: "), room);
+    let room = room - head.len();
+    let tests = rows(&record["tests"]["failures"])
+        .filter(of)
+        .map(|t| (t, "name"));
+    let errors = rows(&record["errors"]).filter(of).map(|e| (e, "file"));
+    let details: Vec<_> = tests.chain(errors).collect();
+    if details.is_empty() {
+        head.push_str(&cut(step["reason"].as_str().unwrap_or_default(), room));
+    } else {
+        head.push_str(&share(&details, room, |(row, key), room| {
+            let label = row[*key].as_str().unwrap_or_default();
+            let message = row["message"].as_str().unwrap_or_default();
+            let prefix = if label.is_empty() {
+                String::new()
+            } else {
+                format!("{label}: ")
+            };
+            if *key == "name" {
+                reasons(&prefix, message, room)
+            } else {
+                cut(&format!("{prefix}{message}"), room)
+            }
+        }));
+    }
+    head
+}
+
+/// The tester flattens the blocks into lines, with only the total in the footer
+/// (#7234). Recognize starts in the saved text and use the footer for the count.
+fn reasons(prefix: &str, message: &str, room: usize) -> String {
+    static START: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:thread '.*' .*panicked at |assertion (?:failed|`)|",
+            r"FAILED[ :]|error(?:\[[^\]]+\])?: |CMake Error|E   |",
+            r"[\w.]*(?:Error|Exception)(?:: |$)|",
+            r"\S.*(?:\.hgl:\d+:\d+: |: (?:fatal )?error(?: [A-Z]+\d+)?: |",
+            r"undefined reference to |: FAILED:|(?:FATAL )?ERROR: ))"
+        ))
+        .expect("reason starts")
+    });
+    let count = message
+        .lines()
+        .last()
+        .and_then(|line| line.strip_prefix("[reasons "))
+        .and_then(|line| line.split_once(','))
+        .and_then(|(n, _)| n.parse::<usize>().ok());
+    let mut blocks = Vec::<String>::new();
+    let mut panic_line = false;
+    let mut raised = false;
+    for line in message.lines() {
+        if line == "[the last lines]"
+            || line.starts_with("[reasons ")
+            || line.starts_with("[no reason found;")
+        {
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let continued =
+            (panic_line && line.starts_with("assertion ")) || (raised && line.starts_with("E   "));
+        if blocks.is_empty() || (!continued && START.is_match(line)) {
+            blocks.push(String::new());
+        }
+        panic_line = line.starts_with("thread ") && line.contains("panicked at ");
+        raised = line.starts_with("E   ");
+        let block = blocks.last_mut().unwrap();
+        if !block.is_empty() {
+            block.push(' ');
+        }
+        block.push_str(line);
+    }
+    let more = count.unwrap_or(blocks.len()).saturating_sub(2);
+    let suffix = if more > 0 {
+        format!(" (+{more} more)")
+    } else {
+        String::new()
+    };
+    if suffix.len() >= room {
+        return cut(prefix, room);
+    }
+    let mut text = cut(prefix, room.saturating_sub(suffix.len()));
+    let room = room.saturating_sub(text.len() + suffix.len());
+    text.push_str(&share(
+        &blocks[..blocks.len().min(2)],
+        room,
+        |block, room| cut(block, room),
+    ));
+    text.push_str(&suffix);
+    text
+}
 
 impl Gate<'_> {
     /// `unit`: whether the failure is to name it, as one of several targets.
@@ -148,36 +272,51 @@ impl TrainFailure {
         self.run.as_ref().map_or(&self.build, |(id, _)| id)
     }
 
-    /// The failed step and what its record says of it, for the author of the change. Only a
-    /// bridge or an operator may read the log itself.
-    pub(crate) fn told(&self, record: &Value) -> String {
-        let text = |v: &Value| v.as_str().map(str::to_owned).filter(|s| !s.is_empty());
-        let rows = |v: &Value| v.as_array().cloned().unwrap_or_default();
-        let steps = rows(&record["steps"]);
-        let Some(step) = steps.iter().find(|s| s["status"] == "fail") else {
-            return text(&record["reason"]).unwrap_or_else(|| "no step is named".into());
-        };
-        let of = |row: &&Value| row["step"] == step["name"];
-        let tests = rows(&record["tests"]["failures"]);
-        let errors = rows(&record["errors"]);
-        let mut said: Vec<_> = tests
-            .iter()
-            .filter(of)
-            .map(|t| [&t["name"], &t["message"]])
-            .chain(
-                errors
-                    .iter()
-                    .filter(of)
-                    .map(|e| [&e["file"], &e["message"]]),
+    /// The bridge can read only its own task's log. The train request may be
+    /// for a different member. Use the record the log reader checks (#4334).
+    fn command(&self, record: &Value, ask: &LandAsk) -> String {
+        let about = &record["asked"]["request"]["env"]["about"];
+        let (kind, issue) = if self.run.is_some() {
+            let about = if record["about"].is_null() {
+                about
+            } else {
+                &record["about"]
+            };
+            ("test", about["issue"].as_u64())
+        } else {
+            (
+                "build",
+                about["issue"].as_u64().or_else(|| about["pr"].as_u64()),
             )
-            .map(|parts| parts.into_iter().filter_map(text).collect::<Vec<_>>())
-            .map(|parts| parts.join(": "))
-            .collect();
-        if said.is_empty() {
-            said.extend(text(&step["reason"]));
+        };
+        if record["repo"] == ask.repo && issue == Some(ask.task()) && ask.task() > 0 {
+            format!(". hgl-ai {kind} log {}", self.failed_id())
+        } else {
+            String::new()
         }
-        let name = text(&step["name"]).unwrap_or_default();
-        format!("step {name}: {}", said.join("; "))
+    }
+
+    pub(crate) fn told(&self, record: &Value, ask: &LandAsk, room: usize) -> String {
+        let mut why = standing::line(&format!("{self}: "));
+        let mut command = self.command(record, ask);
+        if why.len() + command.len() >= room {
+            command.clear();
+        }
+        let available = room.saturating_sub(why.len() + command.len());
+        let steps: Vec<_> = rows(&record["steps"])
+            .filter(|step| step["status"] == "fail")
+            .collect();
+        if steps.is_empty() {
+            let reason = record["reason"].as_str().filter(|s| !s.is_empty());
+            why.push_str(&cut(reason.unwrap_or("no step is named"), available));
+        } else {
+            why.push_str(&share(&steps, available, |step, room| {
+                describe(record, step, room)
+            }));
+        }
+        why.push_str(&command);
+        why.truncate(room);
+        why
     }
 
     /// Recheck the failed upper bound even after a passing probe.
