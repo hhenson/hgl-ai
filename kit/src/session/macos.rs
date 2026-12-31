@@ -24,6 +24,7 @@ fn pidinfo<T>(pid: c_int, flavor: c_int, arg: u64) -> Option<T> {
     (n == size).then(|| unsafe { v.assume_init() })
 }
 
+// new-copy: exception: cap #7669, builder #7670 and tester #7671 move to this Darwin ABI separately.
 /// `audit_token_t`: `val[5]` is the pid, `val[7]` the pid version, which a reused pid
 /// does not share.
 #[repr(C)]

@@ -32,10 +32,13 @@ impl Handle {
     pub fn held(&self, pid: u32) -> io::Result<()> {
         self.still(pid)
     }
+
+    // new-copy: exception: cap #7669 and tester #7671 move to this pidfd check separately.
     pub fn still(&self, _pid: u32) -> io::Result<()> {
         self.signal(0)
     }
 
+    // new-copy: exception: builder #7670 moves to this pidfd signal separately.
     pub fn signal(&self, sig: libc::c_int) -> io::Result<()> {
         // SAFETY: pidfd_send_signal with a null siginfo only sends `sig`.
         let r = unsafe {

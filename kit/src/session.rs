@@ -47,6 +47,8 @@ fn read_pids(mut call: impl FnMut(&mut [libc::pid_t]) -> libc::c_int) -> io::Res
         cap = (cap * 2).min(MAX_PIDS);
     }
 }
+
+// new-copy: exception: cap #7669, builder #7670 and tester #7671 move to this handle separately.
 /// One process pinned by pidfd (Linux) or audit token (macOS).
 pub struct Process {
     pid: u32,
