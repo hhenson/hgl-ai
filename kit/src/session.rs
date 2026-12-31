@@ -139,13 +139,12 @@ impl Session {
                 if sig != Some(libc::SIGTERM) {
                     sent.clear();
                 }
-                let mut dead = HashMap::new();
                 let mut delivered = Vec::new();
                 let result = census(
                     leader.pid,
                     &mut known,
-                    pids,
-                    |pid, sid| member(pid, sid, &mut sent, &mut dead),
+                    imp::list,
+                    |entry, verifying| member(entry, leader.pid, &mut sent, verifying),
                     || leader.handle.held(leader.pid),
                     |p| {
                         if let Some(s) = sig {
@@ -175,8 +174,17 @@ impl Drop for Session {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Entry {
+    pid: u32,
+    identity: Option<u128>,
+}
+
 enum Seen<P> {
+    // Outside now. It may have called setsid since enumeration.
     Outside,
+    // The listed identity inherited an unrelated session.
+    Inherited,
     Missing,
     NewlyDead,
     Delivered,
@@ -200,26 +208,40 @@ fn reuse_or_open<P>(
     open()
 }
 
+fn outside<P>(pid: u32, sid: u32, unchanged: impl FnOnce() -> bool) -> Seen<P> {
+    // A process can only change sessions by becoming a session leader.
+    // A nonleader's inherited SID covers enumeration if it was the listed process.
+    if sid != pid && unchanged() {
+        Seen::Inherited
+    } else {
+        Seen::Outside
+    }
+}
+
+fn classify<P>(p: P, exited: impl FnOnce(&P) -> io::Result<bool>) -> io::Result<Seen<P>> {
+    // The next pass checks the listing identity. Release zombie handles
+    // now so enumeration still has a descriptor even for many zombies.
+    if exited(&p)? {
+        Ok(Seen::NewlyDead)
+    } else {
+        Ok(Seen::Live(p))
+    }
+}
+
 fn member(
-    pid: u32,
+    entry: Entry,
     sid: u32,
     sent: &mut HashMap<u32, Process>,
-    dead: &mut HashMap<u32, imp::Zombie>,
+    verifying: bool,
 ) -> io::Result<Seen<Process>> {
-    // A process already dead before this list could not have forked during it.
-    if let Some(old) = dead.remove(&pid)
-        && imp::still_dead(pid, &old)
-    {
-        return Ok(Seen::Outside);
-    }
+    let pid = entry.pid;
     match session_id(pid) {
         Ok(id) if id == sid => {}
-        Ok(_) => return Ok(Seen::Outside),
+        Ok(id) => return Ok(outside(pid, id, || verifying && imp::unchanged(entry))),
         Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {
             // Darwin can omit a zombie from getsid while libproc still lists it.
             #[cfg(target_os = "macos")]
-            if let Some(birth) = imp::zombie(pid) {
-                dead.insert(pid, birth);
+            if imp::zombie(pid) {
                 return Ok(Seen::NewlyDead);
             }
             return Ok(Seen::Missing);
@@ -235,16 +257,7 @@ fn member(
             if p.session()? != sid {
                 return Err(io::Error::other("session changed while binding process"));
             }
-            if !p.handle.exited()? {
-                return Ok(Seen::Live(p));
-            }
-            #[cfg(target_os = "linux")]
-            dead.insert(pid, p.handle);
-            #[cfg(target_os = "macos")]
-            if let Some(birth) = imp::zombie(pid) {
-                dead.insert(pid, birth);
-            }
-            Ok(Seen::NewlyDead)
+            classify(p, |p| p.handle.exited())
         },
     )
 }
@@ -252,30 +265,37 @@ fn member(
 fn census<P>(
     sid: u32,
     known: &mut HashSet<u32>,
-    mut list: impl FnMut() -> io::Result<Vec<u32>>,
-    mut bind: impl FnMut(u32, u32) -> io::Result<Seen<P>>,
+    mut list: impl FnMut() -> io::Result<Vec<Entry>>,
+    mut bind: impl FnMut(Entry, bool) -> io::Result<Seen<P>>,
     held: impl FnOnce() -> io::Result<()>,
     mut send: impl FnMut(P) -> io::Result<()>,
 ) -> io::Result<bool> {
     let mut members = Vec::new();
     let mut gap = None;
     let mut delivered = false;
-    // A parent can fork into a PID already inspected and exit before we
-    // reach it. After an empty pass, bind again from scratch, even for
-    // unchanged numbers. A new unrelated process is harmless.
+    // A dead process cannot fork. A process outside cannot join the pinned
+    // session. Both facts cover the next listing only for the same identity.
+    let mut settled = HashMap::new();
     for verifying in [false, true] {
         let mut ids = list()?;
-        if !ids.contains(&sid) {
+        if !ids.iter().any(|entry| entry.pid == sid) {
             return Err(io::Error::other("session leader missing from process list"));
         }
         // Also check members omitted by the listing. Never trust a cached PID.
-        for pid in &ids {
-            known.remove(pid);
+        for entry in &ids {
+            known.remove(&entry.pid);
         }
         let listed = ids.len();
-        ids.extend(known.drain());
-        for (index, pid) in ids.into_iter().enumerate() {
-            match bind(pid, sid) {
+        ids.extend(known.drain().map(|pid| Entry {
+            pid,
+            identity: None,
+        }));
+        for (index, entry) in ids.into_iter().enumerate() {
+            let Entry { pid, identity } = entry;
+            if verifying && identity.is_some() && settled.get(&pid) == identity.as_ref() {
+                continue;
+            }
+            match bind(entry, verifying) {
                 Ok(Seen::Live(p)) => {
                     known.insert(pid);
                     members.push(p);
@@ -284,7 +304,15 @@ fn census<P>(
                     known.insert(pid);
                     delivered = true;
                 }
-                Ok(Seen::Outside) => {}
+                Ok(Seen::Outside | Seen::NewlyDead | Seen::Inherited) if !verifying => {
+                    if let Some(id) = identity {
+                        settled.insert(pid, id);
+                    }
+                }
+                Ok(Seen::Inherited) => {}
+                Ok(Seen::Outside) => {
+                    gap = Some(io::Error::other("cannot verify session at enumeration"));
+                }
                 Ok(Seen::Missing) if index >= listed => {}
                 Ok(Seen::Missing | Seen::NewlyDead) => {
                     // A listed process may have forked after enumeration.
@@ -404,14 +432,29 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    fn entries(ids: &[u32]) -> Vec<Entry> {
+        ids.iter()
+            .map(|&pid| Entry {
+                pid,
+                identity: Some(pid.into()),
+            })
+            .collect()
+    }
+
+    fn replacement(pid: u32) -> Vec<Entry> {
+        let mut list = entries(&[7, pid]);
+        list[1].identity = Some(100);
+        list
+    }
+
     #[test]
     fn reused_leader_invalidates_every_target_before_delivery() {
         let generation = Cell::new(1);
         let result = census(
             7,
             &mut HashSet::new(),
-            || Ok(vec![7, 8]),
-            |pid, _| {
+            || Ok(entries(&[7, 8])),
+            |Entry { pid, .. }, _| {
                 if pid == 8 {
                     generation.set(2);
                 }
@@ -435,8 +478,8 @@ mod tests {
         let result = census(
             7,
             &mut HashSet::new(),
-            || Ok(vec![7, 8]),
-            |pid, _| match pid {
+            || Ok(entries(&[7, 8])),
+            |Entry { pid, .. }, _| match pid {
                 7 => Ok(Seen::Live(pid)),
                 _ => Err(io::ErrorKind::PermissionDenied.into()),
             },
@@ -456,8 +499,8 @@ mod tests {
         let empty = census(
             7,
             &mut known,
-            || Ok(vec![7]),
-            |pid, _| {
+            || Ok(entries(&[7])),
+            |Entry { pid, .. }, _| {
                 Ok(if pid == 8 {
                     Seen::Live(pid)
                 } else {
@@ -473,14 +516,14 @@ mod tests {
 
     #[test]
     fn child_reuses_an_unrelated_pid_before_its_parent_is_checked() {
-        let mut lists = [vec![7, 8, 9], vec![7, 8]].into_iter();
+        let mut lists = [entries(&[7, 8, 9]), replacement(8)].into_iter();
         let mut child = false;
         let mut sent = Vec::new();
         let empty = census(
             7,
             &mut HashSet::new(),
             || Ok(lists.next().unwrap()),
-            |pid, _| {
+            |Entry { pid, .. }, _| {
                 match pid {
                     8 if child => return Ok(Seen::Live("new child")),
                     8 => {
@@ -513,17 +556,17 @@ mod tests {
         let empty = census(
             7,
             &mut HashSet::new(),
-            || Ok(lists.next().unwrap()),
-            |pid, _| {
+            || Ok(entries(&lists.next().unwrap())),
+            |Entry { pid, .. }, _| {
                 checked.push(pid);
-                Ok(Seen::<()>::Outside)
+                Ok(outside::<()>(pid, 2, || true))
             },
             || Ok(()),
             |_| panic!("unrelated process"),
         )
         .unwrap();
         assert!(empty);
-        assert_eq!(checked, [7, 8, 7, 9]);
+        assert_eq!(checked, [7, 8, 9]);
     }
 
     #[test]
@@ -531,7 +574,7 @@ mod tests {
         for reused in [false, true] {
             for zombie in [false, true] {
                 let first = if reused { vec![7, 10, 9] } else { vec![7, 9] };
-                let mut lists = [first, vec![7, 10]].into_iter();
+                let mut lists = [entries(&first), replacement(10)].into_iter();
                 let mut live = 9;
                 let result = drain(
                     Duration::ZERO,
@@ -544,7 +587,7 @@ mod tests {
                             7,
                             &mut HashSet::new(),
                             || Ok(lists.next().unwrap()),
-                            |pid, _| {
+                            |Entry { pid, .. }, _| {
                                 if pid != live {
                                     return Ok(Seen::<()>::Outside);
                                 }
@@ -575,6 +618,75 @@ mod tests {
     }
 
     #[test]
+    fn outside_after_a_second_fork_does_not_prove_exit() {
+        for reused in [false, true] {
+            // An earlier, unrelated 10 can disappear before 9 forks into 10.
+            let mut lists = [entries(&[7, 10, 9]), replacement(10)].into_iter();
+            let mut live = 9;
+            let result = census(
+                7,
+                &mut HashSet::new(),
+                || Ok(lists.next().unwrap()),
+                |entry, verifying| {
+                    if entry.pid != live {
+                        return Ok(Seen::<()>::Outside);
+                    }
+                    live += 1;
+                    if !verifying {
+                        return Ok(Seen::Missing);
+                    }
+                    // After forking 11, either 10 calls setsid, or an unrelated
+                    // process inherits another SID and takes the number 10.
+                    Ok(if reused {
+                        outside(10, 2, || false)
+                    } else {
+                        outside(10, 10, || true)
+                    })
+                },
+                || Ok(()),
+                |_| panic!("cannot signal an outsider"),
+            );
+            assert_eq!(live, 11);
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn zombie_checks_release_descriptors_for_the_verification_list() {
+        let available = Cell::new(3usize);
+        struct Fd<'a>(&'a Cell<usize>);
+        impl Drop for Fd<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let allocate = || {
+            let left = available
+                .get()
+                .checked_sub(1)
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EMFILE))?;
+            available.set(left);
+            Ok::<_, io::Error>(Fd(&available))
+        };
+        let mut lists = 0;
+        let empty = census(
+            7,
+            &mut HashSet::new(),
+            || {
+                let _directory = allocate()?;
+                lists += 1;
+                Ok(entries(&[7, 8, 9]))
+            },
+            |_, _| classify(allocate()?, |_| Ok(true)),
+            || Ok(()),
+            |_| panic!("zombie"),
+        )
+        .unwrap();
+        assert!(empty);
+        assert_eq!(lists, 2);
+    }
+
+    #[test]
     fn three_descriptors_suffice_to_retry_the_third_member() {
         let mut sent = HashMap::new();
         let mut known = HashSet::new();
@@ -585,8 +697,8 @@ mod tests {
             let result = census(
                 7,
                 &mut known,
-                || Ok(vec![7, 8, 9]),
-                |pid, _| {
+                || Ok(entries(&[7, 8, 9])),
+                |Entry { pid, .. }, _| {
                     reuse_or_open(
                         &mut sent,
                         pid,
@@ -641,10 +753,10 @@ mod tests {
                         if round == 1 {
                             Err(io::Error::other("list"))
                         } else {
-                            Ok(vec![7, 8, 9])
+                            Ok(entries(&[7, 8, 9]))
                         }
                     },
-                    |pid, _| {
+                    |Entry { pid, .. }, _| {
                         let identity = match pid {
                             8 if round < 6 => (pid, 1),
                             9 if round < 5 => (pid, 2),

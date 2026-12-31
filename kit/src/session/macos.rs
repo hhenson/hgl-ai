@@ -1,3 +1,4 @@
+use super::Entry;
 use std::{ffi::c_int, io};
 
 // new-copy: exception: cap #7669 will use the kit's libproc listing.
@@ -144,13 +145,33 @@ impl Handle {
     }
 }
 
-pub type Zombie = (u64, u64);
-
-pub fn zombie(pid: u32) -> Option<Zombie> {
-    let b = bsd(pid).ok()?;
-    (b.pbi_status == libc::SZOMB).then_some((b.pbi_start_tvsec, b.pbi_start_tvusec))
+// Observe identity before checking the SID. Matching it after the next
+// proc_listallpids brackets that enumeration. A zombie may no longer have
+// a task, so use its BSD birth record in a separate namespace.
+pub(super) fn list() -> io::Result<Vec<Entry>> {
+    Ok(pids()?
+        .into_iter()
+        .map(|pid| {
+            let identity = generation(pid)
+                .ok()
+                .map(|(_, id)| u128::from(id))
+                .or_else(|| {
+                    let b = bsd(pid).ok()?;
+                    (b.pbi_start_tvsec != 0).then_some(
+                        (u128::from(b.pbi_start_tvsec) << 64) | u128::from(b.pbi_start_tvusec),
+                    )
+                });
+            Entry { pid, identity }
+        })
+        .collect())
 }
 
-pub fn still_dead(pid: u32, old: &Zombie) -> bool {
-    zombie(pid).as_ref() == Some(old)
+pub fn zombie(pid: u32) -> bool {
+    bsd(pid).is_ok_and(|b| b.pbi_status == libc::SZOMB)
+}
+
+// proc_listallpids supplies no generation in the list itself. Only an
+// identity observed on both sides of the listing can certify an outsider.
+pub(super) fn unchanged(_: Entry) -> bool {
+    false
 }

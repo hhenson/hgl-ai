@@ -1,18 +1,35 @@
+use super::Entry;
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::fs::{DirEntryExt, MetadataExt};
 
 // new-copy: exception: cap #7669 will use the kit's process listing.
 pub fn pids() -> io::Result<Vec<u32>> {
-    let mut pids = Vec::new();
+    Ok(list()?.into_iter().map(|entry| entry.pid).collect())
+}
+
+// procfs creates a new directory inode for a replacement process. Keep
+// the inode from getdents itself, never a lookup of the PID after listing.
+// A failed cache fill can supply a placeholder inode (1).
+pub(super) fn list() -> io::Result<Vec<Entry>> {
+    let mut entries = Vec::new();
     for entry in std::fs::read_dir("/proc")? {
-        pids.extend(
-            entry?
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse::<u32>().ok()),
-        );
+        let entry = entry?;
+        if let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) {
+            let ino = entry.ino();
+            entries.push(Entry {
+                pid,
+                identity: (ino > 1).then_some(u128::from(ino)),
+            });
+        }
     }
-    Ok(pids)
+    Ok(entries)
+}
+
+pub(super) fn unchanged(entry: Entry) -> bool {
+    entry.identity.is_some_and(|ino| {
+        std::fs::metadata(format!("/proc/{}", entry.pid)).is_ok_and(|m| u128::from(m.ino()) == ino)
+    })
 }
 
 // new-copy: exception: cap #7669 will use Process::open for pidfds.
@@ -79,12 +96,4 @@ impl Handle {
             _ => Err(io::Error::other("cannot read pidfd state")),
         }
     }
-}
-
-// Keep the pidfd across verification. Signal zero still succeeds for the
-// same unreaped zombie and fails once the PID is released.
-pub type Zombie = Handle;
-
-pub fn still_dead(pid: u32, old: &Zombie) -> bool {
-    old.still(pid).is_ok()
 }
