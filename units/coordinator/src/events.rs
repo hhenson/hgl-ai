@@ -919,11 +919,36 @@ pub(crate) struct OfferRevision(
 
 impl OfferRevision {
     /// An old pair has no origin. Zero means no login change at all.
-    pub async fn date(&mut self, hub: &dyn Hub, saved: Option<Time>) -> Result<()> {
-        if self.1 != 0 && self.2.is_none() {
-            let state = hub.stream_state("evt.forge.pr").await?;
-            self.2 = Some(Origin::legacy(&state, self.1, saved));
+    pub async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        saved: Option<Time>,
+        binding: Option<&crate::Binding>,
+        changes: &mut Option<crate::allowance::LoginChanges>,
+    ) -> Result<()> {
+        if self.1 == 0 || self.2.is_some() {
+            return Ok(());
         }
+        // The offer can be newer than the login it references. A change
+        // after the offer, however, must have reused its place.
+        if let Some(binding) = binding {
+            if changes.is_none() {
+                *changes = Some(crate::allowance::admission_state(hub).await?.2);
+            }
+            if let Some(change) = changes.as_ref().and_then(|m| m.get(&binding.into()))
+                && change.seq == self.1
+                && let Some(origin) = change.origin
+            {
+                self.2 = Some(if saved.is_some_and(|at| !origin.can_answer_at(at)) {
+                    Origin::GONE
+                } else {
+                    origin
+                });
+                return Ok(());
+            }
+        }
+        let state = hub.stream_state("evt.forge.pr").await?;
+        self.2 = Some(Origin::legacy(&state, self.1, saved));
         Ok(())
     }
 
@@ -1315,9 +1340,15 @@ impl Step {
 
     /// Find the EVT of each place that an earlier version saved without it, as
     /// far as can be told. An operator's step has no place.
-    pub async fn date(&mut self, hub: &dyn Hub, saved: Option<Time>) -> Result<()> {
+    pub async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        saved: Option<Time>,
+        changes: &mut Option<crate::allowance::LoginChanges>,
+    ) -> Result<()> {
         if let Some(revision) = &mut self.offer_revision {
-            revision.date(hub, saved).await?;
+            let binding = self.choice.as_ref().ok().map(|pick| &pick.binding);
+            revision.date(hub, saved, binding, changes).await?;
         }
         if self.trigger > 0 && self.trigger_in.is_none() {
             self.trigger_in = Origin::left(hub, self.trigger, saved).await?;
@@ -1603,16 +1634,37 @@ mod tests {
         let hub = bus.connect("coordinator");
         let origin = Origin::today(&hub).await.unwrap();
         let mut step = assigned(At::of(1, Some(origin)), None);
+        step.choice.as_mut().unwrap().binding.account = Some("claude-a".into());
         step.offer_revision = Some(serde_json::from_value(json!([7, 1])).unwrap());
         let when = origin.created();
+        let key = crate::allowance::WAITS;
+        let login = |at| {
+            json!({"waits":[],"logins":[{
+                "host":"host-a","login":"claude-a","at":1,"signed_in":true,"origin":at
+            }]})
+        };
+        let rev = hub.doc_create(key, login(origin)).await.unwrap();
         for remade in [false, true] {
             if remade {
                 bus.remake_stream("EVT");
             }
             bus.inject("evt.bridge.account", vec![]);
             let current = Origin::today(&hub).await.unwrap();
+            if remade {
+                // A newer pool row can still name the old login.
+                let mut later = saved(&step);
+                later
+                    .date(&hub, current.created(), &mut None)
+                    .await
+                    .unwrap();
+                let revision = later.offer_revision.unwrap();
+                assert!(revision.matches(OfferRevision(Revision(7), 1, Some(origin))));
+                assert!(!revision.matches(OfferRevision(Revision(7), 1, Some(current))));
+                // Now the login really did change at the reused place.
+                hub.doc_update(key, login(current), rev).await.unwrap();
+            }
             let mut pending = saved(&step);
-            pending.date(&hub, when).await.unwrap();
+            pending.date(&hub, when, &mut None).await.unwrap();
             let revision = saved(&pending).offer_revision.unwrap();
             assert!(revision.2.is_some());
             assert_eq!(

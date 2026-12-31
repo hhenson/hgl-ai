@@ -1594,16 +1594,28 @@ async fn recheck_retires_capacity_when_the_bridge_refuses_a_free_place() {
 
 #[tokio::test]
 async fn an_effort_offer_fits_the_bridge_and_a_refusal_tries_the_next_effort() {
-    effort_fallback(false).await;
+    effort_fallback(LoginHistory::None).await;
 }
 
 #[tokio::test]
 async fn a_legacy_refusal_still_tries_the_next_effort_for_an_unchanged_login() {
-    effort_fallback(true).await;
+    effort_fallback(LoginHistory::SameStream).await;
 }
 
-async fn effort_fallback(legacy: bool) {
+#[tokio::test]
+async fn a_legacy_refusal_can_reference_a_login_change_in_an_earlier_evt() {
+    effort_fallback(LoginHistory::EarlierStream).await;
+}
+
+enum LoginHistory {
+    None,
+    SameStream,
+    EarlierStream,
+}
+
+async fn effort_fallback(history: LoginHistory) {
     let (mut p, unit, ctx, mut m) = setup().await;
+    let legacy = !matches!(history, LoginHistory::None);
     if legacy {
         inject(&p, &mut read_login(1, "host-a", "claude-a", true));
         ctx.hub
@@ -1615,6 +1627,11 @@ async fn effort_fallback(legacy: bool) {
             )
             .await
             .unwrap();
+        if matches!(history, LoginHistory::EarlierStream) {
+            p.clock.advance(chrono::Duration::seconds(1));
+            p.hub.remake_stream("EVT");
+            super::review::routing::upgrade(&p, 1);
+        }
     }
     inject(&p, &mut m);
     fold(&p, &m).await;

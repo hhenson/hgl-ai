@@ -580,11 +580,15 @@ impl Row {
                 }
             }
             self.one_more.date(hub, saved).await?;
+            let mut changes = None;
             for offer in &mut self.refused_offers {
-                offer.revision.date(hub, saved).await?;
+                offer
+                    .revision
+                    .date(hub, saved, Some(&offer.binding), &mut changes)
+                    .await?;
             }
             if let Some(step) = &mut self.pending {
-                step.date(hub, saved).await?;
+                step.date(hub, saved, &mut changes).await?;
             }
             if let Some(wait) = &mut self.deferred {
                 wait.date(hub, saved).await?;
@@ -2246,10 +2250,7 @@ impl Handling<'_> {
         let (signed_out, waiting, changes) = allowance::admission_state(hub).await?;
         s.waiting_offers = waiting;
         let revision = |binding: &Binding| {
-            let login = allowance::Login {
-                host: binding.host.clone(),
-                login: binding.account.clone().unwrap_or_default(),
-            };
+            let login = allowance::Login::from(binding);
             let change = changes.get(&login).copied().unwrap_or_default();
             crate::events::OfferRevision(doc.revision, change.seq, change.origin)
         };

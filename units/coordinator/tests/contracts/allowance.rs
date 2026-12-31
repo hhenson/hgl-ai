@@ -817,6 +817,14 @@ async fn a_rewritten_legacy_list_can_still_hold_places_beyond_the_new_evt() {
         }));
     })
     .await;
+    // The watcher sees the old places beyond the tail. By the time the
+    // queued sign-ins reach dispatch, unrelated traffic has hidden that fact.
+    let (watching, idle) = idling(&ctx, WAITS);
+    tokio::select! {
+        never = hgl_ai_coordinator::watch(watching.hub, Live::default(), Default::default()) => match never {},
+        () = idle.notified() => (),
+    }
+    super::review::routing::upgrade(&p, 100);
     for (seq, (host, login)) in [3, 4, 2].into_iter().zip(LOGINS) {
         let m = read_login(seq, host, login, true);
         assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);

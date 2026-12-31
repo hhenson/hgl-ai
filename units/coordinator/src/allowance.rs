@@ -12,10 +12,10 @@
 //! A turn can end on a spent allowance long before the next reading shows it
 //! (#4135). Until a reading from after that turn, its account counts as spent.
 use crate::evt::{At, Origin};
-use crate::{Rules, Task, UsageRecord};
+use crate::{Binding, Rules, Task, UsageRecord};
 use anyhow::Result;
 use futures::{FutureExt, StreamExt};
-use hgl_ai_kit::{Hub, HubError, Revision, Time, clock::parse_stamp};
+use hgl_ai_kit::{Doc, Hub, HubError, Revision, Time, clock::parse_stamp};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -34,6 +34,15 @@ pub(crate) const SIGNED_OUT: &str = "signed-out";
 pub struct Login {
     pub host: String,
     pub login: String,
+}
+
+impl From<&Binding> for Login {
+    fn from(binding: &Binding) -> Self {
+        Self {
+            host: binding.host.clone(),
+            login: binding.account.clone().unwrap_or_default(),
+        }
+    }
 }
 
 /// What a bridge read of a login.
@@ -99,6 +108,24 @@ struct Signed {
 }
 
 impl Signed {
+    fn undated(&self) -> bool {
+        self.origin.is_none() || (self.observed.is_some() && self.observed_origin.is_none())
+    }
+
+    fn date(&mut self, state: &hgl_ai_kit::StreamState, saved: Time) {
+        let date = |seq| Origin::legacy(state, seq, Some(saved));
+        if let Some(seq) = self.observed {
+            self.observed_origin.get_or_insert_with(|| date(seq));
+        }
+        // A change cannot be younger than its last observation.
+        let origin = if self.observed_origin == Some(Origin::GONE) {
+            Origin::GONE
+        } else {
+            date(self.at)
+        };
+        self.origin.get_or_insert(origin);
+    }
+
     fn change(&self) -> At {
         At::of(self.at, self.origin)
     }
@@ -141,47 +168,57 @@ struct Wait {
 }
 
 impl Known {
-    fn decode(value: serde_json::Value) -> Result<Self> {
-        let saved: Saved = serde_json::from_value(value)?;
+    fn from_saved(saved: Saved) -> Self {
         let waits = saved.waits.into_iter().map(|w| (w.task, w.short));
         let logins = saved.logins.into_iter().map(|k| (k.login, k.signed));
-        Ok(Self {
+        Self {
             waits: waits.collect(),
             accounts: saved.accounts,
             logins: logins.collect(),
             ran_out: saved.ran_out,
             ran_out_by_host: saved.ran_out_by_host,
-        })
+        }
     }
 
     async fn read(hub: &dyn Hub) -> Result<(Self, Option<Revision>)> {
-        Ok(match hub.doc_get(WAITS).await? {
-            Some(d) if d.is_deleted() => (Self::default(), Some(d.revision)),
-            Some(d) => {
-                let mut known = Self::decode(d.value)?;
-                // Date all legacy entries before any edit can move the document date.
-                if known.logins.values().any(|s| {
-                    s.origin.is_none() || (s.observed.is_some() && s.observed_origin.is_none())
-                }) {
-                    let state = hub.stream_state("evt.forge.pr").await?;
-                    let date = |seq| Origin::legacy(&state, seq, Some(d.created));
-                    for signed in known.logins.values_mut() {
-                        // A change cannot be younger than its last observation.
-                        if let Some(seq) = signed.observed {
-                            signed.observed_origin.get_or_insert_with(|| date(seq));
+        Self::from_doc(hub, hub.doc_get(WAITS).await?).await
+    }
+
+    // Persist the inference while the old places are still beyond today's
+    // tail. Later readings may see a longer EVT and a newer document date.
+    async fn from_doc(hub: &dyn Hub, mut doc: Option<Doc>) -> Result<(Self, Option<Revision>)> {
+        while let Some(mut d) = doc {
+            if d.is_deleted() {
+                return Ok((Self::default(), Some(d.revision)));
+            }
+            let mut saved = Saved::deserialize(&d.value)?;
+            let mut revision = d.revision;
+            if saved.logins.iter().any(|k| k.signed.undated()) {
+                let state = hub.stream_state("evt.forge.pr").await?;
+                for (i, kept) in saved.logins.iter_mut().enumerate() {
+                    if kept.signed.undated() {
+                        kept.signed.date(&state, d.created);
+                        // Leave all other fields, including unknown ones, intact.
+                        let raw = &mut d.value["logins"][i];
+                        raw["origin"] = serde_json::to_value(kept.signed.origin)?;
+                        if kept.signed.observed.is_some() {
+                            raw["observed_origin"] =
+                                serde_json::to_value(kept.signed.observed_origin)?;
                         }
-                        let origin = if signed.observed_origin == Some(Origin::GONE) {
-                            Origin::GONE
-                        } else {
-                            date(signed.at)
-                        };
-                        signed.origin.get_or_insert(origin);
                     }
                 }
-                (known, Some(d.revision))
+                match hub.doc_update(WAITS, d.value, revision).await {
+                    Ok(written) => revision = written,
+                    Err(HubError::Conflict { .. }) => {
+                        doc = hub.doc_get(WAITS).await?;
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
-            None => (Self::default(), None),
-        })
+            return Ok((Self::from_saved(saved), Some(revision)));
+        }
+        Ok((Self::default(), None))
     }
 
     fn signed_out(&self) -> BTreeSet<Login> {
@@ -273,7 +310,7 @@ pub(crate) async fn admission_state(
     Ok((known.signed_out(), waiting(known.waits), changes))
 }
 
-type LoginChanges = BTreeMap<Login, At>;
+pub(crate) type LoginChanges = BTreeMap<Login, At>;
 
 #[cfg(test)]
 #[test]
@@ -503,12 +540,7 @@ pub(crate) async fn watch(hub: Arc<dyn Hub>, kept: crate::Kept) -> Result<()> {
         tokio::select! {
             doc = lists.next() => {
                 let Some(doc) = doc else { return Ok(()) };
-                let doc = doc?;
-                known = if doc.is_deleted() {
-                    Known::default()
-                } else {
-                    Known::decode(doc.value)?
-                };
+                known = Known::from_doc(hub.as_ref(), Some(doc?)).await?.0;
             }
             doc = account => {
                 let Some(doc) = doc else { return Ok(()) };
