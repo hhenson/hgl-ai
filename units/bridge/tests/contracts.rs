@@ -869,7 +869,8 @@ async fn a_drain_record_that_cannot_be_read_is_kept_and_written_again() {
 }
 
 /// A stopped answer of this boot is on the hub alone. It is found there, is not stated
-/// again, and no turn starts. One of the boot before stops nothing.
+/// again, and no turn starts. An inactive answer of the boot before
+/// stops nothing and leaves a receipt before it leaves the outbox.
 #[tokio::test(start_paused = true)]
 async fn a_rebuilt_drain_record_has_the_answers_that_were_published() {
     let _tree = scope::shared(&contracts(), false);
@@ -889,13 +890,28 @@ async fn a_rebuilt_drain_record_has_the_answers_that_were_published() {
         answered(&h, "drain-seven", 7, &boot).await;
         let key = format!("doc.bridge.drains.{PLAYED_HOST}");
         let bridge = h.p.connect(&h.p.identity("bridge"));
-        bridge.doc_create(&key, bad).await.unwrap();
+        let damaged = bridge.doc_create(&key, bad).await.unwrap();
         let running = h.start().await;
         h.state(state, None).await;
-        let record = h.doc(&key).await;
-        assert_eq!(record["7"]["id"], "drain-seven");
-        assert_eq!(record["7"]["published"], true);
-        assert!(record.get("9").is_none());
+        let writes = h.p.hub.writes();
+        let rebuilt = writes
+            .iter()
+            .find(|w| w.name == key && w.revision > damaged)
+            .expect("the damaged outbox was rebuilt");
+        assert_eq!(rebuilt.value["7"]["id"], "drain-seven");
+        assert_eq!(rebuilt.value["7"]["published"], true);
+        assert!(rebuilt.value.get("9").is_none());
+        let record = bridge.doc_get(&key).await.unwrap().unwrap();
+        let receipt = format!("doc.bridge.drain-receipt.{PLAYED_HOST}.7");
+        if of_this_boot {
+            assert_eq!(record.value, rebuilt.value);
+            assert!(bridge.doc_get(&receipt).await.unwrap().is_none());
+        } else {
+            let mark = bridge.doc_get(&receipt).await.unwrap().unwrap();
+            assert_eq!(mark.value, 7);
+            assert!(rebuilt.revision < mark.revision && mark.revision < record.revision);
+            assert_eq!(record.value, json!({}));
+        }
         assert_eq!(h.events("evt.bridge.drain").len(), 1);
         running.stop().await.unwrap();
         h.check();
