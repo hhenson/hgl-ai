@@ -89,9 +89,10 @@ mod ways;
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
 const BASE: &str = "20261218-160000-000000";
-// The landing of OLD, which asked for that build, and an earlier one.
+// The landing of OLD, which asked for that build, an earlier one, and that of NEXT.
 const LANDED_OLD: &str = "01JFH000000000000000000110";
 const FIRST: &str = "01JFH000000000000000000100";
+const LANDED_NEXT: &str = "01JFH000000000000000000130";
 // The event that asked for each artifact, by the builder's example.
 const LANDED: &str = "01JFH000000000000000000120";
 const BUILD: &str = "20261218-161000-2b3c4d";
@@ -313,10 +314,18 @@ impl Fleet {
 
     /// The record of a build alone, whose events the service has long read.
     async fn record(&self, unit: &str, version: &str, build: &str, landing: &str) {
-        let doc = results::built(unit, version, build, landing);
+        let mut doc = results::built(unit, version, build, landing);
+        results::take(self.hub("lander"), &mut doc).await;
         self.check("doc.builder.build.v2", &doc);
         let key = format!("doc.builder.build.{build}");
         self.hub("builder").doc_create(&key, doc).await.unwrap();
+    }
+    /// The builder has taken the landing of a record that came before it.
+    async fn take(&self, build: &str) {
+        let (h, key) = (self.hub("builder"), format!("doc.builder.build.{build}"));
+        let mut doc = h.doc_get(&key).await.unwrap().unwrap();
+        results::take(self.hub("lander"), &mut doc.value).await;
+        h.doc_update(&key, doc.value, doc.revision).await.unwrap();
     }
     async fn work(&self, unit: &str, kind: &str, id: &str) -> Value {
         self.hub(unit)
@@ -343,6 +352,15 @@ impl Fleet {
         let built = doc["purpose"] == "artifact" && doc["kind"] != "release";
         if self.memory.is_none() && built {
             self.add_files(&mut doc);
+        }
+        if built {
+            if doc["head"] == landings::NEXT {
+                doc["asked"]["event"]["id"] = json!(LANDED_NEXT);
+                for key in ["id", "unit", "head"] {
+                    doc["asked"]["event"]["body"][key] = doc[key].clone();
+                }
+            }
+            results::take(self.hub("lander"), &mut doc).await;
         }
         let sent = results::sent(&doc);
         self.check(sent.schema, &doc);

@@ -30,7 +30,11 @@ pub(super) async fn land(f: &Fleet, units: &[&str]) {
     f.check("evt.lander.landed.v1", body);
     let about = serde_json::from_value(landed["env"]["about"].clone()).unwrap();
     f.hub("lander")
-        .publish(Draft::new("evt.lander.landed", landed["body"].clone()).about(about))
+        .publish(
+            Draft::new("evt.lander.landed", landed["body"].clone())
+                .id(LANDED_NEXT)
+                .about(about),
+        )
         .await
         .unwrap();
 }
@@ -144,6 +148,7 @@ async fn a_build_of_no_landing_or_of_a_second_version_is_never_rolled() {
 
     // The landing comes after its build, which then counts.
     land(&f, &["builder"]).await;
+    f.take(early).await;
     let p = f.tick().await;
     assert_eq!(p.heads["builder"][VERSION], NEXT);
     assert_eq!(p.wanted["builder"], VERSION);

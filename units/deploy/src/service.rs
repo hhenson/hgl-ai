@@ -844,15 +844,13 @@ impl Deploy {
                         // that can still get it.
                         let wanted = p.wanted.get(&unit).filter(|_| signed_target.is_none());
                         let stays = wanted.and_then(|v| p.all_stay(&hosts, &unit, v));
-                        let lacks = hosts.iter().any(|(name, host)| {
-                            host.units
-                                .get(&unit)
-                                .zip(wanted)
-                                .is_some_and(|(r, wanted)| {
-                                    let installed = r.installed.as_ref();
-                                    installed != Some(wanted)
-                                        && p.stays(name, &unit, installed, wanted).is_none()
-                                })
+                        let mut units = hosts.values().filter_map(|h| h.units.get(&unit));
+                        let lacks = units.any(|r| {
+                            let installed = r.installed.as_ref();
+                            wanted.is_some_and(|wanted| {
+                                installed != Some(wanted)
+                                    && !p.keeps(&unit, installed, &r.build, wanted)
+                            })
                         });
                         match stays {
                             Some(why) if !lacks => {
@@ -956,10 +954,7 @@ impl Deploy {
                     continue;
                 }
                 // A host that has a later one waits for the next landing.
-                if !requested
-                    && p.stays(name, &unit, r.installed.as_ref(), &version)
-                        .is_some()
-                {
+                if !requested && p.stays(name, &unit, r, &version).is_some() {
                     continue;
                 }
                 if let Some(why) = p.away(name) {

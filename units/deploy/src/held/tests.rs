@@ -182,7 +182,10 @@ impl Farm {
         let draft = draft.about(serde_json::from_value(about).unwrap());
         self.as_("lander").publish(draft).await.unwrap()
     }
-    async fn result(&self, doc: Value) {
+    async fn result(&self, mut doc: Value) {
+        if doc["kind"] != "release" {
+            results::take(&self.as_("lander"), &mut doc).await;
+        }
         let sent = results::sent(&doc);
         let schemas = Schemas::built().unwrap();
         schemas.check(sent.schema, &doc).unwrap();
@@ -437,9 +440,14 @@ async fn an_older_version_goes_by_an_override() {
 fn a_host_with_a_newer_version_does_not_lag_behind() {
     let mut p = Plan::default();
     p.wanted.insert("builder".into(), version(1));
-    let places = p.places.get_or_insert_default();
-    let landings = Map::from([(version(1), 5), (version(2), 9)]);
-    places.landings.insert("builder".into(), landings);
+    for (n, age) in [
+        (2, proof::Age::Newer),
+        (3, proof::Age::Older),
+        (4, proof::Age::Unknown(String::new())),
+    ] {
+        let of = ("builder".into(), version(n), build("builder", n));
+        p.ages.insert(of, (version(1), age));
+    }
     let host = |installed| {
         let mut r = Record {
             build: build("builder", installed),
@@ -452,8 +460,10 @@ fn a_host_with_a_newer_version_does_not_lag_behind() {
         }
     };
     assert!(p.wanted_on(&host(2)).is_empty());
-    // One whose landing nobody knows is from before the first event.
-    assert_eq!(p.wanted_on(&host(3)), p.wanted);
+    // One of unknown age counts as behind: somebody has to look.
+    for n in [3, 4] {
+        assert_eq!(p.wanted_on(&host(n)), p.wanted);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -690,13 +700,18 @@ enum Left {
     Neither,
     /// Only a later copy of the wanted one, and the set does not know its place.
     Copy,
-    /// Another landing has the place that the set knows, as in a stream made again.
-    Another,
+    /// The same, and still the installed one.
+    CopyAndInstalled,
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_dropped_landing_of_the_installed_version_proves_nothing() {
-    for left in [Left::Wanted, Left::Neither, Left::Copy, Left::Another] {
+async fn only_a_wanted_landing_at_its_first_place_can_be_the_later_one() {
+    for left in [
+        Left::Wanted,
+        Left::Neither,
+        Left::Copy,
+        Left::CopyAndInstalled,
+    ] {
         let farm = Farm::new(false).await;
         farm.land("builder", 1).await;
         farm.land("builder", 2).await;
@@ -708,11 +723,13 @@ async fn a_dropped_landing_of_the_installed_version_proves_nothing() {
         let place = |n| hgl_ai_kit::Place::new("EVT", p.landing("builder", &version(n)).unwrap());
         let wanted = farm.hub.connect("deploy").read_at(&place(1)).await;
         let wanted = wanted.unwrap().unwrap();
-        farm.hub.remove(&place(2));
+        if left != Left::CopyAndInstalled {
+            farm.hub.remove(&place(2));
+        }
         if left != Left::Wanted {
             farm.hub.remove(&place(1));
         }
-        if left == Left::Copy {
+        if matches!(left, Left::Copy | Left::CopyAndInstalled) {
             forget_landing(&farm, 1).await;
             // The hub takes an ID again after a day.
             farm.clock.advance(chrono::Duration::days(2));
@@ -723,23 +740,19 @@ async fn a_dropped_landing_of_the_installed_version_proves_nothing() {
             let copy = farm.as_("lander").publish(copy).await.unwrap();
             assert!(copy.place.seq > place(2).seq);
         }
-        if left == Left::Another {
-            let other = farm.landing_at("tester", 3).await.place.seq;
-            let hub = farm.as_("deploy");
-            let mut doc = hub.doc_get(SET).await.unwrap().unwrap();
-            doc.value["places"]["landings"]["builder"][version(1)] = json!(other);
-            hub.doc_update(SET, doc.value, doc.revision).await.unwrap();
-        }
-
         let running = farm.start().await;
         let p = farm.tick().await;
         let why = p.stalled.get("builder");
         assert!(p.flight.is_none() && p.ways.is_empty(), "{left:?}");
         let why = why.unwrap_or_else(|| panic!("{left:?}"));
-        assert!(
-            why.ends_with("the hub no longer has its landing"),
-            "{left:?} {why}"
-        );
+        let said = match left {
+            Left::Wanted => "the hub no longer has the installed landing at its first place",
+            Left::Neither | Left::Copy => {
+                "the hub does not have the wanted landing at its first place"
+            }
+            Left::CopyAndInstalled => "installed is newer: ",
+        };
+        assert!(why.contains(said), "{left:?} {why}");
         running.stop().await.unwrap();
     }
 }
@@ -906,4 +919,83 @@ async fn a_set_that_the_service_cannot_read_keeps_no_old_preview() {
     // The rest is as it was, for who repairs it.
     assert_eq!(set["orders"], "many");
     running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_place_in_an_earlier_event_stream_makes_no_version_newer() {
+    let farm = Farm::new(false).await;
+    for _ in 0..10 {
+        farm.landing("tester", 3).await;
+    }
+    farm.land("builder", 1).await;
+    farm.installed(&[("builder", 1)]).await;
+    let running = farm.start().await;
+    let old = farm.tick().await;
+    running.stop().await.unwrap();
+
+    farm.hub.remake_stream("EVT");
+    farm.land("builder", 2).await;
+    farm.installed(&[("builder", 2)]).await;
+    // Other landings take the old places, up to that of the last tick.
+    for _ in 0..old.seq {
+        farm.landing("tester", 3).await;
+    }
+    let running = farm.start().await;
+    let p = farm.tick().await;
+    let place = |n| p.landing("builder", &version(n)).unwrap();
+    assert!(place(1) > place(2) && p.wanted["builder"] == version(1));
+    assert!(p.flight.is_none() && p.ways.is_empty());
+    let why = &p.stalled["builder"];
+    assert!(why.starts_with("installed is newer: "), "{why}");
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_attempt_at_a_build_has_the_place_of_the_first_one() {
+    for named in [true, false] {
+        let farm = Farm::new(false).await;
+        farm.land("builder", 1).await;
+        farm.manifest("builder", 2, "");
+        let landing = farm.landing("builder", 2).await;
+        // As the builder writes it: only the first attempt has the place. The set does not
+        // know that one.
+        let hub = farm.as_("builder");
+        let key = |build: &str| format!("doc.builder.build.{build}");
+        let first = build("builder", 2);
+        let mut record = results::built("builder", &version(2), &first, &landing);
+        results::take(&farm.as_("lander"), &mut record).await;
+        hub.doc_create(&key(&first), record).await.unwrap();
+        let mut doc = hub.doc_get(&key(&first)).await.unwrap().unwrap();
+        let again = "20261218-190000-2b3c4d";
+        let mut retry = doc.value.clone();
+        retry["id"] = json!(again);
+        retry["retry_of"] = json!(first);
+        retry.as_object_mut().unwrap().remove("landing_seq");
+        let sent = results::sent(&retry);
+        hub.doc_create(&key(again), retry).await.unwrap();
+        let draft = Draft::new("evt.builder.built", sent.body);
+        hub.publish(draft).await.unwrap();
+        let run = results::tested("builder", &version(2), again, "20261218-191000-9c04ee");
+        farm.result(run).await;
+        if !named {
+            // An older builder recorded no place at all.
+            doc.value.as_object_mut().unwrap().remove("landing_seq");
+            hub.doc_update(&key(&first), doc.value, doc.revision)
+                .await
+                .unwrap();
+        }
+        farm.installed(&[("builder", 1)]).await;
+        let running = farm.start().await;
+        let p = farm.tick().await;
+        if named {
+            assert_eq!(ordered(&p).3, again);
+        } else {
+            let why = &p.stalled["builder"];
+            assert!(
+                p.flight.is_none() && why.starts_with("cannot tell if "),
+                "{why}"
+            );
+        }
+        running.stop().await.unwrap();
+    }
 }

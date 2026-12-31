@@ -300,9 +300,12 @@ An ordinary round never orders a version that landed before the installed one.
 Only a request takes a unit back: a rollback, a signed order or an override.
 What such a request rolled is still wanted on the unit's other hosts.
 
-The order of the landings is that of their events.
-Where the set does not know the landing of the installed version, deploy reads it from that version's build record.
-Where the set does not know both landings and cannot read them, as where the hub no longer has the event, nobody can tell, and the unit waits: `stalled` says `cannot tell` with the reason, and no way is named.
+Which one landed first is told by places in the event stream, never by times.
+The hub must still have the wanted landing at the place at which the builder took it (`landing_seq` of the build record).
+A copy at a later place does not count, nor does another event at that place in a stream that was made again.
+The installed version is the older one where its own landing has a lower place, by the set, its build record or the hub.
+Else nobody can tell, and the unit waits: `stalled` says `cannot tell` with the reason, and no way is named.
+So a unit waits for a request if the hub dropped the wanted landing before it was rolled, or if the event stream was made again and the place of the installed one is not lower.
 Each tick reads again, and a request goes all the same.
 
 ### Rights on the hub

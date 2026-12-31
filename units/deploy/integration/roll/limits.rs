@@ -163,6 +163,7 @@ pub(super) async fn land_next(f: &Fleet, unit: &str, build: &str, run: &str) {
     f.hub("lander")
         .publish(
             Draft::new("evt.lander.landed", landed["body"].clone())
+                .id(LANDED_NEXT)
                 .about(serde_json::from_value(landed["env"]["about"].clone()).unwrap()),
         )
         .await

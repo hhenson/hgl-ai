@@ -1,5 +1,6 @@
 //! A landing and the results of its artifact, from the examples of the contracts. The unit
 //! tests and the integration tier both play them.
+use hgl_ai_kit::Hub;
 use serde_json::{Value, json};
 
 pub fn example(file: &str) -> Value {
@@ -34,6 +35,20 @@ pub fn built(unit: &str, head: &str, id: &str, landing: &str) -> Value {
         b["asked"]["event"]["body"][key] = b[key].clone();
     }
     b
+}
+
+/// What the builder adds as it takes the landing: its place. A record made from another one
+/// can have that of another landing.
+pub async fn take(hub: &dyn Hub, build: &mut Value) {
+    let Some(landing) = build["asked"]["event"]["id"].as_str() else {
+        return;
+    };
+    let landing = hub.fetch(landing).await.unwrap();
+    let build = build.as_object_mut().unwrap();
+    build.remove("landing_seq");
+    if let Some(m) = landing {
+        build.insert("landing_seq".into(), json!(m.place.seq));
+    }
 }
 
 /// The record of the passed release tests of that build.
