@@ -932,6 +932,19 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
     }
 
     let before = p.hub.stored().len();
+    for (option, limit) in [("reason", 4096), ("thread", 128)] {
+        let text = "é".repeat(limit + 1);
+        let args = format!("override step hgl-ai#66 read --pr 3 --head {head} --{option} {text}");
+        let args = if option == "thread" {
+            format!("{args} --reason now")
+        } else {
+            args
+        };
+        let (code, said) = ask(&args).await;
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains(&format!("read --{option}")), "{said}");
+        assert!(said.contains(&limit.to_string()), "{said}");
+    }
     let on_an_account = format!("{review} --account codex-b");
     for args in [
         on_an_account.as_str(),

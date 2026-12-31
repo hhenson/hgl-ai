@@ -1,5 +1,5 @@
 //! `hgl-ai coordinator override step TASK assign|land|review|read|closed`: the request
-//! of an operator's step (override.coordinator.v2), as v2's and the other units'
+//! of an operator's step (v4 for read, v2 for the others), as v2's and the other units'
 //! override commands send theirs. The service decides it (dispatch/step.rs).
 //! `override skip|unskip MESSAGE` is every service's, and the kit decides it.
 //! `override pin-seat|release-seat SEAT` (v3) are of a standing role (place/asks.rs).
@@ -161,6 +161,23 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
         (2, "override.coordinator.v2")
     };
     if !lands && !crate::schema::accepts(contract, &body) {
+        if *step == "read" {
+            if body["reason"]
+                .as_str()
+                .is_some_and(|s| s.chars().count() > 4096)
+            {
+                return Err(usage("read --reason takes at most 4096 characters".into()));
+            }
+            if body["thread"]
+                .as_str()
+                .is_some_and(|s| !(1..=128).contains(&s.chars().count()))
+            {
+                return Err(usage("read --thread takes 1 to 128 characters".into()));
+            }
+            return Err(usage(
+                "read needs a valid task, pull request and full head".into(),
+            ));
+        }
         return Err(usage(
             "--model needs --account, and each must be a name".into(),
         ));

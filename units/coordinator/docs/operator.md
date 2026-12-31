@@ -8,8 +8,9 @@ ACCOUNT [--model MODEL] [--over]]` starts one task, or gives its worker one more
 its landing again (#3908), `review` asks its reviewer again (#3722, below),
 `read` asks the designer again (#7703, below), and
 `closed` ends a task whose merge has no record (#4308, below).
-These steps send `override.coordinator.v2` as the operator, the one identity whose
-step is taken. `--id` names the request: the same one twice is one step.
+Only the operator can take a step. `read` sends v4 of `req.coordinator.override`.
+The other steps send `override.coordinator.v2`. `--id` names the request: the same
+one twice is one step.
 `--wait` is how long the command waits for the answer
 (`override_request_seconds` of the host file, 300 by default).
 
