@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "standing-pin.v1 (hgl-ai#7215): an operator's pin of a standing role to one place of its list, as the coordinator took it (override.coordinator.v3, `pin-seat`). A part, not a message: an example is the value. Used by doc.coordinator.place, for the pin that stands and for the one that the last release ended.",
+  "type": "object",
+  "properties": {
+    "account": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "The pinned place's account."
+    },
+    "model": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+      "description": "Its model."
+    },
+    "request": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "The override's envelope id."
+    },
+    "by": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+      "description": "The request's sender."
+    },
+    "at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the coordinator took it."
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "The operator's reason, whole."
+    }
+  },
+  "required": [
+    "account",
+    "model",
+    "request",
+    "by",
+    "at",
+    "reason"
+  ]
+}

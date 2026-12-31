@@ -47,7 +47,7 @@
     "cause": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]{0,31}$",
-      "description": "moved: why, as `cause` of doc.coordinator.place. Open list: `margin`, `stop`, `spent`, `closed`, `back`, `pin`, `asked`, `rules`; a reader takes any other as \"other\"."
+      "description": "moved: what made this move, as `cause` of doc.coordinator.place. A pin or an ask that only stands is no cause. Open list: `margin`, `stop`, `spent`, `closed`, `back`, `pin`, `asked`, `rules`; a reader takes any other as \"other\"."
     },
     "reason": {
       "type": "string",

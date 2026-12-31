@@ -633,7 +633,8 @@ controller's asks do not move it, but it follows the account to another host. It
 role is there already, the pin sets the cause `pin` with its reason and `request`, with the
 same `number` and no event. A release names the document's revision, so a late one cannot
 end a newer pin. It changes none of the three unless the role then moves. The document
-keeps its id in `released`, so it is answered done when asked again.
+keeps its id and the pin that it ended in `released`, so when asked again it is answered
+done with the same record.
 
 **No place has room.** The role waits and says so once, with the place that has room first
 and its time where one is known. Once a place gets room it goes there. If that is where
@@ -659,14 +660,18 @@ move to a place with no room is written and told, and the wait only then. Withou
 mark, the wait is what may not be out if `waits` is there, else the end of a wait if
 `waited` is there, else the move.
 
-**Cause.** Where several hold, the first counts: `pin`, `asked`, `rules`, `spent`, `stop`,
-`closed`, `margin`, `back`. That holds for a move that ends a wait too.
+**Cause.** It is what made this move, or this write in place. A pin or an ask counts only
+for the write that took it, not while it only stands. Where several made one move, the
+first counts: `pin`, `asked`, `rules`, `spent`, `stop`, `closed`, `margin`, `back`. A move
+that only follows the account to another host is always `rules`. A role that was asked to
+stay, waits there and then goes elsewhere has moved for what its place lacked.
 
 The examples follow one architect with three places: `standing-second-provider` in
 `doc.rules.v2`, then `moved-same-provider`, `moved-second-provider`, `all-full`,
 `room-again` and `back` in the document and the event. `pinned`, `asked` and
 `host-changed` start from its first place. In `least-left` only that one has room, with
-less than the margin. In `wait-ended-by-move` a designer's wait ends by a move.
+less than the margin. `pinned-host-changed` follows `pinned`. In `wait-ended-by-move` a
+designer's wait ends by a move.
 
 **Rollout.** A reader that knows neither `then` nor the document stays at the row's own
 account. Before a row gets a `then`, the rules unit must check it, the bridges must read

@@ -29,7 +29,7 @@
     "cause": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]{0,31}$",
-      "description": "Why the role serves at this place. Open list: `start`, `margin`, `stop`, `spent`, `closed`, `back`, `pin`, `asked`, `rules`; a reader takes any other as \"other\". start: the row's own place, in the first document, with number 1. Leaving it is a move like any other. margin: a window of the place before came within `leave_pct` of its stop. stop: it reached the stop. spent: the vendor's limit was reached. closed: the account of the place before was signed out, held itself or by its host, reserved for another or over its limit of workers. back: an earlier place has room again. pin: the operator pinned it, also where the role was there already. A release changes neither this nor `reason` nor `request`, unless the role then moves. asked: the controller asked for it (req.coordinator.move), also where the role was there already. rules: the row no longer has the place before, or the account has another host now. Where several hold, the first of this order counts: pin, asked, rules, spent, stop, closed, margin, back. So a move that ends a wait keeps the cause, reason and request of a pin, an ask or the rules, and else says what the place before lacked. `back` is only from a place that has room."
+      "description": "What made the last move, or the last write in place that took a pin or an ask. Open list: `start`, `margin`, `stop`, `spent`, `closed`, `back`, `pin`, `asked`, `rules`; a reader takes any other as \"other\". start: the row's own place, in the first document, with number 1. Leaving it is a move like any other. margin: a window of the place before came within `leave_pct` of its stop. stop: it reached the stop. spent: the vendor's limit was reached. closed: the account of the place before was signed out, held itself or by its host, reserved for another or over its limit of workers. back: an earlier place has room again. pin: the operator pinned it, also where the role was there already. A release changes neither this nor `reason` nor `request`, unless the role then moves. asked: the controller asked for it (req.coordinator.move), also where the role was there already. rules: the row no longer has the place before, or the account has another host now. A pin or an ask counts only for the write that took it, not while it only stands. A move that only follows the account to another host is always `rules`. Where several made one move, the first of this order counts: pin, asked, rules, spent, stop, closed, margin, back. A move that ends a wait is no exception: without a new pin, ask or change of the rules it says what the place before lacked. `back` is only from a place that has room."
     },
     "reason": {
       "type": "string",
@@ -53,49 +53,8 @@
       "description": "The revision of doc.rules that this was last decided by or copied from."
     },
     "pin": {
-      "type": "object",
-      "description": "The operator's pin (override.coordinator.v3, `pin-seat`). While it stands the role stays at that account and model, also when the account's host changes, and waits where the place has no room. Absent: none. It ends by `release-seat`, or when the row no longer has the place. Taking it where the role is already sets `cause` to `pin`, with `reason` and `request`, under the same `number` and with no event.",
-      "properties": {
-        "account": {
-          "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-          "description": "The pinned place's account."
-        },
-        "model": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
-          "description": "Its model."
-        },
-        "request": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_-]{1,160}$",
-          "description": "The override's envelope id."
-        },
-        "by": {
-          "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
-          "description": "The request's sender."
-        },
-        "at": {
-          "type": "string",
-          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-          "description": "When the coordinator took it."
-        },
-        "reason": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 4096,
-          "description": "The operator's reason, whole."
-        }
-      },
-      "required": [
-        "account",
-        "model",
-        "request",
-        "by",
-        "at",
-        "reason"
-      ]
+      "$ref": "./standing-pin.v1.schema.json",
+      "description": "The operator's pin (override.coordinator.v3, `pin-seat`). While it stands the role stays at that account and model, also when the account's host changes, and waits where the place has no room. Absent: none. It ends by `release-seat`, or when the row no longer has the place. Taking it where the role is already sets `cause` to `pin`, with `reason` and `request`, under the same `number` and with no event."
     },
     "asked": {
       "type": "object",
@@ -126,7 +85,7 @@
     },
     "released": {
       "type": "object",
-      "description": "The last release-seat (override.coordinator.v3), kept until the next pin or release. Where it is asked again under this id, as after a stop between this write and the override's record, the coordinator finds it here and answers done. Absent: none since the last pin.",
+      "description": "The last release-seat (override.coordinator.v3), kept until the next pin or release. Where it is asked again under this id, as after a stop between this write and the override's record, the coordinator finds it here, makes the record's `before` from `pin`, and answers done. Absent: none since the last pin.",
       "properties": {
         "request": {
           "type": "string",
@@ -137,11 +96,16 @@
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$",
           "description": "When the coordinator took it."
+        },
+        "pin": {
+          "$ref": "./standing-pin.v1.schema.json",
+          "description": "The pin that it ended, as it was."
         }
       },
       "required": [
         "request",
-        "at"
+        "at",
+        "pin"
       ]
     },
     "wait": {

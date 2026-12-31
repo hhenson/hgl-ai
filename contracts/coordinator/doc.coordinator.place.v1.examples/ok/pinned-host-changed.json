@@ -1,0 +1,27 @@
+{
+  "seat": "architect",
+  "role": "architect",
+  "number": 3,
+  "place": {
+    "account": "codex-b",
+    "model": "model-b",
+    "host": "host-c"
+  },
+  "cause": "rules",
+  "reason": "codex-b is on host-c now",
+  "since": "20261231T140000Z",
+  "rules": 42,
+  "from": {
+    "account": "codex-b",
+    "model": "model-b",
+    "host": "host-b"
+  },
+  "pin": {
+    "account": "codex-b",
+    "model": "model-b",
+    "request": "ov-20261231-001",
+    "by": "operator",
+    "at": "20261231T093000Z",
+    "reason": "compare the second provider for a day"
+  }
+}
