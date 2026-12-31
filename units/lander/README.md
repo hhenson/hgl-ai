@@ -126,9 +126,10 @@ ask waits. Blocking review threads and an open finding end the ask, as in v2, th
 both can be answered at the same head: ask again then. Where the gate's work was not
 run, `ids` names the build or test run.
 
-A review counts only where the turns that could write make an unbroken chain from `main` to
-the head. A turn that ended where it started, at a commit of `main`, wrote nothing and breaks
-no chain, but its seat and family still count as a writer (#7309).
+A review counts only where the turns that could write make an unbroken chain to the head, from
+`main` or from the `carried` head that the task's first worker turn names. A turn that
+ended where it started, at a commit of `main`, wrote nothing and breaks no chain, but its seat
+and family still count as a writer (#7309).
 
 The reply to an accepted ask names the entry that took it, `request`: its own,
 or the older one for the same head that it joined. An ask that the hub delivers after
