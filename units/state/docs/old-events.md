@@ -120,8 +120,14 @@ read, 0 for none, and the revision of that writer's claim. So two writers never 
 
 **The mark.** `doc.state.event.moved` alone says which parts count. It has a version number, the
 last place moved, and a row for each part in order: name, first and last place, number of
-entries, digest. At 1,000 rows they go into a directory, a document that is named and chosen as
-a part is, and the mark keeps one row for it.
+entries, digest.
+
+**Directories** keep the mark small. When it has 1,000 rows of parts, the next step of the move
+is a rollover, with no part in it: create `doc.state.past-list.<mark>.<writer>` with those rows,
+read it back, and write the mark at the revision read before, with one row for the directory in
+their place. A directory is created once and never written again, as a part is. The old mark
+and the new one name the same parts, so a rollover that breaks off or loses to another writer
+changes nothing for a reader. The next part waits for it.
 
 The mark is beside the events on purpose. Today's code reads each name there but `writer` as a
 number, so the start of an older version fails there. By then it can have claimed the writer,
@@ -154,8 +160,10 @@ Why a takeover loses nothing:
 - What another writer changed in the index meanwhile has a later revision. The purge leaves
   it, and the index is right over the part.
 
-A part that lost stays as it is, up to 500 KB for each takeover in the middle of a move. No
-code lists the parts to find it: such a listing would open every block file that has one.
+A part or a directory that lost stays as it is, one for each takeover in the middle of a step.
+That is up to 500 KB, and for an event with a part of its own up to the largest document of the
+kit, just over 1 MB. No code lists the parts to find it: such a listing would open every block
+file that has one.
 
 A start goes on with a purge that broke off, by step 3 for the index keys at or below the mark.
 At most `index_moves_per_second` keys are purged (200 if not set). One purge took about 1 ms on
@@ -168,9 +176,18 @@ the test hub.
 3. Read the entries from the place wanted. If a listed key is gone, read the mark again and take
    the entry from its part. If no part has it, the read fails.
 
-A part that is missing, or is not of its row's digest and number, fails the read, and a start
-says which. No fold is accepted from a history with a hole. The limit on reading speed that
-hgl-ai#7283 needs holds for parts too.
+A part that is missing, or is not of its row's digest and number, fails each read that needs it,
+and the error names it. So no fold is accepted from a history with a hole in what it read. A
+directory is needed by every read.
+
+**A start with a fitting picture does not check the parts that the picture covers,** but for
+the few that its count reads (below). To read them all, about 3 GB today, would undo what the
+picture saves. So the loss of such a part shows at the next read that needs it: a full read, or
+a `skip`, `unskip` or late link that reaches it. Until then the documents are right, as the
+picture was folded from the whole history. There is then no way out but the part from a backup
+of the hub, as with an index entry today that cannot be read (hgl-ai#4777).
+
+The limit on reading speed that hgl-ai#7283 needs holds for parts too.
 
 **A saved picture after a move.** A move changes neither the places nor their number, so the
 pictures of both folds stay good. To check one, a start counts the places up to its end:
@@ -227,7 +244,13 @@ Each is one change of one unit. 1 and 2 do not depend on the rest of this page.
 **Tests of 4 and 5,** on the memory hub and with no real time: a full read gives the same
 documents before, during and after a move. A move that is broken off at each write and purge
 goes on. `skip`, `unskip` and a late link of a moved event give what they give today. A
-missing part stops the start. A build without slice 4 stops at the mark. And these orders:
+build without slice 4 stops at the mark. A missing or changed part:
+- in what a full read or the entries after a picture need: the start fails, names the part and
+  writes no document from the fold;
+- wholly before the end of a fitting picture, with no index key in its range: the start works and
+  does not read it. The next full read fails and names it.
+
+And these orders:
 - another writer takes over after the part was checked and before the mark is written, and
   moves too. Each of the two wins once. No entry is lost, and the loser purges nothing;
 - the same, and the new writer does an `unskip` of an entry in that part;
@@ -235,7 +258,10 @@ missing part stops the start. A build without slice 4 stops at the mark. And the
   and purged. And a listed key is purged before it is read;
 - a picture that ends inside a part, before the moved range's end, and at a place whose key is
   still there twice, is a `pending` entry or came back by `unskip`;
-- a late link whose copy is older than the last moved place.
+- a late link whose copy is older than the last moved place;
+- a rollover at 1,000 parts: broken off before and after the directory is created, and after
+  the mark is written. The same with a takeover there, where the new writer rolls over too. Each
+  time every part is named once, and the next part follows.
 
 On live JetStream: a listing of the index while its keys are purged. The kit goes on where a
 pull ends early, which was read in its code and not tried.
