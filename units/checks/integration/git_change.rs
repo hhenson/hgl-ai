@@ -44,6 +44,30 @@ fn a_change_to_one_area_passes_against_a_branch_of_the_checkout() {
     assert_output(change(&repo, &["--base", "main"]), 0, &["change: pass"]);
 }
 
+/// Git's own rename is a move, and a second file with the same text is a copy.
+#[test]
+fn a_renamed_file_is_no_copy_and_a_second_one_is() {
+    let repo = repo();
+    let text: String = (0..12)
+        .map(|n| format!("const N{n}: u8 = {n};\n"))
+        .collect();
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("units/tree/src/old.rs", &text);
+    repo.commit();
+    repo.git(&["checkout", "-qB", "change"]);
+    repo.git(&["mv", "units/tree/src/old.rs", "units/tree/src/new.rs"]);
+    assert_output(change(&repo, &["--base", "main"]), 0, &["change: pass"]);
+    repo.write("units/tree/src/second.rs", &text);
+    assert_output(
+        change(&repo, &["--base", "main"]),
+        3,
+        &[
+            "units/tree/src/second.rs:1: new-copy: 12 lines",
+            "units/tree/src/new.rs:1 to 12",
+        ],
+    );
+}
+
 /// Both a native absolute root and the Git-discovered root must report Git names.
 #[test]
 fn checkout_and_contract_paths_with_spaces_keep_git_separators() {

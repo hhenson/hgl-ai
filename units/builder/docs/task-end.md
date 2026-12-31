@@ -1,5 +1,3 @@
-# At task end
-
 ## At task end
 
 Tree names the opening of a task's place in each answer to `make` and `copy`. The builder

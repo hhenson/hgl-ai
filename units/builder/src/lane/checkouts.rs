@@ -311,7 +311,7 @@ impl Lane {
     }
 
     /// Before tree makes a new checkout, beside the listed ones `others`. Only tree knows
-    /// where it goes: to none of these, and to no directory of this service (README). A
+    /// where it goes: to none of these, and to no directory of this service (docs/placement.md). A
     /// command that may write anywhere else may write there.
     pub(super) fn settle_new(&self, mut others: Vec<String>) -> Result<()> {
         // The records name what is below the root as it is configured, which can be

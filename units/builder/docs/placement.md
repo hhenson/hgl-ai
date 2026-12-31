@@ -1,4 +1,4 @@
-# Placement
+# Placement: where a build runs
 
 When placement cannot tell whether a repository change touches a release
 path, it prefers a host that can run both plans. Otherwise it tries the

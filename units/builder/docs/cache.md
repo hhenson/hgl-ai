@@ -1,5 +1,3 @@
-# Compiler cache
-
 ## Compiler cache
 
 Native Linux jobs use a private user and mount namespace for each recipe

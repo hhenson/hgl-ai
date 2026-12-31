@@ -6,7 +6,7 @@ builds no unit and runs in seconds. Its contracts are `contracts/checks/cmd.chec
 a run reads a checkout (`--root DIR`, `--base REV`) or the trees that a request gives,
 and prints findings, each of which names the rule and the file; exit 0 passes, 3 is a
 finding, 1 a run that could not judge. A finding may be advisory (`unprovided`,
-`lock-lag`, `layer-near-cap`): it is reported and does not fail the run, since units land
+`lock-lag`, `layer-near-cap`, some of `new-copy`): it is reported and does not fail the run, since units land
 one at a time and a layer near its cap only calls for a back-test.
 
 `--rule RULE` reports only the findings of that rule, and only they count toward the exit.
@@ -19,7 +19,7 @@ exit 2, and with `--request` the option is refused, as `--root` and `--base` are
 
 | Command | Rules |
 | --- | --- |
-| `change` | `one-area`, `unit-name`, `test-sleeps`, `test-time`, `release-workflow` (removal from the base) |
+| `change` | `one-area`, `unit-name`, `test-sleeps`, `test-time`, `new-copy`, `release-workflow` (removal from the base) |
 | `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-in-use` |
 | `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow`, `script` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` and the repository's list in `ci/v3-literals.tsv` |
@@ -249,6 +249,31 @@ are not active under the package's default features in `Cargo.toml`, and `[[test
 whose `required-features` are not enabled by default — is excluded. Paused Tokio time
 (`tokio::time::Instant::now()`) is allowed. An approved exception is marked
 `// test-time: exception: <why>` on its line or above it, and is not counted.
+
+## New copies
+
+`new-copy` (hgl-ai#7238, hgl-ai#5724): a change adds no run of 10 lines or more that stands
+elsewhere in the tree, or twice in the change. It reads Rust alone: a copy in a script or in
+another language is not told (hgl-ai#7251). Each run says so, also one that passes: a line of
+the text, and `"reads": {"new-copy": ["rust"]}` in the JSON. Blank lines, comments, `use`
+lines, attributes, lone brackets and spacing outside a string literal do not count. The
+finding names both places and the functions there. Not reported are
+
+- old copies, also where a change edits two of them alike and gives them fewer than 10 lines
+  more;
+- moved code: all of the run comes from runs of 10 lines or more that the change takes away,
+  each old line once.
+
+| The copy | Finding |
+| --- | --- |
+| inside one unit or the kit, or between a unit and the kit | fails |
+| the same, where either place is test code | advisory |
+| of another unit's code, or of code outside the units and the kit | advisory |
+
+A copy that has to stay is marked `// new-copy: exception: <why>` on its first line or above
+it, or above the function that it starts in. The mark holds for one source: a copy of another
+one that starts further down has its own. Code that goes from a unit to the kit is such a copy
+until the unit's own change removes it: name that issue as the reason.
 
 ## The native selection
 
