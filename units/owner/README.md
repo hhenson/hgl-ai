@@ -68,7 +68,10 @@ comes to either only once the one before is settled.
   do is done once. The first reply to a request stays, also where the request is given again.
   It stays for as long as the hub keeps it, a day. The hub takes the same id again as a new request a
   day after the first, so one that waited long and was then refused as late can be asked again while
-  that refusal is there. It is done, once, but its asker reads the refusal (hgl-ai#7387): ask under a new id.
+  that refusal is there. It is done, once, but its asker reads the refusal (hgl-ai#7387). So the
+  first time that you ask again after a refusal as late, use a new id. Where the same id was already
+  asked again, look first at what was recorded (`hgl-ai thread show`): another request under a new id
+  can record the words a second time.
 - **What is held in memory follows the hub** (`src/kept.rs`), not this instance's own writes: the
   texts that a search reads, and the cards that are counted. Of two counts the older one is not
   written over the newer: `doc.owner.acts` is written anew also where only the records under it are
