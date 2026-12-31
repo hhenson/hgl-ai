@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::hub::EVENTS;
-use hgl_ai_kit::{About, Draft, EventStep, Hub, HubError, Message, Place, Seat, key_token};
+use hgl_ai_kit::{About, Doc, Draft, EventStep, Hub, HubError, Message, Place, Seat, key_token};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -390,24 +390,27 @@ impl TaskUsage {
     }
 }
 
-/// Record `change` and give what the task's figures are with it. The inner `Err` refuses it.
-async fn record(
-    hub: &dyn Hub,
-    task: &Task,
-    change: &Change,
-) -> Result<Result<Option<Value>, String>> {
+/// The record of `task`, empty where there is none.
+async fn load(hub: &dyn Hub, task: &Task) -> Result<(Option<Doc>, TaskUsage)> {
+    let name = task.doc_name()?;
+    let doc = hub.doc_get(&name).await?;
+    let usage = match &doc {
+        Some(doc) => serde_json::from_value(doc.value.clone()).with_context(|| {
+            format!(
+                "{name} cannot be read; `hgl-ai usage override skip MESSAGE --reason REASON` sets one \
+                     event of the task aside"
+            )
+        })?,
+        None => TaskUsage::default(),
+    };
+    Ok((doc, usage))
+}
+
+/// Record `change` and give whether there are figures to state. The inner `Err` refuses it.
+async fn record(hub: &dyn Hub, task: &Task, change: &Change) -> Result<Result<bool, String>> {
     let name = task.doc_name()?;
     loop {
-        let doc = hub.doc_get(&name).await?;
-        let mut usage: TaskUsage = match &doc {
-            Some(doc) => serde_json::from_value(doc.value.clone()).with_context(|| {
-                format!(
-                    "{name} cannot be read; `hgl-ai usage override skip MESSAGE --reason REASON` sets one \
-                         event of the task aside"
-                )
-            })?,
-            None => TaskUsage::default(),
-        };
+        let (doc, mut usage) = load(hub, task).await?;
         let folded = usage
             .apply(change)
             .and_then(|new| Ok((new, usage.statement(task)?)));
@@ -427,36 +430,51 @@ async fn record(
                 Err(e) => return Err(e.into()),
             }
         }
-        return Ok(Ok(body.filter(|_| usage.counts(change))));
+        return Ok(Ok(body.is_some() && usage.counts(change)));
     }
 }
 
-/// State a task's figures. The id is the body's own, so what is stated again after a stop
-/// between the record and the event, or after a second delivery, is the one event.
-async fn state(hub: &dyn Hub, task: &Task, body: Value) -> Result<()> {
-    ensure!(
-        schema::accepts("evt.usage.cost.v1", &body),
-        "the figures of {}#{} do not fit {COST}.v1",
-        task.repo,
-        task.issue
-    );
-    let id = format!("usage-cost-{:x}", Sha256::digest(body.to_string()));
-    let about = About {
-        repo: Some(task.repo.clone()),
-        issue: Some(task.issue),
-        ..About::default()
-    };
-    hub.publish(Draft::new(COST, body).id(id).about(about))
-        .await?;
-    Ok(())
+/// State a task's figures as recorded now. The id is the body's own, so what is stated again
+/// after a stop between the record and the event, or after a second delivery, is the one
+/// event.
+///
+/// Readers take the last event as the whole, and another instance can record and state more
+/// in the meantime (hgl-ai#7296). So the record is read after the stream's tail, and the
+/// event is stored only right behind that tail: whatever was stated before is in it.
+async fn state(hub: &dyn Hub, task: &Task) -> Result<()> {
+    loop {
+        let tail = hub.events_tail().await?.seq;
+        let (_, usage) = load(hub, task).await?;
+        let Some(body) = usage.statement(task).map_err(anyhow::Error::msg)? else {
+            return Ok(());
+        };
+        ensure!(
+            schema::accepts("evt.usage.cost.v1", &body),
+            "the figures of {}#{} do not fit {COST}.v1",
+            task.repo,
+            task.issue
+        );
+        let id = format!("usage-cost-{:x}", Sha256::digest(body.to_string()));
+        let about = About {
+            repo: Some(task.repo.clone()),
+            issue: Some(task.issue),
+            ..About::default()
+        };
+        let draft = Draft::new(COST, body).id(id).about(about);
+        match hub.publish(draft.expected_events_tail(tail)).await {
+            Ok(_) => return Ok(()),
+            Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 /// Record `change`, then state the task's figures. Also for a change that is recorded
 /// already: a stop can have come before its event. The inner `Err` refuses it.
 pub async fn count(hub: &dyn Hub, task: &Task, change: &Change) -> Result<Result<(), String>> {
     match record(hub, task, change).await? {
-        Ok(Some(body)) => state(hub, task, body).await.map(Ok),
-        Ok(None) => Ok(Ok(())),
+        Ok(true) => state(hub, task).await.map(Ok),
+        Ok(false) => Ok(Ok(())),
         Err(why) => Ok(Err(why)),
     }
 }
@@ -544,7 +562,7 @@ pub async fn count_history(hub: &dyn Hub) -> Result<Option<Missed>> {
     let mut missed = Missed::default();
     let mut stated = BTreeSet::new();
     let mut earlier = Earlier::open(hub, &[RUN, SEAT]).await?;
-    let mut last = BTreeMap::new();
+    let mut counted = BTreeSet::new();
     let mut unreadable = BTreeSet::new();
     while let Some(msg) = earlier.next(hub).await? {
         let (task, change) = match read(&msg) {
@@ -556,7 +574,7 @@ pub async fn count_history(hub: &dyn Hub) -> Result<Option<Missed>> {
             }
         };
         match record(hub, &task, &change).await {
-            Ok(Ok(body)) => {
+            Ok(Ok(states)) => {
                 match change {
                     Change::Run {
                         seat: Seat::Worker { role, .. },
@@ -570,8 +588,8 @@ pub async fn count_history(hub: &dyn Hub) -> Result<Option<Missed>> {
                     }
                     Change::Run { .. } => {}
                 }
-                if let Some(body) = body {
-                    last.insert(task, body);
+                if states {
+                    counted.insert(task);
                 }
             }
             Ok(Err(why)) => tracing::warn!(id = msg.env.id, why, "an earlier event is refused"),
@@ -584,8 +602,8 @@ pub async fn count_history(hub: &dyn Hub) -> Result<Option<Missed>> {
             }
         }
     }
-    for (task, body) in last {
-        match state(hub, &task, body).await {
+    for task in counted {
+        match state(hub, &task).await {
             Err(e) if !e.is::<HubError>() => {
                 tracing::warn!("a task's earlier figures are not stated: {e:#}");
             }

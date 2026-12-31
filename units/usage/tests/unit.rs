@@ -21,6 +21,8 @@ use serde_json::{Value, json};
 mod cli;
 #[path = "unit/costs.rs"]
 mod costs;
+#[path = "unit/pairs.rs"]
+mod pairs;
 #[path = "unit/records.rs"]
 mod records;
 #[path = "unit/seats.rs"]

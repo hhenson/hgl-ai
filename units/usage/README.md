@@ -257,6 +257,29 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
 - The first start counts what the hub still holds; `doc.usage.record-history` marks it
   done.
 
+## Two instances at once
+
+In a roll the next instance starts beside the last one (`hgl-ai#7296`). The hub then has what
+one instance alone would leave:
+
+- Stopped at any write, an instance leaves its event, or its `rewrite`, to the next one. An
+  event that both are given counts once, and a `rewrite` is made and recorded once.
+- Each document is written by its revision, and made anew from what was read where another
+  instance wrote first.
+- `evt.usage.cost` is stored only right behind the stream's tail that its figures were read
+  after. So the last one of a task is always the whole, and an instance that lags states no
+  older figures. Where another event comes between, it reads and tries again. Runs that two
+  instances count at the same time can share one statement.
+- A `rewrite` whose hold a later reading has ended is not made again from an unfinished
+  journal.
+- A quota refusal counts by the account that is known when its turn is read. The hub gives
+  the instances one event at a time, so the readings before it are in.
+- An instance from before `hgl-ai#7296` does not check the tail: beside it, older figures of a
+  task can come last until the task's next run.
+
+`tests/unit/pairs.rs` holds or stops an instance at each write of each kind of event, in
+memory. An exchange of the program on a live hub is not tested yet.
+
 ## Behaviour and limits of account availability
 
 - `evt.bridge.account.v1` readings with `signed_in: false` succeed without
