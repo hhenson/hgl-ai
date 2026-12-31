@@ -30,12 +30,13 @@ pub(crate) struct Build<'a> {
 
 pub(crate) struct Staged {
     dir: tempfile::TempDir,
+    _writer: crate::lock::FileLock,
     rows: Vec<ResourceRow>,
 }
 
 impl Staged {
     pub(crate) fn publish(self, pack: &Path) -> Result<Vec<ResourceRow>> {
-        let source = self.dir.path().join("@resource");
+        let source = self.dir.path().join("pack/@resource");
         if source.try_exists()? {
             fs::rename(source, pack.join("@resource"))?;
         }
@@ -66,8 +67,11 @@ impl Build<'_> {
         }
         let root = lane.cfg.root.join("artifacts");
         fs::create_dir_all(&root)?;
-        let dir = tempfile::tempdir_in(root)?;
-        let rows = prepare(lane, job, dir.path(), cancel, |r| {
+        // Producers use a sibling of the pack. Keep both under the writer lock.
+        let (dir, writer) = crate::pack::stage(&root, &job.meta.id)?;
+        let pack = dir.path().join("pack");
+        fs::create_dir(&pack)?;
+        let rows = prepare(lane, job, &pack, cancel, |r| {
             needs.contains(&(r.name.clone(), r.mode.clone()))
         });
         for row in &rows {
@@ -76,13 +80,17 @@ impl Build<'_> {
                 continue;
             }
             let relative = format!("@resource/{}/{}", row.name, row.mode);
-            let tar = dir.path().join(format!("{relative}.tar"));
+            let tar = pack.join(format!("{relative}.tar"));
             let target = Path::new(&job.ws.git_dependency_dir()).join(relative);
             archive::unpack(&tar, &target)?;
             opts.resources
                 .insert(pair, target.canonicalize()?.display().to_string());
         }
-        self.staged = Some(Staged { dir, rows });
+        self.staged = Some(Staged {
+            dir,
+            _writer: writer,
+            rows,
+        });
         Ok(())
     }
 }
