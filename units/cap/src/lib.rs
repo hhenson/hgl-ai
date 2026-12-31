@@ -1864,8 +1864,11 @@ impl CapChild {
             let now = Instant::now();
             let elapsed = now - self.started;
             let mut signal = |sig, spare| {
-                unproven =
-                    signal_tree(me, scope_cg.as_deref(), sig, spare, self.pgid, members).err();
+                unproven = progress.signal(
+                    sig,
+                    || signal_tree(me, scope_cg.as_deref(), sig, spare, self.pgid, members),
+                    || self.started.elapsed(),
+                );
             };
             if let Some(flags) = signals {
                 for sig in take_signals(flags) {
@@ -1938,10 +1941,9 @@ impl CapChild {
                     .then_some(me);
                 signal(libc::SIGKILL, spare);
                 if self.method == Method::Rlimit
-                    && let Some(line) =
-                        progress.report(me, now.duration_since(since), unproven.as_ref())
+                    && let Some(line) = progress.report(me, self.started.elapsed())
                 {
-                    output.queue(line);
+                    output.queue(line, false);
                 }
             }
             std::thread::sleep(POLL);

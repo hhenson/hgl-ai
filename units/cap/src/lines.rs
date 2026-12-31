@@ -11,60 +11,101 @@ use std::time::Duration;
 /// can follow them during supervision, and may be dropped under backpressure.
 #[derive(Default)]
 pub(super) struct Output {
-    sender: Option<mpsc::SyncSender<String>>,
-    writer: Option<thread::JoinHandle<()>>,
+    pending: Vec<String>,
+    writer: Option<Writer>,
 }
 
-impl Output {
-    fn start(mut write: impl FnMut(&str) -> io::Result<()> + Send + 'static) -> Self {
+struct Writer {
+    sender: mpsc::SyncSender<String>,
+    thread: thread::JoinHandle<()>,
+}
+
+impl Writer {
+    fn start(mut write: impl FnMut(&str) -> io::Result<()> + Send + 'static) -> io::Result<Self> {
         let (sender, lines) = mpsc::sync_channel::<String>(2);
-        let writer = thread::Builder::new().spawn(move || {
+        let thread = thread::Builder::new().spawn(move || {
             for line in lines {
                 let _ = write(&line);
             }
+        })?;
+        Ok(Self { sender, thread })
+    }
+}
+
+impl Output {
+    pub(super) fn queue(&mut self, line: String, warning: bool) {
+        self.queue_with(line, warning, || {
+            Writer::start(|line| writeln!(io::stderr(), "{line}"))
         });
-        // Even thread exhaustion must not stop supervision. The disconnected
-        // sender then discards diagnostics without retrying on every poll.
-        Self {
-            sender: Some(sender),
-            writer: writer.ok(),
-        }
     }
 
-    pub(super) fn queue(&mut self, line: String) {
-        if self.sender.is_none() {
-            *self = Self::start(|line| writeln!(io::stderr(), "{line}"));
+    fn queue_with(
+        &mut self,
+        line: String,
+        warning: bool,
+        start: impl FnOnce() -> io::Result<Writer>,
+    ) {
+        if self.writer.is_none() {
+            self.writer = start().ok();
         }
-        if let Some(sender) = &self.sender {
-            let _ = sender.try_send(line);
+        let Some(writer) = &self.writer else {
+            // Task slots may become available as workers exit. Only the two
+            // soft warnings need to survive until the next diagnostic.
+            if warning {
+                self.pending.push(line);
+            }
+            return;
+        };
+        for pending in self.pending.drain(..) {
+            let _ = writer.sender.try_send(pending);
         }
+        let _ = writer.sender.try_send(line);
     }
 
     /// Only wait for stderr after cleanup, before returning the result.
     pub(super) fn finish(self) {
-        drop(self.sender);
+        self.finish_to(|line| {
+            let _ = writeln!(io::stderr(), "{line}");
+        });
+    }
+
+    fn finish_to(self, write: impl FnMut(String)) {
         if let Some(writer) = self.writer {
-            let _ = writer.join();
+            drop(writer.sender);
+            let _ = writer.thread.join();
         }
+        self.pending.into_iter().for_each(write);
     }
 }
 
 #[derive(Default)]
 pub(super) struct KillProgress {
+    started: Option<Duration>,
     last: Duration,
     error: Option<String>,
 }
 
 impl KillProgress {
-    pub(super) fn report(
+    /// Every signal inspects the tree. A later success can prove membership
+    /// again, but must not erase the last failure from the operator's report.
+    pub(super) fn signal(
         &mut self,
-        pid: u32,
-        elapsed: Duration,
-        error: Option<&io::Error>,
-    ) -> Option<String> {
-        if let Some(error) = error {
+        sig: libc::c_int,
+        dispatch: impl FnOnce() -> io::Result<()>,
+        now: impl FnOnce() -> Duration,
+    ) -> Option<io::Error> {
+        let error = dispatch().err();
+        if sig == libc::SIGKILL {
+            self.started.get_or_insert_with(now);
+        }
+        if let Some(error) = &error {
             self.error = Some(error.to_string());
         }
+        error
+    }
+
+    pub(super) fn report(&mut self, pid: u32, now: Duration) -> Option<String> {
+        let elapsed = now.saturating_sub(self.started?);
         if elapsed.saturating_sub(self.last) < crate::REPORT_GRACE {
             return None;
         }
@@ -96,7 +137,7 @@ impl SoftLimits {
             .into_iter()
             .flatten()
         {
-            output.queue(line.to_string());
+            output.queue(line.to_string(), true);
         }
     }
 
@@ -164,7 +205,7 @@ mod tests {
         let (entered, writing) = mpsc::channel();
         let (release, resume) = mpsc::channel();
         let (sent, lines) = mpsc::channel();
-        let mut output = Output::start(move |line| {
+        let writer = Writer::start(move |line| {
             assert_ne!(std::thread::current().id(), supervisor);
             if line.contains("time") {
                 entered.send(()).unwrap();
@@ -172,7 +213,12 @@ mod tests {
             }
             sent.send(line.to_owned()).unwrap();
             Err(io::Error::from(io::ErrorKind::BrokenPipe))
-        });
+        })
+        .unwrap();
+        let mut output = Output {
+            writer: Some(writer),
+            ..Output::default()
+        };
         let mut soft = SoftLimits {
             time: Some((Duration::ZERO, "0s".into())),
             memory: Some((512, "512B".into())),
@@ -181,7 +227,7 @@ mod tests {
         writing.recv().unwrap();
         soft.observe(Duration::ZERO, Some(512), None, &mut output);
         for _ in 0..10 {
-            output.queue("still waiting".into());
+            output.queue("still waiting".into(), false);
         }
         release.send(()).unwrap();
         output.finish();
@@ -193,21 +239,80 @@ mod tests {
     }
 
     #[test]
-    fn leader_still_alive_after_kill_reports_at_grace_intervals() {
+    fn failed_start_retries_without_losing_warnings() {
+        let mut output = Output::default();
+        output.queue_with(
+            "time".into(),
+            true,
+            || Err(io::ErrorKind::WouldBlock.into()),
+        );
+        let (sent, lines) = mpsc::channel();
+        output.queue_with("memory".into(), true, || {
+            Writer::start(move |line| {
+                sent.send(line.to_owned()).unwrap();
+                Ok(())
+            })
+        });
+        output.finish_to(|_| panic!("writer recovered"));
+        assert_eq!(lines.into_iter().collect::<Vec<_>>(), ["time", "memory"]);
+    }
+
+    #[test]
+    fn cleanup_flushes_warnings_if_writer_never_started() {
+        let mut output = Output::default();
+        for (line, warning) in [("time", true), ("memory", true), ("progress", false)] {
+            output.queue_with(line.into(), warning, || {
+                Err(io::ErrorKind::WouldBlock.into())
+            });
+        }
+        let mut lines = Vec::new();
+        output.finish_to(|line| lines.push(line));
+        assert_eq!(lines, ["time", "memory"]);
+    }
+
+    #[test]
+    fn slow_discovery_does_not_count_towards_kill_grace() {
         let mut progress = KillProgress::default();
         let grace = crate::REPORT_GRACE;
-        let error = io::Error::other("list failed");
-        assert!(progress.report(42, Duration::ZERO, Some(&error)).is_none());
-        assert!(progress.report(42, grace - crate::POLL, None).is_none());
-        let first = progress.report(42, grace, None).unwrap();
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        progress.signal(
+            libc::SIGKILL,
+            || {
+                clock.set(grace);
+                Ok(())
+            },
+            || clock.get(),
+        );
+        assert!(progress.report(42, clock.get() + crate::POLL).is_none());
+        let first = progress.report(42, grace * 2).unwrap();
         assert!(first.contains("PID 42"));
         assert!(first.contains(&format!("{grace:?}")));
-        assert!(first.contains("list failed"));
-        assert!(progress.report(42, grace + crate::POLL, None).is_none());
-        let latest = io::Error::other("new failure");
-        let second = progress.report(42, grace * 2, Some(&latest)).unwrap();
-        assert!(second.contains(&format!("{:?}", grace * 2)));
-        assert!(second.contains("new failure"));
+        assert!(progress.report(42, grace * 2 + crate::POLL).is_none());
+        assert!(
+            progress
+                .report(42, grace * 3)
+                .unwrap()
+                .contains(&format!("{:?}", grace * 2))
+        );
+    }
+
+    #[test]
+    fn successful_kill_scan_keeps_the_forwarded_signal_error() {
+        let mut progress = KillProgress::default();
+        let grace = crate::REPORT_GRACE;
+        progress.signal(
+            libc::SIGKILL,
+            || Err(io::Error::other("old")),
+            || Duration::ZERO,
+        );
+        progress.signal(
+            libc::SIGTERM,
+            || Err(io::Error::other("list failed")),
+            || grace,
+        );
+        let unproven = progress.signal(libc::SIGKILL, || Ok(()), || grace);
+        assert!(unproven.is_none());
+        assert!(progress.report(42, grace).unwrap().contains("list failed"));
     }
 
     #[test]

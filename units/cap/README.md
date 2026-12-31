@@ -322,7 +322,7 @@ A process list that fails is an error, never an empty list, and sends no signal 
 own. While a session drains it is read again for up to 2 s. If the last list fails, so
 that it cannot show the processes gone, the wait for the command is an error. So it is
 when a process of the session is still there 2 s after KILL.
-On Linux, while the leader remains alive, cap continues sending KILL and
+On Linux with rlimit, while the leader remains alive, cap keeps sending KILL and
 holds its share. Every KILL grace period (2 s) it reports the PID, time
 since KILL and last inspection error on stderr. A full warning queue
 can skip these progress reports.

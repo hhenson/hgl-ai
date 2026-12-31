@@ -51,7 +51,7 @@ pub struct Waits {
     /// Between two tries to take a queued build after the hub did not answer.
     #[serde(with = "text")]
     pub owner_retry: Duration,
-    /// Slot to result, including preparation and packing. Zero selects the historical limit.
+    /// Slot to result, excluding idle resource waits. Zero selects the historical limit.
     #[serde(with = "text")]
     pub build_limit: Duration,
     /// The limit of one fetch of main. It holds locks that other builds wait for.
