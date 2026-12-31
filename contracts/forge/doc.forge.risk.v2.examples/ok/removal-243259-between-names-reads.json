@@ -256,6 +256,11 @@
         "number": 41,
         "label": "risk-high",
         "from": 243259
+      },
+      {
+        "full_repo": "acme/demo",
+        "number": 41,
+        "label": "bug"
       }
     ],
     "whole": true,
