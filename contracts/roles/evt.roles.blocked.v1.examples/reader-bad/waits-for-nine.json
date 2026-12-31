@@ -1,0 +1,79 @@
+{
+  "env": {
+    "id": "evt-0027-7c1e",
+    "kind": "evt.roles.blocked",
+    "v": 1,
+    "time": "20261231T083400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "seat_parts": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "implementor"
+  },
+  "body": {
+    "text": "[claude] Blocked: demo#12 waits for nine issues.\n",
+    "waits_for": [
+      {
+        "issue": {
+          "repo": "demo",
+          "issue": 41
+        }
+      },
+      {
+        "issue": {
+          "repo": "demo",
+          "issue": 42
+        }
+      },
+      {
+        "issue": {
+          "repo": "demo",
+          "issue": 43
+        }
+      },
+      {
+        "issue": {
+          "repo": "demo",
+          "issue": 44
+        }
+      },
+      {
+        "issue": {
+          "repo": "demo",
+          "issue": 45
+        }
+      },
+      {
+        "issue": {
+          "repo": "demo",
+          "issue": 46
+        }
+      },
+      {
+        "issue": {
+          "repo": "demo",
+          "issue": 47
+        }
+      },
+      {
+        "issue": {
+          "repo": "demo",
+          "issue": 48
+        }
+      },
+      {
+        "issue": {
+          "repo": "demo",
+          "issue": 49
+        }
+      }
+    ]
+  }
+}

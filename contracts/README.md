@@ -678,6 +678,21 @@ designer's wait ends by a move.
 account. Before a row gets a `then`, the rules unit must check it, the bridges must read
 the document, and the coordinator must write it (hgl-ai#7216).
 
+## What a blocked task waits for
+
+`evt.roles.blocked.v1` may name it in `waits_for`, and the coordinator keeps it in
+`doc.coordinator.waiting.v1`, with `since` and who said it (hgl-ai#7239). Each entry is an
+object with one key, its kind: `{"issue": {"repo", "issue"}}`, `{"thread": id}` or
+`{"operator": text}`.
+
+- The kinds are an open list, held by the key, since the value of each kind has its own
+  form. No `oneOf` names them: that would close the list. A later kind is a new optional
+  property. `open-list` of `checks contracts` reads strings only, so this list is the
+  author's and the reviewer's.
+- A reader keeps an entry of a kind that it does not know, shows it as "other" and never
+  counts it as over. Such a task does not wake by itself. An assign still starts it.
+- An event without `waits_for` means what it meant before the field came.
+
 ## Rights follow the names
 
 A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.

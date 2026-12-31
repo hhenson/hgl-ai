@@ -55,6 +55,47 @@
         "at"
       ],
       "description": "Added (hgl-ai#4242): the role's own word, not the model's, that the check of the commit refused what the turn left. That turn ends with `forge_has` false and outcome `blocked`, not as a crash, unless its run failed, was ended or spent its allowance: then it ends as that. The same tree is refused again, so only a change of the files helps. The files stay in the checkout and the next writer's prompt has the refusal. Sent once for each turn whose files were refused; a round end that runs again alone and is refused for the same reason sends none. `text` says the same in words, with how to write such an example. Without this field something else blocks the task: in the model's words, or in the role's where the tries of an owed commit are over."
+    },
+    "waits_for": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "issue": {
+            "type": "object",
+            "properties": {
+              "repo": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+                "description": "The repository's name."
+              },
+              "issue": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The number of the issue or pull request."
+              }
+            },
+            "required": [
+              "repo",
+              "issue"
+            ],
+            "description": "An issue or a pull request, also of another repository. Over when its change has landed or it is closed."
+          },
+          "thread": {
+            "type": "string",
+            "pattern": "^[qc]-[0-9a-f]{8}$",
+            "description": "The id of a thread with the owner. Over when it is answered, withdrawn or closed."
+          },
+          "operator": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 400,
+            "description": "What the operator has to do, in plain words for a person. No reader takes it apart. Over only when a person says so, as with an assign."
+          }
+        },
+        "description": "One thing that the task waits for: an object with exactly one key, which is its kind (reader check). Known kinds: `issue`, `thread` and `operator`. The list of kinds is open: a reader keeps an entry with any other key, shows it as \"other\" and never counts it as over."
+      },
+      "description": "Added (hgl-ai#7239): what the task waits for, 1 to 8 entries (reader check). The wait ends when every one is over. A list that fails a reader check is read as if the field were absent, and `text` still holds. Without this field the event means what it meant before: something blocks the task, and only `text` says what. Not together with `commit_refused` (reader check: that one counts, and this is passed over)."
     }
   },
   "required": [
