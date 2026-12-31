@@ -1,4 +1,4 @@
-//! The text of a review's receipt on its pull request (#3767).
+//! Review receipts, contract reads and withheld sign-offs on a pull request.
 use super::*;
 use hgl_ai_kit::Clock;
 use tokio::task::JoinHandle;
@@ -383,6 +383,75 @@ async fn designer_reads_are_masked_and_posted_once_with_the_head_and_place() {
         );
     }
     assert_eq!(rig.comments().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_withheld_sign_off_survives_a_lost_answer_and_replay_in_full() {
+    let mut rig = Rig::new().await;
+    let said = format!(
+        "First edit.\n{}\ntoken=abc123\n````\ncloses #7\n{}\nLast edit.",
+        "é".repeat(59_982),
+        "字".repeat(60_000)
+    );
+    let mut m = designer_read(receipts::BLOCKED, "objection", 17, &said);
+    m.env.role = Some("architect".into());
+    let about = m.env.about.as_mut().unwrap();
+    about.issue = None;
+    about.step = None;
+    rig.forge(|f| f.write_answers = vec![None]);
+    assert_eq!(rig.hear(&m).await, Handled::Done);
+    assert!(rig.trouble().contains("demo#40 has a comment waiting"));
+    rig.restart().await;
+    assert_eq!(rig.hear(&m).await, Handled::Done);
+    assert_eq!(rig.trouble(), QUIET);
+    let comments = rig.comments();
+    assert_eq!(comments.len(), 3);
+    let mut full = String::new();
+    for (index, text) in comments.iter().enumerate() {
+        let number = index + 1;
+        assert!(text.starts_with(&format!(
+            "Architect sign-off: **withheld** for head {HEAD} at EVT 17, part {number} of 3.\n\n"
+        )));
+        let (_, block) = text.split_once("text\n").unwrap();
+        let outside = receipts::outside_block(text);
+        assert!(outside.contains("<!-- forge-receipt-"));
+        assert!(!outside.contains("#7"));
+        full.push_str(
+            block
+                .strip_suffix(outside)
+                .unwrap()
+                .strip_suffix('\n')
+                .unwrap(),
+        );
+        let edited = format!("{text}\n\ncloses #8");
+        assert!(receipts::outside_block(&edited).ends_with("closes #8"));
+    }
+    assert_eq!(full, said.replace("token=abc123", "[redacted]"));
+    assert_eq!(rig.forge(|f| f.written.len()), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_bridges_own_objection_naming_a_pr_and_head_is_posted() {
+    let rig = Rig::new().await;
+    let mut valid = designer_read(receipts::BLOCKED, "objection", 5, "Change this.");
+    valid.env.role = Some("architect".into());
+    let mut refused = valid.clone();
+    refused.body["commit_refused"] = json!({"turn":"turn","at":[]});
+    let mut passed = valid.clone();
+    passed.env.kind = receipts::DONE.into();
+    passed.env.v = 2;
+    let mut foreign = valid.clone();
+    foreign.env.sender = "coordinator".into();
+    let mut no_pr = valid.clone();
+    no_pr.env.about.as_mut().unwrap().pr = None;
+    let mut no_head = valid.clone();
+    no_head.env.about.as_mut().unwrap().head = None;
+    for m in [refused, passed, foreign, no_pr, no_head] {
+        assert_eq!(rig.hear(&m).await, Handled::Done);
+    }
+    assert!(rig.comments().is_empty());
+    assert_eq!(rig.hear(&valid).await, Handled::Done);
+    assert_eq!(rig.comments().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
