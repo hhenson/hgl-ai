@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "standing-place.v1 (hgl-ai#7215): one place of a standing role as the coordinator took it from the role's row in doc.rules `seat`: the row's own account, model and effort, or an entry of its `then`. A part, not a message: an example is the value. It is a copy, so it stays readable when the row changes. Used by doc.coordinator.place and evt.coordinator.place.",
+  "type": "object",
+  "properties": {
+    "account": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "The account, a row of doc.rules `accounts`."
+    },
+    "model": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+      "description": "The model."
+    },
+    "effort": {
+      "type": "string",
+      "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+      "maxLength": 128,
+      "description": "The effort. Absent: the runtime's default."
+    },
+    "host": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "The account's host, whose bridge starts the role's turns."
+    }
+  },
+  "required": [
+    "account",
+    "model",
+    "host"
+  ]
+}

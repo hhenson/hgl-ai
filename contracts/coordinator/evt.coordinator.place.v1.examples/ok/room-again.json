@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "place-architect-3-room-20261231T120000Z",
+    "kind": "evt.coordinator.place",
+    "v": 1,
+    "time": "20261231T130000Z",
+    "sender": "coordinator"
+  },
+  "body": {
+    "seat": "architect",
+    "role": "architect",
+    "state": "room",
+    "number": 3,
+    "at_place": {
+      "account": "codex-b",
+      "model": "model-b",
+      "host": "host-b"
+    },
+    "reason": "codex-b: a new reading has room",
+    "since": "20261231T120000Z"
+  }
+}

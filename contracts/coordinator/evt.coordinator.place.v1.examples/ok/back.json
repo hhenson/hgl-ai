@@ -1,0 +1,28 @@
+{
+  "env": {
+    "id": "place-architect-4",
+    "kind": "evt.coordinator.place",
+    "v": 1,
+    "time": "20270101T000500Z",
+    "sender": "coordinator"
+  },
+  "body": {
+    "seat": "architect",
+    "role": "architect",
+    "state": "moved",
+    "number": 4,
+    "from": {
+      "account": "codex-b",
+      "model": "model-b",
+      "host": "host-b"
+    },
+    "to": {
+      "account": "claude-a",
+      "model": "model-a",
+      "effort": "high",
+      "host": "host-a"
+    },
+    "cause": "back",
+    "reason": "claude-a: all week is 0% used, stop 80%"
+  }
+}

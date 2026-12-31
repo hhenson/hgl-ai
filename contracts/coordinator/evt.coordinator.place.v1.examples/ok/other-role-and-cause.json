@@ -1,0 +1,29 @@
+{
+  "env": {
+    "id": "place-librarian-2",
+    "kind": "evt.coordinator.place",
+    "v": 1,
+    "time": "20261231T090000Z",
+    "sender": "coordinator"
+  },
+  "body": {
+    "seat": "librarian",
+    "role": "librarian",
+    "state": "moved",
+    "number": 2,
+    "from": {
+      "account": "claude-a",
+      "model": "model-a",
+      "effort": "high",
+      "host": "host-a"
+    },
+    "to": {
+      "account": "claude-b",
+      "model": "model-a",
+      "effort": "high",
+      "host": "host-a"
+    },
+    "cause": "host-away",
+    "reason": "the host of claude-a is away"
+  }
+}

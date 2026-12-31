@@ -1,0 +1,20 @@
+{
+  "seat": "architect",
+  "role": "architect",
+  "number": 4,
+  "place": {
+    "account": "claude-a",
+    "model": "model-a",
+    "effort": "high",
+    "host": "host-a"
+  },
+  "cause": "back",
+  "reason": "claude-a: all week is 0% used, stop 80%",
+  "since": "20270101T000500Z",
+  "rules": 41,
+  "from": {
+    "account": "codex-b",
+    "model": "model-b",
+    "host": "host-b"
+  }
+}

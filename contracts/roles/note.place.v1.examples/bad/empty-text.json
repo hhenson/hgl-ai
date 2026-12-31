@@ -1,0 +1,15 @@
+{
+  "env": {
+    "id": "note-place-architect-2",
+    "kind": "note.place",
+    "v": 1,
+    "time": "20261231T090000Z",
+    "sender": "coordinator",
+    "to": "controller"
+  },
+  "body": {
+    "text": "",
+    "event": "place-architect-2",
+    "seat": "architect"
+  }
+}

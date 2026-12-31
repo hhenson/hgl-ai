@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "place-architect-3-waits-20261231T120000Z",
+    "kind": "evt.coordinator.place",
+    "v": 1,
+    "time": "20261231T120000Z",
+    "sender": "coordinator"
+  },
+  "body": {
+    "seat": "architect",
+    "role": "architect",
+    "state": "waits",
+    "number": 3,
+    "at_place": {
+      "account": "codex-b",
+      "model": "model-b",
+      "host": "host-b"
+    },
+    "reason": "claude-a is at its stop, claude-b and codex-b are spent",
+    "since": "20261231T120000Z"
+  }
+}

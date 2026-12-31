@@ -1,0 +1,21 @@
+{
+  "seat": "librarian",
+  "role": "librarian",
+  "number": 2,
+  "place": {
+    "account": "claude-a",
+    "model": "model-a",
+    "effort": "high",
+    "host": "host-a"
+  },
+  "cause": "host-away",
+  "reason": "the host of claude-b is away",
+  "since": "20261231T060000Z",
+  "rules": 41,
+  "from": {
+    "account": "claude-b",
+    "model": "model-a",
+    "effort": "high",
+    "host": "host-a"
+  }
+}

@@ -569,6 +569,72 @@ own checks. For rollback, remove those
 land steps through the rules first, then disable v5 writes. Retain v5
 readers while saved attempts or reachable marks can still name v5.
 
+## The places of a standing role
+
+A standing role has an ordered list of places, each an account with a model and an
+effort: its row in `doc.rules` `seat`, whose own account is the first, and then the row's
+`then`. One mechanism serves every role with a v3 row and every provider. The deputy has
+no row: its menu in `deputy` has its accounts in order already.
+
+| Contract | What it says |
+| --- | --- |
+| `doc.rules.v2` | `seat[].then`, the list, and `standing`, the two margins |
+| `doc.coordinator.place.v1` | Where the role serves now, why and since when, its pin and its wait |
+| `evt.coordinator.place.v1` | The role moved, waits, or serves again |
+| `note.place.v1` | The same to the controller, for every role but its own |
+| `req.coordinator.move.v1` | The controller asks for a move |
+| `override.coordinator.v3` | The operator's `pin-seat` and `release-seat`, recorded with a reason |
+
+**Who decides.** The coordinator, by rule and with no model, as for workers. It does not
+need the controller's account, so it moves the controller too. A move never writes
+`doc.rules`.
+
+**Room.** A place has room by what `doc.coordinator.accounts` is decided by: the login is
+signed in, no hold or reservation bars it, a limit of workers has space, and no window is
+at its stop or spent. The role's own place in a limit does not count against it. A reading
+that is missing or too old (`unread`) is no room to go to, and no reason to leave. A hold
+on the seat itself moves nothing: the role waits as today.
+
+**When it leaves.** What is left of a window is a share of its stop (`standing`). With
+`leave_pct` or less left the role leaves, if another place has more than that. If none
+has, it serves on up to the stop. It leaves at once where the place has no room. It goes
+to the first place in the list with more than `leave_pct` left in every window.
+
+**When it goes back.** Once an earlier place has room and at least `return_pct` left in
+every window, the first such. Between the margins nothing moves, so it does not swing. A
+place that the controller asked for is kept until the role leaves it by rule.
+
+**Between turns.** The document names the place of the next turn. A turn that runs ends
+where it started, and no bridge starts another before that end is on record. A note is
+addressed to the role's name, so one that waits is taken at the new place, once.
+
+**What moves with it.** The handover of `design/v3/2-architecture.md`, one topic at a
+time, each when its next note comes. For the same model on another account the session is
+kept, where the runtime is proven to carry it. For another model or runtime the topic
+starts from its bundle, at the level that the adaptor accepts. Another effort alone is no
+handover.
+
+**A pin** holds the role at one place of its list, with room or without. Rules and the
+controller's asks do not move it. It ends by `release-seat`, or when the row loses the
+place, and then the rule chooses again.
+
+**No place has room.** The role waits and says so once, with the place that has room first
+and its time where one is known. It goes to the first place that gets room.
+
+**The row changes.** If it still has the place that serves, nothing moves by that alone.
+If not, the role goes to the first place with room (`rules`).
+
+**Order.** The coordinator writes the document, then publishes the event, then sends the
+note. All are made from the document, so a restart repeats them under the same ids.
+
+The examples follow one architect with three places: `standing-second-provider` in
+`doc.rules.v2`, then `moved-same-provider`, `moved-second-provider`, `all-full` and `back`
+in the document and the event. `pinned` and `asked` start from its first place.
+
+**Rollout.** A reader that knows neither `then` nor the document stays at the row's own
+account. Before a row gets a `then`, the rules unit must check it, the bridges must read
+the document, and the coordinator must write it (hgl-ai#7216).
+
 ## Rights follow the names
 
 A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.

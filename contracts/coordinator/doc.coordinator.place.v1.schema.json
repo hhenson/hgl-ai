@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.coordinator.place.<seat>, the seat's name in the form of key-token.v1: where a standing role serves now, why and since when (hgl-ai#7215). Not from v2. Level: the task's. It belongs to the role, whatever model serves, and holds nothing of a session. It is there for a control seat that has a v3 row in doc.rules `seat`, and for no worker. Only the coordinator writes it, by revision, and it never writes the rule. The bridges read the place of the role's next turn here: a turn that runs ends where it started. With no document the role serves at the row's own account, model and effort. It holds all that evt.coordinator.place and note.place say of the last move and of the wait, and is written before them, so after a restart the coordinator publishes them again under the same ids.",
+  "type": "object",
+  "properties": {
+    "seat": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "The control seat's name in doc.rules `seat`."
+    },
+    "role": {
+      "type": "string",
+      "pattern": "^[a-z][a-z-]{0,31}$",
+      "description": "The row's role. Open list: `controller`, `architect`, `designer`, `triage`, `screen`; a reader takes any other as \"other\"."
+    },
+    "number": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Rises by one with each move, and never falls. A bridge starts no turn of the role under a lower number than it has seen."
+    },
+    "place": {
+      "$ref": "./standing-place.v1.schema.json",
+      "description": "The place of the role's next turn."
+    },
+    "from": {
+      "$ref": "./standing-place.v1.schema.json",
+      "description": "The place before, as it was. Absent at the first."
+    },
+    "cause": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "description": "Why the role serves at this place. Open list: `start`, `margin`, `stop`, `spent`, `closed`, `back`, `pin`, `asked`, `rules`; a reader takes any other as \"other\". start: the first place that was recorded. margin: a window of the place before came within `leave_pct` of its stop. stop: it reached the stop. spent: the vendor's limit was reached. closed: the account of the place before was signed out, held, reserved for another or over its limit of workers. back: an earlier place has room again. pin: the operator pinned it. asked: the controller asked for it (req.coordinator.move). rules: the row changed and no longer has the place before."
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "One line for a person, such as the window with its figures. For `pin` and `asked`: the asker's reason, cut to fit. No reader takes it apart."
+    },
+    "request": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "For `pin` and `asked`: the envelope id of the request."
+    },
+    "since": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the coordinator wrote this place."
+    },
+    "rules": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The revision of doc.rules that it was decided by."
+    },
+    "pin": {
+      "type": "object",
+      "description": "The operator's pin (override.coordinator.v3, `pin-seat`). While it stands the role moves for nothing, and waits where the place has no room. Absent: none. It ends by `release-seat`, or when the row no longer has the place.",
+      "properties": {
+        "account": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "The pinned place's account."
+        },
+        "model": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+          "description": "Its model."
+        },
+        "request": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "The override's envelope id."
+        },
+        "by": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+          "description": "The request's sender."
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "When the coordinator took it."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "The operator's reason, whole."
+        }
+      },
+      "required": [
+        "account",
+        "model",
+        "request",
+        "by",
+        "at",
+        "reason"
+      ]
+    },
+    "waits": {
+      "type": "object",
+      "description": "No place of the role has room, or the pinned one has none: no turn of it starts. Absent: it serves.",
+      "properties": {
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "When the wait began. It stays while the wait lasts, also when `first` changes."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "One line for a person: what each place lacks."
+        },
+        "first": {
+          "type": "object",
+          "description": "The place that has room first, by the times that are known. Of two with one time, the earlier in the list.",
+          "properties": {
+            "account": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "Its account."
+            },
+            "model": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+              "description": "Its model."
+            },
+            "until": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+              "description": "When it has room: as `until` of doc.coordinator.accounts. Absent: nothing states a time for any place, so a new reading or a person ends the wait. Then the place is the first of the list, or the pinned one."
+            }
+          },
+          "required": [
+            "account",
+            "model"
+          ]
+        }
+      },
+      "required": [
+        "since",
+        "reason",
+        "first"
+      ]
+    }
+  },
+  "required": [
+    "seat",
+    "role",
+    "number",
+    "place",
+    "cause",
+    "reason",
+    "since",
+    "rules"
+  ]
+}
