@@ -675,7 +675,22 @@ impl Conn {
     ) -> Result<Option<PullConsumer>> {
         match stream.update_consumer(config).await {
             Ok(c) if c.cached_info().created == created => Ok(Some(c)),
-            Ok(_) => Err(HubError::Invalid(format!("{what}: replaced during update"))),
+            Ok(c) => {
+                // After a restart JetStream 2.15.3 can reply with the recovery
+                // time and the old settings. INFO has the original creation
+                // time and the applied settings. Bind with that snapshot too.
+                let name = c.cached_info().name.clone();
+                drop(c);
+                let Some(info) = Box::pin(self.consumer_info(NOTES, &name)).await? else {
+                    return Ok(None);
+                };
+                if info.created != created {
+                    return Err(HubError::Invalid(format!("{what}: replaced during update")));
+                }
+                let current = pull::Config::try_from_consumer_config(info.config.clone())
+                    .map_err(|e| self.failed(what, e))?;
+                Ok(Some(PullConsumer::new(current, info, self.js.clone())))
+            }
             Err(e) if e.kind() == ConsumerUpdateErrorKind::DoesNotExist => Ok(None),
             Err(e) => Err(self.failed(what, e)),
         }
@@ -3592,6 +3607,43 @@ mod tests {
         mine.ack().await.unwrap();
     }
 
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn restored_note_readers_can_be_retired_and_bound_in_place() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let id = "bridge.host-a";
+        let mut server = LaidOut::start(&layout, &[id]).await;
+        let seat = Seat::from_key("worker.impl.x.1").unwrap();
+        let long = Duration::from_secs(14 * 86_400);
+        let short = Duration::from_secs(3600);
+        let hub = server.connect(id, Arc::new(crate::UtcClock)).await.unwrap();
+        let stream = server.admin().get_stream(NOTES).await.unwrap();
+        let info = async |key| stream.consumer_info(&consumer_name(id, key)).await.unwrap();
+        for key in ["retire", "bind"] {
+            drop(hub.expiring_note_inbox(key, &seat, long).await.unwrap());
+        }
+        let retired = info("retire").await.created;
+        let bound = info("bind").await.created;
+        drop(hub);
+        server.while_stopped(|_| {}).await;
+
+        let hub = server.connect(id, Arc::new(crate::UtcClock)).await.unwrap();
+        assert!(hub.retire_note_reader("retire", short, true).await.unwrap());
+        let after = info("retire").await;
+        assert_eq!(after.created, retired);
+        assert_eq!(after.config.inactive_threshold, short);
+
+        let mut wanted = hub.durable("bind", seat.note_filters().unwrap());
+        wanted.max_ack_pending = UNCAPPED;
+        let reader = hub.conn.open(NOTES, wanted).await.unwrap();
+        let after = info("bind").await;
+        assert_eq!(after.created, bound);
+        assert_eq!(after.config.inactive_threshold, Duration::ZERO);
+        assert_eq!(reader.cached_info().created, after.created);
+        assert_eq!(reader.cached_info().config, after.config);
+    }
+
     /// With the rights that the tree's own layout gives a bridge.
     #[cfg(feature = "integration")]
     #[tokio::test]
@@ -3650,7 +3702,9 @@ mod tests {
         drop(hub.expiring_note_inbox("seat", &next, long).await.unwrap());
         let (replacement, _) = limit(&hub).await;
         let refused = hub.conn.retire(stale, short).await;
-        assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
+        assert!(
+            matches!(refused, Err(HubError::Invalid(e)) if e.contains("replaced during update"))
+        );
         assert_eq!(limit(&hub).await, (replacement, short));
         assert_eq!(hub.note_readers().await.unwrap(), own);
     }
@@ -3679,7 +3733,7 @@ mod tests {
         // Losing a capped consumer after INFO asks the opener to retry.
         assert!(
             hub.conn
-                .bind_inbox(&stream, capped, &config)
+                .bind_inbox(&stream, capped.clone(), &config)
                 .await
                 .unwrap()
                 .is_none()
@@ -3708,6 +3762,16 @@ mod tests {
         let after = admin.consumer_info(name).await.unwrap();
         assert_eq!(after.config.filter_subjects, other);
         assert_eq!(after.config.max_ack_pending, 1);
+
+        // A stale capped snapshot does require a write. Even an identical
+        // configuration after the update cannot prove it is the same reader.
+        let result = hub.conn.bind_inbox(&stream, capped, &config).await;
+        assert!(
+            matches!(result, Err(HubError::Invalid(e)) if e.contains("replaced during update"))
+        );
+        let updated = admin.consumer_info(name).await.unwrap();
+        assert_eq!(updated.created, after.created);
+        assert_eq!(updated.config.max_ack_pending, UNCAPPED);
     }
 
     #[cfg(feature = "integration")]
