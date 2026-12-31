@@ -296,7 +296,14 @@ impl State {
     }
 
     // A mixed durable has a separate JetStream consumer on each stream.
-    fn open_readers(&mut self, name: &str, filters: &[String], now: Time, update: bool) {
+    fn open_readers(
+        &mut self,
+        name: &str,
+        filters: &[String],
+        now: Time,
+        update: bool,
+        since: Option<Time>,
+    ) {
         let c = self.consumers.entry(name.to_owned()).or_default();
         for stream in [EVENTS, NOTES] {
             if !update && c.readers.contains_key(stream) {
@@ -322,7 +329,10 @@ impl State {
                 let initial_floor = self
                     .messages
                     .iter()
-                    .find(|m| m.place.stream == stream)
+                    .find(|m| {
+                        m.place.stream == stream
+                            && (stream != EVENTS || since.is_none_or(|t| m.accepted_at >= t))
+                    })
                     .map_or_else(
                         || self.places.get(stream).copied().unwrap_or_default(),
                         |m| m.place.seq - 1,
@@ -954,6 +964,7 @@ impl MemoryHub {
         consumer: String,
         filters: Vec<String>,
         inbox: Option<String>,
+        since: Option<Time>,
     ) -> Deliveries {
         let rx = self.changed.subscribe();
         if inbox.is_none()
@@ -962,7 +973,7 @@ impl MemoryHub {
                 .any(|f| matches!(stream_of(f), Some(EVENTS | NOTES)))
         {
             self.lock()
-                .open_readers(&consumer, &filters, self.clock.now(), true);
+                .open_readers(&consumer, &filters, self.clock.now(), true, since);
         }
         let open = Open::new(self, &consumer, &filters);
         futures::stream::try_unfold((self.clone(), rx, open), move |(hub, mut rx, open)| {
@@ -980,7 +991,7 @@ impl MemoryHub {
                                 .any(|s| s != REQUESTS && !c.readers.contains_key(s))
                         });
                         if lost {
-                            state.open_readers(&consumer, &filters, hub.clock.now(), false);
+                            state.open_readers(&consumer, &filters, hub.clock.now(), false, since);
                         }
                         let c = state.consumers.entry(consumer.clone()).or_default();
                         if let Some(durable) = &inbox {
@@ -1620,13 +1631,15 @@ impl MemoryClient {
             check_inbox_filters(durable, &c.note_filters, &filters)?;
         }
         let opened_pending = c.pending_notes.len();
-        state.open_readers(&name, &filters, self.hub.clock.now(), true);
+        state.open_readers(&name, &filters, self.hub.clock.now(), true, None);
         let opened_through = state.consumers[&name].readers[NOTES].through;
         drop(state);
         Ok(NoteInbox {
             opened_pending,
             opened_through,
-            deliveries: self.hub.deliveries(name, filters, Some(durable.to_owned())),
+            deliveries: self
+                .hub
+                .deliveries(name, filters, Some(durable.to_owned()), None),
         })
     }
 }
@@ -1686,7 +1699,7 @@ impl MemoryClient {
         if shared {
             filters.push(filter);
         }
-        let requests = self.hub.deliveries(consumer, filters, None);
+        let requests = self.hub.deliveries(consumer, filters, None, None);
         if !play {
             return Ok(requests);
         }
@@ -1836,6 +1849,15 @@ impl Hub for MemoryClient {
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
+        self.consume_with_start(durable, filters, None).await
+    }
+
+    async fn consume_with_start(
+        &self,
+        durable: &str,
+        filters: &[String],
+        start: Option<&crate::StartBack>,
+    ) -> Result<Deliveries> {
         for f in filters {
             if !matches!(stream_of(f), Some(EVENTS | NOTES)) || !is_filter(f) {
                 return Err(HubError::Invalid(format!(
@@ -1845,7 +1867,13 @@ impl Hub for MemoryClient {
             self.check_read(f)?;
         }
         let name = format!("{}\0{durable}", self.identity);
-        Ok(self.hub.deliveries(name, filters.to_vec(), None))
+        let since = match start {
+            Some(s) if filters.iter().any(|f| stream_of(f) == Some(EVENTS)) => {
+                s.cutoff(self, durable).await
+            }
+            _ => None,
+        };
+        Ok(self.hub.deliveries(name, filters.to_vec(), None, since))
     }
 
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<NoteInbox> {
@@ -2134,6 +2162,84 @@ mod tests {
     #[tokio::test]
     async fn the_hub_suite() {
         hub_suite::run(&hub_suite::Memory::default()).await;
+    }
+
+    #[tokio::test]
+    async fn only_a_known_reader_on_this_platform_bounds_a_new_name() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.unit("worker", "pool", true);
+        let sender = hub.connect("source");
+        let filters = ["evt.source.a".into(), "evt.source.b".into()];
+        let publish = async |kind: &str| {
+            sender
+                .publish(Draft::new(kind, json!({})))
+                .await
+                .unwrap()
+                .place
+        };
+        let old = publish("evt.source.a").await;
+        clock.advance(chrono::Duration::hours(1));
+        let boundary = publish("evt.source.b").await;
+        clock.advance(chrono::Duration::hours(2));
+        let recent = publish("evt.source.a").await;
+        let peers = [
+            ("a", "linux-arm64"),
+            ("b", "linux-x86_64"),
+            ("c", "linux-x86_64"),
+        ];
+        let start = crate::StartBack::new("linux-x86_64", peers);
+        let first = hub.connect("pool.a");
+        let other = hub.connect("pool.b");
+        let joining = hub.connect("pool.c");
+        let mut a = first
+            .consume_with_start(
+                "worker",
+                &filters,
+                Some(&crate::StartBack::new("linux-arm64", peers)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(a.next().await.unwrap().unwrap().place(), &old);
+        // A is running on another architecture. C is configured but absent.
+        let mut b = other
+            .consume_with_start("worker", &filters, Some(&start))
+            .await
+            .unwrap();
+        let delivery = b.next().await.unwrap().unwrap();
+        assert_eq!(delivery.place(), &old);
+        delivery.nak(Duration::ZERO).await.unwrap();
+        drop(b);
+        let mut c = joining
+            .consume_with_start("worker", &filters, Some(&start))
+            .await
+            .unwrap();
+        let delivery = c.next().await.unwrap().unwrap();
+        assert_eq!(delivery.place(), &boundary);
+        delivery.ack().await.unwrap();
+        drop(c);
+        clock.advance(chrono::Duration::hours(3));
+        // A restart keeps both a pending delivery and an unread one below the new cutoff.
+        let mut b = other
+            .consume_with_start("worker", &filters, Some(&start))
+            .await
+            .unwrap();
+        assert_eq!(b.next().await.unwrap().unwrap().place(), &old);
+        let mut c = joining
+            .consume_with_start("worker", &filters, Some(&start))
+            .await
+            .unwrap();
+        assert_eq!(c.next().await.unwrap().unwrap().place(), &recent);
+
+        let d = hub.connect("pool.d");
+        hub.cut("reader:EVT/pool+b~worker", 0);
+        let mut all = d
+            .consume_with_start("worker", &filters, Some(&start))
+            .await
+            .unwrap();
+        assert_eq!(all.next().await.unwrap().unwrap().place(), &old);
+        let e = hub.connect("pool.e");
+        let mut all = e.consume("worker", &filters).await.unwrap();
+        assert_eq!(all.next().await.unwrap().unwrap().place(), &old);
     }
 
     #[tokio::test]

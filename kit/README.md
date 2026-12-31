@@ -215,6 +215,17 @@ oversized reply leaves the outcome of a send unknown.
 `testing::relay::PlayedRelay` is that endpoint in front of a hub in memory. Give a command
 its `env()` as `ctx.env`; `exchanges()` has the lines, in the contract's form.
 
+## Starting a new event reader
+
+`Service::start_back(StartBack::new(platform, peers))` starts a new EVT
+durable two hours back by hub acceptance time. Pass the local OS and
+architecture together and each configured peer's host and platform.
+`StartBack::window` changes the interval. All event filters start together.
+Only another host of the same unit and platform with that durable on EVT
+counts. Without one, on a failed lookup or without the setting, replay
+starts at the first retained event. Existing names keep their place.
+Standby wrappers must forward `Hub::consume_with_start` on activation.
+
 ## Inspecting a durable reader
 
 `Hub::reader_state("state", "state", EVENTS)` reads the state of `state~state`
