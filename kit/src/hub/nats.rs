@@ -488,41 +488,63 @@ impl Conn {
                 let Some(info) = self.consumer_info(stream, name).await? else {
                     continue;
                 };
-                if stream == EVENTS {
-                    // Matching subjects alone do not guarantee payloads or serial
-                    // delivery. Apply the requested settings or fail the open.
-                    if info.config.headers_only || info.config.ack_policy != config.ack_policy {
-                        return Err(HubError::Invalid(format!(
-                            "{what}: incompatible event consumer"
-                        )));
-                    }
-                    let mut wanted = config.clone();
-                    wanted.deliver_policy = info.config.deliver_policy;
-                    // A different start alone need not lengthen a short wait.
-                    // Only strict creation can safely bind with that wait.
-                    if strict.ack_wait != config.ack_wait
-                        && info.config.ack_wait == strict.ack_wait
-                        && wanted.deliver_policy != strict.deliver_policy
-                    {
-                        let mut bind = strict.clone();
-                        bind.deliver_policy = wanted.deliver_policy;
-                        if let Some(c) = self.create_strict(&s, bind, &what).await? {
-                            return Ok(c);
-                        }
-                    }
-                    match s.update_consumer(wanted).await {
-                        Ok(c) => return Ok(c),
-                        Err(e) if e.kind() == ConsumerUpdateErrorKind::DoesNotExist => continue,
-                        Err(e) => return Err(self.failed(&what, e)),
-                    }
-                }
-                if let Some(c) = self.bind_inbox(&s, info, &config).await? {
+                let bound = if stream == EVENTS {
+                    self.bind_event(&s, info, &config).await?
+                } else {
+                    self.bind_inbox(&s, info, &config).await?
+                };
+                if let Some(c) = bound {
                     return Ok(c);
                 }
             }
             Err(self.away(format!("{what}: consumer repeatedly disappeared")))
         }))
         .await
+    }
+
+    // The inspected start belongs only to this generation. Never pass it
+    // to a create, even a strict one. None restarts with the caller's start.
+    async fn bind_event(
+        &self,
+        stream: &jetstream::stream::Stream<()>,
+        info: jetstream::consumer::Info,
+        config: &pull::Config,
+    ) -> Result<Option<PullConsumer>> {
+        let what = format!("binding {EVENTS}/{}", info.name);
+        let current = &info.config;
+        if current.headers_only || current.ack_policy != config.ack_policy {
+            return Err(HubError::Invalid(format!(
+                "{what}: incompatible event consumer"
+            )));
+        }
+        // Updating by name with a short wait could shorten a legacy
+        // replacement's wait. Bind a matching short reader without writing.
+        if current.ack_wait != config.ack_wait
+            && current.ack_wait == self.recovery.serial_wait
+            && current.durable_name == config.durable_name
+            && current.filter_subjects == config.filter_subjects
+            && current.filter_subject == config.filter_subject
+            && current.max_ack_pending == config.max_ack_pending
+            && current.max_deliver == config.max_deliver
+            && current.backoff == config.backoff
+        {
+            let Some(live) = self.consumer_info(EVENTS, &info.name).await? else {
+                return Ok(None);
+            };
+            if live.created != info.created || live.config != *current {
+                return Ok(None);
+            }
+            let bound = pull::Config::try_from_consumer_config(live.config.clone())
+                .map_err(|e| self.failed(&what, e))?;
+            return Ok(Some(PullConsumer::new(bound, live, self.js.clone())));
+        }
+        let mut wanted = config.clone();
+        wanted.deliver_policy = current.deliver_policy;
+        match stream.update_consumer(wanted).await {
+            Ok(c) => Ok(Some(c)),
+            Err(e) if e.kind() == ConsumerUpdateErrorKind::DoesNotExist => Ok(None),
+            Err(e) => Err(self.failed(&what, e)),
+        }
     }
 
     /// A strict-create conflict can be an older, capped reader or a
@@ -3086,8 +3108,7 @@ mod tests {
     }
 
     #[cfg(feature = "integration")]
-    #[tokio::test]
-    async fn competing_event_openers_bind_the_same_start() {
+    async fn short_event_reader() -> (crate::testing::layout::LaidOut, NatsHub) {
         use crate::testing::layout::{LaidOut, Layout};
         let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
         let server = LaidOut::start(&layout, &["state"]).await;
@@ -3095,8 +3116,69 @@ mod tests {
             .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
             .await
             .unwrap();
-        let wait = Duration::from_secs(15);
-        Arc::get_mut(&mut hub.conn).unwrap().recovery.serial_wait = wait;
+        Arc::get_mut(&mut hub.conn).unwrap().recovery.serial_wait = Duration::from_secs(15);
+        (server, hub)
+    }
+
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn losing_a_timed_reader_during_binding_replays_retained_events() {
+        let (server, hub) = short_event_reader().await;
+        let subject = "evt.state.retained";
+        let sent = hub
+            .publish(Draft::new(subject, serde_json::json!({})))
+            .await
+            .unwrap();
+        let admin = server.admin().get_stream(EVENTS).await.unwrap();
+        let stream = hub.conn.stream(EVENTS).await.unwrap();
+        let all = hub.durable("lost", vec![subject.into()]);
+        let mut timed = all.clone();
+        timed.deliver_policy = DeliverPolicy::ByStartTime {
+            start_time: admin.cached_info().state.last_timestamp + time::Duration::seconds(1),
+        };
+        let mut reader = hub.reader(EVENTS, timed).await.unwrap();
+        let name = all.durable_name.as_deref().unwrap();
+        let inspected = admin.consumer_info(name).await.unwrap();
+        assert_eq!(inspected.num_pending, 0);
+        assert_eq!(inspected.config.ack_wait, hub.conn.recovery.serial_wait);
+        admin.delete_consumer(name).await.unwrap();
+        assert!(
+            hub.conn
+                .bind_event(&stream, inspected, &all)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            hub.conn
+                .consumer_info(EVENTS, name)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        reader.reopen().await.unwrap();
+        assert_eq!(
+            reader.consumer.cached_info().config.deliver_policy,
+            DeliverPolicy::All
+        );
+        let mut batch = reader
+            .consumer
+            .fetch()
+            .max_messages(1)
+            .messages()
+            .await
+            .unwrap();
+        let replayed = batch.next().await.unwrap().unwrap();
+        assert_eq!(place_of(&replayed).unwrap().0, sent.place);
+        replayed.ack().await.unwrap();
+    }
+
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn competing_event_openers_bind_the_same_start() {
+        let (_server, hub) = short_event_reader().await;
+        let wait = hub.conn.recovery.serial_wait;
         let all = hub.durable("race", vec!["evt.state.a".into()]);
         let mut timed = all.clone();
         timed.deliver_policy = DeliverPolicy::ByStartTime {
