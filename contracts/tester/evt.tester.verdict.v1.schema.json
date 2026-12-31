@@ -99,14 +99,14 @@
         "properties": {
           "changed_paths": {"type": "null"},
           "tests": {
-            "description": "Added (hgl-ai#7201): the cases of this step alone, as its last attempt ended. The summary's `tests` stays the total of the run, and a reader never makes that total from the steps. Absent where the step reported no cases or the tester has no count for it, also on every older verdict: absent is unknown and never zero.",
+            "description": "Added (hgl-ai#7201): the cases of this step alone, as its last attempt ended. The summary's `tests` stays the total of the run, and a reader never makes that total from the steps. Absent where the step reported no cases or the tester has no count for it, also on every older verdict or run record: absent is unknown and never zero. The tester writes it in the run's record (doc.tester.run.v2, the same shape) and copies it here unchanged. The coordinator's record of the run in a review request (hgl-ai#7199) has at most 4096 bytes, encoded whole as JSON. The number of steps has no bound, so that writer makes it fit and no limit on names does it alone. It first sets aside room for what always stays: what names the run and the build, the run totals in `tests`, and one line that counts the steps left out. If the rest does not fit, it takes out case names, from the last step up, and adds each to that step's `omitted`. If it still does not fit with no name left, it leaves out whole step rows from the end and counts them in that line. It never cuts a row in the middle, and the run totals still cover the steps left out.",
             "type": "object",
             "properties": {
               "passed": {"type": "integer", "minimum": 0},
               "failed": {"type": "integer", "minimum": 0},
               "skipped": {"type": "integer", "minimum": 0},
               "cases": {
-                "description": "Some of the cases that ran in this step, by name, so that a reader can tell what the step covers. The tester chooses them. Absent where it names none. The schema has no word for three rules, so the tester holds them: at most 8 names for a step; at most 2048 bytes for all `names` lists of one verdict together, as JSON, so that they fit in the 4096 bytes of a review's record (hgl-ai#7199) beside the rest; and the number of `names` plus `omitted` is `passed` plus `failed`. A reader with less room shows fewer and adds those to `omitted`.",
+                "description": "Some of the cases that ran in this step, by name, so that a reader can tell what the step covers. The tester chooses them. Absent where it names none. The schema has no word for three rules, so the tester holds them: at most 8 names for a step; at most 2048 bytes for all `names` lists of one run together, as JSON, which bounds the names alone and not the counts or the rows; and the number of `names` plus `omitted` is `passed` plus `failed`. A reader with less room shows fewer and adds those to `omitted`.",
                 "type": "object",
                 "properties": {
                   "names": {

@@ -9,6 +9,7 @@ use crate::{
     review::{Delta, Review, Scope},
     target::Ask,
     test_writer::Open,
+    texts::{Kind, told as told_text},
     work::{Conflict, Given, HYGIENE, MAX_NAMED},
 };
 use serde_json::{Value, json};
@@ -23,6 +24,8 @@ pub struct Context<'a> {
     pub refresh: Option<&'a str>,
     pub formatted: Option<&'a str>,
     pub format_errors: Option<&'a str>,
+    /// The record of the passing Ready run at this head.
+    pub passed: Option<&'a str>,
     pub merge: Option<&'a Merge>,
     pub ready: &'a Ask,
     /// What the saved session was given of the comments, where that is known.
@@ -131,6 +134,12 @@ pub fn build(c: Context<'_>) -> String {
     }
     if let Some(errors) = c.format_errors {
         let _ = writeln!(s, "Turn-end formatter diagnostics for this head\n{errors}");
+    }
+    if let Some(passed) = c.passed {
+        let _ = writeln!(
+            s,
+            "The record of the last Ready run that passed at this head. The role kept it from the results of the tester and the builder as they were then. If a note asks for evidence of the run, name the run, the build and what you need from here.\n{passed}"
+        );
     }
     if let Some(merge) = c.merge {
         merging(&mut s, merge);
@@ -307,6 +316,7 @@ pub fn review(
         scope.main
     );
     s.push_str("The author's Ready starts with one plain sentence for the owner: what the change lets the user do, or what no longer goes wrong. If you have it and it says what the change does not do, that is a finding.\n");
+    s.push_str("Where the note has the coordinator's record of the passing Ready run, after the quoted text of the author, that record is no word of the author: the coordinator read it from the results of the tester and the builder.\n");
     review_rounds(&mut s, r, scope);
     s.push_str(REVIEW_REUSE);
     let mut receipt = json!({"repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
@@ -324,6 +334,12 @@ pub fn review(
             "Read an issue\n",
             include_str!("../skills/issue-show.md")
         ));
+        let _ = writeln!(
+            s,
+            "The comments below are those known when this turn started. If you miss a result or a ruling that somebody says is on the pull request, look at `hgl-ai issues show {}#{}` before you report it as missing. It has the comments as they are now, and no review: `hgl-ai roles text` lists the reviews and findings that this turn knows.",
+            j.repo(),
+            r.pr
+        );
     }
     if r.stamp.round > 1 && j.resume().is_some() {
         new_comments(j, given, limits, &mut s);
@@ -332,37 +348,46 @@ pub fn review(
     s
 }
 
-/// A comment's ID, and the SHA-256 of its text and of the forge's fingerprint: an edit past
-/// the place where state cut a long text changes only the latter.
-fn mark(comment: &Value) -> Option<(String, String)> {
-    let id = comment["id"].as_u64()?;
-    let text = json!([comment["body"], comment["revision"]["fingerprint"]]).to_string();
-    Some((id.to_string(), format!("{:x}", Sha256::digest(text))))
+/// The key of a text in [`Given`], and the SHA-256 of what it says. For a comment that is its
+/// text and the forge's fingerprint: an edit past the place where state cut a long text
+/// changes only the latter. Its key is the ID alone, as journals have it.
+fn mark(kind: Kind, text: &Value) -> Option<(String, String)> {
+    let (key, said) = if kind == Kind::Comment {
+        let said = json!([text["body"], text["revision"]["fingerprint"]]);
+        (text["id"].as_u64()?.to_string(), said)
+    } else {
+        (kind.name(text)?, text.clone())
+    };
+    Some((key, format!("{:x}", Sha256::digest(said.to_string()))))
 }
 
-/// The comments of `thread` that a session with `given` has not had, or not with this text.
-fn unseen<'a>(thread: &'a Value, given: Option<&Given>) -> Vec<&'a Value> {
-    let had = |c: &Value| {
-        let (given, (id, text)) = (given?, mark(c)?);
-        Some(given.get(&id) == Some(&text))
+/// The texts of `thread` that a session with `given` has not had, or not with these words.
+fn unseen(thread: &Value, kind: Kind, given: Option<&Given>) -> Vec<Value> {
+    let had = |text: &Value| {
+        let (given, (key, said)) = (given?, mark(kind, text)?);
+        Some(given.get(&key) == Some(&said))
     };
-    let all = thread["text"]["comments"].as_array();
-    let all = all.into_iter().flatten();
-    all.filter(|c| had(c) != Some(true)).collect()
+    let mut texts = kind.of(thread);
+    texts.retain(|text| had(text) != Some(true));
+    texts
 }
 
 /// What a session has had once a prompt showed it `thread`: what it had `before`, and each
-/// comment that fitted. One that was left out is still to be shown.
+/// text that fitted. One that was left out is still to be shown. A new session and a saved
+/// one are shown them by the same [`fit`].
 pub fn given(thread: &Value, before: Option<&Given>, limits: &Limits) -> Given {
-    let (shown, _) = fit(unseen(thread, before), limits);
     let mut given = before.cloned().unwrap_or_default();
-    given.extend(shown.into_iter().filter_map(mark));
+    for kind in Kind::ALL {
+        let (shown, _) = fit(unseen(thread, kind, before), limits);
+        given.extend(shown.iter().filter_map(|text| mark(kind, text)));
+    }
     given
 }
 
 /// Each comment on the task that the session was not given yet, or not with this text
-/// (hgl-ai#3108, #3796). No time decides: state can fold a comment after a later turn
-/// began (hgl-ai#4523).
+/// (hgl-ai#3108, #3796), and so each review of its pull request and each finding
+/// (hgl-ai#7200). No time decides: state can fold a comment after a later turn began
+/// (hgl-ai#4523).
 fn new_comments(j: &Job, given: Option<&Given>, limits: &Limits, s: &mut String) {
     let last = if j.review.is_some() { "round" } else { "turn" };
     let Some(thread) = &j.thread else {
@@ -372,64 +397,85 @@ fn new_comments(j: &Job, given: Option<&Given>, limits: &Limits, s: &mut String)
         );
         return;
     };
-    let said = unseen(thread, given);
-    if said.is_empty() {
-        let _ = writeln!(s, "No comment on the task is new since your last {last}.");
-        return;
+    for kind in Kind::ALL {
+        let said = unseen(thread, kind, given);
+        let which = match kind {
+            Kind::Comment if said.is_empty() => {
+                let _ = writeln!(s, "No comment on the task is new since your last {last}.");
+                continue;
+            }
+            Kind::Comment if given.is_some() => {
+                format!(
+                    "Comments on the task that are new to you since your last {last}, or edited"
+                )
+            }
+            Kind::Comment => {
+                "Every comment on the task, since it is not known which ones you were given".into()
+            }
+            _ if said.is_empty() => continue,
+            _ => format!("{} that you may not have seen", heading(kind)),
+        };
+        comments(&which, kind, said, limits, s);
     }
-    let which = if given.is_some() {
-        format!("Comments on the task that are new to you since your last {last}, or edited")
-    } else {
-        "Every comment on the task, since it is not known which ones you were given".to_owned()
-    };
-    comments(&which, said, limits, s);
 }
 
-/// The newest comments that fit in the limit, and those that do not with their size, both
-/// the newest first.
-fn fit<'a>(mut said: Vec<&'a Value>, limits: &Limits) -> (Vec<&'a Value>, Vec<(&'a Value, usize)>) {
+fn heading(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Comment => "Comments on the task",
+        Kind::Review => "Reviews of the pull request",
+        Kind::Finding => "Findings of reviews of the pull request",
+    }
+}
+
+/// The newest texts of one kind that fit in the limit, and those that do not with their
+/// size, both the newest first.
+fn fit(mut said: Vec<Value>, limits: &Limits) -> (Vec<Value>, Vec<(Value, usize)>) {
     // The forge numbers them as they are made.
     said.sort_by_key(|c| c["id"].as_u64());
     let mut room = usize::try_from(limits.count(&COMMENT_BYTES)).unwrap_or(usize::MAX);
     let (mut shown, mut left_out) = (vec![], vec![]);
-    for comment in said.into_iter().rev() {
-        let bytes = comment.to_string().len();
+    for text in said.into_iter().rev() {
+        let bytes = text.to_string().len();
         if bytes <= room {
             room -= bytes;
-            shown.push(comment);
+            shown.push(text);
         } else {
-            left_out.push((comment, bytes));
+            left_out.push((text, bytes));
         }
     }
     (shown, left_out)
 }
 
-/// Each comment as the forge has it, with its author and time, the oldest first. Over the
-/// limit the newest that fit are kept, and the text names what is left out (hgl-ai#4107).
-fn comments(which: &str, said: Vec<&Value>, limits: &Limits, s: &mut String) {
+/// Each text as the forge has it, with its author and time, the oldest first. Over the
+/// limit the newest that fit are kept, and the prompt names what is left out (hgl-ai#4107).
+/// State does not say which comment is on the pull request, so the prompt says that some are.
+fn comments(which: &str, kind: Kind, said: Vec<Value>, limits: &Limits, s: &mut String) {
     let all = said.len();
     let (shown, left_out) = fit(said, limits);
     let _ = writeln!(s, "{which}. {OTHERS}");
+    if kind == Kind::Comment {
+        s.push_str("Those on its pull request are among them and are not marked.\n");
+    }
     for line in shown.iter().rev() {
         let _ = writeln!(s, "{line}");
     }
     if left_out.is_empty() {
         return;
     }
-    let named = left_out.iter().take(MAX_NAMED).map(|(c, bytes)| {
-        let text = |key: &str| single_line(c[key].as_str().unwrap_or("unknown"), 64);
-        format!("{} at {} ({bytes} bytes)", text("author"), text("at"))
-    });
+    let named = left_out.iter().take(MAX_NAMED);
+    let named = named.map(|(text, bytes)| told_text(kind, text, *bytes));
     let mut named = named.collect::<Vec<_>>().join(", ");
     if left_out.len() > MAX_NAMED {
         let _ = write!(named, ", and {} older", left_out.len() - MAX_NAMED);
     }
     let _ = writeln!(
         s,
-        "{} of {} comments are left out, as they do not fit ({}): {named}.",
+        "{} of {} {}s are left out, as they do not fit ({}): {named}. `hgl-ai roles text NAME` prints one by its name, such as `{}-12`, and without NAME it lists all of them. It has what this turn knows: a text with `cut` or `wire_cut` is not whole there either, and its original is on the forge alone.",
         left_out.len(),
         all,
-        limits.shown_counts(&[&COMMENT_BYTES])
+        kind.word(),
+        limits.shown_counts(&[&COMMENT_BYTES]),
+        kind.word()
     );
 }
 
@@ -1235,12 +1281,16 @@ fn context(j: &Job, limits: &Limits, s: &mut String) {
         && let Some(thread) = &j.thread
     {
         let mut text = thread["text"].clone();
-        let said = text.as_object_mut().and_then(|t| t.remove("comments"));
+        if let Some(fields) = text.as_object_mut() {
+            fields.remove("comments");
+            fields.remove("reviews");
+        }
         let _ = writeln!(s, "Task thread. {OTHERS}\n{text}");
-        if let Some(said) = said.as_ref().and_then(Value::as_array)
-            && !said.is_empty()
-        {
-            comments("Comments on the task", said.iter().collect(), limits, s);
+        for kind in Kind::ALL {
+            let said = kind.of(thread);
+            if !said.is_empty() {
+                comments(heading(kind), kind, said, limits, s);
+            }
         }
         // A saved session has read both.
         for note in j.history.iter().flatten() {
@@ -1352,6 +1402,7 @@ mod tests {
                 refresh: Some("branch topic has diverged. Files in the way: src/lib.rs"),
                 formatted: None,
                 format_errors: None,
+                passed: None,
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,
@@ -1419,6 +1470,7 @@ mod tests {
             refresh: None,
             formatted: None,
             format_errors: None,
+            passed: None,
             merge: None,
             ready: &Ask::Plain,
             given,
@@ -1560,6 +1612,96 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_session_gets_each_review_once_and_is_told_where_comments_are_from() {
+        let limits = Limits::default();
+        let mut v = commented(&["on the issue"]);
+        v["binding"]["session"] = json!("continued");
+        let before = given(&v["thread"], None, &limits);
+        // A review has the number of a comment that the session was given.
+        v["thread"]["text"]["reviews"] = json!([{"id":1,"pr":40,"head":"a".repeat(40),
+            "author":"alex","verdict":"commented","body":"the result of the run"}]);
+        let s = told_after(&v, Some(&before), &limits);
+        assert!(s.contains("No comment on the task is new"), "{s}");
+        assert!(s.contains("Reviews of the pull request"), "{s}");
+        assert!(
+            s.contains("the result of the run") && s.contains(r#""pr":40"#),
+            "{s}"
+        );
+
+        let after = given(&v["thread"], Some(&before), &limits);
+        let s = told_after(&v, Some(&after), &limits);
+        assert!(!s.contains("Reviews of the pull request"), "{s}");
+        // A finding that came later is shown without the review again.
+        v["thread"]["text"]["reviews"][0]["findings"] = json!([{"id":9,"body":"one more"}]);
+        let s = told_after(&v, Some(&after), &limits);
+        assert!(
+            s.contains("one more") && !s.contains("the result of the run"),
+            "{s}"
+        );
+        let s = told(&v, &limits);
+        assert!(
+            s.contains("Those on its pull request are among them"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn long_findings_hide_no_review_and_a_new_session_is_not_told_twice() {
+        let limits = Limits::default();
+        let mut v = commented(&["on the issue"]);
+        let long = "long ".repeat(20_000);
+        v["thread"]["text"]["reviews"] = json!([{"id":3,"pr":40,"head":"a".repeat(40),
+            "author":"alex","verdict":"commented","body":"the result of the run",
+            "findings":[{"id":8,"author":"alex","body":long},{"id":9,"body":"a short one"}]}]);
+        let new = told(&v, &limits);
+        let had = given(&v["thread"], None, &limits);
+        v["binding"]["session"] = json!("continued");
+        let first = told_after(&v, Some(&Given::new()), &limits);
+        for s in [&new, &first] {
+            assert!(s.contains("the result of the run") && s.contains("a short one"));
+            assert!(!s.contains(&long));
+            assert!(s.contains("1 of 2 findings are left out") && s.contains("finding-8 by alex"));
+            assert!(s.contains("hgl-ai roles text NAME"));
+        }
+        // Only what the new session was not shown is still to come.
+        let s = told_after(&v, Some(&had), &limits);
+        assert!(
+            !s.contains("the result of the run") && !s.contains("a short one"),
+            "{s}"
+        );
+        assert!(s.contains("finding-8 by alex"), "{s}");
+    }
+
+    #[test]
+    fn the_author_is_shown_the_run_that_passed() {
+        let v = example("assign");
+        let job = Job::parse(&v).unwrap();
+        let show = |passed| {
+            build(Context {
+                job: &job,
+                file: &json!({}),
+                held: None,
+                refresh: None,
+                formatted: None,
+                format_errors: None,
+                passed,
+                merge: None,
+                ready: &Ask::Plain,
+                given: None,
+                limits: &Limits::default(),
+                relay: false,
+            })
+        };
+        let head = "The record of the last Ready run that passed at this head.";
+        let s = show(Some("Test run run-1 (pass)"));
+        assert!(
+            s.contains(head) && s.contains("\nTest run run-1 (pass)\n"),
+            "{s}"
+        );
+        assert!(!show(None).contains(head));
+    }
+
+    #[test]
     fn every_conflicted_file_is_named() {
         let conflict = |n| Conflict {
             path: format!("file-{n}"),
@@ -1584,6 +1726,7 @@ mod tests {
                 refresh: None,
                 formatted: None,
                 format_errors: None,
+                passed: None,
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,
@@ -1624,6 +1767,7 @@ mod tests {
                 refresh: None,
                 formatted: None,
                 format_errors: None,
+                passed: None,
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,
