@@ -115,7 +115,6 @@ impl Cut {
         tx
     }
 
-    #[cfg(all(unix, feature = "integration"))]
     pub fn deny_watches(&self, prefix: &str) {
         *self.denied_watches.lock().unwrap() = Some(prefix.into());
     }

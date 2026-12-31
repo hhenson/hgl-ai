@@ -1639,31 +1639,46 @@ const PUBLISHED: &str = "published";
 const DIAGNOSTIC: &str = "not-run-published";
 
 /// Whether a run outside a task has output here that cannot age out yet.
-pub(crate) fn unmarked(root: &Path, id: &str) -> bool {
+pub(crate) fn unmarked(root: &Path, id: &str) -> std::io::Result<bool> {
+    if check_build_id(id).is_err() {
+        return Ok(false);
+    }
     let dir = root.join("logs").join(id);
-    check_build_id(id).is_ok()
-        && dir.symlink_metadata().is_ok_and(|m| m.is_dir())
-        && !dir.join(PUBLISHED).is_file()
-        && !dir.join(DIAGNOSTIC).is_file()
+    let metadata = match dir.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !metadata.is_dir() {
+        return Ok(false);
+    }
+    for marker in [PUBLISHED, DIAGNOSTIC] {
+        match dir.join(marker).symlink_metadata() {
+            Ok(meta) if meta.is_file() => return Ok(false),
+            Ok(_) => return Err(std::io::Error::other("invalid publication marker")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
 }
 
 /// Takeover reconciles only local directories, however many runs the hub keeps.
-pub(crate) fn unmarked_runs(root: &Path) -> BTreeSet<String> {
-    let logs = root.join("logs");
-    let entries = match fs::read_dir(logs) {
+pub(crate) fn unmarked_runs(root: &Path) -> std::io::Result<BTreeSet<String>> {
+    let entries = match fs::read_dir(root.join("logs")) {
         Ok(entries) => entries,
-        Err(e) => {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(%e,"could not list local test output");
-            }
-            return BTreeSet::new();
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(e),
     };
-    entries
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|id| unmarked(root, id))
-        .collect()
+    let mut runs = BTreeSet::new();
+    for entry in entries {
+        if let Ok(id) = entry?.file_name().into_string()
+            && unmarked(root, &id)?
+        {
+            runs.insert(id);
+        }
+    }
+    Ok(runs)
 }
 
 /// Let the output of a published pass outside a task age out.
@@ -2750,4 +2765,21 @@ fn diagnostics_age_out_independently_of_passes_and_failures() {
     }
     prune_logs(root.path(), 1);
     assert!(dir(0).exists() && !dir(1).exists() && dir(2).exists() && dir(3).exists());
+}
+
+#[test]
+fn a_failed_output_scan_or_probe_is_distinct_from_missing_output() {
+    let root = tempfile::tempdir().unwrap();
+    let logs = root.path().join("logs");
+    let id = "20261218-172230-9c04ee";
+    assert!(unmarked_runs(root.path()).unwrap().is_empty());
+    assert!(!unmarked(root.path(), id).unwrap());
+    fs::write(&logs, b"not a directory").unwrap();
+    assert!(unmarked_runs(root.path()).is_err());
+    fs::remove_file(&logs).unwrap();
+    let marker = logs.join(id).join(PUBLISHED);
+    fs::create_dir_all(&marker).unwrap();
+    assert!(unmarked(root.path(), id).is_err());
+    fs::remove_dir(marker).unwrap();
+    assert!(unmarked_runs(root.path()).unwrap().contains(id));
 }

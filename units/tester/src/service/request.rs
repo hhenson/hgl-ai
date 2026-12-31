@@ -36,6 +36,33 @@ struct Intent {
     created: hgl_ai_kit::Time,
 }
 
+// A watch can see a binding between the scan's read and registration.
+// Keep such events only for the bounded set of reads in progress.
+#[derive(Default)]
+struct Discovery {
+    checking: BTreeMap<String, Option<Doc>>,
+    pending: BTreeMap<String, Intent>,
+}
+
+impl Discovery {
+    fn observe(&mut self, doc: Doc) -> Option<(Doc, Intent)> {
+        if doc.is_deleted() {
+            return None;
+        }
+        if let Some(early) = self.checking.get_mut(&doc.name) {
+            if early.as_ref().is_none_or(|old| old.revision < doc.revision) {
+                *early = Some(doc);
+            }
+            return None;
+        }
+        if doc.revision <= self.pending.get(&doc.name)?.expected {
+            return None;
+        }
+        let intent = self.pending.remove(&doc.name)?;
+        Some((doc, intent))
+    }
+}
+
 async fn retire(h: &dyn Hub, name: &str, rev: Revision) {
     match h.doc_delete(name, rev).await {
         Ok(()) | Err(HubError::Conflict { .. }) => {}
@@ -240,14 +267,21 @@ impl Worker {
         };
         // Bound outstanding hub calls independently of test execution
         // slots. One slow binding cannot monopolize the scan.
-        let unresolved = Mutex::new(BTreeMap::new());
-        let pending = &unresolved;
+        let discovery = Arc::new(Mutex::new(Discovery::default()));
+        let found = &discovery;
+        let start_reader = &std::sync::Once::new();
+        let (done, finished) = tokio::sync::watch::channel(false);
+        let finished = &finished;
         futures::stream::iter(binding_keys(names, &self.lane.cfg.host))
             .take_until(async {
                 let _ = stop.wait_for(|s| *s).await;
             })
-            .for_each_concurrent(MAX_READS, |(name, revisions)| async move {
-                let expected = revisions.iter().max().copied();
+            .for_each_concurrent(MAX_READS, |(name, mut revisions)| async move {
+                revisions.sort_unstable();
+                let expected = revisions.last().copied();
+                if expected.is_some() {
+                    found.lock().unwrap().checking.insert(name.clone(), None);
+                }
                 let waiting = match self
                     .restore_binding(h.as_ref(), &name, known, expected)
                     .await
@@ -262,26 +296,43 @@ impl Worker {
                         true
                     }
                 };
-                for rev in revisions {
+                if !waiting && expected.is_some() {
+                    found.lock().unwrap().checking.remove(&name);
+                }
+                for rev in revisions.into_iter().rev() {
                     let index = format!("{name}.intent.{rev}.{}", self.lane.cfg.host);
                     let mut stop = self.stop.subscribe();
                     let info = tokio::select! {
                         biased;
                         _ = stop.wait_for(|s| *s) => return,
-                        doc = h.doc_get(&index) => doc,
+                        doc = self.binding_read(h.as_ref(),&index) => doc,
                     };
                     // Even a missing index cannot disprove a delayed commit.
                     if waiting && Some(rev) == expected {
                         let info = info.ok().flatten();
                         let created = info.as_ref().map_or_else(|| h.clock().now(), |d| d.created);
-                        pending.lock().unwrap().insert(
-                            name.clone(),
-                            Intent {
-                                expected: rev,
-                                index: info.map(|d| d.revision),
-                                created,
-                            },
-                        );
+                        let intent = Intent {
+                            expected: rev,
+                            index: info.map(|d| d.revision),
+                            created,
+                        };
+                        let early = {
+                            let mut scan = found.lock().unwrap();
+                            match scan.checking.remove(&name).flatten() {
+                                Some(doc) if doc.revision > rev => Some((doc, intent)),
+                                _ => {
+                                    scan.pending.insert(name.clone(), intent);
+                                    None
+                                }
+                            }
+                        };
+                        if let Some((doc, intent)) = early {
+                            self.resolve_intent(h, doc, intent).await;
+                        } else {
+                            start_reader.call_once(|| {
+                                self.start_intents(h, prefix, found.clone(), finished.clone())
+                            });
+                        }
                     } else if let Ok(Some(d)) = info {
                         // A later renewal itself requires a newer expiry marker.
                         retire(h.as_ref(), &index, d.revision).await;
@@ -289,17 +340,37 @@ impl Worker {
                 }
             })
             .await;
-        let pending = unresolved.into_inner().unwrap();
-        if !pending.is_empty() && !*self.stop.borrow() {
-            let worker = self.clone();
-            let h = h.clone();
-            let start = h.clock().now();
-            let prefix = prefix.to_owned();
-            self.retries.lock().unwrap().spawn(async move {
-                worker.follow_intents(&h, &prefix, pending, start).await;
-            });
-        }
+        done.send_replace(true);
         Ok(())
+    }
+
+    async fn binding_read(&self, h: &dyn Hub, name: &str) -> Result<Option<Doc>> {
+        let _permit = self.binding_reads.acquire().await?;
+        Ok(h.doc_get(name).await?)
+    }
+
+    fn start_intents(
+        &self,
+        h: &Bus,
+        prefix: &str,
+        scan: Arc<Mutex<Discovery>>,
+        finished: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let worker = self.clone();
+        let h = h.clone();
+        let start = h.clock().now();
+        let prefix = prefix.to_owned();
+        self.retries.lock().unwrap().spawn(async move {
+            // A held create or retirement must not hold the reader. Drain
+            // every accepted write on shutdown, with bounded backpressure.
+            let (tx, mut rx) = tokio::sync::mpsc::channel(MAX_READS);
+            let reader = worker.follow_intents(&h, &prefix, scan, finished, start, tx);
+            let writes = futures::stream::poll_fn(|cx| rx.poll_recv(cx))
+                .for_each_concurrent(MAX_READS, |(doc, intent)| {
+                    worker.resolve_intent(&h, doc, intent)
+                });
+            tokio::join!(reader, writes);
+        });
     }
 
     // The first batch on each new watch covers both the discovery gap
@@ -308,17 +379,38 @@ impl Worker {
         &self,
         h: &Bus,
         prefix: &str,
-        mut pending: BTreeMap<String, Intent>,
+        scan: Arc<Mutex<Discovery>>,
+        mut finished: tokio::sync::watch::Receiver<bool>,
         start: hgl_ai_kit::Time,
+        tx: tokio::sync::mpsc::Sender<(Doc, Intent)>,
     ) {
         let mut stop = self.stop.subscribe();
         let clock = h.clock();
         let mut delays = retry_delays();
         let mut delay = delays.next().unwrap();
         let mut next = start + delay;
-        while let Some(oldest) = pending.values().map(|i| i.created).min() {
-            let oldest_s = (clock.now() - oldest).num_seconds().max(0);
-            tracing::warn!(%prefix,count=pending.len(),oldest_s,"unresolved request intents");
+        let cursor = Mutex::new(String::new());
+        let mut complete = *finished.borrow_and_update();
+        let observe = |doc| async {
+            let ready = scan.lock().unwrap().observe(doc);
+            if let Some(pair) = ready {
+                let _ = tx.send(pair).await;
+            }
+        };
+        loop {
+            let (count, oldest) = {
+                let scan = scan.lock().unwrap();
+                (
+                    scan.pending.len(),
+                    scan.pending.values().map(|i| i.created).min(),
+                )
+            };
+            if let Some(oldest) = oldest {
+                let oldest_s = (clock.now() - oldest).num_seconds().max(0);
+                tracing::warn!(%prefix,count,oldest_s,"unresolved request intents");
+            } else if complete {
+                return;
+            }
             let open = tokio::select! {
                 biased;
                 _ = stop.wait_for(|s| *s) => return,
@@ -326,23 +418,27 @@ impl Worker {
             };
             match open {
                 Ok(mut watch) => {
-                    while !pending.is_empty() {
+                    loop {
+                        if complete && scan.lock().unwrap().pending.is_empty() {
+                            return;
+                        }
                         let event = tokio::select! {
                             biased;
                             _ = stop.wait_for(|s| *s) => return,
+                            _ = finished.changed(), if !complete => {
+                                complete = true;
+                                continue;
+                            }
                             event = watch.next() => event,
                         };
                         match event {
-                            Some(Ok(doc)) => self.resolve_intent(h, &mut pending, doc).await,
+                            Some(Ok(doc)) => observe(doc).await,
                             Some(Err(e)) => {
                                 tracing::warn!(%prefix,%e,"request watch lost");
                                 break;
                             }
                             None => break,
                         }
-                    }
-                    if pending.is_empty() {
-                        return;
                     }
                     next = clock.now() + delay;
                 }
@@ -357,10 +453,31 @@ impl Worker {
             next = clock.now() + delay;
             // A full consumer pool still allows direct reads. Only read
             // while disconnected, and never let a held read prevent reopen.
-            let names = pending.keys().cloned().collect::<Vec<_>>();
-            let reads = futures::stream::iter(names)
-                .map(|name| async move {
+            complete = *finished.borrow_and_update();
+            let mut names = scan
+                .lock()
+                .unwrap()
+                .pending
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            let offset = {
+                let last = cursor.lock().unwrap();
+                names.partition_point(|key| key <= &*last)
+            };
+            names.rotate_left(offset);
+            // Remember starts, not replies. A permit can be held by the
+            // other prefix, so a window may start fewer than MAX_READS.
+            let cursor = &cursor;
+            // If the last read starts just before expiry, give it the
+            // first place next time instead of wrapping to the same head.
+            let count = names.len();
+            let reads = futures::stream::iter(names.into_iter().enumerate())
+                .map(|(i, name)| async move {
                     let _permit = self.binding_reads.acquire().await.ok()?;
+                    if i + 1 < count {
+                        cursor.lock().unwrap().clone_from(&name);
+                    }
                     h.doc_get(&name).await.ok().flatten()
                 })
                 .buffer_unordered(MAX_READS);
@@ -374,21 +491,15 @@ impl Worker {
                 };
                 match read {
                     None => break,
-                    Some(Some(doc)) => self.resolve_intent(h, &mut pending, doc).await,
+                    Some(Some(doc)) => observe(doc).await,
                     Some(None) => {}
                 }
             }
         }
     }
 
-    async fn resolve_intent(&self, h: &Bus, pending: &mut BTreeMap<String, Intent>, doc: Doc) {
-        if pending
-            .get(&doc.name)
-            .is_none_or(|i| doc.revision <= i.expected)
-        {
-            return;
-        }
-        let (name, intent) = pending.remove_entry(&doc.name).unwrap();
+    async fn resolve_intent(&self, h: &Bus, doc: Doc, intent: Intent) {
+        let name = doc.name.clone();
         let index = format!("{name}.intent.{}.{}", intent.expected, self.lane.cfg.host);
         if let Err(e) = self
             .queue_saved(h.as_ref(), &name, doc, &BTreeSet::new())
@@ -413,10 +524,7 @@ impl Worker {
     ) -> Result<Option<()>> {
         // Share the read limit across both scans and all later attempts.
         let mut stop = self.stop.subscribe();
-        let read = async {
-            let _permit = self.binding_reads.acquire().await?;
-            Ok(h.doc_get(name).await?)
-        };
+        let read = self.binding_read(h, name);
         let doc = tokio::select! {
             biased;
             _ = stop.wait_for(|s| *s) => return Ok(None),

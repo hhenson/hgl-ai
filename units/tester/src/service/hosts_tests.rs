@@ -4,6 +4,7 @@ use super::*;
 use crate::{config::Peer, examples::Examples};
 use hgl_ai_kit::{State, testing::player::Player};
 
+mod intents;
 mod kept;
 mod merged;
 mod placed;
@@ -1948,18 +1949,53 @@ async fn a_lost_queue_read_rechecks_the_owner_before_launch() {
     assert!(!begun.load(Ordering::SeqCst));
 }
 
-#[tokio::test(start_paused = true)]
-async fn takeover_repairs_a_local_pass_missing_its_marker() {
+async fn nightly_output(status: &str) -> (Two, Bus, Tester, Doc, std::path::PathBuf) {
     let mut two = Two::new();
     let (h, tester) = two.tester("test-a", linux(), &[]);
     two.row(OLD, "test-a", &linux(), |r| {
         r["purpose"] = "nightly".into();
-        r["status"] = "pass".into();
+        r["status"] = status.into();
         r["taking"] = true.into();
     })
     .await;
     let run = get(h.as_ref(), OLD).await.unwrap();
     let dir = tester.jobs.lane.take(&run.value).unwrap();
+    (two, h, tester, run, dir)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_returning_owner_retires_the_first_attempt_even_without_another_take() {
+    let (_two, h, tester, mut run, dir) = nightly_output("not-run").await;
+    std::fs::create_dir(dir.join("work")).unwrap();
+    run.value["claims"] = json!([{"host":"test-a"},{"host":"test-b"}]);
+    run.value.as_object_mut().unwrap().remove("taking");
+    h.doc_update(&run.name, run.value, run.revision)
+        .await
+        .unwrap();
+    tester.jobs.complete(h.as_ref(), OLD).await.unwrap();
+    assert!(!dir.join("work").exists());
+    assert!(dir.join("not-run-published").is_file());
+}
+
+#[tokio::test(start_paused = true)]
+async fn takeover_retries_an_unreadable_publication_marker() {
+    let (two, h, tester, _, dir) = nightly_output("pass").await;
+    let marker = dir.join("published");
+    std::fs::create_dir(&marker).unwrap();
+    tester.jobs.start(h.clone()).await.unwrap();
+    let probe = two.p.hub.gate(&format!("get:{}", key(OLD)));
+    std::fs::remove_dir(&marker).unwrap();
+    two.p.clock.advance(chrono::Duration::seconds(1));
+    probe.reached().await;
+    probe.open();
+    wait_cleanup(&tester.jobs).await;
+    tester.jobs.shutdown().await;
+    assert!(marker.is_file());
+}
+
+#[tokio::test(start_paused = true)]
+async fn takeover_repairs_a_local_pass_missing_its_marker() {
+    let (_two, h, tester, run, dir) = nightly_output("pass").await;
     tester.jobs.start(h.clone()).await.unwrap();
     wait_cleanup(&tester.jobs).await;
     tester.jobs.shutdown().await;
@@ -1969,16 +2005,7 @@ async fn takeover_repairs_a_local_pass_missing_its_marker() {
 
 #[tokio::test(start_paused = true)]
 async fn a_published_nightly_without_a_verdict_releases_its_copy_and_keeps_diagnostics() {
-    let mut two = Two::new();
-    let (h, tester) = two.tester("test-a", linux(), &[]);
-    two.row(OLD, "test-a", &linux(), |r| {
-        r["purpose"] = "nightly".into();
-        r["status"] = "not-run".into();
-        r["taking"] = true.into();
-    })
-    .await;
-    let run = get(h.as_ref(), OLD).await.unwrap();
-    let dir = tester.jobs.lane.take(&run.value).unwrap();
+    let (_two, h, tester, run, dir) = nightly_output("not-run").await;
     std::fs::create_dir(dir.join("work")).unwrap();
     std::fs::write(dir.join("diagnostic"), b"fetch failed").unwrap();
     tester.jobs.complete(h.as_ref(), OLD).await.unwrap();

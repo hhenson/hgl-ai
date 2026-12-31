@@ -540,6 +540,7 @@ mod standby;
 type Active = Arc<Mutex<HashMap<String, (Cancel, tokio::sync::watch::Receiver<bool>)>>>;
 enum Recovery {
     Nights,
+    OutputScan,
     BindingList(Arc<BTreeSet<String>>),
     Binding(Arc<BTreeSet<String>>),
     Run,
@@ -851,6 +852,11 @@ impl Worker {
         if let Err(e) = self.lane.live.others() {
             tracing::warn!(%e, "could not remove the lock files of ended runs");
         }
+        let local = local.unwrap_or_else(|e| {
+            tracing::warn!(%e,"local test output needs another scan");
+            self.retry(h.clone(), "local test output".into(), Recovery::OutputScan);
+            BTreeSet::new()
+        });
         let saved = retry_unreachable(h.as_ref(), PREFIX, || self.history(h.as_ref())).await?;
         let rows = saved.values().map(|d| &d.value);
         let mut recovered = HashMap::new();
@@ -1021,6 +1027,7 @@ impl Worker {
                 || async {
                     match &work {
                         Recovery::Nights => worker.restore_nights(h.as_ref()).await,
+                        Recovery::OutputScan => worker.rescan_output(&h).await,
                         Recovery::BindingList(known) => worker.restore_prefix(&h, &id, known).await,
                         Recovery::Binding(known) => {
                             return worker.restore_binding(h.as_ref(), &id, known, None).await;
@@ -1991,7 +1998,9 @@ impl Worker {
                 publish::mark(h, id, "freed").await?;
             }
         }
-        let prune = Self::disposable(&r) && r["taking"] == true;
+        // A transfer clears taking, but a previous attempt here can
+        // still have output even if the final attempt never took a directory.
+        let prune = Self::disposable(&r);
         let diagnostic = r["status"] != "pass";
         if r["published"] != true {
             announce(self, h, r).await?;
@@ -2017,6 +2026,20 @@ impl Worker {
                 || (lane::shared(r) && matches!(r["status"].as_str(), Some("not-run" | "stopped"))))
     }
 
+    async fn rescan_output(&self, h: &Bus) -> Result<()> {
+        let held = self.root_cleanup.clone().lock_owned().await;
+        let root = self.lane.cfg.root.clone();
+        let ids = tokio::task::spawn_blocking(move || {
+            let _held = held;
+            lane::unmarked_runs(&root)
+        })
+        .await??;
+        for id in ids {
+            self.schedule_cleanup(h, &id);
+        }
+        Ok(())
+    }
+
     async fn retire_output(&self, id: &str, diagnostic: bool) -> Result<()> {
         let held = self.root_cleanup.clone().lock_owned().await;
         ensure!(!self.lane.launcher.fenced(), RECOVERY);
@@ -2024,7 +2047,7 @@ impl Worker {
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || -> Result<()> {
             let _held = held;
-            if lane::unmarked(&root, &id) {
+            if lane::unmarked(&root, &id)? {
                 if diagnostic {
                     lane::retire_copy(&root, &id)?;
                 } else {
@@ -2053,7 +2076,8 @@ impl Worker {
         self.superseded(r)
             && field(r, "id").is_ok_and(|id| {
                 self.active.lock().unwrap().contains_key(id)
-                    || lane::unmarked(&self.lane.cfg.root, id)
+                    // A failed probe needs the same retry job as missing markers.
+                    || lane::unmarked(&self.lane.cfg.root, id).unwrap_or(true)
             })
     }
 
@@ -2117,7 +2141,7 @@ impl Worker {
             let name = t.to_string();
             self.remove_local(t, vec![id.into()]).await?;
             self.intake.lock().await.forget(&name, id);
-        } else if self.left_behind(r) {
+        } else if self.superseded(r) {
             let id = field(r, "id")?.to_owned();
             self.stop_local(&id).await;
             self.retire_output(&id, r["status"] != "pass").await?;

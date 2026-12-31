@@ -143,12 +143,14 @@ a renewed request can replace the marker by revision.
 
 Before a binding write the tester indexes the key, host and expected
 revision in a private document. The index alone cannot start work.
-Startup discovery and retries share a limit of 16 concurrent binding
-reads. An intent can outlive its writer even if no binding was sent.
-Unresolved keys share one watch per binding prefix. The worker logs
+Startup discovery and retries share a limit of 16 concurrent reads
+across bindings and their indexes. An intent can outlive its writer even if no binding was sent.
+Unresolved keys share one watch per binding prefix as discovery proceeds.
+A held queue write leaves other submissions free to start. The worker logs
 their count and oldest age. Reopening the watch recovers missed writes.
 While disconnected it also retries direct reads on the hub clock, backing
-off from one second to one minute. A newer binding revision retires the
+off from one second to one minute and rotating past stalled reads.
+A newer binding revision retires the
 intent. The binding itself remains for replay.
 
 While a run create awaits acknowledgement, the tester reads the row to
