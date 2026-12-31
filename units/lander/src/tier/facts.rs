@@ -31,7 +31,6 @@ pub(crate) struct Seen {
     /// Where an event ever showed risk-high. A later snapshot without it
     /// clears nothing.
     pub high: Issues,
-    pub raised: Issues,
     pub stay: Stay,
     /// Only original evidence after this EVT place can earn credit.
     pub after: u64,
@@ -260,16 +259,9 @@ pub(crate) fn require_ready(draft: bool) -> Result<()> {
 /// current comparison and read before consulting the matching flow row.
 pub(crate) fn bound(t: Target<'_>, originals: &[&Message]) -> Result<(Seen, bool)> {
     let mut high = Issues::new();
-    let mut raised = Issues::new();
     let mut note = |repo: &str, number: u64, names: Vec<String>| {
         if super::has_label(&names, "risk-high") {
             high.insert((short(repo), number));
-        }
-        if names
-            .iter()
-            .any(|name| hgl_ai_kit::landing::raises_tier(name))
-        {
-            raised.insert((short(repo), number));
         }
     };
     let mut pull = Pull::default();
@@ -302,15 +294,7 @@ pub(crate) fn bound(t: Target<'_>, originals: &[&Message]) -> Result<(Seen, bool
         0 => Stay::Opened,
         push => Stay::Push(push),
     };
-    Ok((
-        Seen {
-            high,
-            raised,
-            stay,
-            after,
-        },
-        pull.draft(t)?,
-    ))
+    Ok((Seen { high, stay, after }, pull.draft(t)?))
 }
 
 // Reuse the same head observations as the tier check. A read or label can

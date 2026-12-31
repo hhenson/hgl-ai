@@ -82,8 +82,6 @@ pub struct Figures {
     pub retry_seconds: u32,
     /// The longest wait between two looks at an open ask.
     pub recheck_seconds: u32,
-    /// How long a landing can require operator action before it raises an alarm.
-    pub operator_alarm_seconds: u32,
     /// How long a builder has to answer a gate request.
     pub ask_seconds: u32,
     /// How many asks have a gate under way at once. 1: only the first in line.
@@ -178,7 +176,6 @@ impl Default for Figures {
             retry_seconds: 30,
             refusal_retry_seconds: 3,
             recheck_seconds: 60,
-            operator_alarm_seconds: 300,
             ask_seconds: 30,
             gates_ahead: 6,
             batch: 16,
@@ -259,7 +256,6 @@ impl Figures {
             ("retry_seconds", self.retry_seconds),
             ("refusal_retry_seconds", self.refusal_retry_seconds),
             ("recheck_seconds", self.recheck_seconds),
-            ("operator_alarm_seconds", self.operator_alarm_seconds),
             ("ask_seconds", self.ask_seconds),
             ("gates_ahead", self.gates_ahead),
             ("risk_seconds", self.risk_seconds),
@@ -364,7 +360,7 @@ impl Figures {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
              refusal_retry_seconds {}, \
-             recheck_seconds {}, operator_alarm_seconds {}, ask_seconds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
+             recheck_seconds {}, ask_seconds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
              recipe_min_others {}, recipe_max_trains {}, train_recheck_seconds {}, stack_ahead {}, \
              risk_seconds {}, \
              git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, \
@@ -382,7 +378,6 @@ impl Figures {
             self.retry_seconds,
             self.refusal_retry_seconds,
             self.recheck_seconds,
-            self.operator_alarm_seconds,
             self.ask_seconds,
             self.gates_ahead,
             self.batch,

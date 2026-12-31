@@ -365,26 +365,7 @@ pub(crate) fn judge(doc: &Value, t: Target<'_>, full: &str, now: &Read<'_>) -> R
         let remembered = all().any(high);
         let mut events = names.iter().map(own_events);
         let seen = events.any(|name| now.seen.high.contains(&name));
-        let mut labels = subject(s, remembered, seen, left_out)?;
-        let raises = |r: &Value| {
-            r["label"]
-                .as_str()
-                .is_some_and(hgl_ai_kit::landing::raises_tier)
-        };
-        labels.high |= names
-            .iter()
-            .any(|name| now.seen.raised.contains(&own_events(name)))
-            || all().any(|r| raises(r) && identity(r).is_ok_and(|r| names.contains(&r)))
-            || s["transitions"]["latest"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(raises)
-            || labels
-                .current
-                .iter()
-                .any(|name| hgl_ai_kit::landing::raises_tier(name));
-        found.insert(id.clone(), labels);
+        found.insert(id.clone(), subject(s, remembered, seen, left_out)?);
     }
     let pr = found[&own].clone();
     let issue = found[&task].clone();

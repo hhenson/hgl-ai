@@ -28,15 +28,6 @@
       ],
       "pattern": "^[0-9a-f]{40}$"
     },
-    "operator_action": {
-      "type": "string",
-      "pattern": "^[ -~]{0,512}$",
-      "description": "A reason the current ask requires intervention."
-    },
-    "minimum_tier": {
-      "enum": [2, 3],
-      "description": "The minimum landing tier when the PR is missing its tier label or the label is below that minimum."
-    },
     "outcome": {
       "type": "string",
       "enum": [

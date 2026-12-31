@@ -312,7 +312,7 @@ async fn a_push_supersedes_the_step_and_old_evidence_cannot_reopen_it() {
 }
 
 #[tokio::test]
-async fn task_and_pr_labels_raise_the_tier_and_the_pr_floor_survives_removal() {
+async fn task_labels_and_pr_labels_raise_the_tier_independently() {
     let (p, _, ctx, _a) = answered().await;
     play(&ctx, &ready(4, HEAD, None)).await;
     play(&ctx, &pr(5, "opened-with-files", HEAD, Some(12))).await;
@@ -326,7 +326,7 @@ async fn task_and_pr_labels_raise_the_tier_and_the_pr_floor_survives_removal() {
     assert_eq!(c.assessment.bar, None);
     play(&ctx, &pr(8, "unlabelled", HEAD, None)).await;
     play(&ctx, &raise).await;
-    assert_eq!(one(&ctx).await.choice.unwrap().assessment.tier, 3);
+    assert_eq!(one(&ctx).await.choice.unwrap().assessment.tier, 2);
     labels(&p, &ctx, 9, "demo", 12, "sensitive").await;
     let c = one(&ctx).await.choice.unwrap();
     assert_eq!(c.class.risk, Risk::Sensitive);

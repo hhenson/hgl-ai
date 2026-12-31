@@ -319,16 +319,32 @@ pub(crate) fn pr_floors(labels: &[String]) -> Vec<String> {
     TIER_LABELS
         .into_iter()
         .map(|(_, name)| name)
-        .chain(["risk-high", "risk:sensitive"])
+        .chain(["risk-high"])
         .filter(|name| has_label(labels, name))
         .map(str::to_owned)
         .collect()
+}
+
+fn highest_tier(labels: &[String]) -> Option<u8> {
+    TIER_LABELS
+        .into_iter()
+        .find_map(|(tier, name)| has_label(labels, name).then_some(tier))
 }
 
 fn touches(files: &[String], prefixes: &[String]) -> bool {
     files
         .iter()
         .any(|path| prefixes.iter().any(|prefix| path.starts_with(prefix)))
+}
+
+// The v1 comparison has paths but no line counts. No small-fix discount.
+// Path lists belong to the landing file, never to a particular repository here.
+fn classify_diff(prefixes: &[String], files: &[String], risk_high: bool) -> u8 {
+    if risk_high || touches(files, prefixes) {
+        3
+    } else {
+        2
+    }
 }
 
 impl LandingSettings {
@@ -398,12 +414,16 @@ impl LandingSettings {
         class: Requirement,
     ) -> Result<Assessment, &'static str> {
         let gate = self.github.gate.get(repo).ok_or(NO_SETTINGS)?;
-        let high = class.risk == Risk::Sensitive
-            || issue.iter().chain(pr).any(|name| {
-                name.eq_ignore_ascii_case("risk-high") || hgl_ai_kit::landing::raises_tier(name)
-            });
+        let risk_high = [issue, pr]
+            .iter()
+            .any(|labels| has_label(labels, "risk-high"));
         let prefixes = gate.tier3_paths.as_deref().ok_or(NO_PATHS)?;
-        let tier = hgl_ai_kit::landing::minimum_tier(files, prefixes, high);
+        let mut tier = classify_diff(prefixes, files, risk_high)
+            .max(highest_tier(pr).unwrap_or(0))
+            .max(highest_tier(issue).unwrap_or(0));
+        if class.risk == Risk::Sensitive {
+            tier = tier.max(3);
+        }
         let bar = (gate.owner_bar
             && (gate.bar == Bar::Owner
                 || gate.signoff_paths.is_empty()
@@ -763,6 +783,47 @@ mod tests {
         for seq in [serde_json::Value::Null, (i64::MAX as u64 + 1).into()] {
             let row = serde_json::json!({"identity":"bridge.host-a","through_seq":seq});
             assert!(serde_json::from_value::<Revocation>(row).is_err(), "{seq}");
+        }
+    }
+
+    // The lander runs the same table. Mirror changes to its fixture here.
+    #[test]
+    fn the_review_requirement_follows_the_table() {
+        use serde_json::{Value, json};
+        let table: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/review-receipt.json")).unwrap();
+        let cases = table["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let gate = &table["gates"][case["gate"].as_str().unwrap()];
+            let settings: LandingSettings = serde_json::from_value(json!({
+                "github": {"gate": {"demo": gate}},
+                "landing": {"overriders": []}
+            }))
+            .unwrap();
+            let names =
+                |key: &str| serde_json::from_value::<Vec<String>>(case[key].clone()).unwrap();
+            let mut issue = names("issue");
+            issue.push("complexity:standard".into());
+            let assessment = settings
+                .for_routing(
+                    "demo",
+                    &[case["path"].as_str().unwrap().into()],
+                    &issue,
+                    &names("pr"),
+                    Requirement::parse(&issue).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                assessment,
+                serde_json::from_value::<Assessment>(json!({
+                    "tier": case["tier"],
+                    "review_receipt": case["review_receipt"],
+                    "bar": case["bar"]
+                }))
+                .unwrap(),
+                "{case}"
+            );
         }
     }
 

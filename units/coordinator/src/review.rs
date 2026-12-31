@@ -288,10 +288,7 @@ impl History {
         self.seen.insert(id.to_owned());
         // No actor is stamped on a label snapshot. Only proof of an owner
         // removal could clear the observed risk-high floor.
-        self.issue_risk_high |= crate::tier::has_label(&names, "risk-high")
-            || names
-                .iter()
-                .any(|name| hgl_ai_kit::landing::raises_tier(name));
+        self.issue_risk_high |= crate::tier::has_label(&names, "risk-high");
         if current {
             self.issue_labels = Some(names);
         }

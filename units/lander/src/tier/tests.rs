@@ -129,44 +129,6 @@ fn shared_landing_examples_and_invalid_settings() {
 }
 
 #[test]
-fn a_closing_issues_former_sensitive_risk_sets_the_minimum() {
-    let examples: BTreeMap<String, Value> = serde_json::from_str(include_str!(concat!(
-        env!("OUT_DIR"),
-        "/risk-examples.json"
-    )))
-    .unwrap();
-    let mut doc = examples["asked-for-a-landing"].clone();
-    let head = doc["read"]["head"].as_str().unwrap().to_owned();
-    let target = Target {
-        repo: "demo",
-        issue: 12,
-        pr: 40,
-        head: &head,
-        main: "",
-    };
-    let subjects = doc["read"]["subjects"].as_array_mut().unwrap();
-    subjects[0]["labels"]["names"] = json!(["tier-2"]);
-    subjects[1]["labels"]["names"] = json!(["bug", "risk:ordinary"]);
-    subjects[2]["labels"]["names"] = json!(["risk:ordinary"]);
-    subjects[2]["transitions"]["latest"][0]["label"] = json!("risk:sensitive");
-    let seen = Seen {
-        high: Issues::new(),
-        raised: Issues::new(),
-        stay: Stay::Opened,
-        after: 0,
-    };
-    let read = risk::Read {
-        events: &[],
-        issues: &risk::named(&doc),
-        seen: &seen,
-    };
-    let labels = risk::judge(&doc, target, "acme/demo", &read).unwrap();
-    let gate: Gate = serde_json::from_value(json!({"tier3_paths":[]})).unwrap();
-    let err = gate.assess(&paths(["src/a"]), &labels).unwrap_err();
-    assert_eq!(err.downcast_ref::<TierBelowMinimum>().unwrap().minimum, 3);
-}
-
-#[test]
 fn tier_paths_and_precedence() {
     let gate = Gate::read(
         &json!({"github":{"gate":{"demo":{

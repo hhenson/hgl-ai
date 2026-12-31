@@ -665,10 +665,7 @@ impl Pull {
                 self.after_close(o);
             }
             if let Change::Labels(names) = &o.change {
-                self.risk_high |= crate::tier::has_label(names, "risk-high")
-                    || names
-                        .iter()
-                        .any(|name| hgl_ai_kit::landing::raises_tier(name));
+                self.risk_high |= crate::tier::has_label(names, "risk-high");
             }
             self.stamp(
                 o.at(),

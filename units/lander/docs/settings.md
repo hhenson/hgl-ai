@@ -19,7 +19,6 @@
 | `figures.lease_refreshes` | 3 | looks within one lease, at least 2 |
 | `figures.lease_retries` | 1 | new leases tried for one ask after a lost one |
 | `figures.recheck_seconds` | 60 | longest wait before another look, within the share above |
-| `figures.operator_alarm_seconds` | 300 | Time a landing must continuously require operator action before the lander warns in the `landing` health check. |
 | `figures.refusal_retry_seconds` | 3 | wait after a refused push, once fenced and settled |
 | `figures.retry_seconds` | 30 | wait after other errors |
 | `figures.ask_seconds` | 30 | wait for a gate request or cancellation reply |

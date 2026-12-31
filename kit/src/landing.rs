@@ -5,30 +5,6 @@ pub use visit::{Change, Transition, Visit};
 
 use serde_json::Value;
 
-/// Labels that establish tier 3 even after they cease to be current.
-pub fn raises_tier(label: &str) -> bool {
-    ["risk:sensitive", "tier-3"]
-        .iter()
-        .any(|name| label.eq_ignore_ascii_case(name))
-}
-
-/// Both routing and landing start at tier 2 and use the same path and risk floor.
-pub fn minimum_tier<'a>(
-    files: impl IntoIterator<Item = &'a String>,
-    prefixes: &[String],
-    high: bool,
-) -> u8 {
-    if high
-        || files
-            .into_iter()
-            .any(|path| prefixes.iter().any(|p| path.starts_with(p)))
-    {
-        3
-    } else {
-        2
-    }
-}
-
 /// Callers select entries, join lines and apply output limits or markup.
 #[derive(Clone, Copy)]
 pub enum ExceptionStyle {

@@ -1,0 +1,24 @@
+{
+  "gates": {
+    "waives-2": {"tier3_paths": ["sensitive/"], "tiers": {"2": {"review_receipt": false}}},
+    "only-3": {"tier3_paths": [], "review_receipt": false, "tiers": {"3": {"review_receipt": true}}},
+    "none-set": {"tier3_paths": []},
+    "architect": {"tier3_paths": [], "review_receipt": false, "owner_bar": true, "signoff_paths": ["design/"]},
+    "owner": {"tier3_paths": [], "review_receipt": false, "owner_bar": true, "bar": "owner"}
+  },
+  "cases": [
+    {"gate": "waives-2", "path": "src/a", "issue": ["risk:ordinary"], "pr": ["tier-2"], "tier": 2, "review_receipt": false, "bar": null, "below": false},
+    {"gate": "waives-2", "path": "src/a", "issue": ["risk:ordinary"], "pr": ["tier-3"], "tier": 3, "review_receipt": true, "bar": null, "below": false},
+    {"gate": "waives-2", "path": "sensitive/a", "issue": ["risk:low"], "pr": ["tier-3"], "tier": 3, "review_receipt": true, "bar": null, "below": false},
+    {"gate": "waives-2", "path": "sensitive/a", "issue": ["risk:low"], "pr": ["tier-2"], "tier": 3, "review_receipt": true, "bar": null, "below": true},
+    {"gate": "waives-2", "path": "src/a", "issue": ["risk:sensitive"], "pr": ["tier-2"], "tier": 3, "review_receipt": true, "bar": null, "below": true},
+    {"gate": "waives-2", "path": "src/a", "issue": ["risk:ordinary", "tier-3"], "pr": ["tier-2"], "tier": 3, "review_receipt": true, "bar": null, "below": true},
+    {"gate": "waives-2", "path": "src/a", "issue": ["risk:ordinary"], "pr": ["tier-2", "risk-high"], "tier": 3, "review_receipt": true, "bar": null, "below": true},
+    {"gate": "only-3", "path": "src/a", "issue": ["risk:ordinary"], "pr": ["tier-2"], "tier": 2, "review_receipt": false, "bar": null, "below": false},
+    {"gate": "only-3", "path": "src/a", "issue": ["risk:sensitive"], "pr": ["tier-3"], "tier": 3, "review_receipt": true, "bar": null, "below": false},
+    {"gate": "none-set", "path": "src/a", "issue": ["risk:low"], "pr": ["tier-2"], "tier": 2, "review_receipt": true, "bar": null, "below": false},
+    {"gate": "architect", "path": "src/a", "issue": ["risk:ordinary"], "pr": ["tier-2"], "tier": 2, "review_receipt": false, "bar": null, "below": false},
+    {"gate": "architect", "path": "design/a", "issue": ["risk:ordinary"], "pr": ["tier-2"], "tier": 2, "review_receipt": true, "bar": "architect", "below": false},
+    {"gate": "owner", "path": "src/a", "issue": ["risk:ordinary"], "pr": ["tier-2"], "tier": 2, "review_receipt": false, "bar": "owner", "below": false}
+  ]
+}
