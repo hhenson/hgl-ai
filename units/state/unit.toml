@@ -9,7 +9,7 @@ provides = [
   "override.state.v1", "override.state.v2",
 ]
 consumes = [
-  "up.v1", "override-record.v1", "doc.rules.v2",
+  "up.v1", "override-record.v1", "doc.rules.v2", "doc.builder.build.v2",
   "evt.bridge.account.v1",
   "evt.bridge.drain.v2",
   "evt.bridge.host.v1",
