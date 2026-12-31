@@ -380,3 +380,34 @@ fn both_comparisons_keep_as_many_lines() {
         );
     }
 }
+
+#[test]
+fn lines_that_stay_pay_for_no_move() {
+    let (short, long) = (steps(2..12), steps(1..12));
+    let base = [(A, short.as_str()), (B, &long)];
+    // Only the last line of B goes, or all but nine lines of it, which stay.
+    for rest in [steps(1..11), steps(2..11)] {
+        let told = found(&base, &[(A, &short), (B, &rest), (C, &short)]);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].0 == C && told[0].3.contains(A), "{told:?}");
+    }
+    assert_eq!(found(&base, &[(A, &short), (C, &short)]), []);
+}
+
+#[test]
+fn a_block_is_moved_as_often_as_it_goes() {
+    let blocks = |name: &str, count: usize| -> String {
+        let block = steps(0..10);
+        (0..count)
+            .map(|n| format!("{block}{name}({n});\n"))
+            .collect()
+    };
+    let old = blocks("old", 200);
+    assert_eq!(found(&[(A, &old)], &[(B, &blocks("new", 200))]), []);
+    // The one that is more than went is a copy.
+    let told = found(&[(A, &old)], &[(B, &blocks("new", 201))]);
+    assert_eq!(told.len(), 1, "{told:?}");
+    // A copy of each block that stays is told, past the limit too.
+    let told = found(&[(A, &old)], &[(A, &old), (B, &blocks("new", 100))]);
+    assert_eq!(told.len(), 100, "{told:?}");
+}

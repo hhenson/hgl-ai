@@ -86,9 +86,11 @@ impl Place {
         }
     }
 
-    fn back(self) -> Option<Self> {
-        let start = self.start.checked_sub(1)?;
-        Some(Self { start, ..self })
+    fn back(self, lines: usize) -> Self {
+        Self {
+            start: self.start - lines,
+            ..self
+        }
     }
 }
 
@@ -108,16 +110,6 @@ struct File {
 }
 
 impl File {
-    /// Whether the window at `start` stands in the old text as it is.
-    fn stays(&self, start: usize) -> Option<usize> {
-        let kept = self.kept.get(start..start + RUN)?;
-        let first = kept[0]?;
-        let mut places = kept.iter().zip(first..);
-        places
-            .all(|(&place, at)| place == Some(at))
-            .then_some(first)
-    }
-
     fn is_new(&self, start: usize) -> bool {
         self.new.get(start) == Some(&true)
     }
@@ -307,27 +299,25 @@ impl Tree {
         Ok(())
     }
 
-    /// Which lines of the changed files are moved. Text that stays as it is gives none and
-    /// needs none.
+    /// Which lines of the changed files are moved: added lines, from lines that are removed.
     fn find_moves(&mut self) {
         // One text for each side. No open window spans two files.
         let mut stay: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
         let (mut text, mut open) = (Vec::new(), Vec::new());
-        let changed = |file: &&File| !file.new.is_empty();
-        for file in self.files.values().filter(changed) {
-            let at = |start| file.stays(start);
-            let starts = 0..file.lines.text.len();
-            stay.entry(&file.was)
-                .or_default()
-                .extend(starts.clone().filter_map(at));
-            open.extend(starts.map(|start| start < file.new.len() && at(start).is_none()));
+        for file in self.files.values() {
+            let kept = file.kept.iter().flatten();
+            stay.entry(&file.was).or_default().extend(kept);
+        }
+        for file in self.files.values().filter(|file| !file.new.is_empty()) {
+            open.extend((0..file.lines.text.len()).map(|start| file.is_new(start)));
             text.extend(&file.lines.text);
         }
         let (mut old_text, mut old_open) = (Vec::new(), Vec::new());
         for (path, lines) in &self.old {
             let stay = stay.get(path.as_str());
             old_open.extend((0..lines.text.len()).map(|start| {
-                start + RUN <= lines.text.len() && !stay.is_some_and(|stay| stay.contains(&start))
+                start + RUN <= lines.text.len()
+                    && stay.is_none_or(|stay| stay.range(start..start + RUN).next().is_none())
             }));
             old_text.extend(&lines.text);
         }
@@ -337,7 +327,7 @@ impl Tree {
             open: old_open,
         };
         let mut moved = vec![false; text.len()];
-        for piece in pieces(&head, &old, false) {
+        for piece in pieces(head, old, false) {
             moved[range(piece.left, piece.lines)].fill(true);
         }
         let mut moved = moved.into_iter();
@@ -411,19 +401,27 @@ impl Tree {
     fn copies(&self, file: usize, credits: &mut Credits) -> Vec<Copy> {
         let read = &self.files[&file];
         let mut copies = Vec::new();
+        // By the pair of places, the last window of the run that was found there.
+        let mut found: HashMap<(usize, isize), usize> = HashMap::new();
         for (start, window) in read.lines.windows().filter(|(at, _)| read.is_new(*at)) {
             let place = Place { file, start };
             for &of in &self.places[&window] {
                 let Some(weight) = self.weight(place, of) else {
                     continue;
                 };
-                let before = place.back().zip(of.back());
-                if before.and_then(|(place, of)| self.weight(place, of)) == Some(weight) {
+                let pair = (of.file, of.start as isize - start as isize);
+                if found.get(&pair).is_some_and(|&last| start <= last) {
                     continue;
                 }
                 let more = (1..)
                     .take_while(|&n| self.weight(place.on(n), of.on(n)) == Some(weight))
                     .count();
+                found.insert(pair, start + more);
+                // The list of places may leave out the one that the run begins with.
+                let back = (1..=start.min(of.start))
+                    .take_while(|&n| self.weight(place.back(n), of.back(n)) == Some(weight))
+                    .count();
+                let (place, of, more) = (place.back(back), of.back(back), back + more);
                 // In one file a run ends where its other place begins.
                 let most = if place.file == of.file {
                     place.start.abs_diff(of.start)
@@ -473,7 +471,7 @@ impl Tree {
                 Side { text, open }
             };
             let (left, right) = (side(&here, &old.text), side(&there, &old_other.text));
-            let pieces = pieces(&left, &right, file.was == other.was);
+            let pieces = pieces(left, right, file.was == other.was);
             let sum = |of: &dyn Fn(&pieces::Piece) -> usize| pieces.iter().map(of).sum::<usize>();
             let left = sum(&|piece| shared(&range(piece.left, piece.lines), &here));
             left.min(sum(&|piece| {
