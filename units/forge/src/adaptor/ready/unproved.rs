@@ -1,9 +1,9 @@
 //! Readies whose head the forge's two histories do not prove (hgl-ai#7278). A webhook
 //! of the push can be lost, so none is waited for: a second read of the histories
 //! settles what only their lag speaks against, and a Ready that stays unproved is
-//! refused, which tells its worker. A restart begins both waits anew.
+//! refused, which tells its worker and the operator. A restart begins both waits anew.
 use super::Refusal;
-use super::{Cause, Ingress, Result, Stop, To, Work, digest, failed, holed, retry};
+use super::{Cause, Ingress, Result, Stop, Work, digest, failed, holed, retry};
 use crate::adaptor::sync::{NO_PUSH, Position, Progress, Unplaced};
 use hgl_ai_kit::{Hub, Time};
 use std::collections::BTreeMap;
@@ -16,7 +16,13 @@ struct Wait {
     since: Time,
     /// What the last read showed, and since when each read has shown it.
     shown: Option<(String, Time)>,
+    /// The first and the last of the reads that failed one after another.
+    unread: Option<(Time, Time)>,
 }
+
+/// More seconds than this without an attempt that came as far as the histories: the
+/// forge itself was away, and the count of failed reads begins anew.
+const AWAY_S: u32 = 120;
 
 /// So many seconds have passed.
 fn past(from: Time, to: Time, seconds: u32) -> bool {
@@ -39,7 +45,9 @@ impl Unproved {
         let wait = waits.entry(id.to_owned()).or_insert(Wait {
             since: ended,
             shown: None,
+            unread: None,
         });
+        wait.unread = None;
         let first = wait
             .shown
             .take()
@@ -47,6 +55,21 @@ impl Unproved {
         let settled = first.as_ref().is_some_and(|(_, at)| past(*at, began, s));
         wait.shown = first.or(shown.map(|shown| (shown, ended)));
         settled
+    }
+
+    /// Whether the reads of the histories alone have failed for so long: all that the
+    /// Ready read of the forge before them was answered.
+    fn unread(&self, id: &str, now: Time, seconds: u32) -> bool {
+        let mut waits = self.waits();
+        let wait = waits.entry(id.to_owned()).or_insert(Wait {
+            since: now,
+            shown: None,
+            unread: None,
+        });
+        let first = wait.unread.filter(|(_, last)| !past(*last, now, AWAY_S));
+        let first = first.map_or(now, |(first, _)| first);
+        wait.unread = Some((first, now));
+        past(first, now, seconds)
     }
 
     fn over(&self, id: &str, now: Time, seconds: u32) -> bool {
@@ -70,53 +93,56 @@ pub(super) fn place(
     } = work;
     let now = hub.clock().now();
     let figures = ingress.refusals.figures();
-    let problem = match found {
+    // Why it waits, whether for too long, and what helps.
+    let (why, over, help) = match found {
         Ok(position) => return Ok(position),
         // The forge gave no usable answer. That says nothing of the head.
-        Err(Unplaced::Status(status)) if status != NO_PUSH => {
-            return Err(failed(status, WHAT, branch));
-        }
-        Err(Unplaced::Unsettled(position)) => {
-            // Also what else was seen of the branch: anything new begins the pause again.
-            let shown = digest(&(head, position.push, position.updates, progress));
-            if ingress
-                .unproved
-                .again(id, Some(shown), began, now, figures.settle_s)
-            {
-                return Ok(position);
-            }
-            None
-        }
-        Err(other) => {
-            ingress
-                .unproved
-                .again(id, None, began, now, figures.settle_s);
-            Some(other)
-        }
-    };
-    // Another push does not put these two right.
-    let (why, to) = match problem {
-        Some(Unplaced::Hole(hole)) => (holed(&hole, branch), To::Operator),
-        Some(Unplaced::Status(status)) => (failed(status, WHAT, branch), To::Operator),
-        _ => (
-            retry(format_args!(
-                "the forge's timeline and activity feed do not prove yet how branch {branch} \
-                 came to {head}"
-            )),
-            To::Worker,
+        Err(Unplaced::Status(status)) if status != NO_PUSH => (
+            failed(status, WHAT, branch),
+            ingress.unproved.unread(id, now, figures.unproved_s),
+            "once the forge answers that read, ask Ready again. Another commit does not help",
         ),
+        Err(found) => {
+            // Also what else was seen of the branch: anything new begins the pause again.
+            let shown = match &found {
+                Unplaced::Unsettled(at) => Some(digest(&(head, at.push, at.updates, progress))),
+                _ => None,
+            };
+            let unproved = &ingress.unproved;
+            let settled = unproved.again(id, shown, began, now, figures.settle_s);
+            let over = unproved.over(id, now, figures.unproved_s);
+            match found {
+                Unplaced::Unsettled(position) if settled => return Ok(position),
+                Unplaced::Hole(hole) => (
+                    holed(&hole, branch),
+                    over,
+                    "once the forge shows that push, ask Ready again. Another commit does not help",
+                ),
+                Unplaced::Status(status) => (
+                    failed(status, WHAT, branch),
+                    over,
+                    "once that is right, ask Ready again. Another commit does not help",
+                ),
+                Unplaced::Unproved | Unplaced::Unsettled(_) => (
+                    retry(format_args!(
+                        "the forge's timeline and activity feed do not prove yet how branch \
+                         {branch} came to {head}"
+                    )),
+                    over,
+                    "push a distinct commit, then ask Ready again",
+                ),
+            }
+        }
     };
-    if !ingress.unproved.over(id, now, figures.unproved_s) {
+    if !over {
         return Err(why);
     }
-    let help = match to {
-        To::Worker => "push a distinct commit, then ask Ready again",
-        To::Operator => "put that right, then have the worker ask Ready again",
-    };
     let line = format!(
-        "{}. It has waited for {} seconds: {help}",
+        "{}. The Ready of {head} has waited for {} seconds: {help}",
         why.why(),
         figures.unproved_s
     );
-    Err(Stop::Refused(Refusal::new(Cause::Comparison, line).to(to)))
+    Err(Stop::Refused(
+        Refusal::new(Cause::Comparison, line).for_both(),
+    ))
 }

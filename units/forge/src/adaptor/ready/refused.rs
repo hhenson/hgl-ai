@@ -42,6 +42,10 @@ pub(in crate::adaptor) struct Refusal {
     pub line: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     paths: Vec<String>,
+    /// The operator is told as well as the worker, by an event of its own. This is not
+    /// in the event.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    both: bool,
 }
 
 fn clean(line: &str) -> String {
@@ -59,6 +63,7 @@ impl Refusal {
             to,
             line: clean(&line),
             paths: Vec::new(),
+            both: false,
         }
     }
 
@@ -77,6 +82,12 @@ impl Refusal {
     pub(super) fn to(mut self, to: To) -> Self {
         self.to = to;
         self
+    }
+
+    /// To the worker, and to the operator too.
+    pub(super) fn for_both(mut self) -> Self {
+        self.both = true;
+        self.to(To::Worker)
     }
 
     pub(super) fn paths<'a>(mut self, paths: impl Iterator<Item = &'a String>) -> Self {
@@ -98,6 +109,11 @@ fn key(id: &str) -> String {
 
 fn event_id(id: &str) -> String {
     format!("refused-{}", digest(id))
+}
+
+/// Of the operator's event, where both are told.
+fn operators_id(id: &str) -> String {
+    format!("refused-{}", digest(&(id, "operator")))
 }
 
 /// Whether the hub has the event, for an unskip: an error would end it for good.
@@ -134,7 +150,6 @@ pub(super) async fn publish(
 ) -> Result<Refusal> {
     let untold = |_| Stop::Stuck("the hub did not take the refusal of the Ready".into());
     let key = key(id);
-    let event = event_id(id);
     let (mut saved, revision, new) = match hub.doc_get(&key).await.map_err(untold)? {
         Some(doc) => {
             let mut saved = serde_json::from_value::<Saved>(doc.value).map_err(|_| hub_away())?;
@@ -153,13 +168,25 @@ pub(super) async fn publish(
     if saved.sent {
         return Ok(saved.refusal);
     }
-    // The answer to an earlier attempt can have been lost. The hub knows a
-    // repeated id for a short time only, and this read is of the whole stream.
-    if new || hub.fetch(&event).await.map_err(untold)?.is_none() {
-        let mut body = json!(saved.refusal);
-        body["ready"] = json!(id);
-        let draft = Draft::new(KIND, body).id(event).about(about);
-        hub.publish(draft).await.map_err(untold)?;
+    // The worker's is the last: a reader that keeps one of them keeps that.
+    let operators = saved.refusal.both.then(|| (operators_id(id), To::Operator));
+    for (event, to) in operators
+        .into_iter()
+        .chain([(event_id(id), saved.refusal.to)])
+    {
+        // The answer to an earlier attempt can have been lost. The hub knows a
+        // repeated id for a short time only, and this read is of the whole stream.
+        if new || hub.fetch(&event).await.map_err(untold)?.is_none() {
+            let told = Refusal {
+                to,
+                both: false,
+                ..saved.refusal.clone()
+            };
+            let mut body = json!(told);
+            body["ready"] = json!(id);
+            let draft = Draft::new(KIND, body).id(event).about(about.clone());
+            hub.publish(draft).await.map_err(untold)?;
+        }
     }
     saved.sent = true;
     let marked = hub.doc_update(&key, json!(saved), revision).await;

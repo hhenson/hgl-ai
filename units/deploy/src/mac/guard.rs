@@ -17,7 +17,7 @@ use tokio::signal::unix::{SignalKind, signal};
 /// Set for the agent: its standard input is a socket that takes one byte once it is ready.
 const GUARDED: &str = "HGL_AI_DEPLOY_GUARD";
 /// For the agent to be ready, as `agent_start_seconds` of install.
-const START: Duration = Duration::from_secs(300);
+pub(crate) const START: Duration = Duration::from_secs(300);
 
 /// The agent does its work from here on. Nothing happens without a guard.
 pub(crate) fn tell_ready() {

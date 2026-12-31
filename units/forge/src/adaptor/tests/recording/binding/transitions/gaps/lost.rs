@@ -167,3 +167,125 @@ async fn a_push_notice_that_failed_is_tried_again_until_it_is_taken() {
     let events = snapshots(&bus);
     assert_eq!(events.last().unwrap().body["push"], 82);
 }
+
+// The forge answers all but the histories.
+#[tokio::test(start_paused = true)]
+async fn histories_that_stay_unread_are_told() {
+    let (bus, clock, state, ingress) = clocked().await;
+    state.lock().unwrap().first_push();
+    let next = at(&ingress, &state, NEXT);
+    state.lock().unwrap().timeline_unavailable = true;
+    for _ in 0..3 {
+        stuck(apply(&ingress, &next).await);
+        clock.advance(seconds(100));
+    }
+    let Handled::Refused(why) = apply(&ingress, &next).await else {
+        panic!("not refused");
+    };
+    for part in ["no usable answer", NEXT, "Another commit does not help"] {
+        assert!(why.contains(part), "{why}");
+    }
+    drop(bus);
+}
+
+const LAST: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+/// The feed has the pushes A, B and C, and the timeline has A and C.
+fn lost_row(state: &StdMutex<Forge>) {
+    let mut f = state.lock().unwrap();
+    f.ref_updates = vec![NEXT, RETURN, LAST];
+    f.timeline = json!([push(81, HEAD), push(82, NEXT), push(84, LAST)]);
+}
+
+// As on pull request 7247. The clock does not move, so no pause is in this.
+#[tokio::test(start_paused = true)]
+async fn a_push_with_no_timeline_row_does_not_hold_the_next_ones() {
+    // Whether a Ready was at B, and whether the webhook of C comes first.
+    for (ready, hook) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (bus, _, state, ingress) = clocked().await;
+        state.lock().unwrap().first_push();
+        let a = at(&ingress, &state, NEXT);
+        assert_eq!(apply(&ingress, &a).await, Handled::Done);
+        // The row of B is not there, and never comes. B is the live head.
+        let b = at(&ingress, &state, RETURN);
+        state.lock().unwrap().ref_updates.push(RETURN);
+        if ready {
+            stuck(apply(&ingress, &b).await);
+        }
+        let c = at(&ingress, &state, LAST);
+        lost_row(&state);
+        if hook {
+            assert_eq!(delivery(&ingress, sync_hook(&state)).await, Ok(()));
+        }
+        assert_eq!(apply(&ingress, &c).await, Handled::Done);
+        let pushes = |bus: &MemoryHub| -> Vec<Value> {
+            let events = snapshots(bus).into_iter();
+            let pushes = events.map(|e| e.body["push"].clone());
+            pushes.filter(|push| !push.is_null()).collect()
+        };
+        assert_eq!(pushes(&bus), [82, 84], "B has no event of its own");
+        let last = snapshots(&bus).pop().unwrap();
+        assert_eq!(last.body["whole"], true);
+        assert_eq!(last.env.about.unwrap().head.as_deref(), Some(LAST));
+        // Nor does it hold a later push, also after a restart.
+        let restarted = start(&bus, &state);
+        let d = fresh_head(&restarted, &state, 85);
+        assert_eq!(apply(&restarted, &d).await, Handled::Done);
+        assert_eq!(pushes(&bus), [82, 84, 85]);
+    }
+}
+
+// Nor where the webhook of B failed while the pull request was still at A.
+#[tokio::test(start_paused = true)]
+async fn a_push_with_no_row_and_a_failed_webhook_does_not_hold_the_next_one() {
+    let (bus, _, state, ingress) = clocked().await;
+    state.lock().unwrap().first_push();
+    let a = at(&ingress, &state, NEXT);
+    assert_eq!(apply(&ingress, &a).await, Handled::Done);
+    at(&ingress, &state, RETURN);
+    let hook = sync_hook(&state);
+    {
+        let mut f = state.lock().unwrap();
+        f.pulls[1]["head"]["sha"] = json!(NEXT);
+        f.pulls[1]["updated_at"] = json!("2026-12-18T17:00:01Z");
+    }
+    assert_eq!(delivery(&ingress, hook).await, Err(StatusCode::BAD_GATEWAY));
+    let c = at(&ingress, &state, LAST);
+    lost_row(&state);
+    {
+        let mut f = state.lock().unwrap();
+        let later = json!("2026-12-18T17:00:02Z");
+        f.timeline[2]["created_at"] = later.clone();
+        f.pulls[1]["updated_at"] = later;
+    }
+    assert_eq!(apply(&ingress, &c).await, Handled::Done);
+    assert_eq!(snapshots(&bus).last().unwrap().body["whole"], true);
+}
+
+// What a missing row does not prove.
+#[tokio::test(start_paused = true)]
+async fn a_missing_row_proves_no_repeated_or_unrecorded_head() {
+    for (updates, rows) in [
+        // C twice: the row can be of either.
+        (vec![NEXT, LAST, RETURN, LAST], vec![(82, NEXT), (84, LAST)]),
+        // The last row is not of the live head.
+        (vec![NEXT, RETURN, LAST], vec![(82, NEXT), (83, RETURN)]),
+        // A row that the feed has no update for.
+        (vec![NEXT, LAST], vec![(82, NEXT), (83, RETURN), (84, LAST)]),
+        (
+            vec![RETURN, NEXT, LAST],
+            vec![(82, NEXT), (83, RETURN), (84, LAST)],
+        ),
+    ] {
+        let (bus, _, state, ingress) = clocked().await;
+        let c = at(&ingress, &state, LAST);
+        {
+            let mut f = state.lock().unwrap();
+            f.ref_updates = updates.clone();
+            let rows = rows.iter().map(|(id, head)| push(*id, head));
+            f.timeline = json!([vec![push(81, HEAD)], rows.collect()].concat());
+        }
+        stuck(apply(&ingress, &c).await);
+        assert_eq!(snapshots(&bus).len(), 1, "{updates:?} {rows:?}");
+    }
+}

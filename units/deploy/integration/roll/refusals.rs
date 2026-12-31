@@ -248,6 +248,7 @@ async fn a_refused_clear_of_a_restart_hold_is_asked_again() {
     f.opts.agent = Some(hgl_ai_deploy::local::Config {
         platform: "linux-x86_64".into(),
         units: Default::default(),
+        observed: Default::default(),
         reboot: "/reboot".into(),
         lock: "/lock".into(),
     });

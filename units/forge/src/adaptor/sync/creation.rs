@@ -70,6 +70,18 @@ impl Opened {
             .get(&(close, reopen))
             .map(|&action| (reopen, action))
     }
+
+    /// How many updates come before the reopen that this row follows, if the feed has
+    /// shown that reopen.
+    fn after_reopen(&self, row: &Target, progress: &super::Progress) -> Option<usize> {
+        let (close, reopen) = row.reopen?;
+        let (_, action) = progress
+            .reopen_action
+            .filter(|(id, _)| *id == reopen)
+            .or_else(|| self.reopen_action(close, reopen))?;
+        let before = |row: &Value| row["id"].as_u64() <= Some(action);
+        Some(self.updates.partition_point(before))
+    }
 }
 
 impl History {
@@ -231,13 +243,7 @@ fn positions(
         };
         // The activity pair can arrive after the reopen snapshot.
         // With no matching pair, retain the earliest candidate.
-        if let Some((close, reopen)) = run[0].reopen
-            && let Some((_, action)) = progress
-                .reopen_action
-                .filter(|(id, _)| *id == reopen)
-                .or_else(|| feed.reopen_action(close, reopen))
-        {
-            let prefix = updates.partition_point(|row| row["id"].as_u64() <= Some(action));
+        if let Some(prefix) = feed.after_reopen(&run[0], progress) {
             first = first.max(prefix);
         }
         let last = if run[0].reopen.is_some() { latest } else { 0 };
@@ -260,6 +266,45 @@ fn positions(
         return Err(UPSTREAM);
     }
     Ok(positions)
+}
+
+// Forgejo can record a push in the feed and never write its timeline row, so waiting
+// for the row does not end (hgl-ai#7278). The feed is still the whole chain of
+// updates. Where the last row is of the push to the live head, and the branch was
+// there only once, no other visit can be meant. The rows before it take the latest
+// updates that they fit, in order. The rest of the updates have no row.
+fn positions_with_lost_rows(
+    tips: &[String],
+    feed: &Opened,
+    targets: &[Target],
+    progress: &super::Progress,
+) -> Option<Vec<usize>> {
+    let (tip, earlier) = tips.split_last()?;
+    let last = targets.last()?;
+    // Unread activity is not a lost row.
+    if feed.cut || last.head.as_ref() != Some(tip) || earlier.contains(tip) {
+        return None;
+    }
+    let mut positions = Vec::with_capacity(targets.len());
+    let mut end = feed.updates.len();
+    for row in targets.iter().rev() {
+        // A visit of the closed period is none of a push after it.
+        let first = match row.reopen {
+            Some(_) => feed.after_reopen(row, progress)?,
+            None => 0,
+        };
+        let edge = (first..end).rev().find(|&edge| {
+            row.before.as_ref().is_none_or(|sha| sha == &tips[edge])
+                && row.head.as_ref().is_none_or(|sha| sha == &tips[edge + 1])
+                && progress.verified_position.is_none_or(|(id, count)| {
+                    row.id != id || count == feed.base + (edge + 1) as u64
+                })
+        })?;
+        positions.push(edge);
+        end = edge;
+    }
+    positions.reverse();
+    (positions.last() == Some(&(feed.updates.len() - 1))).then_some(positions)
 }
 
 impl Opened {
@@ -418,8 +463,12 @@ impl<'a> Feed<'a> {
         if pull["head"]["sha"] != *tip {
             return Err(Unplaced::Unproved);
         }
-        let positions =
-            positions(&tips, &feed, targets, progress).map_err(|_| Unplaced::Unproved)?;
+        let (positions, lost_rows) = match positions(&tips, &feed, targets, progress) {
+            Ok(positions) => (positions, false),
+            Err(_) => positions_with_lost_rows(&tips, &feed, targets, progress)
+                .map(|positions| (positions, true))
+                .ok_or(Unplaced::Unproved)?,
+        };
         let anchor = feed.anchor(&tips, targets, &positions, matched_push);
         let mut remaining = targets.iter().zip(positions).peekable();
         let mut visits = 0;
@@ -446,7 +495,8 @@ impl<'a> Feed<'a> {
             // return would be among the updates here.
             if first && target.id > progress.through {
                 first = false;
-                if matched
+                // A push with no row is not later than the next one that has a row.
+                if (matched || lost_rows)
                     && let Some(&at) = progress.revisions.get(&pair[0])
                     && indexed.remove(&pair[0])
                 {
@@ -960,10 +1010,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_missing_row_requires_both_the_saved_opening_and_a_matching_first_action() {
-        for (opening, first) in [
-            (None, action(13, A, B)),
-            (Some(B), action(13, C, B)),
-            (Some(B), action(13, A, C)),
+        // With no saved opening, B is a push with no row of its own.
+        let counted = Ok((Some(82), 2));
+        for (opening, first, found) in [
+            (None, action(13, A, B), counted),
+            (Some(B), action(13, C, B), Err(UPSTREAM)),
+            (Some(B), action(13, A, C), Err(UPSTREAM)),
         ] {
             let (repo, pull, seen) = restart(
                 json!({"through":0,"moves":[],"empty_opening":opening}),
@@ -973,7 +1025,7 @@ mod tests {
             );
             assert_eq!(
                 current_position(&repo, 7, &pull, &seen, true, None).await,
-                Err(UPSTREAM)
+                found
             );
         }
     }

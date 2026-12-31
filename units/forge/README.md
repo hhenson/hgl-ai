@@ -60,8 +60,8 @@ answer_wait_s = 300   # how long `hgl-ai forge override` waits for the answer
 | --- | --- |
 | A webhook was lost, or an unknown count of threads | `read REPO N` |
 | A Ready that waits for the forge, its history, a row or a file of another version | Mend what the health check `ready-*` names, or `skip` its ID. The task's next Ready goes on |
-| A Ready whose reason names a commit with no recorded push | None confirms the head yet (#4545). If the forge shows the push within `unproved_s`, the Ready goes on by itself. Else it is refused to the operator, and the task's next Ready meets the same hole |
-| A Ready whose head the histories do not prove | None is needed: a second read after `settle_s` settles it, or its worker is told after `unproved_s` to push a distinct commit |
+| A Ready whose reason names a commit with no recorded push | None confirms the head yet (#4545). If the forge shows the push within `unproved_s`, the Ready goes on by itself. Else it is refused, and the task's next Ready meets the same hole |
+| A Ready whose head the histories do not prove | None is needed: a second read after `settle_s` settles it, or its worker and the operator are told after `unproved_s` what helps |
 | A refused Ready | A new Ready, once what the refusal names is right |
 | The creation of a pull request whose answer was lost | None is needed: it is looked for, and sent again after `settle_s` of `[forge.write]` |
 | The task's pull request is closed | Open it again on the forge, then a new Ready |
@@ -181,7 +181,7 @@ refused too. If the hub or the record cannot be read, nothing is refused: the Re
 waits. A record without its `repo`, `issue` or `bindings`, or of another task, counts
 as one that cannot be read.
 
-Each refused Ready is published as `evt.forge.refused.v1` before it is settled, from
+Each refused Ready is published as `evt.forge.refused.v1` before it is settled (two for a head that stays unproved: `operator`, then `worker`), from
 the direct path and from the queue. `to` is `worker` for the causes `outside` and
 `moved`, for an empty `comparison`, for a head that stays unproved and for closing-line refusals, and `operator` for the rest. The refusal is
 saved first, in `doc.forge.refused.<id>`: the Ready stays refused after a stop, also
@@ -436,9 +436,19 @@ The files are those of the exact live head in any case.
 A restart begins the pause again.
 
 A Ready whose head stays unproved for `unproved_s` is refused once, with the cause `comparison`.
-It goes to the worker, who pushes a distinct commit and asks Ready again.
-If the feed lacks a push or shows none of the branch, it goes to the operator, since another commit does not help.
-A read that failed says nothing of the head, so the Ready waits for the forge.
+The worker and the operator are both told, each by an event of its own, with the reason and what helps: mostly a distinct commit and a new Ready.
+Where the feed lacks a push or shows none of the branch, another commit does not help, and the line says so.
+The same holds where only the reads of the histories fail for `unproved_s`.
+A forge that is away as a whole refuses no Ready.
+
+**A push with no timeline row** (hgl-ai#7278).
+Forgejo can record a push in the activity feed and never write its row in the timeline.
+The feed names each update with both of its heads, so it alone gives the order.
+The Ready goes on without the row if the last activity and the last row are both of the live head, and the branch was at that head only once.
+The other rows must fit the updates in order.
+The push without a row has no event of its own: the event of the next push covers it, and the update count includes it.
+Where that push is the live head itself, the next one settles it.
+The first push after a reopen must also fit an update after that reopen in the feed.
 
 The adaptor saves the first live move before checking the histories
 or normalizing a signed hook. If the read fails, a retry can still

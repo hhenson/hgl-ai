@@ -128,6 +128,10 @@ hold a roll, as a reader can land before its provider. Deploy status names it
 in `unprovided`, with the unit and version that consume it, while that unit
 rolls.
 
+A unit that a host only observes (Observed units, below) counts there as installed, for
+this and for the next rule. An older one holds the roll until another hand has brought it
+up to date.
+
 A version that stops providing a contract waits until no installed or kept
 version of another unit consumes it. Another installed provider does not count
 here, as two providers may each do a part: `roles` forms `evt.roles.ready` and
@@ -451,6 +455,45 @@ that order, at each start, and rolls nothing on its host:
   unit can look at a repair. Put the unit back in the settings. Repair a broken
   one, end its order, and then take it out.
 - An order that the agent had not taken yet is ended with `override end`.
+
+### Observed units
+
+A unit that another hand installs on this host, such as a command that deploy does not
+roll yet, is named by its program alone, with an absolute path:
+
+```
+[deploy.agent.observed.roles]
+binary = "PATH"
+```
+
+The agent runs `PROGRAM --json health`, as the health command of a unit that it rolls and
+within `command_health_seconds`, and takes `running_commit` of the answer (`health.v1`).
+That is the commit that the builder stamps into the program. A failed check does not
+matter, but the answer must be a valid one of this unit. The agent looks before the first
+report of its start and at each of its passes, so at each tick. It runs the program again
+only once another file has its place or the last try gave no such answer. The report has
+the version in `observed`, with the program's name in `where`.
+
+The look before the first report ends at the latest 150 seconds after the agent's start,
+also where `command_health_seconds` is more, so that a program that hangs does not keep the
+agent from getting ready. One without an answer by then is not in that report, and the next
+pass, right after it, asks again. Keep `agent_start_seconds` of install (300) well above
+that, or `command_health_seconds` well below it.
+
+- It never gets an order on this host, also not by an override or a rollback, whatever is
+  wanted. It is not `behind`.
+- What its version provides and consumes counts as that of an installed unit. The set
+  keeps the results of that version, and the hub its rights. Its `unit.toml` must be known
+  as that of any version: else each roll that needs it waits.
+- One that states no commit, or does not answer, is not in the report, and a warning in
+  the agent's log names it. Then nobody knows that it is there: what it provides does
+  not count, and a contract that it consumes can be withdrawn.
+- A unit is either in `units` or in `observed`. In both, `units` counts and `deploy health`
+  fails. After a move from `units`, the version observed counts once the agent has
+  forgotten its own (Host boundary, above).
+
+A command of the kit does not state its commit yet: its `health` has no `running_commit`,
+only that of a service on the hub has. Until it does, it cannot be observed.
 
 ### Deploy itself
 
