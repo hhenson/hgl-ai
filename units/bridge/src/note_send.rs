@@ -2882,6 +2882,7 @@ mod relay_tests {
                         .unwrap()
                         .unwrap(),
                     activity: Activity::default(),
+                    said: None,
                     doc: doc.clone(),
                     topics: BTreeMap::new(),
                     inbox: Box::pin(futures::stream::empty()),
@@ -3269,6 +3270,7 @@ mod relay_tests {
                         .unwrap()
                         .unwrap(),
                     activity: Activity::default(),
+                    said: None,
                     doc,
                     topics: BTreeMap::new(),
                     inbox: Box::pin(futures::stream::empty()),
@@ -3945,6 +3947,7 @@ mod relay_tests {
                 .unwrap()
                 .unwrap(),
             activity: Activity::default(),
+            said: None,
             doc: handler.doc.clone(),
             topics: BTreeMap::new(),
             inbox: Box::pin(futures::stream::empty()),
@@ -4063,6 +4066,7 @@ mod relay_tests {
                 .unwrap()
                 .unwrap(),
             activity: Activity::default(),
+            said: None,
             doc: handler.doc.clone(),
             topics: BTreeMap::new(),
             inbox: Box::pin(futures::stream::empty()),
@@ -4274,6 +4278,7 @@ mod relay_tests {
                         .unwrap()
                         .unwrap(),
                     activity: Activity::default(),
+                    said: None,
                     doc: handler.doc.clone(),
                     topics: BTreeMap::new(),
                     inbox: Box::pin(futures::stream::empty()),
@@ -4533,6 +4538,7 @@ mod relay_tests {
             file: None,
             played: None,
             played_tree: None,
+            seat_alive_s: None,
         };
         let successor = Bus {
             hub: p.connect("bridge.second"),

@@ -332,6 +332,7 @@ pub(super) async fn start(
         retiring_docs: hub.doc_keys(dispatch::CONTROL).await?,
         stopped: drain.stopped,
         tuning: opts.tuning,
+        seat_alive_s: opts.seat_alive_s,
         ..Default::default()
     };
     let programs = program::Programs::of(&opts);
@@ -1311,6 +1312,7 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            seat_alive_s: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let hub = p.connect(&p.identity("bridge"));
@@ -1410,6 +1412,7 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            seat_alive_s: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
@@ -1628,6 +1631,7 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            seat_alive_s: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
@@ -1882,6 +1886,7 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            seat_alive_s: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let hub = p.connect(&p.identity("bridge"));
