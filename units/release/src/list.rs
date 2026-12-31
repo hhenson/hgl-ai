@@ -485,9 +485,25 @@ pub enum Target {
         /// GitHub Actions check run names required at the exact head before landing.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         checks: Vec<String>,
+        /// The platforms whose bottle the release page has to have, and those whose it may have.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bottles: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        optional_bottles: Vec<String>,
         #[serde(default)]
         merge: bool,
     },
+}
+
+/// The extension of a checksum file.
+pub const SHA256: &str = "sha256";
+
+/// An archive of a release page. In the list its name has `{version}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Archive {
+    pub name: String,
+    /// The extension of each file that has to be there beside it.
+    pub beside: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -660,6 +676,34 @@ impl Target {
         }
     }
 
+    /// The archives of a release page, one for each platform where the list has it so. A tap has
+    /// none.
+    pub fn archives(&self) -> Vec<Archive> {
+        let Self::GithubRelease {
+            assets,
+            companions,
+            targets,
+            ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        let mut beside = vec![SHA256.to_owned()];
+        beside.extend(companions.iter().cloned());
+        let mut names = Vec::new();
+        for asset in assets {
+            match asset.contains("{target}") {
+                true => names.extend(targets.iter().map(|t| asset.replace("{target}", t))),
+                false => names.push(asset.clone()),
+            }
+        }
+        let archive = |name| Archive {
+            name,
+            beside: beside.clone(),
+        };
+        names.into_iter().map(archive).collect()
+    }
+
     fn validate(&self) -> Result<()> {
         match self {
             Self::GithubRelease {
@@ -703,9 +747,17 @@ impl Target {
                 checks,
                 template,
                 branch,
+                bottles,
+                optional_bottles,
                 ..
             } => {
                 ensure!(check_repo(repo), "invalid release repository name");
+                let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+                unique(
+                    bottles.iter().chain(optional_bottles).map(String::as_str),
+                    |on| !on.is_empty() && on.bytes().all(plain),
+                    "platforms of bottles",
+                )?;
                 unique(checks.iter().map(String::as_str), text, "tap checks")?;
                 ensure!(
                     template.as_deref().is_none_or(relative_path)

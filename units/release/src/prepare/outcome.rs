@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use hgl_ai_kit::{
     Draft,
     clock::{parse_stamp, utc_stamp, whole_second_up},
@@ -29,10 +29,11 @@ use crate::{
     figures::Figures,
     formula,
     list::Entry,
-    published::{self, Aim, Archive, Page},
-    run::ProofState,
+    published::{self, Aim, Page, Wanted},
+    run::{ProofState, StepState},
     schema,
-    sources::{Publisher, Wrong},
+    sources::{Foreign, Publisher, Wrong},
+    sync,
     tap::{self, Checks, Pull, Tap},
     waits::{self, Announced, Link, TapHead},
 };
@@ -72,10 +73,11 @@ impl Out<'_> {
         page.with_context(|| format!("GitHub shows no release page of {}", self.tag))
     }
 
-    /// Whether every one of these formulae of the tap at `at` is that of this release: each
-    /// address is one of its files, with the checksum of that, and where the list has a template
-    /// not one line is another. The outer error is a read that failed, which is tried again. The
-    /// inner one says what is wrong.
+    /// Whether every one of these formulae of the tap at `at` is that of this release: it installs
+    /// from its own archives, with their checksums, and where the list has a template not one line
+    /// is another. With `is_plain` only that is looked at, and it may not have a bottle either.
+    /// The outer error is a read that failed, which is tried again. The inner one says what is
+    /// wrong. `true`: one from a template has a bottle.
     async fn formulae(
         &self,
         preparer: &Preparer,
@@ -83,38 +85,55 @@ impl Out<'_> {
         only: Option<&str>,
         page: &Page,
         at: &str,
-    ) -> Result<Result<()>> {
-        let names = tap.formulae.iter();
-        for (name, template) in names.filter(|(name, _)| only.is_none_or(|only| only == name)) {
-            let file = formula::file(name);
+        is_plain: bool,
+    ) -> Result<Result<bool>> {
+        let mut is_bottled = false;
+        let all = tap.formulae.iter();
+        for of in all.filter(|of| only.is_none_or(|only| only == of.name)) {
+            if is_plain && of.template.is_none() {
+                continue;
+            }
+            let file = formula::file(&of.name);
             let text = self.publisher.text(&tap.repo, &file, at).await;
             let text = text.with_context(|| format!("{file} of {} cannot be read", tap.repo))?;
             let Some(text) = text else {
-                return Ok(Err(anyhow::anyhow!("{} has no {file}", tap.repo)));
+                return Ok(Err(anyhow!("{} has no {file} at {at}", tap.repo)));
             };
-            if let Err(why) = formula::is_right(name, &self.version, &text, page) {
+            if !is_plain && let Err(why) = formula::is_right(of, &self.version, &text, page) {
                 return Ok(Err(why));
             }
-            let Some(template) = template else { continue };
+            let Some(template) = &of.template else {
+                continue;
+            };
+            // After a restart the copy can be new, and has the cut only once the forge was read.
+            let seen = preparer.forge.look(&self.r.repo).await;
+            seen.context("the forge cannot be read")?;
             let asked = [(self.cut.as_str(), template.as_str())];
             let held = preparer.forge.texts(&self.r.repo, &asked).await;
             let held = held.context("the template of the formula cannot be read")?;
             let Some(held) = held.into_iter().next().flatten() else {
-                return Ok(Err(anyhow::anyhow!("the cut has no {template}")));
+                return Ok(Err(anyhow!("the cut has no {template}")));
             };
-            let sums = self.sums(name, page);
+            let sums = self.sums(&of.name, page);
             let rendered = match formula::render(&held, &page.slug, &self.version, &sums) {
                 Ok(rendered) => rendered,
                 Err(why) => return Ok(Err(why)),
             };
-            if !formula::is_rendered(name, &self.version, &rendered, &text, page) {
-                return Ok(Err(anyhow::anyhow!(
-                    "{file} is not what {template} gives at the cut, with at most the stanza of a \
-                     published bottle"
+            let (is_it, most) = match is_plain {
+                true => (text == rendered, ""),
+                false => (
+                    formula::is_rendered(&of.name, &self.version, &rendered, &text, page),
+                    ", with at most the stanza of a published bottle",
+                ),
+            };
+            if !is_it {
+                return Ok(Err(anyhow!(
+                    "{file} at {at} is not what {template} gives at the cut{most}"
                 )));
             }
+            is_bottled |= text != rendered;
         }
-        Ok(Ok(()))
+        Ok(Ok(is_bottled))
     }
 
     /// The checksum of each archive of a formula, by its target.
@@ -150,12 +169,12 @@ impl Preparer {
     async fn check_target(&self, out: &Out<'_>, held: &mut Held) -> Result<Looked> {
         let name = out.step.strip_prefix("check-").unwrap_or(out.step);
         match stops(published::aim(out.r, name, &out.version))? {
-            Aim::Files(archives) => check_files(out, &archives).await?,
+            Aim::Files(_) => drop(self.verified(out, held).await?),
             Aim::Formula(formula) => {
                 let tap = stops(Tap::of(out.r, &out.version))?;
                 let tap = tap.context("the list has no tap for the formula")?;
-                let page = out.page().await?;
-                let is_right = out.formulae(self, &tap, Some(&formula), &page, "main");
+                let page = self.verified(out, held).await?;
+                let is_right = out.formulae(self, &tap, Some(&formula), &page, "main", false);
                 stops(is_right.await?)?;
             }
             Aim::Market(plugin) => {
@@ -171,6 +190,45 @@ impl Preparer {
         Ok(Looked::On)
     }
 
+    /// The release page, each file of which was read and compared as it is there now. That is kept
+    /// by the number and the checksum of each file, so what came or was replaced since is read
+    /// too, and what did not change is read once.
+    async fn verified(&self, out: &Out<'_>, held: &Held) -> Result<Page> {
+        let page = out.page().await?;
+        let Some(wanted) = stops(published::wanted(out.r, &out.version))? else {
+            return Ok(page);
+        };
+        let is_aside = |name: &String| {
+            let step = held.run.step(&format!("check-{name}"));
+            step.is_some_and(|step| step.state == StepState::SetAside)
+        };
+        if wanted.targets.iter().any(is_aside) {
+            return Ok(page);
+        }
+        let now = published::identity(&page);
+        let mut w = waits::of(self.hub.as_ref(), &held.run).await?;
+        if w.waits.verified.as_ref() != Some(&now) {
+            check_files(out, &wanted, &page).await?;
+            w.waits.verified = Some(now);
+            w.save(self.hub.as_ref()).await?;
+        }
+        Ok(page)
+    }
+
+    /// Before the release counts as published: its files are still those that were compared, and
+    /// the tap's `main` has the formulae of these.
+    async fn still_stands(&self, out: &Out<'_>, held: &Held) -> Result<()> {
+        if stops(published::wanted(out.r, &out.version))?.is_none() {
+            return Ok(());
+        }
+        let page = self.verified(out, held).await?;
+        if let Some(tap) = stops(Tap::of(out.r, &out.version))? {
+            let right = out.formulae(self, &tap, None, &page, "main", false);
+            stops(right.await?)?;
+        }
+        Ok(())
+    }
+
     async fn on_index(&self, out: &Out<'_>, held: &mut Held) -> Result<Looked> {
         let mut links = Vec::new();
         for package in &out.r.pypi {
@@ -184,6 +242,14 @@ impl Preparer {
                 "not published: {package} {version} {}",
                 lacking.join(" ")
             );
+            let others = published::unmatched(&out.r.pypi_files, version, &of);
+            if !others.is_empty() {
+                return Err(late(format!(
+                    "the package index has files of {package} {version} that the list does not \
+                     name: {}",
+                    others.join(", ")
+                )));
+            }
             for file in &of.files {
                 let read = out.publisher.index_file(file).await?;
                 stops(published::is_as_indexed(file, &read))?;
@@ -217,14 +283,14 @@ impl Preparer {
         let tap = stops(Tap::of(out.r, &out.version))?;
         let tap = tap.context("the list has no tap")?;
         let is_first = held.run.step(TAP).is_none();
-        let page = out.page().await?;
         let mut is_merged = false;
         loop {
+            let page = self.verified(out, held).await?;
             let pulls = out.publisher.pulls(&tap.repo, &tap.branch).await;
             let pulls = pulls.context("the pull requests of the tap cannot be read")?;
             let Some(pull) = stops(tap::the_one(&tap, &pulls))? else {
                 // Without one its `main` has to have the formulae already.
-                let right = out.formulae(self, &tap, None, &page, "main").await?;
+                let right = out.formulae(self, &tap, None, &page, "main", false).await?;
                 if let Err(why) = right {
                     return Err(late(format!(
                         "{} has no pull request from {}, and on its main {why:#}",
@@ -240,9 +306,22 @@ impl Preparer {
             let files = out.publisher.changed(&tap.repo, pull).await;
             let files = files.with_context(|| format!("the files of {what} cannot be read"))?;
             tap::changes_formulae_alone(&tap, &files).map_err(wrong)?;
-            let at = pull.merged.as_ref().unwrap_or(&pull.head);
-            let right = out.formulae(self, &tap, None, &page, at).await?;
-            right.map_err(wrong)?;
+            // Of one that is merged both: what was merged is not all that the merge can hold.
+            let mut is_bottled = false;
+            for at in [Some(&pull.head), pull.merged.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                let right = out.formulae(self, &tap, None, &page, at, false).await?;
+                is_bottled |= right.map_err(wrong)?;
+            }
+            if is_bottled {
+                // The bottle was built from that one.
+                let first = out.publisher.first_commit(&tap.repo, pull.number).await;
+                let first = first.with_context(|| format!("the commits of {what}"))?;
+                let right = out.formulae(self, &tap, None, &page, &first, true).await?;
+                right.map_err(|why| wrong(why.context("before its bottle")))?;
+            }
             if let Some(commit) = &pull.merged {
                 self.tap_to_forge(&tap, Some(commit)).await?;
                 let url = Some(pull.url.clone());
@@ -265,6 +344,11 @@ impl Preparer {
             if let Some(next) = self.wait_for_checks(out, held, &tap, pull).await? {
                 return Ok(next);
             }
+            let now = published::identity(&self.verified(out, held).await?);
+            ensure!(
+                now == published::identity(&page),
+                "the files of the release page changed meanwhile, so {what} is looked at again"
+            );
             self.begin(held, TAP).await?;
             let merged = out.publisher.merge(&tap.repo, pull.number, &pull.head);
             merged
@@ -338,31 +422,14 @@ impl Preparer {
                 "GitHub's main of {repo} does not show {commit} yet"
             );
         }
-        let look = async || -> Result<String> {
-            let seen = forge.look(repo).await;
-            let seen = seen.with_context(|| format!("the forge's {repo} cannot be read"))?;
-            Ok(seen.main)
-        };
-        let from = look().await?;
-        let main = github.take_main(repo).await?;
-        if from == main {
-            return Ok(());
-        }
-        if let Some(own) = forge.beyond(repo, &from, &main).await?.first() {
-            return Err(late(format!(
-                "the forge's main of {repo} holds {}, which GitHub's lacks, so it cannot follow. \
-                 Merge that commit on GitHub, and the command goes on",
-                own.commit
-            )));
-        }
-        let pushed = forge.push_main(repo, &main, &from).await;
-        // The answer to a push can be lost, and the sync can have been first: what counts is what
-        // is there.
-        let there = look().await?;
-        if there != main {
-            pushed.with_context(|| format!("the forge did not take main of {repo}"))?;
-            bail!("the forge's main of {repo} is at {there}, not at {main}");
-        }
+        let went = sync::follow(forge, github, repo, &mut |_| {}).await;
+        let main = went.map_err(|e| match e.downcast_ref::<Foreign>().map(|own| own.commit.clone()) {
+            Some(own) => late(format!(
+                "the forge's main of {repo} holds {own}, which GitHub's lacks, so it cannot follow. \
+                 Merge that commit on GitHub, and the command goes on"
+            )),
+            None => e.context(format!("the forge does not have the tap {repo}")),
+        })?;
         tracing::info!(%repo, commit = %main, "the forge has the tap");
         Ok(())
     }
@@ -390,11 +457,13 @@ impl Preparer {
         let (repo, tag, cut) = (out.r.repo.as_str(), &out.tag, &out.cut);
         let is_first = held.run.step(FORGE_TAG).is_none();
         if self.is_on_forge(out).await? {
+            self.still_stands(out, held).await?;
             self.done(held, FORGE_TAG, is_first).await?;
             return Ok(Looked::On);
         }
         self.landing(out).await?;
         self.begin(held, FORGE_TAG).await?;
+        self.still_stands(out, held).await?;
         // All of that can have taken long. If it moved, the next look says so.
         let at = out.publisher.tag_at(repo, tag).await;
         let at = at.context("the tag on GitHub cannot be read")?;
@@ -460,9 +529,18 @@ impl Preparer {
     async fn body(&self, out: &Out<'_>, held: &Held, packages: &[Link]) -> Result<Value> {
         let run = &held.run;
         let mut links = Vec::new();
-        // Of one without a workflow the tag is all that is published.
-        let page = out.publisher.released(&out.r.repo, &out.tag).await;
-        if let Some(page) = page.context("the release page cannot be read")? {
+        let has_page =
+            out.r.github_release || stops(published::wanted(out.r, &out.version))?.is_some();
+        let page = match has_page {
+            // Without it the event is not made yet.
+            true => Some(out.page().await?),
+            // It can have one all the same.
+            false => {
+                let page = out.publisher.released(&out.r.repo, &out.tag).await;
+                page.context("the release page cannot be read")?
+            }
+        };
+        if let Some(page) = page {
             links.push(json!({ "name": "Release page", "url": page.url }));
         }
         let packages = packages.iter();
@@ -523,16 +601,15 @@ impl Preparer {
 
 /// The files of the release page: each that the list names is there, no other one is, and each
 /// is what its checksum says, by its bytes.
-async fn check_files(out: &Out<'_>, archives: &[Archive]) -> Result<()> {
-    let page = out.page().await?;
-    let missing = published::missing(archives, &page);
+async fn check_files(out: &Out<'_>, wanted: &Wanted, page: &Page) -> Result<()> {
+    let missing = published::missing(wanted, page);
     ensure!(
         missing.is_empty(),
         "not published on the release page of {}: {}",
         out.tag,
         missing.join(", ")
     );
-    let others = published::unlisted(out.r, &out.version, &page);
+    let others = published::unlisted(wanted, page);
     if !others.is_empty() {
         return Err(late(format!(
             "the release page of {} has files that the list does not name: {}",
@@ -547,5 +624,5 @@ async fn check_files(out: &Out<'_>, archives: &[Archive]) -> Result<()> {
         let sum = sum.with_context(|| format!("{name} of the release page cannot be read"))?;
         read.insert(name.clone(), sum);
     }
-    stops(published::compare(archives, &page, &read))
+    stops(published::compare(&wanted.archives, page, &read))
 }

@@ -229,6 +229,23 @@ async fn a_package_that_is_not_whole_stops_the_release_at_the_limit() {
     assert_eq!(case.look().await["state"], "published");
 }
 
+/// Its checksum is right, and the list does not name it.
+#[tokio::test]
+async fn a_file_of_a_package_that_nobody_listed_stops_the_release() {
+    let case = Case::new("none").await;
+    let other = format!("hgraph_web-{NEXT}-cp312-abi3-musllinux_1_2_aarch64.whl");
+    case.out(|out| {
+        out.ends = vec!["success"];
+        out.index = index();
+        let files = out.index.get_mut("hgraph-web").unwrap();
+        files.push((other.clone(), "x".into()));
+    });
+    let run = case.look().await;
+    assert_eq!(run["stop"]["step"], "check-pypi");
+    assert!(why(&run).contains(&other), "{}", why(&run));
+    assert!(case.bench.world.synced().is_empty());
+}
+
 /// The event has the owner's answer, where there was one.
 #[tokio::test]
 async fn the_event_of_a_release_has_the_owners_yes() {

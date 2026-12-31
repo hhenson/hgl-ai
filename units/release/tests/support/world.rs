@@ -186,6 +186,8 @@ pub struct Out {
     /// commit, or `main`, and its path, and the checks.
     pub pulls: Vec<Pull>,
     pub changed: Vec<Changed>,
+    /// The first commit of each pull request. `None`: its head.
+    pub first_commit: Option<String>,
     pub texts: BTreeMap<(String, String), String>,
     pub checks: Vec<Checked>,
     /// After so many more looks at the tag GitHub has it no more.
@@ -576,6 +578,7 @@ impl Forge for World {
         repo: &str,
         files: &[(&str, &str)],
     ) -> anyhow::Result<Vec<Option<String>>> {
+        self.copied(repo)?;
         self.of(repo, |r| {
             let text = |(at, path): &(&str, &str)| {
                 let commit = r.line.iter().find(|c| c.landing.commit == *at);
@@ -948,6 +951,13 @@ impl Publisher for World {
     }
     async fn changed(&self, tap: &str, _: &Pull) -> anyhow::Result<Vec<Changed>> {
         self.of(tap, |r| r.out.changed.clone())
+    }
+    async fn first_commit(&self, tap: &str, number: u64) -> anyhow::Result<String> {
+        self.of(tap, |r| {
+            let pull = r.out.pulls.iter().find(|p| p.number == number).unwrap();
+            let first = r.out.first_commit.as_ref();
+            first.unwrap_or(&pull.head).clone()
+        })
     }
     async fn text(&self, tap: &str, path: &str, at: &str) -> anyhow::Result<Option<String>> {
         let key = (at.to_owned(), path.to_owned());

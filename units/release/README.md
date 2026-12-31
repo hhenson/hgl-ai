@@ -337,10 +337,10 @@ Once the workflows ended well, the run goes on to its end by these steps, in thi
 
 | Step | What is done |
 | --- | --- |
-| `check-NAME`, a release page | Each file that the list names is there, and no other. Each is read whole: its bytes have the checksum that GitHub gives, and an archive that of its checksum file |
-| `check-pypi` | Each package of `pypi` has the version, with a file for each pattern of `pypi_files`. Each file is read whole and has the checksum that the index gives |
+| `check-NAME`, a release page | Each file that the list names is there, also the `bottles` of a formula, and no other. Each is read whole: its bytes have the checksum that GitHub gives, and an archive that of its checksum file |
+| `check-pypi` | Each package of `pypi` has the version, with a file for each pattern of `pypi_files` and no other file. Each is read whole and has the checksum that the index gives |
 | `check-NAME`, the Marketplace | It has the version of the plugin, approved or not |
-| `tap` | The pull request of the list's `branch` changes the listed formulae and nothing else. Each address in them is a file of this release, with the checksum of that. Each of `checks` has passed at its head. Then exactly that head is merged, and the forge's tap goes forward to GitHub's |
+| `tap` | The pull request of the list's `branch` changes the listed formulae and nothing else. Each formula installs from every one of its own archives and nothing else, with the published checksums, and names each published bottle of it once, at this release. Each of `checks` has passed at its head. Then exactly that head is merged, and the forge's tap goes forward to GitHub's |
 | `check-NAME`, a formula | The formula on the tap's `main` is that of this release |
 | `forge-tag` | The forge gets the tag, on the cut. It comes last, so a tag there means "published" |
 | `event` | `evt.release.published`, and the run is `published` |
@@ -351,14 +351,19 @@ Once the workflows ended well, the run goes on to its end by these steps, in thi
 - **Before the tag** the run stops, at `recheck`, if one of these steps could not be done: the list
   names no `branch` or no `checks` for a formula or no `plugin` for the Marketplace, or
   `index_base` or `market_base` is not set. What is out cannot be taken back.
-- **A file that the list does not name** is wrong, but for two: a checksum file beside its archive,
-  and a bottle of a listed formula, which the tap's step compares. A file of a package that no
-  pattern matches is compared with its checksum and does not stop the run.
+- **A file that the list does not name** is wrong. A checksum file beside its archive counts as
+  named, and so does a bottle in `optional_bottles` of its formula, which can come later.
+- **What was compared is kept** by the number and the checksum of each file. The page is read again
+  at each later step, right before the merge and right before the tag on the forge. A file that
+  came or was replaced since is read whole too, with all that belongs to it, and the formulae on the
+  tap's `main` have to be those of the files that are there then.
 - **A signature** is not checked here. That its bundle is there is, and the workflow verifies it
   before it publishes.
 - **A formula** is Ruby that Homebrew runs. A line that names an address or a checksum in another
   form than the known ones is refused. With `template` in the list the whole formula has to be what
-  that file gives at the cut, with at most the stanza of a published bottle after its licence.
+  that file gives at the cut, with at most the stanza of a published bottle after its licence. That
+  holds at the head and, once it is merged, at the merge too. Where there is a bottle, the first
+  commit of the pull request has to be the formula without it.
 - **At each look** the pull request, its files, its formulae and its checks are read anew, the checks
   last, and GitHub is told the head. So a head that moved is looked at from the start, and a check
   that was started again after it had passed is waited for. A check has `start_wait` to begin and
@@ -368,7 +373,8 @@ Once the workflows ended well, the run goes on to its end by these steps, in thi
 - **The forge's tag** is looked at before the merge too: one on another commit stops the run while
   the merge has not been made. Right before the push GitHub has to show its tag at the cut.
 - **The event** has `approval`, the owner's answer where there was a yes, the release builds and
-  their test runs, and in `links` the release page and the packages. It is written down with its id
+  their test runs, and in `links` the release page and the packages. Where the list has a release page, the event waits
+  until GitHub shows it. It is written down with its id
   before it goes out, so a restart sends the same one.
 
 The hub keeps events for 14 days, so the unit keeps what it needs of them in documents of its

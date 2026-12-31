@@ -1340,6 +1340,10 @@ impl Publisher for Client {
         self.step(tap, Step::Tap).await?.changed(pull).await
     }
 
+    async fn first_commit(&self, tap: &str, number: u64) -> Result<String> {
+        self.step(tap, Step::Tap).await?.first_commit(number).await
+    }
+
     async fn text(&self, tap: &str, path: &str, at: &str) -> Result<Option<String>> {
         self.step(tap, Step::Read).await?.text(path, at).await
     }

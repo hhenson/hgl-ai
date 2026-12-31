@@ -7,11 +7,24 @@ use anyhow::{Result, bail, ensure};
 use crate::{
     formula,
     list::{Entry, How, TapFlow, Target},
+    published::archives_at,
     redact::line,
 };
 
 /// The app whose check runs count: another one may use the same name.
 const ACTIONS: &str = "github-actions";
+
+/// A formula of the tap, by the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Formula {
+    pub name: String,
+    /// Its template in the released repository, where it has one.
+    pub template: Option<String>,
+    /// The archives that it installs from: each of them, and nothing else.
+    pub archives: Vec<String>,
+    /// The platforms whose bottle it has to have.
+    pub bottles: Vec<String>,
+}
 
 /// The tap of one release at one version.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,8 +32,7 @@ pub struct Tap {
     pub repo: String,
     /// The branch of the pull request.
     pub branch: String,
-    /// The formulae, each with its template in the released repository, where it has one.
-    pub formulae: Vec<(String, Option<String>)>,
+    pub formulae: Vec<Formula>,
     /// The checks that the head has to have passed.
     pub checks: Vec<String>,
     /// Whether the unit merges it.
@@ -34,6 +46,9 @@ impl Tap {
         let How::Sources(release) = &r.how else {
             return Ok(None);
         };
+        let targets = release.targets.iter();
+        let archives = targets.flat_map(|target| archives_at(target, version));
+        let archives: Vec<_> = archives.map(|archive| archive.name).collect();
         let mut found: Option<Self> = None;
         for target in &release.targets {
             let Target::HomebrewTap {
@@ -44,6 +59,7 @@ impl Tap {
                 template,
                 branch,
                 checks,
+                bottles,
                 merge,
                 ..
             } = target
@@ -61,10 +77,25 @@ impl Tap {
                 !checks.is_empty(),
                 "{name}: the list names no `checks` that the tap's pull request has to pass"
             );
+            let before = format!("{formula}-{version}");
+            let is_its = |archive: &&String| {
+                let rest = archive.strip_prefix(&before);
+                rest.is_some_and(|rest| rest.starts_with(['-', '.']))
+            };
+            let its: Vec<_> = archives.iter().filter(is_its).cloned().collect();
+            ensure!(
+                !its.is_empty(),
+                "{name}: the list has no archive that the formula {formula} could install from"
+            );
             let own = Self {
                 repo: repo.clone(),
                 branch: branch.replace("{version}", version),
-                formulae: vec![(formula.clone(), template.clone())],
+                formulae: vec![Formula {
+                    name: formula.clone(),
+                    template: template.clone(),
+                    archives: its,
+                    bottles: bottles.clone(),
+                }],
                 checks: checks.clone(),
                 merges: *merge,
             };
@@ -124,7 +155,7 @@ pub struct Changed {
 pub fn changes_formulae_alone(tap: &Tap, files: &[Changed]) -> Result<()> {
     let is_its = |file: &str| {
         let mut own = tap.formulae.iter();
-        own.any(|(name, _)| formula::file(name) == file)
+        own.any(|formula| formula::file(&formula.name) == file)
     };
     let may = |c: &Changed| matches!(&*c.status, "added" | "modified") && is_its(&c.file);
     let others = files.iter().filter(|c| !may(c));
@@ -214,15 +245,22 @@ mod tests {
     #[test]
     fn the_list_says_which_pull_request_and_which_checks() {
         let tap = tap();
-        let names: Vec<_> = tap.formulae.iter().map(|(name, _)| &**name).collect();
+        let names: Vec<_> = tap.formulae.iter().map(|f| &*f.name).collect();
         assert_eq!(names, ["hgl", "hgl-debug"]);
+        // The name of the one begins that of the other.
+        let its = ["macos-arm64", "linux-x86_64"].map(|on| format!("hgl-2026.12.11-{on}.tar.gz"));
+        assert_eq!(tap.formulae[0].archives, its);
+        assert_eq!(tap.formulae[0].bottles, ["arm64_tahoe"]);
+        assert_eq!(tap.formulae[1].archives.len(), 2);
+        assert!(tap.formulae[1].bottles.is_empty());
         assert_eq!(tap.checks, ["linux-formula"]);
         assert!(tap.branch.ends_with("/hgl-2026.12.11") && tap.merges);
         let list = List::own().unwrap();
         let of = |repo: &str| Tap::of(list.release(repo).unwrap(), "1").unwrap();
         let own = of("hgl-ai").unwrap();
         assert_eq!(own.checks, ["linux-formula"]);
-        assert!(own.formulae[0].1.is_some());
+        assert!(own.formulae[0].template.is_some());
+        assert_eq!(own.formulae[0].archives.len(), 3);
         assert_eq!(of("hgraph"), None);
         assert_eq!(of("hgl_jetbrains_plugin"), None);
     }
@@ -231,7 +269,9 @@ mod tests {
         let text = format!(
             "[[sync]]\nrepo = \"tap\"\nfrom = \"github\"\n[[release]]\nrepo = \"demo\"\n\
              [release.version]\nscheme = \"semver\"\ntag = \"{{version}}\"\nnext = \"tag\"\n\
-             sources = []\n[release.trigger]\nkind = \"none\"\ntimeout = \"1m\"\n{rows}"
+             sources = []\n[release.trigger]\nkind = \"none\"\ntimeout = \"1m\"\n\
+             [[release.target]]\nname = \"assets\"\nkind = \"github-release\"\n\
+             assets = [\"x-{{version}}.zip\", \"y-{{version}}.zip\"]\nchecksums = \"sha256\"\n{rows}"
         );
         let list = List::parse(&text, "holder").unwrap();
         Tap::of(list.release("demo").unwrap(), "1.2.3")
@@ -255,6 +295,8 @@ mod tests {
             let error = listed(&row("x", more)).unwrap_err().to_string();
             assert!(error.contains(why), "{error}");
         }
+        let error = listed(&row("z", whole)).unwrap_err().to_string();
+        assert!(error.contains("no archive"), "{error}");
         let two = |other: &str| listed(&(row("x", whole) + &row("y", other)));
         assert_eq!(two(whole).unwrap().unwrap().formulae.len(), 2);
         for other in [

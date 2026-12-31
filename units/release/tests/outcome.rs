@@ -27,9 +27,22 @@ const COMPILER: &str = "hgl-compiler";
 const OWN: &str = "hgl-ai";
 const TAP: &str = "homebrew-hgraph";
 const V: &str = "2026.12.11";
-const TEMPLATE: &str = "class HglAi < Formula\n  \
-    url \"https://pages.example/{{repo}}/releases/download/{{version}}/hgl-ai-{{version}}-aarch64-apple-darwin.tar.gz\"\n  \
-    sha256 \"{{sha256:aarch64-apple-darwin}}\"\n  license \"MIT\"\n\nend\n";
+const TARGETS: [&str; 3] = [
+    "aarch64-apple-darwin",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-musl",
+];
+
+/// The template of the formula of hgl-ai.
+fn template() -> String {
+    let mut text = "class HglAi < Formula\n".to_owned();
+    for on in TARGETS {
+        let base = "https://pages.example/{{repo}}/releases/download/{{version}}";
+        text += &format!("  url \"{base}/hgl-ai-{{{{version}}}}-{on}.tar.gz\"\n");
+        text += &format!("  sha256 \"{{{{sha256:{on}}}}}\"\n");
+    }
+    text + "  license \"MIT\"\n\nend\n"
+}
 
 /// A release whose tag is on GitHub, whose workflows passed and whose files are all there, with
 /// the open pull request 7 of the tap at `head`, which is right and has passed its check.
@@ -115,7 +128,8 @@ impl Case {
     /// `approval`: what let the run out. `None`: its tag was found, and nobody did.
     async fn of(repo: &'static str, approval: Option<&str>) -> Self {
         let bench = Bench::new();
-        let template = [("packaging/hgl-ai.rb.tmpl", TEMPLATE)];
+        let template = template();
+        let template = [("packaging/hgl-ai.rb.tmpl", template.as_str())];
         let cut = bench.world.land(repo, "New (#3)", &template);
         bench.world.publish(repo, V, &cut, bench.now());
         let files = files(&bench, repo);
@@ -167,10 +181,8 @@ impl Case {
                 .map(|name| (path(name), compilers(name)))
                 .into();
         }
-        let target = "aarch64-apple-darwin".to_owned();
-        let file = format!("hgl-ai-{V}-{target}.tar.gz");
-        let sums = [(target, sum(&file))].into();
-        let text = formula::render(TEMPLATE, "some/hgl-ai", V, &sums).unwrap();
+        let sums = TARGETS.map(|on| (on.to_owned(), sum(&format!("hgl-ai-{V}-{on}.tar.gz"))));
+        let text = formula::render(&template(), "some/hgl-ai", V, &sums.into()).unwrap();
         vec![(path("hgl-ai"), text)]
     }
 
@@ -405,12 +417,54 @@ async fn a_file_that_is_not_there_is_waited_for_and_another_one_is_not() {
     case.stopped(&run, "check-assets", &name);
     case.nothing_was_done();
 
+    // The list wants this bottle, whatever the formula says.
     let case = Case::new().await;
-    let extra = ("x".to_owned(), false);
-    case.page(|out| out.files.insert("extra.tar.gz".into(), extra));
+    case.page(|out| out.files.remove(&bottle()));
+    let run = case.after(0).await;
+    assert_eq!(step(&run, "check-assets")["tries"], 1);
+    let run = case.after(60).await;
+    case.stopped(&run, "check-assets", &bottle());
+
+    for extra in [
+        "extra.tar.gz".to_owned(),
+        format!("hgl-debug-{V}.arm64_tahoe.bottle.tar.gz"),
+    ] {
+        let case = Case::new().await;
+        let file = ("x".to_owned(), false);
+        case.page(|out| out.files.insert(extra.clone(), file));
+        let run = case.look().await;
+        case.stopped(&run, "check-assets", &format!("does not name: {extra}"));
+        case.nothing_was_done();
+    }
+}
+
+/// GitHub does not show the release page when the event is made. It waits for its link.
+#[tokio::test]
+async fn an_event_without_the_release_page_is_not_sent() {
+    let case = Case::new().await;
+    let files = case.page(|out| std::mem::take(&mut out.files));
+    let done = |name: &str| json!({ "name": name, "state": "done", "at": "20261224T060000Z" });
+    case.bench
+        .change(COMPILER, |run| {
+            let steps = run["steps"].as_array_mut().unwrap();
+            let names = [
+                "check-assets",
+                "tap",
+                "check-tap-hgl",
+                "check-tap-hgl-debug",
+                "forge-tag",
+            ];
+            steps.extend(names.map(done));
+        })
+        .await;
     let run = case.look().await;
-    case.stopped(&run, "check-assets", "does not name: extra.tar.gz");
-    case.nothing_was_done();
+    assert_eq!(step(&run, "event")["tries"], 1);
+    assert!(case.events().is_empty());
+    case.page(|out| out.files = files);
+    assert_eq!(case.after(1).await["state"], "published");
+    let events = case.events();
+    let body = events.values().next().unwrap();
+    assert_eq!(body["links"][0]["name"], "Release page");
 }
 
 // --- The tap -----------------------------------------------------------------------------
@@ -419,7 +473,21 @@ async fn a_file_that_is_not_there_is_waited_for_and_another_one_is_not() {
 #[tokio::test]
 async fn a_pull_request_that_is_wrong_is_never_merged() {
     type Change = fn(&mut Out, &str);
-    let cases: [(&str, Change); 7] = [
+    let cases: [(&str, Change); 9] = [
+        ("no archive of this formula", |out, head| {
+            // It is of the release, with its right checksum.
+            let text = out.texts.get_mut(&at(head, "hgl-debug")).unwrap();
+            for on in ["macos-arm64", "linux-x86_64"] {
+                let [own, other] =
+                    ["hgl-debug", "hgl"].map(|name| format!("{name}-{V}-{on}.tar.gz"));
+                *text = text.replace(&own, &other).replace(&sum(&own), &sum(&other));
+            }
+        }),
+        ("0 times where its bottles are", |out, head| {
+            let text = out.texts.get_mut(&at(head, "hgl")).unwrap();
+            let lines = text.lines().filter(|line| !line.contains("root_url"));
+            *text = lines.map(|line| format!("{line}\n")).collect();
+        }),
         ("changes more than the formulae", |out, _| {
             out.changed.push(Changed {
                 file: "Formula/other.rb".into(),
@@ -473,6 +541,151 @@ async fn a_formula_that_its_template_does_not_give_is_not_merged() {
     let run = case.look().await;
     case.stopped(&run, "tap", "is not what packaging/hgl-ai.rb.tmpl gives");
     case.nothing_was_done();
+}
+
+/// The file and the text of the bottle of hgl-ai.
+fn own_bottle() -> (String, String) {
+    let name = format!("{OWN}-{V}.arm64_tahoe.bottle.tar.gz");
+    (name.clone(), name)
+}
+
+/// The formula of hgl-ai as the workflow of the bottle leaves it.
+fn bottled(plain: &str) -> String {
+    let base = format!("https://pages.example/some/{OWN}/releases/download/{V}");
+    let sum = sum(&own_bottle().1);
+    let stanza = format!(
+        "  bottle do\n    root_url \"{base}\"\n    sha256 arm64_tahoe: \"{sum}\"\n  end\n\n"
+    );
+    plain.replace("\"MIT\"\n\n", &format!("\"MIT\"\n\n{stanza}"))
+}
+
+/// The bottle of hgl-ai comes while the checks run: its file on the release page, and a second
+/// commit of the pull request.
+#[tokio::test]
+async fn a_bottle_that_comes_later_is_read_and_its_first_commit_is_the_plain_formula() {
+    for wrong in ["", "its bytes", "the first commit"] {
+        let mut case = Case::of(OWN, Some("none")).await;
+        case.tap(|out| out.checks.clear());
+        let run = case.look().await;
+        assert_eq!(step(&run, "check-assets")["state"], "done");
+        let (name, text) = own_bottle();
+        case.page(|out| out.files.insert(name.clone(), (text, wrong == "its bytes")));
+        let (first, head) = (case.head.clone(), "b".repeat(40));
+        let (_, plain) = case.formulae().remove(0);
+        case.pull(&head);
+        case.tap(|out| {
+            let text = out.texts.get_mut(&at(&head, OWN)).unwrap();
+            *text = bottled(&plain);
+            if wrong == "the first commit" {
+                *out.texts.get_mut(&at(&first, OWN)).unwrap() += "# x\n";
+            }
+            out.first_commit = Some(first.clone());
+            out.checks = vec![check(1, &head, Some("success"))];
+        });
+        let run = case.after(1).await;
+        match wrong {
+            "" => {
+                assert_eq!(run["state"], "published", "{run}");
+                case.head = head;
+                assert_eq!(case.merges(), [case.merge()]);
+            }
+            "its bytes" => {
+                case.stopped(&run, "tap", &name);
+                case.nothing_was_done();
+            }
+            _ => {
+                case.stopped(&run, "tap", "before its bottle");
+                case.nothing_was_done();
+            }
+        }
+    }
+}
+
+/// Somebody merged it. The merge is right, and the head that was merged is not.
+#[tokio::test]
+async fn the_head_of_a_merged_pull_request_is_looked_at_too() {
+    let case = Case::of(OWN, None).await;
+    case.bench.world.merge(TAP, 7, &case.head).await.unwrap();
+    let key = at(&case.head, OWN);
+    case.tap(|out| *out.texts.get_mut(&key).unwrap() += "# x\n");
+    let run = case.look().await;
+    case.stopped(&run, "tap", &case.head);
+    assert!(case.bench.world.synced().is_empty());
+}
+
+/// An archive is replaced after it was read, and the formula follows it. Its old checksum file
+/// stays, so it is not what was released.
+#[tokio::test]
+async fn an_archive_that_is_replaced_after_its_check_is_never_merged_or_tagged() {
+    let archive = format!("hgl-debug-{V}-linux-x86_64.tar.gz");
+    let replace = |case: &Case, commit: &str| {
+        case.page(|out| out.files.insert(archive.clone(), ("another".into(), false)));
+        case.tap(|out| {
+            let text = out.texts.get_mut(&at(commit, "hgl-debug")).unwrap();
+            *text = text.replace(&sum(&archive), &sum("another"));
+        });
+    };
+    let case = Case::new().await;
+    let checks = case.tap(|out| std::mem::take(&mut out.checks));
+    case.look().await;
+    replace(&case, &case.head);
+    case.tap(|out| out.checks = checks);
+    let run = case.after(1).await;
+    case.stopped(&run, "tap", &archive);
+    case.nothing_was_done();
+
+    // After the merge, and before the tag of the forge.
+    let case = Case::new().await;
+    case.page(|out| out.tag_goes = Some(4));
+    case.look().await;
+    assert_eq!(case.bench.world.synced(), [TAP]);
+    case.page(|out| out.tag_goes = None);
+    replace(&case, "main");
+    let run = case.after(1).await;
+    case.stopped(&run, "forge-tag", &archive);
+    assert!(case.bench.world.synced().is_empty());
+}
+
+/// The archive and its checksum file are both replaced, so they agree. The formula does not.
+#[tokio::test]
+async fn a_whole_new_archive_after_the_merge_gets_no_tag() {
+    let archive = format!("hgl-debug-{V}-linux-x86_64.tar.gz");
+    let case = Case::new().await;
+    case.page(|out| out.tag_goes = Some(4));
+    case.look().await;
+    case.bench.world.synced();
+    case.page(|out| {
+        out.tag_goes = None;
+        let side = format!("{}  {archive}\n", sum("another"));
+        out.files.insert(format!("{archive}.sha256"), (side, false));
+        out.files.insert(archive.clone(), ("another".into(), false));
+    });
+    let run = case.after(1).await;
+    case.stopped(&run, "forge-tag", "Formula/hgl-debug.rb has the checksum");
+    assert!(case.bench.world.synced().is_empty());
+}
+
+/// After a restart the copy of the released repository can be new.
+#[tokio::test]
+async fn a_template_is_read_also_from_a_new_copy() {
+    for at in ["tap", "check-tap-hgl-ai"] {
+        let case = Case::of(OWN, Some("none")).await;
+        if at == "check-tap-hgl-ai" {
+            case.tap(|out| out.checks.clear());
+            case.look().await;
+            case.bench.world.merge(TAP, 7, &case.head).await.unwrap();
+            let done = json!({ "name": "tap", "state": "done", "at": "20261224T060000Z" });
+            case.bench
+                .change(OWN, |run| {
+                    let steps = run["steps"].as_array_mut().unwrap();
+                    steps.retain(|step| step["name"] != "tap");
+                    steps.push(done);
+                })
+                .await;
+        }
+        case.bench.world.bare(OWN);
+        assert_eq!(case.look().await["state"], "published", "{at}");
+    }
 }
 
 #[tokio::test]

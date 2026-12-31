@@ -144,6 +144,15 @@ impl Session<'_> {
         })
     }
 
+    /// GitHub lists the oldest first.
+    pub(super) async fn first_commit(&self, number: u64) -> Result<String> {
+        let number = number.to_string();
+        let first = self.first(&["pulls", &number, "commits"], |_| true).await?;
+        let first = first.and_then(|commit| word(&commit["sha"]));
+        let first = first.filter(|at| is_head(at));
+        first.with_context(|| format!("GitHub gave no first commit of pull request {number}"))
+    }
+
     pub(super) async fn text(&self, path: &str, at: &str) -> Result<Option<String>> {
         ensure!(at == "main" || is_head(at), "not a commit");
         let mut parts = vec!["contents"];

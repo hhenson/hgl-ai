@@ -2,7 +2,10 @@
 //! and `formula` and `check` of `ci/tap-formula.sh`. A formula is Ruby that Homebrew runs, so a
 //! line that cannot be checked is refused. Nothing here reads or writes.
 
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use regex::Regex;
@@ -10,6 +13,7 @@ use regex::Regex;
 use crate::{
     published::{Page, short},
     redact::line,
+    tap::Formula,
 };
 
 macro_rules! pattern {
@@ -40,36 +44,42 @@ pub fn file(name: &str) -> String {
     format!("Formula/{name}.rb")
 }
 
-/// Check that each address of the formula is a file of this release, each with the checksum of
-/// the file that is published, and that it names every bottle of it.
-pub fn is_right(name: &str, version: &str, text: &str, page: &Page) -> Result<()> {
-    let file = file(name);
-    let base = page.base();
+/// Check that the formula installs from each of its own archives and from nothing else, each with
+/// the checksum of the file that is published, and that its bottles are those that are published.
+pub fn is_right(of: &Formula, version: &str, text: &str, page: &Page) -> Result<()> {
+    let file = file(&of.name);
     // The address that still wants its checksum: its file, and what is published for that.
     let mut open: Option<(&str, &str)> = None;
-    let (mut sums, mut bottles) = (0, 0);
-    let published = page.bottles(name, version);
+    let (mut archives, mut bottles) = (BTreeSet::new(), BTreeSet::new());
+    let mut roots = 0;
+    let published = page.bottles(&of.name, version);
     for text in text.lines() {
         if let Some(found) = URL.captures(text) {
             let url = &found[1];
             ensure!(open.is_none(), "{file} has an address without a checksum");
-            let of = page.files.iter().find(|file| file.url == url);
-            let of = of.with_context(|| {
+            let its = page.files.iter().find(|file| file.url == url);
+            let its = its.with_context(|| {
                 format!(
                     "{file} names {}, which is no file of this release",
                     line(url)
                 )
             })?;
-            let asset = of.asset.name.as_str();
+            let asset = its.asset.name.as_str();
+            ensure!(
+                of.archives.iter().any(|own| own == asset),
+                "{file} names {asset}, which is no archive of this formula"
+            );
+            ensure!(archives.insert(asset), "{file} names {asset} twice");
             let sum = page.digest(asset);
             let sum = sum.with_context(|| format!("GitHub gives no checksum of {asset}"))?;
             open = Some((asset, sum));
         } else if let Some(found) = ROOT_URL.captures(text) {
             ensure!(
-                base == Some(&found[1]),
+                page.base() == Some(&found[1]),
                 "{file} has its bottle at {}, not at this release",
                 line(&found[1])
             );
+            roots += 1;
         } else if let Some(found) = SHA256.captures(text) {
             let (asset, sum) = open.take().with_context(|| {
                 format!("{file} has the checksum {} for no file", short(&found[1]))
@@ -80,7 +90,6 @@ pub fn is_right(name: &str, version: &str, text: &str, page: &Page) -> Result<()
                 short(&found[1]),
                 short(sum)
             );
-            sums += 1;
         } else if let Some(found) = BOTTLE.captures(text) {
             let on = published.iter().find(|(tag, _)| *tag == &found[1]);
             ensure!(
@@ -90,7 +99,11 @@ pub fn is_right(name: &str, version: &str, text: &str, page: &Page) -> Result<()
                 short(&found[2]),
                 &found[1]
             );
-            bottles += 1;
+            ensure!(
+                bottles.insert(found[1].to_owned()),
+                "{file} names its bottle on {} twice",
+                &found[1]
+            );
         } else if !COMMENT.is_match(text) && WORD.is_match(&HYPHENED.replace_all(text, "")) {
             bail!(
                 "{file} has a line that cannot be checked: {}",
@@ -98,14 +111,30 @@ pub fn is_right(name: &str, version: &str, text: &str, page: &Page) -> Result<()
             );
         }
     }
+    ensure!(open.is_none(), "{file} has an address without a checksum");
+    let lacks = of
+        .archives
+        .iter()
+        .filter(|own| !archives.contains(own.as_str()));
+    let lacks: Vec<_> = lacks.map(String::as_str).collect();
     ensure!(
-        open.is_none() && sums > 0,
-        "{file} has an address without a checksum"
+        lacks.is_empty() && !archives.is_empty(),
+        "{file} does not name {}",
+        lacks.join(", ")
     );
+    // Each that is named is published, and none twice.
     ensure!(
-        bottles == published.len(),
-        "{file} names {bottles} bottles, and {} are published",
+        bottles.len() == published.len(),
+        "{file} names {} bottles, and {} are published",
+        bottles.len(),
         published.len()
+    );
+    for on in &of.bottles {
+        ensure!(bottles.contains(on), "{file} has no bottle on {on}");
+    }
+    ensure!(
+        roots == usize::from(!bottles.is_empty()),
+        "{file} says {roots} times where its bottles are"
     );
     Ok(())
 }
@@ -180,6 +209,17 @@ mod tests {
         sha256 \"{{sha256:mac}}\"\n  license \"MIT\"\n\n  on_linux do\n    \
         url \"https://pages.example/{{repo}}/releases/download/{{version}}/demo-{{version}}-linux.tar.gz\"\n    \
         sha256 \"{{sha256:linux}}\"\n  end\nend\n";
+    fn demo() -> Formula {
+        Formula {
+            name: "demo".into(),
+            template: None,
+            archives: ["mac", "linux"]
+                .map(|on| format!("demo-{V}-{on}.tar.gz"))
+                .into(),
+            bottles: Vec::new(),
+        }
+    }
+
     const BOTTLE_FILE: &str = "demo-2026.12.11.arm64_tahoe.bottle.tar.gz";
 
     fn files(with_bottle: bool) -> Page {
@@ -213,7 +253,7 @@ mod tests {
     #[test]
     fn a_formula_names_the_published_files_and_their_checksums() {
         let page = files(false);
-        let right = |text: &str| is_right("demo", V, text, &page);
+        let right = |text: &str| is_right(&demo(), V, text, &page);
         let good = rendered();
         assert!(!good.contains("{{"));
         right(&good).unwrap();
@@ -235,6 +275,30 @@ mod tests {
         assert!(right("class Demo < Formula\nend\n").is_err());
     }
 
+    /// Both are files of the release with their right checksums.
+    #[test]
+    fn a_formula_installs_from_each_of_its_own_archives_alone() {
+        let other = "other-2026.12.11-linux.tar.gz";
+        let page = page(&[
+            ("demo-2026.12.11-mac.tar.gz", "mac"),
+            ("demo-2026.12.11-linux.tar.gz", "linux"),
+            (other, "other"),
+        ]);
+        let right = |text: &str| is_right(&demo(), V, text, &page).unwrap_err().to_string();
+        let swap = |name: &str, text: &str| {
+            let swapped = rendered().replace("demo-2026.12.11-linux.tar.gz", name);
+            swapped.replace(&sha256_hex(b"linux"), &sha256_hex(text.as_bytes()))
+        };
+        let why = right(&swap(other, "other"));
+        assert!(why.contains("no archive of this formula"), "{why}");
+        let why = right(&swap("demo-2026.12.11-mac.tar.gz", "mac"));
+        assert!(why.contains("twice"), "{why}");
+        let start = rendered();
+        let start = start.split("  on_linux").next().unwrap();
+        let why = right(&format!("{start}end\n"));
+        assert!(why.contains("does not name demo-2026.12.11-linux"), "{why}");
+    }
+
     /// `lines` of v2's `test-release-run.sh`.
     #[test]
     fn a_line_with_an_address_in_another_form_is_refused() {
@@ -243,7 +307,7 @@ mod tests {
         let sum = sha256_hex(b"mac");
         let with = |text: &str| {
             let text = rendered().replace("\"MIT\"\n", &format!("\"MIT\"\n{text}\n"));
-            is_right("demo", V, &text, &page)
+            is_right(&demo(), V, &text, &page)
         };
         for bad in [
             format!("url(\"{url}\")"),
@@ -274,7 +338,7 @@ mod tests {
     fn a_bottle_is_a_published_one_and_each_is_named() {
         let page = files(true);
         let base = page.base().unwrap().to_owned();
-        let right = |text: &str| is_right("demo", V, text, &page);
+        let right = |text: &str| is_right(&demo(), V, text, &page);
         right(&bottled(&base, "", "bottle")).unwrap();
         for (text, why) in [
             (rendered(), "names 0 bottles, and 1 are published"),
@@ -287,8 +351,22 @@ mod tests {
             let error = right(&text).unwrap_err().to_string();
             assert!(error.contains(why), "{error}");
         }
+        // One platform twice, no place, and none where the list wants one.
+        let good = bottled(&base, "", "bottle");
+        let row = good.lines().find(|l| l.contains("arm64_tahoe")).unwrap();
+        let twice = good.replace(row, &format!("{row}\n{row}"));
+        assert!(right(&twice).unwrap_err().to_string().contains("twice"));
+        let nowhere = good.replace(&format!("    root_url \"{base}\"\n"), "");
+        let why = right(&nowhere).unwrap_err().to_string();
+        assert!(why.contains("0 times"), "{why}");
+        let wants = Formula {
+            bottles: vec!["arm64_tahoe".into()],
+            ..demo()
+        };
+        is_right(&wants, V, &good, &page).unwrap();
+        assert!(is_right(&wants, V, &rendered(), &files(false)).is_err());
         let none = files(false);
-        assert!(is_right("demo", V, &bottled(&base, "", "bottle"), &none).is_err());
+        assert!(is_right(&demo(), V, &bottled(&base, "", "bottle"), &none).is_err());
     }
 
     /// `ci/test-release.sh`: "a stanza with another source, a further line or its digest in a

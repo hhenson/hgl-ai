@@ -355,6 +355,9 @@ pub trait Publisher: Send + Sync {
     /// The files that a pull request changes at its head: all of them, or an error.
     async fn changed(&self, tap: &str, pull: &Pull) -> Result<Vec<Changed>>;
 
+    /// The first commit of a pull request.
+    async fn first_commit(&self, tap: &str, number: u64) -> Result<String>;
+
     /// The text of a file of the tap at a commit, or at `main`. `None`: there is no such file.
     async fn text(&self, tap: &str, path: &str, at: &str) -> Result<Option<String>>;
 

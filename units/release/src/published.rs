@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use hgl_ai_kit::glob;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     assets::Asset,
-    list::{AdapterTarget, AdapterTargetKind, Entry, How, Target},
+    list::{AdapterTarget, AdapterTargetKind, Archive, Entry, How, SHA256, Target},
     redact::line,
     tap::Tap,
 };
@@ -100,28 +101,101 @@ pub struct Indexed {
     pub files: Vec<IndexFile>,
 }
 
-/// An archive that a release page has to have.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Archive {
-    pub name: String,
-    /// Whether its checksum file has to be there. One that is there has to be right.
-    pub has_sidecar: bool,
-    pub companions: Vec<String>,
+/// The checksum file of an archive.
+fn sidecar(archive: &Archive) -> String {
+    format!("{}.{SHA256}", archive.name)
 }
 
-impl Archive {
-    pub fn sidecar(&self) -> String {
-        format!("{}.sha256", self.name)
-    }
+/// Each file that has to be there for an archive.
+fn needed(archive: &Archive) -> Vec<String> {
+    let beside = archive.beside.iter();
+    let beside = beside.map(|extension| format!("{}.{extension}", archive.name));
+    std::iter::once(archive.name.clone())
+        .chain(beside)
+        .collect()
+}
 
-    /// Each file that has to be there for it.
-    fn needed(&self) -> Vec<String> {
-        let companions = self.companions.iter();
-        let mut all = vec![self.name.clone()];
-        all.extend(self.has_sidecar.then(|| self.sidecar()));
-        all.extend(companions.map(|extension| format!("{}.{extension}", self.name)));
-        all
+/// The archives of a target at a version.
+pub fn archives_at(target: &Target, version: &str) -> Vec<Archive> {
+    let all = target.archives().into_iter();
+    all.map(|archive| Archive {
+        name: archive.name.replace("{version}", version),
+        ..archive
+    })
+    .collect()
+}
+
+/// What makes a file of a page the one that was read: another upload has another number.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Identity {
+    pub id: u64,
+    pub name: String,
+    pub size: u64,
+    /// `None`: it is not there whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+/// All files of a page, in the order of their names.
+pub fn identity(page: &Page) -> Vec<Identity> {
+    let of = |file: &PageFile| Identity {
+        id: file.asset.id,
+        name: file.asset.name.clone(),
+        size: file.asset.size,
+        sha256: page.digest(&file.asset.name).map(str::to_owned),
+    };
+    let mut all: Vec<_> = page.files.iter().map(of).collect();
+    all.sort_by(|a, b| a.name.cmp(&b.name));
+    all
+}
+
+/// All that the release page has to have by the list, and what it may have besides.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Wanted {
+    /// The targets that say so.
+    pub targets: Vec<String>,
+    pub archives: Vec<Archive>,
+    /// The files of the bottles that have to be there, and of those that may be.
+    pub bottles: Vec<String>,
+    pub optional: Vec<String>,
+}
+
+/// `None`: the list has no release page to check.
+pub fn wanted(r: &Entry, version: &str) -> Result<Option<Wanted>> {
+    let mut wanted = Wanted::default();
+    match &r.how {
+        How::Sources(of) => {
+            for target in &of.targets {
+                match target {
+                    Target::GithubRelease { name, .. } => {
+                        wanted.targets.push(name.clone());
+                        wanted.archives.extend(archives_at(target, version));
+                    }
+                    Target::HomebrewTap {
+                        formula,
+                        bottles,
+                        optional_bottles,
+                        ..
+                    } => {
+                        let file = |on: &String| format!("{formula}-{version}.{on}.bottle.tar.gz");
+                        wanted.bottles.extend(bottles.iter().map(file));
+                        wanted.optional.extend(optional_bottles.iter().map(file));
+                    }
+                }
+            }
+        }
+        How::Adapter(of) => {
+            for target in &of.target {
+                if target.kind == AdapterTargetKind::GithubRelease
+                    && let Aim::Files(archives) = of_adapter(target, version)?
+                {
+                    wanted.targets.push(target.name.clone());
+                    wanted.archives.extend(archives);
+                }
+            }
+        }
     }
+    Ok((!wanted.targets.is_empty()).then_some(wanted))
 }
 
 /// What the step `check-NAME` looks at.
@@ -137,29 +211,7 @@ pub enum Aim {
 
 fn of_target(target: &Target, version: &str) -> Aim {
     match target {
-        Target::GithubRelease {
-            assets,
-            companions,
-            targets,
-            ..
-        } => {
-            let named = assets.iter().flat_map(|asset| {
-                let asset = asset.replace("{version}", version);
-                match asset.contains("{target}") {
-                    true => targets
-                        .iter()
-                        .map(|target| asset.replace("{target}", target))
-                        .collect(),
-                    false => vec![asset],
-                }
-            });
-            let archive = |name| Archive {
-                name,
-                has_sidecar: true,
-                companions: companions.clone(),
-            };
-            Aim::Files(named.map(archive).collect())
-        }
+        Target::GithubRelease { .. } => Aim::Files(archives_at(target, version)),
         Target::HomebrewTap { formula, .. } => Aim::Formula(formula.clone()),
     }
 }
@@ -179,8 +231,7 @@ fn of_adapter(target: &AdapterTarget, version: &str) -> Result<Aim> {
                 .with_context(|| format!("the list does not say which files {name} has to have"))?;
             let archive = |asset: &str| Archive {
                 name: asset.replace("{version}", version),
-                has_sidecar: false,
-                companions: Vec::new(),
+                beside: Vec::new(),
             };
             Ok(Aim::Files(assets.into_iter().map(archive).collect()))
         }
@@ -239,37 +290,25 @@ pub fn can_check(r: &Entry) -> Result<()> {
 }
 
 /// The files that have to be there and are not, or not whole.
-pub fn missing(archives: &[Archive], page: &Page) -> Vec<String> {
+pub fn missing(wanted: &Wanted, page: &Page) -> Vec<String> {
     let is_whole = |name: &String| {
         let file = page.file(name);
         file.is_some_and(|file| file.asset.state == "uploaded" && file.asset.size > 0)
     };
-    let needed = archives.iter().flat_map(Archive::needed);
-    needed.filter(|name| !is_whole(name)).collect()
+    let needed = wanted.archives.iter().flat_map(needed);
+    let all = needed.chain(wanted.bottles.iter().cloned());
+    all.filter(|name| !is_whole(name)).collect()
 }
 
 /// The files of the page that the list does not name. A checksum file beside its archive is
-/// named, and so is a bottle of one of the listed formulae: the tap's step compares it.
-pub fn unlisted(r: &Entry, version: &str, page: &Page) -> Vec<String> {
-    let (mut named, mut formulae) = (BTreeSet::new(), Vec::new());
-    for aim in aims(r, version).into_iter().filter_map(|(_, aim)| aim.ok()) {
-        match aim {
-            Aim::Files(archives) => {
-                for archive in archives {
-                    named.extend(archive.needed());
-                    named.insert(archive.sidecar());
-                }
-            }
-            Aim::Formula(formula) => formulae.push(formula),
-            Aim::Market(_) => {}
-        }
-    }
+/// named, also where it does not have to be there.
+pub fn unlisted(wanted: &Wanted, page: &Page) -> Vec<String> {
+    let archives = wanted.archives.iter();
+    let archives = archives.flat_map(|archive| [needed(archive), vec![sidecar(archive)]].concat());
+    let bottles = wanted.bottles.iter().chain(&wanted.optional).cloned();
+    let named: BTreeSet<String> = archives.chain(bottles).collect();
     let names = page.files.iter().map(|file| &file.asset.name);
-    let is_bottle = |name: &str| {
-        let mut formulae = formulae.iter();
-        formulae.any(|formula| bottle_of(name, formula, version).is_some())
-    };
-    let others = names.filter(|name| !named.contains(*name) && !is_bottle(name));
+    let others = names.filter(|name| !named.contains(*name));
     others.map(|name| line(name)).collect()
 }
 
@@ -294,8 +333,9 @@ pub fn compare(archives: &[Archive], page: &Page, read: &BTreeMap<String, Sum>) 
         );
     }
     for archive in archives {
-        let side = archive.sidecar();
-        if page.file(&side).is_none() && !archive.has_sidecar {
+        let side = sidecar(archive);
+        let is_needed = archive.beside.iter().any(|extension| extension == SHA256);
+        if page.file(&side).is_none() && !is_needed {
             continue;
         }
         let text = sum_of(&side)?.text.as_deref().unwrap_or_default();
@@ -325,6 +365,17 @@ pub fn lacking(patterns: &[String], version: &str, of: &Indexed) -> Vec<String> 
     let patterns = patterns.iter().map(|p| p.replace("{version}", version));
     let lacks = |pattern: &String| !of.files.iter().any(|file| glob(pattern, &file.name));
     patterns.filter(lacks).collect()
+}
+
+/// The files of the package that no pattern of the list matches.
+pub fn unmatched(patterns: &[String], version: &str, of: &Indexed) -> Vec<String> {
+    let patterns: Vec<_> = patterns
+        .iter()
+        .map(|p| p.replace("{version}", version))
+        .collect();
+    let is_named = |name: &str| patterns.iter().any(|pattern| glob(pattern, name));
+    let names = of.files.iter().map(|file| file.name.as_str());
+    names.filter(|name| !is_named(name)).map(line).collect()
 }
 
 /// Whether a file of the index, as it was read whole, is the one that the index describes.
@@ -383,20 +434,24 @@ pub(crate) mod tests {
         files.iter().map(sum).collect()
     }
 
-    fn archives(repo: &str) -> Vec<Archive> {
+    fn wanted_of(repo: &str) -> Wanted {
         let list = List::own().unwrap();
-        match aim(list.release(repo).unwrap(), "assets", V).unwrap() {
-            Aim::Files(archives) => archives,
-            other => panic!("{other:?}"),
-        }
+        wanted(list.release(repo).unwrap(), V).unwrap().unwrap()
     }
 
     /// The files that v2's `release-run.conf` named for each repository.
     #[test]
     fn the_list_names_every_file_of_a_release_page() {
         let needed = |repo: &str| -> Vec<String> {
-            archives(repo).iter().flat_map(Archive::needed).collect()
+            wanted_of(repo).archives.iter().flat_map(needed).collect()
         };
+        // The bottle of one formula has to be there, and that of another may be.
+        let bottles = |repo: &str| (wanted_of(repo).bottles, wanted_of(repo).optional);
+        let bottle = |name: &str| vec![format!("{name}-{V}.arm64_tahoe.bottle.tar.gz")];
+        assert_eq!(bottles("hgl-compiler"), (bottle("hgl"), Vec::new()));
+        assert_eq!(bottles("hgl-ai"), (Vec::new(), bottle("hgl-ai")));
+        let list = List::own().unwrap();
+        assert_eq!(wanted(list.release("hgraph").unwrap(), V).unwrap(), None);
         let mut compiler = Vec::new();
         for name in ["hgl", "hgl-debug"] {
             for on in ["macos-arm64", "linux-x86_64"] {
@@ -415,16 +470,17 @@ pub(crate) mod tests {
 
     #[test]
     fn what_is_missing_and_what_nobody_listed_is_named() {
-        let list = List::own().unwrap();
-        let r = list.release("hgl-compiler").unwrap();
-        let archives = archives("hgl-compiler");
-        let names: Vec<_> = archives.iter().flat_map(Archive::needed).collect();
+        let wanted = wanted_of("hgl-compiler");
+        let names: Vec<_> = wanted.archives.iter().flat_map(needed).collect();
         let bottle = format!("hgl-{V}.arm64_tahoe.bottle.tar.gz");
         let mut files: Vec<_> = names.iter().map(|name| (&**name, "x")).collect();
         files.push((&bottle, "x"));
         let whole = page(&files);
-        assert!(missing(&archives, &whole).is_empty());
-        assert!(unlisted(r, V, &whole).is_empty());
+        assert!(missing(&wanted, &whole).is_empty());
+        assert!(unlisted(&wanted, &whole).is_empty());
+        let mut without = whole.clone();
+        without.files.pop();
+        assert_eq!(missing(&wanted, &without), [bottle.as_str()]);
 
         // One that is not there, one whose upload broke off, and one that is empty.
         for change in 0..3 {
@@ -434,17 +490,20 @@ pub(crate) mod tests {
                 1 => part.files[2].asset.state = "starter".into(),
                 _ => part.files[2].asset.size = 0,
             }
-            assert_eq!(missing(&archives, &part), names[2..3], "{change}");
+            assert_eq!(missing(&wanted, &part), names[2..3], "{change}");
         }
         for name in [
             "extra.tar.gz",
             "hgl-2026.12.10.arm64_tahoe.bottle.tar.gz",
             "other-2026.12.11.arm64_tahoe.bottle.tar.gz",
             "hgl-2026.12.11.a-b.bottle.tar.gz",
+            // Of another platform, and of a formula that has none.
+            "hgl-2026.12.11.sonoma.bottle.tar.gz",
+            "hgl-debug-2026.12.11.arm64_tahoe.bottle.tar.gz",
         ] {
             let mut more = files.clone();
             more.push((name, "x"));
-            assert_eq!(unlisted(r, V, &page(&more)), [name]);
+            assert_eq!(unlisted(&wanted, &page(&more)), [name]);
         }
     }
 
@@ -452,8 +511,7 @@ pub(crate) mod tests {
     fn every_file_is_compared_with_its_checksum() {
         let archive = Archive {
             name: "a.zip".into(),
-            has_sidecar: true,
-            companions: vec!["json".into()],
+            beside: vec![SHA256.into(), "json".into()],
         };
         let archives = [archive];
         let sum = sha256_hex(b"one");
@@ -500,7 +558,7 @@ pub(crate) mod tests {
 
         // A list that asks for no checksum file still wants one that is there to be right.
         let mut plain = archives.to_vec();
-        (plain[0].has_sidecar, plain[0].companions) = (false, Vec::new());
+        plain[0].beside = Vec::new();
         let alone = [("a.zip", "one")];
         compare(&plain, &page(&alone), &sums(&alone)).unwrap();
         let wrong = [("a.zip", "one"), ("a.zip.sha256", "x")];
@@ -529,6 +587,11 @@ pub(crate) mod tests {
             files: names.map(file).into(),
         };
         assert!(lacking(patterns, "0.9.42", &of).is_empty());
+        assert!(unmatched(patterns, "0.9.42", &of).is_empty());
+        let other = "hgraph-0.9.42-cp312-abi3-musllinux_1_2_aarch64.whl";
+        of.files.push(file(other));
+        assert_eq!(unmatched(patterns, "0.9.42", &of), [other]);
+        of.files.pop();
         of.files.pop();
         assert_eq!(
             lacking(patterns, "0.9.42", &of),

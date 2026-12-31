@@ -622,6 +622,13 @@ async fn the_pull_request_of_the_tap_is_read_whole() {
         assert!(w.client.changed(TAP, &pulls[0]).await.is_err());
     }
 
+    next(&w, json!([{ "sha": merge }, { "sha": head }]));
+    assert_eq!(w.client.first_commit(TAP, 1).await.unwrap(), merge);
+    for bad in [json!([]), json!([{ "sha": "x" }])] {
+        next(&w, bad);
+        assert!(w.client.first_commit(TAP, 1).await.is_err());
+    }
+
     // GitHub breaks the text of a file into lines.
     next(
         &w,
