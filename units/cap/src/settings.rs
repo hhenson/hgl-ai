@@ -32,6 +32,28 @@ struct ShareSettings {
     author_cpu_weight: Option<u32>,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Default, Deserialize)]
+struct PlaceSettings {
+    /// The directory with the units' protected places, `PLACES/UNIT/bin/UNIT`.
+    unit_places: Option<PathBuf>,
+}
+
+fn absolute_places(set: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+    if set.as_ref().is_some_and(|path| !path.is_absolute()) {
+        return Err("cap.unit_places must be an absolute path".into());
+    }
+    Ok(set)
+}
+
+/// The `unit_places` that the file has now. A refused file or value names none; `cap
+/// health` says why.
+#[cfg(target_os = "linux")]
+pub(crate) fn unit_places(file: Option<&Path>) -> Option<PathBuf> {
+    let set = load::<PlaceSettings>(file).ok()?;
+    absolute_places(set.unit_places).ok()?
+}
+
 #[derive(Default, Deserialize)]
 struct ReloadSettings {
     author_weight_recheck: Option<String>,
@@ -64,7 +86,7 @@ const DEFAULT_CENSUS_LIMIT: Duration = Duration::from_secs(60);
 const DEFAULT_CENSUS_RETRIES: u32 = 8;
 
 /// All `[cap]` host settings in force across Linux and macOS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CapSettings {
     pub total_gib: u32,
     pub count_percent: u32,
@@ -80,6 +102,8 @@ pub(crate) struct CapSettings {
     pub census_retries: u32,
     pub author_cpu_weight: u32,
     pub author_weight_recheck: Duration,
+    /// Used on Linux only.
+    pub unit_places: Option<PathBuf>,
 }
 
 impl Default for CapSettings {
@@ -98,6 +122,7 @@ impl Default for CapSettings {
             census_retries: DEFAULT_CENSUS_RETRIES,
             author_cpu_weight: DEFAULT_AUTHOR_CPU_WEIGHT,
             author_weight_recheck: DEFAULT_AUTHOR_RECHECK,
+            unit_places: None,
         }
     }
 }
@@ -111,7 +136,7 @@ impl CapSettings {
             "total_gib={} count_percent={} reserve_gib={} start_percent={} \
              block_for={} recheck={} report_every={} slice_wait={} \
              socket_calls={} census_limit={} census_retries={} \
-             author_cpu_weight={} author_weight_recheck={}",
+             author_cpu_weight={} author_weight_recheck={} unit_places={}",
             self.total_gib,
             self.count_percent,
             self.reserve_gib,
@@ -125,6 +150,9 @@ impl CapSettings {
             self.census_retries,
             self.author_cpu_weight,
             crate::format_duration(self.author_weight_recheck),
+            self.unit_places
+                .as_deref()
+                .map_or_else(|| "none".into(), Path::to_string_lossy),
         )
     }
 }
@@ -145,6 +173,7 @@ struct RawCapSettings {
     census_retries: Option<u32>,
     author_cpu_weight: Option<u32>,
     author_weight_recheck: Option<String>,
+    unit_places: Option<PathBuf>,
 }
 
 impl Default for RawCapSettings {
@@ -163,6 +192,7 @@ impl Default for RawCapSettings {
             census_retries: None,
             author_cpu_weight: None,
             author_weight_recheck: None,
+            unit_places: None,
         }
     }
 }
@@ -212,6 +242,7 @@ impl RawCapSettings {
             census_retries: self.census_retries.unwrap_or(DEFAULT_CENSUS_RETRIES),
             author_cpu_weight: author_weight(self.author_cpu_weight)?,
             author_weight_recheck: reload_interval(self.author_weight_recheck.as_deref())?,
+            unit_places: absolute_places(self.unit_places)?,
         })
     }
 }
@@ -456,6 +487,32 @@ mod tests {
             let mut calls = SocketCalls::new(Some(file.clone()));
             assert!(calls.allows(1) && !calls.allows(2), "{bad}");
             assert_eq!(calls.text(), "[cap] socket_calls is 2", "{bad}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unit_places_are_an_absolute_path_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let read = || unit_places(Some(&file));
+        assert_eq!(read(), None);
+        // A bad value of another reader changes nothing here.
+        std::fs::write(
+            &file,
+            "[cap]\nunit_places = \"/places\"\nsocket_calls = 0\n",
+        )
+        .unwrap();
+        assert_eq!(read(), Some("/places".into()));
+        std::fs::write(&file, "[cap]\nunit_places = \"/places\"\n").unwrap();
+        let SettingsLoad::Loaded(settings) = inspect(&file) else {
+            panic!("refused");
+        };
+        assert!(settings.summary().ends_with(" unit_places=/places"));
+        for bad in ["\"places\"", "\"\"", "5", "["] {
+            std::fs::write(&file, format!("[cap]\nunit_places = {bad}\n")).unwrap();
+            assert_eq!(read(), None, "{bad}");
+            assert!(matches!(inspect(&file), SettingsLoad::Invalid(_)), "{bad}");
         }
     }
 

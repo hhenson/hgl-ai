@@ -21,6 +21,8 @@ mod linux;
 #[cfg(target_os = "linux")]
 mod metadata;
 #[cfg(target_os = "linux")]
+mod places;
+#[cfg(target_os = "linux")]
 pub(crate) use broker::supported as sockets_supported;
 #[cfg(target_os = "linux")]
 pub(crate) use filter::{
