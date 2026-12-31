@@ -1993,10 +1993,7 @@ async fn a_failed_step_prevents_automatic_retry_even_if_the_run_says_not_run() {
     assert_eq!(records(h.as_ref()).await.unwrap().len(), 1);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_fetch_failure_keeps_the_original_proof_and_the_direct_retry_link() {
-    let mut two = Two::new();
-    let (h, tester) = two.tester("test-b", linux(), &[]);
+async fn retry_partial(two: &Two, h: &Bus, tester: &Tester) -> (Value, Reply) {
     two.row(OLD, "test-b", &linux(), |r| {
         r["status"] = "not-run".into();
         r["steps"][2]["status"] = "not-run".into();
@@ -2004,7 +2001,16 @@ async fn a_fetch_failure_keeps_the_original_proof_and_the_direct_retry_link() {
     .await;
     let mut again = two.example("req.tester.again.v1", "coordinator.json");
     again["body"]["id"] = OLD.into();
-    let first = tester.request(&ctx(&h), &message(&again)).await;
+    let first = tester.request(&ctx(h), &message(&again)).await;
+    assert_eq!(first.state, State::Accepted, "{first:?}");
+    (again, first)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fetch_failure_keeps_the_original_proof_and_the_direct_retry_link() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-b", linux(), &[]);
+    let (mut again, first) = retry_partial(&two, &h, &tester).await;
     let middle = field(first.value.as_ref().unwrap(), "id").unwrap();
     tester
         .jobs
@@ -2031,4 +2037,35 @@ async fn a_fetch_failure_keeps_the_original_proof_and_the_direct_retry_link() {
     .await
     .unwrap();
     assert!(plan::resume::load(h.as_ref(), &r, 7).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn oversized_failed_retry_cannot_be_skipped_as_a_fetch_failure() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-b", linux(), &[]);
+    let (mut again, first) = retry_partial(&two, &h, &tester).await;
+    let middle = field(first.value.as_ref().unwrap(), "id").unwrap();
+    let compact = amend(h.as_ref(), middle, |r| {
+        r["status"] = "fail".into();
+        r["steps"] = json!([{"name":"integration","status":"fail","resources":[{"name":"x".repeat(RUN_LIMIT)}]}]);
+        // A failing command need not have reported any test cases.
+        r["tests"] = json!({"passed":0,"failed":0,"skipped":0});
+        fit_result(r)?;
+        Ok(true)
+    }).await.unwrap().value;
+    assert_eq!(compact["status"], "not-run");
+    assert_eq!(compact["steps"], json!([]));
+    assert_eq!(compact["compacted_failure"], true);
+    assert!(!plan::resume::unscheduled(&compact));
+    let mut legacy = compact.clone();
+    legacy.as_object_mut().unwrap().remove("compacted_failure");
+    legacy["tests"]["failed"] = 1.into();
+    assert!(plan::resume::failed(&legacy));
+    assert!(!plan::resume::unscheduled(&legacy));
+
+    again["env"]["id"] = "again-after-failure".into();
+    again["body"]["id"] = middle.into();
+    let reply = tester.request(&ctx(&h), &message(&again)).await;
+    assert_eq!(reply, Reply::refused("a test step failed"));
+    assert_eq!(records(h.as_ref()).await.unwrap().len(), 2);
 }

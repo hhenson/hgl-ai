@@ -16,6 +16,15 @@ impl Resume {
     }
 }
 
+pub(crate) fn failed(r: &Value) -> bool {
+    r["status"] == "fail"
+        || r["compacted_failure"] == true
+        || r["tests"]["failed"].as_u64().is_some_and(|n| n > 0)
+        || r["steps"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["status"] == "fail"))
+}
+
 // A skipped dependent needs another chance too. Only the original plan can
 // say which skips are permanent (trigger, train or path selection).
 pub(crate) fn remaining(old: &Value) -> Option<Vec<&str>> {
@@ -25,7 +34,7 @@ pub(crate) fn remaining(old: &Value) -> Option<Vec<&str>> {
         || !old["without"].is_null()
         || old["ready_rebuild"] == true
         || old["replaced"].is_object()
-        || old["tests"]["failed"].as_u64().unwrap_or(0) != 0
+        || failed(old)
     {
         return None;
     }
@@ -66,6 +75,9 @@ pub(crate) fn remaining(old: &Value) -> Option<Vec<&str>> {
 // new evidence. Keep the request and follow their direct links at execution.
 pub(crate) fn unscheduled(r: &Value) -> bool {
     r["status"] == "not-run"
+        && !failed(r)
+        && r.get("compacted_failure").is_none()
+        && r["total_steps"].as_u64().unwrap_or(0) == 0
         && r["automatic_retry"] == true
         && r["retry_steps"].is_array()
         && r["steps"].as_array().is_some_and(Vec::is_empty)
@@ -141,21 +153,44 @@ impl Resume {
         Ok(Self { rows })
     }
 
-    // Each retry starts with the original pack. Traverse prerequisites in
-    // reverse recipe order, including those behind a read-only intermediary.
-    // Recreate any state that the earlier executor did not prove empty.
+    // A regenerated input can differ. Recheck every consumer, even one
+    // that wrote nothing. A newly due consumer may need other inputs too.
     pub(crate) fn plan(&self, steps: &mut [(&crate::recipe::Step, crate::selection::StepPlan)]) {
-        let mut needed = BTreeSet::new();
-        for (step, how) in steps.iter_mut().rev() {
-            let input = needed.contains(&step.name);
-            how.carried = self.passed(&step.name) && (!input || self.rows[&step.name].unchanged);
-            if input || (!how.carried && !how.is_skipped()) {
-                for need in step.needs() {
-                    if let crate::recipe::Need::Step(name) = need {
-                        needed.insert(name);
-                    }
+        let mut indices = BTreeMap::new();
+        let mut inputs = vec![Vec::new(); steps.len()];
+        let mut consumers = vec![Vec::new(); steps.len()];
+        let mut pending = Vec::new();
+        for (i, (step, how)) in steps.iter().enumerate() {
+            indices.insert(step.name.as_str(), i);
+            for need in step.needs() {
+                if let crate::recipe::Need::Step(name) = need
+                    && let Some(&dep) = indices.get(name.as_str())
+                {
+                    inputs[i].push(dep);
+                    consumers[dep].push(i);
                 }
             }
+            if !how.is_skipped() && !self.passed(&step.name) {
+                pending.push((i, true));
+            }
+        }
+
+        // Visit each direction at most once. A read-only prerequisite
+        // still exposes its own inputs to downstream work.
+        let mut needed = vec![false; steps.len()];
+        let mut rerun = vec![false; steps.len()];
+        while let Some((i, changed_input)) = pending.pop() {
+            if !needed[i] {
+                needed[i] = true;
+                pending.extend(inputs[i].iter().map(|&dep| (dep, false)));
+            }
+            if !rerun[i] && (changed_input || !self.rows[&steps[i].0.name].unchanged) {
+                rerun[i] = true;
+                pending.extend(consumers[i].iter().map(|&next| (next, true)));
+            }
+        }
+        for ((step, how), due) in steps.iter_mut().zip(rerun) {
+            how.carried = !due && self.passed(&step.name);
         }
     }
 }

@@ -105,8 +105,10 @@ request identifies the original run. Its frozen selectors stay unchanged.
 The tester checks the source record, build, head, platform, packed recipe
 revision and plan before counting earlier passes. It follows direct retry
 links through attempts that ended before scheduling. A blocked dependent
-waits again. Its prerequisites run again to rebuild their file changes
-unless the executor verified that they changed no files. A failure ends
+waits again. The tester reruns prerequisites that changed files or whose
+file changes are unknown. It rechecks all consumers of regenerated inputs,
+including read-only checks.
+A failure survives compaction of oversized results and ends
 automatic retries.
 
 A carried row names its original execution in `carried_from` and retains

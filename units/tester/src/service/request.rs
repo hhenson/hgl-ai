@@ -164,12 +164,7 @@ impl Worker {
                     if let Some(reason) = cancel::reason(h, &old).await? {
                         bail!(reason);
                     }
-                    ensure!(
-                        !old["steps"]
-                            .as_array()
-                            .is_some_and(|rows| rows.iter().any(|step| step["status"] == "fail")),
-                        "a test step failed"
-                    );
+                    ensure!(!plan::resume::failed(&old), "a test step failed");
                     r["automatic_retry"] = true.into();
                     if let Some(left) = plan::resume::remaining(&old) {
                         r["retry_steps"] = json!(left);

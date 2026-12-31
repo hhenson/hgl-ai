@@ -89,6 +89,7 @@ fn fit_result(run: &mut Value) -> Result<()> {
     if !fit_rows(run)? {
         // A partial list cannot substantiate a verdict. Keep the evidence
         // local and report why the result could not be delivered.
+        run["compacted_failure"] = plan::resume::failed(run).into();
         run["steps"] = json!([]);
         run["status"] = "not-run".into();
         run["reason"] = "test result exceeds the hub message limit".into();

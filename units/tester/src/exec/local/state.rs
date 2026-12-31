@@ -620,10 +620,13 @@ mod tests {
         };
         let plan = driver::plan(&recipe, Platform::Linux, &opts).unwrap();
         let retry = Run::new();
-        assert!(plan.rows[1].1.carried);
+        assert!(!plan.rows[1].1.carried);
         if !plan.rows[0].1.carried {
             generate(&retry);
         }
+        let recheck = retry.attempt(1, "check", &["generate"]);
+        assert_eq!(read(&recheck, "data/one").as_deref(), Some("generated"));
+        assert!(retry.states.settle("check", true));
         let consumer = retry.attempt(2, "consume", &["generate", "check"]);
         assert_eq!(read(&consumer, "data/one").as_deref(), Some("generated"));
     }

@@ -2409,32 +2409,49 @@ fn partial_parser_output_is_counted_only_on_the_completed_attempt() {
 }
 
 #[test]
-fn a_carried_check_does_not_bypass_the_generator_it_depends_on() {
+fn changed_generator_output_invalidates_read_only_checks() {
     let mut build = Build::new(&[
         ("generate", &[]),
         ("check", &["generate"]),
         ("consume", &["check"]),
+        ("sibling", &["generate"]),
+        ("independent", &[]),
     ]);
+    build.opts.keep_going = true;
+    let input = build.tmp.path().join("generated");
+    std::fs::write(&input, "A").unwrap();
+    let accepts = |expected: &str| std::fs::read_to_string(&input).unwrap() == expected;
+    assert!(accepts("A"));
     build.opts.resume = Some(
         crate::plan::resume::Resume::from_run(&serde_json::json!({
             "id":"first","steps":[
                 {"name":"generate","status":"pass"},
                 {"name":"check","status":"pass","unchanged":true},
-                {"name":"consume","status":"not-run"}
+                {"name":"consume","status":"not-run"},
+                {"name":"sibling","status":"pass","unchanged":true},
+                {"name":"independent","status":"pass"}
             ]
         }))
         .unwrap(),
     );
     let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
-        match spec.name.as_str() {
-            "generate" => assert!(spec.after.is_empty()),
-            "consume" => assert_eq!(spec.after, ["generate"]),
+        let ok = match spec.name.as_str() {
+            "generate" => {
+                std::fs::write(&input, "B").unwrap();
+                true
+            }
+            "check" | "sibling" => accepts("A"),
+            "consume" => accepts("B"),
             other => panic!("unexpected execution of {other}"),
+        };
+        StepRun {
+            exit: Some(i32::from(!ok)),
+            ..pass()
         }
-        pass()
     });
     let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
-    assert_eq!(result.status, BuildStatus::Pass);
-    assert!(result.steps[0].carried_from.is_none());
-    assert_eq!(result.steps[1].carried_from.as_deref(), Some("first"));
+    assert_eq!(result.status, BuildStatus::Fail);
+    use StepStatus::{Fail, Pass, Skipped};
+    assert_eq!(statuses(&result), [Pass, Fail, Skipped, Fail, Pass]);
+    assert_eq!(result.steps[4].carried_from.as_deref(), Some("first"));
 }
