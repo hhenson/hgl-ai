@@ -1383,51 +1383,51 @@ lander	compile_ahead.*.checks	false	service	file	move: landing modes #7597	lande
 lander	compile_ahead.*.keep_seconds	21600	service	file	move: landing modes #7597	lander/settings:CompileAhead
 lander	compile_ahead.*.length	16	service	file	move: landing modes #7597	lander/settings:CompileAhead
 lander	compile_ahead.*.timeout_seconds	3600	service	file	move: landing modes #7597	lander/settings:CompileAhead
-lander	figures	type default	service	file	rules: fallback for lander.figures	lander/settings:Settings
-lander	figures	type default	service	no	rules: fallback for lander.figures on command invocation	lander/main:Settings
-lander	figures.ask_seconds	30	service	file	rules: fallback for lander.figures.ask_seconds	lander/settings:Figures
-lander	figures.attempts_counted	20	service	file	rules: fallback for lander.figures.attempts_counted	lander/settings:Figures
-lander	figures.attempts_hub_percent	10	service	file	rules: fallback for lander.figures.attempts_hub_percent	lander/settings:Figures
-lander	figures.attempts_reason_chars	200	service	file	rules: fallback for lander.figures.attempts_reason_chars	lander/settings:Figures
+lander	figures	type default	service	file	move: service policy #7621	lander/settings:Settings
+lander	figures	type default	service	no	move: command defaults #7621	lander/main:Settings
+lander	figures.ask_seconds	30	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.attempts_counted	20	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.attempts_hub_percent	10	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.attempts_reason_chars	200	service	file	move: service policy #7621	lander/settings:Figures
 lander	figures.batch	16	service	file	rules: fallback for lander.batch	lander/settings:Figures
-lander	figures.decision_recovery_tries	3	service	file	rules: fallback for lander.figures.decision_recovery_tries	lander/settings:Figures
-lander	figures.dispatch_compact_batch	32	service	file	rules: fallback for lander.figures.dispatch_compact_batch	lander/settings:Figures
-lander	figures.evidence_batch	1	service	file	rules: fallback for lander.figures.evidence_batch	lander/settings:Figures
-lander	figures.evidence_head_pages	16	service	file	rules: fallback for lander.figures.evidence_head_pages	lander/settings:Figures
-lander	figures.evidence_index_cache	64	service	file	rules: fallback for lander.figures.evidence_index_cache	lander/settings:Figures
-lander	figures.evidence_index_rows	256	service	file	rules: fallback for lander.figures.evidence_index_rows	lander/settings:Figures
-lander	figures.evidence_missing_ranges	4096	service	file	rules: fallback for lander.figures.evidence_missing_ranges	lander/settings:Figures
-lander	figures.evidence_page_cache	32	service	file	rules: fallback for lander.figures.evidence_page_cache	lander/settings:Figures
-lander	figures.gates_ahead	6	service	file	rules: fallback for lander.figures.gates_ahead	lander/settings:Figures
-lander	figures.git_seconds	60	service	file	rules: fallback for lander.figures.git_seconds	lander/settings:Figures
-lander	figures.lease_refreshes	3	service	file	rules: fallback for lander.figures.lease_refreshes	lander/settings:Figures
-lander	figures.lease_retries	1	service	file	rules: fallback for lander.figures.lease_retries	lander/settings:Figures
-lander	figures.lease_seconds	120	service	file	rules: fallback for lander.figures.lease_seconds	lander/settings:Figures
-lander	figures.overdue_seconds	30 * 60	service	file	rules: fallback for lander.figures.overdue_seconds	lander/settings:Figures
-lander	figures.override_judge_seconds	60	service	file	rules: fallback for lander.figures.override_judge_seconds	lander/settings:Figures
-lander	figures.override_late_seconds	600	service	file	rules: fallback for lander.figures.override_late_seconds	lander/settings:Figures
-lander	figures.override_merge_tries	3	service	file	rules: fallback for lander.figures.override_merge_tries	lander/settings:Figures
-lander	figures.override_request_seconds	300	service	file	rules: fallback for lander.figures.override_request_seconds	lander/settings:Figures
-lander	figures.override_wait_seconds	5	service	file	rules: fallback for lander.figures.override_wait_seconds	lander/settings:Figures
-lander	figures.page_bytes	128 << 10	service	file	rules: fallback for lander.figures.page_bytes	lander/settings:Figures
-lander	figures.policy_error_bytes	512	service	file	rules: fallback for lander.figures.policy_error_bytes	lander/settings:Figures
-lander	figures.policy_id_bytes	80	service	file	rules: fallback for lander.figures.policy_id_bytes	lander/settings:Figures
-lander	figures.receiver_error_chars	100	service	file	rules: fallback for lander.figures.receiver_error_chars	lander/settings:Figures
-lander	figures.recheck_seconds	60	service	file	rules: fallback for lander.figures.recheck_seconds	lander/settings:Figures
+lander	figures.decision_recovery_tries	3	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.dispatch_compact_batch	32	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.evidence_batch	1	service	file	move: consecutive event positions saved together including the delivery #7621	lander/settings:Figures
+lander	figures.evidence_head_pages	16	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.evidence_index_cache	64	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.evidence_index_rows	256	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.evidence_missing_ranges	4096	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.evidence_page_cache	32	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.gates_ahead	6	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.git_seconds	60	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.lease_refreshes	3	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.lease_retries	1	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.lease_seconds	120	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.overdue_seconds	30 * 60	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.override_judge_seconds	60	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.override_late_seconds	600	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.override_merge_tries	3	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.override_request_seconds	300	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.override_wait_seconds	5	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.page_bytes	128 << 10	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.policy_error_bytes	512	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.policy_id_bytes	80	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.receiver_error_chars	100	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.recheck_seconds	60	service	file	move: service policy #7621	lander/settings:Figures
 lander	figures.recipe_max_trains	2	service	file	move: service policy #7621	lander/settings:Figures
 lander	figures.recipe_min_others	4	service	file	move: service policy #7621	lander/settings:Figures
-lander	figures.red_builds	24	service	file	rules: fallback for lander.figures.red_builds	lander/settings:Figures
-lander	figures.refusal_retry_seconds	3	service	file	rules: fallback for lander.figures.refusal_retry_seconds	lander/settings:Figures
-lander	figures.renew_listed_bytes	256 << 10	service	file	rules: fallback for lander.figures.renew_listed_bytes	lander/settings:Figures
-lander	figures.renew_listed_line_chars	1024	service	file	rules: fallback for lander.figures.renew_listed_line_chars	lander/settings:Figures
-lander	figures.retry_seconds	30	service	file	rules: fallback for lander.figures.retry_seconds	lander/settings:Figures
-lander	figures.review_reason_bytes	256	service	file	rules: fallback for lander.figures.review_reason_bytes	lander/settings:Figures
+lander	figures.red_builds	24	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.refusal_retry_seconds	3	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.renew_listed_bytes	256 << 10	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.renew_listed_line_chars	1024	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.retry_seconds	30	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.review_reason_bytes	256	service	file	move: service policy #7621	lander/settings:Figures
 lander	figures.review_search_limit	100000	service	file	move: service policy #7621	lander/settings:Figures
-lander	figures.review_value_bytes	128	service	file	rules: fallback for lander.figures.review_value_bytes	lander/settings:Figures
-lander	figures.risk_seconds	60	service	file	rules: fallback for lander.figures.risk_seconds	lander/settings:Figures
-lander	figures.stack_ahead	0	service	file	rules: fallback for lander.figures.stack_ahead	lander/settings:Figures
-lander	figures.train_recheck_seconds	180	service	file	rules: fallback for lander.figures.train_recheck_seconds	lander/settings:Figures
-lander	figures.trains	4	service	file	rules: fallback for lander.figures.trains	lander/settings:Figures
+lander	figures.review_value_bytes	128	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.risk_seconds	60	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.stack_ahead	0	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.train_recheck_seconds	180	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.trains	4	service	file	move: service policy #7621	lander/settings:Figures
 lander	follow.EVENT_BYTES	2 << 10	constant	no	move: operating limit #7621	lander/follow:EVENT_BYTES
 lander	follow.MAINS	32	constant	no	move: operating limit #7621	lander/follow:MAINS
 lander	follow.STEPS	1000	constant	no	move: operating limit #7621	lander/follow:STEPS
@@ -1436,8 +1436,8 @@ lander	forge	required	service	file	rights: trusted code or destination	lander/se
 lander	forge.credential	none	service	file	keys: Git HTTP authorization	lander/settings:Remote
 lander	forge.url	required	service	file	rights: trusted code or destination	lander/settings:Remote
 lander	full_name	required	service	file	rights: trusted code or destination	lander/settings:Settings
-lander	gate	type default	service	file	rules: fallback for lander.gate.*	lander/settings:Settings
-lander	gate.stop_on_failure	true	service	file	rules: fallback for lander.gate.*.stop_on_failure	lander/settings:Gate
+lander	gate	type default	service	file	move: service policy #7621	lander/settings:Settings
+lander	gate.stop_on_failure	true	service	file	move: service policy #7621	lander/settings:Gate
 lander	git.GIT_TIMEOUT	Duration::from_secs(60)	constant	no	move: operating limit #7621	lander/git:GIT_TIMEOUT
 lander	git.MERGE_TREE_STDOUT	4096	constant	no	move: operating limit #7621	lander/git:MERGE_TREE_STDOUT
 lander	git.MOST_BATCH	8 << 20	constant	no	rights: input or resource ceiling	lander/git:MOST_BATCH
@@ -1459,7 +1459,7 @@ lander	github.gate.*.tier3_paths	none	service	file	rights: reviewed landing requ
 lander	github.gate.*.tiers	empty	service	file	rights: reviewed landing requirements	lander/tier:Gate
 lander	github.gate.*.tiers.*.review_receipt	gate review_receipt, then true (always true for architect bar)	service	file	rights: reviewed landing requirements	lander/tier:Tier
 lander	history/mend.NAMED	4096	constant	no	move: operating limit #7621	lander/history/mend:NAMED
-lander	hold_labels	hold,freeze	service	file	rules: fallback for lander.hold_labels.*	lander/settings:Settings
+lander	hold_labels	hold,freeze	service	file	move: service policy #7621	lander/settings:Settings
 lander	hub	required	service	no	hub: bootstrap address and credential	lander/main:Settings
 lander	hub	required	service	no	hub: bootstrap address and credential	lander/settings:Settings
 lander	hygiene.NAMED	5	constant	no	move: operating limit #7621	lander/hygiene:NAMED
@@ -1479,9 +1479,9 @@ lander	mirror.credential	none	service	file	keys: Git HTTP authorization	lander/s
 lander	mirror.url	required	service	file	rights: trusted code or destination	lander/settings:Remote
 lander	plan.LEGACY_RETRY_CHAIN	1024	constant	no	move: operating limit #7621	lander/plan:LEGACY_RETRY_CHAIN
 lander	queue.SPARES	100	constant	no	move: operating limit #7621	lander/queue:SPARES
-lander	recipe_wait	empty	service	file	rules: fallback for lander.recipe_wait.*	lander/settings:Settings
-lander	recipe_wait.*.max_trains	figures.recipe_max_trains	service	file	rules: fallback for lander.recipe_wait.*.max_trains	lander/settings:RecipeWait
-lander	recipe_wait.*.min_others	figures.recipe_min_others	service	file	rules: fallback for lander.recipe_wait.*.min_others	lander/settings:RecipeWait
+lander	recipe_wait	empty	service	file	move: service policy #7621	lander/settings:Settings
+lander	recipe_wait.*.max_trains	figures.recipe_max_trains	service	file	move: service policy #7621	lander/settings:RecipeWait
+lander	recipe_wait.*.min_others	figures.recipe_min_others	service	file	move: service policy #7621	lander/settings:RecipeWait
 lander	review_policy.MAX_GLOB	128	constant	no	rights: input or resource ceiling	lander/review_policy:MAX_GLOB
 lander	review_policy.MAX_GLOBS	32	constant	no	rights: input or resource ceiling	lander/review_policy:MAX_GLOBS
 lander	review_policy.MAX_ID	64	constant	no	rights: input or resource ceiling	lander/review_policy:MAX_ID
@@ -1497,14 +1497,14 @@ lander	settings.ATTEMPTS	hgl_ai_kit::hub::nats::MAX_DOC_BYTES / 2	constant	no	mo
 lander	settings.HEAD_PAGE	64	constant	no	move: operating limit #7621	lander/settings:HEAD_PAGE
 lander	settings.HEAD_RANGE	48	constant	no	move: operating limit #7621	lander/settings:HEAD_RANGE
 lander	standing.LINE	512	constant	no	move: operating limit #7621	lander/standing:LINE
-lander	train_repositories	empty	service	file	rules: fallback for lander.train_repositories.*	lander/settings:Settings
+lander	train_repositories	empty	service	file	move: restrict to receiver-authorized repositories #7621	lander/settings:Settings
 lander	unread.SPARES	99	constant	no	move: operating limit #7621	lander/unread:SPARES
 lander	visits.MAX_TRAIL	32	constant	no	move: operating limit #7621	lander/visits:MAX_TRAIL
-lander	wide	type default	service	file	rules: fallback for lander.wide.*	lander/settings:Settings
-lander	wide.at_once	1	service	file	rules: fallback for lander.wide.*.at_once	lander/settings:Wide
-lander	wide.hours	00:00-24:00	service	file	rules: fallback for lander.wide.*.hours	lander/settings:Wide
+lander	wide	type default	service	file	move: service policy #7621	lander/settings:Settings
+lander	wide.at_once	1	service	file	move: service policy #7621	lander/settings:Wide
+lander	wide.hours	00:00-24:00	service	file	move: service policy #7621	lander/settings:Wide
 lander	write_scoped	false	service	file	move: landing modes #7597	lander/settings:Settings
-lander	write_v5	false	service	file	rules: fallback for lander.write_version_five.*	lander/settings:Settings
+lander	write_v5	false	service	file	move: service policy #7621	lander/settings:Settings
 notifier	build_speed.LOOKBACK	Duration::days(1)	constant	no	move: operating limit #7622	notifier/build_speed:LOOKBACK
 notifier	build_speed.PATIENCE	Duration::hours(6)	constant	no	move: operating limit #7622	notifier/build_speed:PATIENCE
 notifier	build_speed.TARGET_MS	15 * 60 * 1_000	constant	no	move: operating limit #7622	notifier/build_speed:TARGET_MS
