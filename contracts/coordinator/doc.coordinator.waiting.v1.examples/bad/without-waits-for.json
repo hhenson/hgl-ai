@@ -1,11 +1,5 @@
 {
-  "task": {
-    "repo": "demo",
-    "issue": 12
-  },
+  "task": {"repo": "demo", "issue": 12},
   "since": "20261231T083400Z",
-  "said": {
-    "event": "evt-0021-7c1e",
-    "sender": "bridge.host-a"
-  }
+  "said": {"event": "evt-0021-7c1e", "sender": "bridge.host-a"}
 }

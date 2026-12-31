@@ -1,15 +1,8 @@
 {
-  "task": {
-    "repo": "demo",
-    "issue": 12
-  },
+  "task": {"repo": "demo", "issue": 12},
   "waits_for": [
-    {
-      "thread": "q-0a1b2c3d"
-    }
+    {"thread": "q-0a1b2c3d"}
   ],
   "since": "20261231T083400Z",
-  "said": {
-    "event": "evt-0021-7c1e"
-  }
+  "said": {"event": "evt-0021-7c1e"}
 }
