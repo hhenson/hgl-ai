@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "rs-lander-partial",
+    "kind": "req.rules.set",
+    "v": 1,
+    "time": "20261231T170000Z",
+    "sender": "operator",
+    "until": "20261231T170500Z",
+    "reply": "_INBOX.operator.rs-lander-partial"
+  },
+  "body": {
+    "key": "lander.compile_ahead.demo",
+    "value": {
+      "at_once": 2
+    },
+    "reason": "adjust the landing gate",
+    "by": "operator"
+  }
+}
