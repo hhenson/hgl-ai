@@ -37,9 +37,13 @@ pub enum Selection {
     Starting(Slot),
     /// The replacement was ready. Finish retiring the other slot on retry.
     Switching(Slot),
+    /// The replacement failed: it is retired, and the other slot is selected. Only the pair of
+    /// Windows writes it.
+    Failed(Slot),
 }
 impl Selection {
-    /// `a`, `b`, `start a|b` or `switch a|b` (the macOS builder's journal has the same).
+    /// `a`, `b`, `start a|b`, `switch a|b` or `fail a|b` (the macOS builder's journal has the
+    /// same but `fail`).
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
         if let Some(slot) = text.strip_prefix("start ") {
@@ -48,13 +52,16 @@ impl Selection {
         if let Some(slot) = text.strip_prefix("switch ") {
             return Slot::parse(slot).map(Self::Switching);
         }
+        if let Some(slot) = text.strip_prefix("fail ") {
+            return Slot::parse(slot).map(Self::Failed);
+        }
         Slot::parse(text).map(Self::Active)
     }
 
     pub fn slot(self) -> Slot {
         match self {
             Self::Legacy => Slot::A,
-            Self::Starting(replacement) => replacement.other(),
+            Self::Starting(replacement) | Self::Failed(replacement) => replacement.other(),
             Self::Active(slot) | Self::Switching(slot) => slot,
         }
     }
@@ -64,6 +71,7 @@ impl Selection {
 pub fn retired(slot: Slot, text: Option<&str>) -> bool {
     match text.and_then(Selection::parse) {
         Some(Selection::Active(s) | Selection::Switching(s)) => s != slot,
+        Some(Selection::Failed(s)) => s == slot,
         _ => false,
     }
 }
@@ -79,6 +87,9 @@ mod tests {
             (Some("b"), true, false),
             (Some("start b\n"), false, false),
             (Some("switch b\n"), true, false),
+            (Some("fail a\n"), true, false),
+            (Some("fail b\n"), false, true),
+            (Some("fail"), false, false),
             (Some("garbage"), false, false),
         ] {
             assert_eq!(retired(Slot::A, text), a, "{text:?}");

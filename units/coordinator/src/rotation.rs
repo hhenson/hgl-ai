@@ -257,9 +257,93 @@ impl Policy {
         let guards = self.guards(login, runtime, model);
         lowest(guards.flat_map(|g| g.limits(model)))
     }
+
+    /// Whether a window of this scope counts for the model. A vendor may report a
+    /// model under a scope of its own (AGY: `gemini`). Only a guard says which scope
+    /// holds the model.
+    fn applies(&self, login: &str, runtime: &str, model: &str, scope: &str) -> bool {
+        scope == "all"
+            || scope == model
+            || self
+                .guards(login, runtime, model)
+                .any(|g| g.limits(model).any(|l| l.scope == scope))
+    }
+}
+
+/// What is used of a window, and the figure at which it stops the model.
+#[derive(Clone, Debug)]
+pub(crate) struct Used {
+    pub window: String,
+    pub pct: f64,
+    /// 100 where the rules have no figure.
+    pub stop: f64,
+}
+
+impl Used {
+    /// Far below the figures of a vendor, and far above the error of a float.
+    const EXACT: f64 = 1e-9;
+
+    /// What is left, as a share of the stop in percent.
+    pub fn left(&self) -> f64 {
+        if self.stop > 0.0 {
+            (self.stop - self.pct) / self.stop * 100.0
+        } else {
+            0.0
+        }
+    }
+
+    /// What is used where just this share is left.
+    fn used_at(&self, share: f64) -> f64 {
+        self.stop * (100.0 - share) / 100.0
+    }
+
+    /// How far from a margin a figure still counts as at it: 75.05 of 79 has just 5%
+    /// left, and no float says so. It is less than half of what lies between the two
+    /// margins, so that no figure is at both.
+    fn exact(&self, leave: f64, back: f64) -> f64 {
+        let between = self.used_at(leave) - self.used_at(back);
+        Self::EXACT.min(between.max(0.0) / 4.0)
+    }
+
+    /// Whether more is left than the share at which a role leaves. `back` is the one at
+    /// which it returns.
+    pub fn over(&self, leave: f64, back: f64) -> bool {
+        self.pct < self.used_at(leave) - self.exact(leave, back)
+    }
+
+    /// Whether a role that left at the one share comes back at the other. Never where it
+    /// would leave again, also where no float lies between the two.
+    pub fn returns(&self, leave: f64, back: f64) -> bool {
+        self.over(leave, back) && self.pct <= self.used_at(back) + self.exact(leave, back)
+    }
 }
 
 impl Rules {
+    /// Each window that counts for this model on the account, by its newest reading.
+    /// Whether that reading is good is what `against` says.
+    pub(crate) fn windows(
+        &self,
+        login: &str,
+        account: &Account,
+        model: &str,
+        records: &[UsageRecord],
+    ) -> Vec<Used> {
+        let policy = &self.usage_dispatch;
+        let Some(record) = reading(login, account, policy, records) else {
+            return Vec::new();
+        };
+        let stops = policy.stops(login, &account.runtime, model);
+        let applies = |b: &&Bucket| policy.applies(login, &account.runtime, model, &b.scope);
+        let used = |b: &Bucket| Used {
+            window: format!("{} {}", b.scope, b.window),
+            pct: b.used_pct,
+            stop: *stops
+                .get(&(b.scope.as_str(), b.window.as_str()))
+                .unwrap_or(&100.0),
+        };
+        record.buckets.iter().filter(applies).map(used).collect()
+    }
+
     /// A quota end on any login guarded by this vendor account invalidates
     /// earlier readings for all of them. Use each login's current host.
     fn spent_by_turn(
@@ -426,20 +510,8 @@ impl Rules {
                 }
             }
         }
-        // A vendor may report a model under a scope of its own (AGY: `gemini`).
-        // Only a guard says which scope holds the model.
-        let applies = |scope: &str| {
-            scope == "all"
-                || scope == model
-                || policy
-                    .guards(login, &record.runtime, model)
-                    .any(|g| g.limits(model).any(|l| l.scope == scope))
-        };
-        let counted: Vec<_> = record
-            .buckets
-            .iter()
-            .filter(|b| applies(&b.scope))
-            .collect();
+        let applies = |b: &&Bucket| policy.applies(login, &record.runtime, model, &b.scope);
+        let counted: Vec<_> = record.buckets.iter().filter(applies).collect();
         let pct = if counted.is_empty() && !record.buckets.is_empty() {
             let scopes: BTreeSet<_> = record.buckets.iter().map(|b| &b.scope).collect();
             let why = format!(
@@ -477,6 +549,33 @@ impl Rules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_margin_is_met_at_its_exact_decimal() {
+        let used = |stop, pct| Used {
+            window: "all week".into(),
+            pct,
+            stop,
+        };
+        let (leave, back) = (5.0, 20.0);
+        for (stop, pct) in [(79.0, 75.05), (80.0, 76.0)] {
+            assert!(!used(stop, pct).over(leave, back), "{pct}");
+            assert!(used(stop, pct - 0.01).over(leave, back), "{pct}");
+        }
+        for (stop, pct) in [(79.0, 63.2), (80.0, 64.0)] {
+            assert!(used(stop, pct).returns(leave, back), "{pct}");
+            assert!(!used(stop, pct + 0.01).returns(leave, back), "{pct}");
+        }
+        // Margins closer than `EXACT`: each holds at its own figure, and never both.
+        let back = 5.000_000_000_5;
+        assert!(!used(100.0, 95.0).over(leave, back));
+        assert!(!used(100.0, 95.0).returns(leave, back));
+        assert!(used(100.0, 94.999_999_999_5).over(leave, back));
+        assert!(used(100.0, 94.999_999_999_5).returns(leave, back));
+        // No float of the figures lies between these two.
+        let back = 5.0_f64.next_up();
+        assert!(!used(100.0, 95.0).returns(leave, back));
+    }
 
     #[test]
     fn a_future_collection_is_due_once() {

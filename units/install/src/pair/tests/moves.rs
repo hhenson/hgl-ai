@@ -5,15 +5,10 @@ use crate::{
     managed::{CUT, cut},
     weight::tests::WEIGHT,
 };
-use hgl_ai_kit::testing::hub_process::OwnedDir;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
-    os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
 };
-
-const OLD: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a.20261218-161000-2b3c4d";
-const NEW: &str = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b.20261219-161000-2b3c4d";
 
 /// The lock in the agent's settings. A service takes few characters in its path, and the
 /// directory of a test can have others, so the note beside it is played: [`Played::note`].
@@ -22,8 +17,7 @@ const LOCK: &str = "/played/agent.lock";
 /// A hub's host with one unit staged and its protected directory. Its systemd and its helper
 /// do what they are told until the run is cut off.
 struct Played {
-    dir: OwnedDir,
-    name: &'static str,
+    place: Place,
     apps: Vec<&'static str>,
     simulation: Simulation,
 }
@@ -50,6 +44,13 @@ struct Simulation {
     known: RefCell<BTreeSet<String>>,
     /// A drop-in of a service in another place than beside it.
     elsewhere: RefCell<BTreeMap<String, &'static str>>,
+}
+
+impl std::ops::Deref for Played {
+    type Target = Place;
+    fn deref(&self) -> &Place {
+        &self.place
+    }
 }
 
 impl Io for Played {
@@ -182,6 +183,14 @@ impl Io for Played {
         })
     }
 
+    fn health(&self, _: &Host, _: &Path) -> Result<Output> {
+        panic!("a service answers over the hub")
+    }
+
+    fn confined(&self, _: &Host, _: &Path) -> Result<bool> {
+        panic!("no turn starts a service")
+    }
+
     fn noted(&self, path: &Path) -> bool {
         assert_eq!(path, Path::new(&format!("{LOCK}.rolling")));
         there(self.note())
@@ -266,18 +275,12 @@ impl Checkpoint {
     }
 }
 
-fn put(path: PathBuf, text: &str) {
-    fs::write(&path, text).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-}
-
 impl Played {
     /// The single service runs the program that root installed.
     fn new(name: &'static str) -> Self {
         let new = Self {
             // As in a task's directory (hgl-ai#6570).
-            dir: OwnedDir::new("repo#1-move").unwrap(),
-            name,
+            place: Place::new("repo#1-move", name),
             apps: match name {
                 ALONE => vec![ALONE, AGENT],
                 _ => vec![name],
@@ -296,33 +299,10 @@ impl Played {
                 elsewhere: Default::default(),
             },
         };
-        let (base, dir) = (new.base(), new.root().join(name));
-        for dir in [
-            new.wants(),
-            base.join("bin"),
-            base.join("logins"),
-            base.join("bridge"),
-            base.join("nats"),
-            base.join("services"),
-            dir.join("bin"),
-            dir.join("stage"),
-        ] {
-            let mut make = fs::DirBuilder::new();
-            make.recursive(true).mode(0o700).create(dir).unwrap();
-        }
-        let conf = "server_name: hgl-v3-1\nhttp: \"127.0.0.1:8323\"\n";
-        put(base.join("nats/nats.conf"), conf);
+        make(&new.wants());
         new.agent("");
-        put(new.protected(), "one");
-        let user = crate::client::identity("id", "-un").unwrap();
-        let profile = format!(
-            "deploy_user {user}\nbinary {}\nstage {}\n",
-            new.protected().display(),
-            dir.join("stage").display()
-        );
-        put(dir.join("profile"), &profile);
 
-        let mut settings = crate::client::Settings::bootstrap("one", &user, "nats://x:1");
+        let mut settings = crate::client::Settings::bootstrap("one", USER, "nats://x:1");
         for app in &new.apps {
             put(
                 new.units().join(single(app)),
@@ -369,35 +349,19 @@ impl Played {
         let path = self.dir.path().join("staged");
         put(path.clone(), program);
         let sha = digest(program.as_bytes());
-        self.open().adopt_program(&self.apps, &path, &sha).unwrap();
-    }
-    fn top(&self) -> PathBuf {
-        self.dir.path().canonicalize().unwrap()
+        let dir = self.base().join("services/bin");
+        let places: Vec<_> = self.apps.iter().map(|app| dir.join(app)).collect();
+        self.open().adopt_program(&places, &path, &sha).unwrap();
     }
     /// Where the agent's note of an order is here.
     fn note(&self) -> PathBuf {
         self.top().join("agent.lock.rolling")
-    }
-    fn home(&self) -> PathBuf {
-        self.top().join("svc")
-    }
-    fn base(&self) -> PathBuf {
-        self.home().join(".local/share/hgl-v3")
-    }
-    fn root(&self) -> PathBuf {
-        self.top().join("units")
-    }
-    fn protected(&self) -> PathBuf {
-        self.root().join(self.name).join("bin").join(self.name)
     }
     fn units(&self) -> PathBuf {
         unit_dir(&self.home())
     }
     fn wants(&self) -> PathBuf {
         self.units().join("default.target.wants")
-    }
-    fn open(&self) -> Host {
-        Host::open_at(self.home(), false).unwrap()
     }
     fn is(&self, service: &str) -> &'static str {
         self.simulation
@@ -457,7 +421,7 @@ impl Played {
     }
     fn go(&self, to: Side, release: Option<&str>) -> Result<()> {
         match to {
-            Side::Slot => switch(&self.root(), &self.open(), self.name, release, self),
+            Side::Slot => switch(&self.root(), &mut self.open(), self.name, release, self),
             Side::Single => crate::pair::back(&self.root(), &mut self.open(), self.name, self),
         }
     }
