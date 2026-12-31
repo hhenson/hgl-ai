@@ -42,6 +42,8 @@ staging file outside the checkout. Only a recorded move after a successful
 transfer writes to the checkout. An interrupted transfer can leave its
 private `upload-<nonce>` file on the remote.
 
+The overall limit pauses while the build waits for a resource lock or for
+step admission with no step running. Time spent reporting progress counts.
 A follower that gives back its checkout and place waits for its leader with
 the limit paused. It resumes with the time already spent still counted. A
 new recipe uses the unit's earlier passes until it has history of its own.
