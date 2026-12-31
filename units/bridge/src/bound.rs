@@ -434,7 +434,7 @@ fn concerns(value: &Value, worker: bool, host: &str) -> bool {
 }
 
 /// The host-local durable name of a worker inbox.
-fn durable(name: &str) -> String {
+pub(super) fn durable(name: &str) -> String {
     format!("seat-{:x}", Sha256::digest(name))
 }
 
