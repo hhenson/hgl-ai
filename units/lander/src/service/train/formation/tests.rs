@@ -424,10 +424,21 @@ fn a_member_that_was_passed_over_says_why_behind_the_next_gate() -> Result<()> {
     train.passed_over = BTreeMap::from([(1, "stale".into()), (2, "omits src/x".into())]);
     assert_eq!(
         line(&train, 2)?,
-        format!("{waits}. Passed over: omits src/x")
+        format!("passed over: omits src/x. Now {waits}")
     );
     // This one is in the gate now.
     assert_eq!(line(&train, 1)?, "waiting for the train gate");
+    train.isolating = Some("isolating a failure".into());
+    assert_eq!(
+        line(&train, 2)?,
+        "passed over: omits src/x. Now isolating a failure"
+    );
+    assert_eq!(line(&train, 1)?, "isolating a failure");
+    train.draining = Some("the old tip".into());
+    assert_eq!(
+        line(&train, 2)?,
+        "passed over: omits src/x. Now waiting for the earlier gate on the old tip to finish"
+    );
     Ok(())
 }
 

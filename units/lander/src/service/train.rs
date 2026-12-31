@@ -316,16 +316,10 @@ impl Train {
             ("next train", self.active, self.members.len())
         };
         let tip = &self.members[end - 1].merge;
-        if let Some(old) = &self.draining {
-            standing.replace(
-                5,
-                on(
-                    5,
-                    format!("waiting for the earlier gate on {old} to finish"),
-                ),
-            );
+        let mut waits = if let Some(old) = &self.draining {
+            Some(format!("waiting for the earlier gate on {old} to finish"))
         } else if let Some(why) = &self.isolating {
-            standing.replace(5, on(5, why));
+            Some(why.clone())
         } else if self.active > 0 && standing.needs(5) {
             let why = if index >= self.active {
                 "waiting for the preceding train to land"
@@ -337,10 +331,17 @@ impl Train {
                 "waiting for the train gate"
             };
             let refused = self.refused.iter().filter(|_| index < self.active);
-            let why = refused.fold(why.to_owned(), |why, refused| format!("{why}: {refused}"));
-            let over = self.passed_over.get(&pr).into_iter();
-            let over = over.filter(|_| index >= self.active);
-            let why = over.fold(why, |why, over| format!("{why}. Passed over: {over}"));
+            Some(refused.fold(why.to_owned(), |why, refused| format!("{why}: {refused}")))
+        } else {
+            None
+        };
+        // First, because a long line loses its end.
+        if index >= self.active
+            && let Some(over) = self.passed_over.get(&pr)
+        {
+            waits = waits.map(|why| format!("passed over: {over}. Now {why}"));
+        }
+        if let Some(why) = waits {
             standing.replace(5, on(5, why));
         }
         let mut line = format!("{name} member {} of {}", index + 1 - start, end - start);
@@ -1105,6 +1106,7 @@ impl Lander {
                         judged.main = published;
                         match next {
                             Ok(tip) if tip.platforms == plans[0].platforms => {
+                                lane.passed_over.remove(&ask.request);
                                 following.push(Candidate::new(
                                     ask, answered, view, &judged, alone, flow,
                                 ));
@@ -1121,6 +1123,10 @@ impl Lander {
                                     .extend(judged.member_paths.iter().cloned());
                             }
                             Ok(_) => (),
+                            // The next gate will go without it, as this look sees it.
+                            Err(e) if e.is::<Unmet>() && !units => {
+                                lane.passed_over.insert(ask.request.clone(), e.to_string());
+                            }
                             Err(e) if e.is::<Unmet>() || !judged.standing.needs(5) => (),
                             Err(e) => return Err(e),
                         }

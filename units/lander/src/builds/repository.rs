@@ -17,9 +17,9 @@ pub struct Change {
     train_tag: Option<String>,
     /// It touches `recipe.toml` or `tests.toml`.
     recipes: bool,
-    /// Only the branch of a member touches one. The builder's comparison does not show
-    /// it, so the request has to say that no path may leave out a step.
-    hidden_recipe: bool,
+    /// The branch of a member touches a path that the builder's comparison does not show.
+    /// It could leave out a step for that path, so the request has to be for all of them.
+    hidden: bool,
     /// The recipe can select the nightly trigger for a release cut.
     has_release: bool,
     /// The steps that `[release]` asks for, where the change is a release cut.
@@ -105,8 +105,8 @@ impl Change {
             ));
         }
         let mut change = Self::from_tests(tests, compared)?;
+        change.hidden = !sides().all(|paths| paths.is_subset(compared));
         // Forge reads the branch too.
-        change.hidden_recipe = recipes && !change.recipes;
         change.recipes |= recipes;
         Ok(change)
     }
@@ -114,7 +114,8 @@ impl Change {
     /// A single comparison can cover a union only while every path that a
     /// merge changes remains visible. Park the member that would hide one
     /// from the builder. A path of the branch that its merge leaves as it
-    /// was is not hidden: main or an earlier member already holds the edit.
+    /// was needs no place there: main or an earlier member already holds the
+    /// edit. The gate then runs every step, so none for that path is missing.
     pub(crate) fn union(
         tests: &str,
         earlier: &[crate::tier::MemberPaths],
@@ -138,8 +139,8 @@ impl Change {
         Self::unit_train(tests, earlier, next, compared)
     }
 
-    pub(crate) fn hides_recipe(&self) -> bool {
-        self.hidden_recipe
+    pub(crate) fn hides_path(&self) -> bool {
+        self.hidden
     }
 
     pub(crate) fn is_train(&self) -> bool {
@@ -191,7 +192,7 @@ impl Change {
         Ok(Self {
             train_tag: None,
             recipes: changes_recipe(paths),
-            hidden_recipe: false,
+            hidden: false,
             has_release,
             release,
         })
@@ -325,6 +326,10 @@ pub(super) fn check(want: &Want<'_>, builds: &[&Value], run: &Value) -> Result<(
         ensure!(
             !change.recipes,
             "a path left out a step, and the change touches a recipe file"
+        );
+        ensure!(
+            !change.hidden,
+            "a path left out a step, and the comparison does not show each path of the change"
         );
         ensure!(
             builds.iter().all(|b| b["compared"] == want.target.main),

@@ -350,6 +350,45 @@ async fn pinned_compile(files: &[&str]) -> Result<(Run, Staged, Vec<Draft>)> {
     Ok((run, tip, later))
 }
 
+/// hgl-ai#7195: all that #35 changes is in #34, which is pinned before #35 is asked for. No
+/// gate was formed without #35 yet. The compile behind the gate goes without it.
+#[tokio::test]
+async fn a_member_that_the_compile_ahead_leaves_out_says_why() -> Result<()> {
+    const PLAN: &str = "repo='demo'\n[[step]]\nname='unit'\nrun='test'\n";
+    let mut rig = super::super::super::repository::change_with(PLAN, "", None, &["src/a"]).await?;
+    let ws = &rig.primary;
+    let recipe = "repo='demo'\n[[step]]\nname='compile'\nrun='build'\n";
+    let base = with_text(ws, &rig.staged.main, "recipe.toml", recipe).await?;
+    let head = with_text(ws, &base, "src/a", "new\n").await?;
+    let head = with_text(ws, &head, "src/x", "new\n").await?;
+    for (name, to) in [(MAIN, &base), (SOURCE, &head), ("refs/pull/34/head", &head)] {
+        ws.run_checked(&["update-ref", name, to], None, None)
+            .await?;
+    }
+    rig.staged = rig.remote.stage(34, &base, &head, Time::UNIX_EPOCH).await?;
+    let files = ["src/a", "src/x"];
+    let (run, later) = repository_rig(rig, &files, 1, Work::Silent, Some("src/x")).await?;
+    enable_compiles(&run)?;
+    live::idle(&run).await;
+    let tip = live::saved_tip(&run).await?;
+    assert_eq!(tip.pr, 34);
+    for ask in later {
+        trial::accepted(&run, ask).await?;
+    }
+    caught_up(&run).await?;
+    run.until(|hub| {
+        told(hub, 35).last().is_some_and(|m| {
+            let why = row(m, 5).1;
+            why.contains("its merge changes nothing") && why.contains("preceding train")
+        })
+    })
+    .await?;
+    assert_eq!(live::saved_tip(&run).await?, tip);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_mixed_successor_compiles_both_prefixes_in_either_waiver_order() -> Result<()> {
     for waived in [35, 36] {

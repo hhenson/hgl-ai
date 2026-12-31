@@ -328,7 +328,7 @@ impl Gate<'_> {
     }
 
     /// `units`: of a unit train, which leaves out no step by path. Nor may a train whose
-    /// comparison does not show the builder that a member edited a recipe file.
+    /// comparison does not show the builder each path that a member's branch touches.
     fn request(&self, main: &str, platform: &str, after: &str, units: bool) -> Result<Draft> {
         builder_request(
             self.ask,
@@ -337,7 +337,7 @@ impl Gate<'_> {
             self.unit,
             platform,
             after,
-            units || self.unit != REPOSITORY || self.change.is_some_and(Change::hides_recipe),
+            units || self.unit != REPOSITORY || self.change.is_some_and(Change::hides_path),
         )
     }
 
