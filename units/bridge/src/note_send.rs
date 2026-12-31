@@ -50,6 +50,9 @@ pub(super) struct Handler {
     pub read: Option<kit::About>,
     /// The thread of the note that started the turn, where that names one.
     pub thread: Option<String>,
+    /// States the start of a control seat's own turn once its command runs. None: the turn
+    /// states that itself, once it is prepared.
+    pub starts: Option<Bus>,
     /// Its answer went out, or may have.
     answered: AtomicBool,
     warning: Arc<Mutex<Option<String>>>,
@@ -244,6 +247,7 @@ impl Handler {
             confirmed: Default::default(),
             read: None,
             thread: None,
+            starts: None,
             answered: AtomicBool::new(false),
             warning,
             said: Default::default(),
@@ -2619,6 +2623,7 @@ mod relay_tests {
             ready: false,
             read: None,
             tree: None,
+            undo: Default::default(),
         }
     }
 
@@ -2877,6 +2882,7 @@ mod relay_tests {
                         .unwrap()
                         .unwrap(),
                     activity: Activity::default(),
+                    said: None,
                     doc: doc.clone(),
                     topics: BTreeMap::new(),
                     inbox: Box::pin(futures::stream::empty()),
@@ -3244,7 +3250,7 @@ mod relay_tests {
             // The turn's end still goes out.
             if bound {
                 assert!(
-                    work::finish(&bus, &doc, &job.id, &out, false)
+                    work::finish(&bus, &doc, (&job.id, &job.id), &out, false)
                         .await
                         .unwrap()
                 );
@@ -3264,6 +3270,7 @@ mod relay_tests {
                         .unwrap()
                         .unwrap(),
                     activity: Activity::default(),
+                    said: None,
                     doc,
                     topics: BTreeMap::new(),
                     inbox: Box::pin(futures::stream::empty()),
@@ -3940,6 +3947,7 @@ mod relay_tests {
                 .unwrap()
                 .unwrap(),
             activity: Activity::default(),
+            said: None,
             doc: handler.doc.clone(),
             topics: BTreeMap::new(),
             inbox: Box::pin(futures::stream::empty()),
@@ -4058,6 +4066,7 @@ mod relay_tests {
                 .unwrap()
                 .unwrap(),
             activity: Activity::default(),
+            said: None,
             doc: handler.doc.clone(),
             topics: BTreeMap::new(),
             inbox: Box::pin(futures::stream::empty()),
@@ -4269,6 +4278,7 @@ mod relay_tests {
                         .unwrap()
                         .unwrap(),
                     activity: Activity::default(),
+                    said: None,
                     doc: handler.doc.clone(),
                     topics: BTreeMap::new(),
                     inbox: Box::pin(futures::stream::empty()),

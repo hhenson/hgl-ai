@@ -14,12 +14,15 @@ mod sample;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_nats::jetstream::{consumer::DeliverPolicy, stream::Stream};
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use hgl_ai_kit::hub::cred::Credential;
-use hgl_ai_kit::hub::nats::{MAX_MESSAGE_BYTES, NatsHub, bucket, reply_subject, request_consumer};
+use hgl_ai_kit::hub::nats::{
+    MAX_MESSAGE_BYTES, NatsHub, bucket, consumer_name, reply_subject, request_consumer,
+};
 use hgl_ai_kit::hub::{Answer, Draft, Hub, HubError};
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 use hgl_ai_kit::testing::hub_suite::{self, Fixture};
@@ -206,6 +209,27 @@ impl Fixture for Nats {
             .timestamp_nanos_opt()
             .unwrap();
         assert_eq!(i128::from(nanos), raw.time.unix_timestamp_nanos());
+    }
+
+    /// By the hub's advisory of each. The hub sends it under the consumer's lock, in which it
+    /// also closes the consumer, and tells a closed one as not found (nats-server 2.15.3,
+    /// `stopWithFlags`, `infoWithSnapAndReply`): no later look finds it.
+    async fn end_note_readers(&self, reader: &dyn Hub, durables: &[&str], after: Duration) {
+        let client = self.hub.admin_client();
+        let mut ends = Vec::new();
+        for durable in durables {
+            let name = consumer_name(reader.identity(), durable);
+            let ended = format!("$JS.EVENT.ADVISORY.CONSUMER.DELETED.NOTE.{name}");
+            ends.push(client.subscribe(ended).await.unwrap());
+        }
+        client.flush().await.unwrap();
+        for durable in durables {
+            let retired = reader.retire_note_reader(durable, after, false).await;
+            assert!(retired.unwrap(), "{durable}");
+        }
+        for mut ended in ends {
+            ended.next().await.expect("the end of the consumer");
+        }
     }
 
     fn clock(&self) -> &ScriptedClock {
@@ -568,21 +592,154 @@ async fn a_fetch_whose_body_expires_after_its_header_keeps_the_index() {
 /// list (hgl-ai#6675).
 #[tokio::test]
 async fn a_listing_whose_pull_ends_early_is_whole() {
+    // A reader of only the shelf must use the filtered consumer. The
+    // fixture already holds shelf.a and keys outside the reader's grant.
+    let f = Read::start().await;
+    let keeper = f.connect("keeper").await;
+    let keys = [
+        "doc.keeper.shelf.a",
+        "doc.keeper.shelf.b",
+        "doc.keeper.shelf.c",
+    ];
+    keeper.doc_create(keys[1], json!(1)).await.unwrap();
+    // The consumer gives headers only. The size identifies the last key.
+    keeper
+        .doc_create(keys[2], json!("c".repeat(1000)))
+        .await
+        .unwrap();
+    let (url, lost) = line(f.hub.url(), "Nats-Msg-Size: 1002", None, true).await;
+    let key = f.hub.credential("reader");
+    let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    assert_eq!(hub.doc_keys("doc.keeper.shelf.").await.unwrap(), keys);
+    assert!(lost.load(Ordering::SeqCst));
+}
+
+/// The end of a direct batch still names its last sequence when that reply was lost.
+#[tokio::test]
+async fn a_listing_whose_direct_batch_loses_its_last_key_is_whole() {
     let f = Nats::start().await;
     let direct = f.connect("shelf").await;
     let keys = ["doc.shelf.list.a", "doc.shelf.list.b", "doc.shelf.list.c"];
-    for key in &keys[..2] {
+    for key in keys {
         direct.doc_create(key, json!(1)).await.unwrap();
     }
-    // A listing has headers only: the size tells the last one.
-    let last = json!("c".repeat(1000));
-    direct.doc_create(keys[2], last).await.unwrap();
-    let (url, lost) = line(f.hub.url(), "Nats-Msg-Size: 1002", None, true).await;
+    let (url, lost) = lossy(f.hub.url(), "Nats-Subject: $KV.doc_shelf.list.c", None).await;
     let key = f.hub.credential("shelf");
     let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
         .await
         .unwrap();
     assert_eq!(hub.doc_keys("doc.shelf.list.").await.unwrap(), keys);
+    let stream = f.hub.admin().get_stream("KV_doc_shelf").await.unwrap();
+    assert!(
+        starts(&stream).await.is_empty(),
+        "retry must stay on direct reads"
+    );
+    assert!(lost.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn held_empty_prefix_needs_no_reader_after_an_unrelated_write() {
+    let f = Nats::start().await;
+    let hub = f.connect("shelf").await;
+    let stream = f.hub.admin().get_stream("KV_doc_shelf").await.unwrap();
+    let keys = hub.doc_hold_keys("doc.shelf.empty.").await.unwrap();
+    assert!(keys.newest().await.unwrap().is_empty());
+    hub.doc_create("doc.shelf.other", json!(1)).await.unwrap();
+    assert!(keys.newest().await.unwrap().is_empty());
+    assert_eq!(starts(&stream).await, [DeliverPolicy::LastPerSubject]);
+}
+
+#[tokio::test]
+async fn held_refresh_counts_markers_without_another_full_reader() {
+    let f = Nats::start().await;
+    let hub = f.connect("shelf").await;
+    let admin = f.hub.admin();
+    let stream = admin.get_stream("KV_doc_shelf").await.unwrap();
+    let held = hub.doc_hold("doc.shelf.count.").await.unwrap();
+    let a = "doc.shelf.count.a";
+    let b = "doc.shelf.count.b";
+    let first = hub.doc_create(a, json!(0)).await.unwrap();
+    hub.doc_update(a, json!(1), first).await.unwrap();
+    let gone = hub.doc_create(b, json!(1)).await.unwrap();
+    hub.doc_delete(b, gone).await.unwrap();
+    let was = held.newest().await.unwrap();
+    assert_eq!(was.keys().collect::<Vec<_>>(), [a]);
+    hub.doc_create("doc.shelf.other", json!(1)).await.unwrap();
+    assert!(Arc::ptr_eq(&was[a], &held.newest().await.unwrap()[a]));
+    let follow = DeliverPolicy::ByStartSequence {
+        start_sequence: gone.0 + 1,
+    };
+    assert_eq!(
+        starts(&stream).await,
+        [DeliverPolicy::LastPerSubject, follow, follow]
+    );
+
+    let filter = "$KV.doc_shelf.count.>";
+    let reader = stream
+        .create_consumer(async_nats::jetstream::consumer::pull::Config {
+            filter_subject: filter.into(),
+            deliver_policy: DeliverPolicy::LastPerSubject,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let request = json!({"subjects_filter": filter, "offset": i64::MAX / 2});
+    let info: serde_json::Value = admin
+        .request("STREAM.INFO.KV_doc_shelf", &request)
+        .await
+        .unwrap();
+    assert_eq!(info["total"], reader.cached_info().num_pending);
+    assert_eq!(info["total"], 2);
+    assert!(info["state"]["subjects"].is_null());
+}
+
+#[tokio::test]
+async fn held_keys_skip_bad_bodies_and_recover_a_purge_without_a_marker() {
+    let f = Nats::start().await;
+    let hub = f.connect("shelf").await;
+    let keys = hub.doc_hold_keys("doc.shelf.names.").await.unwrap();
+    let stream = f.hub.admin().get_stream("KV_doc_shelf").await.unwrap();
+    let bad = "$KV.doc_shelf.names.bad";
+    f.inject(bad, b"bad".to_vec()).await;
+    hub.doc_create("doc.shelf.names.a", json!(1)).await.unwrap();
+    assert!(keys.newest().await.unwrap().contains("doc.shelf.names.bad"));
+    f.inject(bad, b"still bad".to_vec()).await;
+    assert_eq!(keys.newest().await.unwrap().len(), 2);
+    let readers: Vec<_> = stream.consumers().try_collect().await.unwrap();
+    assert!(readers.iter().all(|r| r.config.headers_only));
+    stream
+        .purge()
+        .filter("$KV.doc_shelf.names.a")
+        .await
+        .unwrap();
+    hub.doc_create("doc.shelf.names.b", json!(1)).await.unwrap();
+    assert_eq!(
+        keys.newest().await.unwrap().iter().collect::<Vec<_>>(),
+        ["doc.shelf.names.b", "doc.shelf.names.bad"]
+    );
+}
+
+#[tokio::test]
+async fn held_keys_miss_no_lost_deletion() {
+    let f = Nats::start().await;
+    let direct = f.connect("shelf").await;
+    let (url, lost) = lossy(f.hub.url(), "KV-Operation: PURGE", None).await;
+    let key = f.hub.credential("shelf");
+    let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    let keys = hub.doc_hold_keys("doc.shelf.lost.").await.unwrap();
+    let name = "doc.shelf.lost.a";
+    let first = direct.doc_create(name, json!(1)).await.unwrap();
+    direct
+        .doc_create("doc.shelf.lost.b", json!(1))
+        .await
+        .unwrap();
+    assert!(keys.newest().await.unwrap().contains(name));
+    direct.doc_delete(name, first).await.unwrap();
+    assert!(!keys.newest().await.unwrap().contains(name));
     assert!(lost.load(Ordering::SeqCst));
 }
 
@@ -700,6 +857,7 @@ async fn a_held_set_reads_a_restored_bucket_anew() {
         answer
     };
     let held = hub.doc_hold("doc.shelf.back.").await.unwrap();
+    let keys = hub.doc_hold_keys("doc.shelf.back.").await.unwrap();
     hub.doc_create("doc.shelf.back.a", json!(1)).await.unwrap();
     let made = hub.stream_state("doc.shelf.>").await.unwrap().created;
 
@@ -721,6 +879,7 @@ async fn a_held_set_reads_a_restored_bucket_anew() {
 
     let old = hub.doc_create("doc.shelf.back.old", json!(2)).await;
     assert_eq!(held.newest().await.unwrap().len(), 2);
+    assert_eq!(keys.newest().await.unwrap().len(), 2);
     f.hub.admin().delete_stream("KV_doc_shelf").await.unwrap();
     let parts = json!({ "config": snapshot["config"], "state": snapshot["state"] });
     let to = ask("RESTORE", parts).await["deliver_subject"].clone();
@@ -739,6 +898,15 @@ async fn a_held_set_reads_a_restored_bucket_anew() {
         .unwrap();
     let docs = held.newest().await.unwrap();
     let want = ["a", "new", "other"].map(|k| format!("doc.shelf.back.{k}"));
+    assert_eq!(
+        keys.newest()
+            .await
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        want
+    );
     assert_eq!(docs.keys().cloned().collect::<Vec<_>>(), want);
 }
 
@@ -755,6 +923,65 @@ fn copy_all(from: &Path, to: &Path) {
     }
 }
 
+async fn restore(f: &mut Nats, kept: &OwnedDir) {
+    f.hub
+        .while_stopped(|store| {
+            std::fs::remove_dir_all(store).unwrap();
+            copy_all(kept.path(), store);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_watch_ends_when_restored_files_reuse_its_last_revision() {
+    let mut f = Nats::start().await;
+    let hub = f.connect("watch").await;
+    let name = "doc.watch.back";
+    let base = hub.doc_create(name, json!(0)).await.unwrap();
+    let kept = OwnedDir::new("kit-store").unwrap();
+    f.hub
+        .while_stopped(|store| copy_all(store, kept.path()))
+        .await;
+    let old = hub.doc_update(name, json!(1), base).await.unwrap();
+    let mut watch = hub.doc_watch(name).await.unwrap();
+    assert_eq!(watch.next().await.unwrap().unwrap().revision, old);
+
+    restore(&mut f, &kept).await;
+    let new = hub.doc_update(name, json!(2), base).await.unwrap();
+    assert_eq!(new, old);
+    // Give even a reader that skipped the replacement something to return.
+    hub.doc_update(name, json!(3), new).await.unwrap();
+    let next = watch.next().await;
+    assert!(matches!(&next, Some(Err(HubError::Invalid(_)))), "{next:?}");
+    assert!(watch.next().await.is_none());
+}
+
+#[tokio::test]
+async fn a_fetch_finds_a_new_id_at_a_place_reused_after_restore() {
+    let mut f = Nats::start().await;
+    let hub = f.connect("fetch").await;
+    let send = async |id: &str| {
+        hub.publish(Draft::new("evt.fetch.x", json!({})).id(id))
+            .await
+            .unwrap()
+            .place
+    };
+    send("base").await;
+    let kept = OwnedDir::new("kit-store").unwrap();
+    f.hub
+        .while_stopped(|store| copy_all(store, kept.path()))
+        .await;
+    let old = send("old").await;
+    assert_eq!(hub.fetch("old").await.unwrap().unwrap().place, old);
+
+    restore(&mut f, &kept).await;
+    let new = send("new").await;
+    assert_eq!(new.seq, old.seq);
+    let message = hub.read_at(&new).await.unwrap().unwrap();
+    assert_eq!(message.env.id, "new");
+    assert_eq!(hub.fetch("new").await.unwrap(), Some(message));
+}
+
 /// So too where the files of an older store were put back. The bucket then has its creation
 /// time, the last message that the set was given and as many keys as the set knows: only the
 /// connection, which was made again, shows that one key came back and another is gone.
@@ -763,6 +990,7 @@ async fn a_held_set_reads_a_bucket_whose_files_were_put_back_anew() {
     let mut f = Nats::start().await;
     let hub = f.connect("shelf").await;
     let held = hub.doc_hold("doc.shelf.back.").await.unwrap();
+    let keys = hub.doc_hold_keys("doc.shelf.back.").await.unwrap();
     for key in ["a", "b"] {
         let name = format!("doc.shelf.back.{key}");
         hub.doc_create(&name, json!(1)).await.unwrap();
@@ -778,6 +1006,7 @@ async fn a_held_set_reads_a_bucket_whose_files_were_put_back_anew() {
     let names = async || {
         let docs = held.newest().await.unwrap();
         let of = |name: &String| name.strip_prefix("doc.shelf.back.").unwrap().to_owned();
+        assert!(keys.newest().await.unwrap().iter().eq(docs.keys()));
         docs.keys().map(of).collect::<Vec<_>>()
     };
 
@@ -787,12 +1016,7 @@ async fn a_held_set_reads_a_bucket_whose_files_were_put_back_anew() {
         .await;
     purge(&f, "a").await;
     assert_eq!(names().await, ["b", "z"]);
-    f.hub
-        .while_stopped(|store| {
-            std::fs::remove_dir_all(store).unwrap();
-            copy_all(kept.path(), store);
-        })
-        .await;
+    restore(&mut f, &kept).await;
     let is = hub.stream_state("doc.shelf.>").await.unwrap();
     assert_eq!((is.created, is.last), (was.created, was.last));
     purge(&f, "b").await;
@@ -1353,6 +1577,10 @@ async fn a_unit_reads_what_its_unit_toml_consumes() {
         let past = hgl_ai_kit::hub::Revision(second.0 + 1);
         assert_eq!(reader.doc_get_at(name, past).await.unwrap(), None);
         assert_eq!(reader.doc_keys(prefix).await.unwrap(), [name]);
+        assert_eq!(
+            reader.doc_list(prefix, 64).await.unwrap(),
+            [reader.doc_get(name).await.unwrap().unwrap()]
+        );
         let held = reader.doc_hold(prefix).await.unwrap();
         for value in [2, 3] {
             let docs = held.newest().await.unwrap();
@@ -1424,9 +1652,12 @@ async fn a_unit_is_denied_what_its_unit_toml_does_not_consume() {
         "doc.feed.",
     ] {
         refused(reader.doc_keys(prefix).await);
+        refused(reader.doc_list(prefix, 64).await);
         if prefix.ends_with('.') {
             let held = reader.doc_hold(prefix).await.unwrap();
             refused(held.newest().await);
+            let keys = reader.doc_hold_keys(prefix).await.unwrap();
+            refused(keys.newest().await);
         }
     }
     // A unit that consumes nothing, and a sender of notes that may not read them back: it

@@ -1,0 +1,12 @@
+{
+  "name": "check",
+  "run": "sh check.sh",
+  "platforms": [
+    "linux"
+  ],
+  "needs": [
+    "step:prepare",
+    "resource:compiler/plain",
+    "resource:headers"
+  ]
+}

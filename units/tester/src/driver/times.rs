@@ -38,7 +38,7 @@ pub(crate) fn scope(run: &Value) -> String {
 impl StepTimes {
     /// Step durations from the hub's records on `host` (`here`). Reused, replaced, and
     /// repeated runs do not count, nor do failed, flaky, or stripped step rows.
-    pub fn of(runs: &[Value], host: &str, here: &Peer) -> Self {
+    pub fn of<'a>(runs: impl IntoIterator<Item = &'a Value>, host: &str, here: &Peer) -> Self {
         let mut times = Self::default();
         for run in runs {
             let Some(id) = run["id"].as_str() else {

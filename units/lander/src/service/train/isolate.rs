@@ -416,7 +416,7 @@ mod tests {
         let message = format!(
             "FAILED   executable  one\n    {}\nFAILED   executable  two\n    why\n\
              FAILED   executable  three\n[the last lines]\nend\n\
-             [reasons 5, shown 3; left out: passed lines 0, warnings 0; output: `hgl-ai test log run-1 --step unit`]",
+             [reasons 5, shown 3; parser 0; block lines 2,2,1; left out: passed lines 0, warnings 0; output: `hgl-ai test log run-1 --step unit`]",
             "x".repeat(LINE)
         );
         let record = json!({
@@ -434,13 +434,15 @@ mod tests {
             "tests failed: run-1",
             "step unit: suite:",
             "executable  one",
-            "(5 reasons)",
+            "executable  two",
+            "(+3 more)",
             "step check: exit 1",
             "step doc: case: error: missing link",
         ] {
             assert!(why.contains(text), "{why}");
         }
         assert!(!why.contains("[the last lines]"), "{why}");
+        assert!(!why.contains("executable  three"), "{why}");
         assert!(!why.contains("step fmt"), "{why}");
         assert!(why.ends_with("hgl-ai test log run-1"), "{why}");
         ask.issue = Some(13);

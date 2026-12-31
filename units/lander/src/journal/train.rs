@@ -874,6 +874,7 @@ impl Journal {
         let mut decisions = Vec::new();
         let mut reviewed = Vec::new();
         let mut entries = Vec::new();
+        let owners = gate::Owners::default();
         let mut observations = Vec::new();
         for (member, check) in members.iter().zip(checks) {
             let staged = &member.staged;
@@ -914,6 +915,7 @@ impl Journal {
                     &mark,
                     &check.proof,
                     Some((base, &work)),
+                    &owners,
                     async || Ok(check.through),
                 )
                 .await?;
@@ -1061,6 +1063,8 @@ impl Journal {
         }
         // Recheck every member after saving. All observations predate this
         // second collect, including the bounds on sets of documents.
+        let owners = owners.next();
+        let acceptance = owners.next();
         let mut policies = Vec::new();
         for ((member, check), decision) in members.iter().zip(checks).zip(&decisions) {
             let (current, facts) = check
@@ -1073,6 +1077,7 @@ impl Journal {
                     &record.mark,
                     &check.proof,
                     Some((base, &work)),
+                    &owners,
                     async || Ok(check.through),
                 )
                 .await?;
@@ -1080,7 +1085,7 @@ impl Journal {
             remote.ready(&member.staged, &record.mark).await?;
             policies.push(
                 current
-                    .before_acceptance(hub.as_ref(), &facts, check.gate.settings)
+                    .before_acceptance(hub.as_ref(), &facts, check.gate.settings, &acceptance)
                     .await?,
             );
         }
@@ -1108,8 +1113,9 @@ impl Journal {
             message
         };
         let next = remote.mark_message(&record.mark, &message).await?;
+        let final_read = owners.next();
         for decision in &decisions {
-            decision.unchanged(hub.as_ref()).await?;
+            decision.unchanged(hub.as_ref(), &final_read).await?;
         }
         if v5 {
             gate::same_revision(hub.as_ref(), record.review.revision).await?;

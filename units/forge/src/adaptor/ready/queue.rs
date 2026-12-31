@@ -9,13 +9,14 @@ use super::{
     unless_published,
 };
 use crate::adaptor::read::{backoff, pause, transient_lookup};
+use crate::adaptor::recovery;
 use futures::stream::{FuturesUnordered, StreamExt};
 use hgl_ai_kit::{
     Aside, Check, Place, Revision, Revisions,
     hub::{EVENTS, is_id},
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::{sync::Notify, task::JoinSet};
 
@@ -266,6 +267,11 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
     // Also a slot that the worker cannot read keeps its place. Only this
     // task waits for it.
     let mut pending = cursor.slot(hub).await?;
+    // A worker can retire a slot between our cursor read and slot read.
+    // Never reuse a retired position, even when the queue looks empty.
+    if pending.is_none() && Cursor::load(hub, &key).await?.next > cursor.next {
+        return Err(hub_away());
+    }
     if pending.is_none() {
         match apply(ingress, hub, &work, Attempt::Delivery, None).await {
             Err(Stop::Stuck(_)) => (),
@@ -280,6 +286,9 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
         }
         cursor.next += 1;
         pending = cursor.slot(hub).await?;
+    }
+    if Cursor::load(hub, &key).await?.next > cursor.next {
+        return Err(hub_away());
     }
     // Keep the whole original at its place for skip, independently of
     // the event retention window. A lost write reply is safe to replay.
@@ -301,6 +310,7 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
     let slot = format!("{}.{}", cursor.key, cursor.next);
     // A lost reply can hide a committed slot. Even if the kit skips the
     // original delivery before retry, the worker must observe settlement.
+    recovery::mark(hub, &slot).await.map_err(|_| hub_away())?;
     let appended = hub.doc_create(&slot, json!(work)).await;
     wake();
     appended.map(|_| ()).map_err(|_| hub_away())
@@ -590,21 +600,51 @@ pub(in crate::adaptor) async fn checks(ingress: &Ingress, hub: &dyn Hub) -> Vec<
 /// The queues that a stop left. One that cannot be read has no task's name.
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     let hub = ingress.hub.as_ref();
-    let unread = |_| crate::invalid("could not list the queued Readies");
-    let saved = hub.doc_keys(RETRY).await.map_err(unread)?;
-    let tasks = saved.iter().filter_map(|key| {
-        let task = key.strip_prefix(RETRY)?.split('.').next()?;
-        Some(task.to_owned())
-    });
-    for task in tasks.collect::<BTreeSet<_>>() {
-        let key = format!("{RETRY}{task}");
-        let front = async { Cursor::load(hub, &key).await?.front(hub).await }.await;
-        let name = match front {
-            Ok(None) => continue,
-            Ok(Some(work)) => check_name(&work.repo, work.issue),
-            Err(_) => format!("ready-{task}"),
+    let mut tasks = BTreeMap::<String, Vec<(u64, String)>>::new();
+    for slot in ingress.outstanding(RETRY).await? {
+        let Some((key, seq)) = slot
+            .rsplit_once('.')
+            .filter(|(key, _)| key.starts_with(RETRY))
+        else {
+            // An old cursor. Only its slots carry work.
+            ingress.retire(&slot).await?;
+            continue;
         };
-        ingress.queues.start(&key, name);
+        let seq = seq
+            .parse()
+            .map_err(|_| crate::invalid(format!("invalid Ready slot {slot}")))?;
+        tasks.entry(key.to_owned()).or_default().push((seq, slot));
+    }
+    for (key, slots) in tasks {
+        let task = key.trim_start_matches(RETRY);
+        let next = match ingress.get(&key).await? {
+            None => 0,
+            Some(doc) => match doc.value.as_u64() {
+                Some(next) => next,
+                None => {
+                    ingress.queues.start(&key, format!("ready-{task}"));
+                    continue;
+                }
+            },
+        };
+        for (seq, slot) in slots {
+            if seq > next {
+                continue;
+            }
+            if let Some(doc) = ingress.get(&slot).await? {
+                if seq == next {
+                    let name = serde_json::from_value::<Work>(doc.value)
+                        .map(|work| check_name(&work.repo, work.issue))
+                        .unwrap_or_else(|_| format!("ready-{task}"));
+                    ingress.queues.start(&key, name);
+                    continue;
+                }
+                if hub.doc_delete(&slot, doc.revision).await.is_err() {
+                    continue;
+                }
+            }
+            ingress.retire(&slot).await?;
+        }
     }
     Ok(())
 }
@@ -612,9 +652,11 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
 async fn drain_one(ingress: &Ingress, key: &str, failures: &mut u32) -> Result<bool> {
     let hub = ingress.hub.as_ref();
     let cursor = Cursor::load(hub, key).await?;
-    let Some(slot) = cursor.slot(hub).await? else {
+    let name = format!("{}.{}", cursor.key, cursor.next);
+    let Some(doc) = hub.doc_get(&name).await.map_err(|_| hub_away())? else {
         return Ok(false);
     };
+    let slot = doc.value;
     let front = match serde_json::from_value::<Work>(slot.clone()) {
         Ok(work) => run_front(ingress, key, &work, *failures).await?,
         Err(_) => run_unread(ingress, key, &slot, *failures).await?,
@@ -622,7 +664,13 @@ async fn drain_one(ingress: &Ingress, key: &str, failures: &mut u32) -> Result<b
     match front {
         Front::Settled => {
             *failures = 0;
+            let ticket = recovery::ticket(hub, &name).await.map_err(|_| hub_away())?;
             cursor.advance(hub).await?;
+            // A stop here leaves the slot for the startup pass. The original
+            // stays under its own key for skip and unskip.
+            if hub.doc_delete(&name, doc.revision).await.is_ok() {
+                recovery::clear(hub, &name, ticket).await;
+            }
         }
         Front::Retry => *failures = failures.saturating_add(1),
     }

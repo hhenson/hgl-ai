@@ -84,9 +84,95 @@ fn describe(record: &Value, step: &Value, room: usize) -> String {
     })
 }
 
-/// Older records have only the tester's flattened excerpt. Keep its order and
-/// report the total without claiming a boundary the record doesn't contain.
+/// The tester counts masked lines after shortening (#7601). Only the footer
+/// distinguishes a parser lead from the first line of a report.
+fn selected(message: &str) -> Option<(usize, Vec<String>)> {
+    let mut lines = message.split('\n');
+    let footer = lines.next_back()?;
+    let (total, layout) = footer.strip_prefix("[reasons ")?.split_once(", shown ")?;
+    let (shown, layout) = layout.split_once("; parser ")?;
+    let (parser, sizes) = layout.split_once("; block lines ")?;
+    let sizes = sizes.split_once(';')?.0;
+    let total = total.parse::<usize>().ok()?;
+    let shown = shown.parse::<usize>().ok()?;
+    if shown > total || !matches!(parser, "0" | "1") {
+        return None;
+    }
+    if parser == "1" {
+        lines.next()?;
+    }
+    let mut blocks = Vec::new();
+    let mut count = 0;
+    let sizes = if sizes == "-" { "" } else { sizes };
+    for size in sizes.split_terminator(',') {
+        let n = size.parse::<usize>().ok()?;
+        if n == 0 {
+            return None;
+        }
+        let mut block = Vec::new();
+        for _ in 0..n {
+            let line = lines.next()?.trim();
+            if count < 2 && !line.is_empty() {
+                block.push(line);
+            }
+        }
+        if !block.is_empty() {
+            let visible = standing::line(&block.join(" "));
+            if !visible.trim().is_empty() {
+                blocks.push(visible.trim().to_owned());
+            }
+        }
+        count += 1;
+    }
+    if count != shown || lines.next().is_some_and(|line| line != "[the last lines]") {
+        return None;
+    }
+    Some((total, blocks))
+}
+
+/// Reserve the omission count before the test label. Each shown block must
+/// have room for visible text and a short second block leaves room for the first.
+fn render_blocks(prefix: &str, total: usize, blocks: &[String], room: usize) -> String {
+    for shown in (0..=blocks.len()).rev() {
+        let omitted = total - shown;
+        let suffix = if omitted > 0 {
+            format!("(+{omitted} more)")
+        } else {
+            String::new()
+        };
+        let separator = usize::from(shown > 0 && omitted > 0);
+        let minimum = suffix.len() + separator + shown + 2 * shown.saturating_sub(1);
+        if minimum > room {
+            continue;
+        }
+        let mut text = cut(prefix, (room - minimum).min(room / 2));
+        let space = room - text.len() - suffix.len() - separator;
+        match &blocks[..shown] {
+            [first, second] => {
+                let space = space - 2;
+                let reserved = second.len().min(space / 2);
+                let first = cut(first, space - reserved);
+                text.push_str(&first);
+                text.push_str("; ");
+                text.push_str(&cut(second, space - first.len()));
+            }
+            [first] => text.push_str(&cut(first, space)),
+            _ => {}
+        }
+        if separator > 0 {
+            text.push(' ');
+        }
+        text.push_str(&suffix);
+        return text;
+    }
+    String::new()
+}
+
 fn reasons(prefix: &str, message: &str, room: usize) -> String {
+    if let Some((total, blocks)) = selected(message) {
+        return render_blocks(prefix, total, &blocks, room);
+    }
+    // Older records have only a flattened excerpt and the total.
     let excerpt = message
         .lines()
         .take_while(|line| {
@@ -398,6 +484,48 @@ impl TrainFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_footer_distinguishes_a_parser_lead_from_a_report_reason() {
+        for report in ["it is\nerror: so", "m\nerror: e"] {
+            let message =
+                format!("{report}\n[reasons 2, shown 2; parser 0; block lines 1,1; output: LOG]");
+            assert_eq!(
+                reasons("case: ", &message, 100),
+                format!("case: {}", report.replace('\n', "; "))
+            );
+            let lead = format!("why\n{}", message.replace("parser 0", "parser 1"));
+            assert_eq!(
+                reasons("case: ", &lead, 100),
+                reasons("case: ", &message, 100)
+            );
+        }
+        let message = "parser lead\n  left: 1\n right: 2\n  left: 3\n right: 4\n\
+                       error: later\n[reasons 3, shown 3; parser 1; block lines 2,2,1; output: LOG]";
+        assert_eq!(
+            reasons("case: ", message, 100),
+            "case: left: 1 right: 2; left: 3 right: 4 (+1 more)"
+        );
+        let panic = "thread 'a' panicked at a.rs:1:1:\nassertion failed: a\n\
+                     left: 1\n right: 2\nerror: b\nerror: c\n[reasons 3, shown 3; parser 0; block lines 4,1,1; output: LOG]";
+        let shown = reasons("", panic, 100);
+        assert!(shown.ends_with("right: 2; error: b (+1 more)"), "{shown}");
+    }
+
+    #[test]
+    fn the_count_uses_visible_blocks_after_shortening_and_cutting() {
+        let message = "  left: 1\n right: 2\n  left: 3\n right: 4\n[reasons 2, shown 2; parser 0; block lines 2,2; output: LOG]";
+        assert_eq!(reasons("", message, 4), "l; l");
+        let short = "why\nit is\n[reasons 5, shown 1; parser 1; block lines 1; output: LOG]";
+        assert_eq!(reasons("case: ", short, 100), "case: it is (+4 more)");
+        let empty = "why\n[reasons 5, shown 0; parser 1; block lines -; output: LOG]";
+        assert_eq!(reasons("case: ", empty, 100), "case: (+5 more)");
+        let saved =
+            "error: a\nerror: b\n[reasons 5, shown 2; parser 0; block lines 1,1; output: LOG]";
+        assert!(reasons(&"long".repeat(100), saved, 11).ends_with("e (+4 more)"));
+        let blank = "  \nerror: b\n[reasons 2, shown 2; parser 0; block lines 1,1; output: LOG]";
+        assert_eq!(reasons("", blank, 100), "error: b (+1 more)");
+    }
 
     #[test]
     fn flattened_reports_keep_their_first_line_and_the_testers_count() {

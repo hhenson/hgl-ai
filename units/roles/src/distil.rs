@@ -160,8 +160,8 @@ pub async fn turn(
     let first = started(&j.turn_id).context("no time in the turn's ID")?;
     let note = j.items()[0].note["env"]["id"].as_str().unwrap_or_default();
     let dir = state_dir(env)?;
-    prune(&dir);
-    let file = dir.join(format!("closing-{note}.json"));
+    let file = record_file(&dir, &format!("closing-{note}.json"))?;
+    prune(env, file.parent().expect("closing file has a parent"));
     let mut kept = read_kept(&file);
     let plan = if let Some(settled) = &kept.settled {
         Plan::End(settled.clone())
@@ -364,16 +364,66 @@ fn is_kept(name: &str) -> bool {
         || name.strip_prefix("layers-").is_some_and(digest)
 }
 
-/// Remove what is kept of old closes and sessions.
-pub(crate) fn prune(dir: &Path) {
+/// Move old records on first use. A concurrent writer's new record wins.
+pub(crate) fn record_file(root: &Path, name: &str) -> Result<std::path::PathBuf> {
+    let dir = root.join("expiring");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(name);
+    let old = root.join(name);
+    if !path.try_exists()? && old.try_exists()? {
+        migrate(&old, &path)?;
+    }
+    Ok(path)
+}
+
+fn migrate(old: &Path, path: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(old, path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    let _ = std::fs::remove_file(old);
+    Ok(())
+}
+
+/// One sweeper per account. Only the first pass visits the old mixed directory.
+pub(crate) fn prune(env: &Env, dir: &Path) {
+    let Ok(lock) = crate::turn::open_lock(&dir.join("sweep.lock")) else {
+        return;
+    };
+    if lock.try_lock().is_err() {
+        return;
+    }
+    let stamp = dir.join("swept");
+    if let Ok(last) = stamp.metadata().and_then(|m| m.modified()) {
+        if last
+            .elapsed()
+            .is_ok_and(|age| age < Limits::read(env).get(&crate::limits::STATE_SWEEP))
+        {
+            return;
+        }
+    } else if let Some(root) = dir.parent() {
+        for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            if entry.file_name().to_str().is_some_and(is_kept) {
+                let _ = migrate(&entry.path(), &dir.join(entry.file_name()));
+            }
+        }
+    }
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let ours = entry.file_name().to_str().is_some_and(is_kept);
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| is_kept(name)) else {
+            continue;
+        };
         let changed = entry.metadata().and_then(|m| m.modified()).ok();
         let age = changed.and_then(|at| at.elapsed().ok());
-        if ours && age.is_some_and(|age| age > KEPT_FOR) {
+        if age.is_some_and(|age| age > KEPT_FOR)
+            && (name.starts_with("layers-") || read_kept(&entry.path()).settled.is_some())
+        {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+    let _ = std::fs::write(stamp, []);
 }
 
 async fn plan(bridge: &Bridge, j: &Job) -> Result<Plan> {
@@ -836,6 +886,29 @@ mod tests {
             found(&json!({"error":"no route"}), &j, &write, "note-1"),
             None
         );
+    }
+
+    #[test]
+    fn migration_keeps_pending_writes_and_leaves_claims_and_proofs_in_place() {
+        let host = crate::limits::HostFile::new();
+        let root = state_dir(&host.env).unwrap();
+        let old = "closing-note-1.json";
+        let lock = root.join("demo=task.lock");
+        let proof = root.join("demo=task.follow");
+        std::fs::write(&lock, "held").unwrap();
+        std::fs::create_dir(&proof).unwrap();
+        let pending = Kept {
+            write: Some(json!({"key":"pending"})),
+            ..Kept::default()
+        };
+        assert!(keep(&root.join(old), &pending));
+        let file = record_file(&root, "closing-note-2.json").unwrap();
+        let dir = file.parent().unwrap();
+        prune(&host.env, dir);
+        assert_eq!(read_kept(&dir.join(old)).write, pending.write);
+        assert!(!root.join(old).exists());
+        assert!(lock.is_file() && proof.is_dir());
+        assert!(dir.join("swept").is_file());
     }
 
     #[test]

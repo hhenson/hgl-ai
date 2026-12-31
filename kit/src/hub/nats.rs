@@ -61,13 +61,15 @@ use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
     Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
     Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
-    check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_message_stream,
-    check_name, control_inbox_filters, covers, event_step, first_after, gap_before, is_host,
-    is_sender, is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
+    check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_limit,
+    check_message_stream, check_name, control_inbox_filters, covers, event_step,
+    expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host, is_sender,
+    is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
 use crate::way::is_late;
 
+mod direct;
 mod held;
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
@@ -189,6 +191,8 @@ pub struct NatsHub {
     conn: Arc<Conn>,
     nkey: String,
     clock: Arc<dyn Clock>,
+    /// API subjects refused on this connection, each reported once.
+    fallback: Mutex<BTreeSet<String>>,
     stores: tokio::sync::Mutex<HashMap<String, kv::Store>>,
     /// What [`NatsHub::find`] has read of [`EVENTS`] and of [`NOTES`].
     ids: [tokio::sync::Mutex<Ids>; 2],
@@ -198,16 +202,23 @@ pub struct NatsHub {
 /// its start for each fetch (hgl-ai#4308).
 #[derive(Default)]
 struct Ids {
-    /// When the stream was made: one made again has other messages at its places.
-    made: Option<time::OffsetDateTime>,
+    /// Stream creation and connection generation. A file restore preserves creation.
+    life: Option<(time::OffsetDateTime, u64)>,
     /// Every message through this sequence has been read.
     through: u64,
-    /// The stream's first sequence, below which no place is kept.
-    from: u64,
+    /// Stream order, sharing the id with the lookup table.
+    order: std::collections::VecDeque<(u64, Arc<str>)>,
     /// The first and the last place of each id.
-    places: HashMap<String, (u64, u64)>,
+    places: HashMap<Arc<str>, (u64, u64)>,
     /// Only repeated ids need links from one copy to the next.
     next: HashMap<u64, u64>,
+    #[cfg(test)]
+    expiry_visits: usize,
+}
+
+/// Counted before the new connection carries anything.
+fn connects(conn: &Conn) -> u64 {
+    conn.client.statistics().connects.load(Ordering::SeqCst)
 }
 
 impl Ids {
@@ -217,12 +228,15 @@ impl Ids {
 
     fn add(&mut self, id: Option<&str>, seq: u64) {
         if let Some(id) = id {
-            if let Some((_, last)) = self.places.get_mut(id) {
-                self.next.insert(*last, seq);
-                *last = seq;
-            } else {
-                self.places.insert(id.to_owned(), (seq, seq));
-            }
+            let key: Arc<str> = id.into();
+            self.order.push_back((seq, key.clone()));
+            self.places
+                .entry(key)
+                .and_modify(|(_, last)| {
+                    self.next.insert(*last, seq);
+                    *last = seq;
+                })
+                .or_insert((seq, seq));
         }
         self.through = seq;
     }
@@ -238,17 +252,19 @@ impl Ids {
 
     /// Advance to the first surviving copy without rereading unrelated headers.
     fn drop_below(&mut self, from: u64) {
-        if self.from < from {
-            self.places.retain(|_, (first, _)| {
-                while *first < from {
-                    let Some(next) = self.next.remove(first) else {
-                        return false;
-                    };
-                    *first = next;
-                }
-                true
-            });
-            self.from = from;
+        while let Some((seq, _)) = self.order.front() {
+            #[cfg(test)]
+            {
+                self.expiry_visits += 1;
+            }
+            if *seq >= from {
+                break;
+            }
+            let (seq, id) = self.order.pop_front().unwrap();
+            // A body read may already have discovered a hole here.
+            if self.first(&id) == Some(seq) {
+                self.lost_first(&id, seq);
+            }
         }
     }
 }
@@ -431,6 +447,8 @@ impl Conn {
 
     /// Strict creation also binds an identical durable atomically. On conflict
     /// keep the winner's start, including when a later version omits start_back.
+    /// Of an inbox only a cap or another inactivity limit needs an update. Never
+    /// rewrite one that has neither, even on a reconnect.
     async fn open_strict(
         &self,
         stream: &str,
@@ -512,19 +530,47 @@ impl Conn {
                 "{what}: incompatible note consumer"
             )));
         }
-        if current.max_ack_pending == UNCAPPED {
+        // A shorter limit is one to end it by, a longer one of older settings.
+        if current.max_ack_pending == UNCAPPED
+            && current.inactive_threshold == config.inactive_threshold
+        {
             return Ok(Some(PullConsumer::new(current, info, self.js.clone())));
         }
-        // Preserve the original subjects and other settings. JetStream
-        // updates by name. Refuse to bind if the generation changed.
         current.max_ack_pending = UNCAPPED;
-        match stream.update_consumer(current).await {
-            Ok(c) if c.cached_info().created == info.created => Ok(Some(c)),
-            Ok(_) => Err(HubError::Invalid(format!(
-                "{what}: replaced during upgrade"
-            ))),
+        current.inactive_threshold = config.inactive_threshold;
+        self.update_inbox(stream, current, info.created, &what)
+            .await
+    }
+
+    /// Give the note durable of `info` the limit `after`. False: it is gone.
+    async fn retire(&self, info: jetstream::consumer::Info, after: Duration) -> Result<bool> {
+        let what = format!("retiring {NOTES}/{}", info.name);
+        let mut config = pull::Config::try_from_consumer_config(info.config)
+            .map_err(|e| self.failed(&what, e))?;
+        config.inactive_threshold = after;
+        let stream = self.stream(NOTES).await?;
+        let updated = self.update_inbox(&stream, config, info.created, &what);
+        Ok(updated.await?.is_some())
+    }
+
+    /// Update the note durable made at `created` in place. `config` is its own
+    /// but for what changes: its subjects and other settings are preserved.
+    /// JetStream updates by name with no condition on the generation: another
+    /// one has got `config`, which is an error. What it had is not known, and a
+    /// second write could hit a third, so none is made. The lock of the seat
+    /// keeps others from making one meanwhile. None means that it is gone.
+    async fn update_inbox(
+        &self,
+        stream: &jetstream::stream::Stream<()>,
+        config: pull::Config,
+        created: time::OffsetDateTime,
+        what: &str,
+    ) -> Result<Option<PullConsumer>> {
+        match stream.update_consumer(config).await {
+            Ok(c) if c.cached_info().created == created => Ok(Some(c)),
+            Ok(_) => Err(HubError::Invalid(format!("{what}: replaced during update"))),
             Err(e) if e.kind() == ConsumerUpdateErrorKind::DoesNotExist => Ok(None),
-            Err(e) => Err(self.failed(&what, e)),
+            Err(e) => Err(self.failed(what, e)),
         }
     }
 
@@ -622,6 +668,7 @@ impl NatsHub {
             conn: Arc::new(conn),
             nkey: cred.public_key(),
             clock,
+            fallback: Mutex::default(),
             stores: tokio::sync::Mutex::default(),
             ids: Default::default(),
         })
@@ -667,13 +714,20 @@ impl NatsHub {
             .boxed()
     }
 
-    /// The inbox `durable` on the note subjects `filters`.
-    async fn inbox(&self, durable: &str, filters: Vec<String>) -> Result<NoteInbox> {
+    /// The inbox `durable` on the note subjects `filters`, with the inactivity
+    /// limit `idle`; zero is none.
+    async fn inbox(
+        &self,
+        durable: &str,
+        filters: Vec<String>,
+        idle: Duration,
+    ) -> Result<NoteInbox> {
         check_durable(durable)?;
         let mut config = self.durable(durable, filters);
         // Any finite cap could hide the answer behind that many held notes.
         // Reader still pulls just one message on demand, including on reopen.
         config.max_ack_pending = UNCAPPED;
+        config.inactive_threshold = idle;
         let reader = self.reader(NOTES, config).await?;
         let info = reader.consumer.cached_info();
         Ok(NoteInbox {
@@ -966,11 +1020,16 @@ impl NatsHub {
         for _ in 0..=REOPENS {
             // Check the stream's lifetime even for a hit: the same id may be at
             // the same sequence in a new stream, with an earlier copy there too.
+            let line = connects(&self.conn);
             let info = self.conn.stream_info(stream).await?;
+            if line != connects(&self.conn) {
+                continue;
+            }
             let last = info.state.last_sequence;
-            if ids.made != Some(info.created) || last < ids.through {
+            let life = Some((info.created, line));
+            if ids.life != life || last < ids.through {
                 *ids = Ids {
-                    made: Some(info.created),
+                    life,
                     ..Ids::default()
                 };
             }
@@ -978,10 +1037,19 @@ impl NatsHub {
             if ids.first(id).is_none() {
                 self.read_ids(stream, last, &mut ids).await?;
             }
+            // Check a miss too. On error or cancellation the partial index
+            // retains its old generation so the next call will discard it.
+            if line != connects(&self.conn) {
+                continue;
+            }
             let Some(seq) = ids.first(id) else {
                 return Ok(None);
             };
-            match self.raw(stream, seq).await? {
+            let raw = self.raw(stream, seq).await?;
+            if line != connects(&self.conn) {
+                continue;
+            }
+            match raw {
                 Some(raw) if msg_id(&raw.headers) == Some(id) => return self.found(stream, raw),
                 // It expired between the header and body reads. Check for a
                 // later copy, including any appended since the last read.
@@ -1146,6 +1214,10 @@ trait Pull: Send + 'static {
     /// One pull: a message, or none in the time of one pull. [`HubError::Denied`] is
     /// final; any other failure may be a consumer that the hub lost.
     async fn pull(&mut self) -> Result<Option<Self::Item>>;
+    /// A watch must end if the connection changed even during a successful pull.
+    fn continuity(&self) -> Result<()> {
+        Ok(())
+    }
     /// Make the consumer again.
     async fn reopen(&mut self) -> Result<()>;
     /// Whether the client is connected; away, it connects again by itself.
@@ -1164,9 +1236,8 @@ struct Reader {
     last: Option<u64>,
     /// The number, among the consumer's deliveries, of the last one that this reader read.
     given: Arc<AtomicU64>,
-    /// Of a watch: the document, and when its bucket was made. In another one, `last` is
-    /// the place of nothing that it has read.
-    watched: Option<(String, time::OffsetDateTime)>,
+    /// Document, bucket creation and connection generation at watch creation.
+    watched: Option<(String, time::OffsetDateTime, u64)>,
     /// Of a durable: how long the hub keeps one pull.
     pull_for: Option<PullFor>,
 }
@@ -1304,13 +1375,13 @@ impl Reader {
         Ok(pulling)
     }
 
-    /// The bucket of a watch is still the one that it began in. Asked after a consumer is
-    /// made, it holds of that consumer too: a creation time never comes back.
+    /// Check after opening, before installing the consumer.
     async fn check_bucket(&self) -> Result<()> {
-        let Some((name, made)) = &self.watched else {
+        let Some((name, made, _)) = &self.watched else {
             return Ok(());
         };
         let info = self.conn.stream_info(&self.stream).await?;
+        self.continuity()?;
         if goes_on(*made, self.last, info.created, info.state.last_sequence) {
             return Ok(());
         }
@@ -1352,7 +1423,19 @@ impl Pull for Reader {
         Ok(got)
     }
 
+    fn continuity(&self) -> Result<()> {
+        if let Some((name, _, line)) = &self.watched
+            && *line != connects(&self.conn)
+        {
+            return Err(HubError::Invalid(format!(
+                "the watch of {name} ended: the hub reconnected and its bucket may have changed"
+            )));
+        }
+        Ok(())
+    }
+
     async fn reopen(&mut self) -> Result<()> {
+        self.continuity()?;
         let mut config = self.config.clone();
         if self.stream == EVENTS && config.durable_name.is_some() {
             // The peer that covered the older events may have disappeared too.
@@ -1364,8 +1447,10 @@ impl Pull for Reader {
             let start_sequence = seq + 1;
             config.deliver_policy = DeliverPolicy::ByStartSequence { start_sequence };
         }
-        self.consumer = self.conn.open(&self.stream, config).await?;
-        self.check_bucket().await
+        let consumer = self.conn.open(&self.stream, config).await?;
+        self.check_bucket().await?;
+        self.consumer = consumer;
+        Ok(())
     }
 
     fn connected(&self) -> bool {
@@ -1382,7 +1467,14 @@ fn pulled<P: Pull>(p: P) -> BoxStream<'static, Result<P::Item>> {
     futures::stream::unfold(Some((p, 0)), |state| async move {
         let (mut p, mut lost) = state?;
         loop {
-            let failure = match p.pull().await {
+            if let Err(e) = p.continuity() {
+                return Some((Err(e), None));
+            }
+            let pulled = p.pull().await;
+            if let Err(e) = p.continuity() {
+                return Some((Err(e), None));
+            }
+            let failure = match pulled {
                 Ok(Some(m)) => return Some((Ok(m), Some((p, 0)))),
                 Ok(None) => {
                     lost = 0;
@@ -1401,15 +1493,17 @@ fn pulled<P: Pull>(p: P) -> BoxStream<'static, Result<P::Item>> {
                 return Some((Err(failure), None));
             }
             tracing::debug!("pulling: {failure}; making the consumer again");
-            match p.reopen().await {
-                Ok(()) => {}
-                Err(e @ HubError::Unreachable { .. }) => {
-                    // Not the consumer's failure: the hub's, which is waited out.
-                    tracing::debug!("making a consumer again, the hub away: {e}");
-                    lost -= 1;
-                    tokio::time::sleep(AWAY_PAUSE).await;
+            loop {
+                match p.reopen().await {
+                    Ok(()) => break,
+                    Err(e @ HubError::Unreachable { .. }) => {
+                        // Retry validation before any pull. Hub failures do
+                        // not consume the budget for lost consumers.
+                        tracing::debug!("making a consumer again, the hub away: {e}");
+                        tokio::time::sleep(AWAY_PAUSE).await;
+                    }
+                    Err(e) => return Some((Err(e), None)),
                 }
-                Err(e) => return Some((Err(e), None)),
             }
         }
     })
@@ -2151,11 +2245,77 @@ impl Hub for NatsHub {
 
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<NoteInbox> {
         let filters = seat.note_filters().map_err(HubError::Invalid)?;
-        self.inbox(durable, filters).await
+        self.inbox(durable, filters, Duration::ZERO).await
     }
 
     async fn control_inbox(&self, durable: &str, name: &str) -> Result<NoteInbox> {
-        self.inbox(durable, control_inbox_filters(name)?).await
+        self.inbox(durable, control_inbox_filters(name)?, Duration::ZERO)
+            .await
+    }
+
+    async fn expiring_note_inbox(
+        &self,
+        durable: &str,
+        seat: &Seat,
+        idle: Duration,
+    ) -> Result<NoteInbox> {
+        self.inbox(durable, expiring_note_filters(seat, idle)?, idle)
+            .await
+    }
+
+    async fn expiring_control_inbox(
+        &self,
+        durable: &str,
+        name: &str,
+        idle: Duration,
+    ) -> Result<NoteInbox> {
+        self.inbox(durable, expiring_control_filters(name, idle)?, idle)
+            .await
+    }
+
+    async fn note_readers(&self) -> Result<Vec<(String, Vec<String>)>> {
+        let conn = &self.conn;
+        let own = consumer_name(&conn.identity, "");
+        let stream = conn.stream(NOTES).await?;
+        let subject = format!("{API_PREFIX}.CONSUMER.LIST.{NOTES}");
+        let listed = conn.guarded(&subject, async {
+            let all = stream.consumers().try_collect::<Vec<_>>().await;
+            all.map_err(|e| conn.failed("listing the note readers", e))
+        });
+        let mut readers: Vec<_> = (listed.await?.into_iter())
+            .filter_map(|info| {
+                let durable = info.config.durable_name?.strip_prefix(&own)?.to_owned();
+                let mut filters = info.config.filter_subjects;
+                if !info.config.filter_subject.is_empty() {
+                    filters.push(info.config.filter_subject);
+                }
+                Some((durable, filters))
+            })
+            .collect();
+        readers.sort();
+        // A page that shifts while it is listed can give one twice.
+        readers.dedup();
+        Ok(readers)
+    }
+
+    async fn retire_note_reader(
+        &self,
+        durable: &str,
+        after: Duration,
+        empty_only: bool,
+    ) -> Result<bool> {
+        check_durable(durable)?;
+        check_limit("the time to its end", after)?;
+        let conn = &self.conn;
+        let name = consumer_name(&conn.identity, durable);
+        let Some(info) = conn.consumer_info(NOTES, &name).await? else {
+            return Ok(false);
+        };
+        if empty_only && (info.num_pending != 0 || info.num_ack_pending != 0) {
+            return Ok(false);
+        }
+        let subject = format!("{API_PREFIX}.CONSUMER.CREATE.{NOTES}.{name}");
+        conn.guarded(&subject, conn.retire(info, after)).await
     }
 
     /// An identity that reads no note is not told of one. Where it writes notes, the id may
@@ -2386,6 +2546,16 @@ impl Hub for NatsHub {
         self.write(name, DocWrite::Delete(revision)).await.map(drop)
     }
 
+    // STREAM.PURGE accepts a sequence and filter but no stream generation.
+    // A replacement can reuse the sequence after any prior STREAM.INFO check.
+    // Never send an unguarded purge to a live bucket (hgl-ai#7594).
+    async fn doc_purge_before(&self, name: &str, _: Revision, _: crate::Time) -> Result<()> {
+        check_doc(name)?;
+        Err(HubError::Invalid(
+            "JetStream cannot bind a purge to the bucket generation".into(),
+        ))
+    }
+
     /// On a reader from the current revision: a watch's push consumer cannot deliver to
     /// another account.
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
@@ -2395,6 +2565,7 @@ impl Hub for NatsHub {
         // starts where this one did, so no revision written meanwhile is passed over.
         // The bucket is asked first, and not its kept handle, which says what it was once.
         let stream = format!("KV_{bucket}");
+        let line = connects(&self.conn);
         let info = self.conn.stream_info(&stream).await?;
         let current = self.entry(&bucket, key, name).await?;
         let start_sequence = match current {
@@ -2408,7 +2579,7 @@ impl Hub for NatsHub {
             ..Default::default()
         };
         let mut reader = self.reader(&stream, config).await?;
-        reader.watched = Some((name.to_owned(), info.created));
+        reader.watched = Some((name.to_owned(), info.created, line));
         reader.last = Some(start_sequence - 1);
         reader.check_bucket().await?;
         Ok(revisions(reader, unit, &bucket))
@@ -2418,6 +2589,7 @@ impl Hub for NatsHub {
         let (unit, under) = check_under(prefix)?;
         let bucket = bucket(unit);
         let stream = format!("KV_{bucket}");
+        let line = connects(&self.conn);
         let info = self.conn.stream_info(&stream).await?;
         let config = pull::Config {
             deliver_policy: DeliverPolicy::LastPerSubject,
@@ -2430,7 +2602,7 @@ impl Hub for NatsHub {
         // give, or at the end of the bucket. The last of each key asked for once more would
         // pass over a revision written since (hgl-ai#4669).
         let mut reader = self.reader(&stream, config).await?;
-        reader.watched = Some((prefix.to_owned(), info.created));
+        reader.watched = Some((prefix.to_owned(), info.created, line));
         reader.last = Some(reader.consumer.cached_info().delivered.stream_sequence);
         reader.check_bucket().await?;
         Ok(revisions(reader, unit, &bucket))
@@ -2438,32 +2610,64 @@ impl Hub for NatsHub {
 
     async fn doc_hold(&self, prefix: &str) -> Result<Held> {
         let (unit, under) = check_under(prefix)?;
-        Ok(Held::new(held::source(self.conn.clone(), unit, under)))
+        Ok(Held::new(held::source(
+            self.conn.clone(),
+            unit,
+            under,
+            false,
+        )))
+    }
+
+    async fn doc_hold_keys(&self, prefix: &str) -> Result<crate::HeldKeys> {
+        let (unit, under) = check_under(prefix)?;
+        Ok(crate::HeldKeys::new(held::source(
+            self.conn.clone(),
+            unit,
+            under,
+            true,
+        )))
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        let (unit, keys) = check_prefix(prefix)?;
-        let bucket = bucket(unit);
-        // Of the keys under the whole tokens of the prefix: an identity may read no others.
-        let under = match keys.rsplit_once('.') {
-            Some((under, _)) if check_kv_key(under).is_ok() => format!("{under}."),
-            _ => String::new(),
+        let query = direct::Prefix::new(prefix)?;
+        match self.direct(&query, |name, _| Ok(name)).await? {
+            Some(keys) => Ok(keys),
+            None => self.consumer_keys(prefix, &query).await,
+        }
+    }
+
+    async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
+        let query = direct::Prefix::new(prefix)?;
+        let decode = |name: String, reply| {
+            let m = StreamMessage::try_from(reply)
+                .map_err(|e| self.conn.failed("reading a document", e))?;
+            doc_of(&name, &m.payload, m.sequence, m.time)
         };
+        match self.direct(&query, decode).await? {
+            Some(docs) => Ok(docs),
+            None => super::read_list(self, self.consumer_keys(prefix, &query).await?, reads).await,
+        }
+    }
+}
+
+impl NatsHub {
+    async fn consumer_keys(&self, prefix: &str, query: &direct::Prefix<'_>) -> Result<Vec<String>> {
+        let (unit, keys) = (query.unit, query.keys);
         let config = pull::Config {
             deliver_policy: DeliverPolicy::LastPerSubject,
-            filter_subject: format!("$KV.{bucket}.{under}>"),
+            filter_subject: query.filter.clone(),
             headers_only: true,
             ..Default::default()
         };
-        let stream = format!("KV_{bucket}");
-        let stem = format!("$KV.{bucket}.");
+        let stream = query.stream.as_str();
+        let stem = query.stem.as_str();
         let what = format!("listing {prefix}");
         for _ in 0..=REOPENS {
-            let reader = self.conn.open(&stream, config.clone()).await?;
+            let reader = self.conn.open(stream, config.clone()).await?;
             // A key can come again, as what was done to it since.
             let mut out = BTreeSet::new();
-            let whole = self.read_to_end(&reader, &stream, &what, |m| {
-                let key = m.subject.as_str().strip_prefix(&stem).unwrap_or_default();
+            let whole = self.read_to_end(&reader, stream, &what, |m| {
+                let key = m.subject.as_str().strip_prefix(stem).unwrap_or_default();
                 if key.starts_with(keys) {
                     let name = format!("doc.{unit}.{key}");
                     match is_put(m.headers.as_ref()) {
@@ -2535,6 +2739,18 @@ mod tests {
         let mut read = Batches::new(3);
         assert!(read.given(1, 2));
         assert!(!read.given(3, 0));
+    }
+
+    #[test]
+    fn expiring_one_header_does_not_visit_the_whole_index() {
+        let mut ids = Ids::default();
+        for (seq, id) in [(1, "a"), (2, "b"), (3, "a"), (4, "c"), (5, "d")] {
+            ids.add(Some(id), seq);
+        }
+        ids.drop_below(2);
+        assert_eq!(ids.first("a"), Some(3));
+        // The expired entry and at most the first survivor.
+        assert!(ids.expiry_visits <= 2, "visited {}", ids.expiry_visits);
     }
 
     #[test]
@@ -2908,6 +3124,69 @@ mod tests {
         mine.ack().await.unwrap();
     }
 
+    /// With the rights that the tree's own layout gives a bridge.
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn each_open_sets_the_limit_of_a_note_reader_in_place() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let server = LaidOut::start(&layout, &["bridge.host-a", "bridge.host-b"]).await;
+        let connect = async |id| {
+            let hub = server.connect(id, Arc::new(crate::UtcClock)).await;
+            hub.unwrap()
+        };
+        let (hub, other) = (
+            connect("bridge.host-a").await,
+            connect("bridge.host-b").await,
+        );
+        let seat = Seat::from_key("worker.impl.x.1").unwrap();
+        let stream = server.admin().get_stream(NOTES).await.unwrap();
+        let limit = async |hub: &NatsHub| {
+            let name = consumer_name(hub.identity(), "seat");
+            let info = stream.consumer_info(&name).await.unwrap();
+            (info.created, info.config.inactive_threshold)
+        };
+        let (long, short) = (Duration::from_secs(14 * 86_400), Duration::from_secs(3600));
+        drop(
+            other
+                .expiring_note_inbox("seat", &seat, long)
+                .await
+                .unwrap(),
+        );
+        let theirs = limit(&other).await;
+        drop(hub.note_inbox("seat", &seat).await.unwrap());
+        let (made, none) = limit(&hub).await;
+        assert_eq!(none, Duration::ZERO);
+        for idle in [long, long * 2, long] {
+            drop(hub.expiring_note_inbox("seat", &seat, idle).await.unwrap());
+            assert_eq!(limit(&hub).await, (made, idle));
+        }
+        assert!(hub.retire_note_reader("seat", short, true).await.unwrap());
+        assert_eq!(limit(&hub).await, (made, short));
+        drop(hub.expiring_note_inbox("seat", &seat, long).await.unwrap());
+        assert_eq!(limit(&hub).await, (made, long));
+        assert!(hub.retire_note_reader("seat", short, false).await.unwrap());
+        drop(hub.note_inbox("seat", &seat).await.unwrap());
+        assert_eq!(limit(&hub).await, (made, Duration::ZERO));
+        assert_eq!(limit(&other).await, theirs);
+        let own = [("seat".to_owned(), seat.note_filters().unwrap())];
+        assert_eq!(hub.note_readers().await.unwrap(), own);
+
+        // One made without the seat's lock since it was looked at, for other subjects: the
+        // caller is told, and it has got what the one before had, by one write.
+        let name = consumer_name(hub.identity(), "seat");
+        let stale = stream.consumer_info(&name).await.unwrap();
+        stream.delete_consumer(&name).await.unwrap();
+        assert!(!hub.conn.retire(stale.clone(), short).await.unwrap());
+        let next = Seat::from_key("worker.impl.x.2").unwrap();
+        drop(hub.expiring_note_inbox("seat", &next, long).await.unwrap());
+        let (replacement, _) = limit(&hub).await;
+        let refused = hub.conn.retire(stale, short).await;
+        assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
+        assert_eq!(limit(&hub).await, (replacement, short));
+        assert_eq!(hub.note_readers().await.unwrap(), own);
+    }
+
     #[cfg(feature = "integration")]
     #[tokio::test]
     async fn inbox_handles_disappearance_and_replacement_after_inspection() {
@@ -3174,6 +3453,16 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_failed_reopen_must_be_validated_before_another_pull() {
+        let mut p = Scripted::new(vec![Err(lost()), Ok(Some(7))]);
+        let replaced = bucket_made_again("doc.watch.back");
+        p.reopens = [Err(away()), Err(replaced.clone())].into();
+        let mut s = pulled(p);
+        assert_eq!(next(&mut s).await, Some(Err(replaced)));
+        assert_eq!(next(&mut s).await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_consumer_the_hub_lost_is_made_again() {
         let p = Scripted::new(vec![Err(lost()), Ok(None), Err(lost()), Ok(Some(7))]);
         let reopened = p.reopened.clone();
@@ -3227,10 +3516,12 @@ mod tests {
         assert_eq!(started.elapsed(), AWAY_PAUSE);
 
         let n = REOPENS as usize + 2;
-        let mut p = Scripted::new((0..n).map(|_| Err(lost())).chain([Ok(Some(4))]).collect());
+        let mut p = Scripted::new(vec![Err(lost()), Ok(Some(4))]);
         p.reopens = (0..n).map(|_| Err(away())).collect();
+        let reopened = p.reopened.clone();
         let mut s = pulled(p);
         assert_eq!(next(&mut s).await, Some(Ok(4)));
+        assert_eq!(reopened.load(Ordering::SeqCst), n + 1);
     }
 
     /// A settlement counts once it has succeeded: one that failed is made again, and

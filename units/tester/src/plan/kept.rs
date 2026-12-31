@@ -75,7 +75,7 @@ pub(crate) fn check_pack(
         "different packed test recipe"
     );
     let platform = Platform::current().context("unknown tester platform")?;
-    let actual = driver::plan(recipe, platform, opts).map_err(anyhow::Error::msg)?;
+    let actual = driver::plan(recipe, platform, opts).map_err(|e| anyhow::Error::msg(e.why))?;
     let rows: Vec<PlanRow> = serde_json::from_value(scope["plan"].clone())?;
     ensure!(
         rows.len() == actual.rows.len()

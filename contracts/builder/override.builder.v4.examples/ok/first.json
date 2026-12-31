@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000601",
+    "kind": "req.builder.override",
+    "v": 4,
+    "time": "20261231T150000Z",
+    "sender": "operator",
+    "until": "20261231T150500Z",
+    "reply": "_INBOX.operator.601",
+    "host": "host-a"
+  },
+  "body": {
+    "way": "first",
+    "item": {
+      "id": "20261231-144100-5e90c1"
+    },
+    "reason": "the switch that takes load off every host waits behind long builds",
+    "thread": "owner-140"
+  }
+}

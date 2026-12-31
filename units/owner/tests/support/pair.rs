@@ -388,10 +388,24 @@ fn beside(name: &str) -> bool {
     itself || name == "doc.owner.acts"
 }
 
-/// Ends the id of the question whether a rule needs its tap. It is asked beside the act, for the
-/// count alone, and no other asks it where the one that did ends first. Then it is not known, and
-/// the act is not offered.
-const UNTAPPED: &str = "-untapped";
+/// Before the question whether a rule needs its tap goes out, which is just before the change. One
+/// that is held there lets the change go first, and after that nobody can say it.
+fn before_the_question(at: &At) -> bool {
+    matches!(at, At::Step(name, 0) if name == "ask req.rules.set")
+}
+
+/// `all` without the answer to that question.
+fn unanswered(mut all: Vec<(String, Value)>) -> Vec<(String, Value)> {
+    for (name, values) in &mut all {
+        if name.starts_with("doc.owner.proposed.") {
+            let values = values.as_array_mut().unwrap();
+            values.retain(|value| value["new"] != json!({ "free": true }));
+            let last = values.last_mut().unwrap().as_object_mut().unwrap();
+            last.remove("free");
+        }
+    }
+    all
+}
 
 /// What each value has that the one before had not, and what it has no more, in the order of their
 /// text; then the last value.
@@ -403,22 +417,16 @@ fn changes(values: &[Value]) -> Vec<Value> {
         fields
     };
     let mut before = serde_json::Map::new();
-    let mut free = None;
     let mut all = Vec::new();
     for value in values {
-        let mut now = fields(value);
-        // [`UNTAPPED`]
-        let asked = now.remove("free") != free;
-        free = value["since"].get("free").cloned();
+        let now = fields(value);
         let mut new = now.clone();
         new.retain(|field, value| before.get(field) != Some(value));
         let gone: Vec<_> = before
             .keys()
             .filter(|field| !now.contains_key(*field))
             .collect();
-        if !(asked && new.is_empty() && gone.is_empty()) {
-            all.push(json!({ "new": new, "gone": gone }));
-        }
+        all.push(json!({ "new": new, "gone": gone }));
         before = now;
     }
     all.sort_by_key(Value::to_string);
@@ -440,9 +448,6 @@ fn results(bus: &MemoryHub) -> Vec<(String, Value)> {
             "evt.owner.override" => &v["body"]["request"],
             _ => &v["env"]["id"],
         };
-        if id.as_str().is_some_and(|id| id.ends_with(UNTAPPED)) {
-            continue;
-        }
         let said = json!({ "id": id, "about": v["env"]["about"],
             "body": bare(&v["body"]) });
         let said = (m.subject.clone(), said);
@@ -612,7 +617,10 @@ async fn both(comes: Comes, all: &[At], held: usize, then: Then, want: &[(String
     for up in two.into_iter().flatten() {
         up.stop().await.unwrap();
     }
-    let got = results(&fleet.bus);
+    let (mut got, mut want) = (results(&fleet.bus), want.to_vec());
+    if before_the_question(&all[held]) {
+        (got, want) = (unanswered(got), unanswered(want));
+    }
     let less = want.iter().filter(|one| !got.contains(one));
     let more = got.iter().filter(|one| !want.contains(one));
     let less: Vec<_> = less.map(|one| format!("- {one:?}")).collect();
@@ -829,6 +837,49 @@ async fn a_rule_that_the_other_heard_of_is_taken_back() {
     let name = format!("doc.owner.proposed.{}.p-1", gate.thread);
     let card = gate.fleet.owner().doc_get(&name).await.unwrap().unwrap();
     assert!(card.value["since"]["undone"].is_string(), "{}", card.value);
+}
+
+/// The first ends before its question whether a rule needed the tap goes out, and the change is made.
+/// The other asks it of later rules, where the same change needs one. That says nothing of the first,
+/// also where the hub has one time for the change and for that reply.
+#[tokio::test]
+async fn an_answer_of_later_rules_is_not_taken() {
+    for same_time in [true, false] {
+        let mut gate = Gate::ruled("tap").await;
+        let account = |host: &str, workers: u64| json!({ "host": host, "workers": workers });
+        gate.changes("accounts", json!({ "a": account("host-a", 1) }))
+            .await;
+        gate.rules();
+        gate.proposes(set("p-1", "accounts.a", account("host-a", 2)))
+            .await;
+        let (pair, mut second) = two(&mut gate, Tuning::default()).await;
+        let held = pair.steps.hold(nth("ask req.rules.set", 0));
+        gate.taps_on("t-1", "p-1", account("host-a", 1)).await;
+        assert_eq!(held.reached().await, 0);
+        gate.becomes("p-1", "done").await;
+        gate.changes("accounts.a", account("host-b", 2)).await;
+        pair.only(1);
+        gate.up.stop_unless(ready(())).await;
+        if same_time {
+            // A start looks at what is left at once.
+            second.stop().await.unwrap();
+            second = pair.start(&gate.fleet, 1, Tuning::default()).await;
+        } else {
+            gate.fleet.clock.advance(Duration::seconds(60));
+        }
+        quiet(&gate.fleet).await;
+        second.stop().await.unwrap();
+
+        let bus = &gate.fleet.bus;
+        let mut replies = bus.replies().into_iter();
+        let refused = replies.find(|(_, reply)| reply.body["value"]["needs"] == "tap");
+        let changed = bus.writes().into_iter().rfind(|w| w.name == RULES).unwrap();
+        let at = refused.unwrap().1.accepted_at().unwrap();
+        assert_eq!(at == changed.created, same_time);
+        let name = format!("doc.owner.proposed.{}.p-1", gate.thread);
+        let card = gate.fleet.owner().doc_get(&name).await.unwrap().unwrap();
+        assert!(card.value["since"]["free"].is_null(), "{}", card.value);
+    }
 }
 
 /// What the first wrote down of a roll is known to the second, which hears that it was taken back.

@@ -494,7 +494,14 @@ esac
         };
         assert_eq!(of("plain")["name"], "bad");
         let message = of("plain")["message"].as_str().unwrap();
-        assert!(message.ends_with("[redacted] 41 is not 42"), "{message}");
+        let plain = of("plain");
+        let end = format!(
+            "[redacted] 41 is not 42\n[no reason found; lines before these 0; parser 0; left out: warnings 0; output: `hgl-ai test log {} --step plain --bytes {}-{}`]",
+            verdict["id"].as_str().unwrap(),
+            plain["start"],
+            plain["end"]
+        );
+        assert!(message.ends_with(&end), "{message}");
         assert_eq!(of("changed")["name"], "changed");
     }
     // The next run starts without the marks of this one.

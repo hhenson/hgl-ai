@@ -18,12 +18,14 @@ mod flow;
 mod follow;
 mod formatter;
 mod gather;
+mod give_back;
 mod held;
 mod host;
 mod leaving;
 mod load;
 mod lock;
 mod logins;
+mod nofile;
 mod note_send;
 mod outage;
 mod owner_ways;
@@ -532,6 +534,8 @@ struct SeatRt {
     cfg: SeatConfig,
     _lock: Serving,
     activity: Activity,
+    /// What it last stated of itself, as [`SeatRt::beat`] compares it, and when.
+    said: Option<(Value, Time)>,
     doc: Document,
     topics: BTreeMap<String, Document>,
     /// The topics whose documents cannot be read, opened again at each beat.

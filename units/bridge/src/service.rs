@@ -64,6 +64,24 @@ impl Unit for Inbox {
             self.waiting
                 .check_seats(self.bus.host().unwrap_or_default()),
         ];
+        let seats = self.waiting.seat_count();
+        match self.bus.hub.note_readers().await {
+            Ok(readers) => {
+                let readers = readers
+                    .iter()
+                    .filter(|(reader, filter)| bound::reader_seat(reader, filter).is_some())
+                    .count();
+                checks.push(Check::ok(
+                    "note-readers",
+                    format!("{readers} seat note readers, {seats} seats"),
+                ));
+            }
+            Err(error) => checks.push(Check::warn(
+                "note-readers",
+                format!("{seats} seats, reader count unavailable: {error}"),
+                "check access to the note stream",
+            )),
+        }
         checks.extend(self.programs.formatter().await);
         match follow::health(&self.bus.direct()).await {
             Ok(check) => checks.extend(check),
@@ -75,6 +93,7 @@ impl Unit for Inbox {
         }
         checks.extend(self.accounts.checks());
         checks.extend(self.flow.warning());
+        checks.extend(self.bus.link.as_ref().and_then(outage::Link::room_check));
         checks.extend(self.rebuilt.as_ref().map(|what| {
             let fix = "nothing for the record itself: it can be read again";
             Check::warn("drains", what, fix)
@@ -388,15 +407,38 @@ pub(super) async fn start(
         if started.await.is_err() {
             return false;
         }
+        let sweep_bus = bridge.bus.clone();
+        let sweep_data = bridge.opts.data_dir.clone();
+        let sweep_file = bridge.opts.file.clone();
+        let (stop_sweep, sweep_stopped) = tokio::sync::watch::channel(());
+        // Dropping the sender stops the sweep between readers, even if this task is
+        // aborted. The sweep still holds the seat lock through an active update.
+        let sweep = tokio::spawn(async move {
+            bound::sweep_readers(
+                &sweep_bus,
+                &sweep_data,
+                sweep_file.as_deref(),
+                sweep_stopped,
+            )
+            .await;
+        });
         let served = tokio::select! {
             served = bridge.serve_inbox(rules, rx, stopped) => served,
             replayed = requests::serve_replays(replay_bus) => replayed.map(|()| None),
         };
-        // The next bridge answers the replays from here on.
-        let result = match served {
-            Ok(Some(leaving)) => leaving.run().await,
-            served => served.map(|_| ()),
+        drop(stop_sweep);
+        // Keep the leaving loop within the lease deadline while the sweep
+        // finishes its last update under the seat lock.
+        let finish_seats = async {
+            match served {
+                Ok(Some(leaving)) => leaving.run().await,
+                served => served.map(|_| ()),
+            }
         };
+        let (result, swept) = tokio::join!(finish_seats, sweep);
+        if let Err(error) = swept {
+            tracing::warn!(%error, "note reader sweep stopped");
+        }
         if let Err(e) = result {
             tracing::error!("seat loop stopped: {e:#}");
             serving.failed(e);
@@ -869,6 +911,7 @@ impl Bridge {
         doc.revision = Some(live.revision);
         doc.writing = None;
         drop(doc);
+        bound::retire_reader(&bus, name, &format!("control-{name}"), true).await;
         self.retire(seat.doc, seat._lock).await
     }
 
@@ -1292,6 +1335,68 @@ mod tests {
 
     /// The service's own stop waits for the request that it is at, so the loop lets go
     /// of every request before it says that it has stopped.
+    #[tokio::test(start_paused = true)]
+    async fn startup_retires_the_reader_left_after_a_worker_drained() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let hub = p.connect(&p.identity("bridge"));
+        let host = hub.host().unwrap();
+        let opts: Options = serde_json::from_value(json!({
+            "host":host,"roles":"roles","data_dir":data.path()
+        }))
+        .unwrap();
+        let name = "worker.impl.demo.12";
+        let seat = seat::parts(name).unwrap();
+        let key = seat::document(name);
+        let durable = bound::durable(name);
+        let mut record = json!({"seat":seat,"repo":"demo","issue":12,
+            "bindings":[{"number":1,"host":host,"account":"login","model":"model-a"}]});
+        let revision = hub.doc_create(&key, record.clone()).await.unwrap();
+        let old = hub
+            .expiring_note_inbox(&durable, &seat, opts.tuning.note_reader_idle())
+            .await
+            .unwrap();
+        // The previous process stopped after recording the drain and before
+        // submitting the retirement update.
+        record["cleared_by"] = json!({"revision":revision.0,"drained":true});
+        hub.doc_update(&key, record, revision).await.unwrap();
+        drop(old);
+        assert!(
+            hub.note_readers()
+                .await
+                .unwrap()
+                .iter()
+                .any(|(name, _)| name == &durable)
+        );
+
+        // Hold ordinary seat discovery so the call for this seat is the sweep.
+        let rules = p.hub.gate(&format!("get:{RULES}"));
+        let lookup = p.hub.gate(&format!("get:{key}"));
+        let bridge = start(hub.clone(), opts, Boot::new(hub.clock().now(), None))
+            .await
+            .unwrap();
+        lookup.reached().await;
+        assert!(
+            lock::alone(data.path(), &seat::lock(&seat).unwrap())
+                .unwrap()
+                .is_none()
+        );
+        lookup.open();
+        rules.open();
+        bridge
+            .leave(&mut Locks::default(), futures::stream::pending())
+            .await
+            .unwrap();
+        p.clock.advance(chrono::Duration::minutes(1));
+        assert!(
+            !hub.note_readers()
+                .await
+                .unwrap()
+                .iter()
+                .any(|(name, _)| name == &durable)
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_stop_during_the_start_lets_go_of_a_bind_that_waits() {
         use kit::testing::player::{PLAYED_HOST, Player};
@@ -1883,6 +1988,7 @@ mod tests {
             played_tree: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
+        let clock = p.clock.clone();
         let hub = p.connect(&p.identity("bridge"));
         let tester = p.connect(&p.identity("tester"));
         let coordinator = p.connect("coordinator");
@@ -2011,6 +2117,53 @@ mod tests {
         assert!(worker.serves(PLAYED_HOST) && worker.asks_here(PLAYED_HOST, now).is_none());
         let later = now + kit::hub::nats::ACK_WAIT;
         assert!(worker.asks_here(PLAYED_HOST, later).is_some());
+        let handover = cfg("handover");
+        let returning = cfg("returning");
+        bridge
+            .take_seats(vec![handover.clone(), returning.clone()])
+            .await
+            .unwrap();
+        coordinator
+            .send_note(
+                "handover",
+                Draft::new("note.assign", json!({"text":"work"})).id("handover-note"),
+            )
+            .await
+            .unwrap();
+        let (_send, mut requests) = mpsc::channel(1);
+        bridge.step_down(&mut requests).await;
+        let sibling = Bus {
+            bound: Default::default(),
+            ..bridge.bus.clone()
+        };
+        let _returning = SeatRt::take_seat(&bridge.opts, &sibling, returning)
+            .await
+            .unwrap()
+            .unwrap();
+        clock.advance(chrono::Duration::seconds(11));
+        let readers = hub.note_readers().await.unwrap();
+        assert!(
+            readers
+                .iter()
+                .any(|(reader, _)| reader == "control-returning")
+        );
+        assert!(
+            readers
+                .iter()
+                .any(|(reader, _)| reader == "control-handover")
+        );
+        assert!(
+            !readers
+                .iter()
+                .any(|(reader, filters)| reader.starts_with("seat-")
+                    && filters == &["note.worker.impl.demo.12"])
+        );
+        let mut successor = SeatRt::take_seat(&bridge.opts, &sibling, handover)
+            .await
+            .unwrap()
+            .unwrap();
+        let note = successor.inbox.next().await.unwrap().unwrap();
+        assert_eq!(note.message.as_ref().unwrap().env.id, "handover-note");
     }
 
     #[tokio::test(start_paused = true)]

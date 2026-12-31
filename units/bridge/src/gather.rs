@@ -1195,6 +1195,7 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             activity: Activity::default(),
+            said: None,
             doc: Arc::new(tokio::sync::Mutex::new(Record {
                 name: seat::document("architect"),
                 revision: None,
@@ -1327,6 +1328,7 @@ mod tests {
                     .unwrap()
                     .unwrap(),
                 activity: Activity::default(),
+                said: None,
                 doc: Arc::new(tokio::sync::Mutex::new(Record {
                     name,
                     revision: Some(revision),
@@ -1413,6 +1415,95 @@ mod tests {
             assert_eq!(done, kept.then_some(kit::State::Done));
             assert!(kept);
         }
+    }
+
+    /// hgl-ai#7576: a control seat's turn that never ran, with the hub gone at any write of it.
+    /// Its notes are open with their overrides, and one that ran again does so still.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_that_never_ran_is_given_back_whole() {
+        let id = "20261225T020000Z-first-architect-1";
+        let name = seat::document("architect");
+        let (key, ask) = (
+            dispatch::note_key("one"),
+            json!({"id":"ask-a","kind":"question"}),
+        );
+        let deliver = json!([{"way":"deliver","request":"r1","at":"20261225T010000Z"}]);
+        let row = json!({"notes":["one"],"turn":"20261225T010000Z-first-architect-0"});
+        for again in [None, Some(row)] {
+            for (cut, writes) in [(&name, 0), (&key, 0), (&name, 1), (&name, 9)] {
+                if again.is_some() && cut == &key {
+                    continue;
+                }
+                let turn = json!({"id":id,"started_at":"20261225T020000Z","notes":["one"],
+                    "end_id":"end","start":{"role":"architect","notes":[{"id":"one",
+                    "kind":"distil"}]}});
+                let mut rig = Rig::new(json!({"asks":[],"turn":turn})).await;
+                let by = again
+                    .as_ref()
+                    .map_or(id, |row| row["turn"].as_str().unwrap());
+                let done = changed_row(&deliver);
+                let note = json!({"seat":rig.seat.cfg.seat(),"note":"one","seq":1,
+                    "overrides":done,"end":{"kind":"turn","turn":by,"at":"20261225T020000Z"}});
+                rig.bus.hub.doc_create(&key, note.clone()).await.unwrap();
+                let mut undo = give_back::Undo {
+                    asks: vec![ask.clone()],
+                    again: again.clone(),
+                    ..Default::default()
+                };
+                if again.is_none() {
+                    undo.note("one", &json!({"overrides":deliver}));
+                }
+                rig.seat.running = Some(RunningTurn {
+                    id: id.into(),
+                    job: id.into(),
+                    delivery: Some(Delivery::detached(lines("one", "2026-12-25T01:00:00Z"))),
+                    more: Vec::new(),
+                    topic: None,
+                    claims: None,
+                    login: Value::Null,
+                    moved: false,
+                    decision: mpsc::channel(1).0,
+                    warning: Default::default(),
+                    ending: false,
+                });
+                rig.hub.cut(cut, writes);
+                let done = rig
+                    .seat
+                    .finish(&rig.bus, Ok(TurnOut::unstarted(undo)))
+                    .await;
+                assert_eq!(done.is_ok(), writes == 9, "{cut} {writes}");
+                // The seat waits again before a note of it is open.
+                let doc = rig.bus.hub.doc_get(&name).await.unwrap().unwrap().value;
+                let waits = doc["asks"] == json!([ask]);
+                assert_eq!(waits, (cut, writes) != (&name, 0), "{cut} {writes}");
+                while rig.seat.done.is_some() {
+                    let _ = rig.seat.end(&rig.bus).await;
+                }
+                assert_eq!(rig.seat.pending.len(), 1, "{cut} {writes}");
+                let doc = rig.bus.hub.doc_get(&name).await.unwrap().unwrap().value;
+                assert_eq!(doc["asks"], json!([ask]));
+                assert!(doc.get("turn").is_none() && doc.get("turns").is_none());
+                assert_eq!(
+                    doc.get("again"),
+                    again.clone().map(|row| json!([row])).as_ref()
+                );
+                let left = rig.bus.hub.doc_get(&key).await.unwrap().unwrap().value;
+                if again.is_some() {
+                    assert_eq!(left, note);
+                } else {
+                    assert_eq!(left["overrides"], deliver);
+                    assert!(left.get("end").is_none());
+                }
+                let mut stored = rig.hub.stored().into_iter();
+                assert!(stored.all(|s| !s.subject.starts_with("evt.")));
+            }
+        }
+    }
+
+    fn changed_row(rows: &Value) -> Value {
+        let mut rows = rows.clone();
+        rows[0]["outcome"] = json!("done");
+        rows
     }
 
     /// A note had no room, and has it since the ways are shorter. The ticks come faster than

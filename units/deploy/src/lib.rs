@@ -9,8 +9,10 @@ pub mod agent;
 mod end;
 mod files;
 pub mod health;
+mod held;
 mod image;
 pub mod limits;
+pub mod line;
 pub mod local;
 pub mod mac;
 mod marker;
@@ -30,6 +32,7 @@ pub mod upgrade;
 mod ways;
 pub mod windows;
 use anyhow::{Context, Result, bail, ensure};
+pub use held::{Hold, Would};
 use hgl_ai_kit::testing::player::Contracts;
 use hgl_ai_kit::{Answer, Draft, Hub, HubError, Message, Reply, Revision, clock::utc_stamp};
 use image::build_id;
@@ -279,6 +282,10 @@ pub struct Record {
     /// deploy's own roll is still to be removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancelling: Option<String>,
+    /// Path-free helper failure for the current order while its install
+    /// reservation can still outlive the command. Only inspection decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_failure: Option<String>,
     #[serde(default)]
     pub switch_seq: u64,
     /// When the helper last said that work goes on in a roll-back, Unix microseconds. The

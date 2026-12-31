@@ -19,6 +19,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "../tests/support/results.rs"]
+mod results;
+use results::example;
+
 #[path = "roll/admission.rs"]
 mod admission;
 #[path = "roll/alive.rs"]
@@ -82,9 +86,15 @@ mod versions;
 #[path = "roll/ways.rs"]
 mod ways;
 
+// `main` before OLD landed.
+const FIRST_MAIN: &str = "9999999999999999999999999999999999999999";
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
 const BASE: &str = "20261218-160000-000000";
+// The landing of OLD, which asked for that build, an earlier one, and that of NEXT.
+const LANDED_OLD: &str = "01JFH000000000000000000110";
+const FIRST: &str = "01JFH000000000000000000100";
+const LANDED_NEXT: &str = "01JFH000000000000000000130";
 // The event that asked for each artifact, by the builder's example.
 const LANDED: &str = "01JFH000000000000000000120";
 const BUILD: &str = "20261218-161000-2b3c4d";
@@ -103,11 +113,6 @@ const IDS: [&str; 6] = [
     "lander",
     "scheduler",
 ];
-
-fn example(file: &str) -> Value {
-    serde_json::from_str(&std::fs::read_to_string(format!("../../contracts/{file}.json")).unwrap())
-        .unwrap()
-}
 
 struct Fleet {
     memory: Option<(MemoryHub, hgl_ai_kit::clock::ScriptedClock)>,
@@ -144,6 +149,7 @@ impl Fleet {
             signer: None,
             installer: None,
             agent: None,
+            held: false,
             file: Some(file),
         };
         Self {
@@ -169,6 +175,7 @@ impl Fleet {
             hub: String::new(),
             credential: PathBuf::new(),
             agent: None,
+            held: false,
             signer: None,
             installer: None,
             file: self.opts.file.clone(),
@@ -241,9 +248,6 @@ impl Fleet {
             .doc_create(RULES, json!({}))
             .await
             .unwrap();
-        let mut landed = example("lander/evt.lander.landed.v1.examples/ok/by-rules");
-        landed["body"]["merge"]["resulting_main"] = json!(MAIN);
-        landed["body"]["merge"]["merge_commit"] = json!(MAIN);
         let mut units = vec![(input_unit, BUILD, RUN)];
         if include_deploy {
             units.push(("deploy", DEPLOY_BUILD, "20261218-172234-bbbbbb"));
@@ -251,17 +255,14 @@ impl Fleet {
         if packed.is_some() {
             units.push(("release", PACKAGE, "20261218-172235-123456"));
         }
-        landed["body"]["units"] = json!([]);
+        let mut rows = vec![];
         for (name, _, _) in &units {
             let gate = if *name == input_unit {
                 platforms
             } else {
                 &["linux-x86_64"]
             };
-            landed["body"]["units"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"unit":name,"platforms":gate}));
+            rows.push(json!({"unit":name,"platforms":gate}));
             let mut r = Record {
                 build: BASE.into(),
                 ..Default::default()
@@ -284,25 +285,22 @@ impl Fleet {
             .doc_create(HOST, json!(host))
             .await
             .unwrap();
-        self.check("evt.lander.landed.v1", &landed["body"]);
-        self.hub("lander")
-            .publish(
-                Draft::new("evt.lander.landed", landed["body"].clone())
-                    .id(LANDED)
-                    .about(serde_json::from_value(landed["env"]["about"].clone()).unwrap()),
-            )
-            .await
-            .unwrap();
+        for (previous, version, id) in [(FIRST_MAIN, OLD, LANDED_OLD), (OLD, MAIN, LANDED)] {
+            let (landed, about) = results::landed(previous, version, json!(rows));
+            self.check("evt.lander.landed.v1", &landed);
+            self.hub("lander")
+                .publish(
+                    Draft::new("evt.lander.landed", landed)
+                        .id(id)
+                        .about(serde_json::from_value(about).unwrap()),
+                )
+                .await
+                .unwrap();
+        }
+        // An older set does not know that landing. The record does.
+        self.record(input_unit, OLD, BASE, LANDED_OLD).await;
         for (unit, build, run) in units {
-            let mut b =
-                example("builder/evt.builder.built.v1.examples/ok/gate-pass-retried")["body"]
-                    .clone();
-            b["unit"] = json!(unit);
-            b["purpose"] = json!("artifact");
-            b["head"] = json!(MAIN);
-            b["version"] = json!(MAIN);
-            b["base_sha"] = json!(MAIN);
-            b["id"] = json!(build);
+            let mut b = results::built(unit, MAIN, build, LANDED);
             if unit == "release" {
                 b["packed"] = packed.clone().unwrap();
                 let mut list =
@@ -311,32 +309,19 @@ impl Fleet {
                 let path = self.dir.path().join(MAIN).join("release/release.toml");
                 std::fs::write(path, toml::to_string(&list).unwrap()).unwrap();
             }
-            b["asked"] = example(
-                "builder/doc.builder.build.v2.examples/ok/queued-artifact-from-landed",
-            )["asked"]
-                .clone();
-            for key in ["id", "unit", "head"] {
-                b["asked"]["event"]["body"][key] = b[key].clone();
-            }
             self.result(b).await;
-            let mut v =
-                example("tester/evt.tester.verdict.v1.examples/ok/gate-pass")["body"].clone();
-            v["unit"] = json!(unit);
-            v["purpose"] = json!("artifact");
-            v["head"] = json!(MAIN);
-            v["base_sha"] = json!(MAIN);
-            v["id"] = json!(run);
-            v["build"] = json!(build);
-            v.as_object_mut().unwrap().remove("word");
-            v["asked"] =
-                example("tester/doc.tester.run.v1.examples/ok/release-replaced")["asked"].clone();
-            for key in ["unit", "purpose", "build"] {
-                v["asked"]["event"][key] = v[key].clone();
-            }
-            self.result(v).await;
+            self.result(results::tested(unit, MAIN, build, run)).await;
         }
     }
 
+    /// The record of a build alone, whose events the service has long read.
+    async fn record(&self, unit: &str, version: &str, build: &str, landing: &str) {
+        let mut doc = results::built(unit, version, build, landing);
+        results::take(self.hub("lander"), &mut doc).await;
+        self.check("doc.builder.build.v2", &doc);
+        let key = format!("doc.builder.build.{build}");
+        self.hub("builder").doc_create(&key, doc).await.unwrap();
+    }
     async fn work(&self, unit: &str, kind: &str, id: &str) -> Value {
         self.hub(unit)
             .doc_get(&format!("doc.{unit}.{kind}.{id}"))
@@ -358,28 +343,25 @@ impl Fleet {
         doc["files"] = files;
     }
     async fn result(&self, mut doc: Value) {
-        let (unit, event, kind, schema) = if doc["kind"] == "release" {
-            ("tester", "verdict", "run", "doc.tester.run.v1")
-        } else {
-            ("builder", "built", "build", "doc.builder.build.v2")
-        };
         // The program goes by the files of the record. The played installer needs none.
-        if self.memory.is_none() && doc["purpose"] == "artifact" && unit == "builder" {
+        let built = doc["purpose"] == "artifact" && doc["kind"] != "release";
+        if self.memory.is_none() && built {
             self.add_files(&mut doc);
         }
-        self.check(schema, &doc);
-        let id = doc["id"].as_str().unwrap();
-        self.hub(unit)
-            .doc_create(&format!("doc.{unit}.{kind}.{id}"), doc.clone())
-            .await
-            .unwrap();
-        for key in ["asked", "files"] {
-            doc.as_object_mut().unwrap().remove(key);
+        if built {
+            if doc["head"] == landings::NEXT {
+                doc["asked"]["event"]["id"] = json!(LANDED_NEXT);
+                for key in ["id", "unit", "head"] {
+                    doc["asked"]["event"]["body"][key] = doc[key].clone();
+                }
+            }
+            results::take(self.hub("lander"), &mut doc).await;
         }
-        if unit == "tester" {
-            doc["word"] = doc["status"].clone();
-        }
-        self.publish(unit, event, doc).await;
+        let sent = results::sent(&doc);
+        self.check(sent.schema, &doc);
+        let hub = self.hub(sent.unit);
+        hub.doc_create(&sent.name, doc).await.unwrap();
+        self.publish(sent.unit, sent.event, sent.body).await;
     }
 
     async fn tick(&self) -> Plan {
@@ -612,6 +594,7 @@ struct Fake {
     killed: bool,
     // The install gives up halfway.
     halfway: bool,
+    install_timeout: bool,
     // How often the service cannot be put back.
     unsettled: Mutex<usize>,
     // The helper saw only the process of the version put back.
@@ -655,6 +638,7 @@ impl Fake {
             unsynced: Mutex::new(vec![]),
             killed: false,
             halfway: false,
+            install_timeout: false,
             unsettled: Mutex::new(0),
             alone: false,
             pending: Mutex::new(0),
@@ -716,6 +700,11 @@ impl Helper for Fake {
     }
     async fn install(&self) -> Result<()> {
         self.log("install");
+        if self.install_timeout {
+            return Err(
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "at /stage/program").into(),
+            );
+        }
         if let Some(n) = &self.stop {
             n.notify_one();
             std::future::pending::<()>().await;
@@ -1319,6 +1308,7 @@ async fn replaced_release_run_prevents_an_order() {
 
 async fn land_during_roll(f: &Fleet, unit: &str) {
     let mut landed = example("lander/evt.lander.landed.v1.examples/ok/by-rules");
+    landed["body"]["merge"]["previous_main"] = json!(MAIN);
     landed["body"]["units"][0] = json!({"unit":unit,"platforms":["linux-x86_64"]});
     let seq = f
         .hub("lander")
@@ -1610,6 +1600,49 @@ async fn a_restart_within_the_install_takes_it_back_and_the_version_did_not_fail
             "check", "install", "rollback", "health", "check", "install", "health"
         ]
     );
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn install_timeout_survives_a_busy_reservation_only_until_the_journal_decides() {
+    for (busy, committed) in [(false, false), (true, false), (true, true)] {
+        timed_out_install(busy, committed).await;
+    }
+}
+
+async fn timed_out_install(busy: bool, committed: bool) {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let p = f.tick().await;
+    let mut local = Fake::new(false);
+    local.install_timeout = true;
+    *local.busy_looks.lock().unwrap() = usize::from(busy);
+    f.apply(&p, &local).await.unwrap();
+    if busy {
+        let pending = f.report().await["units"]["builder"].clone();
+        assert_eq!(pending["state"], "installing");
+        assert_eq!(pending["install_failure"], "install timed out");
+        if committed {
+            let (candidate, prior) = pair();
+            *local.image.lock().unwrap() = Inspection::Complete {
+                installed: candidate,
+                previous: Some(prior),
+            };
+        }
+        f.apply(&p, &local).await.unwrap();
+    }
+    let record = f.report().await["units"]["builder"].clone();
+    assert!(record["install_failure"].is_null());
+    if committed {
+        assert_eq!(record["installed"], MAIN);
+        assert!(record["reason"].is_null());
+    } else {
+        assert_eq!(record["installed"], OLD);
+        assert_eq!(
+            record["reason"],
+            "install did not commit: install timed out"
+        );
+    }
     running.stop().await.unwrap();
 }
 
@@ -3239,18 +3272,30 @@ async fn old_build_at_the_same_version_has_no_partial_roll_priority() {
 
 #[tokio::test(start_paused = true)]
 async fn a_legacy_report_cannot_supply_an_unknown_rollback_build() {
-    let (f, running) = memory().await;
-    f.seed().await;
-    let h = f.hub("deploy");
-    let mut d = h.doc_get(HOST).await.unwrap().unwrap();
-    for record in d.value["units"].as_object_mut().unwrap().values_mut() {
-        record.as_object_mut().unwrap().remove("build");
+    for landing_known in [true, false] {
+        let (f, running) = memory().await;
+        f.seed().await;
+        let h = f.hub("deploy");
+        if !landing_known {
+            f.tick().await;
+            let mut set = h.doc_get(SET).await.unwrap().unwrap();
+            set.value["flight"] = Value::Null;
+            for map in ["/landed/builder", "/places/landings/builder"] {
+                let map = set.value.pointer_mut(map).unwrap();
+                assert!(map.as_object_mut().unwrap().remove(OLD).is_some());
+            }
+            h.doc_update(SET, set.value, set.revision).await.unwrap();
+        }
+        let mut d = h.doc_get(HOST).await.unwrap().unwrap();
+        for record in d.value["units"].as_object_mut().unwrap().values_mut() {
+            record.as_object_mut().unwrap().remove("build");
+        }
+        h.doc_update(HOST, d.value, d.revision).await.unwrap();
+        let p = f.tick().await;
+        assert!(p.flight.is_none());
+        assert!(p.blocked.unwrap().contains("prior build"));
+        running.stop().await.unwrap();
     }
-    h.doc_update(HOST, d.value, d.revision).await.unwrap();
-    let p = f.tick().await;
-    assert!(p.flight.is_none());
-    assert!(p.blocked.unwrap().contains("prior build"));
-    running.stop().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -4436,6 +4481,7 @@ async fn rules_wake_a_bridgeless_agent_without_a_release_set() {
     let dir = tempfile::tempdir().unwrap();
     // An invalid path stops at the helper boundary without starting a process.
     let opts = Options {
+        held: false,
         repo: "hgl-ai".into(),
         host: "demo".into(),
         manifests: PathBuf::new(),
