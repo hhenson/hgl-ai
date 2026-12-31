@@ -1342,7 +1342,12 @@ the task's newest Ready and the task is not over:
 
 Both have the rule `ready-refused` and go by the task, since there is often no
 pull request yet. What to say is saved in the task's row before anything goes
-out. Until it is out, a newer Ready or the task's end takes it back. A pending
+out. Until it is out, a newer Ready or the task's end takes it back. So does,
+for the cause `moved`, Ready work of the branch's present head: a Ready build whose
+ask is open at the bridge, or a release run that passed at any time and still counts
+(#7316). A fence on any run of its build voids such a pass. The present head is the
+last one whose push a writing turn proves. A build or run whose newest attempt was
+stopped, or that the coordinator has given up, does not count. A pending
 controller escalation whose decision is already out (as before #3677) is also
 dropped with no note if a later turn of the implementor has started or the
 rules no longer name that single controller seat; a worker send-back is not
