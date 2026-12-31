@@ -71,7 +71,13 @@ without it goes by `host` and `seats`, and holds the controller only by name
 or for a restart.
 
 A value is JSON. Use null to remove it. A request file holds the body of
-`req.rules.set.v1`. A stale conditional write exits 3.
+`req.rules.set.v1` or `req.rules.set.v2`. A stale conditional write exits 3.
+
+Use `roles.author_cargo.HOST.REPO` with true or false and
+`builder.test_slots.HOST.REPO` with a slot count. Each edit affects one
+repository on one host. When the pair including the dot exceeds 100
+characters, the command sends v2 and the service publishes
+`evt.rules.changed.v2`. Shorter keys use v1.
 
 An edit or revert whose result equals the current document returns
 `unchanged` at the current revision, with no event or history entry. A revert
@@ -149,6 +155,18 @@ loses every race, is tried again under its id after 1 s, then at growing
 pauses of up to a minute, also past its `until`: the write may have landed.
 A refusal is final. `doc.rules.archive.rN` retains the document and event
 beyond the bucket history. Login reports are ordered by event position.
+
+The journal reserves the next event position. The hub checks the position
+when storing the event, even if a retry outlives the duplicate window.
+If another event took that position, the writer checks it before reserving
+another. Older journals without a reservation, expired duplicate windows
+and future-dated archives require an event lookup before retrying.
+If competing writes exhaust the attempts during startup, the writer resumes
+the journal with the same backoff as a request.
+
+While no service reads task waivers, PR events leave no waiver history.
+Before enabling the first proof, define when to remove push receipts,
+heads and bindings.
 
 On rollback keep a refusal-aware rules reader. New refusals use
 `refusal_fingerprint` even in a pending journal outcome. The reader at
@@ -238,7 +256,7 @@ with `hgl-ai rules show --json` under the reader's identity. Require
 success, the same `revision`, an identical `document` and present
 `review` rows. The command validates the rows and checks the entire
 snapshot against the immutable archive. It requires the writer's check,
-attribution and a decision line matching the retained `evt.rules.changed.v1`
+attribution and a decision line matching the retained `evt.rules.changed`
 body and revision. The archive keeps the actual verb and request ID
 separately. An automatic recovery has a null request ID. This works
 after the live notification expires.

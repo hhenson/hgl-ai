@@ -555,6 +555,45 @@ async fn test_slots_edit_one_repository_on_one_host() {
 }
 
 #[tokio::test]
+async fn rules_set_and_clear_full_host_repository_pairs() {
+    let (bus, ctx) = fixture();
+    bus.only("req.rules.set", &["operator"]);
+    let service = start(Arc::new(bus.connect("rules"))).await.unwrap();
+    let operator = bus.connect("operator");
+    let host = "h".repeat(32);
+    for length in [68, 100] {
+        let repo = format!("demo.{}", "r".repeat(length - 5));
+        for (section, field, value) in [
+            ("roles", "author_cargo", json!(false)),
+            ("builder", "test_slots", json!(2)),
+        ] {
+            let key = format!("{section}.{field}.{host}.{repo}");
+            refuse(&ctx, &set("short-contract", &key, value.clone())).await;
+            for input in [value, Value::Null] {
+                let args = [
+                    "rules",
+                    "set",
+                    &key,
+                    &input.to_string(),
+                    "--reason",
+                    "adjust",
+                ]
+                .map(String::from);
+                let done = command::run(&operator, &args, None).await.unwrap();
+                assert_eq!(done.value["state"], "changed");
+                let doc = store::current(ctx.hub.as_ref()).await.unwrap();
+                assert_eq!(doc.value[section][field][&host][&repo], input);
+                let id = format!("rules-rev-{}", doc.revision);
+                let event = ctx.hub.fetch(&id).await.unwrap().unwrap();
+                assert_eq!(event.env.v, 2);
+                assert_eq!(event.body["keys"], json!([key]));
+            }
+        }
+    }
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn author_cargo_edits_one_repository_and_keeps_the_other_entries() {
     let (_, ctx) = fixture();
     let row = "roles.author_cargo.host-1";
@@ -2529,4 +2568,30 @@ fn every_mix_example_is_accepted_but_the_one_without_models() {
     assert_eq!(refused(&old), "missing model or mismatched family");
     old.as_object_mut().unwrap().remove("seat").unwrap();
     assert_eq!(refused(&old), "unknown mix model");
+}
+
+#[tokio::test]
+async fn stuck_account_report_names_the_failed_read() {
+    let (_, mut ctx) = fixture();
+    let cut = fault::FailOnce::new(ctx.hub);
+    ctx.hub = cut.clone();
+    cut.arm("get:doc.rules.login.", 0, false);
+    let report = login("a", 1, true);
+    let Handled::Stuck(why) = Rules.handle(&ctx, &report).await else {
+        panic!("failed read must hold the report");
+    };
+    assert!(cut.fired());
+    assert!(why.contains("failed at get:doc.rules.login."), "{why}");
+    assert_eq!(Rules.handle(&ctx, &report).await, Handled::Done);
+}
+
+#[test]
+fn stuck_detail_keeps_context_and_masks_the_cause() {
+    let err = anyhow::anyhow!("read failed\ntoken=fixture end").context("loading journal");
+    assert_eq!(
+        stuck(&err),
+        Handled::Stuck(
+            r"rules change incomplete: loading journal: read failed\n[redacted] end".into()
+        )
+    );
 }

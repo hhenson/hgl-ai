@@ -1,6 +1,6 @@
 //! Commands read the public document and its archive. All edits go through
 //! req.rules.set with the caller's hub identity.
-use crate::{flow, hold, store, view, waiver, ways};
+use crate::{flow, hold, schema, store, view, waiver, ways};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, builder::NonEmptyStringValueParser};
 use hgl_ai_kit::{
@@ -149,10 +149,16 @@ impl Meta {
 
 pub(crate) async fn ask(h: &dyn Hub, body: Value) -> Result<Value> {
     let deadline = h.clock().now() + chrono::Duration::minutes(5);
-    match h
-        .request(Draft::new("req.rules.set", body), deadline)
-        .await?
+    // Keep ordinary edits usable through relays that allow only v1.
+    let version = if !schema::accepts("req.rules.set.v1", &body)
+        && schema::accepts("req.rules.set.v2", &body)
     {
+        2
+    } else {
+        1
+    };
+    let request = Draft::new("req.rules.set", body).v(version);
+    match h.request(request, deadline).await? {
         Answer::NoAnswer { id } => bail!("no answer for {id}, outcome unknown"),
         Answer::Reply(m) => {
             let (_, reply) = Reply::of(&m.body).context("invalid rules reply")?;

@@ -2774,7 +2774,58 @@ impl PartialOrd for Frontier {
     }
 }
 
+/// Only immutable snapshots enter the cache. The root selects a branch revision
+/// and that branch selects each leaf revision, just as on a cold read.
+#[derive(Serialize)]
+enum Snapshot {
+    Branch(TargetBranch),
+    Rows(Vec<DoneRow>),
+}
+
+#[derive(Default)]
+pub(crate) struct DoneCache {
+    limit: usize,
+    bytes: usize,
+    bucket: Option<hgl_ai_kit::Time>,
+    entries: BTreeMap<String, (u64, usize, Snapshot)>,
+}
+
+impl DoneCache {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            ..Self::default()
+        }
+    }
+
+    fn get(&self, name: &str, rev: u64) -> Option<&Snapshot> {
+        let (held, _, value) = self.entries.get(name)?;
+        (*held == rev).then_some(value)
+    }
+
+    fn insert(&mut self, name: String, rev: u64, value: Snapshot) -> Result<()> {
+        if self.limit == 0 {
+            return Ok(());
+        }
+        if let Some((_, size, _)) = self.entries.remove(&name) {
+            self.bytes -= size;
+        }
+        let size = name.len() + serde_json::to_vec(&value)?.len();
+        if size > self.limit {
+            return Ok(());
+        }
+        while size > self.limit - self.bytes {
+            let (_, (_, removed, _)) = self.entries.pop_first().expect("nonempty cache");
+            self.bytes -= removed;
+        }
+        self.entries.insert(name, (rev, size, value));
+        self.bytes += size;
+        Ok(())
+    }
+}
+
 async fn collect_done_rows(
+    cache: &mut DoneCache,
     hub: &dyn Hub,
     key: &RecordKey,
     root: &TargetRoot,
@@ -2794,6 +2845,13 @@ async fn collect_done_rows(
     // Lower bound: a `DoneRow` serializes to >120 bytes; once enough newest rows exceed
     // `MAX_PUBLIC_BYTES`, older branches/leaves whose `newest_done_at` falls behind cannot enter.
     let enough_rows = MAX_PUBLIC_BYTES / 120;
+    if !heap.is_empty() && cache.limit != 0 {
+        let bucket = hub.stream_state(&key.root_doc_name()?).await?.created;
+        if cache.bucket != Some(bucket) {
+            *cache = DoneCache::new(cache.limit);
+            cache.bucket = Some(bucket);
+        }
+    }
     let mut rows = Vec::new();
     let mut cutoff: Option<String> = None;
 
@@ -2805,11 +2863,13 @@ async fn collect_done_rows(
         }
         match item {
             Frontier::Branch { branch_id, rev, .. } => {
+                let name = key.branch_doc_name(&branch_id)?;
                 let branch_ref: Cow<'_, TargetBranch> =
                     if branch_id == own_branch.branch_id && own_branch.rev == rev {
                         Cow::Borrowed(&own_branch.branch)
+                    } else if let Some(Snapshot::Branch(branch)) = cache.get(&name, rev) {
+                        Cow::Borrowed(branch)
                     } else {
-                        let name = key.branch_doc_name(&branch_id)?;
                         let (bdoc, branch) = load::<TargetBranch>(hub, &name).await?;
                         let live_rev = bdoc.as_ref().map_or(0, |d| d.revision.0);
                         if live_rev > rev {
@@ -2825,6 +2885,7 @@ async fn collect_done_rows(
                         if live_rev < rev {
                             return Ok(Ok(CollectRows::Retry));
                         }
+                        cache.insert(name, rev, Snapshot::Branch(branch.clone()))?;
                         Cow::Owned(branch)
                     };
                 for (leaf_sub, lsum) in &branch_ref.leaves {
@@ -2845,10 +2906,12 @@ async fn collect_done_rows(
                 ..
             } => {
                 let leaf_id = format!("{branch_id}{leaf_sub}");
+                let name = key.leaf_doc_name(&leaf_id)?;
                 if leaf_id == own_leaf.leaf_id && own_leaf.rev == rev {
                     own_leaf.leaf.done_rows(&mut rows);
+                } else if let Some(Snapshot::Rows(done)) = cache.get(&name, rev) {
+                    rows.extend_from_slice(done);
                 } else {
-                    let name = key.leaf_doc_name(&leaf_id)?;
                     let held = load_leaf(hub, &name).await?;
                     let live_rev = held.rev();
                     let leaf = held.leaf;
@@ -2866,7 +2929,10 @@ async fn collect_done_rows(
                     if live_rev < rev {
                         return Ok(Ok(CollectRows::Retry));
                     }
-                    leaf.done_rows(&mut rows);
+                    let mut done = Vec::new();
+                    leaf.done_rows(&mut done);
+                    rows.extend_from_slice(&done);
+                    cache.insert(name, rev, Snapshot::Rows(done))?;
                 }
                 if rows.len() >= enough_rows {
                     rows.sort_by(|a, b| Reverse(&a.done_at).cmp(&Reverse(&b.done_at)));
@@ -2879,6 +2945,7 @@ async fn collect_done_rows(
 }
 
 async fn sync_root(
+    cache: &mut DoneCache,
     hub: &dyn Hub,
     key: &RecordKey,
     own_branch: &BranchSync,
@@ -2915,7 +2982,7 @@ async fn sync_root(
             }
             continue;
         }
-        let rows = match collect_done_rows(hub, key, &root, own_branch, own_leaf).await? {
+        let rows = match collect_done_rows(cache, hub, key, &root, own_branch, own_leaf).await? {
             Ok(CollectRows::Ready(rows)) => rows,
             Ok(CollectRows::HealBranch { branch_id, summary }) => {
                 healed_branches.insert(branch_id, summary);
@@ -2956,6 +3023,7 @@ async fn sync_root(
 }
 
 async fn sync_target(
+    cache: &mut DoneCache,
     hub: &dyn Hub,
     key: &RecordKey,
     loc: &LeafLoc,
@@ -2971,10 +3039,11 @@ async fn sync_target(
         Ok(bs) => bs,
         Err(why) => return Ok(Err(why)),
     };
-    sync_root(hub, key, &own_branch, &own_leaf).await
+    sync_root(cache, hub, key, &own_branch, &own_leaf).await
 }
 
 async fn apply_task_update(
+    cache: &mut DoneCache,
     hub: &dyn Hub,
     task: &Task,
     mut mutate: impl FnMut(&mut TaskRecord) -> Result<(), String>,
@@ -3003,6 +3072,7 @@ async fn apply_task_update(
     for key in targets {
         let val = contribs.get(&key);
         if let Err(why) = sync_target(
+            cache,
             hub,
             &key,
             &loc,
@@ -3019,6 +3089,7 @@ async fn apply_task_update(
 }
 
 async fn apply_control_update(
+    cache: &mut DoneCache,
     hub: &dyn Hub,
     seat: &str,
     day: &str,
@@ -3046,6 +3117,7 @@ async fn apply_control_update(
     for key in targets {
         let val = contribs.get(&key);
         if let Err(why) = sync_target(
+            cache,
             hub,
             &key,
             &loc,
@@ -3064,12 +3136,20 @@ async fn apply_control_update(
 /// Fold `event` into private state and update every affected `doc.usage.model.*` and
 /// `doc.usage.host.*`. The inner `Err` refuses the event.
 pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
+    count_cached(&mut DoneCache::default(), hub, event).await
+}
+
+pub(crate) async fn count_cached(
+    cache: &mut DoneCache,
+    hub: &dyn Hub,
+    event: &Event,
+) -> Result<Result<(), String>> {
     match event {
         Event::Bound(bound) => {
-            apply_task_update(hub, &bound.task, |rec| rec.apply_bound(bound)).await
+            apply_task_update(cache, hub, &bound.task, |rec| rec.apply_bound(bound)).await
         }
         Event::TaskRun(run) => {
-            apply_task_update(hub, &run.task, |rec| {
+            apply_task_update(cache, hub, &run.task, |rec| {
                 rec.apply_run(run);
                 Ok(())
             })
@@ -3083,7 +3163,7 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
             tokens,
             folded,
         } => {
-            apply_control_update(hub, seat, day, |rec| {
+            apply_control_update(cache, hub, seat, day, |rec| {
                 rec.apply_run(host, turn.as_deref(), *tokens, folded);
             })
             .await
@@ -3116,7 +3196,7 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
                     absorbed.push((head.clone(), arec));
                 }
             }
-            apply_task_update(hub, &turn.task, |rec| {
+            apply_task_update(cache, hub, &turn.task, |rec| {
                 rec.apply_turn(turn);
                 for (effective_head, h) in &absorbed {
                     rec.absorb_head(h, effective_head);
@@ -3126,7 +3206,7 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
             .await
         }
         Event::ControlTurn(turn) => {
-            apply_control_update(hub, &turn.seat, &turn.day, |rec| {
+            apply_control_update(cache, hub, &turn.seat, &turn.day, |rec| {
                 rec.apply_turn(turn);
             })
             .await
@@ -3144,7 +3224,7 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
                     findings: item.findings,
                 };
                 if let Some(task) = &item.task {
-                    let res = apply_task_update(hub, task, |rec| {
+                    let res = apply_task_update(cache, hub, task, |rec| {
                         rec.receipts
                             .entry(item.key.clone())
                             .or_insert_with(|| entry.clone());
@@ -3164,7 +3244,7 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
                     let (resolved_task, effective_head) =
                         resolve_head_target(hub, &receipt.repo, &item.head, &head_rec).await?;
                     if let Some(task) = resolved_task {
-                        let res = apply_task_update(hub, &task, |rec| {
+                        let res = apply_task_update(cache, hub, &task, |rec| {
                             rec.receipts.entry(item.key.clone()).or_insert_with(|| {
                                 let mut resolved = entry.clone();
                                 resolved.head = effective_head.clone();
@@ -3191,7 +3271,7 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
             let (resolved_task, effective_head) =
                 resolve_head_target(hub, repo, head, &head_rec).await?;
             if let Some(task) = resolved_task {
-                return apply_task_update(hub, &task, |rec| {
+                return apply_task_update(cache, hub, &task, |rec| {
                     rec.escaped
                         .entry(folded.id.clone())
                         .or_insert_with(|| EscapedEntry {
@@ -3209,21 +3289,21 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
             class,
             folded,
         } => {
-            apply_task_update(hub, task, |rec| {
+            apply_task_update(cache, hub, task, |rec| {
                 rec.apply_class(*class, folded);
                 Ok(())
             })
             .await
         }
         Event::IssueClosed { task, mark } => {
-            apply_task_update(hub, task, |rec| {
+            apply_task_update(cache, hub, task, |rec| {
                 rec.apply_closed(mark);
                 Ok(())
             })
             .await
         }
         Event::IssueOpened { task, folded } => {
-            apply_task_update(hub, task, |rec| {
+            apply_task_update(cache, hub, task, |rec| {
                 rec.apply_opened(folded);
                 Ok(())
             })
@@ -3265,7 +3345,7 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
                 extra_heads.push(hrec);
             }
             if let Some(task) = resolved_task {
-                return apply_task_update(hub, &task, |rec| {
+                return apply_task_update(cache, hub, &task, |rec| {
                     rec.apply_landed(&landed.mark);
                     rec.absorb_head(&pr_head_rec, &landed.head);
                     for extra in &extra_heads {
@@ -3322,6 +3402,28 @@ pub async fn count_history(hub: &dyn Hub) -> Result<()> {
 mod tests {
     use super::*;
     use hgl_ai_kit::hub::memory::MemoryHub;
+
+    #[test]
+    fn cache_budget_and_revision_limit_reuse() {
+        let rows = || Snapshot::Rows(vec![sample_done_row(1, 1)]);
+        let size = "leaf".len() + serde_json::to_vec(&rows()).unwrap().len();
+        let mut cache = DoneCache::new(size);
+        cache.insert("leaf".into(), 1, rows()).unwrap();
+        assert!(cache.get("leaf", 1).is_some());
+        assert!(cache.get("leaf", 2).is_none());
+        cache.insert("next".into(), 2, rows()).unwrap();
+        assert!(cache.get("leaf", 1).is_none());
+        assert_eq!(cache.bytes, size);
+        cache
+            .insert(
+                "next".into(),
+                3,
+                Snapshot::Rows(vec![sample_done_row(1, 1), sample_done_row(2, 1)]),
+            )
+            .unwrap();
+        assert_eq!(cache.bytes, 0);
+        assert!(cache.entries.is_empty());
+    }
 
     #[test]
     fn shortening_respects_role_and_encoded_model_limits() {
@@ -3758,6 +3860,7 @@ mod tests {
                 },
             };
             sync_target(
+                &mut DoneCache::default(),
                 &hub,
                 &key,
                 &loc,
@@ -3808,10 +3911,18 @@ mod tests {
         };
 
         // Instance B removes the task at source_rev 2 before A writes source_rev 1.
-        sync_target(&hub, &key, &loc, "demo#12", 2, ShardPayload::Task(None))
-            .await
-            .unwrap()
-            .unwrap();
+        sync_target(
+            &mut DoneCache::default(),
+            &hub,
+            &key,
+            &loc,
+            "demo#12",
+            2,
+            ShardPayload::Task(None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(
             hub.doc_get("doc.usage.host.host-a")
                 .await
@@ -3821,6 +3932,7 @@ mod tests {
 
         // Delayed instance A resumes with source_rev 1: fenced by the leaf tombstone.
         sync_target(
+            &mut DoneCache::default(),
             &hub,
             &key,
             &loc,
@@ -3901,6 +4013,7 @@ mod tests {
 
         // Instance A writes both done tasks to the same leaf and branch, then pauses before root.
         sync_target(
+            &mut DoneCache::default(),
             &hub,
             &key,
             &loc,
@@ -3929,6 +4042,7 @@ mod tests {
 
         // Instance B reopens demo#1 and finishes updating leaf, branch, root, and public doc.
         sync_target(
+            &mut DoneCache::default(),
             &hub,
             &key,
             &loc,
@@ -3941,7 +4055,7 @@ mod tests {
         .unwrap();
 
         // Delayed instance A resumes sync_root with its stale cached leaf_a / branch_a.
-        sync_root(&hub, &key, &branch_a, &leaf_a)
+        sync_root(&mut DoneCache::default(), &hub, &key, &branch_a, &leaf_a)
             .await
             .unwrap()
             .unwrap();

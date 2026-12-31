@@ -186,6 +186,9 @@ impl Pulls {
         idle.await.unwrap();
     }
 
+    pub(super) fn retry_cap(&self) -> i64 {
+        self.figures.now().0.retry_s.into()
+    }
     pub fn check(&self) -> Check {
         let (figures, wrong) = self.figures.now();
         let entries = self.entries.lock().unwrap();
@@ -320,6 +323,7 @@ async fn read(ingress: &Ingress, target: &Target, asked: Option<&str>) -> Outcom
         Ok(None) => return Outcome::Closed,
         Err(why) => return Outcome::Failed(why),
     };
+    ingress.anchors.put(target.clone());
     let fact = match evidence(ingress, repo, pr, &first).await {
         Ok(fact) => fact,
         Err(why) => return Outcome::Failed(why),

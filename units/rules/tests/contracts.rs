@@ -15,7 +15,9 @@ fn staged() -> OwnedDir {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         // An example is never changed, and three name the owner's channel of before
         // hgl-ai#3965. Unit owner has its place.
-        let text = match name.starts_with("rules/req.rules.set.v1.examples/ok/") {
+        let text = match name.starts_with("rules/req.rules.set.v1.examples/ok/")
+            || name.starts_with("rules/req.rules.set.v2.examples/ok/")
+        {
             true => text.replace(r#""sender": "console""#, r#""sender": "owner""#),
             false => text.clone(),
         };
@@ -52,7 +54,9 @@ fn compiled_schemas_match_every_example() {
     for (unit, id) in [
         ("rules", "doc.rules.v2"),
         ("rules", "req.rules.set.v1"),
+        ("rules", "req.rules.set.v2"),
         ("rules", "evt.rules.changed.v1"),
+        ("rules", "evt.rules.changed.v2"),
         ("bridge", "evt.bridge.account.v1"),
         ("scheduler", "evt.scheduler.tick.v1"),
         ("owner", "doc.owner.thread.v1"),

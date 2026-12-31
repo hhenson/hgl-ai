@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "rs-author-cargo-longest",
+    "kind": "req.rules.set",
+    "v": 2,
+    "time": "20261231T190000Z",
+    "sender": "operator",
+    "until": "20261231T190500Z",
+    "reply": "_INBOX.operator.rs-author-cargo-longest"
+  },
+  "body": {
+    "key": "roles.author_cargo.build-host-aaaaaaaaaaaaaaaaaaaaa.demo.lib_rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+    "value": null,
+    "reason": "the host file decides again",
+    "by": "operator"
+  }
+}

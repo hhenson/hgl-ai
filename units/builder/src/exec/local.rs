@@ -851,6 +851,38 @@ impl Local {
         MacStepMode::select(needs_profile, foreground, || Ok(false))
     }
 
+    /// Install a checkout pin before entering a profile with read-only Rustup grants.
+    fn provision_rust<'a>(
+        &self,
+        paths: &'a super::fetch::Paths,
+        cargo: Option<&Path>,
+        home: &Path,
+        path: &std::ffi::OsStr,
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<&'a Path, String> {
+        use super::toolchain;
+        // A lane's own rustup home holds its lock: a new root, a new lock (BUILD-19).
+        let lock = match self.toolchain_dir() {
+            Some(dir) => dir.join(toolchain::INSTALL_LOCK),
+            None => paths.layout.root.join("rustup-toolchain.lock"),
+        };
+        let src = toolchain::pin_dir(&paths.src, &paths.checkout);
+        let selection = toolchain::Ensure {
+            src,
+            cargo,
+            home,
+            rustup_home: paths.rust.rustup_home.as_deref(),
+            path,
+            root: &paths.layout.root,
+            lock: &lock,
+            log_dir,
+            launcher: &self.launcher,
+        };
+        toolchain::ensure(&selection, cancel)?;
+        Ok(src)
+    }
+
     /// The fetch phase of profiled steps (hgl-ai#555, #559 invariants A): every fetcher
     /// a child under the fetch profile in a fresh run directory, the directories steps
     /// link to made the same way, then the steps' Cargo home linked to them. Other modes
@@ -882,27 +914,7 @@ impl Local {
             cargo: find_on_path("cargo"),
             npm: find_on_path("npm"),
         };
-        // The checkout's pinned toolchain, installed here, unconfined and as the builder
-        // user, so that no step's profile needs to write the rustup home (hgl-ai#703).
-        let rustup_home = roots.rustup_home.clone();
-        // A lane's own rustup home holds its lock: a new root, a new lock (BUILD-19).
-        let lock = match self.toolchain_dir() {
-            Some(dir) => dir.join(super::toolchain::INSTALL_LOCK),
-            None => layout.root.join("rustup-toolchain.lock"),
-        };
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let ensure = super::toolchain::Ensure {
-            src: super::toolchain::pin_dir(&src, &checkout),
-            cargo: tools.cargo.as_deref(),
-            home: &home,
-            rustup_home: rustup_home.as_deref(),
-            path: &path,
-            root: &layout.root,
-            lock: &lock,
-            log_dir,
-            launcher: &self.launcher,
-        };
-        super::toolchain::ensure(&ensure, cancel)?;
         // Resolved once, outside the profile, from a directory with no toolchain file
         // (hgl-ai#611), where a Cargo fetch is planned; a rustup proxy without a default
         // stops here, named. Every fetch launch grants this one rustup home and its
@@ -912,10 +924,18 @@ impl Local {
             src,
             layout: layout.clone(),
             rust: crate::cache::fetch_env::Rust {
-                rustup_home,
+                rustup_home: roots.rustup_home,
                 toolchain: None,
             },
         };
+        self.provision_rust(
+            &paths,
+            tools.cargo.as_deref(),
+            &home,
+            &path,
+            log_dir,
+            cancel,
+        )?;
         let fetches = super::fetch::plan(&paths, &tools, inputs.steps, log_dir)?;
         if let Some(super::fetch::Tool::Cargo(cargo, _)) = fetches.first().map(|f| &f.tool) {
             paths.rust = crate::cache::fetch_env::resolve_rust(
@@ -1026,7 +1046,8 @@ impl Local {
     /// Recipe sources (hgl-ai#636) where steps run unconfined: the same staging, its
     /// children unconfined. A step could change a shared tree, so the verified archives
     /// are cached under `<root>/sources/` and each build extracts its own copy into a
-    /// directory it claims in `<build>/hgl-ai-sources/`, kept until its cleanup.
+    /// directory per source that it claims in `<build>/hgl-ai-sources/`, kept until its
+    /// cleanup.
     fn plain_sources(
         &self,
         ws: &Workspace,
@@ -1044,8 +1065,7 @@ impl Local {
             limits: super::source::LIMITS,
         };
         let archives = super::source::archive_dir(&self.sources_dir())?;
-        // This build's own directory, beside any other build sharing the build directory.
-        let claim = super::source::claim(&Path::new(&ws.build).join("hgl-ai-sources"))?;
+        let base = Path::new(&ws.build).join("hgl-ai-sources");
         let mut runner = |cmd: &Command, log: &Path, run: &Path, phase| match self.launcher.start(
             if phase == super::source::Phase::Download {
                 "fetch"
@@ -1061,23 +1081,40 @@ impl Local {
                 ..StepRun::default()
             },
         };
-        let staged = super::source::stage(
-            sources,
-            &super::source::Store::PerBuild {
-                archives: &archives,
-                out: &claim.dir,
-            },
-            &tools,
-            &mut super::source::PlainRuns(claim.runs.clone()),
-            log_dir,
-            cancel,
-            &mut runner,
-        )?;
+        let mut holds = Vec::new();
+        let staged = super::source::per_digest(sources, log_dir, |source| {
+            // This build's own directory, beside any other build sharing the build
+            // directory. One for each digest, so that its path does not depend on what
+            // else the build stages.
+            let claim = super::source::claim(&base, &source.sha256)?;
+            let staged = super::source::stage(
+                std::slice::from_ref(source),
+                &super::source::Store::PerBuild {
+                    archives: &archives,
+                    out: &claim.dir,
+                },
+                &tools,
+                &mut super::source::PlainRuns(claim.runs.clone()),
+                log_dir,
+                cancel,
+                &mut runner,
+            )?;
+            holds.push((ws.build.clone(), claim.hold));
+            Ok(staged)
+        })?;
         self.source_holds
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((ws.build.clone(), claim.hold));
+            .extend(holds);
         Ok(staged)
+    }
+
+    /// Give up what [`Self::plain_sources`] claimed for `ws`. The next claim removes it.
+    fn release_sources(&self, ws: &Workspace) {
+        self.source_holds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(build, _)| *build != ws.build);
     }
 }
 
@@ -1714,6 +1751,67 @@ impl Executor for Local {
         self.sdk.keys().cloned().collect()
     }
 
+    fn resource_rust(
+        &self,
+        checkout: &Path,
+        locked: Option<(&Path, &Path)>,
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<crate::cache::fetch_env::Rust, String> {
+        use super::toolchain;
+        use crate::cache::fetch_env;
+        let home = crate::cache::service_home().map_err(|e| e.to_string())?;
+        let rust = fetch_env::Rust {
+            rustup_home: self.children_rustup_home(&home),
+            toolchain: None,
+        };
+        let Some((manifest, cargo)) = locked else {
+            return Ok(rust);
+        };
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let paths = super::fetch::Paths {
+            checkout: checkout.to_owned(),
+            src: manifest.parent().unwrap().to_owned(),
+            layout: self.fetch_layout()?,
+            rust,
+        };
+        let src = self.provision_rust(&paths, Some(cargo), &home, &path, log_dir, cancel)?;
+        // Resolve a proxy outside the sandbox. A checkout pin overrides the
+        // host default for both the neutral fetch cwd and the producer.
+        if fetch_env::rustup_proxy(cargo, &path).is_some()
+            && let Some(pin) = toolchain::read_pin(src)?
+        {
+            return Ok(fetch_env::Rust {
+                toolchain: Some(pin.channel),
+                ..paths.rust
+            });
+        }
+        fetch_env::resolve_rust(
+            &home,
+            paths.rust.rustup_home,
+            cargo,
+            &path,
+            &paths.layout.root,
+            fetch_env::RESOLVE_LIMIT,
+        )
+        .map_err(|e| e.to_string())
+    }
+    fn resource_git(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        remote: Option<&Path>,
+        cancel: &Cancel,
+    ) -> std::io::Result<Out> {
+        self.launcher
+            .start("git", &[dir], &remote.into_iter().collect::<Vec<_>>())?
+            .capture_within(
+                &self.git_command(dir, args),
+                self.waits.get().fetch_main,
+                cancel,
+            )
+            .map(Out::from)
+    }
     fn resource_sdks(&self) -> std::io::Result<super::ResourceSdks> {
         let prefixes = self
             .sdk_names()
@@ -1747,7 +1845,11 @@ impl Executor for Local {
         cancel: &Cancel,
         waiting: &mut dyn FnMut(Option<crate::build::AdmissionWait>),
     ) -> Result<Option<(String, String)>, String> {
-        hgraph_sdk::ensure(self, ws, recipe, opts, compiler, cancel, waiting)
+        let sdk = hgraph_sdk::ensure(self, ws, recipe, opts, compiler, cancel, waiting);
+        // The SDK is complete and no step has a source yet. A step's copy of a source that
+        // the SDK used gets the path that it has in a build without this (hgl-ai#7522).
+        self.release_sources(ws);
+        sdk
     }
 
     fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
@@ -2252,10 +2354,7 @@ cargo fetch --offline --locked --target "$host""#;
     }
 
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
-        self.source_holds
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(build, _)| *build != ws.build);
+        self.release_sources(ws);
         if ws.slot
             && ws.clone.is_none()
             && self.generation().is_some()
