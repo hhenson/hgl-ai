@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. Persisted main tests at doc.tester.run.<id>. Preserve the passing builder event. Write terminal state before publishing its outcome.",
+  "type": "object",
+  "properties": {
+    "asked": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "type": "object",
+          "properties": {
+            "env": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "evt.builder.built"
+                },
+                "v": {
+                  "const": 5
+                },
+                "sender": {
+                  "pattern": "^builder\\.[a-z0-9-]+$"
+                }
+              },
+              "$ref": "../builder/main-envelope.v1.schema.json"
+            },
+            "body": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "const": "pass"
+                }
+              },
+              "$ref": "../builder/evt.builder.built.v5.schema.json"
+            }
+          },
+          "required": [
+            "env",
+            "body"
+          ]
+        }
+      },
+      "required": [
+        "event"
+      ]
+    }
+  },
+  "required": [
+    "asked"
+  ],
+  "oneOf": [
+    {
+      "$ref": "main-test.v1.schema.json",
+      "properties": {
+        "status": {
+          "enum": [
+            "queued",
+            "paused",
+            "running"
+          ]
+        }
+      },
+      "required": [
+        "status"
+      ]
+    },
+    {
+      "$ref": "evt.tester.verdict.v3.schema.json"
+    },
+    {
+      "$ref": "evt.tester.not_run.v2.schema.json"
+    }
+  ]
+}
