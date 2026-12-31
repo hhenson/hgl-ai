@@ -261,6 +261,25 @@ async fn a_fetch_goes_by_the_reads_of_a_layout_with_units() {
         events.delete_message(place.seq).await.unwrap();
     };
     hub_suite::fetches_by_the_reads_of_its_unit(connect, remove).await;
+    let restricted = async || {
+        hub.connect("reader", Arc::new(clock.clone()))
+            .await
+            .unwrap()
+    };
+    let reader = restricted().await;
+    assert!(reader.fetch("said").await.unwrap().is_some());
+    let bytes = reader
+        .checkpoint_ids(hub.credential("reader"))
+        .await
+        .unwrap();
+    let snapshot: serde_json::Value = serde_json::from_slice(&bytes[64..]).unwrap();
+    assert!(snapshot[2].is_null());
+    let resumed = restricted().await.with_id_checkpoint(&bytes);
+    assert!(matches!(
+        resumed.fetch("other").await,
+        Err(HubError::Denied { .. })
+    ));
+    assert!(resumed.fetch("said").await.unwrap().is_some());
 }
 
 /// A bounded read leaves no consumer behind and moves none, with the rights that the
@@ -391,6 +410,27 @@ async fn a_quiet_filter_reads_once_per_batch() {
             .all(|s| matches!(s, hgl_ai_kit::EventStep::Passed(_)))
     );
     assert_eq!(hub.read_counts().0, 9);
+
+    // A saved upper bound can outlive its stream's tail.
+    f.remake("EVT").await;
+    let one = hub
+        .publish(Draft::new("evt.bounds.other", json!(1)))
+        .await
+        .unwrap();
+    let steps = hub
+        .event_batch(&filters, &start, &through, limit)
+        .await
+        .unwrap();
+    assert_eq!(
+        steps,
+        [
+            hgl_ai_kit::EventStep::Passed(one.place),
+            hgl_ai_kit::EventStep::Gap {
+                first: Place::new("EVT", 2),
+                last: through
+            },
+        ]
+    );
 }
 
 #[tokio::test]
@@ -534,19 +574,28 @@ async fn lossy(
     mark: &str,
     goes: Option<(Stream, u64, &'static str)>,
 ) -> (String, Arc<AtomicBool>) {
-    line(url, mark, goes, false).await
+    line(url, mark, goes, Fault::Drop).await
 }
 
-/// The line of [`lossy`]. `ends`: in place of the lost delivery comes the end of its pull,
-/// as where the hub has nothing more to give.
+#[derive(Clone, Copy)]
+enum Fault {
+    Drop,
+    End,
+    CorruptGet,
+}
+
+/// Drop a delivery, end its pull early, or corrupt a matching raw GET response.
 async fn line(
     url: &str,
     mark: &str,
     goes: Option<(Stream, u64, &'static str)>,
-    ends: bool,
+    fault: Fault,
 ) -> (String, Arc<AtomicBool>) {
     let to = url.strip_prefix("nats://").unwrap().to_owned();
-    let mark = format!("{mark}\r\n").into_bytes();
+    let mark = match fault {
+        Fault::CorruptGet => mark.as_bytes().to_vec(),
+        _ => format!("{mark}\r\n").into_bytes(),
+    };
     let lost = Arc::new(AtomicBool::new(false));
     let seen = lost.clone();
     let goes = Arc::new(tokio::sync::Mutex::new(goes));
@@ -584,7 +633,12 @@ async fn line(
                             assert!(stream.delete_message(seq).await.unwrap());
                         }
                         if has(&mark) && !seen.swap(true, Ordering::SeqCst) {
-                            if ends {
+                            if matches!(fault, Fault::CorruptGet) {
+                                // Leave the frame length intact so the next request can succeed.
+                                let body = frame.iter().position(|b| *b == b'{').unwrap();
+                                frame[body] = b'?';
+                                to_client.write_all(&frame).await?;
+                            } else if matches!(fault, Fault::End) {
                                 let head = String::from_utf8_lossy(&frame);
                                 let reader = head.split_whitespace().nth(2).unwrap();
                                 let end = "NATS/1.0 404 No Messages\r\n\r\n";
@@ -607,6 +661,46 @@ async fn line(
         }
     });
     (format!("nats://{address}"), lost)
+}
+
+#[tokio::test]
+async fn an_interrupted_event_merge_retries_from_the_original_cursor() {
+    let f = Nats::start().await;
+    let direct = f.connect("bounds").await;
+    for name in ["y.one", "other", "y.two", "y.broken"] {
+        direct
+            .publish(Draft::new(format!("evt.bounds.{name}"), json!({})))
+            .await
+            .unwrap();
+    }
+    let start = Place::new("EVT", 0);
+    let through = direct.events_tail().await.unwrap();
+    let filters = ["evt.bounds.y.*".into(), "evt.bounds.quiet".into()];
+    let limit = std::num::NonZeroUsize::new(4).unwrap();
+    let (url, lost) = line(f.hub.url(), "evt.bounds.y.broken", None, Fault::CorruptGet).await;
+    let hub = NatsHub::connect_with(&url, f.hub.credential("bounds"), Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    assert!(
+        hub.event_batch(&filters, &start, &through, limit)
+            .await
+            .is_err()
+    );
+    assert!(lost.load(Ordering::SeqCst));
+    assert_eq!(hub.read_counts().0, 4);
+    let mut expected = Vec::new();
+    let mut at = start.clone();
+    for _ in 0..4 {
+        let step = direct.event_next(&filters, &at, &through).await.unwrap();
+        at = step.place().unwrap().clone();
+        expected.push(step);
+    }
+    assert_eq!(
+        hub.event_batch(&filters, &start, &through, limit)
+            .await
+            .unwrap(),
+        expected
+    );
 }
 
 /// A fetch whose read lost a message fails, and does not say that the message is not
@@ -713,7 +807,7 @@ async fn a_listing_whose_pull_ends_early_is_whole() {
     // A listing has headers only: the size tells the last one.
     let last = json!("c".repeat(1000));
     direct.doc_create(keys[2], last).await.unwrap();
-    let (url, lost) = line(f.hub.url(), "Nats-Msg-Size: 1002", None, true).await;
+    let (url, lost) = line(f.hub.url(), "Nats-Msg-Size: 1002", None, Fault::End).await;
     let key = f.hub.credential("shelf");
     let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
         .await
@@ -820,25 +914,19 @@ async fn a_held_set_reloads_after_its_last_revision_is_removed() {
     assert!(!Arc::ptr_eq(&was[still], &is[still]));
 }
 
-/// A held set that had read past the snapshot from which its bucket was put back has what
-/// was written since, and nothing that the bucket lost. The hub gives such a bucket a new
-/// creation time, on which the set relies.
-#[tokio::test]
-async fn a_held_set_reads_a_restored_bucket_anew() {
-    let f = Nats::start().await;
-    let hub = f.connect("shelf").await;
+async fn restore_after<T>(
+    f: &Nats,
+    stream: &str,
+    change: impl std::future::Future<Output = T>,
+) -> T {
     let client = f.hub.admin_client();
     let ask = async |call: &str, body: serde_json::Value| {
-        let subject = format!("$JS.API.STREAM.{call}.KV_doc_shelf");
+        let subject = format!("$JS.API.STREAM.{call}.{stream}");
         let answer = client.request(subject, body.to_string().into()).await;
         let answer: serde_json::Value = serde_json::from_slice(&answer.unwrap().payload).unwrap();
         assert!(answer.get("error").is_none(), "{answer}");
         answer
     };
-    let held = hub.doc_hold("doc.shelf.back.").await.unwrap();
-    hub.doc_create("doc.shelf.back.a", json!(1)).await.unwrap();
-    let made = hub.stream_state("doc.shelf.>").await.unwrap().created;
-
     let inbox = client.new_inbox();
     let mut chunks = client.subscribe(inbox.clone()).await.unwrap();
     let snapshot = json!({ "deliver_subject": inbox, "no_consumers": true });
@@ -855,15 +943,62 @@ async fn a_held_set_reads_a_restored_bucket_anew() {
         saved.push(chunk.payload);
     }
 
-    let old = hub.doc_create("doc.shelf.back.old", json!(2)).await;
-    assert_eq!(held.newest().await.unwrap().len(), 2);
-    f.hub.admin().delete_stream("KV_doc_shelf").await.unwrap();
+    let result = change.await;
+    f.hub.admin().delete_stream(stream).await.unwrap();
     let parts = json!({ "config": snapshot["config"], "state": snapshot["state"] });
     let to = ask("RESTORE", parts).await["deliver_subject"].clone();
     for chunk in saved.into_iter().chain([Default::default()]) {
         let to = to.as_str().unwrap().to_owned();
         client.request(to, chunk).await.unwrap();
     }
+    result
+}
+
+#[tokio::test]
+async fn a_running_server_restoring_a_snapshot_invalidates_both_indexes() {
+    let f = Nats::start().await;
+    let connect = async || {
+        f.hub
+            .connect("fetch", Arc::new(f.clock.clone()))
+            .await
+            .unwrap()
+    };
+    let hub = connect().await;
+    let event = |id: &str| Draft::new("evt.fetch.x", json!({})).id(id);
+    hub.publish(event("base")).await.unwrap();
+    let (old, saved) = restore_after(&f, "EVT", async {
+        let old = hub.publish(event("old")).await.unwrap();
+        assert_eq!(hub.fetch("old").await.unwrap().unwrap().place, old.place);
+        let saved = hub.checkpoint_ids(f.hub.credential("fetch")).await.unwrap();
+        (old.place, saved)
+    })
+    .await;
+    let new = hub.publish(event("new")).await.unwrap();
+    assert_eq!(old, new.place);
+    let resumed = connect().await.with_id_checkpoint(&saved);
+    for reader in [&hub, &resumed] {
+        assert_eq!(reader.fetch("new").await.unwrap().unwrap().place, new.place);
+        assert_eq!(reader.fetch("old").await.unwrap(), None);
+    }
+}
+
+/// A held set that had read past the snapshot from which its bucket was put back has what
+/// was written since, and nothing that the bucket lost. The hub gives such a bucket a new
+/// creation time, on which the set relies.
+#[tokio::test]
+async fn a_held_set_reads_a_restored_bucket_anew() {
+    let f = Nats::start().await;
+    let hub = f.connect("shelf").await;
+    let held = hub.doc_hold("doc.shelf.back.").await.unwrap();
+    hub.doc_create("doc.shelf.back.a", json!(1)).await.unwrap();
+    let made = hub.stream_state("doc.shelf.>").await.unwrap().created;
+
+    let old = restore_after(&f, "KV_doc_shelf", async {
+        let old = hub.doc_create("doc.shelf.back.old", json!(2)).await;
+        assert_eq!(held.newest().await.unwrap().len(), 2);
+        old
+    })
+    .await;
     let state = hub.stream_state("doc.shelf.>").await.unwrap();
     assert_eq!(state.last, 1, "put back");
     assert_ne!(state.created, made);
@@ -891,6 +1026,23 @@ fn copy_all(from: &Path, to: &Path) {
     }
 }
 
+async fn save_store(f: &mut Nats) -> OwnedDir {
+    let kept = OwnedDir::new("kit-store").unwrap();
+    f.hub
+        .while_stopped(|store| copy_all(store, kept.path()))
+        .await;
+    kept
+}
+
+async fn restore_store(f: &mut Nats, kept: &OwnedDir) {
+    f.hub
+        .while_stopped(|store| {
+            std::fs::remove_dir_all(store).unwrap();
+            copy_all(kept.path(), store);
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn restored_files_invalidate_live_and_saved_ids_even_at_the_same_tail() {
     let mut f = Nats::start().await;
@@ -901,19 +1053,11 @@ async fn restored_files_invalidate_live_and_saved_ids_even_at_the_same_tail() {
         .await
         .unwrap();
     hub.publish(event("base")).await.unwrap();
-    let kept = OwnedDir::new("kit-index").unwrap();
-    f.hub
-        .while_stopped(|store| copy_all(store, kept.path()))
-        .await;
+    let kept = save_store(&mut f).await;
     let old = hub.publish(event("old")).await.unwrap();
     assert_eq!(hub.fetch("old").await.unwrap().unwrap().place, old.place);
     let saved = hub.checkpoint_ids(f.hub.credential("fetch")).await.unwrap();
-    f.hub
-        .while_stopped(|store| {
-            std::fs::remove_dir_all(store).unwrap();
-            copy_all(kept.path(), store);
-        })
-        .await;
+    restore_store(&mut f, &kept).await;
     let new = hub.publish(event("new")).await.unwrap();
     assert_eq!(new.place, old.place);
     let resumed = f
@@ -954,18 +1098,10 @@ async fn a_held_set_reads_a_bucket_whose_files_were_put_back_anew() {
         docs.keys().map(of).collect::<Vec<_>>()
     };
 
-    let kept = OwnedDir::new("kit-store").unwrap();
-    f.hub
-        .while_stopped(|store| copy_all(store, kept.path()))
-        .await;
+    let kept = save_store(&mut f).await;
     purge(&f, "a").await;
     assert_eq!(names().await, ["b", "z"]);
-    f.hub
-        .while_stopped(|store| {
-            std::fs::remove_dir_all(store).unwrap();
-            copy_all(kept.path(), store);
-        })
-        .await;
+    restore_store(&mut f, &kept).await;
     let is = hub.stream_state("doc.shelf.>").await.unwrap();
     assert_eq!((is.created, is.last), (was.created, was.last));
     purge(&f, "b").await;

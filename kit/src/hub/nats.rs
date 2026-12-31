@@ -208,6 +208,15 @@ struct Ids {
     made: Option<i128>,
     /// Every message through this sequence has been read.
     through: u64,
+    /// The last header seen and its storage timestamp. A restore can reuse
+    /// sequence numbers on the same server, even with the same creation time.
+    anchor: Option<(u64, i128)>,
+    /// Keep the old boundary until the suffix has been validated, even
+    /// if the pull or the following INFO is interrupted.
+    previous: Option<(u64, i128)>,
+    /// Intervals skipped by the header reader or removed after a body lookup.
+    /// An older snapshot can put these back without changing the anchor.
+    gaps: Vec<(u64, u64)>,
     /// The stream's first sequence, below which no place is kept.
     from: u64,
     /// The first and the last place of each id.
@@ -221,7 +230,18 @@ impl Ids {
         self.places.get(id).map(|p| p.0)
     }
 
+    fn skip_to(&mut self, last: u64) {
+        if last > self.through {
+            let first = self.from.max(self.through + 1);
+            if first <= last {
+                self.gaps.push((first, last));
+            }
+            self.through = last;
+        }
+    }
+
     fn add(&mut self, id: Option<&str>, seq: u64) {
+        self.skip_to(seq - 1);
         if let Some(id) = id {
             if let Some((_, last)) = self.places.get_mut(id) {
                 self.next.insert(*last, seq);
@@ -235,11 +255,34 @@ impl Ids {
 
     /// The first copy was deleted, possibly from the middle of the stream.
     fn lost_first(&mut self, id: &str, seq: u64) {
+        if let Some((_, last)) = self.gaps.last_mut()
+            && last.checked_add(1) == Some(seq)
+        {
+            *last = seq;
+        } else {
+            self.gaps.push((seq, seq));
+        }
         if let Some(next) = self.next.remove(&seq) {
             self.places.get_mut(id).unwrap().0 = next;
         } else {
             self.places.remove(id);
         }
+    }
+
+    /// Each deletion advances along the indexed chain, independently of
+    /// the retry budget for a stream replacement.
+    async fn retained<T>(
+        &mut self,
+        id: &str,
+        read: &impl AsyncFn(u64) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        while let Some(seq) = self.first(id) {
+            if let Some(value) = read(seq).await? {
+                return Ok(Some(value));
+            }
+            self.lost_first(id, seq);
+        }
+        Ok(None)
     }
 
     /// Advance to the first surviving copy without rereading unrelated headers.
@@ -254,6 +297,7 @@ impl Ids {
                 }
                 true
             });
+            self.gaps.retain(|&(_, last)| last >= from);
             self.from = from;
         }
     }
@@ -653,6 +697,7 @@ impl NatsHub {
 
     /// A private, signed snapshot for the same credential and running server.
     /// The caller controls checkpoint frequency and storage. No payloads are saved.
+    /// Only streams with full subject access are included.
     pub async fn checkpoint_ids(&self, credential: &Credential) -> Result<Vec<u8>> {
         if credential.public_key() != self.nkey {
             return Err(HubError::Invalid("wrong checkpoint credential".into()));
@@ -661,12 +706,16 @@ impl NatsHub {
         let notes = self.ids[1].lock().await;
         let line = self.conn.connects();
         let server = self.conn.client.server_info().server_id;
-        let current = |ids: &Ids| ids.line == line && ids.made.is_some();
+        // Header reads cover the whole stream. A partial export would make
+        // a denied ID look absent on resume, so omit that stream entirely.
+        let current = |ids: &Ids, filter: &str| {
+            ids.line == line && ids.made.is_some() && self.conn.check_read(filter).is_ok()
+        };
         let data = (
             "kit.ids.v1",
             &server,
-            current(&events).then_some(&*events),
-            current(&notes).then_some(&*notes),
+            current(&events, "evt.>").then_some(&*events),
+            current(&notes, "note.>").then_some(&*notes),
         );
         let data = serde_json::to_vec(&data).map_err(|e| HubError::Invalid(e.to_string()))?;
         let signature = credential
@@ -705,8 +754,14 @@ impl NatsHub {
             && !server.is_empty()
             && server == self.conn.client.server_info().server_id
         {
-            for (slot, saved) in self.ids.iter_mut().zip([events, notes]) {
-                if let Some(mut ids) = saved {
+            for (slot, (saved, filter)) in self
+                .ids
+                .iter_mut()
+                .zip([(events, "evt.>"), (notes, "note.>")])
+            {
+                if let Some(mut ids) = saved
+                    && self.conn.check_read(filter).is_ok()
+                {
                     ids.line = line;
                     *slot.get_mut() = ids;
                 }
@@ -1046,22 +1101,65 @@ impl NatsHub {
         conn.guarded(&subject, read).await
     }
 
-    async fn next_subject(&self, filter: &str, first: u64) -> Result<Option<StreamMessage>> {
+    async fn next_subject(
+        &self,
+        name: &str,
+        filter: &str,
+        first: u64,
+    ) -> Result<Option<StreamMessage>> {
         #[cfg(feature = "integration")]
         self.subject_reads.fetch_add(1, Ordering::Relaxed);
-        let subject = format!("{API_PREFIX}.STREAM.MSG.GET.{EVENTS}");
+        let subject = format!("{API_PREFIX}.STREAM.MSG.GET.{name}");
         let conn = &self.conn;
-        let stream = conn.stream(EVENTS).await?;
+        let stream = conn.stream(name).await?;
         let found = conn.guarded(&subject, async {
             match stream.get_first_raw_message_by_subject(filter, first).await {
                 Ok(raw) => Ok(Some(raw)),
                 Err(e) if e.kind() == jetstream::stream::RawMessageErrorKind::NoMessageFound => {
                     Ok(None)
                 }
-                Err(e) => Err(conn.failed(&format!("reading {EVENTS}/{first}"), e)),
+                Err(e) => Err(conn.failed(&format!("reading {name}/{first}"), e)),
             }
         });
         found.await
+    }
+
+    /// A matching creation time and tail alone cannot distinguish a
+    /// restored snapshot from the original stream. Check the last indexed
+    /// record and any holes a restore might have filled.
+    async fn same_history(
+        &self,
+        stream: &str,
+        state: &jetstream::stream::State,
+        ids: &Ids,
+    ) -> Result<bool> {
+        for (seq, time) in [ids.previous, ids.anchor].into_iter().flatten() {
+            if seq < state.first_sequence {
+                continue;
+            }
+            let stored = if seq == state.last_sequence {
+                Some(state.last_timestamp.unix_timestamp_nanos())
+            } else {
+                self.raw(stream, seq)
+                    .await?
+                    .map(|m| m.time.unix_timestamp_nanos())
+            };
+            if stored != Some(time) {
+                return Ok(false);
+            }
+        }
+        let filter = if stream == EVENTS { "evt.>" } else { "note.>" };
+        for &(first, last) in &ids.gaps {
+            if last >= state.first_sequence
+                && self
+                    .next_subject(stream, filter, first.max(state.first_sequence))
+                    .await?
+                    .is_some_and(|raw| raw.sequence <= last)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The first message of `stream` whose `Nats-Msg-Id` is `id`, fetched whole
@@ -1080,6 +1178,10 @@ impl NatsHub {
                 || ids.made != made
                 || last < ids.through
                 || info.state.first_sequence < ids.from
+                // A failed suffix read left two boundaries. Validate both
+                // before replacing the older one. Otherwise the final check
+                // below covers the entire lookup in one pass.
+                || (ids.previous.is_some() && !self.same_history(stream, &info.state, &ids).await?)
             {
                 *ids = Ids {
                     line,
@@ -1087,31 +1189,30 @@ impl NatsHub {
                     ..Ids::default()
                 };
             }
+            ids.previous = None;
             ids.drop_below(info.state.first_sequence);
-            let reading = ids.first(id).is_none() && last > ids.through;
-            if reading {
+            let read = async |seq: u64| self.raw(stream, seq).await;
+            let mut raw = ids.retained(id, &read).await?;
+            if raw.is_none() && last > ids.through {
+                ids.previous = ids.anchor;
                 self.read_ids(stream, last, &mut ids).await?;
+                raw = ids.retained(id, &read).await?;
             }
-            let seq = ids.first(id);
-            let raw = match seq {
-                Some(seq) => self.raw(stream, seq).await?,
-                None => None,
-            };
-            // A replacement can reuse even a matching (id, sequence) pair.
-            if (reading || seq.is_some())
-                && self.conn.stream_info(stream).await?.created != info.created
+            let now = self.conn.stream_info(stream).await?;
+            if now.created != info.created
+                || now.state.last_sequence < ids.through
+                || now.state.first_sequence < ids.from
+                || !self.same_history(stream, &now.state, &ids).await?
                 || line != self.conn.connects()
             {
                 *ids = Ids::default();
                 continue;
             }
-            match (seq, raw) {
-                (None, _) => return Ok(None),
-                (_, Some(raw)) if msg_id(&raw.headers) == Some(id) => {
-                    return self.found(stream, raw);
-                }
-                (Some(seq), None) => ids.lost_first(id, seq),
-                (_, Some(_)) => *ids = Ids::default(),
+            ids.previous = None;
+            match raw {
+                None => return Ok(None),
+                Some(raw) if msg_id(&raw.headers) == Some(id) => return self.found(stream, raw),
+                Some(_) => *ids = Ids::default(),
             }
         }
         Err(self
@@ -1173,7 +1274,7 @@ impl NatsHub {
         let due = reader.cached_info().num_pending;
         if due == 0 {
             // Those through `last` are deleted.
-            ids.through = last;
+            ids.skip_to(last);
             return Ok(true);
         }
         let what = format!("reading {stream}");
@@ -1185,9 +1286,10 @@ impl NatsHub {
                     #[cfg(feature = "integration")]
                     self.header_reads[usize::from(stream == NOTES)].fetch_add(1, Ordering::Relaxed);
                     if i.stream_sequence > last {
-                        ids.through = last;
+                        ids.skip_to(last);
                         return true;
                     }
+                    ids.anchor = Some((i.stream_sequence, i.published.unix_timestamp_nanos()));
                     ids.add(m.headers.as_ref().and_then(msg_id), i.stream_sequence);
                     if ids.through == last {
                         return true;
@@ -1203,7 +1305,7 @@ impl NatsHub {
                 .conn
                 .away(format!("{what}: a message after {} was lost", ids.through))),
             false if ids.through == last || read >= due => {
-                ids.through = last;
+                ids.skip_to(last);
                 Ok(true)
             }
             false => Ok(false),
@@ -2368,7 +2470,7 @@ impl Hub for NatsHub {
         let Some(first) = first_after(after, through)? else {
             return Ok(EventStep::End);
         };
-        let found = self.next_subject("evt.>", first).await?;
+        let found = self.next_subject(EVENTS, "evt.>", first).await?;
         if let Some(gap) = gap_before(first, found.as_ref().map(|raw| raw.sequence), through) {
             return Ok(gap);
         }
@@ -2400,8 +2502,16 @@ impl Hub for NatsHub {
         let dense = |s: &jetstream::stream::State| {
             s.messages > 0 && s.last_sequence.checked_sub(s.first_sequence) == Some(s.messages - 1)
         };
-        if !dense(&before.state) || filters.is_empty() || first < before.state.first_sequence {
-            // A filtered GET alone cannot locate interior deletions.
+        let end = through
+            .seq
+            .min(first.saturating_add(limit.get() as u64 - 1));
+        if end > before.state.last_sequence
+            || !dense(&before.state)
+            || filters.is_empty()
+            || first < before.state.first_sequence
+        {
+            // A filtered GET cannot locate interior deletions or prove
+            // coverage beyond the tail observed before the first GET.
             let steps = super::individual_steps(self, filters, after, through, limit).await?;
             let now = self.conn.stream_info(EVENTS).await?;
             if line != self.conn.connects() || before.created != now.created {
@@ -2409,14 +2519,11 @@ impl Hub for NatsHub {
             }
             return Ok(steps);
         }
-        let end = through
-            .seq
-            .min(first.saturating_add(limit.get() as u64 - 1));
         // Merge the next match of each filter. Overlapping filters advance
         // together, and a quiet filter is queried only once.
         let mut next = Vec::new();
         for f in filters {
-            next.push(self.next_subject(f, first).await?);
+            next.push(self.next_subject(EVENTS, f, first).await?);
         }
         let mut steps = Vec::new();
         for seq in first..=end {
@@ -2425,7 +2532,7 @@ impl Hub for NatsHub {
                 if head.as_ref().is_some_and(|m| m.sequence == seq) {
                     matched = head.take();
                     if seq < end {
-                        *head = self.next_subject(f, seq + 1).await?;
+                        *head = self.next_subject(EVENTS, f, seq + 1).await?;
                     }
                 }
             }
@@ -2742,6 +2849,21 @@ mod tests {
         ids.drop_below(6);
         assert!(ids.places.is_empty());
         assert_eq!(ids.through, 5);
+    }
+
+    #[tokio::test]
+    async fn deleted_interior_copies_do_not_exhaust_reopens() {
+        let mut ids = Ids::default();
+        ids.add(Some("other"), 1);
+        for seq in 2..=6 {
+            ids.add(Some("copy"), seq);
+        }
+        let bytes = serde_json::to_vec(&ids).unwrap();
+        let mut saved: Ids = serde_json::from_slice(&bytes).unwrap();
+        let read = async |seq: u64| Ok((seq == 6).then_some(seq));
+        assert_eq!(saved.retained("copy", &read).await.unwrap(), Some(6));
+        assert_eq!(saved.first("copy"), Some(6));
+        assert_eq!(saved.first("other"), Some(1));
     }
 
     #[test]
