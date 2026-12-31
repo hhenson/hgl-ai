@@ -1090,3 +1090,40 @@ async fn retry_after_successor_finishes(refused: bool) -> Result<()> {
     assert_eq!(j.ahead(), &Book::default());
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn missing_producer_stops_both_positions_across_takeover() -> Result<()> {
+    let peer = Peer::open().await?;
+    let (mut j, _) = staged_pair(&peer).await?;
+    let builder = peer.memory.connect("builder.lab1");
+    let job = &j.ahead().rows[0].jobs[0];
+    let id = job.build().to_owned();
+    let key = format!("doc.builder.build.{id}");
+    builder
+        .doc_create(
+            &key,
+            json!({
+                "id":id, "asked":{"request":{"env":{"id":job.id},"body":job.body}},
+                "status":"not-run", "reason":"no test executable producer"
+            }),
+        )
+        .await?;
+    let mut train = Train::default();
+    peer.drive(&mut j, &mut train, false, &BTreeMap::new(), &[])
+        .await?;
+    let alarm = train.alarm.unwrap();
+    assert!(alarm.contains(&id) && alarm.contains(NO_PRODUCER));
+    assert_eq!(j.ahead().rows[0].jobs[0].hold.as_deref(), Some(NO_PRODUCER));
+    j.release().await?;
+    peer.clock
+        .advance(seconds(peer.settings.figures.retry_seconds));
+    let mut j = peer.take("replacement").await?;
+    for later in [false, true] {
+        let mut train = Train::default();
+        peer.drive(&mut j, &mut train, later, &BTreeMap::new(), &[])
+            .await?;
+        assert_eq!(train.alarm.as_ref(), Some(&alarm));
+        assert_eq!(peer.sent("req.builder.run"), 2);
+    }
+    Ok(())
+}

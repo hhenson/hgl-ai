@@ -9,6 +9,16 @@ mod recipe;
 #[cfg(test)]
 mod tests;
 
+// Builders can report this planner error without an invalid-request cause.
+const NO_PRODUCER: &str = "no test executable producer";
+
+fn producer_alarm(train: &mut Train, job: &Job) {
+    train.stop(
+        &format!("{}: {NO_PRODUCER}", job.build()),
+        "Check the recipe or disable compile ahead",
+    );
+}
+
 pub(in crate::service) fn conflict(enabled: bool, why: &str) -> anyhow::Error {
     if enabled {
         gone("CONFLICT", why)
@@ -509,6 +519,15 @@ impl Lander {
         // Remove obsolete ownership atomically. The next cleanup retries
         // just the outstanding releases, even across a lease takeover.
         j.save_ahead(&book).await?;
+        if let Some(job) = book
+            .rows
+            .iter()
+            .flat_map(|row| &row.jobs)
+            .find(|job| job.hold.as_deref() == Some(NO_PRODUCER))
+        {
+            producer_alarm(train, job);
+            return Ok(Progress::Waiting);
+        }
         if book.rows.len() < end {
             for m in &members[book.rows.len()..end] {
                 train
@@ -598,13 +617,29 @@ impl Lander {
                 ));
                 if let Some(b) = b
                     && b["asked"]["request"]["env"]["id"] == job.id
-                    && b["not_run_cause"] == "invalid-request"
+                    && (b["not_run_cause"] == "invalid-request"
+                        || (b["status"] == "not-run" && b["reason"] == NO_PRODUCER))
                 {
                     job.hold = Some(format!(
                         "{}: {}",
                         job.build(),
                         b["reason"].as_str().unwrap_or("invalid-request")
                     ));
+                    if b["reason"] == NO_PRODUCER {
+                        // Save only the hold. Earlier rows may contain unsent
+                        // requests which have not passed the budget check.
+                        let mut saved = j.ahead().clone();
+                        let held = saved
+                            .rows
+                            .get_mut(i)
+                            .and_then(|r| r.jobs.get_mut(k))
+                            .filter(|saved| saved.id == job.id)
+                            .context("missing incompatible compile")?;
+                        held.hold = Some(NO_PRODUCER.into());
+                        producer_alarm(train, held);
+                        j.save_ahead(&saved).await?;
+                        return Ok(Progress::Waiting);
+                    }
                 }
                 if let Some(why) = &job.hold {
                     train.stop(why, "Check the request and drop the affected member");

@@ -43,6 +43,9 @@ Ready or an operator request. Capacity failures and missing builders
 retry the affected pair within the red train budget. A missing failure
 event gets the same timeout as a missing builder. A pending admission
 needs a recorded end or a recovered run even after the deadline.
+A kept build ending `not-run` with `no test executable producer` holds
+the stack across lease changes. Check the recipe or disable compiling
+ahead. The lander reports the build in health and sends no replacement.
 Invalid requests and repeated refusals appear on line 5 and in health.
 The full gate
 tests the kept tip and requires a release verdict for each target. An
