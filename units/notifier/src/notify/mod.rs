@@ -25,7 +25,8 @@ pub(crate) use http::{shown_server, shown_url};
 /// What a channel delivers: nothing more than this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notification {
-    /// One line, but for a release: its first line then says what is out.
+    /// One line, but for a release and a digest, and for a stall with many tasks. The first
+    /// line then says what it is.
     pub title: String,
     pub priority: Priority,
     /// The console URL of the thread.

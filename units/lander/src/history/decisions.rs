@@ -120,8 +120,8 @@ impl History {
             // Another writer may have published a new root and retired this
             // one. Recheck a fresh head on the next maintenance pass.
             self.verify_index = true;
-            return Ok(());
         }
+        // Retained decisions can expire while an unrelated page stays unreadable.
         match Box::pin(self.recover_decisions()).await {
             Err(e) if e.is::<NotNow>() && e.is::<HubError>() => {
                 let why = crate::redact::redact(&e.to_string());

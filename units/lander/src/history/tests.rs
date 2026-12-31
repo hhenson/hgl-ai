@@ -267,6 +267,52 @@ async fn passed_decisions(hub: &MemoryHub) -> Result<(History, Vec<Message>)> {
     Ok((active, decisions))
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_missing_wildcard_page_cannot_delay_retained_decisions_until_a_view() -> Result<()> {
+    for startup in [true, false] {
+        let (hub, _) = MemoryHub::scripted();
+        let (mut active, decisions) = passed_decisions(&hub).await?;
+        let own = Arc::new(hub.connect("lander"));
+        let place = hub
+            .connect("forge")
+            .publish(Draft::new("evt.forge.comment", json!({})))
+            .await?
+            .place;
+        let rows = Changes::from([(fact_key("*#*", place.seq), Some(json!("missing")))]);
+        let (root, _) = active.index.update(None, rows).await?;
+        spoil(&hub, HEAD, |head| {
+            head["through"] = json!(place.seq);
+            head["root"] = json!(root);
+            head["facts"] = json!(1);
+            head["indexed"] = json!(1);
+            let fields = head.as_object_mut().unwrap();
+            fields.remove("writer_decisions");
+            fields.remove("archived");
+        })
+        .await;
+        let figures = Figures::default();
+        let standby = if startup {
+            History::open(own.clone(), &figures).await?
+        } else {
+            let mut reader = History::saved(own.clone(), &figures).await?;
+            reader.maintain(&figures).await?;
+            reader
+        };
+        assert!(standby.verify_index && !standby.head.archived);
+        for m in &decisions {
+            hub.remove(&m.place);
+        }
+        let mut saved = History::saved(own, &figures).await?;
+        assert!(!saved.recovery_pending());
+        let wanted = BTreeSet::from([subject(Some("demo"), Some(101))]);
+        assert_eq!(
+            saved.find(&wanted).await?.into_values().collect::<Vec<_>>(),
+            decisions
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn deferred_upgrade_replaces_lost_and_changed_pages_before_marking() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
