@@ -384,7 +384,8 @@ copies that row to its own document, preserving replay and closure history.
 Oversized pool, task and PR records use ordered references to immutable
 `doc.coordinator.evidence.*` parts. Large comparisons stay separate from
 writer history. Each document stages its own parts before the revision
-change. The successful writer reclaims obsolete parts and leftovers
+change, and before the first of them `doc.coordinator.staged.*`, which says
+that parts can be there. Only then are they listed. The successful writer reclaims obsolete parts and leftovers
 from failed attempts. Reloading the owner resumes interrupted cleanup,
 including for a bound PR whose staging document no longer changes.
 Retries keep the step and use fresh request IDs. After an uncertain attempt,

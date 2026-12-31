@@ -1287,6 +1287,15 @@
             "maximum": 1048576
           }
         },
+        "resource_store_mib": {
+          "type": "object",
+          "description": "Per-host limit in MiB for all kept resource tar files together, independent of step_artifacts_mib. The builder applies changes without restarting. A host with no setting uses 1024 MiB. Zero means unlimited.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1048576
+          }
+        },
         "step_wait_report_gib": {
           "type": "object",
           "description": "Added (hgl-ai#3249): how far a memory figure of the pool moves, in GiB, before a waiting build writes its record again. Default 4. 0: each figure that moved counts; a look at which none moved still writes nothing.",

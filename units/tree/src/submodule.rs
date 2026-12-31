@@ -601,13 +601,24 @@ impl Trees {
             address,
         ];
         let ids = commits.iter().map(String::as_str);
-        let out = git.output_env(at, fetch.into_iter().chain(ids), &env)?;
+        let failure = |e| {
+            crate::restore::probe_failure(
+                "could not ask the forge for a commit by its id",
+                "fetch",
+                e,
+            )
+        };
+        let out = git
+            .output_env(at, fetch.into_iter().chain(ids), &env)
+            .map_err(failure)?;
         if out.ok || refused(&out.stderr, commits) {
             return Ok(out.ok);
         }
-        Err(TreeError::BranchBlocked(
-            "could not ask the forge for a commit by its id".into(),
-        ))
+        Err(failure(TreeError::Git {
+            args: "fetch".into(),
+            code: out.code,
+            stderr: out.stderr,
+        }))
     }
 
     /// The refs of `dir` below `within`, without the names that only stand for another ref.
