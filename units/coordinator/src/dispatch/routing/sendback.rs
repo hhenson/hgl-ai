@@ -426,9 +426,7 @@ async fn text(
             architect_whole = source.is_some() && opening.is_some() && required <= limit;
             if source.is_none() {
                 item.head += "EVT no longer has the full text.\n";
-                item.head += &feedback_comment(c, o.seq, "Architect sign-off: **withheld**");
             } else if required > limit {
-                item.head += &feedback_comment(c, o.seq, "Architect sign-off: **withheld**");
                 item.head += &format!(
                     "Ask the operator for the full event ({}).\n",
                     contract_read::read_event(o.seq)

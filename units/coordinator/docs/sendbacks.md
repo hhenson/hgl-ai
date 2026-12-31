@@ -189,7 +189,8 @@ new head enters review again.
 
 The objection comes first in the send-back note. The note can exceed the ordinary
 evidence budget to carry complete architect and designer feedback. If the architect’s
-feedback is excerpted, the note names the numbered PR comments by EVT position. Only the objection
+feedback is excerpted, the note names its EVT position and gives a retrieval command
+when the event is still retained. Only the objection
 that the note states can be disputed: some of its own text has to be there, and a
 heading or the notice of a cut is not enough. So one with no text waits for a new
 head, or for the architect's signoff. While a reviewer has a dispute to answer, such

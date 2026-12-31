@@ -1,4 +1,4 @@
-//! Review receipts, designer reads and architect objections as pull request comments. The
+//! Review receipts and designer contract reads as pull request comments. The
 //! comment is saved first, masked, so a forge that is away holds back no other event,
 //! and one worker writes. What the author wrote stands in a code block: there it
 //! mentions nobody, refers to no issue and is no markup.
@@ -136,50 +136,11 @@ fn contract_read(msg: &Message, outcome: &str) -> Option<Comment> {
     })
 }
 
-fn architect_objection(msg: &Message) -> Option<Vec<Comment>> {
-    if msg.env.kind != BLOCKED
-        || msg.env.role.as_deref() != Some("architect")
-        || !msg.env.sender.strip_prefix("bridge.").is_some_and(is_host)
-        || msg.body.get("commit_refused").is_some()
-    {
-        return None;
-    }
-    let about = msg.env.about.as_ref()?;
-    let head = about.head.as_deref().filter(|head| is_head(head))?;
-    let pr = about.pr.filter(|pr| *pr > 0)?;
-    let repo = about.repo.as_ref()?;
-    let said = redact(&plain(msg.body["text"].as_str()?));
-    let mut rest = said.as_str();
-    let mut comments = Vec::new();
-    let seq = msg.place.seq;
-    while !rest.is_empty() {
-        // Even two fences as long as the part fit with it in a forge comment.
-        let mut end = rest.len().min(16_000);
-        while !rest.is_char_boundary(end) {
-            end -= 1;
-        }
-        let part = &rest[..end];
-        let fence = fence(part);
-        let number = comments.len() + 1;
-        comments.push(Comment {
-            event: digest(&format!("{} architect objection {number}", msg.env.id)),
-            repo: repo.clone(),
-            pr,
-            text: format!(
-                "Architect sign-off: **withheld** for head {head} at EVT {seq}, part {number}.\n\n{fence}text\n{part}\n{fence}"
-            ),
-            settled: false,
-        });
-        rest = &rest[end..];
-    }
-    Some(comments)
-}
-
-fn comments(msg: &Message) -> Result<Vec<Comment>, Handled> {
+fn comment(msg: &Message) -> Result<Option<Comment>, Handled> {
     // The subscription receives every role's result. Check the event contract
     // before deciding whether valid text belongs on a pull request.
     let (schema, outcome) = match (msg.env.kind.as_str(), msg.env.v) {
-        (SUBJECT, _) => return receipt(msg).map(|comment| comment.into_iter().collect()),
+        (SUBJECT, _) => return receipt(msg),
         (BLOCKED, 1) => ("evt.roles.blocked.v1", "blocked"),
         (DONE, 2) => ("evt.roles.done.v2", "passed"),
         _ => return Err(Handled::Refused("unsupported role result".into())),
@@ -187,8 +148,7 @@ fn comments(msg: &Message) -> Result<Vec<Comment>, Handled> {
     if !crate::schema::accepts(schema, &msg.body) {
         return Err(Handled::Refused("invalid role result".into()));
     }
-    Ok(architect_objection(msg)
-        .unwrap_or_else(|| contract_read(msg, outcome).into_iter().collect()))
+    Ok(contract_read(msg, outcome))
 }
 
 /// The comment's text, of a body that the schema accepts.
@@ -256,7 +216,6 @@ static OPENING: LazyLock<Regex> = LazyLock::new(|| {
         r"\A(?:Review receipt: \*\*(?:clean|findings)\*\* for head [0-9a-f]{40}, on main [0-9a-f]{40}",
         r"(?:, without what is in [0-9a-f]{40})?|",
         r"Designer contract read: \*\*(?:blocked|passed)\*\* for head [0-9a-f]{40} at EVT [0-9]+",
-        r"|Architect sign-off: \*\*withheld\*\* for head [0-9a-f]{40} at EVT [0-9]+, part [0-9]+",
         r")\.\n\n(`{3,})text\n",
     ))
     .expect("opening pattern")
@@ -383,21 +342,21 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
     let Some(cursor) = ingress.receipts.cursor(&msg.env.kind) else {
         return Handled::Done;
     };
-    let comments = match comments(msg) {
-        Ok(comments) if !comments.is_empty() => comments,
-        Ok(_) => return Handled::Done,
+    let comment = match comment(msg) {
+        Ok(Some(comment)) => comment,
+        Ok(None) => return Handled::Done,
         Err(refused) => return refused,
     };
     if cursor.leaves_out(&msg.place) {
         return Handled::Done;
     }
-    for comment in comments {
-        if take(ingress, hub, &comment, None).await.is_err() {
-            return Handled::Stuck("could not save the pull request comment".into());
+    match take(ingress, hub, &comment, None).await {
+        Ok(()) => {
+            cursor.passed(hub, &msg.place).await;
+            Handled::Done
         }
+        Err(_) => Handled::Stuck("could not save the pull request comment".into()),
     }
-    cursor.passed(hub, &msg.place).await;
-    Handled::Done
 }
 
 // An event that comes again does not change its saved comment.
@@ -450,12 +409,10 @@ pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<(
             continue;
         };
         while let Some(msg) = scan.next().await? {
-            if let Ok(comments) = comments(&msg) {
-                for comment in comments {
-                    take(ingress, hub, &comment, Some(&mut scan))
-                        .await
-                        .map_err(unread)?;
-                }
+            if let Ok(Some(comment)) = comment(&msg) {
+                take(ingress, hub, &comment, Some(&mut scan))
+                    .await
+                    .map_err(unread)?;
             }
         }
         scan.finish().await.map_err(unread)?;
