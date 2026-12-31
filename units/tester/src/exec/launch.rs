@@ -422,6 +422,24 @@ impl Launcher {
     /// Wait for cap itself to finish draining descendants. Retain unknown
     /// records and their tree claims, including legacy outer sessions.
     pub fn take_over(&self) -> io::Result<Survey> {
+        let survey = self.survey()?;
+        self.fenced.store(
+            !survey.unproven.is_empty() || survey.live != 0,
+            std::sync::atomic::Ordering::Release,
+        );
+        Ok(survey)
+    }
+    /// The same while live testers may have commands (hgl-ai#7288): those are left alone.
+    /// It never lifts a fence, which can be of a cap of this process.
+    pub fn take_over_beside(&self) -> io::Result<Survey> {
+        let survey = self.survey()?;
+        if !survey.unproven.is_empty() {
+            self.fenced
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(survey)
+    }
+    fn survey(&self) -> io::Result<Survey> {
         let Some(r) = &self.recorder else {
             return Ok(Survey::default());
         };
@@ -502,10 +520,6 @@ impl Launcher {
             }
         }
         s.live = r.records.live()?;
-        self.fenced.store(
-            !s.unproven.is_empty() || s.live != 0,
-            std::sync::atomic::Ordering::Release,
-        );
         Ok(s)
     }
 }

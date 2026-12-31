@@ -88,6 +88,27 @@ impl Line {
         self.limits.slots.into()
     }
 
+    /// Whether the extra places count too, one run at a time is all that this host has.
+    pub(super) fn one_at_a_time(&self) -> bool {
+        self.limits.slots.saturating_add(self.limits.short_slots) <= 1
+    }
+
+    /// Count the run `id` that an earlier tester still has. Which kind of place it has is
+    /// not known here: the ordinary ones fill first.
+    pub(super) fn hold(&mut self, id: &str, repo: &str, gate: bool) {
+        let at = match self.count(At::Runs) < self.limits.slots as usize {
+            true => At::Runs,
+            false => At::Short,
+        };
+        self.insert(Entry {
+            id: id.to_owned(),
+            gate,
+            repo: repo.to_owned(),
+            at,
+            usual: Usual::Unknown,
+        });
+    }
+
     pub(super) fn resize(&mut self, limits: Limits) -> bool {
         std::mem::replace(&mut self.limits, limits) != limits
     }
@@ -201,7 +222,7 @@ impl Line {
         true
     }
 
-    fn leave(&mut self, id: &str) {
+    pub(super) fn leave(&mut self, id: &str) {
         self.entries.retain(|e| e.id != id);
     }
 

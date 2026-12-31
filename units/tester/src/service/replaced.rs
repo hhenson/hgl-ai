@@ -240,7 +240,7 @@ mod tests {
                 let mut job = Box::pin(async move {
                     let cancel = Cancel::default();
                     let begun = AtomicBool::new(false);
-                    worker.run_job(bus, &name, &cancel, &begun).await
+                    worker.run_job(bus, &name, &cancel, &begun, &mut None).await
                 });
                 tokio::select! {
                     result = &mut job => panic!("ended before admission: {result:?}"),

@@ -104,7 +104,8 @@ async fn admitted_work_occupies_a_gate_place_and_a_transfer_cannot_repeat_it() {
     let cancel = Cancel::default();
     let begun = AtomicBool::new(false);
     {
-        let job = t.jobs.run_job(h.clone(), id, &cancel, &begun);
+        let mut held = None;
+        let job = (t.jobs).run_job(h.clone(), id, &cancel, &begun, &mut held);
         tokio::pin!(job);
         tokio::select! {
             result = &mut job => panic!("ended before admission: {result:?}"),
@@ -128,7 +129,9 @@ async fn admitted_work_occupies_a_gate_place_and_a_transfer_cannot_repeat_it() {
     let (peer, other) = two.tester("test-b", linux(), &[]);
     let worker = other.jobs.for_run(&moved.value);
     let begun = AtomicBool::new(false);
-    let result = worker.run_job(peer.clone(), id, &cancel, &begun).await;
+    let result = worker
+        .run_job(peer.clone(), id, &cancel, &begun, &mut None)
+        .await;
     assert!(!begun.load(Ordering::Relaxed));
     worker
         .finish(peer.as_ref(), id, &Err(result.unwrap_err()))

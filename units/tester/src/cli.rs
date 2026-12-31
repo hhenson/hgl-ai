@@ -252,7 +252,7 @@ pub async fn serve_lane(
             biased;
             Some(()) = stops.next() => {
                 worker.quiesce();
-                drain(&worker, next_stop(&mut stops)).await;
+                drain(&worker, h.as_ref(), &mut lock, next_stop(&mut stops)).await;
                 return Ok(());
             }
             up = service.start(Tester::new(contracts, worker.clone())) => up?,
@@ -277,14 +277,15 @@ pub async fn serve_lane(
         }
         tokio::select! {
             biased;
-            Some(()) = stops.next() => finish(&worker, running, &mut stops).await?,
+            Some(()) = stops.next() => finish(&worker, h.as_ref(), &mut lock, running, &mut stops).await?,
             _ = running.wait(|_| false) => running.join().await?,
         }
         Ok(())
     }
     .await;
-    // Keep tester.lock until any work dispatched before the error has ended,
-    // including takeover and scratch cleanup from an interrupted start.
+    // Where tester.lock was not handed over, keep it until any work dispatched
+    // before the error has ended, including takeover and scratch cleanup from
+    // an interrupted start.
     worker.shutdown().await;
     drop(lock);
     if standby {
@@ -328,7 +329,7 @@ pub(crate) async fn take_over(
     }
     let active = begin_unless_stopped(worker, h, stop).await?;
     if active {
-        tracing::info!("the other tester has ended: taking work");
+        tracing::info!("the other tester has let go: taking work");
     }
     Ok(active)
 }
@@ -369,6 +370,8 @@ async fn prepare<'a>(worker: &'a Worker, h: &Arc<dyn Hub>) -> Result<impl FnOnce
 /// Take no more messages and begin no more runs, and wait for those that run.
 async fn finish(
     worker: &Worker,
+    h: &dyn Hub,
+    lock: &mut Option<FileLock>,
     running: Running,
     stops: &mut (impl Stream<Item = ()> + Unpin),
 ) -> Result<()> {
@@ -384,19 +387,52 @@ async fn finish(
     if let Err(error) = &stopped {
         tracing::error!(%error, "the service failed as it stopped");
     }
-    drain(worker, again).await;
+    drain(worker, h, lock, again).await;
     Ok(stopped?)
 }
 
-async fn drain(worker: &Worker, again: impl Future<Output = ()>) {
+/// Wait for the runs. `lock` goes to a tester that waits for it as soon as only runs
+/// past their preparation are left, which that one leaves alone.
+async fn drain(
+    worker: &Worker,
+    h: &dyn Hub,
+    lock: &mut Option<FileLock>,
+    again: impl Future<Output = ()>,
+) {
+    const FORCED: &str = "stopped again: ending what still runs";
     let left = worker.at_work();
     if !left.is_empty() {
         tracing::info!(runs = %left.join(" "), "the exit waits for these");
     }
+    tokio::pin!(again);
+    tokio::select! {
+        biased;
+        () = worker.drained() => return,
+        () = &mut again => return tracing::warn!("{FORCED}"),
+        () = worker.can_hand_over(h) => {}
+    }
+    // Once begun this is not cut short: the lock must not go before it.
+    let handing = worker.hand_over();
+    tokio::pin!(handing);
+    let forced = tokio::select! {
+        biased;
+        () = &mut handing => false,
+        () = &mut again => {
+            tracing::warn!("{FORCED}");
+            worker.cancel_runs();
+            handing.await;
+            true
+        }
+    };
+    drop(lock.take());
+    tracing::info!("tester.lock is free: another tester takes work");
+    if forced {
+        return;
+    }
     tokio::select! {
         biased;
         () = worker.drained() => {}
-        () = again => tracing::warn!("stopped again: ending what still runs"),
+        () = again => tracing::warn!("{FORCED}"),
     }
 }
 

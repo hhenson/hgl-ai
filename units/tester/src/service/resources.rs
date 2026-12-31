@@ -31,6 +31,8 @@ struct Following {
     held: Option<Doc>,
     /// The hub did not say so far what is there now.
     unsure: bool,
+    /// Whether this tester still writes the row (`Worker::hand_over`).
+    reports: Arc<tokio::sync::Mutex<bool>>,
 }
 
 impl Worker {
@@ -189,6 +191,7 @@ impl Following {
             bucket: None,
             held: None,
             unsure: false,
+            reports: worker.reports.clone(),
         }
     }
 
@@ -459,6 +462,12 @@ impl Following {
         if row.get("idle_since").is_some_and(Value::is_null) {
             row["idle_since"] = utc_stamp(h.clock().now()).into();
         }
+        let reports = self.reports.clone().lock_owned().await;
+        if !*reports {
+            // The next tester's row is there now, with the runs of this one.
+            self.written = Some(row);
+            return;
+        }
         match replace(h, &self.name(), &row).await {
             Ok(()) => self.written = Some(row),
             Err(error) => tracing::warn!(%error, "showing the step figures needs retry"),
@@ -502,7 +511,8 @@ pub(crate) async fn standby(h: &dyn Hub, lane: &Lane, waiting: bool) -> Result<(
     let Some(d) = h.doc_get(&holder).await? else {
         return Ok(());
     };
-    let mut lease = json!({"standby_pid":pid,"slot_pid":d.value["slot_pid"]});
+    let mut lease = json!({"standby_pid":pid,"slot_pid":d.value["slot_pid"],
+        "beside":lane.beside()});
     if !lease["slot_pid"].is_number() {
         let live = lane.live.others()?;
         let mut running = Vec::new();
@@ -519,6 +529,31 @@ pub(crate) async fn standby(h: &dyn Hub, lane: &Lane, waiting: bool) -> Result<(
     let until = h.clock().now() + chrono::Duration::seconds(3 * REFRESH);
     lease["standby_until"] = utc_stamp(until).into();
     replace(h, &name, &lease).await
+}
+
+/// Wait until a standby of this host says that it can work beside the runs of `lane`. An
+/// older one never does: it would take the runs that go on here for those of a dead tester.
+pub(crate) async fn successor(h: &dyn Hub, lane: &Lane) {
+    let name = format!("doc.tester.standby.{}", lane.cfg.host);
+    let beside = lane.beside();
+    let follow = async || -> Result<()> {
+        let mut leases = h.doc_watch(&name).await?;
+        while let Some(lease) = leases.next().await {
+            let lease = lease?.value;
+            if present(h, &lease) && lease["beside"] == *beside {
+                return Ok(());
+            }
+        }
+        bail!("the watch ended")
+    };
+    while let Err(error) = follow().await {
+        tracing::warn!(%error, "cannot see whether another tester waits, retrying");
+        let clock = h.clock();
+        let wait = lane.figures().rules_retry_seconds;
+        clock
+            .until(clock.now() + chrono::Duration::seconds(wait.into()))
+            .await;
+    }
 }
 
 fn present(h: &dyn Hub, row: &Value) -> bool {

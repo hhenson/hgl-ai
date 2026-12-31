@@ -224,8 +224,8 @@ At the program's end each one left gets one attempt, all of them within
 outcome or stop the program.
 
 Each run saves its outcome before releasing its workspace. Failed sends retry on
-the hub clock. A stop waits for a send under way before it releases
-`tester.lock`, and leaves later retries to the next start. Restart restores
+the hub clock. A stop waits for a send under way before the tester lets
+the run go, and leaves later retries to the next start or to the tester that took over. Restart restores
 a saved final summary, finishes pending sends and ends interrupted work as not run. A recorded task closure
 also ends pending runs during recovery or publication retry. Recovery waits for cap's
 private result when the test may have started. Before authorizing the
@@ -284,14 +284,38 @@ seconds.
 One tester works in a `root` at a time, by `tester.lock`. One that starts while
 another has the lock is a standby: it sends its `up` and answers `health`, whose
 `standby` check says so, and takes no event and no other request. It gives such a
-request back, for the other tester or for itself later. Once the other has ended,
-however it ended, the standby takes the lock, ends the commands that were left,
-and only then takes work, first the runs that are still `queued`. In a roll the old
-tester thus sends the result of the test that it runs, and until its end the
-host starts no other. A signal ends a standby at once. A tester that is
+request back, for the other tester or for itself later. Once the lock is free the
+standby takes it, ends the commands that a dead tester left, and only then takes
+work, first the runs that are still `queued`. A signal ends a standby at once. A tester that is
 ending the commands that were left finishes that first, and keeps the lock until then
 (hgl-ai#4642). A standby that cannot take
 over, as where a launch record proves nothing, ends with the error.
+
+**In a roll the new tester starts tests while the old one finishes its own**
+(hgl-ai#7288). The old one gives `tester.lock` up once all that it still has are runs
+past their preparation. It keeps the file of each such run, `logs.live/<run>` below
+`root`, until the result is sent and the scratch is removed. The new tester:
+
+- counts those runs against the places of the host and shows them in `test resources`.
+  With one place the next run waits. With two, another one starts. It also writes that
+  row from then on;
+- leaves each of them alone and serves its log. When the old tester lets one go, also by
+  its death, the new one ends the commands that were left, frees the place, and ends the
+  run or finishes its sends as after a restart;
+- cannot stop them yet (hgl-ai#7289). `override end` of such a run is refused. A stop by
+  the lander or the end of its task ends it as not run, but only when its steps have ended,
+  and its output is removed after that;
+- removes no scratch but that of the runs that it takes over, and mounts none. The next
+  start that finds no such run does both.
+
+The old tester keeps the lock to its end, as before, where one of these is so:
+
+- there is no memory pool (`resources.concurrency` is 0) and more than one run at a time
+  is allowed, `short_slots` included. The pool counts the steps of both testers;
+- no standby waits that says that it can do this. An older version does not, nor does one
+  with another scratch, or with a pool where this one has none;
+- a request for [named programs](#named-programs-for-stack-diagnosis) still runs;
+- on Windows.
 
 When a fetch stops before its first step, the tester removes partial files
 and marks the run for return in the host index. It allows up to five seconds
@@ -890,7 +914,8 @@ two count for nothing, and all is as before.
 
 - **On a Mac**, with `scratch_memory_gib` above zero, the tester tries to mount an APFS
   disk of that size in memory at `/Volumes/<name>` with mode 0700. It does this after
-  taking `tester.lock`, also when a standby takes over. It leaves an existing mount alone.
+  taking `tester.lock`, also when a standby takes over, unless an earlier
+  tester still finishes runs. It leaves an existing mount alone.
   Other unmounted paths or a failed setup give a warning and the usual checks still apply.
 - **Together with `step_pool_gib`.** `scratch_memory_gib` is taken off the pool, after
   `step_pool_gib` and `step_reserve_gib` have set its size. Set it to the size of the disk,

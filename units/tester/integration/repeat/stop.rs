@@ -681,6 +681,83 @@ async fn service_roll_publishes_once_then_the_standby_runs_the_next_build() {
     server.abort();
 }
 
+/// hgl-ai#7288: the program of the old tester runs on, with its cap, while the new one
+/// takes over and tests another build.
+#[tokio::test]
+async fn a_program_of_the_old_tester_outlasts_the_start_of_the_next() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut gate = Gate::new();
+    // Both steps fit in the memory that a busy host has left.
+    let recipe = "repo='demo'\n[[step]]\nname='unit'\nrun='tests/check'\n\
+        parser='cargo'\nmemcap_gb=1\n";
+    let own = BTreeMap::from([("artifacts/pack/tests.toml".into(), recipe.into())]);
+    let (built, mut files) = pack_files(&p, own).await;
+    let build = built["body"]["id"].as_str().unwrap();
+    files.insert(format!("{build}:{CHECK}"), gate.program.clone());
+    let server = builder(&p, files).await;
+    let h = p.connect("tester");
+    let slot = || {
+        let resources = json!({"slots":2,"concurrency":1,"step_reserve_gib":0});
+        let cfg = json!({"host":"test-a","root":dir.path(),"resources":resources});
+        let (signal, signals) = futures::channel::mpsc::unbounded();
+        let pipes = gate.pipes();
+        let served = crate::cli::serve_lane(
+            h.clone(),
+            serde_json::from_value(cfg).unwrap(),
+            signals,
+            move |cfg| {
+                let mut lane = Lane::new(cfg)?;
+                lane.launcher.marks.push(pipes);
+                Ok(lane)
+            },
+        );
+        (signal, tokio::spawn(served))
+    };
+    let (stop, old) = slot();
+    let run = format!("doc.tester.run.{GATE_RUN}");
+    let mut first = h.doc_watch(&run).await.unwrap();
+    let mut lease = h.doc_watch("doc.tester.standby.test-a").await.unwrap();
+    p.give_raw("evt.builder.built.v1", &built).unwrap();
+    until(&mut first, runs_unit).await;
+    let (end, new) = slot();
+    until(&mut lease, |r| r["standby_pid"].is_number()).await;
+    gate.reached(until(&mut first, |r| r["published"] == true))
+        .await;
+    stop.unbounded_send(()).unwrap();
+
+    let next = another(&p, &built, "20261219-090503-ab12cd", |b| {
+        b["purpose"] = "artifact".into();
+        b["base_sha"] = b["head"].clone();
+        b["version"] = b["head"].clone();
+    })
+    .await;
+    p.give_raw("evt.builder.built.v1", &next).unwrap();
+    p.hub
+        .until(|_| !events(&p, "evt.tester.verdict").is_empty())
+        .await;
+    let verdict = &events(&p, "evt.tester.verdict")[0];
+    assert_eq!(verdict.body["build"], next["body"]["id"]);
+    assert_eq!(verdict.body["status"], "pass");
+    assert!(!old.is_finished());
+    let row = h.doc_get(&run).await.unwrap().unwrap().value;
+    assert_eq!(row["status"], "running", "{row}");
+
+    gate.open();
+    old.await.unwrap().unwrap();
+    let row = h.doc_get(&run).await.unwrap().unwrap().value;
+    assert_eq!(
+        (&row["status"], &row["published"]),
+        (&json!("pass"), &json!(true))
+    );
+    end.unbounded_send(()).unwrap();
+    new.await.unwrap().unwrap();
+    assert_eq!(events(&p, "evt.tester.verdict").len(), 2);
+    assert!(events(&p, "evt.tester.not_run").is_empty());
+    server.abort();
+}
+
 /// hgl-ai#4642: a stop while the start waits for the cap of a former tester. The next
 /// tester could not start beside that wait, so `tester.lock` is held to its end.
 #[tokio::test]
