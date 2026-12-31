@@ -765,6 +765,92 @@ boot, or one without that evidence, is no running version.
 Until then the watcher keeps v2 and v4, and both stay for the readers and the stored
 events that have them.
 
+## Full runs of a fixed main
+
+The operator sends `req.builder.run.v4` once per recipe platform, with a common
+`batch`, repository and full commit SHA. For a unit under `units/`, the matrix
+is `platforms` in its `unit.toml` at that SHA. For `repository`, `kit` and
+`contracts`, the builder reads `builder.main_platforms.<repo>.units.<unit>`
+in its own host settings, falling back to `builder.main_platforms.<repo>.platforms`
+if the unit entry is absent. Each entry is an array of platform pairs maintained
+to match the corresponding landing settings. The builder reads its own table.
+An OS-only entry means `linux-x86_64`, `macos-arm64` (`mac` or `macos`), or
+`windows-x86_64`, respectively. Wire `aarch64` is platform suffix `arm64`.
+Refuse admission if the matrix cannot be resolved or omits the requested pair.
+Step filters do not supply pairs. A host may take a pair only if it can run it.
+The caller keeps one build ID per (unit, platform, arch) in the batch.
+
+The builder requires the hub-authenticated `operator` identity, and verifies that
+the requested head is the tip or an ancestor of the configured primary's
+`refs/heads/main` at admission. Refuse if identity or membership cannot be verified.
+Acceptance replies with the build ID. Copy the observed tip into `main_head`.
+Before replying or scheduling work, atomically claim the build ID with its
+authenticated request and admission. An exact replay uses the same envelope
+and build IDs, sender and body. Return the recorded acceptance, and resume any
+unfinished work under the same record and exclusive claim. A terminal record
+returns its stored admission without starting work again. Refuse a different
+request under either ID without changing the record. Store the tester
+reservation in the passing record before publishing, and reuse it on recovery
+or republication.
+Check out exactly `head` on every host and take the build recipe and test recipe
+from that commit even if main moves. Apply `main-envelope.v1` to every main
+request and outcome on the wire, including tester lifecycle messages. Where
+`about` gives a repository or head, it must agree with the body. Reject any
+issue or PR scope. Match persisted request and result identities, including
+the platform pair, before acting on them.
+
+Run all steps applicable to main and the requested OS and architecture, in
+recipe order with dependencies. An absent trigger includes main. Honor
+platform exclusions declared by the recipe and bypass changed-path filters.
+Use the same rules for the complete main test plan. Run each applicable test
+step once, or hand off an empty plan if the recipe defines no test steps.
+For pass, fail and skipped outcomes, reconcile the rows with the resolved recipe
+or test plan in order, with every step exactly once. Give reasons for trigger and
+platform skips and for work blocked by a dependency or an earlier failure.
+A not-run or stopped outcome records the rows it reached, or none if no recipe
+was resolved. No terminal outcome carries a running row. A pass
+requires every applicable step to pass and every skipped row to match a recipe
+skip. Dependency skips or unfinished applicable work cannot count as a pass.
+A skipped test verdict requires no applicable steps. Main work carries no merge,
+gate, compile-only reservation, reuse claim or release authority.
+
+The builder persists `doc.builder.build.v5`, publishes `evt.builder.built.v5`
+after pass or fail and uses `evt.builder.not_run.v2` for work that cannot run
+or is stopped. On pass it reserves one tester run ID, records the full test
+plan, and keeps the matching artifact pack available through the test run.
+Fail and not-run give no tester handoff. A pass or fail of the release unit
+names its packed inputs under `packing.v1`. The tester verifies the event sender
+and matches the event to the persisted passing build by ID, repository, fixed
+head, tree, unit, platform pair and originating ask. Require the full handoff
+to match, including the reserved run ID and ordered plan. Deduplicate and claim
+the run using the persisted reservation. The tester reads the resource inventory
+from that same build record and requires any event rows to agree. The record
+keeps the complete `summary.v1` resource rows, including missing resources, and
+may omit the inventory only if there are no rows. Fetch the pinned artifacts
+by build ID and verify their digests under `file.tester.tests.v3`.
+The test record `doc.tester.run.v3` retains the verified passing event. The
+tester emits `evt.tester.run.v2` for lifecycle and `evt.tester.verdict.v3`
+after pass, fail or a plan with no applicable tests, and `evt.tester.not_run.v2`
+when tests cannot run or are stopped. A plan with no applicable tests ends as
+`skipped` with its reason and any recipe skip rows. The platform's outcome
+includes both build and test state where a handoff exists.
+
+For each verdict, persist and publish the same `tests` summary. The tester
+totals the case counts it obtained from the final attempts and records how many
+executed steps supplied no case counts in `tests.unreported_steps`. Those
+steps still have execution outcomes. Recipe skips do not add test cases.
+An empty or wholly skipped plan has zero totals and zero unreported steps.
+Copy the three case totals into lifecycle `ended.counts` from the persisted
+summary, with `ended.passed` true only for a passing verdict. Readers use the
+recorded totals and never infer missing case counts from step outcomes.
+
+Deploy readers of these main-only versions before enabling the operator request
+and builder event writers. The tester consumes the new built event and writes
+the new run record and outcomes together. `req.tester.run.v1` remains a direct
+request for its existing kinds. Existing writers retain their versions for
+their existing purposes. Landing and release readers exclude main runs from
+proof. Scheduling, reporting and monitoring belong to hgl-ai#7595.
+
 ## Rights follow the names
 
 A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.
