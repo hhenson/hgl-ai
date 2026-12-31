@@ -152,14 +152,23 @@ struct Status {
     own: bool,
 }
 
+// Only Windows gives them.
+#[cfg_attr(not(windows), allow(dead_code))]
+enum Started {
+    Yes,
+    /// Windows cannot start this service, and why.
+    Refused(String),
+}
+
 /// The service manager. What a call changes is on the disk when it returns.
 trait Manager {
     /// All of one moment. `program`: what the service starts. It tells its process from any
     /// other while Windows does not vouch for the process ID.
     fn status(&self, service: &str, program: &Path) -> Result<Status>;
     fn set_startup(&self, service: &str, startup: Startup) -> Result<()>;
-    /// Also if it runs already: Windows can have started it after a crash.
-    fn start(&self, service: &str) -> Result<()>;
+    /// Also if it runs already: Windows can have started it after a crash. An error says
+    /// nothing of the service.
+    fn start(&self, service: &str) -> Result<Started>;
     /// Tell it to stop. It is no error if it takes no such word now.
     fn stop(&self, service: &str) -> Result<()>;
     /// Tell it to stop, end its process at once and wait for that. The process is known for
@@ -223,6 +232,8 @@ struct Pair<'a> {
     before: Option<Place>,
     /// For a slot that this run started: the last event before that, or the last one read.
     since: [Option<Place>; 2],
+    /// Why Windows refused the last start of a slot, until its health is asked for.
+    refused: [Option<String>; 2],
 }
 
 fn at(slot: Slot) -> usize {
@@ -258,6 +269,7 @@ impl<'a> Pair<'a> {
             digest: None,
             before: None,
             since: [None, None],
+            refused: [None, None],
         })
     }
 
@@ -542,7 +554,12 @@ impl<'a> Pair<'a> {
         if status.startup == Startup::Never {
             self.set_startup(slot, Startup::Demand)?;
         }
-        self.manager.start(self.config.service(slot))
+        // The check that follows each start fails by it, and does what a failure needs.
+        self.refused[at(slot)] = match self.manager.start(self.config.service(slot))? {
+            Started::Yes => None,
+            Started::Refused(why) => Some(why),
+        };
+        Ok(())
     }
 
     async fn stop(&self, slot: Slot) -> Result<()> {
@@ -592,6 +609,9 @@ impl<'a> Pair<'a> {
         let until = Instant::now() + self.healthy_time();
         let unhealthy = |why: String| anyhow::Error::from(Unhealthy { slot, why });
         let (mut first, mut id, mut fails) = (None, None, false);
+        if let Some(why) = self.refused[at(slot)].take() {
+            return Err(unhealthy(format!("Windows does not start it: {why}")));
+        }
         let mut last = unhealthy("its service does not report that it runs".into());
         loop {
             let status = self.status(slot)?;

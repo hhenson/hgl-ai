@@ -1,5 +1,5 @@
 //! The service manager of Windows, and what else only Windows has.
-use super::{Manager, Process, SOON, Startup, State, Status, Time, tell};
+use super::{Manager, Process, SOON, Started, Startup, State, Status, Time, tell};
 use anyhow::{Context as _, Result, bail, ensure};
 use std::ffi::OsStr;
 use std::io;
@@ -9,8 +9,8 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_PARAMETER, ERROR_NOT_ALL_ASSIGNED, ERROR_SERVICE_ALREADY_RUNNING,
-    ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_NEVER_STARTED, ERROR_SERVICE_NOT_ACTIVE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DATABASE_LOCKED, ERROR_SERVICE_NEVER_STARTED,
+    ERROR_SERVICE_NOT_ACTIVE, ERROR_SHUTDOWN_IN_PROGRESS, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_DEBUG_NAME,
@@ -378,16 +378,22 @@ impl Manager for Windows {
         flush(name).with_context(|| format!("cannot save the start of {name}"))
     }
 
-    fn start(&self, name: &str) -> Result<()> {
+    fn start(&self, name: &str) -> Result<Started> {
+        /// Of Windows at this moment, and not of the service.
+        const PASSING: [u32; 2] = [ERROR_SERVICE_DATABASE_LOCKED, ERROR_SHUTDOWN_IN_PROGRESS];
         let service = self.service(name, SERVICE_START)?;
         // SAFETY: the service is open and gets no arguments.
         if unsafe { StartServiceW(service.0, 0, null()) } == 0 {
             let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING as i32) {
+            let is = |code: u32| error.raw_os_error() == Some(code as i32);
+            if PASSING.into_iter().any(is) {
                 return Err(error).with_context(|| format!("cannot start {name}"));
             }
+            if !is(ERROR_SERVICE_ALREADY_RUNNING) {
+                return Ok(Started::Refused(error.to_string()));
+            }
         }
-        Ok(())
+        Ok(Started::Yes)
     }
 
     fn stop(&self, name: &str) -> Result<()> {

@@ -18,6 +18,8 @@ fn sum(release: &str) -> String {
 /// What a program does once it is started.
 #[derive(Clone, Copy, PartialEq)]
 enum Way {
+    /// Windows does not even start it.
+    Refused,
     Crashes,
     Hangs,
     FailsACheck,
@@ -61,6 +63,10 @@ struct Inner {
     away: bool,
     /// The hub does not even refuse.
     stalls: bool,
+    /// The service manager takes no start now, whatever the service.
+    locked: bool,
+    /// After this many looks at it an old process has done its work.
+    drains: Option<usize>,
     /// Who takes the next request.
     turn: usize,
     log: Vec<String>,
@@ -95,6 +101,8 @@ impl World {
                 only: None,
                 away: false,
                 stalls: false,
+                locked: false,
+                drains: None,
                 turn: 0,
                 log: vec![],
             }),
@@ -245,8 +253,17 @@ fn index(service: &str) -> usize {
 
 impl Manager for World {
     fn status(&self, service: &str, program: &Path) -> Result<Status> {
-        let inner = self.inner.lock().unwrap();
-        let svc = &inner.slots[index(service)];
+        let mut inner = self.inner.lock().unwrap();
+        let inner = &mut *inner;
+        let svc = &mut inner.slots[index(service)];
+        if let Some(looks) = &mut inner.drains
+            && svc.state == State::Stopping
+        {
+            *looks = looks.saturating_sub(1);
+            if *looks == 0 {
+                (svc.state, svc.process) = (State::Stopped, None);
+            }
+        }
         assert_eq!(
             program,
             self.path(["a", "b"][index(service)]).join("unit.exe")
@@ -269,10 +286,11 @@ impl Manager for World {
         Ok(())
     }
 
-    fn start(&self, service: &str) -> Result<()> {
+    fn start(&self, service: &str) -> Result<Started> {
         let program = self.path(["a", "b"][index(service)]).join("unit.exe");
         let release = fs::read_to_string(program)?;
         let mut inner = self.inner.lock().unwrap();
+        ensure!(!inner.locked, "locked");
         inner.log.push(format!("{service} start"));
         inner.pids += 1;
         let process = Process {
@@ -282,7 +300,10 @@ impl Manager for World {
         let way = inner.way([A, B][index(service)], &release);
         let svc = &mut inner.slots[index(service)];
         if svc.state != State::Stopped {
-            return Ok(());
+            return Ok(Started::Yes);
+        }
+        if way == Some(Way::Refused) {
+            return Ok(Started::Refused("the logon failed".into()));
         }
         ensure!(svc.startup != Startup::Never, "disabled");
         (svc.runs, svc.failed) = (release.clone(), way == Some(Way::Crashes));
@@ -296,7 +317,7 @@ impl Manager for World {
             let up = up(&release, process);
             inner.ups.push(up);
         }
-        Ok(())
+        Ok(Started::Yes)
     }
 
     fn stop(&self, service: &str) -> Result<()> {
@@ -496,6 +517,7 @@ async fn a_file_with_another_digest_changes_nothing() {
 #[tokio::test(start_paused = true)]
 async fn a_version_that_does_not_get_healthy_goes_by_itself() {
     for (way, why) in [
+        (Way::Refused, "Windows does not start it: the logon failed"),
         (Way::Crashes, "it ended"),
         (Way::Hangs, "does not report that it runs"),
         (Way::FailsACheck, "its check disk fails"),
@@ -754,7 +776,13 @@ async fn a_silent_hub_is_no_failure_of_a_version() {
 /// the other slot serves, and the version before does not get up in the slot in charge.
 #[tokio::test(start_paused = true)]
 async fn a_replacement_that_fails_leaves_the_slot_that_serves() {
-    for way in [Way::Crashes, Way::Hangs, Way::FailsACheck, Way::Silent] {
+    for way in [
+        Way::Refused,
+        Way::Crashes,
+        Way::Hangs,
+        Way::FailsACheck,
+        Way::Silent,
+    ] {
         for cut in [Step::End(B), Step::Copy(B)] {
             let world = World::new();
             world.roll(V3).await.unwrap();
@@ -778,6 +806,75 @@ async fn a_replacement_that_fails_leaves_the_slot_that_serves() {
             world.roll(V1).await.unwrap();
         }
     }
+}
+
+/// The version before starts in the slot where it was, once its old process is done, and a roll
+/// is possible then. `cut`: the command before `mend` ended there, or did not.
+#[tokio::test(start_paused = true)]
+async fn a_replacement_that_windows_does_not_start_leaves_a_way_out() {
+    for cut in [None, Some(Step::Copy(B)), Some(Step::Start(B))] {
+        let world = World::new();
+        world.roll(V3).await.unwrap();
+        {
+            let inner = &mut world.inner.lock().unwrap();
+            (inner.only, inner.ways) = (Some(B), vec![(V2, Way::Refused)]);
+            inner.drains = Some(3600);
+        }
+        if let Some(cut) = &cut {
+            let mut pair = world.pair();
+            let steps = pair::back(&pair.seen().await.unwrap()).unwrap();
+            let cut = steps.iter().position(|s| s == cut).unwrap();
+            pair.run(&steps[..=cut]).await.unwrap();
+            drop(pair);
+            world.call(Verb::Mend).await.unwrap();
+        } else {
+            let e = world.call(Verb::Back).await.unwrap_err();
+            assert!(format!("{e:#}").contains("the pair is mended"), "{e:#}");
+        }
+        let (seen, look) = world.look().await;
+        assert_eq!((look.in_charge, look.needs), (Some(A), Needs::Nothing));
+        assert_eq!(seen.a.release.as_deref(), Some(V2));
+        assert_eq!(world.startup(A), Startup::Boot);
+        assert_eq!((world.pid(B), world.startup(B)), (None, Startup::Never));
+        world.roll(V1).await.unwrap();
+    }
+}
+
+/// The host restarted in the switch, and Windows does not start the new version any more.
+#[tokio::test(start_paused = true)]
+async fn a_switch_to_a_version_that_windows_does_not_start_goes_back() {
+    let world = World::new();
+    let mut pair = world.pair();
+    let file = world.package(V3);
+    pair.files.stage(B, &file, &sum(V3)).unwrap();
+    pair.digest = Some(sum(V3));
+    let steps = pair::roll(&pair.seen().await.unwrap(), V3).unwrap();
+    let switch = Step::Journal(Selection::Switching(B));
+    let cut = steps.iter().position(|s| *s == switch).unwrap();
+    pair.run(&steps[..=cut]).await.unwrap();
+    drop(pair);
+    world.inner.lock().unwrap().ways.push((V3, Way::Refused));
+    world.reboot();
+    let done = world.call(Verb::Mend).await.unwrap();
+    assert_eq!(done.value["in_charge"], "a");
+    assert_eq!(world.startup(B), Startup::Never);
+}
+
+/// It says nothing of the version, so that one is not judged.
+#[tokio::test(start_paused = true)]
+async fn a_service_manager_that_takes_no_start_now_is_no_failure_of_a_version() {
+    let world = World::new();
+    world.roll(V3).await.unwrap();
+    world.inner.lock().unwrap().locked = true;
+    let e = world.call(Verb::Back).await.unwrap_err();
+    assert!(format!("{e:#}").contains("`mend` is needed"), "{e:#}");
+    let journal = world.files().unwrap().journal().unwrap();
+    assert_eq!(journal, Some(Selection::Active(B)));
+    assert_eq!(world.startup(A), Startup::Boot);
+    world.inner.lock().unwrap().locked = false;
+    let done = world.call(Verb::Mend).await.unwrap();
+    assert_eq!(done.value["in_charge"], "b");
+    assert_eq!(done.value["b"]["release"], V2);
 }
 
 /// Windows was quicker than the command, so the `up` is there before the start.

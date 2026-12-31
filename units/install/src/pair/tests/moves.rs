@@ -187,7 +187,7 @@ impl Io for Played {
         panic!("a service answers over the hub")
     }
 
-    fn confined(&self, _: &Host, _: &Path) -> Result<bool> {
+    fn confined(&self, _: &Host, _: &Path, _: &[PathBuf]) -> Result<bool> {
         panic!("no turn starts a service")
     }
 
