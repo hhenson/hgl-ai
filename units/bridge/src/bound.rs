@@ -2322,7 +2322,9 @@ mod tests {
         let name = "worker.pin.demo.12";
         let value = json!({
             "seat":{"kind":"worker","role":"pin","repo":"demo","issue":12},
-            "bindings":[{"number":1,"host":"one"}]
+            "repo":"demo",
+            "issue":12,
+            "bindings":[{"number":1,"host":"one","proven":true,"step":"dec-pin"}]
         });
         let at = bus
             .hub
