@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "file.builder.recipe.v3: The build recipe recipe.toml read as JSON. It accepts every file.builder.recipe.v2 file and keeps its reader checks. The file carries no version. Each build step follows step.v3. A resource can name a pinned [[git]] entry and a lock file (resource.v1). Only a landed recipe can populate the shared store. A pull request that changes the recipe builds its own private entry.",
+  "type": "object",
+  "properties": {
+    "repo": {"$ref": "file.builder.recipe.v2.schema.json#/properties/repo"},
+    "unit": {"$ref": "file.builder.recipe.v2.schema.json#/properties/unit"},
+    "flakes": {"$ref": "file.builder.recipe.v2.schema.json#/properties/flakes"},
+    "env": {"$ref": "file.builder.recipe.v2.schema.json#/properties/env"},
+    "inert": {"$ref": "file.builder.recipe.v2.schema.json#/properties/inert"},
+    "step": {"type": "array", "items": {"$ref": "step.v3.schema.json"}},
+    "resource": {"$ref": "file.builder.recipe.v2.schema.json#/properties/resource"},
+    "source": {"$ref": "file.builder.recipe.v2.schema.json#/properties/source"},
+    "git": {"$ref": "file.builder.recipe.v2.schema.json#/properties/git"},
+    "generated": {"$ref": "file.builder.recipe.v2.schema.json#/properties/generated"},
+    "left_out": {"$ref": "file.builder.recipe.v2.schema.json#/properties/left_out"}
+  },
+  "required": ["repo", "step"]
+}

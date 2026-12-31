@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.builder.v4 (hgl-ai#7444): the builder's ways out (card, \"The way out\"), as the body of `req.builder.override`: `override.v2`, with its bounds, and what each way names. The reply and the record are `reply.v1` and `override-record.v1`. New, which a closed list takes only with the next number: `first`. The other ways are v3's, unchanged. v3 stays while a `unit.toml` or a schema names it.",
+  "$ref": "../common/override.v2.schema.json",
+  "type": "object",
+  "properties": {
+    "way": {
+      "enum": [
+        "end",
+        "fresh",
+        "without",
+        "recipe",
+        "tree-remove",
+        "settle",
+        "retire",
+        "resume",
+        "first",
+        "skip",
+        "unskip"
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "override.builder.v3.schema.json#/oneOf/0"
+    },
+    {
+      "$ref": "override.builder.v3.schema.json#/oneOf/1"
+    },
+    {
+      "$ref": "override.builder.v3.schema.json#/oneOf/2"
+    },
+    {
+      "$ref": "override.builder.v3.schema.json#/oneOf/3"
+    },
+    {
+      "$ref": "override.builder.v3.schema.json#/oneOf/4"
+    },
+    {
+      "$ref": "override.builder.v3.schema.json#/oneOf/5"
+    },
+    {
+      "$ref": "override.builder.v3.schema.json#/oneOf/6"
+    },
+    {
+      "$ref": "override.builder.v3.schema.json#/oneOf/7"
+    },
+    {
+      "$ref": "override.builder.v3.schema.json#/oneOf/8"
+    },
+    {
+      "description": "`first BUILD` (override a constraint): one queued build goes before every other build in the queue of its host, whatever their kind, label or waiting time. A second `first` goes before the first one, and one for a build that was put first already puts it at the front again. The same request given again moves nothing. The place holds until the build starts or ends, also over a restart of the builder. It changes the order alone: nothing that runs is stopped, and the build still waits for what it needs, such as its checkout, memory or the end of a drain. Another build may start while it cannot. The command names the host of the build's record in `env.host`. A request that names no host is taken by any builder, and none passes it on: that builder acts only where the build is in its own queue. The override's record names `queue-order` in `set_aside`. Refused, with nothing changed: where the build is not queued, since it runs, is paused, has ended or was accepted and has no host yet (the refusal says which); where it is in the queue of another host than that of the builder that took the request, whether or not the request named a host (the refusal names that host); and where no build has that ID.",
+      "properties": {
+        "way": {
+          "const": "first"
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "description": "The queued build.",
+              "type": "string",
+              "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      }
+    }
+  ]
+}

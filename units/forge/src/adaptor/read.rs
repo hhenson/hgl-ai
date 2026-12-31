@@ -666,6 +666,7 @@ impl Ingress {
             && item["state"] == "open"
             && let Some(head) = crate::sha_at(&item, "/head/sha")
         {
+            self.anchors.put((repo.repo.clone(), number));
             let claims = self.claims.tracking(repo, &item);
             // A scan or webhook can see the same lagging PR index as
             // Ready. Keep the exact tip and retry the entire snapshot
