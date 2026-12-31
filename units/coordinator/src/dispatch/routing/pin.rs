@@ -31,7 +31,7 @@ pub(super) enum Recheck {
 
 /// The bridge leaves the writer's end intact when a later round pays its
 /// debt. Only the completion of this particular end proves its push.
-fn pushed_head(turn: &Value) -> Option<&str> {
+pub(super) fn pushed_head(turn: &Value) -> Option<&str> {
     let body = &turn["body"];
     let done = &turn["owed"]["done"]["body"];
     let proof = if body["forge_has"] == true {

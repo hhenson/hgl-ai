@@ -242,7 +242,67 @@ enum Handed {
     Waits,
 }
 
+/// The head that the forge has of the worker's branch, by the last turn that
+/// proves its push. A turn that cannot write can be a probe on its own branch.
+fn pushed(doc: &Value) -> Option<&str> {
+    let turns = doc["turns"].as_array()?.iter().rev();
+    turns
+        .filter(|turn| turn["body"]["can_write"] == true)
+        .find_map(pin::pushed_head)
+}
+
 impl Row {
+    /// Whether this refusal is of a head that the branch has left (`moved`), and
+    /// the present head has a Ready build or its release run that is open or has
+    /// passed. Its answer moves the task on, and a turn for the refusal would
+    /// only move the head again (#7316).
+    async fn moved_on(&self, hub: &dyn Hub, back: &HandBack, reads: usize) -> Result<bool> {
+        let refused = self.refused_ready.as_ref();
+        if !refused.is_some_and(|r| r.cause == "moved" && r.ready().is(&back.ready())) {
+            return Ok(false);
+        }
+        let worker = self.task.worker("impl");
+        let Some(doc) = closing::worker_doc(hub, &worker).await? else {
+            return Ok(false);
+        };
+        let now = pushed(&doc);
+        for ask in doc["asks"].as_array().into_iter().flatten() {
+            if ask["kind"] == "build"
+                && ask["purpose"] == "ready"
+                && self
+                    .builds_now(hub, &doc, ask, (now, &back.head), reads)
+                    .await?
+            {
+                return Ok(true);
+            }
+        }
+        let Some(now) = now.filter(|now| *now != back.head) else {
+            return Ok(false);
+        };
+        // The running turn took in the pass, and its Ready is still to come.
+        let matched = doc["turn"]["matched"].as_object();
+        let matched = matched.into_iter().flat_map(|m| m.values());
+        let admitted: Vec<_> = matched.filter(|ask| ask["purpose"] == "ready").collect();
+        tested::passed_at(hub, &self.routing.tested, &admitted, now, reads).await
+    }
+
+    /// Whether this open ask is for the present head and still gets an answer.
+    async fn builds_now(
+        &self,
+        hub: &dyn Hub,
+        doc: &Value,
+        ask: &Value,
+        (now, refused): (Option<&str>, &str),
+        reads: usize,
+    ) -> Result<bool> {
+        let Some(head) = rerun::builds_at(hub, ask, &self.reruns, reads).await? else {
+            return Ok(false);
+        };
+        // A turn asks at the head that it pushed, before its own end is on record.
+        let running = ask["turn"].is_string() && ask["turn"] == doc["turn"]["id"];
+        Ok(head != refused && (running || now == Some(head.as_str())))
+    }
+
     /// Drop any pending refused-Ready escalation whose decision is already out
     /// once a later turn of the implementor has started.
     pub(super) async fn drop_unserved_escalations(
@@ -368,8 +428,9 @@ impl Handling<'_> {
         Ok(None)
     }
 
-    /// Send what is kept. A newer Ready or the task's end takes back what did
-    /// not go out; a note that did still gets its decision.
+    /// Send what is kept. A newer Ready, the task's end or, for a Ready that the
+    /// branch has left, the Ready work of its present head takes back what did not
+    /// go out; a note that did still gets its decision.
     pub(in crate::dispatch) async fn hand_back(
         &self,
         hub: &dyn Hub,
@@ -380,9 +441,14 @@ impl Handling<'_> {
         let mut at = 0;
         while let Some(back) = j.row.unserved.get(at).cloned() {
             let newest = j.row.review.newest_ready();
-            let current =
-                !j.row.work.ended && newest.is_none_or(|(at, _)| !at.newer(&back.ready()));
             let held = self.landing.followed(&j.row.task.repo) || j.row.held;
+            let mut current =
+                !j.row.work.ended && newest.is_none_or(|(at, _)| !at.newer(&back.ready()));
+            // While it is held nothing goes out, and this is asked again after.
+            if current && !held {
+                let reads = self.tuning.get().history_reads;
+                current = !Box::pin(j.row.moved_on(hub, &back, reads)).await?;
+            }
             match self.hand(hub, j, &back, current, held).await? {
                 Handed::Unsure => {
                     self.held_now(hub, j, rev, trigger).await?;
