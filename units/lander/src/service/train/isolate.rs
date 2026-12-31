@@ -30,24 +30,20 @@ async fn blame(h: &dyn Hub, gate: &TrainGate, search: &Search, ask: &LandAsk) ->
     let without = match before {
         [] => String::new(),
         _ => format!(
-            " (it passes with only the changes before this one, {}: this change fails by \
-             itself or together with those)",
+            " (passes with only {}; fails with this change)",
             some_of(before)
         ),
     };
     let tip = &gate.members[search.bad - 1].staged.merge[..12];
-    let mut why = format!("on train tip {tip}{without}: ");
-    let failures = std::iter::once(&search.failure).chain(&search.siblings);
-    let mut left = 1 + search.siblings.len();
-    for failure in failures {
-        let room = LINE.saturating_sub(why.len() + 2 * (left - 1)) / left;
-        why.push_str(&failure.told(&failure.evidence(h).await?, ask, room));
-        left -= 1;
-        if left > 0 {
-            why.push_str(". ");
-        }
+    let mut records = Vec::new();
+    for failure in std::iter::once(&search.failure).chain(&search.siblings) {
+        records.push((failure, failure.evidence(h).await?));
     }
-    Ok(why)
+    Ok(plan::TrainFailure::told(
+        &records,
+        ask,
+        &format!("on train tip {tip}{without}: "),
+    ))
 }
 
 /// These changes, on a line that also has to have the failed work: of many, the last ones.
@@ -394,18 +390,18 @@ mod tests {
         });
         let said = "step test: a::one: left is not right; src/a.rs: no such name";
         assert_eq!(
-            failed.told(&record, &ask, LINE),
+            plan::TrainFailure::told(&[(&failed, record.clone())], &ask, ""),
             format!("{failed}: {said}")
         );
         record["tests"] = json!(null);
         record["errors"] = json!([]);
         record["steps"][1]["reason"] = json!("exit code 101");
         assert_eq!(
-            failed.told(&record, &ask, LINE),
+            plan::TrainFailure::told(&[(&failed, record)], &ask, ""),
             format!("{failed}: step test: exit code 101")
         );
         assert_eq!(
-            failed.told(&json!({}), &ask, LINE),
+            plan::TrainFailure::told(&[(&failed, json!({}))], &ask, ""),
             format!("{failed}: no step is named")
         );
     }
@@ -431,9 +427,9 @@ mod tests {
             "tests":{"failures":[{"step":"unit","name":"suite","message":message},
                 {"step":"doc","name":"case","message":"error: missing link"}]}
         });
-        let room = LINE - "on train tip 123456789abc: ".len();
-        let why = failed.told(&record, &ask, room);
-        assert!(why.len() <= room, "{why}");
+        let records = [(&failed, record)];
+        let why = plan::TrainFailure::told(&records, &ask, "on train tip 123456789abc: ");
+        assert!(why.len() <= LINE, "{why}");
         for text in [
             "tests failed: run-1",
             "step unit: suite:",
@@ -449,10 +445,63 @@ mod tests {
         assert!(!why.contains("step fmt"), "{why}");
         assert!(why.ends_with("hgl-ai test log run-1"), "{why}");
         ask.issue = Some(13);
-        let other = failed.told(&record, &ask, room);
+        let other = plan::TrainFailure::told(&records, &ask, "");
         assert!(
             other.contains("run-1") && !other.contains("hgl-ai test log"),
             "{other}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blame_reserves_the_names_and_log_commands_across_siblings() -> Result<()> {
+        let (_, _, gate) = gated(&["alpha", "bravo"])?;
+        let (mut ask, _) = member(2, "bravo");
+        ask.issue = Some(12);
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let mut search = search("bravo", (1, 2));
+        let long = "x".repeat(90);
+        for (i, unit) in ["bravo", "alpha"].into_iter().enumerate() {
+            let build = format!("20261220-080000-ab000{i}");
+            let run = format!("20261220-090000-ab000{i}");
+            let built = hub
+                .connect("builder")
+                .doc_create(&format!("doc.builder.build.{build}"), json!({"id":build}))
+                .await?;
+            let record = json!({
+                "repo":"demo", "id":run, "build":build, "about":{"issue":12},
+                "steps":[{"name":if i == 0 { &long } else { "unit" }, "status":"fail",
+                          "reason":"a".repeat(LINE)},
+                         {"name":"doc","status":"fail","reason":"failed"}]
+            });
+            let tested = hub
+                .connect("tester")
+                .doc_create(&format!("doc.tester.run.{run}"), record)
+                .await?;
+            let mut saved = json!(failure(unit));
+            saved["build"] = json!(build);
+            saved["build_revision"] = json!(built.0);
+            saved["run"] = json!([run, tested.0]);
+            let failure = serde_json::from_value(saved)?;
+            if i == 0 {
+                search.failure = failure;
+            } else {
+                search.siblings.push(failure);
+            }
+        }
+        let why = blame(&hub.connect("lander"), &gate, &search, &ask).await?;
+        assert!(
+            why.len() <= LINE && why.starts_with("on train tip"),
+            "{why}"
+        );
+        assert!(
+            why.contains(&format!("step {long}:")) && why.contains("step unit:"),
+            "{why}"
+        );
+        assert_eq!(why.matches("step doc:").count(), 2, "{why}");
+        for id in ["20261220-090000-ab0000", "20261220-090000-ab0001"] {
+            assert!(why.contains(&format!("tests failed: {id}")), "{why}");
+            assert!(why.contains(&format!("hgl-ai test log {id}")), "{why}");
+        }
+        Ok(())
     }
 }

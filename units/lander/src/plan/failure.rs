@@ -1,9 +1,9 @@
 //! A failed event can narrow a train only with the exact work behind it.
 //! Never interpret the text of a log or a refusal as a work identifier.
 use super::*;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::sync::LazyLock;
+
+mod reason;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct TrainFailure {
@@ -62,98 +62,73 @@ fn share<T>(items: &[T], room: usize, render: impl Fn(&T, usize) -> String) -> S
 
 fn describe(record: &Value, step: &Value, room: usize) -> String {
     let of = |row: &&Value| row["step"] == step["name"];
-    let name = step["name"].as_str().unwrap_or_default();
-    let mut head = cut(&format!("step {name}: "), room);
-    let room = room - head.len();
     let tests = rows(&record["tests"]["failures"])
         .filter(of)
         .map(|t| (t, "name"));
     let errors = rows(&record["errors"]).filter(of).map(|e| (e, "file"));
     let details: Vec<_> = tests.chain(errors).collect();
     if details.is_empty() {
-        head.push_str(&cut(step["reason"].as_str().unwrap_or_default(), room));
-    } else {
-        head.push_str(&share(&details, room, |(row, key), room| {
-            let label = row[*key].as_str().unwrap_or_default();
-            let message = row["message"].as_str().unwrap_or_default();
-            let prefix = if label.is_empty() {
-                String::new()
-            } else {
-                format!("{label}: ")
-            };
-            if *key == "name" {
-                reasons(&prefix, message, room)
-            } else {
-                cut(&format!("{prefix}{message}"), room)
-            }
-        }));
+        return cut(step["reason"].as_str().unwrap_or_default(), room);
     }
-    head
+    share(&details, room, |(row, key), room| {
+        let label = row[*key].as_str().unwrap_or_default();
+        let message = row["message"].as_str().unwrap_or_default();
+        let prefix = if label.is_empty() {
+            String::new()
+        } else {
+            format!("{label}: ")
+        };
+        if *key == "name" {
+            reasons(&prefix, message, room)
+        } else {
+            cut(&format!("{prefix}{message}"), room)
+        }
+    })
 }
 
-/// The tester flattens the blocks into lines, with only the total in the footer
-/// (#7234). Recognize starts in the saved text and use the footer for the count.
 fn reasons(prefix: &str, message: &str, room: usize) -> String {
-    static START: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"^(?:thread '.*' .*panicked at |assertion (?:failed|`)|",
-            r"FAILED[ :]|error(?:\[[^\]]+\])?: |CMake Error|E   |",
-            r"[\w.]*(?:Error|Exception)(?:: |$)|",
-            r"\S.*(?:\.hgl:\d+:\d+: |: (?:fatal )?error(?: [A-Z]+\d+)?: |",
-            r"undefined reference to |: FAILED:|(?:FATAL )?ERROR: ))"
-        ))
-        .expect("reason starts")
-    });
-    let count = message
-        .lines()
-        .last()
-        .and_then(|line| line.strip_prefix("[reasons "))
-        .and_then(|line| line.split_once(','))
-        .and_then(|(n, _)| n.parse::<usize>().ok());
-    let mut blocks = Vec::<String>::new();
-    let mut panic_line = false;
-    let mut raised = false;
-    for line in message.lines() {
-        if line == "[the last lines]"
-            || line.starts_with("[reasons ")
-            || line.starts_with("[no reason found;")
-        {
-            break;
-        }
-        if line.trim().is_empty() {
+    let (blocks, total) = reason::blocks(message);
+    // Count only blocks with space for text. Reserve the count before the label.
+    for shown in (0..=blocks.len()).rev() {
+        let more = total.saturating_sub(shown);
+        let suffix = if more == 0 {
+            String::new()
+        } else {
+            format!(" (+{more} more)")
+        };
+        let need = suffix.len() + shown + 2 * shown.saturating_sub(1);
+        if need > room {
             continue;
         }
-        let continued =
-            (panic_line && line.starts_with("assertion ")) || (raised && line.starts_with("E   "));
-        if blocks.is_empty() || (!continued && START.is_match(line)) {
-            blocks.push(String::new());
-        }
-        panic_line = line.starts_with("thread ") && line.contains("panicked at ");
-        raised = line.starts_with("E   ");
-        let block = blocks.last_mut().unwrap();
-        if !block.is_empty() {
-            block.push(' ');
-        }
-        block.push_str(line);
+        // A long test name should leave room for the reason itself.
+        let mut text = cut(prefix, (room - need).min(room / 2));
+        let available = room - text.len() - suffix.len();
+        text.push_str(&share(&blocks[..shown], available, |block, room| {
+            cut(block, room)
+        }));
+        text.push_str(&suffix);
+        return text;
     }
-    let more = count.unwrap_or(blocks.len()).saturating_sub(2);
-    let suffix = if more > 0 {
-        format!(" (+{more} more)")
-    } else {
-        String::new()
-    };
-    if suffix.len() >= room {
-        return cut(prefix, room);
+    String::new()
+}
+
+struct Step<'a> {
+    head: String,
+    record: &'a Value,
+    step: Option<&'a Value>,
+    command: String,
+}
+
+impl Step<'_> {
+    fn detail(&self, room: usize) -> String {
+        match self.step {
+            Some(step) => describe(self.record, step, room),
+            None => {
+                let reason = self.record["reason"].as_str().filter(|s| !s.is_empty());
+                cut(reason.unwrap_or("no step is named"), room)
+            }
+        }
     }
-    let mut text = cut(prefix, room.saturating_sub(suffix.len()));
-    let room = room.saturating_sub(text.len() + suffix.len());
-    text.push_str(&share(
-        &blocks[..blocks.len().min(2)],
-        room,
-        |block, room| cut(block, room),
-    ));
-    text.push_str(&suffix);
-    text
 }
 
 impl Gate<'_> {
@@ -296,27 +271,54 @@ impl TrainFailure {
         }
     }
 
-    pub(crate) fn told(&self, record: &Value, ask: &LandAsk, room: usize) -> String {
-        let mut why = standing::line(&format!("{self}: "));
-        let mut command = self.command(record, ask);
-        if why.len() + command.len() >= room {
-            command.clear();
+    /// Reserve the identifiers of every failure before sharing the rest of the
+    /// refusal between steps. A short explanation leaves more for the next one.
+    pub(crate) fn told(records: &[(&Self, Value)], ask: &LandAsk, context: &str) -> String {
+        let mut steps = Vec::new();
+        for (index, (failure, record)) in records.iter().enumerate() {
+            let mut head = format!("{failure}: ");
+            let mut failed = rows(&record["steps"])
+                .filter(|step| step["status"] == "fail")
+                .peekable();
+            if failed.peek().is_none() {
+                steps.push(Step {
+                    head,
+                    record,
+                    step: None,
+                    command: String::new(),
+                });
+            } else {
+                for step in failed {
+                    let name = step["name"].as_str().unwrap_or_default();
+                    steps.push(Step {
+                        head: standing::line(&format!("{head}step {name}: ")),
+                        record,
+                        step: Some(step),
+                        command: String::new(),
+                    });
+                    head = "; ".into();
+                }
+            }
+            let last = steps.last_mut().unwrap();
+            last.command = failure.command(record, ask);
+            if index + 1 < records.len() {
+                last.command.push_str(". ");
+            }
         }
-        let available = room.saturating_sub(why.len() + command.len());
-        let steps: Vec<_> = rows(&record["steps"])
-            .filter(|step| step["status"] == "fail")
-            .collect();
-        if steps.is_empty() {
-            let reason = record["reason"].as_str().filter(|s| !s.is_empty());
-            why.push_str(&cut(reason.unwrap_or("no step is named"), available));
-        } else {
-            why.push_str(&share(&steps, available, |step, room| {
-                describe(record, step, room)
-            }));
+        let required: usize = steps.iter().map(|s| s.head.len() + s.command.len()).sum();
+        let mut why = String::new();
+        if context.len() + required <= standing::LINE {
+            why.push_str(context);
         }
-        why.push_str(&command);
-        why.truncate(room);
-        why
+        let mut spare = standing::LINE.saturating_sub(required + why.len());
+        for (i, step) in steps.iter().enumerate() {
+            why.push_str(&step.head);
+            let detail = step.detail(spare / (steps.len() - i));
+            spare -= detail.len();
+            why.push_str(&detail);
+            why.push_str(&step.command);
+        }
+        standing::line(&why)
     }
 
     /// Recheck the failed upper bound even after a passing probe.
@@ -343,5 +345,33 @@ impl TrainFailure {
         } else {
             Ok(build.value)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_parser_lead_is_separate_from_the_two_comparisons() {
+        let message = "parser lead\n  left: 1\n right: 2\n  left: 3\n right: 4\n\
+                       error: later\n[reasons 3, shown 3; output: LOG]";
+        assert_eq!(
+            reasons("case: ", message, 100),
+            "case:   left: 1  right: 2;   left: 3  right: 4 (+1 more)"
+        );
+        let panic = "thread 'a' panicked at a.rs:1:1:\nassertion failed: a\n\
+                     left: 1\n right: 2\nerror: b\nerror: c\n[reasons 3, shown 3; output: LOG]";
+        let shown = reasons("", panic, 100);
+        assert!(shown.ends_with("right: 2; error: b (+1 more)"), "{shown}");
+    }
+
+    #[test]
+    fn the_count_uses_the_blocks_that_fit_and_the_blocks_saved() {
+        let message = "error: a\nerror: b\n[reasons 5, shown 2; output: LOG]";
+        let short = reasons(&"long".repeat(100), message, 11);
+        assert!(short.ends_with("e (+4 more)"), "{short}");
+        let saved = "error: a\n[reasons 5, shown at most 1; output: LOG]";
+        assert_eq!(reasons("case: ", saved, 100), "case: error: a (+4 more)");
     }
 }
