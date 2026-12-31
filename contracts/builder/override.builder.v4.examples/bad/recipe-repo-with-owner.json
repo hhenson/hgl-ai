@@ -12,7 +12,7 @@
     "way": "recipe",
     "item": {
       "id": "repository",
-      "repo": "hhenson/hgl_std"
+      "repo": "example-owner/hgl_std"
     },
     "reason": "the landed recipe was not taken"
   }

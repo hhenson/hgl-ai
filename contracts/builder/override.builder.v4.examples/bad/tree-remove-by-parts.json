@@ -11,7 +11,7 @@
   "body": {
     "way": "tree-remove",
     "item": {
-      "host": "lab1",
+      "host": "host-a",
       "repo": "hgl-ai",
       "issue": 2387,
       "kind": "task",
