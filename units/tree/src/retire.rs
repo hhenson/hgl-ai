@@ -1177,3 +1177,66 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::*;
+    use crate::scripted::{Fixture, fixture};
+
+    fn gate() -> (Fixture, Place) {
+        let f = fixture();
+        let p = Place::parse(&f.trees, "test=demo=12").unwrap();
+        let gate = Place::parse(&f.trees, "test=demo=12=gate").unwrap();
+        std::fs::create_dir_all(gate.dir).unwrap();
+        std::fs::write(p.root.join("note"), "only copy").unwrap();
+        (f, p)
+    }
+
+    fn removal() -> Remove<'static> {
+        Remove {
+            salvage: true,
+            life: None,
+            opening: None,
+            id: None,
+        }
+    }
+
+    #[test]
+    fn retry_requires_the_copy_at_its_original_size() {
+        for missing in [true, false] {
+            let (f, p) = gate();
+            let clone = f.trees.layout.clone_dir(&p.repo).unwrap();
+            let journal = f
+                .trees
+                .survey(&p, &clone, removal(), &mut Vec::new())
+                .unwrap();
+            f.trees.commit_removal(&p, &journal).unwrap();
+            let copy = Path::new(journal["result"]["kept"]["dir"].as_str().unwrap()).join("note");
+            assert_eq!(std::fs::read_to_string(&copy).unwrap(), "only copy");
+            assert!(f.trees.journal(&p).is_ok());
+            if missing {
+                std::fs::remove_file(copy).unwrap()
+            } else {
+                std::fs::write(copy, "short").unwrap()
+            }
+            assert!(f.trees.finish_place(&p).is_err());
+            assert_eq!(
+                std::fs::read_to_string(p.retired().join("note")).unwrap(),
+                "only copy"
+            );
+        }
+    }
+
+    #[test]
+    fn offline_retries_leave_no_unreported_copies() {
+        let (f, p) = gate();
+        for _ in 0..2 {
+            f.script.expect(&[("ls-remote", 128, "")]);
+            let err = f.trees.retire(&p, removal()).unwrap_err();
+            assert!(err.to_string().contains("forge"), "{err}");
+            f.script.done();
+            assert!(p.root.join("note").is_file());
+            assert!(std::fs::read_dir(&p.salvage).unwrap().next().is_none());
+        }
+    }
+}

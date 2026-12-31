@@ -4983,3 +4983,32 @@ fn health_command_detects_bad_settings_work_root_git_locks_and_usage() {
     let err = String::from_utf8(err_buf).unwrap();
     assert!(err.contains("usage: tree health [--json]"), "{err}");
 }
+
+#[test]
+fn stalled_remote_helper_releases_its_pipe_on_expiry() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut runner = git(dir.path());
+    runner.program = dir.path().join("transport");
+    runner
+        .env
+        .push(("HGL_TREE_GIT_TIMEOUT_SECS".into(), "1".into()));
+    std::fs::write(
+        &runner.program,
+        r#"#!/bin/sh
+kill -0 -$$ || exit 1
+mkfifo wait || exit 2
+cat wait &
+wait
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&runner.program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let error = runner
+        .output(dir.path(), ["ls-remote", "origin"])
+        .unwrap_err();
+    assert!(dir.path().join("wait").exists());
+    assert!(
+        matches!(error, TreeError::Io {source,..} if source.kind()==std::io::ErrorKind::TimedOut)
+    );
+}

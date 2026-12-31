@@ -155,3 +155,23 @@ fn copy(from: &Path, to: &Path, limit: u64) -> Result<Option<u64>> {
         .map_err(|e| TreeError::io(to, e))?;
     Ok(Some(bytes.len() as u64))
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::scripted::fixture;
+
+    #[test]
+    fn main_itself_needs_no_other_heads_or_history() {
+        let f = fixture();
+        let main = "a".repeat(40);
+        let other = "b".repeat(40);
+        let listed =
+            format!("{other}\trefs/heads/other/refs/heads/main\n{main}\trefs/heads/main\n");
+        f.script.expect(&[
+            (" refs/heads/main", 0, &listed),
+            (&format!(" {main}"), 0, ""),
+        ]);
+        assert!(!f.trees.landed(&f.dir.join("src"), "demo", &[main]).unwrap());
+        f.script.done();
+    }
+}

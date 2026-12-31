@@ -516,3 +516,35 @@ fn a_listing_states_each_task_places_life() {
     assert_eq!(life_of("test=demo"), None);
     assert_eq!(life_of("test.worker.demo-7"), None);
 }
+
+#[test]
+fn failed_forge_probes_name_the_cause_without_the_address() {
+    let f = fixture();
+    let address = "https://private.invalid/hidden";
+    let why =
+        format!("fatal: unable to access '{address}': Could not resolve host: private.invalid");
+    f.script.expect_failure("ls-remote", 128, &why);
+    f.script.expect(&[("init", 0, "")]);
+    f.script.expect_failure("fetch", 128, &why);
+    let errors = [
+        f.trees
+            .advertised(&f.dir.join("src"), address, Some("main"))
+            .unwrap_err(),
+        f.trees
+            .served_in(&f.dir, address, &["a".repeat(40)])
+            .unwrap_err(),
+    ];
+    f.script.done();
+    for (err, op) in errors.into_iter().zip(["ls-remote", "fetch"]) {
+        let TreeError::BranchBlocked(detail) = err else {
+            panic!("{err}")
+        };
+        assert!(
+            detail.contains(op)
+                && detail.contains("128")
+                && detail.contains("Could not resolve host"),
+            "{detail}"
+        );
+        assert!(!detail.contains("private.invalid") && !detail.contains("hidden"));
+    }
+}
