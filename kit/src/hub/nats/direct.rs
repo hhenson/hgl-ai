@@ -142,6 +142,7 @@ struct Page {
 #[derive(Deserialize)]
 struct Subjects {
     last_seq: u64,
+    #[serde(default)]
     subjects: HashMap<String, u64>,
 }
 
@@ -156,13 +157,31 @@ struct Directory {
 
 impl Conn {
     async fn directory(&self, q: &Prefix<'_>, info: &str) -> Result<Directory> {
-        let api = format!("STREAM.INFO.{}", q.stream);
+        self.filtered_directory(&q.stream, &q.filter, info).await
+    }
+
+    pub(super) async fn subject_names(
+        &self,
+        stream: &str,
+        filter: &str,
+    ) -> Result<BTreeSet<String>> {
+        let info = format!("{API_PREFIX}.STREAM.INFO.{stream}");
+        Ok(self.filtered_directory(stream, filter, &info).await?.names)
+    }
+
+    async fn filtered_directory(
+        &self,
+        stream: &str,
+        filter: &str,
+        info: &str,
+    ) -> Result<Directory> {
+        let api = format!("STREAM.INFO.{stream}");
         let line = connects(self);
         let mut cut = None;
         let mut names = BTreeSet::new();
         loop {
             // STREAM.INFO pages use offsets. They must describe the same state.
-            let request = json!({"subjects_filter": q.filter, "offset": names.len()});
+            let request = json!({"subjects_filter": filter, "offset": names.len()});
             let page: Page = self
                 .guarded(info, async {
                     self.js

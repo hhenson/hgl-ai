@@ -123,10 +123,10 @@ what the wake was published for, where a plain watch can still be behind it.
   after the read, in one life of the bucket: the same creation time, on the same connection.
   The hub gives a bucket that it restores a new creation time, and must stop for files that are
   put back in its store. Never swap those under a server that runs.
-- It reads all again where it cannot show that it goes on in the same life of the bucket: one
-  made again or restored, and each time that the connection was made again. So too after a key
-  was purged by hand. If the last revision it was given is gone, it reads on if it receives
-  a later revision or deletion marker for that key. Otherwise it reads all again.
+- After reconnecting, a settled copy resumes at its last revision if the bucket has the
+  same creation time, its tail has not moved back and that revision still has its timestamp.
+  Otherwise it fills again, as it does on detecting a purge. On the same connection a later
+  revision or deletion marker for the same key can also replace a missing last revision.
 - Not seen: one revision taken out by hand with an older one of its key kept, where something
   else was written to the bucket during the call before or since. No unit may do it. The next
   write of that document mends it.
@@ -430,6 +430,13 @@ ready_every = "5s"   # the default; from 1s to 60s
 - A program that runs without a `Service`, such as deploy's agent, awaits
   `service::tell_ready` beside its work, once it does that work. It asks no health. A notice
   that cannot be sent is logged and tried again every `ready_every`.
+
+## Opening a reader
+
+Each creation attempt reads `[kit] create_for` from the host file. The default is
+`"60s"`. Accept 6 to 600 seconds and keep the last good value on error.
+After a timeout the kit retries up to three times with the same name and configuration.
+The pauses grow from 0.5–1 second to 1–2 and 2–4 seconds.
 
 ## What a reader gives back as it stops
 

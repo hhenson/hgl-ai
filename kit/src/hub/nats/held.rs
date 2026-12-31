@@ -13,7 +13,8 @@
 //!
 //! The copy goes on from the last message that it was given only where all of this holds,
 //! and is else filled anew:
-//! - the bucket is in the life of which the copy was read, before the read and after it;
+//! - a read stays in one life. Across connections a settled copy must first
+//!   prove continuity by finding its exact anchor in the same bucket;
 //! - that message is still at its place, with its time, or a later message of its key came;
 //!   retention only drops a revision after a later one of the same key;
 //! - the hub counts as many keys under the prefix as the copy knows, so none was taken out
@@ -76,6 +77,8 @@ trait Bucket: Send {
     async fn state(&mut self) -> Result<State>;
     /// Distinct subjects under the filter, including deletion markers.
     async fn count(&mut self) -> Result<u64>;
+    /// A restore can exchange keys without changing the count.
+    async fn contains_all(&mut self, keys: &HashSet<String>) -> Result<bool>;
     /// Make a new reader, of each message from a sequence on, or of the last of each key.
     /// How many it is to give, as the hub counted them in its store.
     async fn open(&mut self, from: Option<u64>) -> Result<u64>;
@@ -98,6 +101,8 @@ struct Following<B> {
     given: Option<At>,
     /// An initial fill found no subject. There is no anchor to follow yet.
     empty: bool,
+    /// Files could have been restored. A replacement cannot prove continuity.
+    verify_anchor: bool,
     /// The key of the last message given.
     last_key: String,
     /// Keys whose missing anchor still needs a later message, across interrupted reads.
@@ -133,6 +138,7 @@ impl<B: Bucket> Following<B> {
             seen: None,
             given: None,
             empty: false,
+            verify_anchor: false,
             last_key: String::new(),
             owed: HashSet::new(),
             keys: HashSet::new(),
@@ -144,6 +150,7 @@ impl<B: Bucket> Following<B> {
         *copy = HeldCopy::default();
         self.given = None;
         self.empty = false;
+        self.verify_anchor = false;
         self.last_key.clear();
         self.owed.clear();
         self.keys.clear();
@@ -222,7 +229,21 @@ impl<B: Bucket> Following<B> {
     async fn ask(&mut self, copy: &mut HeldCopy) -> Result<State> {
         let state = self.bucket.state().await?;
         if self.life != Some(state.life) {
-            self.forget(copy);
+            // Only at the start of a read, never across an interrupted fill.
+            if let Some(seen) = &self.seen
+                && self.given.is_some()
+                && seen.life.0 == state.life.0
+                && seen.last.0 <= state.last.0
+                && seen.first <= state.first
+                // With no holes, no previously purged subject can return
+                // before the anchor. Otherwise check names as well as count.
+                && (seen.messages == seen.last.0.saturating_sub(seen.first) + 1
+                    || self.bucket.contains_all(&self.keys).await?)
+            {
+                self.verify_anchor = true;
+            } else {
+                self.forget(copy);
+            }
             self.life = Some(state.life);
         }
         Ok(state)
@@ -245,9 +266,12 @@ impl<B: Bucket> Following<B> {
             let mut given = given.into_iter();
             if read == 0 {
                 match given.next() {
-                    Some(first) if first.at == anchor => read = 1,
+                    Some(first) if first.at == anchor => {
+                        self.verify_anchor = false;
+                        read = 1;
+                    }
                     None if due > 0 => return Ok(None),
-                    Some(first) if first.at.0 > anchor.0 => {
+                    Some(first) if !self.verify_anchor && first.at.0 > anchor.0 => {
                         self.owed.insert(self.last_key.clone());
                         self.take([first], copy);
                         read = 1;
@@ -310,7 +334,12 @@ impl<B: Bucket> Source for Following<B> {
                 return Ok(());
             }
             // Nothing was written, and yet it is another: something was taken out.
-            Some(seen) if seen.last == state.last => self.forget(copy),
+            Some(mut seen) if seen.last == state.last => {
+                seen.life.1 = state.life.1;
+                if seen != state {
+                    self.forget(copy);
+                }
+            }
             _ => {}
         }
         for _ in 0..=REOPENS {
@@ -388,6 +417,14 @@ impl Bucket for Kept {
                 }
             })
             .await
+    }
+
+    async fn contains_all(&mut self, keys: &HashSet<String>) -> Result<bool> {
+        let names = self.conn.subject_names(&self.stream, &self.filter).await?;
+        Ok(keys.iter().all(|name| {
+            name.strip_prefix(&self.of)
+                .is_some_and(|key| names.contains(&format!("{}{key}", self.stem)))
+        }))
     }
 
     async fn open(&mut self, from: Option<u64>) -> Result<u64> {
@@ -504,6 +541,7 @@ mod tests {
         missed: bool,
         calls: usize,
         deliveries: usize,
+        opens: Vec<Option<u64>>,
     }
 
     type Older = (BTreeMap<u64, (i64, String, Option<Value>)>, (u64, i64));
@@ -622,9 +660,17 @@ mod tests {
             }))
         }
 
+        async fn contains_all(&mut self, keys: &HashSet<String>) -> Result<bool> {
+            Ok(self.on(|s| {
+                keys.iter()
+                    .all(|key| s.messages.values().any(|m| &m.1 == key))
+            }))
+        }
+
         async fn open(&mut self, from: Option<u64>) -> Result<u64> {
             Ok(self.on(|s| {
                 s.call();
+                s.opens.push(from);
                 let mut last = BTreeMap::new();
                 for (at, m) in &s.messages {
                     last.insert(m.1.clone(), *at);
@@ -726,6 +772,35 @@ mod tests {
     }
 
     /// Nothing new is one question, something new five, and each reads only what is new.
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_checks_the_anchor_and_refills_on_removal() {
+        let fake = Fake::default();
+        let held = fake.held();
+        fake.put("a", 1);
+        let anchor = fake.put("b", 2);
+        let was = held.newest().await.unwrap();
+        for next in [None, Some(3)] {
+            fake.on(|s| {
+                s.opens.clear();
+                s.life.1 += 1;
+            });
+            if let Some(n) = next {
+                fake.put("c", n);
+            }
+            let now = held.newest().await.unwrap();
+            assert!(Arc::ptr_eq(&was["a"], &now["a"]));
+            assert_eq!(now.contains_key("c"), next.is_some());
+            assert_eq!(fake.on(|s| s.opens.clone()), [Some(anchor)]);
+        }
+        fake.on(|s| {
+            s.opens.clear();
+            s.life.1 += 1;
+            s.purge("a");
+        });
+        assert_eq!(values(&held.newest().await.unwrap()), [("b", 2), ("c", 3)]);
+        assert_eq!(fake.on(|s| s.opens[0]), None);
+    }
+
     #[tokio::test]
     async fn a_copy_that_follows_asks_little() {
         let fake = Fake::default();
@@ -889,17 +964,20 @@ mod tests {
         for by in [By::Hub, By::Files] {
             let fake = Fake::default();
             let held = fake.held();
-            for key in ["a", "b", "z"] {
+            for key in ["c", "a", "b", "z"] {
                 fake.put(key, 1);
             }
             let older = fake.on(|s| s.older());
             fake.on(|s| s.purge("a"));
-            assert_eq!(values(&held.newest().await.unwrap()), [("b", 1), ("z", 1)]);
+            assert_eq!(
+                values(&held.newest().await.unwrap()),
+                [("b", 1), ("c", 1), ("z", 1)]
+            );
             fake.on(|s| s.put_back(older, by));
             fake.on(|s| s.purge("b"));
             fake.put("z", 2);
             let docs = held.newest().await.unwrap();
-            assert_eq!(values(&docs), [("a", 1), ("z", 2)], "{by:?}");
+            assert_eq!(values(&docs), [("a", 1), ("c", 1), ("z", 2)], "{by:?}");
         }
     }
 
