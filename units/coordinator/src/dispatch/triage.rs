@@ -496,11 +496,7 @@ impl Handling<'_> {
             let made = made(m);
             let old = made_before(made.as_ref(), bound.as_ref());
             if (!old || passes.pass.is_none())
-                && Box::pin(Row::newest(hub, &task))
-                    .await?
-                    .review
-                    .issue_state
-                    .unknown()
+                && Row::newest(hub, &task).await?.review.issue_state.unknown()
             {
                 if !old {
                     passes.opened.insert(task.issue);

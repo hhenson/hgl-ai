@@ -600,7 +600,7 @@ impl Journal {
         (trigger, by): (At, At),
         landing: Option<Landing>,
     ) -> Result<()> {
-        let row = &mut self.row;
+        let row = &mut *self.row;
         let task = row.task.clone();
         let mut binds = Vec::new();
         if let Some(step) = &row.pending
@@ -692,7 +692,7 @@ impl Journal {
         (trigger, by): (At, At),
         landing: Landing,
     ) -> Result<()> {
-        let row = &mut self.row;
+        let row = &mut *self.row;
         let end = row.closing.end.as_mut().context("task has not ended")?;
         let old = end.id(&row.task);
         for i in 0..end.recipients.len() {
@@ -1055,7 +1055,7 @@ impl Handling<'_> {
             j.row.closing.replay = None;
             j.row.closing.replay_in = None;
             j.row.closing.replayed = trigger;
-            let row = &mut j.row;
+            let row = &mut *j.row;
             if !row.work.ended && row.review.active() {
                 let scope = format!("again-{}-{}", started.seq, crate::review::scope(task));
                 let rules = rules(hub).await?;
