@@ -544,13 +544,24 @@ impl Checkout {
             control
                 .step(document(&bridge, &key))
                 .await
-                .unwrap_or_default()
+                .context("Cannot check review size for Ready without task state")?
         } else {
             Value::Null
         };
         let labels = state["labels"].as_array().map(Vec::as_slice);
         let class = prompt::task_class(j, &self.meta);
-        crate::review::ready_limits(env, rules, j.repo(), class, &j.binding.host, labels)
+        crate::review::ready_limits(
+            env,
+            rules,
+            &j.binding.host,
+            &crate::review::ReviewTask {
+                repo: j.repo(),
+                issue: j.issue(),
+                class,
+                author_family: &j.binding.family,
+                labels,
+            },
+        )
     }
 
     async fn check_ready(

@@ -1351,6 +1351,38 @@ fn ready_refuses_unavailable_bridge_review_rules() {
 }
 
 #[test]
+fn ready_refuses_a_failed_read_of_labels_used_by_review_policy() {
+    let f = Fixture::implementor();
+    let result = f.while_held_with(
+        &assign(),
+        &prepared::ARGS,
+        |bridge| {
+            let rules = relay::Taken::next(bridge);
+            assert_eq!(rules.1["read"], json!({"doc":"doc.rules"}));
+            rules.answer(
+                &json!({"ok":{"revision":7,"value":{
+                    "review":{"rule":[{
+                        "when":{"risk":["unknown"]},"path":[{"stage":[{"id":"review"}]}]
+                    }]}
+                }}})
+                .to_string(),
+            );
+            let state = relay::Taken::next(bridge);
+            assert_eq!(state.1["read"], json!({"doc":"doc.state.task.demo.12"}));
+            state.answer(r#"{"error":"task state unavailable"}"#);
+            assert!(prepared::serve(bridge, prepared::accept).is_some());
+        },
+        |_| {},
+    );
+    refused_ready(
+        &f,
+        &result,
+        "Cannot check review size for Ready without task state",
+    );
+    assert!(find(&result, "evt.roles.ready").is_none());
+}
+
+#[test]
 fn a_release_pass_rechecks_the_current_review_limits() {
     let f = Fixture::new();
     let first = f.turn(&assign());
