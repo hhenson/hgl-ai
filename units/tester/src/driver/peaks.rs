@@ -21,7 +21,7 @@ pub(crate) fn scope(run: &Value) -> String {
 impl Peaks {
     /// The peaks in the records of all runs. One that took over another's result
     /// measured nothing.
-    pub fn of(runs: &[Value], here: &Peer) -> Self {
+    pub fn of<'a>(runs: impl IntoIterator<Item = &'a Value>, here: &Peer) -> Self {
         let mut peaks = Self::default();
         for run in runs {
             let Some(id) = run["id"].as_str() else {

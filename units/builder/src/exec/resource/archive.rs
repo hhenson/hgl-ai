@@ -105,3 +105,50 @@ pub(super) fn pack(build: &Path, output: &str, dest: &Path, limit: u64) -> Resul
     tar.out.flush()?;
     Ok(())
 }
+
+// Read only the plain directory and regular-file records emitted above.
+// The destination is fresh, outside every writable step grant.
+pub(super) fn unpack(tar: &Path, dest: &Path) -> Result<()> {
+    use std::io::Seek;
+    fs::create_dir_all(dest.parent().context("missing resource root")?)?;
+    fs::create_dir(dest)?;
+    let mut file = File::open(tar)?;
+    let field = |bytes: &[u8]| -> Result<String> {
+        Ok(std::str::from_utf8(bytes.split(|&b| b == 0).next().unwrap())?.to_owned())
+    };
+    loop {
+        let mut h = [0; 512];
+        file.read_exact(&mut h)?;
+        if h == [0; 512] {
+            return Ok(());
+        }
+        ensure!(&h[257..263] == b"ustar\0", "invalid resource tar");
+        let prefix = field(&h[345..500])?;
+        let name = field(&h[..100])?;
+        let relative = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        ensure!(
+            relative.split('/').all(|p| !matches!(p, "" | "." | "..")),
+            "invalid resource path"
+        );
+        let path = dest.join(relative);
+        let size = u64::from_str_radix(&field(&h[124..136])?, 8)?;
+        match h[156] {
+            b'5' if size == 0 => fs::create_dir(path)?,
+            b'0' => {
+                let mut out = File::create_new(path)?;
+                ensure!(
+                    io::copy(&mut (&mut file).take(size), &mut out)? == size,
+                    "short resource"
+                );
+                let mode = u32::from_str_radix(&field(&h[100..108])?, 8)?;
+                out.set_permissions(fs::Permissions::from_mode(mode & 0o555))?;
+                file.seek_relative(((512 - size % 512) % 512) as i64)?;
+            }
+            _ => anyhow::bail!("invalid resource entry"),
+        }
+    }
+}

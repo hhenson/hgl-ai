@@ -10,7 +10,8 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-// Add a proof once every service enforcing it reads task waivers.
+// Before enabling the first proof, define retention for push receipts and
+// bindings. Only enable a proof once every service enforcing it reads waivers.
 pub(crate) const READABLE_PROOFS: &[&str] = &[];
 
 fn end(waiver: &Value) -> Option<Time> {

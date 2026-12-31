@@ -1195,6 +1195,7 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             activity: Activity::default(),
+            said: None,
             doc: Arc::new(tokio::sync::Mutex::new(Record {
                 name: seat::document("architect"),
                 revision: None,
@@ -1327,6 +1328,7 @@ mod tests {
                     .unwrap()
                     .unwrap(),
                 activity: Activity::default(),
+                said: None,
                 doc: Arc::new(tokio::sync::Mutex::new(Record {
                     name,
                     revision: Some(revision),
