@@ -1,0 +1,11 @@
+{
+  "builder": {
+    "waits": {
+      "build-a": {
+        "ready_mode": {
+          "demo": "auto"
+        }
+      }
+    }
+  }
+}
