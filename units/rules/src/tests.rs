@@ -590,6 +590,33 @@ async fn author_cargo_edits_one_repository_and_keeps_the_other_entries() {
 }
 
 #[tokio::test]
+async fn a_legacy_repository_can_stay_or_go_but_cannot_change_or_return() {
+    let (_, ctx) = fixture();
+    let row = "roles.author_cargo.host-1";
+    let stored = json!({"roles":{"author_cargo":{"host-1":{"bad/repo":false}}}});
+    ctx.hub.doc_create(RULES, stored).await.unwrap();
+
+    ok(&ctx, &set("other", "tasks_in_hand", json!(2))).await;
+    ok(
+        &ctx,
+        &set("sibling", "roles.author_cargo.host-1.demo", json!(true)),
+    )
+    .await;
+    let expected = json!({"bad/repo":false,"demo":true});
+    assert_eq!(
+        current(&ctx).await["roles"]["author_cargo"]["host-1"],
+        expected
+    );
+    refuse(
+        &ctx,
+        &set("change", row, json!({"bad/repo":true,"demo":true})),
+    )
+    .await;
+    ok(&ctx, &set("remove", row, json!({"demo":true}))).await;
+    refuse(&ctx, &set("restore", row, expected)).await;
+}
+
+#[tokio::test]
 async fn host_repository_refusals_name_the_key_and_expected_input() {
     let (_, ctx) = fixture();
     for (id, key, value, expected) in [
@@ -610,6 +637,12 @@ async fn host_repository_refusals_name_the_key_and_expected_input() {
             "roles.author_cargo.host-1.",
             Value::Null,
             "repository name",
+        ),
+        (
+            "row",
+            "roles.author_cargo.host-1",
+            json!({"demo":"false"}),
+            "a map of repository names to true or false",
         ),
         (
             "text",

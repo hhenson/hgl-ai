@@ -188,11 +188,15 @@ pub fn sections() -> &'static Value {
     &FILES["doc.rules.v2"]["properties"]
 }
 
-pub fn host_repo_value(section: &str, field: &str, value: &Value) -> bool {
+pub fn host_repo_value(section: &str, field: &str, whole_host: bool, value: &Value) -> bool {
     let root = &FILES["doc.rules.v2"];
-    let entry =
-        &sections()[section]["properties"][field]["additionalProperties"]["additionalProperties"];
-    check(root, entry, value, 0)
+    let row = &sections()[section]["properties"][field]["additionalProperties"];
+    let shape = if whole_host {
+        row
+    } else {
+        &row["additionalProperties"]
+    };
+    check(root, shape, value, 0)
 }
 
 pub fn section(name: &str, value: &Value) -> bool {

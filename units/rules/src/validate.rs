@@ -330,9 +330,9 @@ fn figure_hosts(section: &str, doc: &Value, old: &Value) -> Result<()> {
                 "{section}.{figure} needs a host name: 1 to 32 of a-z, 0-9 and -, not - first"
             );
             if host_repo_field(section, figure).is_some() {
-                for (repo, _) in map(v) {
+                for (repo, entry) in map(v) {
                     ensure!(
-                        hub::is_repo(repo),
+                        hub::is_repo(repo) || old[section][figure][host].get(repo) == Some(entry),
                         "{section}.{figure}.{host}.{repo} needs a repository name"
                     );
                 }

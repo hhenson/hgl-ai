@@ -333,6 +333,11 @@ fn host_repo_key<'a>(
             "{key} expects {section}.{field}.HOST.REPO with {}",
             spec.expected
         );
+        ensure!(
+            value.is_null() || schema::host_repo_value(section, field, true, value),
+            "{key} expects a map of repository names to {}",
+            spec.expected
+        );
         return Ok(None);
     };
     ensure!(
@@ -344,7 +349,7 @@ fn host_repo_key<'a>(
         "{key} needs a repository name after the host"
     );
     ensure!(
-        value.is_null() || schema::host_repo_value(section, field, value),
+        value.is_null() || schema::host_repo_value(section, field, false, value),
         "{key} expects {}",
         spec.expected
     );
