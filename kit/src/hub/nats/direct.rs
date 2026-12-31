@@ -1,6 +1,7 @@
 //! NATS ADR-31, multi-subject direct get (server 2.11). A wildcard counts
-//! once per matching subject, even with a smaller batch. On 413 list those
-//! subjects at one stream sequence and ask for them by name at that sequence.
+//! once per matching subject, even with a smaller batch. On 413 or a byte
+//! split, list subjects at one sequence and ask for them by name at that
+//! sequence.
 //! Like all historical KV reads this requires the revisions to be retained.
 
 use super::*;
@@ -42,55 +43,87 @@ impl<'a> Prefix<'a> {
 }
 
 impl NatsHub {
+    fn refused_batch(&self, subject: &str, reason: impl std::fmt::Display) {
+        if self.fallback.lock().unwrap().insert(subject.to_owned()) {
+            tracing::warn!(%subject, "using a consumer for document reads: {reason}");
+        }
+    }
+
     pub(super) async fn direct<T: Send>(
         &self,
         q: &Prefix<'_>,
         decode: impl Fn(String, Reply) -> Result<T> + Sync,
     ) -> Result<Option<Vec<T>>> {
         let subject = format!("{API_PREFIX}.DIRECT.GET.{}", q.stream);
-        if self.fallback.lock().unwrap().get(&subject) == Some(&true) {
+        if self.fallback.lock().unwrap().contains(&subject) {
             return Ok(None);
         }
         let conn = &self.conn;
-        let supported = conn.client.is_server_compatible(2, 11, 0);
-        let mut rows = BTreeMap::new();
-        let mut take = |m: Reply| {
-            let key = original(&m)?.strip_prefix(&q.stem).ok_or_else(incomplete)?;
-            if key.starts_with(q.keys) {
-                let name = format!("doc.{}.{key}", q.unit);
-                let row = is_put(m.headers.as_ref()).then(|| decode(name.clone(), m));
-                if rows.insert(name, row).is_some() {
-                    return Err(incomplete());
-                }
-            }
-            Ok(())
-        };
-        let result = if !supported {
-            Err(HubError::Invalid("batch reads need NATS 2.11".into()))
-        } else if conn.check_read(&format!("doc.{}.>", q.unit)).is_err() {
-            Err(conn.denial(&subject))
-        } else {
-            conn.guarded(&subject, conn.snapshot(q, &subject, &mut take))
-                .await
-        };
-        if let Err(e) = result {
-            // A lost reply or a moving directory must not turn batching off.
-            let refused = !supported || matches!(e, HubError::Denied { .. } | HubError::NoRoute(_));
-            if self
-                .fallback
-                .lock()
-                .unwrap()
-                .insert(subject.clone(), refused)
-                .is_none()
-            {
-                tracing::warn!(%subject, "using a consumer for document reads: {e}");
-            }
+        if !conn.client.is_server_compatible(2, 11, 0) {
+            self.refused_batch(&subject, "batch reads need NATS 2.11");
             return Ok(None);
         }
-        rows.into_values()
-            .flatten()
-            .collect::<Result<_>>()
-            .map(Some)
+        if conn.check_read(&format!("doc.{}.>", q.unit)).is_err() {
+            self.refused_batch(&subject, conn.denial(&subject));
+            return Ok(None);
+        }
+
+        let mut split = false;
+        let mut retries = REOPENS;
+        loop {
+            let mut rows = BTreeMap::new();
+            let mut take = |m: Reply| {
+                let key = original(&m)?.strip_prefix(&q.stem).ok_or_else(incomplete)?;
+                if key.starts_with(q.keys) {
+                    let name = format!("doc.{}.{key}", q.unit);
+                    let row = is_put(m.headers.as_ref()).then(|| decode(name.clone(), m));
+                    if rows.insert(name, row).is_some() {
+                        return Err(incomplete());
+                    }
+                }
+                Ok(())
+            };
+            let result = if split {
+                let info = format!("{API_PREFIX}.STREAM.INFO.{}", q.stream);
+                if self.fallback.lock().unwrap().contains(&info) {
+                    return Ok(None);
+                }
+                let read = async {
+                    let directory = conn.directory(q, &info).await?;
+                    conn.read_directory(q, &subject, directory, &mut take)
+                        .await?;
+                    Ok(true)
+                };
+                read.await
+            } else {
+                let batch = conn.batch(&subject, std::slice::from_ref(&q.filter), 0, &mut take);
+                conn.guarded(&subject, batch).await
+            };
+            match result {
+                Ok(true) => {
+                    return rows
+                        .into_values()
+                        .flatten()
+                        .collect::<Result<_>>()
+                        .map(Some);
+                }
+                // The first reply had no creation or connection guard. Discard
+                // it even for a byte split, then start at the directory's cut.
+                Ok(false) => split = true,
+                Err(HubError::Denied { subject, .. }) => {
+                    self.refused_batch(&subject, conn.denial(&subject));
+                    return Ok(None);
+                }
+                Err(e @ HubError::NoRoute(_)) if !split => {
+                    self.refused_batch(&subject, e);
+                    return Ok(None);
+                }
+                // A broken batch or a moving directory can only be replaced
+                // by another snapshot. Independent gets would mix revisions.
+                Err(HubError::Invalid(_)) if retries > 0 => retries -= 1,
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -100,6 +133,8 @@ fn incomplete() -> HubError {
 
 #[derive(Deserialize)]
 struct Page {
+    #[serde(with = "time::serde::rfc3339")]
+    created: time::OffsetDateTime,
     total: usize,
     state: Subjects,
 }
@@ -110,45 +145,65 @@ struct Subjects {
     subjects: HashMap<String, u64>,
 }
 
-impl Conn {
-    async fn snapshot(
-        &self,
-        q: &Prefix<'_>,
-        subject: &str,
-        take: &mut (impl FnMut(Reply) -> Result<()> + Send),
-    ) -> Result<()> {
-        if self
-            .batch(subject, std::slice::from_ref(&q.filter), 0, take)
-            .await?
-        {
-            return Ok(());
-        }
+/// One directory and the bucket life in which its sequences have meaning.
+/// A file restore can keep the creation time but requires a reconnect.
+struct Directory {
+    created: time::OffsetDateTime,
+    line: u64,
+    at: u64,
+    names: BTreeSet<String>,
+}
 
-        // STREAM.INFO pages use offsets, not cursors. Reject a moving
-        // directory, or a key lost to retention between INFO and GET.
-        let info = format!("STREAM.INFO.{}", q.stream);
-        let mut at = 0;
+impl Conn {
+    async fn directory(&self, q: &Prefix<'_>, info: &str) -> Result<Directory> {
+        let api = format!("STREAM.INFO.{}", q.stream);
+        let line = connects(self);
+        let mut cut = None;
         let mut names = BTreeSet::new();
         loop {
+            // STREAM.INFO pages use offsets. They must describe the same state.
             let request = json!({"subjects_filter": q.filter, "offset": names.len()});
             let page: Page = self
-                .js
-                .request(info.clone(), &request)
-                .await
-                .map_err(|e| self.failed("listing KV subjects", e))?;
-            if at != 0 && at != page.state.last_seq {
+                .guarded(info, async {
+                    self.js
+                        .request(api.clone(), &request)
+                        .await
+                        .map_err(|e| self.failed("listing KV subjects", e))
+                })
+                .await?;
+            let now = (page.created, page.state.last_seq, page.total);
+            if line != connects(self) || cut.replace(now).is_some_and(|was| was != now) {
                 return Err(incomplete());
             }
-            at = page.state.last_seq;
             let before = names.len();
             names.extend(page.state.subjects.into_keys());
-            if names.len() == page.total && at != 0 {
-                break;
+            if names.len() == page.total && page.state.last_seq != 0 {
+                return Ok(Directory {
+                    created: page.created,
+                    line,
+                    at: page.state.last_seq,
+                    names,
+                });
             }
             if names.len() <= before || names.len() > page.total {
                 return Err(incomplete());
             }
         }
+    }
+
+    async fn read_directory(
+        &self,
+        q: &Prefix<'_>,
+        subject: &str,
+        directory: Directory,
+        take: &mut (impl FnMut(Reply) -> Result<()> + Send),
+    ) -> Result<()> {
+        let Directory {
+            created,
+            line,
+            at,
+            names,
+        } = directory;
         let names: Vec<_> = names
             .into_iter()
             .filter(|name| {
@@ -164,19 +219,24 @@ impl Conn {
                 }
                 take(m)
             };
-            if !self.batch(subject, chunk, at, &mut found).await? || !missing.is_empty() {
+            let batch = self.batch(subject, chunk, at, &mut found);
+            if !self.guarded(subject, batch).await? || !missing.is_empty() {
                 return Err(incomplete());
             }
+        }
+        let after = self.stream_info(&q.stream).await?;
+        if line != connects(self) || created != after.created {
+            return Err(incomplete());
         }
         Ok(())
     }
 
-    /// False only for a wildcard that matched too many subjects.
+    /// False if the initial wildcard needs more than a single reply batch.
     async fn batch(
         &self,
         subject: &str,
         names: &[String],
-        mut at: u64,
+        at: u64,
         take: &mut (impl FnMut(Reply) -> Result<()> + Send),
     ) -> Result<bool> {
         let mut seq = 0;
@@ -222,11 +282,15 @@ impl Conn {
                         if left == Some(0) {
                             return Ok(true);
                         }
-                        at = end;
+                        if at == 0 {
+                            return Ok(false);
+                        }
                         seq = last.checked_add(1).ok_or_else(incomplete)?;
                         break;
                     }
-                    Some(503) => return Err(HubError::NoRoute(subject.to_owned())),
+                    Some(503) if at == 0 && last == 0 => {
+                        return Err(HubError::NoRoute(subject.to_owned()));
+                    }
                     Some(code) => {
                         return Err(HubError::Invalid(format!(
                             "{subject}: {code} {:?}",
@@ -275,6 +339,89 @@ fn number(headers: &async_nats::HeaderMap, key: impl header::IntoHeaderName) -> 
 mod tests {
     use super::*;
     use crate::testing::layout::{LaidOut, Layout};
+
+    #[tokio::test]
+    async fn a_directory_cannot_be_read_in_another_bucket_life() {
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let mut server = LaidOut::start(&layout, &["state"]).await;
+        let hub = server
+            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
+            .await
+            .unwrap();
+        let q = Prefix::new("doc.state.rows.").unwrap();
+        let info = format!("{API_PREFIX}.STREAM.INFO.{}", q.stream);
+        let subject = format!("{API_PREFIX}.DIRECT.GET.{}", q.stream);
+        let name = "doc.state.rows.a";
+        let old = hub.doc_create(name, json!(1)).await.unwrap();
+        let directory = hub.conn.directory(&q, &info).await.unwrap();
+
+        // The same stream files and creation time, but a new connection.
+        server.while_stopped(|_| {}).await;
+        assert_eq!(
+            hub.conn.stream_info(&q.stream).await.unwrap().created,
+            directory.created
+        );
+        let result = hub
+            .conn
+            .read_directory(&q, &subject, directory, &mut |_| Ok(()))
+            .await;
+        assert_eq!(result, Err(incomplete()));
+
+        // The same connection, names and sequences, but a new stream.
+        let directory = hub.conn.directory(&q, &info).await.unwrap();
+        let js = server.admin();
+        let stream = js.get_stream(&q.stream).await.unwrap();
+        js.delete_stream(&q.stream).await.unwrap();
+        js.create_stream(stream.cached_info().config.clone())
+            .await
+            .unwrap();
+        assert_eq!(hub.doc_create(name, json!(2)).await.unwrap(), old);
+        let result = hub
+            .conn
+            .read_directory(&q, &subject, directory, &mut |_| Ok(()))
+            .await;
+        assert_eq!(result, Err(incomplete()));
+    }
+
+    #[tokio::test]
+    async fn an_info_denial_only_disables_split_reads() {
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let server = LaidOut::start(&layout, &["state"]).await;
+        let hub = server
+            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
+            .await
+            .unwrap();
+        let store = server.admin().get_key_value(bucket("state")).await.unwrap();
+        for i in 0..=LIMIT {
+            store.put(format!("row.{i}"), "1".into()).await.unwrap();
+        }
+        let info = format!("{API_PREFIX}.STREAM.INFO.KV_doc_state");
+        // Inject the permission event that the connection callback records.
+        let deny = || {
+            hub.conn
+                .denials
+                .record(&format!("Permissions Violation for Publish to \"{info}\""))
+        };
+        deny();
+        assert_eq!(
+            hub.doc_keys("doc.state.row.").await.unwrap().len(),
+            LIMIT + 1
+        );
+        assert!(!hub.conn.denials.take(&info));
+        assert!(hub.fallback.lock().unwrap().contains(&info));
+        deny();
+        assert_eq!(
+            hub.doc_keys("doc.state.row.").await.unwrap().len(),
+            LIMIT + 1
+        );
+        // A second listing must never have attempted INFO.
+        assert!(hub.conn.denials.take(&info));
+        let q = Prefix::new("doc.state.none.").unwrap();
+        assert_eq!(
+            hub.direct(&q, |name, _| Ok(name)).await.unwrap(),
+            Some(vec![])
+        );
+    }
 
     #[tokio::test]
     async fn direct_prefixes_cross_both_limits_without_a_consumer() {

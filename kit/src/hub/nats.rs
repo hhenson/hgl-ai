@@ -191,8 +191,8 @@ pub struct NatsHub {
     conn: Arc<Conn>,
     nkey: String,
     clock: Arc<dyn Clock>,
-    /// Streams for which we warned, and whether batch reads were refused.
-    fallback: Mutex<HashMap<String, bool>>,
+    /// API subjects refused on this connection, each reported once.
+    fallback: Mutex<BTreeSet<String>>,
     stores: tokio::sync::Mutex<HashMap<String, kv::Store>>,
     /// What [`NatsHub::find`] has read of [`EVENTS`] and of [`NOTES`].
     ids: [tokio::sync::Mutex<Ids>; 2],

@@ -631,6 +631,11 @@ async fn a_listing_whose_direct_batch_loses_its_last_key_is_whole() {
         .await
         .unwrap();
     assert_eq!(hub.doc_keys("doc.shelf.list.").await.unwrap(), keys);
+    let stream = f.hub.admin().get_stream("KV_doc_shelf").await.unwrap();
+    assert!(
+        starts(&stream).await.is_empty(),
+        "retry must stay on direct reads"
+    );
     assert!(lost.load(Ordering::SeqCst));
 }
 

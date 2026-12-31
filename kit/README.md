@@ -63,13 +63,17 @@ they ask once on `$JS.API.DIRECT.GET.KV_<bucket>` (imported as
 `JS.HUB.API.DIRECT.GET.KV_<bucket>`). This needs a streaming reply and whole-bucket
 read rights. A narrower grant keeps its filtered reader.
 
-A wildcard matching over 1,024 subjects gets a 413. The kit then lists subjects
-with `STREAM.INFO` and splits the request. The server defaults to `max_pending`
-(64 MiB by default). The kit asks for 4 MiB per reply batch. Further requests use
-the same `up_to_seq` while the bucket retains those revisions. If batching is
-unavailable the kit warns once per stream on that connection and uses a consumer.
-Only then does `reads` bound concurrent gets. A key lost between listing and
-reading fails the call.
+A wildcard matching over 1,024 subjects gets a 413. The kit asks for 4 MiB
+per batch. The server otherwise uses `max_pending` (64 MiB by default).
+At either limit the kit starts over with a `STREAM.INFO` subject list and
+reads each piece at its `up_to_seq`. The bucket must retain those revisions.
+The stream creation time and connection generation must hold throughout.
+An incomplete batch is retried from scratch or fails.
+
+When the server or the identity refuses batching, the kit warns once per
+refused subject and uses a consumer. A refusal of `STREAM.INFO` affects
+only split reads. On fallback `reads` bounds concurrent gets. A key lost
+between listing and reading fails the call.
 
 `Hub::doc_watch` gives the revisions of one bucket. Where the bucket is deleted and made
 again, or put back from an older copy, its revisions start again, so the watch ends with
