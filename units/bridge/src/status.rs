@@ -249,6 +249,7 @@ impl View {
             .await?
             .map_or(Value::Null, |d| d.value);
         let ahead = host
+            .filter(|_| bus.check("doc.rules.v2", &rules).is_ok())
             .and_then(|host| {
                 tuning::number(
                     &rules["bridge"]["document_reads"][host],

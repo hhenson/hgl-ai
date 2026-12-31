@@ -411,6 +411,8 @@ For a connected bridge, `doc.rules.rules` overlays these figures at
 or the default above. The bridge checks the combined values, including the
 history cadence and the configured volume count, before replacing its figures.
 `override_wait_s` is read locally by the operator command.
+`note_reader_idle_s` is local as well. Parked readers keep the inactivity
+threshold configured when they were opened.
 
 `bridge.note_readers_per_minute.<host>` overlays the sweep's file limit (50 by
 default). `bridge.repositories_at_once.<host>` limits concurrent repository

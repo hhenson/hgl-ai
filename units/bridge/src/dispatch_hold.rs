@@ -250,14 +250,8 @@ impl Bridge {
         self.state.revision = doc.revision.0;
         let read = (|| -> Result<_> {
             self.bus.check("doc.rules.v2", &doc.value)?;
-            let (pins, warning) = match tuning::model_pins(&self.opts, &doc.value) {
-                Ok(pins) => (pins, None),
-                Err(error) => {
-                    let pins =
-                        tuning::retain_model_pins(&self.opts, &doc.value, &self.state.model_pins);
-                    (pins, Some(format!("bridge rules: {error}")))
-                }
-            };
+            let (pins, warning) =
+                tuning::model_pins(&self.opts, &doc.value, &self.state.model_pins);
             let (seats, holds) = self.seats_from_rules(&doc.value, &pins)?;
             Ok((seats, holds, pins, warning))
         })();

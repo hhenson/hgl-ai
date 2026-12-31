@@ -421,8 +421,8 @@ pub(super) fn work_root(file: &Path) -> kit::settings::Result<Option<PathBuf>> {
         .transpose()
 }
 
-pub(super) fn check_volume_limit(file: &Path, most: u32) -> Result<()> {
-    volumes::read(file, most).map(drop)
+pub(super) fn configured_volume_count(file: &Path) -> Result<u32> {
+    volumes::read(file, kit::tuning::MOST_VOLUMES).map(|named| named.len() as u32)
 }
 
 struct Keeper {

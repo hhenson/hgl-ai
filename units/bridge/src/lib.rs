@@ -568,6 +568,7 @@ struct RunState {
     rules_error: Option<String>,
     model_pins: BTreeMap<String, BTreeMap<String, String>>,
     local_tuning: Option<Tuning>,
+    configured_volumes: u32,
     limits: tuning::Limits,
     sweep: tuning::Sweep,
     holds: Vec<Hold>,

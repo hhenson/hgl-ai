@@ -111,11 +111,12 @@ fn figures(mut local: Tuning, rules: &Value, host: &str) -> Result<Tuning> {
             )+
         };
     }
+    // override_wait_s is local to the command. note_reader_idle_s is local
+    // because parked readers keep the inactivity threshold set on opening.
     overlay!(
         close_again_s,
         debt_retry_s,
         quiet_beats,
-        note_reader_idle_s,
         state_beats,
         seat_alive_s,
         late_note_s,
@@ -198,44 +199,36 @@ impl Limits {
 pub(super) fn model_pins(
     opts: &Options,
     rules: &Value,
-) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+    previous: &BTreeMap<String, BTreeMap<String, String>>,
+) -> (BTreeMap<String, BTreeMap<String, String>>, Option<String>) {
     let mut pins = opts.models.clone();
+    let mut warning = None;
     if let Some(families) = rules["bridge"]["models"][&opts.host].as_object() {
         for (family, tiers) in families {
-            for (tier, model) in tiers.as_object().context("invalid bridge model tiers")? {
-                let pin = pins
-                    .get_mut(family)
-                    .and_then(|tiers| tiers.get_mut(tier))
-                    .context("bridge model override requires a configured family and tier")?;
-                let model = model.as_str().context("invalid bridge model pin")?;
-                ensure!(
-                    rules["models"][model]["family"].as_str() == Some(family.as_str()),
-                    "bridge model override requires a catalogued model of the configured family"
-                );
-                *pin = model.into();
+            for (tier, model) in tiers.as_object().into_iter().flatten() {
+                let Some(pin) = pins.get_mut(family).and_then(|tiers| tiers.get_mut(tier)) else {
+                    warning = Some("bridge model override requires a configured family and tier");
+                    continue;
+                };
+                let allowed = |model: &str| {
+                    rules["models"][model]["family"].as_str() == Some(family.as_str())
+                };
+                if let Some(model) = model.as_str().filter(|model| allowed(model)) {
+                    *pin = model.into();
+                } else {
+                    warning = Some(
+                        "bridge model override requires a catalogued model of the configured family",
+                    );
+                    if let Some(model) = previous.get(family).and_then(|tiers| tiers.get(tier))
+                        && allowed(model)
+                    {
+                        *pin = model.clone();
+                    }
+                }
             }
         }
     }
-    Ok(pins)
-}
-
-/// Keep previously accepted pins only while the current catalogue allows them.
-pub(super) fn retain_model_pins(
-    opts: &Options,
-    rules: &Value,
-    previous: &BTreeMap<String, BTreeMap<String, String>>,
-) -> BTreeMap<String, BTreeMap<String, String>> {
-    let mut pins = opts.models.clone();
-    for (family, tiers) in &mut pins {
-        for (tier, pin) in tiers {
-            if let Some(model) = previous.get(family).and_then(|tiers| tiers.get(tier))
-                && rules["models"][model]["family"].as_str() == Some(family.as_str())
-            {
-                *pin = model.clone();
-            }
-        }
-    }
-    pins
+    (pins, warning.map(|why| format!("bridge rules: {why}")))
 }
 
 /// The figures in force, and why the file's are not.
@@ -333,20 +326,25 @@ impl Bridge {
             }
         }
         let local = *local;
-        let effective = || -> Result<_> {
-            let rules = &self.state.rules;
-            let host = &self.opts.host;
-            let tuning = figures(local, rules, host)?;
-            let limits = Limits::from_rules(rules, host, self.state.sweep)?;
-            if tuning.load_volumes != local.load_volumes
-                && let Some(file) = &self.opts.file
-            {
-                load::check_volume_limit(file, tuning.load_volumes)?;
-            }
-            Ok((tuning, limits))
-        };
-        match effective() {
-            Ok((tuning, limits)) => {
+        if let Some(file) = &self.opts.file
+            && let Ok(count) = load::configured_volume_count(file)
+        {
+            self.state.configured_volumes = count;
+        }
+        let rules = &self.state.rules;
+        let host = &self.opts.host;
+        let effective = figures(local, rules, host)
+            .and_then(|tuning| Ok((tuning, Limits::from_rules(rules, host, self.state.sweep)?)));
+        match effective {
+            Ok((mut tuning, limits)) => {
+                if tuning.load_volumes != local.load_volumes
+                    && tuning.load_volumes < self.state.configured_volumes
+                {
+                    issues.push(
+                        "bridge rules: load_volumes is below the configured volume count".into(),
+                    );
+                    tuning.load_volumes = self.state.tuning.load_volumes;
+                }
                 if tuning != self.state.tuning {
                     tracing::info!("the settings in force are now: {tuning}");
                 }
@@ -490,16 +488,20 @@ mod tests {
         }
 
         // Each revision goes through the same validation and reload as the watch.
-        write("quiet_beats=3", "");
-        for (revision, rules, beats, per_minute, health) in [
+        let volumes = "[load]\nvolumes=[{name='a',path='/'},{name='b',path='/'}]";
+        write("quiet_beats=3", volumes);
+        for (revision, rules, beats, per_minute, volume_limit, health) in [
             (
                 1,
                 json!({"bridge": {
                     "quiet_beats": {PLAYED_HOST: 7},
-                    "note_readers_per_minute": {PLAYED_HOST: 2}
+                    "note_readers_per_minute": {PLAYED_HOST: 2},
+                    "load_volumes": {PLAYED_HOST: 4},
+                    "note_reader_idle_s": {PLAYED_HOST: 2419200}
                 }}),
                 7,
                 2,
+                4,
                 "ok",
             ),
             (
@@ -510,17 +512,25 @@ mod tests {
                 }}),
                 7,
                 2,
+                4,
                 "warn",
             ),
             (
                 3,
-                json!({"bridge": {"quiet_beats": {PLAYED_HOST: 9}}}),
+                json!({"bridge": {
+                    "quiet_beats": {PLAYED_HOST: 9},
+                    "load_volumes": {PLAYED_HOST: 1}
+                }}),
                 9,
                 50,
-                "ok",
+                4,
+                "warn",
             ),
-            (4, json!({}), 3, 50, "ok"),
+            (4, json!({}), 3, 50, 8, "ok"),
         ] {
+            if revision == 3 {
+                write("quiet_beats=3", "[load]\nvolumes='bad'");
+            }
             bridge
                 .reload(Doc {
                     name: RULES.into(),
@@ -533,6 +543,11 @@ mod tests {
             assert_eq!(bridge.state.tuning.quiet_beats, beats);
             assert_eq!(bridge.opts.tuning.quiet_beats, beats);
             assert_eq!(bridge.shown.limits().note_readers_per_minute, per_minute);
+            assert_eq!(bridge.state.tuning.load_volumes, volume_limit);
+            assert_eq!(
+                bridge.state.tuning.note_reader_idle_s,
+                Tuning::default().note_reader_idle_s
+            );
             let line = bridge.shown.check().line();
             assert!(line.starts_with(health), "{line}");
         }
@@ -542,18 +557,28 @@ mod tests {
     fn model_overrides_use_configured_tiers_and_catalogued_families() {
         let opts: Options = serde_json::from_value(json!({
             "host": "one", "roles": "roles", "data_dir": "d",
-            "models": {"gpt": {"standard": "old"}}
+            "models": {"gpt": {"standard": "local", "small": "local-small"}}
         }))
         .unwrap();
         let mut rules = json!({
-            "bridge": {"models": {"one": {"gpt": {"standard": "new"}}}},
-            "models": {"new": {"family": "gpt"}}
+            "bridge": {"models": {"one": {"gpt": {"standard": "new", "small": "new-small"}}}},
+            "models": {"new": {"family": "gpt"}, "new-small": {"family": "gpt"}}
         });
-        assert_eq!(model_pins(&opts, &rules).unwrap()["gpt"]["standard"], "new");
-        rules["models"]["new"]["family"] = json!("claude");
-        assert!(model_pins(&opts, &rules).is_err());
-        rules["bridge"] = json!({});
-        assert_eq!(model_pins(&opts, &rules).unwrap()["gpt"]["standard"], "old");
+        let (previous, warning) = model_pins(&opts, &rules, &BTreeMap::new());
+        assert!(warning.is_none());
+        assert_eq!(previous["gpt"]["standard"], "new");
+        assert_eq!(previous["gpt"]["small"], "new-small");
+
+        rules["bridge"]["models"]["one"]["gpt"] = json!({"small": "unknown"});
+        let (pins, warning) = model_pins(&opts, &rules, &previous);
+        assert!(warning.is_some());
+        assert_eq!(pins["gpt"]["standard"], "local");
+        assert_eq!(pins["gpt"]["small"], "new-small");
+
+        rules["models"]["new-small"]["family"] = json!("claude");
+        let (pins, warning) = model_pins(&opts, &rules, &pins);
+        assert!(warning.is_some());
+        assert_eq!(pins["gpt"]["small"], "local-small");
     }
 
     #[test]
