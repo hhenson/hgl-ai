@@ -2640,6 +2640,10 @@ impl Hub for Fence {
         self.hub.doc_hold(prefix).await
     }
 
+    async fn doc_hold_keys(&self, prefix: &str) -> Result<crate::HeldKeys> {
+        self.hub.doc_hold_keys(prefix).await
+    }
+
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
     }

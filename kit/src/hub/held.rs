@@ -1,6 +1,6 @@
 //! A held copy of the documents under one prefix ([`Hub::doc_hold`](super::Hub::doc_hold)).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,6 +15,27 @@ pub type HeldDocs = Arc<BTreeMap<String, Arc<Doc>>>;
 /// A copy in memory of the documents under one prefix. It is read through
 /// [`Self::newest`] only: there is no call that gives it without asking the hub.
 pub struct Held(tokio::sync::Mutex<(Box<dyn Source>, HeldCopy)>);
+
+/// Live document names under one prefix, read through [`Self::newest`] only.
+pub struct HeldKeys(tokio::sync::Mutex<(Box<dyn Source>, HeldCopy)>);
+
+impl HeldKeys {
+    pub(super) fn new(source: impl Source + 'static) -> Self {
+        Self(tokio::sync::Mutex::new((
+            Box::new(source),
+            HeldCopy::default(),
+        )))
+    }
+
+    /// All changes through call start, possibly including later writes. Errors and
+    /// cancelled reads give no snapshot. Later calls leave earlier snapshots intact.
+    pub async fn newest(&self) -> Result<Arc<BTreeSet<String>>> {
+        let mut held = self.0.lock().await;
+        let (source, copy) = &mut *held;
+        source.catch_up(copy).await?;
+        Ok(copy.keys.clone())
+    }
+}
 
 impl Held {
     pub(super) fn new(source: impl Source + 'static) -> Self {
@@ -45,12 +66,24 @@ pub(super) trait Source: Send {
 /// What a source has brought.
 #[derive(Default)]
 pub(super) struct HeldCopy {
+    keys: Arc<BTreeSet<String>>,
     docs: HeldDocs,
     /// Why a document that the hub holds cannot be read, by its name.
     unread: BTreeMap<String, HubError>,
 }
 
 impl HeldCopy {
+    pub(super) fn set_key(&mut self, name: &str, live: bool) {
+        if self.keys.contains(name) != live {
+            let keys = Arc::make_mut(&mut self.keys);
+            if live {
+                keys.insert(name.to_owned());
+            } else {
+                keys.remove(name);
+            }
+        }
+    }
+
     /// The document `name` is now `doc`, an error where it cannot be read, or gone.
     pub(super) fn set(&mut self, name: &str, doc: Result<Option<Doc>>) {
         self.unread.remove(name);

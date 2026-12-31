@@ -59,11 +59,12 @@ use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
-    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
-    Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
-    check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_message_stream,
-    check_name, control_inbox_filters, covers, event_step, first_after, gap_before, is_host,
-    is_sender, is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
+    Held, HeldKeys, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place,
+    ReplyTarget, Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding,
+    bucket_made_again, check_durable, check_event_filters, check_inbox_filters, check_kv_key,
+    check_message_stream, check_name, control_inbox_filters, covers, event_step, first_after,
+    gap_before, is_host, is_sender, is_token, matches, needs_host, reply_kind, returns,
+    stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
 use crate::way::is_late;
@@ -2398,7 +2399,22 @@ impl Hub for NatsHub {
 
     async fn doc_hold(&self, prefix: &str) -> Result<Held> {
         let (unit, under) = check_under(prefix)?;
-        Ok(Held::new(held::source(self.conn.clone(), unit, under)))
+        Ok(Held::new(held::source(
+            self.conn.clone(),
+            unit,
+            under,
+            false,
+        )))
+    }
+
+    async fn doc_hold_keys(&self, prefix: &str) -> Result<HeldKeys> {
+        let (unit, under) = check_under(prefix)?;
+        Ok(HeldKeys::new(held::source(
+            self.conn.clone(),
+            unit,
+            under,
+            true,
+        )))
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {

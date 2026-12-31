@@ -37,11 +37,11 @@ use crate::hub::held::{HeldCopy, Source};
 use crate::hub::nats::{bucket, check_doc, check_under};
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
-    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
-    Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
-    check_durable, check_event_filters, check_inbox_filters, check_message_stream, check_name,
-    control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_token, matches,
-    needs_host, reply_kind, stream_and_subject, unit_of,
+    Held, HeldKeys, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place,
+    ReplyTarget, Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding,
+    bucket_made_again, check_durable, check_event_filters, check_inbox_filters,
+    check_message_stream, check_name, control_inbox_filters, covers, event_step, first_after,
+    gap_before, is_host, is_token, matches, needs_host, reply_kind, stream_and_subject, unit_of,
 };
 use crate::testing::layout::DUPLICATE_WINDOW;
 use crate::way::is_late;
@@ -1633,6 +1633,7 @@ impl MemoryClient {
 
 /// The documents under `prefix`, for [`Hub::doc_hold`].
 struct HeldHere {
+    keys_only: bool,
     client: MemoryClient,
     prefix: String,
     /// The write that the copy has of each name, by its place in [`State::writes`]: what
@@ -1652,14 +1653,22 @@ impl Source for HeldHere {
         self.has.retain(|name, _| {
             let there = state.docs.contains_key(name);
             if !there {
-                copy.set(name, Ok(None));
+                if self.keys_only {
+                    copy.set_key(name, false);
+                } else {
+                    copy.set(name, Ok(None));
+                }
             }
             there
         });
         let held = state.docs.range(prefix.clone()..);
         for (name, at) in held.take_while(|(name, _)| name.starts_with(prefix)) {
             if self.has.get(name) != Some(at) {
-                copy.set(name, Ok(Some(doc_of(&state.writes[*at]))));
+                if self.keys_only {
+                    copy.set_key(name, true);
+                } else {
+                    copy.set(name, Ok(Some(doc_of(&state.writes[*at]))));
+                }
                 self.has.insert(name.clone(), *at);
             }
         }
@@ -2093,6 +2102,17 @@ impl Hub for MemoryClient {
     async fn doc_hold(&self, prefix: &str) -> Result<Held> {
         check_under(prefix)?;
         Ok(Held::new(HeldHere {
+            keys_only: false,
+            client: self.clone(),
+            prefix: prefix.to_owned(),
+            has: BTreeMap::new(),
+        }))
+    }
+
+    async fn doc_hold_keys(&self, prefix: &str) -> Result<HeldKeys> {
+        check_under(prefix)?;
+        Ok(HeldKeys::new(HeldHere {
+            keys_only: true,
             client: self.clone(),
             prefix: prefix.to_owned(),
             has: BTreeMap::new(),
@@ -2399,6 +2419,30 @@ mod tests {
         assert_eq!((has.len(), &has[x]), (1, &had[x]), "equal, and yet another");
         let sign = |doc: &Doc| doc.value.as_f64().unwrap().is_sign_negative();
         assert!(sign(&has[x]) && !sign(&had[x]));
+    }
+
+    #[tokio::test]
+    async fn held_keys_recover_after_a_cancelled_read_and_a_cut() {
+        let (hub, _) = MemoryHub::scripted();
+        let docs = hub.connect("docs");
+        let keys = docs.doc_hold_keys("doc.docs.a.").await.unwrap();
+        let (x, y) = ("doc.docs.a.x", "doc.docs.a.y");
+        docs.doc_create(x, json!(1)).await.unwrap();
+        assert!(keys.newest().await.unwrap().contains(x));
+        let gate = hub.gate("newest:doc.docs.a.");
+        let mut read = Box::pin(keys.newest());
+        assert!(futures::poll!(&mut read).is_pending());
+        gate.reached().await;
+        drop(read);
+        gate.open();
+        hub.lock().docs.remove(x);
+        docs.doc_create(y, json!(2)).await.unwrap();
+        hub.cut("newest:doc.docs.a.", 0);
+        assert!(matches!(
+            keys.newest().await,
+            Err(HubError::Unreachable { .. })
+        ));
+        assert_eq!(keys.newest().await.unwrap().iter().collect::<Vec<_>>(), [y]);
     }
 
     /// Held back or cut off, a held set gives nothing old, and then all.
