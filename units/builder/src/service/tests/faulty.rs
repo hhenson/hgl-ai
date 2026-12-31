@@ -20,10 +20,17 @@ pub(crate) enum Fault {
 
 type Pick = dyn Fn(&str, &str, &Value) -> Fault + Send + Sync;
 
+struct ReadPause {
+    name: String,
+    reached: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
 pub(crate) struct Faulty {
     hub: Bus,
     pick: Box<Pick>,
     turn: bool,
+    before_get: Mutex<Option<ReadPause>>,
 }
 
 impl Faulty {
@@ -36,6 +43,7 @@ impl Faulty {
                 false => Fault::Invalid,
             }),
             turn: true,
+            before_get: Mutex::new(None),
         })
     }
 
@@ -49,7 +57,32 @@ impl Faulty {
             hub: hub.clone(),
             pick: Box::new(pick),
             turn: false,
+            before_get: Mutex::new(None),
         })
+    }
+
+    /// MemoryHub gates a read after taking its snapshot. Pause before it instead.
+    pub(crate) fn before_get(
+        hub: &Bus,
+        name: String,
+    ) -> (
+        Bus,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached, wait) = tokio::sync::oneshot::channel();
+        let (open, resume) = tokio::sync::oneshot::channel();
+        let relay = Self {
+            hub: hub.clone(),
+            pick: Box::new(|_, _, _| Fault::No),
+            turn: false,
+            before_get: Mutex::new(Some(ReadPause {
+                name,
+                reached,
+                resume,
+            })),
+        };
+        (Arc::new(relay), wait, open)
     }
 
     /// [`Self::picked`] on a hub that gives no held copy, so that builds are read by name.
@@ -202,6 +235,11 @@ impl Hub for Faulty {
             .await
     }
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        let pause = self.before_get.lock().unwrap().take_if(|p| p.name == name);
+        if let Some(pause) = pause {
+            pause.reached.send(()).unwrap();
+            pause.resume.await.unwrap();
+        }
         self.call("get", name, &Value::Null, self.hub.doc_get(name))
             .await
     }

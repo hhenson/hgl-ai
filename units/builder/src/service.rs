@@ -558,7 +558,9 @@ impl Worker {
                     *creation = Creation::Saved;
                     None
                 }
-                Err(HubError::Conflict { .. }) => Some(get(hub, id).await?),
+                Err(HubError::Conflict { .. }) => {
+                    Some(hub.doc_get(&key(id)).await?.ok_or(Withdrawn)?)
+                }
                 Err(error @ HubError::Unreachable { .. }) => {
                     // Remember the write even if the readback also loses its reply.
                     *creation = Creation::Uncertain;

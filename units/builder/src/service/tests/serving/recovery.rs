@@ -120,6 +120,48 @@ async fn fresh_marked_after_takeover_reaches_the_new_owner() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_withdrawn_conflict_follows_the_other_owners_renumber() {
+    let site = Site::new("").await;
+    let root = tempfile::tempdir().unwrap();
+    let recovering = worker(root.path()).await;
+    let _slot = recovering.slots.acquire().await.unwrap();
+    let mut old = record(FIRST, "pass");
+    let mut next = site.ask(SECOND);
+    next["replaces"] = FIRST.into();
+    old["replaced"] = json!({"by":SECOND,"override":"fresh"});
+    old["replacement"] = next.clone();
+    site.h.doc_create(&key(FIRST), old).await.unwrap();
+    let held = format!("doc.builder.reserved.{SECOND}");
+    site.h
+        .doc_create(&held, json!({"held":true,"for":{"ask":"other"}}))
+        .await
+        .unwrap();
+    let check = site.memory.gate(&format!("get:{held}"));
+    let recovery = recovering.submit_replacement(&site.h, FIRST, next.clone());
+    tokio::pin!(recovery);
+    tokio::select! {
+        _ = check.reached() => {}
+        result = &mut recovery => panic!("missed reservation: {result:?}"),
+    }
+    let (relay, read, resume) = Faulty::before_get(&site.h, key(SECOND));
+    let former = site.worker.submit_replacement(&relay, FIRST, next);
+    tokio::pin!(former);
+    tokio::select! {
+        result = read => result.unwrap(),
+        result = &mut former => panic!("missed conflict: {result:?}"),
+    }
+    check.open();
+    let answer = recovery.await.unwrap().value.unwrap();
+    assert_ne!(answer["id"], SECOND);
+    assert!(site.h.doc_get(&key(SECOND)).await.unwrap().is_none());
+    site.worker.quiesce();
+    resume.send(()).unwrap();
+    assert_eq!(former.await.unwrap().value.unwrap(), answer);
+    recovering.quiesce();
+    recovering.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn fresh_resumes_the_saved_link_after_a_lost_renumber_reply() {
     let mut site = Site::new("").await;
     let mut old = record(FIRST, "pass");

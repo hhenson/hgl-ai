@@ -221,6 +221,9 @@ impl Worker {
                 );
                 let mut created = Creation::New;
                 match self.submit_once(h, &mut r, &mut created).await {
+                    // Another submitter withdrew the provisional row and may
+                    // already have written a different ID on the source.
+                    Err(error) if error.is::<Withdrawn>() => continue,
                     Err(error) if error.is::<IdTaken>() => {}
                     result => return result,
                 }

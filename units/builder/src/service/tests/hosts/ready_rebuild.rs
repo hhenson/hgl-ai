@@ -477,6 +477,39 @@ async fn a_fresh_build_that_names_a_borrower_and_its_rebuild_never_both_answer()
     assert_eq!(f.builds().await, 3);
 }
 
+#[tokio::test(start_paused = true)]
+async fn takeover_between_borrower_and_source_marks_allows_only_one_answer() {
+    for fence in [true, false] {
+        let (f, old, run) = borrowed_here().await;
+        offer(&f.memory, LINUX, json!(["demo"]), 0).await;
+        let mark = f.memory.gate(&format!("put:{}", key(id(&f.old))));
+        let takeover = async {
+            mark.reached().await;
+            assert!(f.now(id(&old)).await["freshening"].is_string());
+            let next = Site::new(&f.memory, LINUX).await;
+            next.worker.reconcile_runs(next.h.clone()).await.unwrap();
+            if fence {
+                let name = format!("{RUNS}{}", id(&run));
+                assert!(!next.worker.rebuild_ready(&next.h, &name).await.unwrap());
+                assert_eq!(f.now(id(&old)).await["replaced"]["ready_run"], run["id"]);
+            }
+            mark.open();
+        };
+        let (made, ()) = tokio::join!(fresh(&f, id(&old)), takeover);
+        let source = f.now(id(&f.old)).await;
+        let borrower = f.now(id(&old)).await;
+        assert!(borrower["freshening"].is_null());
+        if fence {
+            made.unwrap_err();
+            assert!(source["replaced"].is_null());
+            assert_eq!(borrower["replaced"]["ready_run"], run["id"]);
+        } else {
+            assert_eq!(source["replaced"]["by"], made.unwrap()["id"]);
+            assert_eq!(borrower["replaced"], source["replaced"]);
+        }
+    }
+}
+
 /// `fresh` of the work and the link of a borrower are writes of two records. Whichever comes
 /// first, the borrower's ask gets one build.
 #[tokio::test(start_paused = true)]
