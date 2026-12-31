@@ -1,7 +1,7 @@
 use anyhow::Result;
 use hgl_ai_coordinator::{
-    Dispatch, Kept, Live, Refiller, Settings, Tuning, accounts, blocked, health, one_more, step,
-    triage, why,
+    Dispatch, Kept, Live, Refiller, Settings, Tuning, accounts, blocked, health, one_more, place,
+    step, triage, why,
 };
 use hgl_ai_kit::{
     Check, Hub, Service, UtcClock, command,
@@ -91,6 +91,12 @@ impl command::Command for Coordinator {
                 one_more::send(hub.as_ref(), asked, &figures(ctx)).await
             });
         }
+        if let Some(seat) = place::asked(ctx)? {
+            return with_hub(
+                ctx,
+                |hub| async move { place::show(hub.as_ref(), &seat).await },
+            );
+        }
         if let Some(place) = why::message_asked(ctx)? {
             return with_hub(ctx, |hub| async move {
                 why::turn_message(hub.as_ref(), place).await
@@ -151,6 +157,7 @@ async fn serve(path: PathBuf) -> Result<()> {
         never = hgl_ai_coordinator::expected::watch(monitor, hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
         never = hgl_ai_coordinator::watch_follow(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
         never = hgl_ai_coordinator::watch_accounts(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
+        never = place::watch_places(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
         never = refiller.watch(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
         never = hgl_ai_coordinator::watch_retries(hub.clone()) => match never {},
         watched = hgl_ai_coordinator::watch(hub, Live::at(path), kept) => {

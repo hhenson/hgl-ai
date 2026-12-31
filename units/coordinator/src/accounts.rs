@@ -493,7 +493,8 @@ pub async fn watch_accounts(hub: Arc<dyn Hub>, tuning: Live, kept: Kept) -> Infa
             allowance::WAITS,
             again::BIND.doc,
         ],
-        prefixes: &[allowance::ACCOUNTS, SEATS],
+        // A standing role takes its place in a limit where it serves.
+        prefixes: &[allowance::ACCOUNTS, SEATS, crate::place::PREFIX],
         failed: "doc.coordinator.accounts is not up to date",
     };
     let look = || -> Look<'_> { Box::pin(look(hub, dispatch::Reading::new(kept, tuning.get()))) };
