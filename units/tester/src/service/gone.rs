@@ -109,9 +109,9 @@ impl Worker {
             return Ok(doc);
         }
         if way == "end" {
-            let mut rows = records(h).await?.into_iter();
-            if let Some(old) = rows.find(|r| r["replacement"]["id"] == id) {
-                let run = &old["replacement"];
+            let rows = self.history(h).await?;
+            if let Some(old) = rows.values().find(|d| d.value["replacement"]["id"] == id) {
+                let run = &old.value["replacement"];
                 ensure!(
                     self.acts_for(h, run, way).await?,
                     "this tester queues run {id} itself: end it then"

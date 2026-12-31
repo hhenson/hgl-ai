@@ -10,7 +10,7 @@ use kit::{
     Answer, Clock, Deliveries, HubError, Place,
     hub::{Acker, EventStep, NoteInbox, Result, Revisions, Seat, SendReceipt, StreamState},
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::watch;
 
 #[derive(Clone, Debug)]
@@ -29,7 +29,7 @@ pub(super) struct Link {
     logins: accounts::Shown,
     seats: Arc<watch::Sender<SeatLoop>>,
     /// Set by a stop: no call is made again from then on, unless a turn runs.
-    stopping: Arc<AtomicBool>,
+    stopping: Arc<watch::Sender<bool>>,
     /// The seat loop has a turn. A stop lets it end, so its seat outlives an outage.
     runs: Arc<AtomicBool>,
     /// Set by the second stop, which waits for no turn.
@@ -41,6 +41,17 @@ pub(super) struct Link {
     fault: Arc<Mutex<Option<HubError>>>,
     /// The service is a standby's, which takes no request but health.
     standby: bool,
+    /// How many turns wait for an open file or a process, to start their command.
+    no_room: Arc<AtomicUsize>,
+}
+
+/// Held by a turn while its command waits for an open file or a process.
+pub(super) struct NoRoom(Arc<AtomicUsize>);
+
+impl Drop for NoRoom {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Whether the hub did not answer, so that nothing is known against the call.
@@ -64,7 +75,7 @@ impl Bus {
     /// Whether this bridge was told to stop. The loop can still be at a step then, and no
     /// turn starts in what is left of it.
     pub fn stopping(&self) -> bool {
-        let stops = |link: &Link| link.stopping.load(Ordering::Relaxed);
+        let stops = |link: &Link| *link.stopping.borrow();
         self.link.as_ref().is_some_and(stops)
     }
 
@@ -104,13 +115,33 @@ impl Link {
             shown,
             logins: Default::default(),
             seats: Arc::new(watch::Sender::new(SeatLoop::Starts)),
-            stopping: Default::default(),
+            stopping: Arc::new(watch::Sender::new(false)),
             runs: Default::default(),
             cut: Default::default(),
             gave_up: Default::default(),
             fault: Default::default(),
             standby: false,
+            no_room: Default::default(),
         }
+    }
+
+    pub fn no_room(&self) -> NoRoom {
+        self.no_room.fetch_add(1, Ordering::Relaxed);
+        NoRoom(self.no_room.clone())
+    }
+
+    /// What health says while turns wait to start.
+    pub fn room_check(&self) -> Option<kit::Check> {
+        let turns = self.no_room.load(Ordering::Relaxed);
+        (turns > 0).then(|| {
+            kit::Check::warn(
+                "starts",
+                format!(
+                    "{turns} turn(s) wait to start: this host has no open file or process left"
+                ),
+                "raise the host's limits on open files and processes, or place fewer workers here",
+            )
+        })
     }
 
     pub fn logins(&self) -> &accounts::Shown {
@@ -141,7 +172,14 @@ impl Link {
 
     /// The loop is to end for a stop, which an outage must not hold up where no turn runs.
     pub fn stop(&self) {
-        self.stopping.store(true, Ordering::Relaxed);
+        self.stopping.send_replace(true);
+    }
+
+    /// Return once this bridge was told to stop.
+    pub async fn stopped(&self) {
+        let mut stopping = self.stopping.subscribe();
+        // The sender lives as long as `self`, so the wait ends only at the stop.
+        let _ = stopping.wait_for(|stops| *stops).await;
     }
 
     /// The loop is to end now, whatever runs.
@@ -162,7 +200,7 @@ impl Link {
 
     fn gives_up(&self) -> bool {
         let set = |flag: &AtomicBool| flag.load(Ordering::Relaxed);
-        set(&self.cut) || (set(&self.stopping) && !set(&self.runs))
+        set(&self.cut) || (*self.stopping.borrow() && !set(&self.runs))
     }
 
     /// From here on seats are held, and an outage is waited out.
@@ -202,6 +240,20 @@ impl Link {
             Ok(SeatLoop::Over(why)) => why.clone(),
             _ => HubError::Invalid("seat loop stopped".into()),
         }
+    }
+
+    async fn held_inbox<F: Future<Output = Result<NoteInbox>>>(
+        &self,
+        durable: &str,
+        mut open: impl FnMut() -> F,
+    ) -> Result<NoteInbox> {
+        let mut inbox = self.wait(durable, |_| open()).await?;
+        let link = self.clone();
+        inbox.deliveries = inbox
+            .deliveries
+            .map(move |d| d.map(|d| link.held(d)))
+            .boxed();
+        Ok(inbox)
     }
 
     /// Make `call` until the hub answers it. `call` is told whether an earlier
@@ -367,15 +419,8 @@ impl Hub for Link {
     }
 
     async fn control_inbox(&self, durable: &str, name: &str) -> Result<NoteInbox> {
-        let mut inbox = self
-            .wait(durable, |_| self.hub.control_inbox(durable, name))
-            .await?;
-        let link = self.clone();
-        inbox.deliveries = inbox
-            .deliveries
-            .map(move |d| d.map(|d| link.held(d)))
-            .boxed();
-        Ok(inbox)
+        self.held_inbox(durable, || self.hub.control_inbox(durable, name))
+            .await
     }
 
     async fn events_tail(&self) -> Result<Place> {
@@ -384,6 +429,18 @@ impl Hub for Link {
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
         self.wait(id, |_| self.hub.fetch(id)).await
     }
+    async fn expiring_control_inbox(
+        &self,
+        durable: &str,
+        name: &str,
+        idle: std::time::Duration,
+    ) -> Result<NoteInbox> {
+        self.held_inbox(durable, || {
+            self.hub.expiring_control_inbox(durable, name, idle)
+        })
+        .await
+    }
+
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.wait(durable, |_| self.hub.settled(identity, durable, place))
             .await
