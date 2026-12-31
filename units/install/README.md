@@ -2156,17 +2156,19 @@ DIR/units/install/bin/hgl-ai-install install stage < deploy.toml
   agent must not roll yet, and what to do for it.
 - Deploy itself is left out the first time. Run `install pair deploy`, then both commands again,
   and restart the agent. After each `install pair` of a further unit do the same.
-- Once deploy's service is staged, neither `--repo` nor the release is needed: the manifest is
-  the staged one. If `install` is staged here, its installer does then,
-  from the login's home:
+- Later runs take the repository from what is staged, so they need no `--repo`. They need no
+  release either if deploy's service is staged and its manifest is there,
+  `.local/bin/v3/units/deploy/unit.toml` in the login's home. If `install` is staged here, its
+  installer does then, from that home:
 
   ```sh
   .local/bin/v3/units/install/bin/hgl-ai-install install deploy-setup > deploy.toml
   .local/bin/v3/units/install/bin/hgl-ai-install install stage < deploy.toml
   ```
 
-  Before that, also with the agent alone staged, the manifest comes from a release: run the
-  installer of one, or name it with `--root DIR`.
+  Without that file the manifest comes from a release: run the installer of one, or name it with
+  `--root DIR`. So it is before the service is staged, and where it was staged from a manifest
+  without command groups, which stage does not keep.
 - It refuses a staged `manifests` that was set by hand. Move that first, see step 4.
 - Once staged, the table says `replace = true` and names the staged programs. Other settings,
   keys and units that are staged stay as they are. So take a unit out for its way back by hand.
