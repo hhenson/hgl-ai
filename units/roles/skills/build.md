@@ -2,3 +2,4 @@
 - The body says what changed and what you checked, and becomes part of your Ready. The role commits and pushes your work after the turn, then asks for the build at that commit. A refused push asks for none.
 - The answer `deferred` is no result. Your say-so is no Ready either: the role makes it from the release tests of that build.
 - Send it once, after your checks. End the turn without waiting for the builder or tester.
+- A step of `tests.toml` that names other platforms than the host of the build does not run there: to have it run, choose its platform for the Ready with `--platform linux|macos|windows`.

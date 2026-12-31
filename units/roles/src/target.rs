@@ -12,7 +12,7 @@ use std::{io::Read, path::Path};
 const MAX: u64 = 1 << 16;
 
 /// Reserved: no directory under `units/` has this name, and its build needs no `unit.toml`.
-const REPOSITORY: &str = "repository";
+pub(crate) const REPOSITORY: &str = "repository";
 
 /// Reserved too: the directory of this name at the root, which has no `unit.toml`.
 const AREAS: [&str; 2] = ["kit", "contracts"];
@@ -55,7 +55,7 @@ impl Platform {
         }
     }
 
-    fn parse(text: &str) -> Result<Self> {
+    pub(crate) fn parse(text: &str) -> Result<Self> {
         ensure!(
             matches(text, r"^(linux|macos|windows)-(x86_64|arm64)$"),
             "its unit.toml lists an unknown platform"
@@ -82,7 +82,8 @@ impl std::fmt::Display for Platform {
     }
 }
 
-fn select(text: &str, os: Option<&str>, local: &Platform) -> Result<(Platform, Vec<Platform>)> {
+/// The `platforms` of a `unit.toml`.
+fn listed(text: &str) -> Result<Vec<String>> {
     #[derive(serde::Deserialize)]
     struct Unit {
         platforms: Vec<String>,
@@ -91,7 +92,12 @@ fn select(text: &str, os: Option<&str>, local: &Platform) -> Result<(Platform, V
     let unit: Unit = toml::from_str(text)
         .ok()
         .context("its unit.toml lists no platforms")?;
-    let listed: Vec<_> = unit.platforms.iter().map(String::as_str).collect();
+    Ok(unit.platforms)
+}
+
+fn select(text: &str, os: Option<&str>, local: &Platform) -> Result<(Platform, Vec<Platform>)> {
+    let listed = listed(text)?;
+    let listed: Vec<_> = listed.iter().map(String::as_str).collect();
     choose(&listed, os, local)
 }
 
@@ -466,7 +472,7 @@ fn file_in_checkout(checkout: &Path, path: &str) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
-fn in_commit(trees: &Trees, head: &str, unit: &str) -> Result<Option<String>> {
+pub(crate) fn in_commit(trees: &Trees, head: &str, unit: &str) -> Result<Option<String>> {
     if is_area(unit) {
         let row = trees
             .git
@@ -477,6 +483,34 @@ fn in_commit(trees: &Trees, head: &str, unit: &str) -> Result<Option<String>> {
 }
 
 fn file_in_commit(trees: &Trees, head: &str, path: &str) -> Result<Option<String>> {
+    blob(trees, head, path, MAX)
+}
+
+/// The tests that a Ready build of `unit` runs, as `head` has them. None for an area: the
+/// builder's reviewed plan has its tests.
+pub(crate) fn tests_at(trees: &Trees, head: &str, unit: &str) -> Result<Option<String>> {
+    let path = match unit {
+        REPOSITORY => "tests.toml".to_owned(),
+        unit if is_unit(unit) && !is_area(unit) => format!("units/{unit}/tests.toml"),
+        _ => return Ok(None),
+    };
+    let max = hgl_ai_kit::command::MAX_REQUEST_BYTES as u64;
+    blob(trees, head, &path, max)
+}
+
+/// The processors that a `unit.toml` lists for `os`. The first is the one that a Ready with
+/// `--platform OS` gets from the host `local`.
+pub(crate) fn processors(unit: &str, os: &str, local: &Platform) -> Result<Vec<String>> {
+    let all = listed(unit)?;
+    let all = all.iter().map(|p| Platform::parse(p));
+    let mut on = all.collect::<Result<Vec<_>>>()?;
+    on.retain(|p| p.os == os);
+    on.sort_by_key(|p| p != local);
+    Ok(on.iter().map(|p| p.arch().to_owned()).collect())
+}
+
+/// A plain file of at most `max` bytes in `head`. None: it has none at `path`.
+fn blob(trees: &Trees, head: &str, path: &str, max: u64) -> Result<Option<String>> {
     let row = trees
         .git
         .run(&trees.checkout, ["ls-tree", "-l", head, "--", path])?;
@@ -486,7 +520,7 @@ fn file_in_commit(trees: &Trees, head: &str, path: &str) -> Result<Option<String
         return Ok(None);
     };
     ensure!(
-        mode.starts_with("100") && size.parse::<u64>().is_ok_and(|n| n <= MAX),
+        mode.starts_with("100") && size.parse::<u64>().is_ok_and(|n| n <= max),
         "{path} is not a plain small file"
     );
     Ok(Some(

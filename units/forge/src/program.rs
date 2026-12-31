@@ -80,8 +80,25 @@ async fn adaptor(file: PathBuf) -> anyhow::Result<()> {
         Arc::new(UtcClock),
     )
     .await?;
-    let receiver = Receiver::bind(&cfg, Some(file), Arc::new(hub)).await?;
-    receiver.run().await
+    let receiver = Receiver::new(&cfg, Some(file), Arc::new(hub))?;
+    receiver.run(asked_to_stop()).await
+}
+
+/// Ends once this process gets SIGTERM. A standby then gives back at once what the hub gave
+/// it, and an adaptor that works finishes what it runs.
+async fn asked_to_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                term.recv().await;
+                return;
+            }
+            Err(error) => tracing::warn!(%error, "SIGTERM ends the adaptor at once"),
+        }
+    }
+    std::future::pending().await
 }
 
 #[cfg(test)]

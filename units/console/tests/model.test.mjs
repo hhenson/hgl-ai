@@ -1470,6 +1470,65 @@ test("an active task matches its usual step duration by unit, falling back to th
   assert.deepEqual([withoutNow.usual, withoutNow.usualMs, withoutNow.late], ["30 min", 1_800_000, false]);
 });
 
+test("a task has the time of its present turn and the limit, not of its whole state", () => {
+  const coding = { name: "CODING", since: "20261223T080000Z" };
+  const seat = (at) => ({ turn: { started_at: at } });
+  const all = {
+    ...docs(task(1, coding), task(2, coding), task(12, coding), task(3, { name: "DONE", since: "20261223T110000Z" }, { landed: { place: 9 } })),
+    "doc.state.seat.worker.review-x.demo.1": seat("20261223T115000Z"),
+    "doc.state.seat.worker.review-y.demo.1": seat("20261223T115500Z"),
+    "doc.state.seat.worker.impl.demo.1": seat("20261223T111300Z"),
+    "doc.state.seat.worker.impl.demo.3": seat("20261223T111300Z"),
+    "doc.state.seat.worker.impl.demo.12": seat("not a time"),
+  };
+  const status = { ...STATUS, turn_minutes: 120 };
+  const { active, landed } = model.tasks(all, status, NOW);
+  const says = Object.fromEntries([...active, ...landed].map((r) => [r.name, r.turns.map((t) => [t.who, t.says, t.most])]));
+  assert.deepEqual(says, {
+    "demo#1": [["writes", "47 min", "2 h"], ["reviews (x)", "10 min", "2 h"], ["reviews (y)", "5 min", "2 h"]],
+    "demo#2": [],
+    "demo#12": [],
+    "demo#3": [],
+  });
+  assert.deepEqual(model.task(all, "demo.1", status, [], NOW).turns, active.find((r) => r.name === "demo#1").turns);
+  // A console from before the setting states no limit.
+  assert.equal(model.task(all, "demo.1", STATUS, [], NOW).turns[0].most, "");
+});
+
+test("a task says how many of its turns ended at the time limit", () => {
+  const says = (told, why) => model.limited("demo.1", { key: "demo.1", told, why });
+  assert.deepEqual(says({ ended: 5, limited: 2, unread: 0 }), { says: "2 of 5", bad: true, more: "" });
+  assert.deepEqual(says({ ended: 5, limited: 0, unread: 1 }),
+    { says: "0 of the 5 that can be read", bad: false, more: "1 record of a turn cannot be read" });
+  assert.deepEqual(says({ ended: 0, limited: 0, unread: 0 }), { says: "0, no turn has ended yet", bad: false, more: "" });
+  assert.deepEqual(says({ ended: 0, limited: 0, unread: 2 }), { says: "not known", bad: false, more: "2 records of turns cannot be read" });
+  assert.deepEqual(says(undefined, "refused"), { says: "not known", bad: false, more: "refused" });
+  assert.equal(says(undefined), null);
+  assert.equal(model.limited("demo.2", { key: "demo.1", told: { ended: 1, limited: 1, unread: 0 } }), null);
+});
+
+test("turns are counted again for other turn events or after a failure, and for nothing else", () => {
+  const turn = (place, id = `e-${place}`) => ({ kind: "evt.bridge.turn", place, id });
+  const build = { kind: "evt.builder.progress", place: 5, id: "b" };
+  const told = { ended: 1, limited: 0, unread: 0 };
+  const rows = [turn(3), turn(4)];
+  const first = model.recount(null, "demo.1", rows, NOW);
+  assert.deepEqual([first.key, first.told], ["demo.1", undefined]);
+  const held = { ...first, told, again: NOW };
+  assert.equal(model.recount(held, "demo.1", [...rows, build], NOW + 9), null);
+  // A new one, and a timeline made again with the same last event. The last count stands until the new one is there.
+  for (const other of [[...rows, turn(6)], [turn(4)], [turn(2), ...rows], [turn(3, "e-x"), turn(4)]]) {
+    const wanted = model.recount(held, "demo.1", other, NOW);
+    assert.equal(wanted.told, told);
+    assert.equal(model.recount(wanted, "demo.1", other, NOW), null);
+  }
+  assert.equal(model.recount(held, "demo.2", rows, NOW).told, undefined);
+  assert.equal(model.recount(model.recount(null, "demo.2", [], NOW), "demo.2", [build], NOW), null);
+  const failed = { ...held, why: "offline" };
+  assert.equal(model.recount(failed, "demo.1", rows, NOW), null);
+  assert.deepEqual(model.recount(failed, "demo.1", rows, NOW + 1), { ...first, told });
+});
+
 test("missing or empty doc.state.usual leaves active tasks unmarked, and repo names are tokenised", () => {
   const coding = { name: "CODING", since: "20261223T100000Z" };
   const absent = docs(task(1, coding));

@@ -206,21 +206,11 @@ async fn a_turn_finds_an_issue_and_makes_a_new_one_once() {
     let base = format!("http://{}/api/v1", api.local_addr().unwrap());
     let router = forge(made.clone(), copied.clone());
     let server = tokio::spawn(async move { axum::serve(api, router).await.unwrap() });
-    let hook = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/hook", hook.local_addr().unwrap());
-    drop(hook);
 
     let dir = tempfile::tempdir().unwrap();
     let private = |name: &str, text: &str| private(dir.path(), name, text);
-    let settings = json!({"forge":{
-        "hub":{"url":hub.url(),"credential":private("key",&hub.credential("forge").render())},
-        "url":url,"api_base":base,"owner":"owner","repositories":["demo"],"main_branch":"main",
-        "review_bot":"advisory","events":["issues"],
-        "ready":[{"repo":"demo","writer_id":WRITER,"scope":[{"label":"ready","paths":["units/demo/"]}]}],
-        "find":{"dir":dir.path().join("copy"),"pace_ms":1},
-        "token_file":private("token","fixture"),"secret_file":private("sign",SECRET)
-    }});
-    let config = private("host.toml", &toml::to_string(&settings).unwrap());
+    let rows = json!([{"repo":"demo","writer_id":WRITER,"scope":[{"label":"ready","paths":["units/demo/"]}]}]);
+    let (config, _) = host_file(&hub, dir.path(), &base, &["issues"], rows);
     let caller = private("caller.toml", "[forge.find]\nanswer_wait_s = 60\n");
     let reason = private("reason.md", "It is done.");
     let mut child = Command::new(program())

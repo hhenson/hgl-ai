@@ -1,0 +1,9 @@
+{
+  "args": ["--unit", "repository", "--tests", "scripts", "--json"],
+  "exit": 0,
+  "result": {
+    "unit": "repository",
+    "test": {"steps": ["scripts"], "times": 1},
+    "deferred": true
+  }
+}
