@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 // Each test run that a retry took the place of, with that retry.
 pub(super) type Retries = BTreeMap<String, String>;
+type ActivePr = (u64, (String, u64));
 // The last retry in the chain from `id`, which stands in its place.
 pub(super) fn heir<'a>(retries: &'a Retries, id: &'a str) -> &'a str {
     let mut last = id;
@@ -45,6 +46,9 @@ pub struct Table {
     heads: Heads,
     #[serde(with = "saved::pairs")]
     lifecycle: BTreeMap<(String, u64), Lifecycle>,
+    // Active rows in opening order. Historical joins still use rows.
+    #[serde(with = "saved::pairs")]
+    active: BTreeMap<Task, BTreeSet<ActivePr>>,
     orphans: BTreeSet<(String, u64)>,
     // They are no replaced work, so `gate_replaced` does not list them.
     retried: Retries,
@@ -480,19 +484,23 @@ impl Table {
             e.moved_comments.push((id, old, task.clone()));
         }
     }
+    fn active_row(&self, key: &(String, u64)) -> Option<(Task, u64)> {
+        let (Lifecycle::Open(place) | Lifecycle::Reopening(place)) = self.lifecycle.get(key)?
+        else {
+            return None;
+        };
+        Some((Task::read(&self.rows.get(key)?.doc["task"])?, *place))
+    }
+    fn candidates(&self, task: &Task) -> impl Iterator<Item = &(String, u64)> {
+        self.active
+            .get(task)
+            .into_iter()
+            .flat_map(|rows| rows.iter().rev().map(|(_, key)| key))
+    }
     pub fn task_pr(&self, t: &Task) -> Option<&Value> {
         self.rows
-            .iter()
-            .filter_map(|(key, r)| {
-                let (Lifecycle::Open(place) | Lifecycle::Reopening(place)) =
-                    self.lifecycle.get(key)?
-                else {
-                    return None;
-                };
-                (Task::read(&r.doc["task"]).as_ref() == Some(t)).then_some((*place, &r.doc))
-            })
-            .max_by_key(|(place, _)| *place)
-            .map(|(_, doc)| doc)
+            .get(self.candidates(t).next()?)
+            .map(|row| &row.doc)
     }
     pub fn gate_waits(&self, repo: &str, pr: u64) -> impl Iterator<Item = &Value> {
         self.rows
@@ -695,6 +703,7 @@ impl Table {
             }
             return historical.or_else(|| self.link(&key).cloned());
         }
+        let previous = self.active_row(&key);
         if closes {
             self.lifecycle.insert(key.clone(), Lifecycle::Closed);
             self.pending_ready.remove(&key);
@@ -838,6 +847,20 @@ impl Table {
             _ => {}
         }
         row.publish(e, replaced, out);
+        let current = self.active_row(&key);
+        if previous != current {
+            if let Some((owner, place)) = previous
+                && let Some(rows) = self.active.get_mut(&owner)
+            {
+                rows.remove(&(place, key.clone()));
+                if rows.is_empty() {
+                    self.active.remove(&owner);
+                }
+            }
+            if let Some((owner, place)) = current {
+                self.active.entry(owner).or_default().insert((place, key));
+            }
+        }
         historical.or(task)
     }
 }
@@ -1085,4 +1108,38 @@ impl Row {
             d.clone(),
         );
     }
+}
+
+#[test]
+fn regression_unrelated_task_visits_no_pr_rows() {
+    let mut table = Table::default();
+    let task = |issue| Task {
+        repo: "demo".into(),
+        issue,
+    };
+    let fold = |table: &mut Table, seq, pr, issue, kind: &str| {
+        let mut v: Value = serde_json::from_str(include_str!(
+            "../../../contracts/forge/evt.forge.pr.v1.examples/ok/read.json"
+        ))
+        .unwrap();
+        v["env"]["about"]["repo"] = json!("demo");
+        v["env"]["about"]["pr"] = json!(pr);
+        v["env"]["about"]["issue"] = json!(issue);
+        v["body"]["kind"] = json!(kind);
+        let msg =
+            Message::decode(&serde_json::to_vec(&v).unwrap(), Place::new(EVENTS, seq)).unwrap();
+        table.fold(&mut Event::new(&msg, String::new()), &mut BTreeMap::new());
+    };
+    fold(&mut table, 1, 10, 1, "pull-request-read");
+    fold(&mut table, 2, 11, 1, "pull-request-read");
+    assert_eq!(table.task_pr(&task(1)).unwrap()["number"], 11);
+    fold(&mut table, 3, 11, 1, "pull-request-closed");
+    assert_eq!(table.task_pr(&task(1)).unwrap()["number"], 10);
+    assert_eq!(table.rows.len(), 2);
+    assert_eq!(table.candidates(&task(2)).count(), 0);
+    fold(&mut table, 4, 11, 1, "pull-request-opened");
+    assert_eq!(table.task_pr(&task(1)).unwrap()["number"], 11);
+    fold(&mut table, 5, 11, 2, "pull-request-read");
+    assert_eq!(table.task_pr(&task(1)).unwrap()["number"], 10);
+    assert_eq!(table.task_pr(&task(2)).unwrap()["number"], 11);
 }

@@ -28,14 +28,36 @@ impl Budget {
     }
 }
 
+#[derive(Clone)]
+struct Job {
+    budget: watch::Sender<Option<Budget>>,
+    clock: Arc<dyn hgl_ai_kit::Clock>,
+    // The blocking coordinator owns its own copy of the job.
+    running: std::cell::Cell<usize>,
+}
+
+impl Job {
+    fn new(budget: watch::Sender<Option<Budget>>, h: &dyn Hub) -> Self {
+        Self {
+            budget,
+            clock: h.clock(),
+            running: Default::default(),
+        }
+    }
+}
+
+pub(crate) fn running_steps(count: usize) {
+    let _ = BUDGET.try_with(|job| job.running.set(count));
+}
+
 tokio::task_local! {
-    static BUDGET: watch::Sender<Option<Budget>>;
+    static BUDGET: Job;
 }
 
 /// Arm before even the first hub wait with a slot. A claim in isolation has no job.
 pub(super) fn start(h: &dyn Hub) {
-    let _ = BUDGET.try_with(|budget| {
-        budget.send_replace(Some(Budget {
+    let _ = BUDGET.try_with(|job| {
+        job.budget.send_replace(Some(Budget {
             start: h.clock().now(),
             usual: None,
         }));
@@ -43,23 +65,34 @@ pub(super) fn start(h: &dyn Hub) {
 }
 
 pub(super) fn queued() {
-    let _ = BUDGET.try_with(|budget| budget.send_replace(None));
+    let _ = BUDGET.try_with(|job| job.budget.send_replace(None));
 }
 
-/// A follower can give both its place and checkout back to a queued
-/// leader. Exclude that wait but retain the time already spent.
-pub(super) struct Suspended(Time, Budget);
+/// Only the coordinator can suspend the budget, and only while no step
+/// runs. Child threads do not inherit its task local.
+pub(crate) struct Suspended(Job, Time, Budget);
 
-pub(super) fn suspend(h: &dyn Hub) -> Option<Suspended> {
-    let b = BUDGET.try_with(|budget| budget.send_replace(None)).ok()??;
-    Some(Suspended(h.clock().now(), b))
-}
-
-pub(super) fn resume(h: &dyn Hub, suspended: Option<Suspended>) {
-    if let Some(Suspended(at, mut b)) = suspended {
-        b.start += h.clock().now() - at;
-        BUDGET.with(|budget| budget.send_replace(Some(b)));
+pub(crate) fn suspend() -> Option<Suspended> {
+    let job = BUDGET.try_with(Clone::clone).ok()?;
+    if job.running.get() != 0 {
+        return None;
     }
+    let at = job.clock.now();
+    let budget = job.budget.send_replace(None)?;
+    Some(Suspended(job, at, budget))
+}
+
+impl Drop for Suspended {
+    fn drop(&mut self) {
+        let Self(job, at, budget) = self;
+        budget.start += job.clock.now() - *at;
+        job.budget.send_replace(Some(*budget));
+    }
+}
+
+pub(super) async fn waiting<T>(resource: impl Future<Output = T>) -> T {
+    let _idle = suspend();
+    resource.await
 }
 
 pub(super) fn usual(ms: Option<u64>) {
@@ -67,8 +100,8 @@ pub(super) fn usual(ms: Option<u64>) {
     if ms.is_none() {
         return;
     }
-    let _ = BUDGET.try_with(|budget| {
-        budget.send_if_modified(|b| {
+    let _ = BUDGET.try_with(|job| {
+        job.budget.send_if_modified(|b| {
             if let Some(b) = b
                 && b.usual != ms
             {
@@ -145,10 +178,15 @@ impl Worker {
     ) -> Result<T, tokio::task::JoinError> {
         let stop = crate::exec::build_stop();
         let live = self.live.clone();
+        let job = BUDGET.try_with(Clone::clone).ok();
         tokio::task::spawn_blocking(move || {
             let _live = live;
             let _writing = writing;
-            crate::exec::BUILD_STOP.sync_scope(stop, run)
+            let work = || crate::exec::BUILD_STOP.sync_scope(stop, run);
+            match job {
+                Some(job) => BUDGET.sync_scope(job, work),
+                None => work(),
+            }
         })
         .await
     }
@@ -176,7 +214,12 @@ impl Worker {
                 biased;
                 _ = budget.changed() => {}
                 _ = settings.changed() => {}
-                () = clock.until(end) => return limit,
+                () = clock.until(end) => {
+                    // The blocking driver can suspend between the two polls.
+                    if !budget.has_changed().expect("job alive") {
+                        return limit;
+                    }
+                }
             }
         }
     }
@@ -213,7 +256,10 @@ impl Worker {
             }
             anyhow::Ok(())
         };
-        let run = Box::pin(BUDGET.scope(budget, crate::exec::BUILD_STOP.scope(stop.clone(), run)));
+        let run = Box::pin(BUDGET.scope(
+            Job::new(budget, h.as_ref()),
+            crate::exec::BUILD_STOP.scope(stop.clone(), run),
+        ));
         let reason = tokio::select! {
             biased;
             limit = self.limit(h.as_ref(), changes) => {
@@ -250,7 +296,10 @@ impl Worker {
         h: &dyn Hub,
         work: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        if BUDGET.try_with(|b| b.borrow().is_some()).unwrap_or(false) {
+        if BUDGET
+            .try_with(|job| job.budget.borrow().is_some())
+            .unwrap_or(false)
+        {
             return work.await;
         }
         let stop = crate::exec::BuildStop::default();
@@ -323,27 +372,75 @@ fn the_default_covers_ten_usual_runs_and_at_least_fifteen_minutes() {
 }
 
 #[cfg(test)]
-#[tokio::test(start_paused = true)]
-async fn follower_wait_preserves_the_budget_and_the_cross_recipe_history() {
-    use hgl_ai_kit::{Clock as _, hub::memory::MemoryHub};
+async fn with_budget(
+    check: impl AsyncFnOnce(hgl_ai_kit::ScriptedClock, watch::Receiver<Option<Budget>>),
+) {
+    use hgl_ai_kit::hub::memory::MemoryHub;
     let (hub, clock) = MemoryHub::scripted();
     let h = hub.connect("builder");
     let (budget, state) = watch::channel(None);
     BUDGET
-        .scope(budget, async {
+        .scope(Job::new(budget, &h), async {
             start(&h);
-            usual(Some(180_000));
-            clock.advance(chrono::Duration::minutes(5));
-            let held = suspend(&h);
-            assert!(state.borrow().is_none());
-            clock.advance(chrono::Duration::hours(1));
-            resume(&h, held);
-            usual(None);
-            let b = state.borrow().unwrap();
-            assert_eq!(clock.now() - b.start, chrono::Duration::minutes(5));
-            assert_eq!(b.limit(Duration::ZERO).as_secs(), 1800);
+            check(clock, state).await;
         })
         .await;
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn follower_wait_preserves_the_budget_and_the_cross_recipe_history() {
+    use hgl_ai_kit::Clock as _;
+    with_budget(async |clock, state| {
+        usual(Some(180_000));
+        clock.advance(chrono::Duration::minutes(5));
+        let held = suspend();
+        assert!(state.borrow().is_none());
+        clock.advance(chrono::Duration::hours(1));
+        drop(held);
+        usual(None);
+        let b = state.borrow().unwrap();
+        assert_eq!(clock.now() - b.start, chrono::Duration::minutes(5));
+        assert_eq!(b.limit(Duration::ZERO).as_secs(), 1800);
+    })
+    .await;
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn waiting_for_a_lock_keeps_the_time_already_used() {
+    use hgl_ai_kit::Clock as _;
+    with_budget(async |clock, state| {
+        let lock = tokio::sync::Mutex::new(());
+        let owner = lock.lock().await;
+        clock.advance(chrono::Duration::minutes(4));
+        let mut take = std::pin::pin!(waiting(lock.lock()));
+        assert!(take.as_mut().now_or_never().is_none());
+        assert!(state.borrow().is_none());
+        clock.advance(chrono::Duration::hours(1));
+        drop(owner);
+        let _held = take.await;
+        clock.advance(chrono::Duration::minutes(2));
+        assert_eq!(
+            clock.now() - state.borrow().unwrap().start,
+            chrono::Duration::minutes(6)
+        );
+    })
+    .await;
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn a_running_sibling_keeps_the_budget_armed_during_admission() {
+    with_budget(async |_, state| {
+        running_steps(1);
+        assert!(suspend().is_none());
+        assert!(state.borrow().is_some());
+        running_steps(0);
+        let _idle = suspend();
+        assert!(state.borrow().is_none());
+    })
+    .await;
 }
 
 #[cfg(test)]
