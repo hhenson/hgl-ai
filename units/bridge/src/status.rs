@@ -101,11 +101,11 @@ impl Filter {
 /// What ends the wait for a turn's end that its topic's document keeps out.
 const UNENDED: &str = "the check `seat-documents` of `hgl-ai doctor` names the way past its topic";
 
-async fn documents(hub: &dyn Hub, prefix: &str) -> Result<Vec<Doc>> {
+async fn documents(hub: &dyn Hub, prefix: &str, ahead: usize) -> Result<Vec<Doc>> {
     let names = hub.doc_keys(prefix).await?;
     let mut read = futures::stream::iter(names)
         .map(|name| async move { hub.doc_get(&name).await })
-        .buffered(AHEAD);
+        .buffered(ahead);
     let mut found = Vec::new();
     while let Some(doc) = read.next().await {
         found.extend(doc?);
@@ -114,8 +114,8 @@ async fn documents(hub: &dyn Hub, prefix: &str) -> Result<Vec<Doc>> {
 }
 
 /// The documents under `prefix` by the host that each names.
-async fn by_host(hub: &dyn Hub, prefix: &str) -> Result<BTreeMap<String, Value>> {
-    let docs = documents(hub, prefix).await?.into_iter();
+async fn by_host(hub: &dyn Hub, prefix: &str, ahead: usize) -> Result<BTreeMap<String, Value>> {
+    let docs = documents(hub, prefix, ahead).await?.into_iter();
     let named = |doc: Doc| Some((doc.value["host"].as_str()?.to_owned(), doc.value));
     Ok(docs.filter_map(named).collect())
 }
@@ -242,16 +242,32 @@ fn asks(value: &Value) -> impl Iterator<Item = &Value> {
 }
 
 impl View {
-    async fn read(bus: &Bus, events: &[Message]) -> Result<Self> {
+    async fn read(bus: &Bus, events: &[Message], host: Option<&str>) -> Result<Self> {
+        let rules = bus
+            .hub
+            .doc_get(RULES)
+            .await?
+            .map_or(Value::Null, |d| d.value);
+        let ahead = host
+            .and_then(|host| {
+                tuning::number(
+                    &rules["bridge"]["document_reads"][host],
+                    "document_reads",
+                    1024,
+                )
+                .ok()
+                .flatten()
+            })
+            .map_or(AHEAD, |n| n as usize);
         let hub = &*bus.hub;
         let mut seats = BTreeMap::new();
-        for doc in documents(hub, seat::SEATS).await? {
+        for doc in documents(hub, seat::SEATS, ahead).await? {
             let name = seat::name_of(&doc.name).to_owned();
             if seat::parts(&name).is_ok() {
                 seats.insert(name, (doc.value, doc.created));
             }
         }
-        let places = documents(hub, place::PLACES).await?.into_iter();
+        let places = documents(hub, place::PLACES, ahead).await?.into_iter();
         let named = |doc: Doc| {
             let wrong = place::wrong(bus, &doc);
             Some((place::seat_of(&doc.name)?, (doc.value, wrong)))
@@ -274,9 +290,9 @@ impl View {
         }
         Ok(Self {
             now: hub.clock().now(),
-            rules: hub.doc_get(RULES).await?.map_or(Value::Null, |d| d.value),
-            alive: by_host(hub, "doc.bridge.alive.").await?,
-            load: by_host(hub, "doc.bridge.load.").await?,
+            rules,
+            alive: by_host(hub, "doc.bridge.alive.", ahead).await?,
+            load: by_host(hub, "doc.bridge.load.", ahead).await?,
             up,
             seats,
             places,
@@ -1213,6 +1229,7 @@ pub(super) async fn look(
     hub: &Arc<dyn Hub>,
     contracts: Contracts,
     filter: &Filter,
+    host: Option<&str>,
 ) -> Result<Done> {
     let bus = Bus {
         hub: hub.clone(),
@@ -1223,7 +1240,7 @@ pub(super) async fn look(
         link: None,
     };
     let feed = feed::read(&**hub, &FEED.map(String::from)).await?;
-    let mut view = View::read(&bus, &feed.events).await?;
+    let mut view = View::read(&bus, &feed.events, host).await?;
     let hosts = view.hosts()?;
     let mut open = Vec::new();
     for note in waiting(&feed.events) {
@@ -1393,7 +1410,7 @@ mod tests {
             let filter = Filter::parse(args).unwrap();
             let hub = self.p.connect("operator");
             let contracts = Contracts::open(&["../../contracts".into()]).unwrap();
-            let done = look(&hub, contracts, &filter).await.unwrap();
+            let done = look(&hub, contracts, &filter, None).await.unwrap();
             let mut argv: Vec<&str> = args.to_vec();
             argv.push("--json");
             let record = json!({"args":argv,"exit":0,"result":done.value});

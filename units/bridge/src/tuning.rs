@@ -1,8 +1,7 @@
 //! The figures of the bridge that a host may set, in `[bridge.tuning]` of its
 //! file. The type, the defaults and the rules are the kit's (`kit::tuning`).
-//! They are read again at each beat: a change needs no restart, a value that is
-//! not valid leaves the last good ones in force, and the health check
-//! `settings` shows those.
+//! Live rules overlay those settings. A bad update keeps the last usable
+//! figures in force and the `settings` health check reports the reason.
 use super::*;
 use kit::tuning::{BEAT_S, LEAST_LEASE_S};
 use tokio::sync::watch;
@@ -15,7 +14,7 @@ pub(super) fn beat() -> chrono::Duration {
 }
 
 /// How many readers one minute of the background sweep may inspect.
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Sweep {
     pub per_minute: std::num::NonZeroUsize,
@@ -89,16 +88,189 @@ pub(super) fn for_command(file: Result<PathBuf>) -> InForce {
     }
 }
 
+/// Read a numeric override that has already passed the rules schema.
+pub(super) fn number(value: &Value, key: &str, max: u32) -> Result<Option<u32>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    value
+        .as_u64()
+        .filter(|n| (1..=u64::from(max)).contains(n))
+        .map(|n| Some(n as u32))
+        .with_context(|| format!("invalid rules setting {key}"))
+}
+
+fn figures(mut local: Tuning, rules: &Value, host: &str) -> Result<Tuning> {
+    macro_rules! overlay {
+        ($($field:ident),+ $(,)?) => {
+            $(
+                let key = stringify!($field);
+                if let Some(value) = number(&rules["bridge"][key][host], key, u32::MAX)? {
+                    local.$field = value;
+                }
+            )+
+        };
+    }
+    overlay!(
+        close_again_s,
+        debt_retry_s,
+        quiet_beats,
+        note_reader_idle_s,
+        state_beats,
+        seat_alive_s,
+        late_note_s,
+        hub_retry_s,
+        seat_lease_s,
+        usage_every_s,
+        usage_min_s,
+        usage_limit_s,
+        usage_age_s,
+        return_after_s,
+        load_every_s,
+        load_history_every_s,
+        load_history_s,
+        load_history_rows,
+        load_volumes,
+        load_silent_after,
+        host_every_s,
+        hub_store_wait_s,
+        hub_store_answer_bytes,
+        volume_wait_s,
+        helper_report_s,
+        repositories_every_s,
+        repositories_wait_s,
+        tree_limit_s,
+        wait_receipts,
+    );
+    Ok(local.valid()?)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Limits {
+    pub note_readers_per_minute: usize,
+    pub repositories_at_once: usize,
+    pub max_in_flight: usize,
+    pub ready_attempts: usize,
+    pub store_warn_percent: Option<u32>,
+    pub store_fail_percent: Option<u32>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            note_readers_per_minute: Sweep::default().per_minute.get(),
+            repositories_at_once: repositories::AT_ONCE,
+            max_in_flight: note_send::MAX_IN_FLIGHT,
+            ready_attempts: note_send::READY_ATTEMPTS,
+            store_warn_percent: None,
+            store_fail_percent: None,
+        }
+    }
+}
+
+impl Limits {
+    fn from_rules(rules: &Value, host: &str, sweep: Sweep) -> Result<Self> {
+        let bridge = &rules["bridge"];
+        let count = |key: &str, default: usize, max| -> Result<usize> {
+            Ok(number(&bridge[key][host], key, max)?.map_or(default, |n| n as usize))
+        };
+        let defaults = Self::default();
+        let store = &rules["install"]["client"][host];
+        Ok(Self {
+            note_readers_per_minute: count(
+                "note_readers_per_minute",
+                sweep.per_minute.get(),
+                u32::MAX,
+            )?,
+            repositories_at_once: count(
+                "repositories_at_once",
+                defaults.repositories_at_once,
+                1024,
+            )?,
+            max_in_flight: count("max_in_flight", defaults.max_in_flight, 1024)?,
+            ready_attempts: count("ready_attempts", defaults.ready_attempts, 1024)?,
+            store_warn_percent: number(&store["store_warn_percent"], "store_warn_percent", 99)?,
+            store_fail_percent: number(&store["store_fail_percent"], "store_fail_percent", 100)?,
+        })
+    }
+}
+
+pub(super) fn model_pins(
+    opts: &Options,
+    rules: &Value,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+    let mut pins = opts.models.clone();
+    if let Some(families) = rules["bridge"]["models"][&opts.host].as_object() {
+        for (family, tiers) in families {
+            for (tier, model) in tiers.as_object().context("invalid bridge model tiers")? {
+                let pin = pins
+                    .get_mut(family)
+                    .and_then(|tiers| tiers.get_mut(tier))
+                    .context("bridge model override requires a configured family and tier")?;
+                let model = model.as_str().context("invalid bridge model pin")?;
+                ensure!(
+                    rules["models"][model]["family"].as_str() == Some(family.as_str()),
+                    "bridge model override requires a catalogued model of the configured family"
+                );
+                *pin = model.into();
+            }
+        }
+    }
+    Ok(pins)
+}
+
+/// Keep previously accepted pins only while the current catalogue allows them.
+pub(super) fn retain_model_pins(
+    opts: &Options,
+    rules: &Value,
+    previous: &BTreeMap<String, BTreeMap<String, String>>,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut pins = opts.models.clone();
+    for (family, tiers) in &mut pins {
+        for (tier, pin) in tiers {
+            if let Some(model) = previous.get(family).and_then(|tiers| tiers.get(tier))
+                && rules["models"][model]["family"].as_str() == Some(family.as_str())
+            {
+                *pin = model.clone();
+            }
+        }
+    }
+    pins
+}
+
 /// The figures in force, and why the file's are not.
 pub(super) type InForce = (Tuning, Option<String>);
 
 /// What the health check shows. A task that goes by the figures follows it.
 #[derive(Clone, Default)]
-pub(super) struct Shown(Arc<watch::Sender<InForce>>);
+pub(super) struct Shown(Arc<watch::Sender<Effective>>);
+
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct Effective(pub Tuning, Option<String>, pub Limits);
 
 impl Shown {
     pub fn set(&self, tuning: Tuning, wrong: Option<String>) {
-        self.0.send_replace((tuning, wrong));
+        self.update(Effective(tuning, wrong, Limits::default()));
+    }
+
+    fn update(&self, next: Effective) {
+        self.0.send_if_modified(|current| {
+            if *current == next {
+                return false;
+            }
+            *current = next;
+            true
+        });
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.0.borrow().2
+    }
+
+    #[cfg(test)]
+    pub fn set_sweep_for_test(&self, limit: usize) {
+        self.0
+            .send_modify(|settings| settings.2.note_readers_per_minute = limit);
     }
 
     pub fn tuning(&self) -> Tuning {
@@ -106,18 +278,25 @@ impl Shown {
     }
 
     /// It ends when the last `Shown` goes.
-    pub fn follow(&self) -> watch::Receiver<InForce> {
+    pub fn follow(&self) -> watch::Receiver<Effective> {
         self.0.subscribe()
     }
 
     pub fn check(&self) -> kit::Check {
-        let (tuning, wrong) = &*self.0.borrow();
+        let Effective(tuning, wrong, limits) = &*self.0.borrow();
+        let tuning = format!(
+            "{tuning}, note_readers_per_minute {}, repositories_at_once {}, max_in_flight {}, ready_attempts {}",
+            limits.note_readers_per_minute,
+            limits.repositories_at_once,
+            limits.max_in_flight,
+            limits.ready_attempts
+        );
         match wrong {
-            None => kit::Check::ok("settings", tuning.to_string()),
+            None => kit::Check::ok("settings", tuning),
             Some(why) => kit::Check::warn(
                 "settings",
                 format!("{tuning}, as last read: {why}"),
-                "correct [bridge.tuning] in the host file",
+                "check the bridge host file and live rules",
             ),
         }
     }
@@ -134,14 +313,11 @@ impl Bridge {
     /// as they are now.
     pub(super) fn retune(&mut self) {
         let mut issues = Vec::new();
+        let local = self.state.local_tuning.get_or_insert(self.opts.tuning);
         if let Some(file) = &self.opts.file {
             match Options::load_host(file) {
                 Ok(opts) => {
-                    if opts.tuning != self.state.tuning {
-                        tracing::info!("the settings in force are now: {}", opts.tuning);
-                    }
-                    self.state.tuning = opts.tuning;
-                    self.opts.tuning = opts.tuning;
+                    *local = opts.tuning;
                     self.accounts.set_base_logins(opts.logins);
                 }
                 Err(error) => {
@@ -149,6 +325,39 @@ impl Bridge {
                     issues.push(error.to_string());
                 }
             }
+        }
+        if let Some(file) = &self.opts.file {
+            match kit::settings::load_from::<Sweep>(file, "bridge_note_readers") {
+                Ok(sweep) => self.state.sweep = sweep,
+                Err(error) => issues.push(error.to_string()),
+            }
+        }
+        let local = *local;
+        let effective = || -> Result<_> {
+            let rules = &self.state.rules;
+            let host = &self.opts.host;
+            let tuning = figures(local, rules, host)?;
+            let limits = Limits::from_rules(rules, host, self.state.sweep)?;
+            if tuning.load_volumes != local.load_volumes
+                && let Some(file) = &self.opts.file
+            {
+                load::check_volume_limit(file, tuning.load_volumes)?;
+            }
+            Ok((tuning, limits))
+        };
+        match effective() {
+            Ok((tuning, limits)) => {
+                if tuning != self.state.tuning {
+                    tracing::info!("the settings in force are now: {tuning}");
+                }
+                self.state.tuning = tuning;
+                self.opts.tuning = tuning;
+                self.state.limits = limits;
+            }
+            Err(error) => issues.push(format!("bridge rules: {error}")),
+        }
+        if let Some(error) = &self.state.rules_error {
+            issues.push(error.clone());
         }
         let loaded = logins::load(&self.opts.data_dir);
         let (merged, stamps) = loaded.apply(
@@ -165,8 +374,11 @@ impl Bridge {
             tracing::warn!("login files: {joined}");
             issues.push(joined);
         }
-        self.shown
-            .set(self.state.tuning, logins::format_errors(&issues));
+        self.shown.update(Effective(
+            self.state.tuning,
+            logins::format_errors(&issues),
+            self.state.limits,
+        ));
     }
 }
 
@@ -276,6 +488,72 @@ mod tests {
             assert_eq!(bridge.state.tuning.quiet_beats, 3);
             assert_eq!(bridge.opts.tuning, bridge.state.tuning);
         }
+
+        // Each revision goes through the same validation and reload as the watch.
+        write("quiet_beats=3", "");
+        for (revision, rules, beats, per_minute, health) in [
+            (
+                1,
+                json!({"bridge": {
+                    "quiet_beats": {PLAYED_HOST: 7},
+                    "note_readers_per_minute": {PLAYED_HOST: 2}
+                }}),
+                7,
+                2,
+                "ok",
+            ),
+            (
+                2,
+                json!({"bridge": {
+                    "quiet_beats": {PLAYED_HOST: 8},
+                    "load_every_s": {PLAYED_HOST: 601}
+                }}),
+                7,
+                2,
+                "warn",
+            ),
+            (
+                3,
+                json!({"bridge": {"quiet_beats": {PLAYED_HOST: 9}}}),
+                9,
+                50,
+                "ok",
+            ),
+            (4, json!({}), 3, 50, "ok"),
+        ] {
+            bridge
+                .reload(Doc {
+                    name: RULES.into(),
+                    value: rules,
+                    revision: Revision(revision),
+                    created: bridge.bus.hub.clock().now(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(bridge.state.tuning.quiet_beats, beats);
+            assert_eq!(bridge.opts.tuning.quiet_beats, beats);
+            assert_eq!(bridge.shown.limits().note_readers_per_minute, per_minute);
+            let line = bridge.shown.check().line();
+            assert!(line.starts_with(health), "{line}");
+        }
+    }
+
+    #[test]
+    fn model_overrides_use_configured_tiers_and_catalogued_families() {
+        let opts: Options = serde_json::from_value(json!({
+            "host": "one", "roles": "roles", "data_dir": "d",
+            "models": {"gpt": {"standard": "old"}}
+        }))
+        .unwrap();
+        let mut rules = json!({
+            "bridge": {"models": {"one": {"gpt": {"standard": "new"}}}},
+            "models": {"new": {"family": "gpt"}}
+        });
+        assert_eq!(model_pins(&opts, &rules).unwrap()["gpt"]["standard"], "new");
+        rules["models"]["new"]["family"] = json!("claude");
+        assert!(model_pins(&opts, &rules).is_err());
+        rules["bridge"] = json!({});
+        assert_eq!(model_pins(&opts, &rules).unwrap()["gpt"]["standard"], "old");
     }
 
     #[test]

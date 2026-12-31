@@ -63,6 +63,12 @@ pub(super) fn away(error: &anyhow::Error) -> bool {
 }
 
 impl Bus {
+    pub(super) fn limits(&self) -> tuning::Limits {
+        self.link
+            .as_ref()
+            .map_or_else(tuning::Limits::default, |link| link.shown.limits())
+    }
+
     /// The same bus, whose calls wait an outage out.
     pub fn waiting(&self) -> Self {
         let mut bus = self.clone();

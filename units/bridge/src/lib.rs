@@ -565,6 +565,11 @@ struct RunState {
     revision: u64,
     rules: Value,
     invalid: bool,
+    rules_error: Option<String>,
+    model_pins: BTreeMap<String, BTreeMap<String, String>>,
+    local_tuning: Option<Tuning>,
+    limits: tuning::Limits,
+    sweep: tuning::Sweep,
     holds: Vec<Hold>,
     /// Where the coordinator says that the standing roles serve.
     places: place::Places,

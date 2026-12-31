@@ -390,6 +390,7 @@ impl Load {
             shown: shown.clone(),
             work: None,
             store: None,
+            local_store: None,
             named: Vec::new(),
             volumes: Default::default(),
             last: None,
@@ -420,6 +421,10 @@ pub(super) fn work_root(file: &Path) -> kit::settings::Result<Option<PathBuf>> {
         .transpose()
 }
 
+pub(super) fn check_volume_limit(file: &Path, most: u32) -> Result<()> {
+    volumes::read(file, most).map(drop)
+}
+
 struct Keeper {
     bus: Bus,
     host: String,
@@ -429,7 +434,9 @@ struct Keeper {
     shown: Shown,
     /// The work root, as the host file last had it.
     work: Option<PathBuf>,
-    /// The last good `[hub_store]` of the host file, or that it has none.
+    /// The local monitor and its fallback thresholds.
+    local_store: Option<store::Set>,
+    /// The effective monitor and thresholds.
     store: Option<store::Set>,
     /// The last good list of volumes of the host file.
     named: Vec<volumes::Named>,
@@ -442,12 +449,15 @@ struct Keeper {
 }
 
 impl Keeper {
-    async fn run(mut self, mut tuning: watch::Receiver<tuning::InForce>) {
+    async fn run(mut self, mut tuning: watch::Receiver<tuning::Effective>) {
         let clock = self.bus.hub.clock();
         loop {
-            let set = tuning.borrow_and_update().0;
+            let (set, limits) = {
+                let current = tuning.borrow_and_update();
+                (current.0, current.2)
+            };
             let at = clock.now();
-            self.sample(&set).await;
+            self.sample(&set, limits).await;
             loop {
                 let every = tuning.borrow_and_update().0.load_every_s;
                 let next = at + chrono::Duration::seconds(every.into());
@@ -462,17 +472,29 @@ impl Keeper {
         }
     }
 
-    async fn sample(&mut self, tuning: &Tuning) {
+    async fn sample(&mut self, tuning: &Tuning, limits: tuning::Limits) {
         // A file that cannot be read now leaves the last work root.
         if let Some(work) = self.file.as_deref().and_then(|f| work_root(f).ok()) {
             self.work = work;
         }
         let mut wrong = Vec::new();
         match self.file.as_deref().map(store::Set::read) {
-            Some(Ok(set)) => self.store = set,
+            Some(Ok(set)) => self.local_store = set,
             Some(Err(error)) => wrong.push(format!("not taken: {error:#}")),
             None => {}
         }
+        self.store = self
+            .local_store
+            .as_ref()
+            .map(|local| match local.with_thresholds(limits) {
+                Ok(effective) => effective,
+                Err(error) => {
+                    wrong.push(format!("store thresholds in live rules: {error}"));
+                    let mut previous = self.store.clone().unwrap_or_else(|| local.clone());
+                    previous.monitor = local.monitor;
+                    previous
+                }
+            });
         let most = tuning.load_volumes;
         let named = self.file.as_deref().map(|file| volumes::read(file, most));
         match named {
