@@ -613,6 +613,32 @@ fn trigger(r: &Value) -> Result<driver::Trigger> {
         .unwrap_or_default())
 }
 
+fn run_scope(r: &Value, b: &Value, only: Option<Vec<String>>) -> Result<driver::Options> {
+    Ok(driver::Options {
+        release: r["kind"] == "release",
+        ready: r["purpose"] == "ready",
+        train: landing(r),
+        times: crate::plan::times(&r["times"])?,
+        only,
+        plan: crate::plan::test_plan(r, b)
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?,
+        trigger: trigger(r)?,
+        ..Default::default()
+    })
+}
+
+fn offers_recipe(b: &Value) -> bool {
+    b["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["status"] == "pass")
+        .flat_map(|row| row["artifacts"].as_array().into_iter().flatten())
+        .any(|path| path == TESTS)
+}
+
 async fn fetch(
     mut pieces: Pieces<'_>,
     dest: &Path,
@@ -1109,27 +1135,72 @@ impl Lane {
 
     /// A build's own test recipe alone, without the pack around it.
     pub async fn recipe(&self, h: &dyn Hub, b: &Value) -> Result<Recipe> {
-        Ok(self.read_recipe(h, b).await?.0)
+        Ok(self.read_recipe(h, b, false).await?.0)
     }
     /// The `recipe_rev` that a run of the build `b` will have.
     pub(crate) async fn recipe_rev(&self, h: &dyn Hub, b: &Value) -> Result<u64> {
-        Ok(self.read_recipe(h, b).await?.1)
+        Ok(self.read_recipe(h, b, false).await?.1)
     }
-    async fn read_recipe(&self, h: &dyn Hub, b: &Value) -> Result<(Recipe, u64)> {
+    /// Settle a release whose packed recipe selects only skipped rows.
+    /// If the recipe cannot be read here, normal preparation still owns its verdict.
+    pub(crate) async fn empty_release(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        b: &Value,
+    ) -> Result<Option<(Vec<crate::build::StepSummary>, u64)>> {
+        if r["kind"] != "release" || !offers_recipe(b) {
+            return Ok(None);
+        }
+        let opts = run_scope(r, b, crate::plan::selectors(r)?)?;
+        if opts.only.is_some()
+            || opts.plan.as_ref().is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row.trigger_skip.is_none()
+                        && row.selection != Some(crate::build::StepSelection::Unrelated)
+                })
+            })
+        {
+            return Ok(None);
+        }
+        let Ok((recipe, revision)) = self
+            .read_recipe(h, b, crate::plan::placed_ready(r, b))
+            .await
+        else {
+            return Ok(None);
+        };
+        check_owner(&recipe, r)?;
+        self.check_jobs(&recipe)?;
+        crate::plan::check_pack(r, b, &recipe, revision, &opts)?;
+        let platform = crate::build::Platform::current().context("unknown tester platform")?;
+        let planned = driver::plan(&recipe, platform, &opts)?;
+        Ok(planned
+            .rows
+            .iter()
+            .all(|(_, how)| how.is_skipped())
+            .then(|| {
+                let steps = planned
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (step, how))| {
+                        driver::skipped_step(index, &step.name, *how, &opts)
+                    })
+                    .collect();
+                (steps, revision)
+            }))
+    }
+
+    async fn read_recipe(&self, h: &dyn Hub, b: &Value, local_only: bool) -> Result<(Recipe, u64)> {
         let mut text = Vec::new();
         let mut expected = None;
         let mut pieces = Pieces {
             once: true,
+            local_only,
             ..Pieces::of(h, self, b)
         };
         // Unlike fetch, this read does not iterate the build's inventory.
-        let mut offer = b["steps"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|row| row["status"] == "pass")
-            .flat_map(|row| row["artifacts"].as_array().into_iter().flatten())
-            .any(|path| path == TESTS);
+        let mut offer = offers_recipe(b);
         loop {
             let at = text.len() as u64;
             let part = pieces.range(TESTS, at, offer).await?;
@@ -1639,9 +1710,9 @@ impl Lane {
             recipe_rev: Some(digest(text.as_bytes())),
             ..Default::default()
         };
-        let times = crate::plan::times(&r["times"])?;
+        let scope = run_scope(r, b, only)?;
         let after_failure = Some(self.after_failure(r));
-        let step_usual_ms = self.step_usual_ms(r, &recipe, &build_only, times);
+        let step_usual_ms = self.step_usual_ms(r, &recipe, &build_only, scope.times);
         let opts = driver::Options {
             program_ids: diagnostic.then_some(program_ids),
             admission: self
@@ -1650,16 +1721,6 @@ impl Lane {
                 .map(|h| h.build().for_gate(landing(r))),
             serial_processors: self.admission.is_none().then_some(self.followed.processors),
             measured_as: peaks::scope(r),
-            release: r["kind"] == "release",
-            ready: r["purpose"] == "ready",
-            train: r["purpose"] == "gate",
-            times,
-            only,
-            plan: crate::plan::test_plan(r, b)
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()?,
-            trigger: trigger(r)?,
             keep_going: r["kind"] == "release"
                 || r["asked"]["request"]["body"]["keep_going"] == true,
             after_failure,
@@ -1671,7 +1732,7 @@ impl Lane {
             run: field(r, "id")?.to_owned(),
             failed: figures.failed,
             log_dir: dir,
-            ..Default::default()
+            ..scope
         };
         crate::plan::check_pack(r, b, &recipe, digest(text.as_bytes()), &opts)?;
         #[cfg(unix)]

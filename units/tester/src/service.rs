@@ -1494,6 +1494,25 @@ impl Worker {
             r["kind"] != "release" || r["full"].is_null() || r["full"] == plan::full(r, &b),
             "build leaves out other steps than its event says"
         );
+        let empty = tokio::select! {
+            biased;
+            () = cancelled(cancel) => bail!("ended"),
+            result = self.lane.empty_release(h.as_ref(), r, &b) => result?,
+        };
+        if let Some((steps, revision)) = empty {
+            replaced::check(h.as_ref(), r, &b).await?;
+            self.check_open(h.as_ref(), r, cancel).await?;
+            begun.store(true, Ordering::Relaxed);
+            if let Some(d) = self.begin(h.as_ref(), id, None).await? {
+                let mut summary: Summary = serde_json::from_value(d.value)?;
+                summary.status = BuildStatus::Pass;
+                summary.recipe_rev = Some(revision);
+                summary.total_steps = Some(steps.len() as u32);
+                summary.steps = steps;
+                self.finish_job(h, id, Ok(summary)).await;
+            }
+            return Ok(());
+        }
         if r["kind"] == "release" && r["purpose"] != "nightly" {
             let name = crate::admit::identity(r, &b)?;
             d = advance(h.as_ref(), id, self.claim(), |r| {

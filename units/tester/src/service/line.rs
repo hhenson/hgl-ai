@@ -13,7 +13,7 @@ pub(super) enum At {
     /// Every place of this host is taken.
     Place,
     Runs,
-    /// It runs in an extra place, which only short runs get.
+    /// It runs in a reserved place, which only short runs get.
     Short,
 }
 
@@ -21,7 +21,7 @@ pub(super) enum At {
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Limits {
     slots: u32,
-    /// Places beside those for runs whose usual time is at most `short_minutes`.
+    /// Places within `slots` reserved for short runs.
     short_slots: u32,
     short_minutes: u32,
 }
@@ -83,7 +83,7 @@ impl Line {
         }
     }
 
-    /// Ordinary places. The extra ones are never part of this.
+    /// Total places, including the short reservation.
     pub(super) fn limit(&self) -> u64 {
         self.limits.slots.into()
     }
@@ -96,9 +96,12 @@ impl Line {
         self.entries.iter().filter(|e| e.at == at).count()
     }
 
-    /// The runs in ordinary places, and those that wait.
+    /// All admitted runs, and those that wait.
     pub(super) fn counts(&self) -> (usize, usize) {
-        (self.count(At::Runs), self.count(At::Place))
+        (
+            self.count(At::Runs) + self.count(At::Short),
+            self.count(At::Place),
+        )
     }
 
     fn ids(&self, which: impl Fn(At) -> bool) -> Vec<&str> {
@@ -115,7 +118,7 @@ impl Line {
         self.ids(|at| at == At::Short)
     }
 
-    /// Whether an extra place may be for this run. While its time is looked up it may
+    /// Whether a reserved place may be for this run. While its time is looked up it may
     /// be, so that those behind it do not pass it by a faster answer.
     fn may_be_short(&self, entry: &Entry) -> bool {
         let most = u64::from(self.limits.short_minutes) * 60_000;
@@ -124,6 +127,31 @@ impl Line {
             Usual::Unknown => false,
             Usual::Known(ms) => ms <= most,
         }
+    }
+
+    fn ordinary_limit(&self) -> usize {
+        // A one-place host must still be able to run long tests.
+        let reserved = self
+            .limits
+            .short_slots
+            .min(self.limits.slots.saturating_sub(1));
+        (self.limits.slots - reserved) as usize
+    }
+
+    fn has_ordinary_place(&self) -> bool {
+        self.count(At::Runs) < self.ordinary_limit()
+    }
+
+    pub(super) fn waiting_can_use_free_place(&self) -> bool {
+        let (used, waiting) = self.counts();
+        used < self.limits.slots as usize
+            && if self.has_ordinary_place() {
+                waiting > 0 || !self.returned.is_empty()
+            } else {
+                self.entries
+                    .iter()
+                    .any(|e| e.at == At::Place && e.usual != Usual::Pending && self.may_be_short(e))
+            }
     }
 
     // Builder's Held::order uses the same repository gate policy.
@@ -146,19 +174,14 @@ impl Line {
     }
 
     /// Pick the highest-priority eligible run, using line order for ties.
-    /// An extra place can only go to a run once its short duration is known.
+    /// A reserved place can only go to a run once its short duration is known.
     fn take(&mut self, id: &str) -> bool {
-        if self.draining {
+        let (used, _) = self.counts();
+        if self.draining || used >= self.limits.slots as usize {
             return false;
         }
-        let at = if self.count(At::Runs) < self.limits.slots as usize {
-            At::Runs
-        } else if self.count(At::Short) < self.limits.short_slots as usize {
-            At::Short
-        } else {
-            return false;
-        };
-        let may = |e: &Entry| e.at == At::Place && (at == At::Runs || self.may_be_short(e));
+        let ordinary = self.has_ordinary_place();
+        let may = |e: &Entry| e.at == At::Place && (ordinary || self.may_be_short(e));
         let running = self.running_gates();
         let Some((next, _)) = self
             .entries
@@ -170,10 +193,10 @@ impl Line {
             return false;
         };
         let next = &mut self.entries[next];
-        if next.id != id || (at == At::Short && next.usual == Usual::Pending) {
+        if next.id != id || (!ordinary && next.usual == Usual::Pending) {
             return false;
         }
-        next.at = at;
+        next.at = if ordinary { At::Runs } else { At::Short };
         true
     }
 
@@ -183,6 +206,11 @@ impl Line {
             return false;
         };
         std::mem::replace(&mut own.usual, usual) != usual
+    }
+
+    #[cfg(test)]
+    pub(super) fn note_test_duration(&mut self, id: &str, ms: u64) {
+        assert!(self.learn(id, Usual::Known(ms)));
     }
 
     fn insert(&mut self, entry: Entry) {
@@ -613,7 +641,7 @@ fn promoting_a_running_leader_keeps_its_place() {
 #[cfg(test)]
 fn short_line(short_slots: u32, runs: &[(&str, bool, Option<u64>)]) -> Line {
     let mut line = Line::with(Limits {
-        slots: 1,
+        slots: 1 + short_slots,
         short_slots,
         short_minutes: 6,
     });
@@ -655,7 +683,7 @@ fn a_landing_check_takes_the_extra_place_before_an_older_short_run() {
     assert!(!line.take("older"));
     assert_eq!(line.running(), ["gate", "long"]);
     assert_eq!(line.running_short(), ["gate"]);
-    assert_eq!(line.counts(), (1, 3));
+    assert_eq!(line.counts(), (2, 3));
     line.leave("gate");
     assert!(!line.take("newer"));
     assert!(line.take("older"));

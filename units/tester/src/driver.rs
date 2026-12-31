@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::build::{BUILD_VERSION, BuildStatus, NotRunCause, Platform, Summary, Tests};
+use crate::build::{
+    BUILD_VERSION, BuildStatus, NotRunCause, Platform, StepStatus, StepSummary, Summary, Tests,
+};
 use crate::config::{AfterFailure, DEFAULT_AFTER_FAILURE_MINUTES};
 use crate::exec::{Cancel, Executor, HostError, Workspace};
 use crate::recipe::{Recipe, Step, StepTrigger};
@@ -368,6 +370,30 @@ pub(crate) fn plan<'a>(
         rows: planned,
         absent,
     })
+}
+
+pub(crate) fn skipped_step(
+    index: usize,
+    name: &str,
+    plan: selection::StepPlan,
+    opts: &Options,
+) -> StepSummary {
+    let mut step = StepSummary::new(name, StepStatus::Skipped);
+    step.index = u32::try_from(index + 1).ok();
+    step.selection = plan.selection;
+    step.trigger_skip = plan.trigger_skip;
+    step.left_for = plan.left_for;
+    if plan.omitted {
+        step.reason = Some(
+            if opts.without.as_deref() == Some(name) {
+                "left out by the override (without)"
+            } else {
+                "left out by the landed recipe"
+            }
+            .into(),
+        );
+    }
+    step
 }
 
 pub fn drive(
