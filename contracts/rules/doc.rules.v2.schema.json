@@ -2218,6 +2218,11 @@
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
           "description": "How long a service's durable reader may go without advancing while events wait."
         },
+        "version_drift": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "Added (hgl-ai#7243): how long present hosts may run different versions of one unit, such as the bridge. Absent: not checked. No v2 value."
+        },
         "not_run_wait": {
           "type": "string",
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",

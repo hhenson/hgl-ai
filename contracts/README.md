@@ -709,6 +709,26 @@ object with one key, its kind. One of each:
   without that, it still holds the task, and the coordinator tells the controller once.
 - An event without `waits_for` means what it meant before the field came.
 
+## Version drift, idle test queues and disk use
+
+`evt.watcher.stall.v5` (hgl-ai#7244) adds two kinds and more evidence for a third. All
+else is as in v4, save that a `not_run_wait` of a build or a run now refuses a top-level
+`repo`: `task.repo` and `parts.repo` name its repository.
+
+| Kind | Evidence from | Limit |
+| --- | --- | --- |
+| `version_drift` | `units` of each `doc.state.host.v2` | `stall_limits.version_drift` in `doc.rules.v2` |
+| `test_queue_idle` | `doc.tester.resources.v1` of the host | `queue_stall_seconds` of that row, where 0 is never |
+| `disk`: `largest`, `over_budget` | `trees` of the `doc.state.host.v2` | `stall_limits.target_budget_gb`, held against `build_bytes` alone |
+
+The schema cannot say these, so the reader checks them: a drift names each host once, at
+least two hosts and at least two versions, and a tree in `over_budget` has more
+`build_bytes` than the budget. The `reader-bad` examples break one each.
+
+**Rollout.** State and the notifier read v5 before the watcher publishes it. Until then
+the watcher keeps v2 and v4, and both stay for the readers and the stored events that
+have them.
+
 ## Rights follow the names
 
 A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.
