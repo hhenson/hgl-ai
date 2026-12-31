@@ -75,28 +75,31 @@ fn tell_with(opts: &Options, log: &Path, done: &mut Completion, read: impl Fn(&P
         &opts.run
     };
     for (source, tests) in by_file {
-        let command = |file: &str| format!("hgl-ai test log {run} --step {file}");
         match source {
-            None => show(&opts.failed, text(), tests, &command(&row.name)),
+            None => show(&opts.failed, text(), tests, run, &row.name, false),
             Some(report) => {
                 let text = read(&opts.log_dir.join(&report));
-                // As the result names it: a name that is not plain has a reference.
-                let plain = |c: char| c.is_ascii_alphanumeric() || "/._-@+".contains(c);
-                let file = match report.chars().all(plain) {
-                    true => report,
-                    false => crate::log::report_reference(&report),
-                };
-                show(&opts.failed, &text, tests, &command(&file));
+                // A shell takes it as it is, whatever the report's name.
+                let file = crate::log::report_reference(&report);
+                show(&opts.failed, &text, tests, run, &file, true);
             }
         }
     }
 }
 
-/// Put why each test failed and the end of its part of `text` in its message.
-fn show(limits: &Failed, text: &[u8], tests: Vec<&mut TestCase>, command: &str) {
+/// Put why each test failed and the end of its part of `text` in its message. `file` is
+/// what the log command calls `text`.
+fn show(
+    limits: &Failed,
+    text: &[u8],
+    tests: Vec<&mut TestCase>,
+    run: &str,
+    file: &str,
+    report: bool,
+) {
     let choices: Vec<_> = tests
         .iter()
-        .map(|t| reason::choose(text, t.start..t.end, limits))
+        .map(|t| reason::choose(text, t.start..t.end, report, limits))
         .collect();
     let ranges: Vec<_> = choices
         .iter()
@@ -116,7 +119,8 @@ fn show(limits: &Failed, text: &[u8], tests: Vec<&mut TestCase>, command: &str) 
         let first = reason::plain(test.message.lines().next().unwrap_or_default());
         let first = crate::redact::cut(first, width);
         let (reasons, last) = (next(choice.reasons.len()), next(choice.last.len()));
-        test.message = choice.message(first, reasons, last, command);
+        let command = reason::command(run, file, test.start..test.end);
+        test.message = choice.message(first, reasons, last, &command);
     }
 }
 
@@ -210,7 +214,7 @@ fn reporting_reads_only_the_logs_it_uses() {
             let test = done.parsed.tests.last().unwrap();
             assert_eq!((test.start, test.end), (0, raw.len() as u64));
             assert!(test.message.contains("[redacted]"));
-            assert!(test.message.ends_with("last line"));
+            assert!(test.message.contains("\nlast line\n[no reason found;"));
             assert!(!test.message.contains("hunter2"));
         }
     }

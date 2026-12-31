@@ -309,20 +309,25 @@ pub fn lines(log: &[u8]) -> Vec<Line<'_>> {
         if start >= log.len() && raw.is_empty() {
             break;
         }
-        let mut t = String::from_utf8_lossy(raw);
-        if t.ends_with('\r') {
-            t.to_mut().pop();
-        }
-        if t.contains('\x1b') {
-            t = Cow::Owned(strip_ansi(&t));
-        }
         out.push(Line {
             start: start as u64,
             end: (start + raw.len()) as u64,
-            text: t,
+            text: line_text(raw),
         });
     }
     out
+}
+
+/// A line's text for matching ([`Line::text`]), from its bytes without the newline.
+pub(crate) fn line_text(raw: &[u8]) -> Cow<'_, str> {
+    let mut t = String::from_utf8_lossy(raw);
+    if t.ends_with('\r') {
+        t.to_mut().pop();
+    }
+    if t.contains('\x1b') {
+        t = Cow::Owned(strip_ansi(&t));
+    }
+    t
 }
 
 static ANSI: LazyLock<Regex> =

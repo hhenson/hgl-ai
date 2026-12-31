@@ -1,7 +1,7 @@
 use super::*;
 
 fn told_by(log: &str, limits: &Failed) -> String {
-    let choice = choose(log.as_bytes(), 0..log.len() as u64, limits);
+    let choice = choose(log.as_bytes(), 0..log.len() as u64, false, limits);
     let shown = |ranges: &[Range<u64>]| {
         let masked = crate::log::redacted_ranges(log.as_bytes(), ranges).unwrap();
         render(&masked, limits.failed_line_bytes as usize)
@@ -95,7 +95,7 @@ fn each_tool_has_its_reason_blocks() {
         ),
         (
             "Catch2 and doctest",
-            "a.cpp:5: FAILED:\n  CHECK( a == b )\nwith expansion:\n  1 == 2\n\nb.cpp:7: ERROR: CHECK( a == b ) is NOT correct!\n  values: CHECK( 1 == 2 )\n\n=====\n",
+            "a.cpp:5: FAILED:\n  CHECK( a == b )\nwith expansion:\n  1 == 2\n\nb.cpp:7: ERROR: CHECK( a == b ) is NOT correct!\n  values: CHECK( 1 == 2 )\n\nERROR: CHECK( c ) is NOT correct!\n  values: CHECK( 0 )\n\n=====\n",
             &[
                 "a.cpp:5: FAILED:",
                 "  CHECK( a == b )",
@@ -103,6 +103,8 @@ fn each_tool_has_its_reason_blocks() {
                 "  1 == 2",
                 "b.cpp:7: ERROR: CHECK( a == b ) is NOT correct!",
                 "  values: CHECK( 1 == 2 )",
+                "ERROR: CHECK( c ) is NOT correct!",
+                "  values: CHECK( 0 )",
             ],
         ),
         (
@@ -137,10 +139,15 @@ fn a_case_among_passed_ones_and_warnings_is_named_with_its_difference() {
         told(&log),
         "thread 'suite' panicked at tests/suite.rs:9:5:\nFAILED   executable  demo::replay\n    \
          the traces differ\n    expected [1], got [2]\n[the last lines]\n---- suite stdout ----\n\
-         [reasons 2, shown 2; left out: passed lines 120, warnings 14; whole log: LOG]"
+         [reasons 2, shown 2; left out: passed lines 120, warnings 14; output: LOG]"
     );
     // The parser's first line of that panic is a case that passed.
-    let choice = choose(log.as_bytes(), 0..log.len() as u64, &Failed::default());
+    let choice = choose(
+        log.as_bytes(),
+        0..log.len() as u64,
+        false,
+        &Failed::default(),
+    );
     let first = "passed   executable  demo::c0".to_owned();
     assert!(
         !choice
@@ -161,9 +168,11 @@ fn an_error_before_a_thousand_lines_of_warnings_is_shown() {
 
     // Without a reason the last lines are shown, and no warning among them.
     let shown = self::told(&format!("one\ntwo\n{}killed\n", warnings(200)));
-    assert_eq!(shown, "[warnings are left out: 200]\none\ntwo\nkilled");
-    // A log of warnings alone has nothing else to show.
-    assert!(self::told(&warnings(1)).contains("`x` is unused"));
+    assert_eq!(
+        shown,
+        "one\ntwo\nkilled\n[no reason found; lines before these 0; left out: warnings 200; output: LOG]"
+    );
+    assert!(self::told(&warnings(1)).starts_with("[no reason found; lines before these 6; "));
 }
 
 #[test]
@@ -188,7 +197,7 @@ fn every_block_gives_two_lines_before_one_gives_more() {
             failed_lines,
             ..Default::default()
         };
-        let choice = choose(log.as_bytes(), 0..log.len() as u64, &limits);
+        let choice = choose(log.as_bytes(), 0..log.len() as u64, false, &limits);
         assert_eq!(choice.blocks_shown, blocks);
         let told = told_by(&log, &limits);
         let end = told.lines().skip_while(|l| *l != "[the last lines]");
@@ -245,12 +254,155 @@ fn a_secret_that_a_reason_holds_is_masked() {
 #[test]
 fn the_reasons_of_several_tests_share_one_tests_lines() {
     let one = "thread 'a' panicked at a.rs:1:1:\nwhy\nmore\n\n";
-    let log = one.repeat(20);
-    let parts = (0..20).map(|n| (n * one.len()) as u64..((n + 1) * one.len()) as u64);
-    let ranges = pooled(log.as_bytes(), parts, &Failed::default());
+    let limits = Failed::default();
+    let mut pool = Pool::new(&limits);
+    for file in 0..20 {
+        let part = 0..one.len() as u64;
+        pool.read(file, one.as_bytes(), part, false).unwrap();
+    }
+    let ranges = pool.ranges(20).concat();
     let lines: usize = ranges
         .iter()
-        .map(|r| log[r.start as usize..r.end as usize].lines().count())
+        .map(|r| one[r.start as usize..r.end as usize].lines().count())
         .sum();
     assert_eq!((ranges.len(), lines), (15, 30));
+}
+
+/// What a scan holds is bounded by what can be shown, whatever the log's length.
+#[test]
+fn a_long_log_is_read_in_one_pass_with_few_lines_held() {
+    let limits = Failed::default();
+    let long = "x".repeat(3 * READ as usize);
+    let log = format!("{}\n{long}\nend", "error: e\n\nplain\n".repeat(20_000));
+    let part = Part::read(log.as_bytes(), 0..log.len() as u64, false, &limits).unwrap();
+    assert_eq!((part.found, part.blocks.len()), (20_000, 30));
+    assert!(part.plain.lines.len() <= 40 && part.any.lines.len() <= 40);
+    let held: Vec<_> = part.plain.lines.iter().rev().take(2).collect();
+    let text = |l: &Line| &log[l.range.start as usize..l.range.end as usize];
+    assert_eq!(text(held[0]), "end");
+    assert_eq!(text(held[1]).trim_end(), long);
+}
+
+#[test]
+fn a_reason_without_a_blank_line_before_it_has_its_own_block() {
+    let blocks = |log: &str| {
+        let all = 0..log.len() as u64;
+        choose(log.as_bytes(), all, false, &Failed::default()).blocks
+    };
+    for (log, want) in [
+        (
+            "error: a\nassertion failed: b\nKeyError: 'c'\n  left: 1\n right: 2\n",
+            4,
+        ),
+        (
+            "assertion failed: a\nassertion `left == right` failed\n  left: 1\n right: 2\n",
+            2,
+        ),
+        ("  left: 1\n right: 2\n  left: 3\n right: 4\n", 2),
+        // The details of one panic, and what comes after them.
+        (
+            "thread 'a' panicked at a.rs:1:1:\nassertion `left == right` failed: m\nmore\n  left: 1\n right: 2\n",
+            1,
+        ),
+        (
+            "thread 'a' panicked at a.rs:1:1:\nassertion failed: a\nassertion failed: b\n",
+            2,
+        ),
+        (
+            "thread 'a' panicked at a.rs:1:1:\nthe script failed\nKeyError: 'a'\n",
+            2,
+        ),
+    ] {
+        assert_eq!(blocks(log), want, "{log}");
+    }
+}
+
+#[test]
+fn only_what_a_warning_prints_goes_with_it() {
+    let log = "error: a\n\nwarning: unused\n    the document has no title\n";
+    assert!(told(log).contains("[the last lines]\n    the document has no title\n"));
+    let log = "a.cpp:1:2: warning: unused\n    1 | int y;\n      |     ^\n      |     ~~\na.cpp:1:1: note: here\n    the end\n";
+    assert!(told(log).starts_with("    the end\n[no reason found; lines before these 5; "));
+}
+
+/// `error: could not compile` says nothing of why.
+#[test]
+fn an_echo_is_in_no_block_and_not_among_the_last_lines() {
+    let log = "error[E1]: a\nerror: could not compile `x` (lib) due to 1 previous error\nend\n";
+    let told = told(log);
+    assert!(
+        told.starts_with("error[E1]: a\n[the last lines]\nend\n[reasons 1,"),
+        "{told}"
+    );
+}
+
+#[test]
+fn values_that_differ_after_a_whole_log_reply_are_compared() {
+    let same = "s".repeat(70 << 10);
+    let log = format!("assertion `left == right` failed\n  left: {same}A\n right: {same}B\n");
+    let shown = reasons(&log);
+    let at = format!("[differs at {}] …", same.len() + 1);
+    assert!(
+        shown[1].contains(&at) && shown[1].ends_with("sA"),
+        "{}",
+        shown[1]
+    );
+    assert!(
+        shown[2].contains(&at) && shown[2].ends_with("sB"),
+        "{}",
+        shown[2]
+    );
+}
+
+#[test]
+fn a_report_has_its_reasons_inside_its_tags() {
+    let log = "<testcase name=\"a\">\n<failure message=\"m &gt; n\">thread 'a' panicked at a.rs:1:1:\nassertion `left == right` failed\n  left: 1\n right: 2</failure>\n</testcase>";
+    let choice = choose(
+        log.as_bytes(),
+        0..log.len() as u64,
+        true,
+        &Failed::default(),
+    );
+    let shown = &log[choice.reasons[0].start as usize..choice.reasons[0].end as usize];
+    assert_eq!((choice.blocks, choice.reasons.len()), (1, 1));
+    assert!(shown.starts_with("<failure") && shown.ends_with(" right: 2</failure>\n"));
+}
+
+#[test]
+fn the_command_shows_the_part_and_how_to_go_on() {
+    let of = |part| command("R", "suite", part);
+    assert_eq!(
+        of(5..65541),
+        "hgl-ai test log R --step suite --bytes 5-65541"
+    );
+    assert_eq!(
+        of(5..70000),
+        "hgl-ai test log R --step suite --bytes 5-65541, and on from 65541 to 70000 by 65536 a reply"
+    );
+}
+
+#[test]
+fn a_shortened_message_tells_what_it_still_shows() {
+    let cases: String = (0..4)
+        .map(|n| format!("error: e{n}\n --> a.rs:{n}:1\n"))
+        .collect();
+    let mut message =
+        format!("why\n{cases}[the last lines]\nend\n[reasons 9, shown 4; output: LOG]");
+    let mut seen = Vec::new();
+    while let Some(next) = shorten(&message) {
+        message = next;
+        seen.push(message.clone());
+    }
+    assert_eq!(
+        seen[0],
+        "why\nerror: e0\n --> a.rs:0:1\nerror: e1\n --> a.rs:1:1\nerror: e2\n[reasons 9, shown 3; output: LOG]"
+    );
+    assert_eq!(
+        seen.last().unwrap(),
+        "why\n[reasons 9, shown 0; output: LOG]"
+    );
+    let message = "why\na\nb\nc\n[no reason found; lines before these 2; output: LOG]";
+    let want = "why\nc\n[no reason found; lines before these 4; output: LOG]";
+    assert_eq!(shorten(message).unwrap(), want);
+    assert_eq!(first_line(want).unwrap(), "why");
 }
