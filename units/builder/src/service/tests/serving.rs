@@ -1005,6 +1005,49 @@ async fn a_build_outlives_the_progress_that_the_hub_does_not_take() {
     );
 }
 
+async fn save_result_with_final_progress(site: &Site) -> Value {
+    let mut row = record(FIRST, "pass");
+    row["notify"] = "seat-a".into();
+    row["purpose"] = "iterate".into();
+    row["final_progress"] = json!({
+        "work":{"kind":"build","id":FIRST},
+        "platform":"linux-x86_64",
+        "fields":[{"name":"steps","value":1,"total":1}]
+    });
+    site.h.doc_create(&key(FIRST), row.clone()).await.unwrap();
+    row
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_final_progress_leaves_the_result_and_note_deliverable() {
+    let site = Site::new("").await;
+    let row = save_result_with_final_progress(&site).await;
+    let held = site.memory.gate("publish:evt.builder.progress");
+    publish(site.h.as_ref(), &row, &site.worker.lane)
+        .now_or_never()
+        .expect("result delivery waited for progress")
+        .unwrap();
+    assert!(held.reached().now_or_never().is_some());
+    let ended = site.saved(FIRST).await;
+    assert_eq!(ended["published"], true);
+    assert_eq!(ended["final_progress"], row["final_progress"]);
+    let stored = site.memory.stored();
+    let subjects: Vec<_> = stored.iter().map(|m| m.subject.as_str()).collect();
+    assert_eq!(subjects, [BUILT, "note.seat-a"]);
+
+    held.open();
+    site.worker
+        .retry_published_progress(site.h.as_ref(), &mut String::new())
+        .await
+        .unwrap();
+    let events = site.memory.stored();
+    assert_eq!(events.len(), 3);
+    let progress = events[2].decode().unwrap();
+    assert_eq!(progress.env.id, format!("progress-final-{FIRST}"));
+    assert_eq!(progress.body, row["final_progress"]);
+    assert!(site.saved(FIRST).await.get("final_progress").is_none());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_progress_rejection_leaves_the_result_and_note_deliverable() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
@@ -1015,16 +1058,7 @@ async fn a_progress_rejection_leaves_the_result_and_note_deliverable() {
             Fault::No
         }
     });
-    let mut row = record(FIRST, "pass");
-    row["notify"] = "seat-a".into();
-    row["purpose"] = "iterate".into();
-    let fields = json!({"name":"steps","value":1,"total":1});
-    row["final_progress"] = json!({
-        "work":{"kind":"build","id":FIRST},
-        "platform":"linux-x86_64",
-        "fields":[fields]
-    });
-    site.h.doc_create(&key(FIRST), row).await.unwrap();
+    let row = save_result_with_final_progress(&site).await;
     site.worker.reconcile_runs(h).await.unwrap();
 
     let ended = site.saved(FIRST).await;
@@ -1070,7 +1104,7 @@ async fn a_progress_rejection_leaves_the_result_and_note_deliverable() {
         .filter(|m| m.env.id == format!("progress-final-{FIRST}"))
         .collect();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].body["fields"][0], fields);
+    assert_eq!(events[0].body, row["final_progress"]);
     assert!(site.saved(FIRST).await.get("final_progress").is_none());
 }
 
