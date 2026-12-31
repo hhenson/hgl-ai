@@ -1382,6 +1382,76 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_held_seat_must_reclaim_the_revision_it_read() {
+        for (step, taken) in [("get", false), ("get", true), ("wrote", true)] {
+            let mut rig = Rig::new(json!({})).await;
+            let name = seat::document("architect");
+            let error = seat::check(&rig.bus, "architect", None, &json!({})).unwrap_err();
+            rig.seat.held = Some(error.downcast().unwrap());
+            let hub = &rig.bus.hub;
+            let old = hub.doc_get(&name).await.unwrap().unwrap();
+            let gate = rig.hub.gate(&format!("{step}:{name}"));
+            let delay = async {
+                gate.reached().await;
+                rig.clock.advance(activity::GAP);
+                if taken {
+                    let other = json!({"seat":old.value["seat"],"serving":"second"});
+                    let live = hub.doc_get(&name).await.unwrap().unwrap();
+                    hub.doc_update(&name, other, live.revision).await.unwrap();
+                }
+                gate.open();
+            };
+            let (result, ()) = tokio::join!(rig.seat.look_again(&rig.bus), delay);
+            assert!(result.unwrap());
+            assert_eq!(rig.seat.held.is_some(), taken);
+            let live = hub.doc_get(&name).await.unwrap().unwrap();
+            assert!(live.revision > old.revision);
+            assert_eq!(
+                live.value["serving"],
+                if taken { "second" } else { "first" }
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replay_accepts_only_the_holders_renewals_during_both_journal_reads() {
+        for replaced in [false, true] {
+            let mut rig = Rig::new(json!({"events":[{"id":"pending"}]})).await;
+            let link = outage::Link::new(rig.bus.hub.clone(), Default::default());
+            link.serves();
+            rig.bus.link = Some(link);
+            rig.seat.keep(&rig.bus, rig.clock.now()).await.unwrap();
+            let doc = rig.bus.record(&rig.seat.doc).await.unwrap();
+            let journal = "get:doc.bridge.recovery.architect";
+            let proposal = rig.hub.gate(journal);
+            let confirmation = rig.hub.gate(journal);
+            let renew = async {
+                for (gate, replace) in [(&proposal, false), (&confirmation, replaced)] {
+                    gate.reached().await;
+                    let wrote = rig.hub.gate(&format!("wrote:{}", doc.name));
+                    rig.clock.advance(tuning::beat());
+                    wrote.reached().await;
+                    wrote.open();
+                    if replace {
+                        let live = rig.bus.hub.doc_get(&doc.name).await.unwrap().unwrap();
+                        // Even an identical value at a foreign revision is not ours.
+                        rig.bus
+                            .hub
+                            .doc_update(&doc.name, live.value, live.revision)
+                            .await
+                            .unwrap();
+                    }
+                    gate.open();
+                }
+            };
+            let (result, ()) = tokio::join!(recovery::authorize(&rig.bus, &doc, "pending"), renew);
+            assert_eq!(result.is_ok(), !replaced, "{result:?}");
+            let journal = recovery::read(&rig.bus, &doc.name).await.unwrap();
+            assert_eq!(journal.attempts.contains_key("pending"), !replaced);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_claim_answered_after_takeover_cannot_authorize_a_start() {
         let turn = json!({"id":"20261225T020000Z-first-architect-1","started_at":"20261225T020000Z",
             "notes":["one"],"end_id":"end"});

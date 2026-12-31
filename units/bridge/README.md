@@ -147,6 +147,8 @@ seat's.
   retries each remaining claim from its recovery and first listing of the trees.
 - An outage of the hub is waited out through one late renewal while a turn runs, and not at all
   without one or after the second signal: the exit is 0 all the same.
+- A second signal interrupts even an unanswered request. The bridge gives back notes where
+  it can do so immediately and leaves the rest for recovery.
 - The next bridge reads the logins. The old one tells it of each last turn, and whether it
   spent the allowance, in `doc.bridge.last-turns.HOST`, before the turn's end is out. An
   admission reads that once its turn is written, and takes the turn back where it does not

@@ -356,6 +356,61 @@ impl H {
     }
 }
 
+const BUILD: &str = "20261217-000000-aaaaaa";
+
+async fn waiting_desk(h: &H) {
+    let hub = h.p.connect(&h.p.identity("bridge"));
+    hub.doc_create(
+        SEAT,
+        json!({"seat":{"kind":"control","name":"desk"},
+        "asks":[{"kind":"build","id":"old","ref":BUILD}]}),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_initial_read_does_not_age_a_new_claim() {
+    let mut h = H::new(json!([])).await;
+    let gate = h.p.hub.gate(&format!("get:{SEAT}"));
+    let mut running = h.start().await;
+    gate.reached().await;
+    h.p.clock.advance(chrono::Duration::seconds(95));
+    gate.open();
+    h.state("idle", None).await;
+    h.check_loop(&mut running).await;
+    let before = h.revision().await;
+    h.beat();
+    h.refreshed(before).await;
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_stop_interrupts_a_request_that_never_answers() {
+    let mut h = H::new(json!([])).await;
+    waiting_desk(&h).await;
+    let (send, signals) = tokio::sync::mpsc::unbounded_channel();
+    let signals = futures::stream::unfold(signals, |mut rx| async move {
+        rx.recv().await.map(|()| ((), rx))
+    });
+    let served = tokio::spawn(Bridge::serve_signals(
+        h.p.connect(&h.p.identity("bridge")),
+        h.opts.clone(),
+        h.p.clock.now(),
+        None,
+        signals,
+    ));
+    h.state("waiting", None).await;
+    let read = h.p.hub.gate(&format!("get:doc.builder.build.{BUILD}"));
+    h.p.ask("bridge", "run", cancel("old", "desk")).unwrap();
+    read.reached().await;
+    send.send(()).unwrap();
+    send.send(()).unwrap();
+    served.await.unwrap().unwrap();
+    h.check();
+}
+
 /// The run request holds the desk record through a read of an unrelated
 /// build. Even that desk keeps its lease while another renewal is stuck.
 #[tokio::test(start_paused = true)]
@@ -366,21 +421,13 @@ async fn a_blocked_request_and_a_slow_desk_do_not_delay_other_renewals() {
     row["name"] = json!("other");
     config["seat"].as_array_mut().unwrap().push(row);
     h.change(config).await;
-    let hub = h.p.connect(&h.p.identity("bridge"));
-    let build = "20261217-000000-aaaaaa";
-    hub.doc_create(
-        SEAT,
-        json!({"seat":{"kind":"control","name":"desk"},
-        "asks":[{"kind":"build","id":"old","ref":build}]}),
-    )
-    .await
-    .unwrap();
+    waiting_desk(&h).await;
     let mut running = h.start().await;
     h.p.hub
         .until(|hub| messages(hub, "evt.bridge.seat").len() >= 2)
         .await;
     h.check_loop(&mut running).await;
-    let read = h.p.hub.gate(&format!("get:doc.builder.build.{build}"));
+    let read = h.p.hub.gate(&format!("get:doc.builder.build.{BUILD}"));
     let id = h.p.ask("bridge", "run", cancel("old", "desk")).unwrap();
     read.reached().await;
     let slow = h.p.hub.gate("put:doc.bridge.seat.control.other");

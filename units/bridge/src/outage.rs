@@ -80,7 +80,7 @@ pub(super) struct Link {
     renewing: Arc<watch::Sender<usize>>,
     phase: Arc<Mutex<&'static str>>,
     /// Set by the second stop, which waits for no turn.
-    cut: Arc<AtomicBool>,
+    cut: Arc<watch::Sender<bool>>,
     /// A call was given up for a stop, of the seat loop or in [`Link::beside`] of the service.
     gave_up: Arc<AtomicBool>,
     /// Why the call that waits now was not answered: of the seat loop, or in
@@ -240,7 +240,13 @@ impl Link {
 
     /// The loop is to end now, whatever runs.
     pub fn cut(&self) {
-        self.cut.store(true, Ordering::Relaxed);
+        self.cut.send_replace(true);
+    }
+
+    /// A second signal interrupts even a call that never returns an error.
+    pub async fn forced(&self) {
+        let mut cut = self.cut.subscribe();
+        let _ = cut.wait_for(|cut| *cut).await;
     }
 
     /// Whether the seat loop has a turn.
@@ -256,7 +262,7 @@ impl Link {
 
     fn gives_up(&self) -> bool {
         let set = |flag: &AtomicBool| flag.load(Ordering::Relaxed);
-        set(&self.cut) || (*self.stopping.borrow() && !set(&self.runs))
+        *self.cut.borrow() || (*self.stopping.borrow() && !set(&self.runs))
     }
 
     /// From here on seats are held, and an outage is waited out.

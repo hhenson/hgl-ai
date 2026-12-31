@@ -243,7 +243,7 @@ impl Started {
             // At once, beside the loop's own step: what the service would still take, that
             // loop answers no more. A request that takes long goes back to the hub, for the
             // next bridge.
-            let (let_go, service) = tokio::join!(given, running.stop_in_time());
+            let (let_go, service) = tokio::join!(given, running.stop_in_time_unless(link.forced()));
             // While a third bridge still ends its turns, the next one stays a standby.
             if let_go.is_ok() && locks.finishing.is_some() {
                 locks.serving = None;
@@ -257,7 +257,7 @@ impl Started {
                 }
                 return Err(stopped(why));
             }
-            Ok(service?)
+            Ok(service.unwrap_or(Ok(()))?)
         };
         tokio::pin!(leaves);
         tokio::select! {
@@ -267,7 +267,6 @@ impl Started {
         }
         tracing::info!("asked to stop again: the running turns are cut short");
         link.cut();
-        let _ = stops.send(Stop::Cut).await;
         leaves.await
     }
 }
@@ -376,7 +375,7 @@ pub(super) async fn start(
     let accounts = reports.shown();
     state.logins = accounts.clone();
     let flow = state.flow.clone();
-    let bridge = Bridge {
+    let mut bridge = Bridge {
         opts,
         bus: bus.clone(),
         boot: boot.clone(),
@@ -407,6 +406,7 @@ pub(super) async fn start(
         if started.await.is_err() {
             return false;
         }
+        let shutdown = bridge.bus.link.clone().expect("serving bridge");
         let sweep_bus = bridge.bus.clone();
         let sweep_data = bridge.opts.data_dir.clone();
         let sweep_file = bridge.opts.file.clone();
@@ -422,22 +422,41 @@ pub(super) async fn start(
             )
             .await;
         });
-        let served = tokio::select! {
-            served = bridge.serve_inbox(rules, rx, stopped) => served,
-            replayed = requests::serve_replays(replay_bus) => replayed.map(|()| None),
-        };
-        drop(stop_sweep);
-        // Keep the leaving loop within the lease deadline while the sweep
-        // finishes its last update under the seat lock.
-        let finish_seats = async {
-            match served {
-                Ok(Some(leaving)) => leaving.run().await,
-                served => served.map(|_| ()),
+        // The forced stop must be heard outside the current step, also
+        // during startup, while leaving, and while joining the sweep.
+        let serve = async {
+            let served = tokio::select! {
+                served = bridge.serve_inbox(rules, rx, stopped) => served,
+                replayed = requests::serve_replays(replay_bus) => replayed.map(|()| None),
+            };
+            drop(stop_sweep);
+            if let Some(leaving) = served? {
+                leaving.run(&mut bridge).await?;
             }
+            Ok::<_, anyhow::Error>(())
         };
-        let (result, swept) = tokio::join!(finish_seats, sweep);
-        if let Err(error) = swept {
-            tracing::warn!(%error, "note reader sweep stopped");
+        let result = tokio::select! {
+            biased;
+            () = shutdown.forced() => {
+                // Give back what can be returned immediately. A blocked
+                // settlement is recovered from the hub after this exit.
+                let _ = futures::FutureExt::now_or_never(bridge.give_back());
+                Ok(())
+            }
+            result = serve => result,
+        };
+        bridge.cut_short().await;
+        let mut sweep = sweep;
+        tokio::select! {
+            swept = &mut sweep => {
+                if let Err(error) = swept {
+                    tracing::warn!(%error, "note reader sweep stopped");
+                }
+            }
+            () = shutdown.forced() => {
+                sweep.abort();
+                let _ = sweep.await;
+            }
         }
         if let Err(e) = result {
             tracing::error!("seat loop stopped: {e:#}");
@@ -1463,7 +1482,10 @@ mod tests {
         let (requests, waiting) = mpsc::channel(16);
         let (stops, stopped) = mpsc::channel(1);
         let starts = p.hub.gate(&format!("get:{RULES}"));
-        let serving = tokio::spawn(bridge.serve_inbox(rules, waiting, stopped));
+        let serving = tokio::spawn(async move {
+            let mut bridge = bridge;
+            bridge.serve_inbox(rules, waiting, stopped).await
+        });
         starts.reached().await;
         let (bind, mut asked) = ask();
         assert!(requests.send(bind).await.is_ok());

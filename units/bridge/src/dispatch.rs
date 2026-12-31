@@ -567,14 +567,18 @@ impl SeatRt {
             lease: None,
             writing: None,
         };
-        if !record.save_if_current(bus, claimed).await? || claimant != opts.host {
+        if claimant != opts.host {
+            record.save_if_current(bus, claimed).await?;
             return Ok(None);
         }
+        let Some(claimed_at) = record.claim(bus, claimed).await? else {
+            return Ok(None);
+        };
         let mut activity = Activity::load(
             opts.data_dir
                 .join("activity")
                 .join(format!("{}.json", cfg.name)),
-            now,
+            claimed_at,
         );
         if !completion::recover(bus, &mut record, Some(&cfg), &mut activity, prepared).await? {
             return Ok(None);
@@ -587,6 +591,9 @@ impl SeatRt {
                 opts.tuning.note_reader_idle(),
             )
             .await?;
+        let Some(confirmed) = record.revalidate(bus, claimed_at).await? else {
+            return Ok(None);
+        };
         let owed = held::Owed::open(&inbox, bus.hub.clock().now());
         let gather = gather::Gather::open(bus.hub.clock().now(), inbox.opened_through);
         let inbox = inbox.deliveries;
@@ -613,7 +620,7 @@ impl SeatRt {
             done: None,
             retiring: false,
         };
-        seat.keep(bus, now).await?;
+        seat.keep(bus, confirmed).await?;
         seat.open_topics(bus).await?;
         seat.resume_sends(bus).await?;
         Ok(Some(seat))

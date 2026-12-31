@@ -9,13 +9,10 @@ pub(super) enum Stop {
     Leave(oneshot::Sender<()>),
     /// The request service has ended: the loop may end too.
     Alone,
-    /// The second signal: the turns that still run are cut short, as by a crash.
-    Cut,
 }
 
 /// The seat loop from the first signal on.
 pub(super) struct Leaving {
-    pub bridge: Bridge,
     pub mailbox: kit::Revisions,
     pub stops: mpsc::Receiver<Stop>,
     /// When the leases that are left are refreshed next.
@@ -23,20 +20,12 @@ pub(super) struct Leaving {
 }
 
 impl Leaving {
-    pub async fn run(mut self) -> Result<()> {
-        let ended = self.attend().await;
-        // What is cut short has ended before the lock of its seat goes.
-        self.bridge.cut_short().await;
-        ended
-    }
-
-    async fn attend(&mut self) -> Result<()> {
+    pub async fn run(mut self, bridge: &mut Bridge) -> Result<()> {
         let Self {
-            bridge,
             mailbox,
             stops,
             beat,
-        } = self;
+        } = &mut self;
         let clock = bridge.bus.hub.clock();
         let bus = bridge.bus.waiting();
         let link = bridge.bus.link.clone().context("no link to the hub")?;
@@ -50,11 +39,6 @@ impl Leaving {
                     biased;
                     Some(stop) = stops.recv() => match stop {
                         Stop::Alone => alone = true,
-                        Stop::Cut => {
-                            progress.at("giving back notes");
-                            bridge.give_back().await;
-                            bridge.cut_short().await;
-                        }
                         Stop::Leave(done) => {
                             let _ = done.send(());
                         }
@@ -183,7 +167,7 @@ impl Bridge {
     }
 
     /// End what still runs, and only then let its seats go. The next bridge recovers them.
-    async fn cut_short(&mut self) {
+    pub(super) async fn cut_short(&mut self) {
         self.turns.shutdown().await;
         self.chores.shutdown().await;
         self.seats.clear();

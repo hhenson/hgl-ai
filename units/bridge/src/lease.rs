@@ -22,7 +22,36 @@ impl Writer {
     }
 }
 
+fn fresh(now: Time, began: Time) -> bool {
+    (chrono::Duration::zero()..activity::GAP / 2).contains(&(now - began))
+}
+
 impl Record {
+    /// The first lease starts at the comparison, never at a preceding
+    /// read. Repeat a slow success at the revision it actually wrote.
+    pub(super) async fn claim(&mut self, bus: &Bus, mut value: Value) -> Result<Option<Time>> {
+        let clock = bus.hub.clock();
+        loop {
+            let began = clock.now();
+            if !self.save_if_current(bus, value).await? {
+                return Ok(None);
+            }
+            if fresh(clock.now(), began) {
+                return Ok(Some(began));
+            }
+            value = self.value.clone();
+        }
+    }
+
+    /// Recovery and opening the inbox can themselves outlast the claim.
+    pub(super) async fn revalidate(&mut self, bus: &Bus, began: Time) -> Result<Option<Time>> {
+        if fresh(bus.hub.clock().now(), began) {
+            Ok(Some(began))
+        } else {
+            self.claim(bus, self.value.clone()).await
+        }
+    }
+
     /// Incorporate only revisions confirmed by this holder's own writes.
     pub(super) async fn writer(&mut self) -> Result<Option<OwnedMutexGuard<Writer>>> {
         let Some(lease) = &self.lease else {
@@ -59,9 +88,7 @@ impl Record {
             return Ok(());
         };
         let clock = bus.hub.clock();
-        if !(chrono::Duration::zero()..activity::GAP / 2)
-            .contains(&(clock.now() - writer.confirmed))
-        {
+        if !fresh(clock.now(), writer.confirmed) {
             writer.renew(bus, &self.name).await?;
             self.revision = Some(writer.revision);
         }
@@ -80,7 +107,7 @@ impl Writer {
                 .await?;
             self.confirmed = began;
             // Even a success may have been delayed beyond the lease.
-            if clock.now() - began < activity::GAP / 2 {
+            if fresh(clock.now(), began) {
                 return Ok(());
             }
         }
@@ -134,9 +161,11 @@ impl SeatRt {
                     if writer.pending {
                         // A cancelled save has to be settled by its record.
                         drop(writer);
-                        drop(bus.record(&document).await?);
+                        let settled = bus.record(&document).await?;
+                        // No relay can start a second save between settlement
+                        // and taking the writer back.
                         writer = lease.lock().await;
-                        ensure!(!writer.pending, "unresolved seat write");
+                        drop(settled);
                     }
                     if let Err(error) = writer.renew(&bus, &name).await {
                         return Err(seat::cause(&bus, seat::name_of(&name), error).await);

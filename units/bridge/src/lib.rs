@@ -705,7 +705,7 @@ impl Bridge {
     }
 
     async fn serve_inbox(
-        mut self,
+        &mut self,
         mut rules: kit::Revisions,
         mut requests: mpsc::Receiver<RunRequest>,
         mut stops: mpsc::Receiver<Stop>,
@@ -760,7 +760,6 @@ impl Bridge {
                 let _ = done.send(());
                 let beat = clock.now();
                 return Ok(Some(Leaving {
-                    bridge: self,
                     mailbox: forwarded,
                     stops,
                     beat,
@@ -905,7 +904,7 @@ impl Bridge {
                     }
                 }
                 progress.at("dispatching follow-ups");
-                follows.dispatch(&mut self).await;
+                follows.dispatch(self).await;
                 self.bus.bound.kin.pass();
                 progress.at("reconciling seats");
                 self.reconcile().await?;
@@ -922,7 +921,6 @@ impl Bridge {
                     drop(late);
                     let _ = done.send(());
                     return Ok(Some(Leaving {
-                        bridge: self,
                         mailbox: forwarded,
                         stops,
                         // At once: a turn's end that could not be written is tried again.
