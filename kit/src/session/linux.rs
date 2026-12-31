@@ -35,7 +35,14 @@ pub(super) fn list() -> io::Result<Vec<Entry>> {
 // has wrapped since the first walk began. Check even when the parent was
 // gone before the first directory entry could be read.
 pub(super) fn lists() -> impl FnMut() -> io::Result<Vec<Entry>> {
-    ordered_lists(list, allocation)
+    ordered_lists(list, |edge| {
+        allocation(edge, |path| std::fs::read_to_string(path))
+    })
+}
+
+enum Edge {
+    Before,
+    After,
 }
 
 struct Allocation {
@@ -45,29 +52,44 @@ struct Allocation {
     forks: u64,
 }
 
-fn allocation() -> io::Result<Allocation> {
+fn allocation(
+    edge: Edge,
+    mut read: impl FnMut(&str) -> io::Result<String>,
+) -> io::Result<Allocation> {
     let invalid = || io::Error::other("cannot verify PID allocation during session cleanup");
-    let stat = std::fs::read_to_string("/proc/stat")?;
+    // Enclose both cursor readings in the fork-count interval. Otherwise
+    // launches during a pause before the closing cursor can hide a wrap
+    // without contributing to the bound on a whole lap.
+    let cursor = "/proc/sys/kernel/ns_last_pid";
+    let load = "/proc/loadavg";
+    let limit = "/proc/sys/kernel/pid_max";
+    let (stat, load, limit, last) = match edge {
+        Edge::Before => (
+            read("/proc/stat")?,
+            read(load)?,
+            read(limit)?,
+            read(cursor)?,
+        ),
+        Edge::After => {
+            let last = read(cursor)?;
+            let limit = read(limit)?;
+            let load = read(load)?;
+            (read("/proc/stat")?, load, limit, last)
+        }
+    };
+    let last = last.trim().parse().map_err(|_| invalid())?;
     let forks = stat
         .lines()
         .find_map(|line| line.strip_prefix("processes "))
         .and_then(|n| n.parse().ok())
         .ok_or_else(invalid)?;
-    let load = std::fs::read_to_string("/proc/loadavg")?;
     let threads = load
         .split_whitespace()
         .nth(3)
         .and_then(|n| n.split_once('/'))
         .and_then(|(_, n)| n.parse().ok())
         .ok_or_else(invalid)?;
-    let number = |path| -> io::Result<u64> {
-        std::fs::read_to_string(path)?
-            .trim()
-            .parse()
-            .map_err(|_| invalid())
-    };
-    let limit = number("/proc/sys/kernel/pid_max")?;
-    let last = number("/proc/sys/kernel/ns_last_pid")?;
+    let limit = limit.trim().parse().map_err(|_| invalid())?;
     Ok(Allocation {
         last,
         limit,
@@ -78,11 +100,11 @@ fn allocation() -> io::Result<Allocation> {
 
 fn ordered_lists(
     mut read: impl FnMut() -> io::Result<Vec<Entry>>,
-    mut sample: impl FnMut() -> io::Result<Allocation>,
+    mut sample: impl FnMut(Edge) -> io::Result<Allocation>,
 ) -> impl FnMut() -> io::Result<Vec<Entry>> {
     let mut first = None;
     move || {
-        let before = sample();
+        let before = sample(Edge::Before);
         let entries = read()?;
         // A missing allocation sample blocks proof of emptiness, never
         // the first sweep's opportunity to signal known members.
@@ -92,7 +114,7 @@ fn ordered_lists(
         };
         let start = start?;
         let middle = before?;
-        let end = sample()?;
+        let end = sample(Edge::After)?;
         // Also reject a possible whole lap between samples. Each existing
         // thread can keep a TID, group and session number allocated. Allow
         // the same for every new fork and exclude Linux's reserved low PIDs.
@@ -105,7 +127,8 @@ fn ordered_lists(
             || middle.limit != end.limit
             || start.last > middle.last
             || middle.last > end.last
-            || end.forks < start.forks
+            || middle.forks < start.forks
+            || end.forks < middle.forks
             || (occupied >= start.limit && middle.forks != end.forks)
         {
             return Err(io::Error::other(
@@ -195,6 +218,51 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn closing_count_includes_launches_that_hide_the_wrap() {
+        let mut round = 0;
+        let mut reads = Vec::new();
+        {
+            let mut lists = ordered_lists(
+                || Ok(Vec::new()),
+                |edge| {
+                    round += 1;
+                    let (cursor, mut forks) = match round {
+                        1 => (3998, 0),
+                        2 => (3999, 1),
+                        // The second fork wrapped to 301. By the time the
+                        // cursor is sampled, 3699 more launches have occurred.
+                        _ => (4000, 2),
+                    };
+                    allocation(edge, |path| {
+                        Ok(match path {
+                            "/proc/stat" => {
+                                reads.push("forks");
+                                format!("processes {forks}\n")
+                            }
+                            "/proc/sys/kernel/ns_last_pid" => {
+                                reads.push("cursor");
+                                if round == 3 {
+                                    forks += 3699;
+                                }
+                                cursor.to_string()
+                            }
+                            "/proc/loadavg" => "0 0 0 1/10 0".into(),
+                            "/proc/sys/kernel/pid_max" => "4096".into(),
+                            _ => panic!("unexpected sample"),
+                        })
+                    })
+                },
+            );
+            lists().unwrap();
+            assert!(lists().is_err());
+        }
+        assert_eq!(
+            reads,
+            ["forks", "cursor", "forks", "cursor", "cursor", "forks"]
+        );
+    }
+
+    #[test]
     fn a_fork_behind_the_directory_cursor_invalidates_the_empty_walk() {
         for (last, forks, clean) in [(301, 2, false), (4000, 5000, false), (3999, 1, true)] {
             let mut samples = [(3998, 0), (3999, 1), (last, forks)].into_iter();
@@ -213,7 +281,7 @@ mod tests {
                         })
                         .collect())
                 },
-                || {
+                |_| {
                     let (last, forks) = samples.next().unwrap();
                     Ok(Allocation {
                         last,
