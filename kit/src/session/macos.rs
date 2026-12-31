@@ -1,0 +1,131 @@
+use std::{ffi::c_int, io};
+
+pub fn pids() -> io::Result<Vec<u32>> {
+    super::read_pids(|buf| {
+        let bytes = c_int::try_from(size_of_val(buf)).unwrap_or(c_int::MAX);
+        let at = if buf.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            buf.as_mut_ptr().cast()
+        };
+        // SAFETY: buf holds `bytes` bytes and the call writes at most that many; a
+        // null buffer asks for the count only.
+        unsafe { libc::proc_listallpids(at, bytes) }
+    })
+}
+
+fn pidinfo<T>(pid: c_int, flavor: c_int, arg: u64) -> Option<T> {
+    let size = c_int::try_from(size_of::<T>()).ok()?;
+    let mut v = std::mem::MaybeUninit::<T>::zeroed();
+    // SAFETY: v has room for `size` bytes, and T is one of libc's plain C structs for
+    // `flavor`, valid for any bytes.
+    let n = unsafe { libc::proc_pidinfo(pid, flavor, arg, v.as_mut_ptr().cast(), size) };
+    // SAFETY: the call filled the whole struct (or it was zeroed, a valid value).
+    (n == size).then(|| unsafe { v.assume_init() })
+}
+
+/// `audit_token_t`: `val[5]` is the pid, `val[7]` the pid version, which a reused pid
+/// does not share.
+#[repr(C)]
+struct AuditToken {
+    val: [u32; 8],
+}
+
+/// `PROC_PIDUNIQIDENTIFIERINFO` and its `struct proc_uniqidentifierinfo`, from xnu's
+/// `bsd/sys/proc_info.h` (not in the SDK headers). It answers inside a Seatbelt profile
+/// for the caller's own children, where `task_name_for_pid` is refused.
+const PROC_PIDUNIQIDENTIFIERINFO: c_int = 17;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UniqIdentifierInfo {
+    uuid: [u8; 16],
+    uniqueid: u64,
+    puniqueid: u64,
+    idversion: i32,
+    orig_ppidversion: i32,
+    reserve2: u64,
+    reserve3: u64,
+}
+
+unsafe extern "C" {
+    /// libproc; returns 0 or an errno value. The kernel signals the process with the
+    /// token's pid only while that pid's version is the token's.
+    fn proc_signal_with_audittoken(token: *mut AuditToken, sig: c_int) -> c_int;
+}
+
+/// The pid version and the 64-bit unique id of the process at `pid` now.
+fn generation(pid: u32) -> io::Result<(i32, u64)> {
+    let p = c_int::try_from(pid).map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
+    let u: UniqIdentifierInfo = pidinfo(p, PROC_PIDUNIQIDENTIFIERINFO, 0)
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::ESRCH))?;
+    Ok((u.idversion, u.uniqueid))
+}
+
+/// A process's pid version and unique id.
+pub struct Handle {
+    pid: u32,
+    idversion: i32,
+    uniqueid: u64,
+    birth: (u64, u64),
+}
+
+impl Handle {
+    pub fn open(pid: u32) -> io::Result<Handle> {
+        let (idversion, uniqueid) = generation(pid)?;
+        let b = bsd(pid)?;
+        if generation(pid)? != (idversion, uniqueid) {
+            return Err(io::Error::other("process changed"));
+        }
+        Ok(Handle {
+            pid,
+            idversion,
+            uniqueid,
+            birth: (b.pbi_start_tvsec, b.pbi_start_tvusec),
+        })
+    }
+
+    /// The pid still belongs to this process.
+    pub fn still(&self, pid: u32) -> io::Result<()> {
+        if pid == self.pid && generation(pid)? == (self.idversion, self.uniqueid) {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(libc::ESRCH))
+        }
+    }
+
+    pub fn exited(&self) -> io::Result<bool> {
+        Ok(bsd(self.pid)?.pbi_status == libc::SZOMB)
+    }
+
+    pub fn signal(&self, sig: c_int) -> io::Result<()> {
+        let mut t = AuditToken { val: [0; 8] };
+        t.val[5] = self.pid;
+        t.val[7] = self.idversion as u32;
+        // SAFETY: t is a plain token; the kernel checks its pid version.
+        match unsafe { proc_signal_with_audittoken(&mut t, sig) } {
+            0 => Ok(()),
+            e => Err(io::Error::from_raw_os_error(e)),
+        }
+    }
+}
+
+fn bsd(pid: u32) -> io::Result<libc::proc_bsdinfo> {
+    pidinfo::<libc::proc_bsdinfo>(pid as c_int, libc::PROC_PIDTBSDINFO, 1)
+        .filter(|b| b.pbi_pid == pid)
+        .ok_or_else(|| io::Error::other("cannot verify process state"))
+}
+
+impl Handle {
+    // A zombie can lose its task and stop answering the generation query.
+    pub fn held(&self, pid: u32) -> io::Result<()> {
+        let b = bsd(pid)?;
+        if b.pbi_status == libc::SZOMB && self.birth == (b.pbi_start_tvsec, b.pbi_start_tvusec) {
+            return Ok(());
+        }
+        if generation(pid)?.1 == self.uniqueid {
+            return Ok(());
+        }
+        Err(io::Error::other("lost session leader"))
+    }
+}

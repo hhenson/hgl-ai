@@ -492,3 +492,71 @@ mod ready {
         service.kill().await.unwrap();
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn session_leader_with_another_group() {
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os("KIT_SESSION_LEADER").is_none() {
+        return;
+    }
+    // Both processes stay alive until signalled or the test closes stdin.
+    let mut child = std::process::Command::new("cat")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    tell_test(&child.id().to_string());
+    child.wait().unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn cleanup_and_cancellation_reach_another_group() {
+    use hgl_ai_kit::session::{Process, Session};
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::process::CommandExt,
+        process::{Command, Stdio},
+        time::Duration,
+    };
+    let _alone = HELPER.write().await;
+    for cancel in [false, true] {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["session_leader_with_another_group", "--exact"])
+            .env("KIT_SESSION_LEADER", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let input = child.stdin.take().unwrap();
+        let pin = Process::open(child.id()).unwrap();
+        let guard = Session::pin(pin, Duration::from_secs(5)).unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let worker: i32 = lines.next().unwrap().unwrap().parse().unwrap();
+        // SAFETY: getpgid only returns the process group.
+        assert_eq!(unsafe { libc::getpgid(worker) }, worker);
+        assert_eq!(
+            Process::open(worker as u32).unwrap().session().unwrap(),
+            child.id()
+        );
+        if cancel {
+            drop(guard);
+        } else {
+            guard.cleanup(Duration::from_secs(1)).unwrap();
+        }
+        assert!(!alive(worker), "{}", seen(worker));
+        assert!(!alive(child.id() as i32));
+        drop(input);
+        child.wait().unwrap();
+    }
+}
