@@ -2,6 +2,7 @@
 //! own executable, private stage and A/B journal. No message supplies a path.
 use super::*;
 use base64::Engine;
+pub use image::Image;
 use limits::{Limits, Live};
 use slots::{Selection, Slot};
 use std::{fs::File, io::Write, path::Path};
@@ -52,27 +53,6 @@ impl Watched {
         let out = ask_health(&self.binary, &self.host_file).await?;
         ensure!(out.stdout.len() < LIMIT as usize, "too long an answer");
         serde_json::from_slice(&out.stdout).context("no health answer")
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Image {
-    pub version: String,
-    pub build: String,
-}
-impl Image {
-    pub fn stamp(&self) -> String {
-        format!("{}.{}", self.version, self.build)
-    }
-    pub fn parse(s: &str) -> Result<Self> {
-        let (version, build) = s.split_once('.').context("missing build")?;
-        ensure!(
-            hgl_ai_kit::hub::is_head(version) && build_id(build),
-            "invalid helper commit"
-        );
-        Ok(Self {
-            version: version.into(),
-            build: build.into(),
-        })
     }
 }
 #[derive(Clone, Debug)]
