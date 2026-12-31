@@ -456,12 +456,56 @@ impl Reading {
         Ok(read.await?.clone())
     }
 
+    /// How this task stands, with its places in the snapshot. A note that waits
+    /// behind a hold starts no turn. The bridge writes a turn in the seat's document
+    /// before the end of its note, so that document is read again after the note.
+    pub(super) async fn stand(
+        &self,
+        hub: &dyn Hub,
+        row: &Row,
+        s: &Snapshot,
+        rules: &Rules,
+    ) -> Result<Stand> {
+        let worker = row.task.worker("impl");
+        // A control seat's work shows in no worker's document.
+        let Some(bound) = s.bindings(&worker).last() else {
+            return Ok(Stand::Works);
+        };
+        if s.at_work(&row.task) {
+            return Ok(Stand::Works);
+        }
+        if row.waits_for_review() {
+            return Ok(Stand::Asked);
+        }
+        let login = bound.account.as_deref();
+        if rules.dispatch_hold.covers(&worker, &bound.host, login) {
+            return Ok(Stand::Parked);
+        }
+        let key = closing::doc_key(&worker.seat())?;
+        let seats = self.seat_documents(hub).await?;
+        let doc = seats.docs.get(&key).map_or(&Value::Null, |d| &d.value);
+        if row.open_note(hub, doc).await?.is_some() {
+            return Ok(Stand::Works);
+        }
+        let mut now = Snapshot::default();
+        if let Some(doc) = hub.doc_get(&key).await? {
+            now.take(&key, &doc.value);
+        }
+        now.set_aside(&row.task, &row.work.prior, row.reopened());
+        Ok(if now.at_work(&row.task) {
+            Stand::Works
+        } else {
+            Stand::Parked
+        })
+    }
+
     pub(super) async fn restore(
         &self,
         hub: &dyn Hub,
         current: &Task,
         s: &mut Snapshot,
-        review: Option<(&Rules, &crate::LandingSettings, crate::Tuning)>,
+        rules: &Rules,
+        review: Option<(&crate::LandingSettings, crate::Tuning)>,
     ) -> Result<()> {
         // A bridge can clear a worker long after its task landed. Restore the
         // task's end marker and its own writers before counting its bindings.
@@ -474,7 +518,7 @@ impl Reading {
             .chain(&s.slots)
             .cloned()
             .collect();
-        let docs = if review.is_some_and(|(rules, _, _)| rules.uses_labels()) {
+        let docs = if review.is_some() && rules.uses_labels() {
             let docs = self.task_docs(hub).await?;
             let row = self.row(hub, current).await?;
             if let Some(labels) = docs.labels(current, row.label_place(hub).await?) {
@@ -505,9 +549,11 @@ impl Reading {
             ends.insert(task.clone(), row);
             s.tasks.insert(task, work);
         }
-        if let Some((rules, landing, tuning)) =
-            review.filter(|(rules, _, _)| rules.review.is_some())
-        {
+        for task in s.in_hand().into_iter().filter(|task| task != current) {
+            let stand = self.stand(hub, &ends[&task], s, rules).await?;
+            s.stands.insert(task, stand);
+        }
+        if let Some((landing, tuning)) = review.filter(|_| rules.review.is_some()) {
             let once = self.once();
             let mut mains = BTreeMap::new();
             for task in s.in_hand().into_iter().filter(|task| task != current) {

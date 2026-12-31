@@ -715,6 +715,42 @@ fn only_a_task_with_a_place_has_a_review_place_kept() {
     assert!(f.select(9, "impl").is_ok());
 }
 
+/// The state is in the reason, which `why` shows (#7194).
+#[test]
+fn a_parked_task_keeps_no_review_place_until_it_goes_on() {
+    let mut f = fixtures();
+    f.rules.mix.truncate(2);
+    f.rules.mix[0].models.truncate(1);
+    f.rules.mix[1].models[0].accounts = vec!["c".into()];
+    f.rules.tasks_in_hand = Some(9);
+    f.limit("a", 9);
+    f.limit("c", 2);
+    f.bound(1, "impl", "a", "balanced");
+    f.bound(2, "impl", "a", "balanced");
+    let stands = |f: &mut Fixture, one, two| {
+        f.snapshot.stands = [(task(1), one), (task(2), two)].into();
+    };
+
+    stands(&mut f, Stand::Works, Stand::Asked);
+    let why = f.select(9, "impl").unwrap_err();
+    assert!(
+        why.contains("held for demo#1 review (in work), demo#2 review (review asked for)"),
+        "{why}"
+    );
+
+    stands(&mut f, Stand::Parked, Stand::Asked);
+    assert!(f.select(9, "impl").is_ok());
+    // It has its place in `tasks_in_hand` still, and its own review is picked.
+    assert!(f.snapshot.in_hand().contains(&task(1)));
+    assert_eq!(f.select(1, "review").unwrap().host, "c");
+
+    // Others took the room meanwhile. It waits as they do.
+    f.bound(3, "review", "c", "frontier");
+    f.bound(4, "review", "c", "frontier");
+    let why = f.select(1, "review").unwrap_err();
+    assert!(why.contains("account limit: 2 of 2 workers"), "{why}");
+}
+
 #[test]
 fn the_first_review_of_a_control_seats_task_leaves_the_final_its_only_account() {
     let mut f = fixtures();

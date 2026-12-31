@@ -64,6 +64,20 @@ its pull request is closed: it is then the seat whose topic wrote last. Such a
 task gets no implementor, also not by an operator's `assign` (hgl-ai#4571). The refusal, which `why` shows,
 names the tasks that it counted.
 
+A pick keeps review places only for the tasks in hand that go on (#7194):
+
+| State | When |
+|---|---|
+| `in work` | A worker of the task runs a turn, waits for a build, a test run or a helper, or is about to be bound, or a note to the implementor is out |
+| `review asked for` | The Ready waits for review, sign-off or landing |
+| `parked` | Neither, or a hold keeps the note's turn from starting. It keeps none |
+
+A parked task keeps the places that its workers have, and its place of
+`tasks_in_hand` but for the case below. When it goes on, its reviews count again,
+and wait as others do if no place is free. The end of the turn that parks it offers
+the room to the tasks that wait. A refusal for a kept place, which `why` shows, names
+each task that keeps one on those accounts, with its state.
+
 A task that waits for the owner's answer gives up its place until a turn takes
 the answer (the owner, 2026-12-24, hgl-ai#4401). For this case that replaces the
 rule of 2026-12-19 (hgl-ai#2452), by which a started task holds its place until

@@ -752,7 +752,8 @@ impl Handling<'_> {
                 hub,
                 &task,
                 &mut snapshot,
-                Some((&rules, &self.landing, tuning)),
+                &rules,
+                Some((&self.landing, tuning)),
             )
             .await?;
         let usage = self.reading.usage(hub).await?;

@@ -164,7 +164,9 @@ async fn take_over(
         snapshot.pending.remove(w);
     }
     reading.slots(hub, &mut snapshot).await?;
-    reading.restore(hub, task, &mut snapshot, None).await?;
+    reading
+        .restore(hub, task, &mut snapshot, pool.rules, None)
+        .await?;
     if let Some(open) = snapshot.pulls.get_mut(&task.repo) {
         open.remove(&pr);
     }
@@ -822,7 +824,8 @@ impl Handling<'_> {
                 hub,
                 &task,
                 &mut snapshot,
-                Some((rules, &self.landing, self.tuning.get())),
+                rules,
+                Some((&self.landing, self.tuning.get())),
             )
             .await?;
         let usage = self.reading.usage(hub).await?;

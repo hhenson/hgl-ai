@@ -385,7 +385,7 @@ impl Seen {
             repo: String::new(),
             issue: 0,
         };
-        Box::pin(reading.restore(hub, &nobody, &mut s, Some((rules, landing, tuning)))).await?;
+        Box::pin(reading.restore(hub, &nobody, &mut s, rules, Some((landing, tuning)))).await?;
         let open = reading.questions(hub).await?;
         if !open.is_empty() {
             let held = Box::pin(holding(hub, reading, &open, s.staffed())).await?;

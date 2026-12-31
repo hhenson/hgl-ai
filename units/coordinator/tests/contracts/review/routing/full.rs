@@ -376,6 +376,52 @@ async fn a_takeover_that_waits_for_an_account_starts_once_when_it_has_room() {
     }
 }
 
+/// The implementor of demo#11 is idle, and its next note is out. A hold keeps the turn
+/// from starting, so the takeover gets the review places (#7194).
+#[tokio::test]
+async fn a_takeover_gets_the_review_places_of_an_author_that_a_hold_keeps() {
+    for held in [false, true] {
+        let (p, unit, ctx, _) = pin_update(9).await;
+        implementor(&p, 11).await;
+        revise(
+            &p,
+            "bridge.host-a",
+            "doc.bridge.seat.worker.impl.demo.11",
+            |d| d["bindings"][0]["step"] = json!("dec-11"),
+        )
+        .await;
+        let mut note = event("forge/evt.forge.issue.v1.examples/ok/labelled", 0);
+        note.env.id = "note-dec-11".into();
+        inject(&p, &mut note);
+        give(&ctx, &queued(&p, 60, 11).await).await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            // Each task has two reviews.
+            r["accounts"]["codex-b"]["workers"] = json!(2);
+            r["fleet"]["open_prs"]["demo"] = json!(9);
+            if held {
+                r["dispatch_hold"]["holds"] = json!([{"covers":
+                    {"kind":"task","task":{"repo":"demo","issue":11}}}]);
+            }
+        })
+        .await;
+        upgrade(&p, 20);
+        let answering = p.answer_requests(&unit).await;
+        let m = placed(&p, "ready-1", ready(0, HEAD, Some(40)));
+        if held {
+            give(&ctx, &m).await;
+            started(&p).await;
+        } else {
+            waits(&p, &ctx, &m, "room").await;
+            let why = parks(&p)[0].body["reason"].as_str().unwrap().to_owned();
+            assert!(
+                why.contains("demo#11") && why.contains("(in work)"),
+                "{why}"
+            );
+        }
+        assert!(answering.findings().is_empty());
+    }
+}
+
 /// The forge says that the pin update conflicts and never confirms its head.
 #[tokio::test]
 async fn a_takeover_of_an_unconfirmed_head_starts_once_when_its_account_is_back() {

@@ -67,9 +67,7 @@ impl Row {
         if let Some(id) = self.open_note(hub, doc).await? {
             return Ok(Some(id));
         }
-        let now = self.review.visit().map(|v| v.head);
-        let ready = self.review.newest_ready().map(|(_, head)| head.to_owned());
-        if self.in_hand(now.or(ready).as_deref()) {
+        if self.waits_for_review() {
             return Ok(None);
         }
         // The bridge's next statement finds what state has yet to fold.

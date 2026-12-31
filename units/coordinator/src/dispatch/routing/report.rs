@@ -226,6 +226,14 @@ impl Row {
         !back && !refused
     }
 
+    /// The same at the head of the open pull request, or of the newest Ready where
+    /// the forge has yet to state its push.
+    pub(in crate::dispatch) fn waits_for_review(&self) -> bool {
+        let now = self.review.visit().map(|v| v.head);
+        let ready = self.review.unstated_ready();
+        self.in_hand(now.as_deref()) || ready.is_some_and(|head| self.in_hand(Some(head)))
+    }
+
     /// Judge what waits for the end of this turn, which gives the head. A later
     /// turn does as well: the end was lost.
     fn judge_held(&mut self, m: &Message, at: At, served: bool, tuning: &Tuning) {
