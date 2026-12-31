@@ -430,8 +430,12 @@ struct Entry {
 }
 
 impl Entry {
-    fn shown(&self) -> &Value {
-        self.summary.as_ref().unwrap_or(&self.value)
+    fn shown(&self, summaries: bool) -> &Value {
+        if summaries {
+            self.summary.as_ref().unwrap_or(&self.value)
+        } else {
+            &self.value
+        }
     }
 }
 
@@ -581,6 +585,11 @@ impl Feed {
     /// What changed after `from`, a count that this gave before, or all of it for 0; and
     /// the count to ask from next. Several changes of one document are given as the last.
     pub fn since(&self, from: u64, now: Time) -> (u64, Value) {
+        self.update(from, now, true)
+    }
+
+    /// Tabs opened before summaries were introduced still need full messages.
+    pub(crate) fn update(&self, from: u64, now: Time, summaries: bool) -> (u64, Value) {
         let state = self.state();
         let from = if from < state.discarded { 0 } else { from };
         let mut update = json!({ "now": utc_stamp(now) });
@@ -598,6 +607,7 @@ impl Feed {
                 "pr_url": s.pr_url,
                 "landed_hours": s.tuning.landed_hours,
                 "beat_seconds": s.tuning.beat_seconds,
+                "question_reads": s.tuning.question_reads,
                 "draw_ms": s.tuning.draw_ms,
                 "glide_ms": s.tuning.glide_ms,
                 "weekday_days": s.tuning.weekday_days,
@@ -625,8 +635,8 @@ impl Feed {
             state
                 .docs
                 .iter()
-                .filter(|(_, e)| !over(e.shown(), old))
-                .map(|(name, e)| (name.clone(), e.shown().clone()))
+                .filter(|(_, e)| !over(e.shown(summaries), old))
+                .map(|(name, e)| (name.clone(), e.shown(summaries).clone()))
                 .collect()
         } else {
             let changed = state.changes.iter().rev().take_while(|(at, _)| *at > from);
@@ -637,7 +647,7 @@ impl Feed {
                     let value = state
                         .docs
                         .get(name)
-                        .map(Entry::shown)
+                        .map(|e| e.shown(summaries))
                         .cloned()
                         .unwrap_or_default();
                     (name.clone(), value)

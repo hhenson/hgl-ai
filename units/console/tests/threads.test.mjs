@@ -218,3 +218,47 @@ test("pictures, light, dark and on a phone", { skip: options.skip || (process.en
     assert.ok(await page.run(() => document.documentElement.scrollWidth <= innerWidth), look);
   }
 });
+
+test("older messages keep their anchor when a new summary arrives before the reply", options, async (t) => {
+  const key = "doc.owner.thread." + LONG;
+  const full = { ...docs[key], seq: 2, messages: [...docs[key].messages, { ...docs[key].messages.at(-1), id: "m-31" }] };
+  const { page } = await shown(t, "#thread/" + LONG, { thread: () => full });
+  await page.run(async () => {
+    await until(() => document.querySelector('[data-read="older"]'));
+    const read = window.fetch;
+    window.fetch = (url, ...args) => new Promise((resolve) => {
+      const resume = () => resolve(read(url, ...args));
+      if (url === "api/find") window.historyReply = resume;
+      else if (url.startsWith("api/threads/")) window.wordsReply = resume;
+      else resume();
+    });
+    press('[data-read="older"]');
+  });
+  page.say(update({ [key]: { ...full, messages: full.messages.map(({ body, ...m }) => m) } }));
+  await page.run(async () => {
+    await until(() => window.wordsReply);
+    window.historyReply();
+    await until(() => document.querySelector('[data-row="m-16"]'));
+    window.wordsReply();
+    await until(() => document.querySelector('[data-row="m-31"]'));
+  });
+  assert.equal(await page.run(() => all("#messages > li").length), 16);
+  assert.deepEqual(page.errors, []);
+});
+
+test("a failed outcome read can be retried while the question stays collapsed", options, async (t) => {
+  const key = "doc.owner.thread." + ASKED;
+  const message = { ...docs[key].messages[0], outcome: true };
+  const full = { ...docs[key], seq: 2, messages: [message] };
+  let calls = 0;
+  const { page } = await shown(t, "#questions", { thread: () => ++calls === 1 ? { ...full, seq: 1 } : full },
+    { [key]: { ...full, messages: [{ ...message, body: undefined }] } });
+  await page.run(async () => {
+    await until(() => document.querySelector("[data-words]")?.checkVisibility());
+    press("[data-words]");
+    await until(() => document.querySelector(".ask .became")?.textContent.includes("Every week"));
+  });
+  assert.equal(calls, 2);
+  assert.equal(await page.run(() => document.querySelector(".ask details").open), false);
+  assert.deepEqual(page.errors, []);
+});

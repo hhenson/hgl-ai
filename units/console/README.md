@@ -268,11 +268,12 @@ hgl-ai#3963; `design/v3/9-chat.md`, "The deputy" and "When something fails". The
 The service follows the documents with one watch for each source and holds them in memory,
 a build or a test run until it has ended. Of each Ready build and Ready test it keeps what the
 first tests need, and a page is given those of the last eight days (`first_tests`).
-`api/live` is one stream (server-sent events) for each open page: all there is, then each
+`api/live/v2` is one stream (server-sent events) for each open page: all there is, then each
 change. The service keeps the names of the last `feed_changes` changes, including removals.
 A slow page gets the latest value of each changed name or a fresh snapshot if it fell behind.
 A beat comes where nothing changes. An owner thread carries message metadata. The page reads
-the masked words from `GET api/threads/<id>` when a view needs them.
+the masked words from `GET api/threads/<id>` when a view needs them. Tabs opened before the upgrade
+reconnect to `api/live`, which still carries the masked words.
 
 - **The hub is lost:** the service asks it at each `hub_check_seconds`. The page says since
   when, and keeps what it had.
@@ -584,6 +585,7 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `landed_hours` | 168 | 1 to 720 | How long a task that landed is shown |
 | `hub_check_seconds` | 5 | 1 to 300 | Between two checks of the hub, and before a failed read is tried again |
 | `hub_answer_seconds` | 5 | 1 to 60 | How long such a check waits for the hub's answer |
+| `question_reads` | 4 | 1 to 32 | Concurrent thread reads when searching answered questions |
 | `feed_changes` | 4096 | 1 to 1000000 | Document changes retained for slow pages |
 | `beat_seconds` | 10 | 1 to 300 | Without a change until the page hears a beat |
 | `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer, a message, a tap, a change or a search |

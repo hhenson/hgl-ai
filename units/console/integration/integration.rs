@@ -132,7 +132,7 @@ struct Page {
 
 impl Page {
     fn open(address: &str) -> Self {
-        let (status, lines) = ask(address, "/api/live", address);
+        let (status, lines) = ask(address, "/api/live/v2", address);
         assert_eq!(status, 200);
         Self {
             lines,

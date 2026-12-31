@@ -359,3 +359,73 @@ export function grown(shown, got, message, way) {
     ? { ...shown, messages: [...got.messages.slice(0, had), ...shown.messages.slice(has)], older: got.older }
     : { ...shown, messages: [...shown.messages.slice(0, has + 1), ...got.messages.slice(had + 1)], newer: got.newer };
 }
+
+export const missing = (doc) => doc?.messages?.some((m) => m.body === undefined);
+
+/** Share a read for one summary. A reply for a superseded document cannot
+ * replace the new one, even when a reconnect reused its sequence number. */
+export function bodies(docs, get, changed) {
+  const attempts = new WeakMap();
+  const current = (id) => docs()[THREADS + id];
+  function read(doc) {
+    if (attempts.has(doc)) return attempts.get(doc);
+    const attempt = { why: null };
+    attempts.set(doc, attempt);
+    attempt.ready = get(doc.id).then((full) => {
+      if (current(doc.id) !== doc || full.id !== doc.id || full.seq !== doc.seq || missing(full)) {
+        throw new Error("The thread changed.");
+      }
+      docs()[THREADS + doc.id] = full;
+      return full;
+    }).catch((e) => {
+      attempt.why = e.message || "The thread could not be read.";
+      return null;
+    }).finally(changed);
+    return attempt;
+  }
+
+  // A draw replaces the remaining work. Each completion starts the next read
+  // independently of when the page next draws. Failed reads await a retry.
+  let queue = [], active = 0, limit = 0;
+  function next() {
+    while (active < limit && queue.length) {
+      const doc = queue.pop();
+      if (current(doc.id) !== doc || attempts.has(doc)) continue;
+      active++;
+      read(doc).ready.then(() => {
+        active--;
+        next();
+      });
+    }
+  }
+  function search(rows, count) {
+    const left = rows.map((q) => current(q.id)).filter(missing);
+    queue = left.filter((doc) => !attempts.has(doc)).reverse();
+    limit = count;
+    next();
+    return { left: left.length, failed: left.filter((doc) => attempts.get(doc)?.why) };
+  }
+  function retry(doc) {
+    if (attempts.get(doc)?.why) attempts.delete(doc);
+  }
+  return { read, search, retry };
+}
+
+/** The uncut document and its summary have the same message order, including
+ * messages written before ids were recorded. Only cut text needs unit owner. */
+export async function wholeText(doc, message, bodies, ask) {
+  if (!doc.cut) {
+    if (message.body !== undefined) return message.body;
+    const index = doc.messages.indexOf(message);
+    bodies.retry(doc);
+    const attempt = bodies.read(doc);
+    const full = await attempt.ready;
+    if (!full) throw new Error(attempt.why);
+    const found = full.messages?.[index];
+    if (found && found.id === message.id && found.at === message.at && found.sender === message.sender) return found.body;
+  }
+  const read = message.id ? await ask(place(doc.id, message.id)) : null;
+  const whole = read?.messages?.find((x) => x.id === message.id)?.body;
+  if (whole === undefined) throw new Error("Unit owner did not give it.");
+  return whole;
+}

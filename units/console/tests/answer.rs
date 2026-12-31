@@ -433,6 +433,35 @@ async fn a_thread_gives_the_words_on_demand_without_login_fields() {
         () = desk.feed.follow(&console, &desk.live, &source) => panic!("watch ended"),
         result = changed.changed() => result.unwrap(),
     }
+    // A reconnect from an old tab and a page that opted into summaries.
+    for path in ["/api/live", "/api/live/v2"] {
+        let request = Request::get(path)
+            .header("host", ADDRESS)
+            .body(Body::empty())
+            .unwrap();
+        let response = desk.router.clone().oneshot(request).await.unwrap();
+        let bytes = response
+            .into_body()
+            .into_data_stream()
+            .next()
+            .await
+            .unwrap()
+            .unwrap();
+        let data = std::str::from_utf8(&bytes)
+            .unwrap()
+            .trim()
+            .strip_prefix("data:")
+            .unwrap();
+        let update: Value = serde_json::from_str(data).unwrap();
+        let message = &update["docs"][&name]["messages"][0];
+        assert_eq!(message["sender"], "owner");
+        assert!(message.get("user").is_none());
+        if path == "/api/live" {
+            assert_eq!(message["body"], "hello");
+        } else {
+            assert!(message.get("body").is_none());
+        }
+    }
     let request = Request::get(format!("/api/threads/{id}"))
         .header("host", ADDRESS)
         .body(Body::empty())

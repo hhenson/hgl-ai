@@ -42,7 +42,7 @@ async function serve(web, session, past, find, say, thread) {
   const [posted, answers, taps] = [[], [], []];
   const server = createServer((request, response) => {
     const path = new URL(request.url, "http://page").pathname;
-    if (path === "/api/live") {
+    if (path === "/api/live/v2") {
       response.writeHead(200, { "Content-Type": "text/event-stream" });
       response.flushHeaders();
       streams.add(response);

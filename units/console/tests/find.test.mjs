@@ -318,3 +318,54 @@ test("only a record with an address is a link", () => {
   assert.equal(find.record("javascript:alert(1)", status), null);
   assert.equal(find.record("doc.state.task.demo.12", status), null);
 });
+
+test("Ask again reads the uncut document once, even without a message id or search access", async () => {
+  const message = { sender: "owner", at: stamp(NOW), dropped: "seat cleared" };
+  const doc = { id: "q-00000001", seq: 7, messages: [{ ...message }, message] };
+  const docs = { ["doc.owner.thread." + doc.id]: doc };
+  let calls = 0;
+  const bodies = find.bodies(() => docs, async () => {
+    calls++;
+    return { ...doc, messages: doc.messages.map((m, i) => ({ ...m, body: "words " + i })) };
+  }, () => {});
+  const pending = bodies.read(doc);
+  const text = await find.wholeText(doc, message, bodies, () => assert.fail("search denied"));
+  assert.equal(text, "words 1");
+  assert.equal(calls, 1);
+  assert.equal(await pending.ready, docs["doc.owner.thread." + doc.id]);
+});
+
+test("question search continues past failed reads without a draw and retries only failures", async () => {
+  const rows = ["a", "b", "c"].map((id) => ({ id, seq: 1, messages: [{ id }] }));
+  const docs = Object.fromEntries(rows.map((q) => ["doc.owner.thread." + q.id, q]));
+  const calls = [];
+  let complete;
+  const done = new Promise((resolve) => { complete = resolve; });
+  const bodies = find.bodies(() => docs, async (id) => {
+    calls.push(id);
+    if (calls.length === 1) throw new Error("first read failed");
+    return { id, seq: 1, messages: [{ id, body: "match" }] };
+  }, () => { if (calls.length === 3) complete(); });
+  assert.equal(bodies.search(rows, 1).left, 3);
+  assert.deepEqual(calls, ["a"]);
+  await done;
+  assert.deepEqual(calls, ["a", "b", "c"]);
+  assert.equal(docs["doc.owner.thread.c"].messages[0].body, "match");
+  assert.deepEqual(bodies.search(rows, 1), { left: 1, failed: [rows[0]] });
+  bodies.retry(rows[0]);
+  bodies.search(rows, 1);
+  await bodies.read(rows[0]).ready;
+  assert.deepEqual(calls, ["a", "b", "c", "a"]);
+  assert.equal(bodies.search(rows, 1).left, 0);
+});
+
+test("an in-flight read cannot restore words from before a reconnect", async () => {
+  const old = { id: "a", seq: 1, messages: [{}] };
+  const docs = { "doc.owner.thread.a": old };
+  const bodies = find.bodies(() => docs, async () => ({ ...old, messages: [{ body: "old" }] }), () => {});
+  const attempt = bodies.read(old);
+  const fresh = { ...old };
+  docs["doc.owner.thread.a"] = fresh;
+  assert.equal(await attempt.ready, null);
+  assert.equal(docs["doc.owner.thread.a"], fresh);
+});

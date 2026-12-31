@@ -89,7 +89,9 @@ async fn guard(State(app): State<Arc<App>>, mut request: Request, next: Next) ->
 
 /// One stream for each open page: all there is, then each change as it comes, and a beat
 /// where nothing changes. A slow page is given the last of several changes.
-async fn live(State(app): State<Arc<App>>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+async fn live<const SUMMARIES: bool>(
+    State(app): State<Arc<App>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let changes = app.feed.changes();
     let updates =
         futures::stream::unfold((app, changes, 0), |(app, mut changes, from)| async move {
@@ -99,7 +101,7 @@ async fn live(State(app): State<Arc<App>>) -> Sse<impl Stream<Item = Result<Even
                 let _ = tokio::time::timeout(beat, changes.changed()).await;
             }
             changes.borrow_and_update();
-            let (at, update) = app.feed.since(from, app.hub.clock().now());
+            let (at, update) = app.feed.update(from, app.hub.clock().now(), SUMMARIES);
             let event = Event::default().data(update.to_string());
             Some((Ok(event), (app, changes, at)))
         });
@@ -182,7 +184,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/drafts.js", file(js, include_str!("../web/drafts.js")))
         .route("/smooth.js", file(js, include_str!("../web/smooth.js")))
         .route("/tap.js", file(js, include_str!("../web/tap.js")))
-        .route("/api/live", get(live))
+        .route("/api/live", get(live::<false>))
+        .route("/api/live/v2", get(live::<true>))
         .route("/api/timeline/{key}", get(timeline))
         .route("/api/turns/{key}", get(turns))
         .route("/api/find", post(find::find))

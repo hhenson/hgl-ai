@@ -134,7 +134,7 @@ const fold = (key, label, ...inside) =>
 document.addEventListener("toggle", (e) => {
   const key = e.target.dataset?.key;
   if (key) unfolded[e.target.open ? "add" : "delete"](key);
-  if (key?.startsWith("thread ") && e.target.open && missing(ownDoc(key.slice(7)))) drawing.soon();
+  if (key?.startsWith("thread ") && threads.missing(ownDoc(key.slice(7)))) drawing.soon();
 }, true);
 
 /** The parts of the way, those behind the task and the one it is on marked. */
@@ -282,9 +282,10 @@ async function reply(id) {
 
 /** One question as a card. A signed-in reader answers an open one on it. `alone`: its thread
  *  stands below it. */
-function questionCard(q, alone = false) {
+function questionCard(q, alone = false, searching = false) {
   const expanded = unfolded.has("thread " + q.id);
-  const words = !alone && (expanded || ownDoc(q.id)?.messages?.some((m) => m.outcome)) ? loadWords(q.id) : null;
+  const outcome = ownDoc(q.id)?.messages?.some((m) => m.outcome);
+  const words = !alone && (expanded || (outcome && !searching)) ? loadWords(q.id) : null;
   const asks = q.open && signedIn();
   const says = (o) => [h("b", null, `${o.label}. `, prose(o.line)), o.best ? h("small", null, " ✓ recommended") : null,
     o.consequence ? h("span", { class: "more" }, prose(o.consequence)) : null,
@@ -306,7 +307,7 @@ function questionCard(q, alone = false) {
     q.ended ? h("p", null, h("b", null, q.ended)) : null,
     q.messages.length && !alone ? fold(`thread ${q.id}`, `The thread, ${some(q.messages.length + q.older, "message")}`,
       q.older ? h("p", null, threadLink(q.id, null, `${q.older} older, in the whole thread`)) : null,
-      words ?? h("ol", { class: "thread" }, q.messages.map((m) => h("li", { class: m.who === "You" ? "you" : null }, h("small", null, `${m.who}, ${clock(m.at)}`), rich(m.says))))) : null,
+      words ? (expanded ? words : null) : h("ol", { class: "thread" }, q.messages.map((m) => h("li", { class: m.who === "You" ? "you" : null }, h("small", null, `${m.who}, ${clock(m.at)}`), rich(m.says))))) : null,
     q.open ? answering(q) : null);
 }
 
@@ -363,8 +364,11 @@ const answeredNote = () =>
 
 function questionsView() {
   const { open, over } = model.questions(state.docs, state.status);
-  const searching = state.words.trim() && over.find((q) => missing(ownDoc(q.id)));
-  const progress = searching ? loadWords(searching.id) : null;
+  const { left, failed } = bodies.search(state.words.trim() ? over : [], state.status.question_reads ?? 4);
+  const progress = left ? h("p", { class: failed.length ? "failed" : "quiet", role: "status" },
+    "Partial results. ", left > failed.length ? "Reading the remaining threads… " : "",
+    failed.length ? [some(failed.length, "thread"), " could not be read. ",
+      h("button", { type: "button", "data-retry-search": "" }, "Try again")] : null) : null;
   const shown = model.found(over, state.words);
   return [
     h("section", { class: "cards" }, h("h2", null, "Open questions ", h("small", null, open.length ? `${open.length}, those that hold up a task first` : "")),
@@ -372,7 +376,7 @@ function questionsView() {
     h("section", { class: "cards" }, h("h2", null, "Answered and closed ", h("small", null, String(over.length))),
       over.length ? h("input", { id: "words", type: "search", placeholder: "Find by words", "aria-label": "Find by words", value: state.words }) : null,
       progress,
-      shown.length ? shown.map((q) => questionCard(q)) : progress ? null : h("p", { class: "empty card" }, over.length ? "None has these words." : "None yet.")),
+      shown.length ? shown.map((q) => questionCard(q, false, Boolean(progress))) : progress ? null : h("p", { class: "empty card" }, over.length ? "None has these words." : "None yet.")),
   ];
 }
 
@@ -1289,17 +1293,6 @@ function put({ put: where, to, about = "" }) {
   chat.say(where, to || null, { about, from: location.hash });
 }
 
-/** A message of a thread whole. Its document can have shortened it, and says only that something is.
- *  It is read anew then: what the page has read of the thread can have parts of the document in it. */
-async function wholeText(id, m) {
-  const doc = ownDoc(id);
-  if (!doc.cut && m.body !== undefined) return m.body;
-  const read = m.id ? await ask(threads.place(id, m.id)) : null;
-  const whole = read?.messages?.find((x) => x.id === m.id)?.body;
-  if (whole === undefined) throw new Error("Unit owner did not give it.");
-  return whole;
-}
-
 /** Have the last message of a thread in the box once more. */
 async function askAgain(where, id) {
   const again = chats.waits(state.docs, ownDoc(id), now(), (m) => chat.asked(m, id), clock)?.again;
@@ -1307,7 +1300,7 @@ async function askAgain(where, id) {
   if (!again || !user) return;
   let whole;
   try {
-    whole = await wholeText(id, again);
+    whole = await threads.wholeText(ownDoc(id), again, bodies, ask);
   } catch (e) {
     if (signedIn()?.id === user) chat.fail(where, `Your message cannot be read whole, so it is not in the box: ${e.message}`);
     return;
@@ -1493,24 +1486,16 @@ function threadsView() {
 
 const ownDoc = (id) => state.docs[`doc.owner.thread.${id}`];
 
-const missing = (doc) => doc?.messages?.some((m) => m.body === undefined);
-const loading = new WeakMap();
+const bodies = threads.bodies(() => state.docs, async (id) => {
+  const answer = await fetch(`api/threads/${id}`);
+  if (!answer.ok) throw new Error("The thread could not be read.");
+  return answer.json();
+}, () => drawing.soon());
 
-/** The summary object belongs to one update. An older reply cannot replace a
- * newer summary, including after a reconnect or removal. */
 function loadWords(id) {
   const doc = ownDoc(id);
-  if (!missing(doc)) return null;
-  if (!loading.has(doc)) {
-    loading.set(doc, null);
-    fetch(`api/threads/${id}`).then(async (answer) => {
-      if (!answer.ok) throw new Error("The thread could not be read.");
-      const full = await answer.json();
-      if (full.id !== id || full.seq !== doc.seq || missing(full)) throw new Error("The thread changed.");
-      if (ownDoc(id) === doc) state.docs[`doc.owner.thread.${id}`] = full;
-    }).catch((e) => loading.set(doc, e.message)).finally(() => drawing.soon());
-  }
-  const why = loading.get(doc);
+  if (!threads.missing(doc)) return null;
+  const { why } = bodies.read(doc);
   return why ? h("p", { class: "failed" }, why, " ", h("button", { type: "button", "data-words": id }, "Try again"))
     : h("p", { class: "quiet" }, "Reading the thread…");
 }
@@ -1526,7 +1511,10 @@ function opened(id, goal) {
   }
   const doc = ownDoc(id);
   const words = loadWords(id);
-  if (words) return { t, doc, words, shown: threads.joined(t.read, null) };
+  if (words) {
+    t.shown = threads.joined(t.read, null);
+    return { t, doc, words, shown: t.shown };
+  }
   const has = doc && !doc.cut && (!goal || doc.messages?.some((m) => m.id === goal));
   // Its document has only the newest messages, and a long text in it can be cut.
   const from = goal ?? (doc ? threads.edge(threads.joined(null, doc), "newer") : null);
@@ -1534,23 +1522,22 @@ function opened(id, goal) {
     t.begun = true;
     readPlace(t, from);
   }
-  return { t, doc, shown: threads.joined(t.read, doc) };
+  t.shown = threads.joined(t.read, doc);
+  return { t, doc, shown: t.shown };
 }
 
 /** Read the messages around `message`, or those on one side of it. */
-async function readPlace(t, message, way = null) {
+async function readPlace(t, message, way = null, before = null) {
   Object.assign(t, { busy: way ?? "all", why: null, failed: null });
   try {
     const got = await ask(threads.place(t.id, message, way));
-    const current = ownDoc(t.id);
-    const before = threads.joined(t.read, missing(current) ? null : current);
     t.read = way ? threads.grown(before, got, message, way) : got;
     if (way && t.read[way] && t.read.messages.length === before.messages.length) {
       t.why = `The next message is too long to be shown here. The command hgl-ai thread show ${t.id} shows it.`;
     }
   } catch (e) {
     t.why = String(e.message ?? e);
-    t.failed = [message, way];
+    t.failed = [message, way, before];
   }
   t.busy = null;
   if (state.thread !== t) return;
@@ -1560,9 +1547,11 @@ async function readPlace(t, message, way = null) {
 
 function readOn(way) {
   const t = state.thread;
-  const from = threads.edge(threads.joined(t.read, ownDoc(t.id)), way);
+  // Keep the displayed anchor while the next summary and its words arrive.
+  const from = t.shown && threads.edge(t.shown, way);
   if (t.busy || !from) return;
-  readPlace(t, from, way);
+  t.read = t.shown;
+  readPlace(t, from, way, t.shown);
   draw(true);
 }
 
@@ -1631,6 +1620,7 @@ const VIEWS = {
 
 /** The view that the address names. */
 function view(hash) {
+  if (hash !== "#questions") bodies.search([], 0);
   const key = /^#task\/(.+)$/.exec(hash)?.[1];
   if (key) {
     readTimeline(decodeURIComponent(key));
@@ -1810,7 +1800,11 @@ document.addEventListener("click", (e) => {
   if (way) readOn(way);
   const { words } = button.dataset;
   if (words) {
-    loading.delete(ownDoc(words));
+    bodies.retry(ownDoc(words));
+    draw(true);
+  }
+  if (button.dataset.retrySearch !== undefined) {
+    for (const q of model.questions(state.docs, state.status).over) bodies.retry(ownDoc(q.id));
     draw(true);
   }
   if (retry !== undefined && state.thread.failed) {
@@ -1863,7 +1857,7 @@ for (const [name, on] of [["compositionstart", true], ["compositionend", false]]
   document.addEventListener(name, () => { composing = on; draw(); });
 }
 window.addEventListener("hashchange", () => draw(true));
-const checkStream = listen(() => new EventSource("api/live"), Date.now, setTimeout,
+const checkStream = listen(() => new EventSource("api/live/v2"), Date.now, setTimeout,
   () => (state.status?.beat_seconds ?? 10) * 1000, receive, (since) => {
     state.lost ??= since;
     drawing.soon();
