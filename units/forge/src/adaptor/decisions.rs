@@ -790,6 +790,7 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<(), Hub
             item
         }
     };
+    super::recovery::mark(hub, &name).await?;
     if let Some(entry) = item.entry() {
         ingress.decisions.add(&item, &entry, hub.clock().now());
     }
@@ -800,6 +801,7 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<(), Hub
 /// saved. The consumer does not give one that it passed before these kinds were among its
 /// filters (#3469).
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
+    catch_up(ingress, Which::All).await?;
     let hub = ingress.hub.as_ref();
     let decisions = &ingress.decisions;
     for doc in ingress.unfinished(PREFIX).await? {
@@ -814,7 +816,7 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
             }
         }
     }
-    catch_up(ingress, Which::All).await
+    Ok(())
 }
 
 /// Save each event in EVT since the last one of its kind that was saved.

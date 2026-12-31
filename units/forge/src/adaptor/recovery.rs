@@ -55,6 +55,8 @@ impl Ingress {
         Ok(())
     }
 
+    /// Read after catch-up. If a standby advanced the scan position first,
+    /// its committed work must be visible in this pass.
     pub(super) async fn unfinished(&self, prefix: &str) -> crate::Result<Vec<Doc>> {
         let mut work = Vec::new();
         let hub = &super::later::ServiceHub::startup(self);
@@ -336,6 +338,10 @@ async fn change(hub: &dyn Hub, key: &str, change: Change<'_>) -> Result<Option<S
 }
 
 /// A fresh token fences old workers independently of other entries on the page.
+/// Event scans mark before writing and again after observing unsettled work,
+/// including on replay. A concurrent startup may have read the first token
+/// with a missing or still-settled document. It cannot clear the second one.
+/// Only then may the scan advance past this event.
 pub(super) async fn mark(hub: &dyn Hub, key: &str) -> Result<(), HubError> {
     change(hub, key, Change::Mark(&new_id())).await.map(|_| ())
 }

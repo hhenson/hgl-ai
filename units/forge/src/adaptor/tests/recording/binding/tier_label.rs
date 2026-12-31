@@ -358,6 +358,12 @@ async fn retry_of_a_lost_settlement_cannot_retire_the_next_tier() {
     assert!(futures::poll!(save.as_mut()).is_pending());
     saving.reached().await;
     rig.later().await;
+    assert!(
+        crate::adaptor::recovery::ticket(rig.ingress.hub.as_ref(), &key)
+            .await
+            .unwrap()
+            .is_some()
+    );
     rig.work.abort();
     saving.open();
     assert_eq!(save.await, Handled::Done);
@@ -395,4 +401,32 @@ async fn catch_up_retries_the_missed_decisions_document_before_advancing() {
     scan.await.unwrap();
     assert!(rig.through().await >= last.seq);
     assert!(ingress.hub.doc_get(&key).await.unwrap().is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_of_the_settled_tier_cannot_clear_the_replacement_after_commit() {
+    let rig = Rig::bound().await;
+    rig.told(5, HEAD, 2).await;
+    rig.work.abort();
+    let key = format!("doc.forge.tier.{}", crate::fact::digest(&("demo", 40)));
+    let saving = rig.bus.gate(&format!("put:{key}"));
+    let msg = decision(6, HEAD, 3);
+    let mut save = std::pin::pin!(tiers::handle(&rig.ingress, rig.ingress.hub.as_ref(), &msg));
+    assert!(futures::poll!(save.as_mut()).is_pending());
+    saving.reached().await;
+
+    // Recovery read the new token with the old settled document. Delay
+    // its conditional removal until the replacement has committed.
+    let clearing = rig.bus.gate("put:doc.forge.owed.v2.tier");
+    let active = start(&rig.bus, &rig.state);
+    let mut prune = std::pin::pin!(active.unfinished("doc.forge.tier."));
+    assert!(futures::poll!(prune.as_mut()).is_pending());
+    clearing.reached().await;
+    saving.open();
+    assert_eq!(save.await, Handled::Done);
+    clearing.open();
+    assert!(prune.await.unwrap().is_empty());
+    let pending = active.unfinished("doc.forge.tier.").await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].value["tier"], 3);
 }

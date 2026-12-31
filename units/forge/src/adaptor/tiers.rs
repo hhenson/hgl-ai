@@ -175,7 +175,9 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
 async fn take(ingress: &Ingress, hub: &dyn Hub, wanted: &Wanted) -> Result<(), HubError> {
     // Without a row here the repository is another's to write, as for a Ready.
     if ready::ours(ingress, &wanted.repo).is_some() && save(hub, wanted).await? {
-        ingress.tiers.due.add(wanted.key(), hub.clock().now());
+        let key = wanted.key();
+        super::recovery::mark(hub, &key).await?;
+        ingress.tiers.due.add(key, hub.clock().now());
     }
     Ok(())
 }
@@ -212,11 +214,12 @@ async fn save(hub: &dyn Hub, wanted: &Wanted) -> Result<bool, HubError> {
 /// one that was saved. The consumer does not give one that it passed before this kind
 /// was among its filters (#3469).
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
+    catch_up(ingress, Which::All).await?;
     let hub = ingress.hub.as_ref();
     for doc in ingress.unfinished(PREFIX).await? {
         ingress.tiers.due.add(doc.name, hub.clock().now());
     }
-    catch_up(ingress, Which::All).await
+    Ok(())
 }
 
 /// Save each tier decision in EVT since the last one that was saved.

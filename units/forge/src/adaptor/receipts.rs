@@ -373,6 +373,7 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, comment: &Comment) -> Result<(),
             create(hub, &key, json!(comment)).await?;
         }
     }
+    super::recovery::mark(hub, &key).await?;
     ingress.receipts.due.add(key, hub.clock().now());
     Ok(())
 }
@@ -381,11 +382,12 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, comment: &Comment) -> Result<(),
 /// its last saved event. The consumer does not give one that it passed before this kind was
 /// among its filters (#3469).
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
+    catch_up(ingress, Which::All).await?;
     let hub = ingress.hub.as_ref();
     for doc in ingress.unfinished(PREFIX).await? {
         ingress.receipts.due.add(doc.name, hub.clock().now());
     }
-    catch_up(ingress, Which::All).await
+    Ok(())
 }
 
 /// Save each event in EVT since the last one of its kind that was saved.
