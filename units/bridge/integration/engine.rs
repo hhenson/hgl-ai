@@ -5,3 +5,5 @@ macro_rules! integration_items {
 }
 pub(crate) use integration_items;
 include!("../src/lib.rs");
+
+include!("alone.rs");

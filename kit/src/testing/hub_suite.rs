@@ -2971,6 +2971,10 @@ pub async fn keeps_documents_at_revisions(f: &dyn Fixture) {
     assert_eq!(then.value, json!({ "n": 1 }));
     hub.doc_create("doc.docs.item.b", json!(1)).await.unwrap();
     hub.doc_create("doc.docs.other", json!(1)).await.unwrap();
+    let listed = hub.doc_list("doc.docs.item.", 4).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0], hub.doc_get(name).await.unwrap().unwrap());
+    assert_eq!(listed[1].name, "doc.docs.item.b");
     assert_eq!(
         hub.doc_keys("doc.docs.item.").await.unwrap(),
         ["doc.docs.item.a", "doc.docs.item.b"]

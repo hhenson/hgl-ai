@@ -69,6 +69,7 @@ use crate::hub::{
 use crate::settings::{self, Every};
 use crate::way::is_late;
 
+mod direct;
 mod held;
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
@@ -190,6 +191,8 @@ pub struct NatsHub {
     conn: Arc<Conn>,
     nkey: String,
     clock: Arc<dyn Clock>,
+    /// API subjects refused on this connection, each reported once.
+    fallback: Mutex<BTreeSet<String>>,
     stores: tokio::sync::Mutex<HashMap<String, kv::Store>>,
     #[cfg(feature = "integration")]
     subject_reads: AtomicU64,
@@ -772,6 +775,7 @@ impl NatsHub {
             conn: Arc::new(conn),
             nkey: cred.public_key(),
             clock,
+            fallback: Mutex::default(),
             stores: tokio::sync::Mutex::default(),
             #[cfg(feature = "integration")]
             subject_reads: Default::default(),
@@ -3013,28 +3017,45 @@ impl Hub for NatsHub {
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        let (unit, keys) = check_prefix(prefix)?;
-        let bucket = bucket(unit);
-        // Of the keys under the whole tokens of the prefix: an identity may read no others.
-        let under = match keys.rsplit_once('.') {
-            Some((under, _)) if check_kv_key(under).is_ok() => format!("{under}."),
-            _ => String::new(),
+        let query = direct::Prefix::new(prefix)?;
+        match self.direct(&query, |name, _| Ok(name)).await? {
+            Some(keys) => Ok(keys),
+            None => self.consumer_keys(prefix, &query).await,
+        }
+    }
+
+    async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
+        let query = direct::Prefix::new(prefix)?;
+        let decode = |name: String, reply| {
+            let m = StreamMessage::try_from(reply)
+                .map_err(|e| self.conn.failed("reading a document", e))?;
+            doc_of(&name, &m.payload, m.sequence, m.time)
         };
+        match self.direct(&query, decode).await? {
+            Some(docs) => Ok(docs),
+            None => super::read_list(self, self.consumer_keys(prefix, &query).await?, reads).await,
+        }
+    }
+}
+
+impl NatsHub {
+    async fn consumer_keys(&self, prefix: &str, query: &direct::Prefix<'_>) -> Result<Vec<String>> {
+        let (unit, keys) = (query.unit, query.keys);
         let config = pull::Config {
             deliver_policy: DeliverPolicy::LastPerSubject,
-            filter_subject: format!("$KV.{bucket}.{under}>"),
+            filter_subject: query.filter.clone(),
             headers_only: true,
             ..Default::default()
         };
-        let stream = format!("KV_{bucket}");
-        let stem = format!("$KV.{bucket}.");
+        let stream = query.stream.as_str();
+        let stem = query.stem.as_str();
         let what = format!("listing {prefix}");
         for _ in 0..=REOPENS {
-            let reader = self.conn.open(&stream, config.clone()).await?;
+            let reader = self.conn.open(stream, config.clone()).await?;
             // A key can come again, as what was done to it since.
             let mut out = BTreeSet::new();
-            let whole = self.read_to_end(&reader, &stream, &what, |m| {
-                let key = m.subject.as_str().strip_prefix(&stem).unwrap_or_default();
+            let whole = self.read_to_end(&reader, stream, &what, |m| {
+                let key = m.subject.as_str().strip_prefix(stem).unwrap_or_default();
                 if key.starts_with(keys) {
                     let name = format!("doc.{unit}.{key}");
                     match is_put(m.headers.as_ref()) {

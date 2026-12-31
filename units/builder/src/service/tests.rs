@@ -765,7 +765,8 @@ async fn a_tree_removal_leaves_a_waiting_build_its_record() {
 /// hgl-ai#3028, item 2: `builder.lock` does not cover another machine or root.
 #[tokio::test(start_paused = true)]
 async fn a_builder_that_lost_its_lane_leaves_queued_builds_to_the_successor() {
-    let (memory, h) = hub();
+    let (memory, clock) = MemoryHub::scripted();
+    let (memory, h) = on(memory);
     let roots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let (first, second) = (worker(roots[0].path()).await, worker(roots[1].path()).await);
     let _busy = first.slots.acquire().await.unwrap();
@@ -785,7 +786,10 @@ async fn a_builder_that_lost_its_lane_leaves_queued_builds_to_the_successor() {
     r["id"] = SECOND.into();
     // It is not accepted while the second may have missed it.
     memory.cut(&owner::late_doc("host-a"), 0);
-    first.submit(h.clone(), r.clone()).await.unwrap_err();
+    let mut submission = Box::pin(first.submit(h.clone(), r.clone()));
+    assert!(submission.as_mut().now_or_never().is_none());
+    clock.advance(chrono::Duration::from_std(first.lane.cfg.waits.get().result_retry).unwrap());
+    assert!(!submission.await.unwrap().repeated);
     assert!(first.submit(h.clone(), r).await.unwrap().repeated);
     first.drained().await;
     let owner = second.generation.load(std::sync::atomic::Ordering::SeqCst);
@@ -1006,7 +1010,7 @@ async fn a_start_outlives_a_failed_listing_of_the_landings() {
     use faulty::{Fault, Faulty};
     let mut site = Looks::new().await;
     site.save_landing().await;
-    let away = Faulty::at(&site.h, "keys", "doc.builder.landing.", Fault::Away, 1);
+    let away = Faulty::at(&site.h, "hold", "doc.builder.landing.", Fault::Away, 1);
     let ownership = site.worker.start(away).await.unwrap();
     let row = site.h.doc_get(Looks::LANDING).await.unwrap().unwrap().value;
     assert!(row["done"].is_null(), "{row}");
@@ -2370,7 +2374,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","ready_placement":false,"ready_ask":"30s","absent_for":"2700s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","left_look":"600s","left_measure":"21600s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s",
-        "keep_limit":"86400s","keep_sweep":"60s","transfer_idle":"300s","kept_bytes":68_719_476_736u64,"artifact_cache":16,"reply_refusals":5,"reply_sweep_floor":1000});
+        "keep_limit":"86400s","keep_sweep":"60s","transfer_idle":"300s","kept_bytes":68_719_476_736u64,"artifact_cache":16,"reply_refusals":5,"reply_sweep_floor":1000,"progress_per_minute":4});
     assert_eq!(shown, json!({ "in_force": first }));
 
     // A wait that runs takes up the change, without a restart.
@@ -2381,14 +2385,14 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
         waits.pause(clock_now.as_ref(), |w| w.kept_retry).await;
     });
     tokio::task::yield_now().await;
-    set("kept_retry = '30s'\nbuild_limit = '40m'");
+    set("kept_retry = '30s'\nbuild_limit = '40m'\nprogress_per_minute = 2");
     clock.advance(chrono::Duration::seconds(30));
     let shown = watch.next().await.unwrap();
     let good = json!({"reread":"30s","kept_retry":"30s","owner_retry":"30s","build_limit":"2400s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","ready_placement":false,"ready_ask":"30s","absent_for":"2700s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","left_look":"600s","left_measure":"21600s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s",
-        "keep_limit":"86400s","keep_sweep":"60s","transfer_idle":"300s","kept_bytes":68_719_476_736u64,"artifact_cache":16,"reply_refusals":5,"reply_sweep_floor":1000});
+        "keep_limit":"86400s","keep_sweep":"60s","transfer_idle":"300s","kept_bytes":68_719_476_736u64,"artifact_cache":16,"reply_refusals":5,"reply_sweep_floor":1000,"progress_per_minute":2});
     assert_eq!(shown, json!({ "in_force": good }));
     kept.await.unwrap();
 
