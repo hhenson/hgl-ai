@@ -439,6 +439,63 @@ async fn tell(
 
 pub(super) const RUNS: &str = "doc.tester.run.";
 
+/// The newest record of this kind that `ours` takes, made in the second of the
+/// work `since` or later. The bridge keeps the first reference of an ask while
+/// other attempts take over, so the records alone say which one is active.
+async fn newest_try(
+    hub: &dyn Hub,
+    prefix: &str,
+    since: &str,
+    ours: impl Fn(&Value) -> bool,
+) -> Result<Option<Value>> {
+    let mut tries = Vec::new();
+    for key in hub.doc_keys(prefix).await? {
+        let id = key.strip_prefix(prefix).unwrap_or_default();
+        if id.get(..15) >= since.get(..15)
+            && let Some(doc) = hub.doc_get(&key).await?
+            && doc.value["id"] == id
+            && ours(&doc.value)
+        {
+            tries.push(doc.value);
+        }
+    }
+    // The links order attempts made in the same second.
+    let over = |old: &Value| {
+        let by = &old["replaced"]["by"];
+        tries.iter().any(|r| {
+            r["id"] != old["id"]
+                && (r["retry_of"] == old["id"] || r["replaces"] == old["id"] || r["id"] == *by)
+        })
+    };
+    let last = tries.iter().filter(|r| !over(r));
+    Ok(last.max_by_key(|r| r["id"].as_str()).cloned())
+}
+
+/// The head of a Ready build that this open ask still waits for, by its active
+/// attempt. None if that one was stopped, or its release run was. One that failed
+/// counts: its own note is on the way to the worker.
+pub(super) async fn builds_at(hub: &dyn Hub, ask: &Value) -> Result<Option<String>> {
+    let (Some(id), Some(first)) = (ask["id"].as_str(), ask["ref"].as_str()) else {
+        return Ok(None);
+    };
+    let ours = |b: &Value| b["asked"]["request"]["env"]["id"] == id;
+    let build = newest_try(hub, "doc.builder.build.", first, ours).await?;
+    let build = build.unwrap_or_default();
+    let mut stopped = build["status"] == "stopped";
+    if build["status"] == "pass"
+        && let Some(made) = build["id"].as_str()
+    {
+        let ours = |r: &Value| {
+            let event = &r["asked"]["event"];
+            event["ask"] == id && event["build"] == made
+        };
+        let run = newest_try(hub, RUNS, made, ours).await?;
+        stopped = run.is_some_and(|run| run["status"] == "stopped");
+    }
+    let head = ask["head"].as_str().or(build["head"].as_str());
+    Ok(head.filter(|_| !stopped).map(str::to_owned))
+}
+
 /// The EVT of the event that says of this build or test run that it was not run,
 /// where an earlier version saved its place alone.
 pub(super) async fn not_run_in(hub: &dyn Hub, test: bool, id: &str, seq: u64) -> Result<Origin> {

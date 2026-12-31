@@ -116,27 +116,25 @@ async fn read(hub: &dyn Hub, prefix: &str, id: &Value) -> Result<Option<Value>> 
 
 const BUILDS: &str = "doc.builder.build.";
 
-/// The builder's record of this build.
-pub(super) async fn build(hub: &dyn Hub, id: &Value) -> Result<Option<Value>> {
-    read(hub, BUILDS, id).await
-}
-
-/// Whether a run at this head passed after this place, and still counts.
-pub(super) async fn passed_since(
-    hub: &dyn Hub,
-    runs: &[Tested],
-    head: &str,
-    since: At,
-) -> Result<bool> {
-    for run in runs.iter().rev() {
-        if run.head == head
-            && run.at().newer(&since)
-            && Box::pin(in_force(hub, run)).await?.is_some()
-        {
+/// Whether a run at this head passed and still counts, however old it is.
+pub(super) async fn passed_at(hub: &dyn Hub, runs: &[Tested], head: &str) -> Result<bool> {
+    for run in runs.iter().rev().filter(|run| run.head == head) {
+        if Box::pin(in_force(hub, run)).await?.is_some() {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// The same of the run that this admitted ask names, whose verdict may not be in
+/// the row yet. The bridge's snapshot is of the admission, so the tester's record
+/// has to say it now.
+pub(super) async fn admitted_at(hub: &dyn Hub, ask: &Value, head: &str) -> Result<bool> {
+    let run = read(hub, RUNS, &ask["result"]["test"]["id"]).await?;
+    let Some(run) = run.filter(|run| run["purpose"] == "ready" && run["status"] == "pass") else {
+        return Ok(false);
+    };
+    Ok(!taken_back(&run) && Box::pin(stands(hub, &run, head)).await?.is_some())
 }
 
 /// Whether this build and the one whose work it states stand. A fence replaces
@@ -162,14 +160,16 @@ async fn build_stands(hub: &dyn Hub, build: Option<&Value>) -> Result<bool> {
     Ok(link.is_null() || fence && ask(build) != ask(&maker))
 }
 
+/// An operator's `fresh` takes back what the run said, and a fence too.
+fn taken_back(run: &Value) -> bool {
+    !run["replaced"].is_null() || run["ready_rebuild"] == true
+}
+
 /// The verdict on this run with the build that it tested, unless its work or what
 /// it reuses is replaced, or the two are not of one change.
 async fn in_force(hub: &dyn Hub, run: &Tested) -> Result<Option<(Value, Option<Value>)>> {
     let doc = read(hub, RUNS, &json!(run.run)).await?;
-    // An operator's `fresh` takes back what the run said, and a fence too.
-    if let Some(doc) = &doc
-        && (!doc["replaced"].is_null() || doc["ready_rebuild"] == true)
-    {
+    if doc.as_ref().is_some_and(taken_back) {
         return Ok(None);
     }
     let event = event_at(hub, run.at()).await?;
@@ -178,9 +178,16 @@ async fn in_force(hub: &dyn Hub, run: &Tested) -> Result<Option<(Value, Option<V
     let Some(said) = said.or(doc) else {
         return Ok(None);
     };
+    let build = stands(hub, &said, &run.head).await?;
+    Ok(build.map(|build| (said, build)))
+}
+
+/// The build that this run tested, if it is on record, where what the run says of
+/// this head still stands. None where it does not.
+async fn stands(hub: &dyn Hub, said: &Value, head: &str) -> Result<Option<Option<Value>>> {
     let build = read(hub, BUILDS, &said["build"]).await?;
-    if said["head"] != run.head.as_str()
-        || build.as_ref().is_some_and(|b| !pair(&said, b))
+    if said["head"] != head
+        || build.as_ref().is_some_and(|b| !pair(said, b))
         || !build_stands(hub, build.as_ref()).await?
     {
         return Ok(None);
@@ -191,7 +198,7 @@ async fn in_force(hub: &dyn Hub, run: &Tested) -> Result<Option<(Value, Option<V
             return Ok(None);
         }
     }
-    Ok(Some((said, build)))
+    Ok(Some(build))
 }
 
 /// Whether the run tested this very build (`evt.tester.verdict.v2`). The first

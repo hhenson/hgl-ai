@@ -2,7 +2,7 @@
 //! controller (#3613).
 use super::followed::{follows, offer};
 use super::sendbacks::stopped;
-use super::sendbacks::tested::{BUILD, RUN, build, verdict};
+use super::sendbacks::tested::{BUILD, RUN, build, run_doc, verdict};
 use super::*;
 
 const IMPL: &str = "doc.bridge.seat.worker.impl.demo.12";
@@ -632,7 +632,8 @@ const TURN: &str = "20261220T015000Z-host-a-impl-demo-12-1-2";
 /// The turn that pushed this head is over, and its Ready build is asked for.
 async fn asked(p: &Player, head: &str, edit: impl FnOnce(&mut Value)) {
     revise(p, "bridge.host-a", IMPL, |d| {
-        d["turns"] = json!([{"id":"end-2","body":{"id":TURN,"end_head":head,"forge_has":true}}]);
+        d["turns"] = json!([{"id":"end-2","body":{"id":TURN,"can_write":true,
+            "end_head":head,"forge_has":true}}]);
         d["asks"] = json!([{"id":"ask-1","kind":"build","purpose":"ready","ref":BUILD,
             "turn":TURN,"head":head}]);
         edit(d);
@@ -640,18 +641,46 @@ async fn asked(p: &Player, head: &str, edit: impl FnOnce(&mut Value)) {
     .await;
 }
 
+/// An attempt at that build, with this status.
+async fn attempt(p: &Player, id: &str, status: &str, edit: impl FnOnce(&mut Value)) {
+    build(p, id, |b| {
+        b["head"] = json!(NEXT);
+        b["status"] = json!(status);
+        b["asked"]["request"]["env"]["id"] = json!("ask-1");
+        edit(b);
+    })
+    .await;
+}
+
+const RETRY: &str = "20261220-030100-ab0002";
+
+/// A later end of the worker, with this in its body.
+fn later(d: &mut Value, body: Value) {
+    let mut end = json!({"id":"end-3","body":{"id":"later","can_write":true}});
+    end["body"]
+        .as_object_mut()
+        .unwrap()
+        .extend(body.as_object().unwrap().clone());
+    d["turns"].as_array_mut().unwrap().push(end);
+}
+
 /// The old head's Ready is refused while the build of the new head runs (#7316).
 #[tokio::test]
 async fn a_ready_that_the_branch_has_left_is_not_handed_back_while_its_new_head_builds() {
     // The head is in the ask, in the build's record, or that of a running turn.
-    for case in ["ask", "record", "running", "no-turn"] {
+    for case in ["ask", "record", "running", "owed", "probe", "retried"] {
         let (p, _, ctx) = coding().await;
         let ready = sent(&p, &ctx, "ready-1").await;
-        build(&p, BUILD, |b| {
-            b["head"] = json!(NEXT);
-            b["status"] = json!("running");
-        })
-        .await;
+        // The bridge keeps the reference to an attempt that was stopped.
+        let first = if case == "retried" {
+            "stopped"
+        } else {
+            "running"
+        };
+        attempt(&p, BUILD, first, |_| ()).await;
+        if case == "retried" {
+            attempt(&p, RETRY, "running", |_| ()).await;
+        }
         asked(&p, NEXT, |d| match case {
             "record" => drop(d["asks"][0].as_object_mut().unwrap().remove("head")),
             "running" => {
@@ -660,8 +689,9 @@ async fn a_ready_that_the_branch_has_left_is_not_handed_back_while_its_new_head_
                 d["turn"] = json!({"id":TURN,"started_at":"20261220T015000Z","notes":["n"]});
             }
             // A push that the forge refused moved nothing.
-            "no-turn" => d["turns"].as_array_mut().unwrap().push(json!(
-                {"id":"end-3","body":{"id":"later","end_head":MAIN,"forge_has":false}})),
+            "owed" => later(d, json!({"end_head":MAIN,"forge_has":false})),
+            // Nor does the debt of a probe, whose end does not say `forge_has`.
+            "probe" => later(d, json!({"end_head":MAIN,"can_write":false})),
             _ => (),
         })
         .await;
@@ -687,29 +717,50 @@ async fn a_ready_that_the_branch_has_left_is_handed_back_without_ready_work_at_i
         "none",
         "same-head",
         "older-head",
+        "unproven",
         "iterate",
         "stopped",
+        "retry-stopped",
+        "run-stopped",
         "outside",
         "debug",
     ] {
         let (p, _, ctx) = coding().await;
         let ready = sent(&p, &ctx, "ready-1").await;
-        let status = if case == "stopped" {
-            "stopped"
-        } else {
-            "running"
+        let status = match case {
+            "stopped" => "stopped",
+            "retry-stopped" => "not-run",
+            "run-stopped" => "pass",
+            _ => "running",
         };
-        build(&p, BUILD, |b| {
-            b["head"] = json!(NEXT);
-            b["status"] = json!(status);
-        })
-        .await;
+        attempt(&p, BUILD, status, |_| ()).await;
+        match case {
+            "retry-stopped" => {
+                attempt(&p, RETRY, "stopped", |_| ()).await;
+            }
+            "run-stopped" => {
+                run_doc(&p, RUN, |r| {
+                    r["head"] = json!(NEXT);
+                    r["status"] = json!("stopped");
+                    r["build"] = json!(BUILD);
+                    r["asked"]["event"]["build"] = json!(BUILD);
+                    r["asked"]["event"]["ask"] = json!("ask-1");
+                })
+                .await;
+            }
+            _ => (),
+        }
         asked(&p, NEXT, |d| match case {
             "none" => d["asks"] = json!([]),
             "same-head" => d["asks"][0]["head"] = json!(HEAD),
             // A later turn has pushed past the head that builds.
-            "older-head" => d["turns"].as_array_mut().unwrap().push(json!(
-                {"id":"end-3","body":{"id":"later","end_head":MAIN,"forge_has":true}})),
+            "older-head" => later(d, json!({"end_head":MAIN,"forge_has":true})),
+            "unproven" => drop(
+                d["turns"][0]["body"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("forge_has"),
+            ),
             "iterate" => d["asks"][0]["purpose"] = json!("iterate"),
             "debug" => d["asks"][0]["kind"] = json!("debug"),
             _ => (),
@@ -734,7 +785,10 @@ async fn a_pass_at_the_present_head_takes_back_the_refusal_of_the_old_one() {
         ("admitted", 0),
         ("failed", 1),
         ("replaced", 1),
-        ("older", 1),
+        ("admitted-replaced", 1),
+        ("admitted-fenced", 1),
+        // The branch is back at a head that passed before.
+        ("older", 0),
         ("other-head", 1),
     ] {
         let (p, _, ctx) = coding().await;
@@ -745,8 +799,8 @@ async fn a_pass_at_the_present_head_takes_back_the_refusal_of_the_old_one() {
         let ready = sent(&p, &ctx, "ready-1").await;
         build(&p, BUILD, |b| {
             b["head"] = json!(NEXT);
-            if case == "replaced" {
-                b["replaced"] = json!({"by":"20261220-030100-ab0002"});
+            if case.ends_with("replaced") {
+                b["replaced"] = json!({"by":RETRY});
             }
         })
         .await;
@@ -755,10 +809,28 @@ async fn a_pass_at_the_present_head_takes_back_the_refusal_of_the_old_one() {
             "other-head" => play(&ctx, &run(MAIN)).await,
             _ => (),
         }
+        let admitted = case.starts_with("admitted") || case == "failed";
+        if admitted {
+            let said = example("tester/evt.tester.verdict.v2.examples/ok/ready-merged.json");
+            run_doc(&p, RUN, |r| {
+                r["head"] = json!(NEXT);
+                r["build"] = json!(BUILD);
+                for key in ["base_sha", "tree"] {
+                    r[key] = said["body"][key].clone();
+                }
+                match case {
+                    "failed" => r["status"] = json!("fail"),
+                    "admitted-fenced" => r["ready_rebuild"] = json!(true),
+                    _ => (),
+                }
+            })
+            .await;
+        }
         asked(&p, NEXT, |d| {
             let mut ask = d["asks"][0].take();
             d["asks"] = json!([]);
-            if ["admitted", "failed"].contains(&case) {
+            if admitted {
+                // What the bridge saw then stays a pass.
                 let status = if case == "failed" { "fail" } else { "pass" };
                 ask["result"] = json!({"build":{"id":BUILD,"status":"pass"},
                     "test":{"id":RUN,"status":status}});

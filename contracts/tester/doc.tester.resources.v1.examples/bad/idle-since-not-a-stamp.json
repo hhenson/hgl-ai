@@ -1,0 +1,21 @@
+{
+  "host": "host-b",
+  "used": 1,
+  "waiting": 12,
+  "idle_since": "2026-12-30T10:15:00Z",
+  "queue_stall_seconds": 180,
+  "in_force": {
+    "figures": {
+      "slots": 4,
+      "step_jobs": 8
+    },
+    "pool_bytes": null,
+    "since": "20261226T090000Z",
+    "rules_revision": 12,
+    "set": {
+      "slots": 4
+    }
+  },
+  "refused": null,
+  "unknown": []
+}

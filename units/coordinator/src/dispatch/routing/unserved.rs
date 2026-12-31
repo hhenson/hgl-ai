@@ -242,15 +242,13 @@ enum Handed {
     Waits,
 }
 
-/// The head that the forge has of the worker's branch, by the last turn in its
-/// document that says so. A push that is owed has not moved the branch.
+/// The head that the forge has of the worker's branch, by the last turn that
+/// proves its push. A turn that cannot write can be a probe on its own branch.
 fn pushed(doc: &Value) -> Option<&str> {
-    let turns = doc["turns"].as_array()?;
-    turns.iter().rev().find_map(|turn| {
-        let done = turn["owed"]["done"]["body"]["end_head"].as_str();
-        let own = turn["body"]["end_head"].as_str();
-        done.or(own.filter(|_| turn["body"]["forge_has"] != false))
-    })
+    let turns = doc["turns"].as_array()?.iter().rev();
+    turns
+        .filter(|turn| turn["body"]["can_write"] == true)
+        .find_map(pin::pushed_head)
 }
 
 impl Row {
@@ -267,7 +265,7 @@ impl Row {
         let Some(doc) = closing::worker_doc(hub, &worker).await? else {
             return Ok(false);
         };
-        let now = pushed(&doc).or(self.one_more.head());
+        let now = pushed(&doc);
         for ask in doc["asks"].as_array().into_iter().flatten() {
             if ask["kind"] == "build"
                 && ask["purpose"] == "ready"
@@ -279,19 +277,20 @@ impl Row {
         let Some(now) = now.filter(|now| *now != back.head) else {
             return Ok(false);
         };
+        if tested::passed_at(hub, &self.routing.tested, now).await? {
+            return Ok(true);
+        }
         // The running turn took in the pass, and its Ready is still to come.
         let matched = doc["turn"]["matched"].as_object();
-        let passed = matched.into_iter().flat_map(|m| m.values()).any(|ask| {
-            ask["purpose"] == "ready"
-                && (ask["head"] == now || ask["result"]["build"]["head"] == now)
-                && ask["result"]["test"]["status"] == "pass"
-        });
-        Ok(passed || tested::passed_since(hub, &self.routing.tested, now, back.ready()).await?)
+        for ask in matched.into_iter().flat_map(|m| m.values()) {
+            if ask["purpose"] == "ready" && tested::admitted_at(hub, ask, now).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
-    /// Whether this open ask is for the present head and still gets an answer. It
-    /// is open until the bridge takes in the result, so a failed one counts: its
-    /// own note is on the way to the worker.
+    /// Whether this open ask is for the present head and still gets an answer.
     async fn builds_now(
         &self,
         hub: &dyn Hub,
@@ -300,16 +299,12 @@ impl Row {
         now: Option<&str>,
         refused: &str,
     ) -> Result<bool> {
-        let build = tested::build(hub, &ask["ref"]).await?.unwrap_or_default();
-        let Some(head) = ask["head"].as_str().or(build["head"].as_str()) else {
+        let Some(head) = rerun::builds_at(hub, ask).await? else {
             return Ok(false);
         };
         // A turn asks at the head that it pushed, before its own end is on record.
         let running = ask["turn"].is_string() && ask["turn"] == doc["turn"]["id"];
-        if head == refused || !running && now.is_some_and(|now| now != head) {
-            return Ok(false);
-        }
-        if build["status"] == "stopped" {
+        if head == refused || !running && now != Some(head.as_str()) {
             return Ok(false);
         }
         for rerun in &self.reruns {

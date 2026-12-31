@@ -49,7 +49,11 @@ pub(in crate::review::routing) async fn build(p: &Player, id: &str, edit: impl F
     hub.doc_create(&key, doc).await.unwrap();
 }
 
-async fn run_doc(p: &Player, id: &str, edit: impl FnOnce(&mut Value)) {
+pub(in crate::review::routing) async fn run_doc(
+    p: &Player,
+    id: &str,
+    edit: impl FnOnce(&mut Value),
+) {
     let mut doc = example("tester/doc.tester.run.v2.examples/ok/ready-worker.json");
     doc["id"] = json!(id);
     doc["head"] = json!(HEAD);
