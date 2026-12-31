@@ -7,9 +7,10 @@ use std::{collections::HashMap, sync::LazyLock};
 static FILES: LazyLock<Value> = LazyLock::new(|| {
     macro_rules! schemas {
         ($($dir:literal / $id:literal),*) => {
-            serde_json::json!({$($id: serde_json::from_str::<Value>(include_str!(
+            // Not by `json!`, which recurses for each entry and has a limit.
+            Value::from_iter([$(($id, serde_json::from_str::<Value>(include_str!(
                 concat!("../../../contracts/", $dir, "/", $id, ".schema.json")
-            )).unwrap()),*})
+            )).unwrap())),*])
         };
     }
     schemas!(
