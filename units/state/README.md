@@ -96,6 +96,10 @@ decision comes, the report's own reason is shown. `status REPO#N` shows the
 decision's reason in its line. The line of an `escalate`, `block` or `park` has
 its reason too (hgl-ai#5125).
 
+The operator can ask for a build with no seat. Its end ends the task's
+`progress`, and a `not-run` of it starts no wait: no seat waits for it, and no
+later event would settle that wait (hgl-ai#7401).
+
 A control seat's turn whose `can_write` is false, such as the controller's on an
 escalation, is not work on the task: the task keeps its state, `waits` and
 reason until something else changes them. A wait for that turn itself, such as a
