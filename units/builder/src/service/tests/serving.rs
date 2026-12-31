@@ -498,7 +498,7 @@ async fn a_follower_shows_the_second_preparation_after_a_failed_leader() {
         .value;
     assert_eq!(
         waiting["reason"],
-        format!("waits for the checkout of {FIRST}")
+        format!("waits for the checkout of {FIRST} (queue order: ready)")
     );
     assert_eq!(waiting["queue_position"], 1);
     let go = site
@@ -869,7 +869,8 @@ async fn a_record_follows_its_build_from_the_queue_to_the_end() {
         let row = rows.next().await.unwrap().unwrap().value;
         if row["status"] == "queued" && !row["queue_position"].is_null() {
             assert_eq!(row["queue_position"], 1);
-            let why = "waits for its turn on host-a, which runs one build at a time";
+            let why =
+                "waits for its turn on host-a, which runs one build at a time (queue order: ready)";
             assert_eq!(row["reason"], why);
             drop(slot.take().expect("one place in the queue"));
         }
@@ -3312,7 +3313,7 @@ async fn landed_units_run_together_and_a_later_unit_waits_for_activation() {
     assert!(waits.as_mut().now_or_never().is_none());
     assert_eq!(
         site.saved(THIRD).await["reason"],
-        format!("waits for build {FIRST} of the same unit")
+        format!("waits for build {FIRST} of the same unit (queue order: artifact)")
     );
     assert_eq!(slots.available_permits(), 1);
 
