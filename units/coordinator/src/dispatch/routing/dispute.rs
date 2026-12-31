@@ -340,14 +340,19 @@ pub(super) async fn objected(hub: &dyn Hub, o: &Withheld, tuning: &Tuning) -> Re
     Ok(fit(String::new(), &[item], room))
 }
 
-/// The author's text of the Ready at this EVT place for this head.
-pub(super) async fn words(hub: &dyn Hub, at: At, head: &str, tuning: &Tuning) -> Result<String> {
+/// The Ready at this EVT place for this head, if EVT still has it.
+pub(super) async fn ready(hub: &dyn Hub, at: At, head: &str) -> Result<Option<Message>> {
     let m = event_at(hub, at).await?;
-    let at = at.seq;
-    let m = m.filter(|m| {
+    Ok(m.filter(|m| {
         let about = m.env.about.as_ref();
         m.env.kind == "evt.roles.ready" && about.and_then(|a| a.head.as_deref()) == Some(head)
-    });
+    }))
+}
+
+/// The author's text of that Ready.
+pub(super) async fn words(hub: &dyn Hub, at: At, head: &str, tuning: &Tuning) -> Result<String> {
+    let m = ready(hub, at, head).await?;
+    let at = at.seq;
     let Some(text) = m.as_ref().and_then(|m| m.body["text"].as_str()) else {
         return Ok(format!(
             "\nThe author's text is not here: EVT no longer has the Ready at EVT {at}.\n"

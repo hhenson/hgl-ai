@@ -437,7 +437,7 @@ async fn tell(
     Ok(())
 }
 
-const RUNS: &str = "doc.tester.run.";
+pub(super) const RUNS: &str = "doc.tester.run.";
 
 /// The EVT of the event that says of this build or test run that it was not run,
 /// where an earlier version saved its place alone.

@@ -35,6 +35,7 @@ mod quota;
 mod report;
 mod rerun;
 mod sendback;
+pub(super) mod tested;
 mod train;
 mod unbuilt;
 mod unserved;
@@ -121,6 +122,10 @@ pub(super) struct Routing {
     // (#4638). While it stands, `review` is a request of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) landed: Option<Box<Landed>>,
+    // The newest passing runs of the author's Ready builds, for the review
+    // request (#7199).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) tested: Vec<crate::events::Tested>,
 }
 
 /// The first review or landing of a change that a question to the owner holds,
@@ -2219,7 +2224,8 @@ impl Handling<'_> {
                 if let Some(i) = &mut want
                     && i.action == "review"
                 {
-                    i.words = Some(dispute::words(hub, said_at, &i.head, &tuning).await?);
+                    let runs = &j.row.routing.tested;
+                    i.words = Some(tested::words(hub, runs, said_at, &i.head, &tuning).await?);
                 }
                 if let Some(i) = &mut want
                     && i.action == "signoff"
