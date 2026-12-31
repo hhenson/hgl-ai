@@ -434,38 +434,69 @@ async fn record(hub: &dyn Hub, task: &Task, change: &Change) -> Result<Result<bo
     }
 }
 
-/// State a task's figures as recorded now. The id is the body's own, so what is stated again
-/// after a stop between the record and the event, or after a second delivery, is the one
-/// event.
+/// The task's figures as recorded now, in the form of [`COST`].
+async fn recorded(hub: &dyn Hub, task: &Task) -> Result<Option<Value>> {
+    let (_, usage) = load(hub, task).await?;
+    let body = usage.statement(task).map_err(anyhow::Error::msg)?;
+    ensure!(
+        body.as_ref()
+            .is_none_or(|body| schema::accepts("evt.usage.cost.v1", body)),
+        "the figures of {}#{} do not fit {COST}.v1",
+        task.repo,
+        task.issue
+    );
+    Ok(body)
+}
+
+async fn say(hub: &dyn Hub, task: &Task, body: &Value, id: String) -> Result<Place> {
+    let about = About {
+        repo: Some(task.repo.clone()),
+        issue: Some(task.issue),
+        ..About::default()
+    };
+    let draft = Draft::new(COST, body.clone()).id(id).about(about);
+    Ok(hub.publish(draft).await?.place)
+}
+
+/// The last statement of `task` after `place`, if any. It reads one event at a time up to the
+/// stream's tail: few after a new statement, more where an old event is given again.
+async fn said_after(hub: &dyn Hub, task: &Task, place: Place) -> Result<Option<Message>> {
+    let mut later = Earlier::after(hub, &[COST], place).await?;
+    let mut last = None;
+    while let Some(msg) = later.next(hub).await? {
+        if msg.body["task"] == json!(task) {
+            last = Some(msg);
+        }
+    }
+    Ok(last)
+}
+
+/// State a task's figures as recorded now. The id is the body's own and is looked up first,
+/// so what is stated again after a stop between the record and the event, or after a second
+/// delivery, is the one event for as long as the hub keeps it.
 ///
 /// Readers take the last event as the whole, and another instance can record and state more
-/// in the meantime (hgl-ai#7296). So the record is read after the stream's tail, and the
-/// event is stored only right behind that tail: whatever was stated before is in it.
+/// in the meantime (hgl-ai#7296). So each looks behind its own statement: where older figures
+/// came after the recorded ones, those are stated once more, under an id made with that of
+/// the event that they follow. Only a change of this task makes it look again.
 async fn state(hub: &dyn Hub, task: &Task) -> Result<()> {
     loop {
-        let tail = hub.events_tail().await?.seq;
-        let (_, usage) = load(hub, task).await?;
-        let Some(body) = usage.statement(task).map_err(anyhow::Error::msg)? else {
+        let Some(body) = recorded(hub, task).await? else {
             return Ok(());
         };
-        ensure!(
-            schema::accepts("evt.usage.cost.v1", &body),
-            "the figures of {}#{} do not fit {COST}.v1",
-            task.repo,
-            task.issue
-        );
-        let id = format!("usage-cost-{:x}", Sha256::digest(body.to_string()));
-        let about = About {
-            repo: Some(task.repo.clone()),
-            issue: Some(task.issue),
-            ..About::default()
+        let id = |after: &str| format!("usage-cost-{:x}", Sha256::digest(format!("{body}{after}")));
+        let said = match hub.fetch(&id("")).await? {
+            Some(said) => said.place,
+            None => say(hub, task, &body, id("")).await?,
         };
-        let draft = Draft::new(COST, body).id(id).about(about);
-        match hub.publish(draft.expected_events_tail(tail)).await {
-            Ok(_) => return Ok(()),
-            Err(HubError::Conflict { .. }) => {}
-            Err(e) => return Err(e.into()),
+        let last = said_after(hub, task, said).await?;
+        if recorded(hub, task).await?.as_ref() != Some(&body) {
+            continue;
         }
+        match last.filter(|last| last.body != body) {
+            None => return Ok(()),
+            Some(older) => say(hub, task, &body, id(&older.env.id)).await?,
+        };
     }
 }
 
@@ -524,9 +555,13 @@ pub(crate) struct Earlier {
 
 impl Earlier {
     pub(crate) async fn open(hub: &dyn Hub, kinds: &[&str]) -> Result<Self> {
+        Self::after(hub, kinds, Place::new(EVENTS, 0)).await
+    }
+
+    async fn after(hub: &dyn Hub, kinds: &[&str], at: Place) -> Result<Self> {
         Ok(Self {
             kinds: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
-            at: Place::new(EVENTS, 0),
+            at,
             tail: hub.events_tail().await?,
             gone: 0,
             unread: 0,

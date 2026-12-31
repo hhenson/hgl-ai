@@ -2,6 +2,7 @@
 //! controller (#3613).
 use super::followed::{follows, offer};
 use super::sendbacks::stopped;
+use super::sendbacks::tested::{BUILD, RUN, build, run_doc, verdict};
 use super::*;
 
 const IMPL: &str = "doc.bridge.seat.worker.impl.demo.12";
@@ -614,4 +615,366 @@ async fn a_newer_ready_of_a_later_evt_takes_back_a_kept_hand_back() {
     let served = offer(&p, "rules-1");
     assert_eq!(played(false).handle(&ctx, &served).await, Handled::Done);
     silent(&p);
+}
+
+/// The refusal of a Ready whose head the branch has left.
+fn left(p: &Player, ready: &Message) -> Message {
+    let mut m = refused(p, ready, "worker");
+    m.env.id.push_str("-moved");
+    m.body["cause"] = json!("moved");
+    m.body.as_object_mut().unwrap().remove("paths");
+    inject(p, &mut m);
+    m
+}
+
+const TURN: &str = "20261220T015000Z-host-a-impl-demo-12-1-2";
+
+/// The turn that pushed this head is over, and its Ready build is asked for.
+async fn asked(p: &Player, head: &str, edit: impl FnOnce(&mut Value)) {
+    revise(p, "bridge.host-a", IMPL, |d| {
+        d["turns"] = json!([{"id":"end-2","body":{"id":TURN,"can_write":true,
+            "end_head":head,"forge_has":true}}]);
+        d["asks"] = json!([{"id":"ask-1","kind":"build","purpose":"ready","ref":BUILD,
+            "turn":TURN,"head":head}]);
+        edit(d);
+    })
+    .await;
+}
+
+/// An attempt at that build, with this status.
+async fn attempt(p: &Player, id: &str, status: &str, edit: impl FnOnce(&mut Value)) {
+    build(p, id, |b| {
+        b["head"] = json!(NEXT);
+        b["status"] = json!(status);
+        b["asked"]["request"]["env"]["id"] = json!("ask-1");
+        edit(b);
+    })
+    .await;
+}
+
+const RETRY: &str = "20261220-030100-ab0002";
+/// Made in the second of `BUILD`, with an ID that sorts before it.
+const AT_ONCE: &str = "20261220-020100-aa0000";
+
+/// A later end of the worker, with this in its body.
+fn later(d: &mut Value, body: Value) {
+    let mut end = json!({"id":"end-3","body":{"id":"later","can_write":true}});
+    end["body"]
+        .as_object_mut()
+        .unwrap()
+        .extend(body.as_object().unwrap().clone());
+    d["turns"].as_array_mut().unwrap().push(end);
+}
+
+/// The old head's Ready is refused while the build of the new head runs (#7316).
+#[tokio::test]
+async fn a_ready_that_the_branch_has_left_is_not_handed_back_while_its_new_head_builds() {
+    // The head is in the ask, in the build's record, or that of a running turn.
+    for case in [
+        "ask", "record", "running", "owed", "probe", "retried", "at-once",
+    ] {
+        let (p, _, ctx) = coding().await;
+        let ready = sent(&p, &ctx, "ready-1").await;
+        // The bridge keeps the reference to an attempt that was stopped.
+        let first = match case {
+            "retried" | "at-once" => "stopped",
+            _ => "running",
+        };
+        attempt(&p, BUILD, first, |_| ()).await;
+        let again = |b: &mut Value| b["again_of"] = json!(BUILD);
+        match case {
+            "retried" => attempt(&p, RETRY, "running", again).await,
+            "at-once" => attempt(&p, AT_ONCE, "running", again).await,
+            _ => (),
+        }
+        asked(&p, NEXT, |d| match case {
+            "record" => drop(d["asks"][0].as_object_mut().unwrap().remove("head")),
+            "running" => {
+                d["turns"][0]["body"]["id"] = json!("20261220T010000Z-host-a-before");
+                d["turns"][0]["body"]["end_head"] = json!(HEAD);
+                d["turn"] = json!({"id":TURN,"started_at":"20261220T015000Z","notes":["n"]});
+            }
+            // A push that the forge refused moved nothing.
+            "owed" => later(d, json!({"end_head":MAIN,"forge_has":false})),
+            // Nor does the debt of a probe, whose end does not say `forge_has`.
+            "probe" => later(d, json!({"end_head":MAIN,"can_write":false})),
+            _ => (),
+        })
+        .await;
+        let m = left(&p, &ready);
+        for _ in 0..2 {
+            play(&ctx, &m).await;
+        }
+        silent(&p);
+        // The next refusal of the new head's own Ready is news.
+        let mut next = super::ready(0, NEXT, None);
+        next.env.id = "ready-2".into();
+        inject(&p, &mut next);
+        play(&ctx, &next).await;
+        revise(&p, "bridge.host-a", IMPL, |d| d["asks"] = json!([])).await;
+        play(&ctx, &left(&p, &next)).await;
+        assert_eq!(all(&p, "note.sendback").len(), 1, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_ready_that_the_branch_has_left_is_handed_back_without_ready_work_at_its_head() {
+    for case in [
+        "none",
+        "same-head",
+        "older-head",
+        "unproven",
+        "iterate",
+        "stopped",
+        "retry-stopped",
+        "at-once-stopped",
+        "run-stopped",
+        "outside",
+        "debug",
+    ] {
+        let (p, _, ctx) = coding().await;
+        let ready = sent(&p, &ctx, "ready-1").await;
+        let status = match case {
+            "stopped" => "stopped",
+            "retry-stopped" | "at-once-stopped" => "not-run",
+            "run-stopped" => "pass",
+            _ => "running",
+        };
+        attempt(&p, BUILD, status, |_| ()).await;
+        let again = |b: &mut Value| b["again_of"] = json!(BUILD);
+        match case {
+            "retry-stopped" => attempt(&p, RETRY, "stopped", again).await,
+            "at-once-stopped" => attempt(&p, AT_ONCE, "stopped", again).await,
+            "run-stopped" => {
+                run_doc(&p, RUN, |r| {
+                    r["head"] = json!(NEXT);
+                    r["status"] = json!("stopped");
+                    r["build"] = json!(BUILD);
+                    r["asked"]["event"]["build"] = json!(BUILD);
+                    r["asked"]["event"]["ask"] = json!("ask-1");
+                })
+                .await;
+            }
+            _ => (),
+        }
+        asked(&p, NEXT, |d| match case {
+            "none" => d["asks"] = json!([]),
+            "same-head" => d["asks"][0]["head"] = json!(HEAD),
+            // A later turn has pushed past the head that builds.
+            "older-head" => later(d, json!({"end_head":MAIN,"forge_has":true})),
+            "unproven" => drop(
+                d["turns"][0]["body"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("forge_has"),
+            ),
+            "iterate" => d["asks"][0]["purpose"] = json!("iterate"),
+            "debug" => d["asks"][0]["kind"] = json!("debug"),
+            _ => (),
+        })
+        .await;
+        let m = match case {
+            "outside" => refused(&p, &ready, "worker"),
+            _ => left(&p, &ready),
+        };
+        for _ in 0..2 {
+            play(&ctx, &m).await;
+        }
+        sent_back(&p);
+    }
+}
+
+/// The bridge has taken in the result, and the Ready is still to come.
+#[tokio::test]
+async fn a_pass_at_the_present_head_takes_back_the_refusal_of_the_old_one() {
+    for (case, times) in [
+        ("verdict", 0),
+        ("admitted", 0),
+        ("failed", 1),
+        ("replaced", 1),
+        ("admitted-replaced", 1),
+        ("admitted-fenced", 1),
+        // The fence is on another retry, and no build is linked yet.
+        ("admitted-pair-fenced", 1),
+        ("pair-fenced", 1),
+        // The branch is back at a head that passed before.
+        ("older", 0),
+        ("other-head", 1),
+    ] {
+        let (p, _, ctx) = coding().await;
+        let run = |head: &str| verdict(&p, RUN, head, |_| ());
+        if case == "older" {
+            play(&ctx, &run(NEXT)).await;
+        }
+        let ready = sent(&p, &ctx, "ready-1").await;
+        build(&p, BUILD, |b| {
+            b["head"] = json!(NEXT);
+            if case.ends_with("replaced") {
+                b["replaced"] = json!({"by":RETRY});
+            }
+        })
+        .await;
+        match case {
+            "verdict" | "replaced" | "pair-fenced" => play(&ctx, &run(NEXT)).await,
+            "other-head" => play(&ctx, &run(MAIN)).await,
+            _ => (),
+        }
+        let admitted = case.starts_with("admitted") || case == "failed";
+        if admitted {
+            let said = example("tester/evt.tester.verdict.v2.examples/ok/ready-merged.json");
+            run_doc(&p, RUN, |r| {
+                r["head"] = json!(NEXT);
+                r["build"] = json!(BUILD);
+                for key in ["base_sha", "tree"] {
+                    r[key] = said["body"][key].clone();
+                }
+                match case {
+                    "failed" => r["status"] = json!("fail"),
+                    "admitted-fenced" => r["ready_rebuild"] = json!(true),
+                    _ => (),
+                }
+            })
+            .await;
+        }
+        if case.ends_with("pair-fenced") {
+            run_doc(&p, "20261220-030200-cd0003", |r| {
+                r["head"] = json!(NEXT);
+                r["status"] = json!("not-run");
+                r["build"] = json!(BUILD);
+                r["asked"]["event"]["build"] = json!(BUILD);
+                r["ready_rebuild"] = json!(true);
+            })
+            .await;
+        }
+        asked(&p, NEXT, |d| {
+            let mut ask = d["asks"][0].take();
+            d["asks"] = json!([]);
+            if admitted {
+                // What the bridge saw then stays a pass.
+                let status = if case == "failed" { "fail" } else { "pass" };
+                ask["result"] = json!({"build":{"id":BUILD,"status":"pass"},
+                    "test":{"id":RUN,"status":status}});
+                d["turn"] = json!({"id":"20261220T030000Z-host-a-pass",
+                    "started_at":"20261220T030000Z","notes":["n"],"matched":{"n":ask}});
+            }
+        })
+        .await;
+        play(&ctx, &left(&p, &ready)).await;
+        assert_eq!(all(&p, "note.sendback").len(), times, "{case}");
+        assert_eq!(handed(&p).len(), times, "{case}");
+    }
+}
+
+/// However many runs passed there, the tester's runs are listed once, and not at
+/// all while the hand-back could not go out.
+#[tokio::test]
+async fn the_runs_of_every_task_are_listed_once_for_a_refusal_that_can_go_out() {
+    let (p, _, ctx) = coding().await;
+    let ready = sent(&p, &ctx, "ready-1").await;
+    build(&p, BUILD, |b| b["head"] = json!(NEXT)).await;
+    for id in [RUN, "20261220-020300-cd0004"] {
+        play(&ctx, &verdict(&p, id, NEXT, |_| ())).await;
+        run_doc(&p, id, |r| r["head"] = json!(NEXT)).await;
+    }
+    // Another task's fence voids nothing here.
+    run_doc(&p, "20261220-020400-cd0005", |r| {
+        r["asked"]["event"]["build"] = json!(RETRY);
+        r["ready_rebuild"] = json!(true);
+    })
+    .await;
+    asked(&p, NEXT, |d| d["asks"] = json!([])).await;
+    let m = left(&p, &ready);
+    let (counting, calls) = super::altered::counted(&ctx);
+    let lists = || {
+        let calls = calls.lock().unwrap();
+        let runs = calls.iter().filter(|c| *c == "doc_keys doc.tester.run.");
+        runs.count()
+    };
+    assert_eq!(follows().handle(&counting, &m).await, Handled::Done);
+    assert_eq!(lists(), 0);
+    let served = offer(&p, "rules-1");
+    assert_eq!(
+        played(false).handle(&counting, &served).await,
+        Handled::Done
+    );
+    assert_eq!(lists(), 1);
+    silent(&p);
+}
+
+/// A hand-back that waits is judged by what the present head has once it can go.
+#[tokio::test]
+async fn a_queued_hand_back_goes_once_the_new_head_builds() {
+    for builds in [true, false] {
+        let (p, _, ctx) = coding().await;
+        let ready = sent(&p, &ctx, "ready-1").await;
+        let m = left(&p, &ready);
+        assert_eq!(follows().handle(&ctx, &m).await, Handled::Done);
+        silent(&p);
+        if builds {
+            asked(&p, NEXT, |_| ()).await;
+        }
+        let served = offer(&p, "rules-1");
+        for _ in 0..2 {
+            assert_eq!(played(false).handle(&ctx, &served).await, Handled::Done);
+        }
+        if builds {
+            silent(&p);
+        } else {
+            sent_back(&p);
+        }
+    }
+}
+
+/// The note is out and its decision is not, when the new head's build starts.
+#[tokio::test]
+async fn a_send_back_that_is_out_keeps_its_decision_when_the_new_head_builds() {
+    let (p, _, ctx) = coding().await;
+    let ready = sent(&p, &ctx, "ready-1").await;
+    let m = left(&p, &ready);
+    stopped(&p, &ctx, &m, "inbox-ack", 0).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    assert!(handed(&p).is_empty());
+    asked(&p, NEXT, |_| ()).await;
+    for _ in 0..2 {
+        play(&ctx, &m).await;
+    }
+    sent_back(&p);
+}
+
+/// The coordinator has given the build up, and nobody has begun it again.
+#[tokio::test]
+async fn a_build_that_was_given_up_does_not_hold_the_refusal_back() {
+    // `at-once`: the attempt before it was made in the same second.
+    for (case, times) in [("unrecorded", 1), ("last", 1), ("at-once", 1), ("again", 0)] {
+        let (p, _, ctx) = coding().await;
+        let ready = sent(&p, &ctx, "ready-1").await;
+        asked(&p, NEXT, |_| ()).await;
+        let work = super::report::rerun::Work { test: false };
+        let end = work.ends(&p, 0, |m| {
+            m.body["purpose"] = json!("iterate");
+            m.body["not_run_cause"] = json!("invalid-request");
+        });
+        let end = end.await;
+        play(&ctx, &end).await;
+        let given_up = end.body["id"].as_str().unwrap();
+        let before = "20261220-100100-ff0000";
+        if case != "unrecorded" {
+            attempt(&p, given_up, "not-run", |b| {
+                if case == "at-once" {
+                    b["again_of"] = json!(before);
+                }
+            })
+            .await;
+        }
+        match case {
+            "at-once" => attempt(&p, before, "not-run", |_| ()).await,
+            "again" => {
+                let again = |b: &mut Value| b["again_of"] = json!(given_up);
+                attempt(&p, "20261220-100500-ab0007", "running", again).await;
+            }
+            _ => (),
+        }
+        play(&ctx, &left(&p, &ready)).await;
+        assert_eq!(all(&p, "note.sendback").len(), times, "{case}");
+    }
 }

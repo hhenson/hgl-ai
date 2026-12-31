@@ -7,9 +7,11 @@ use std::sync::Arc;
 
 use hgl_ai_kit::clock::parse_stamp;
 use hgl_ai_kit::hub::EVENTS;
-use hgl_ai_kit::hub::memory::{Ev, MemoryHub};
+use hgl_ai_kit::hub::memory::{Ev, Gate, MemoryHub};
 use hgl_ai_kit::service::Running;
-use hgl_ai_kit::{About, Answer, Clock, Ctx, Draft, Hub, Place, ScriptedClock, Unit};
+use hgl_ai_kit::{
+    About, Answer, Clock, Ctx, Draft, Handled, Hub, Message, Place, ScriptedClock, Unit,
+};
 use hgl_ai_usage::{UsageService, schema};
 use serde_json::{Value, json};
 
@@ -175,6 +177,20 @@ fn events() -> Vec<Given> {
     ]
 }
 
+/// The `n`th call at a gate of the hub, from 1.
+type Point = (String, usize);
+
+/// Each of `calls` with its number among those of its name.
+fn numbered(calls: Vec<String>) -> Vec<Point> {
+    let mut seen = BTreeMap::new();
+    let number = |call: String| {
+        let n = seen.entry(call.clone()).or_insert(0);
+        *n += 1;
+        (call, *n)
+    };
+    calls.into_iter().map(number).collect()
+}
+
 struct Pair {
     bus: MemoryHub,
     clock: ScriptedClock,
@@ -234,12 +250,19 @@ impl Pair {
             .collect()
     }
 
+    /// Hold the call at `point`; those of its name before it pass.
+    fn gate(&self, (call, n): &Point) -> Gate {
+        for _ in 1..*n {
+            self.bus.gate(call).open();
+        }
+        self.bus.gate(call)
+    }
+
     /// Where a call of the unit can be held, in the order of its writes since `writes` and
     /// `stored`: before each write of a document, after an update, and before each event.
-    fn points(&self, writes: usize, stored: usize) -> Vec<String> {
-        let mut seen: BTreeSet<String> = BTreeSet::new();
+    fn calls(&self, writes: usize, stored: usize) -> Vec<String> {
         let all = self.bus.writes();
-        let mut points = Vec::new();
+        let mut calls = Vec::new();
         for (i, write) in all.iter().enumerate().skip(writes) {
             // The kit's own sign of life is no write of the event's.
             if write.name.starts_with("doc.usage.alive.") {
@@ -247,57 +270,71 @@ impl Pair {
             }
             let first = !all[..i].iter().any(|before| before.name == write.name);
             let how = if first { "create" } else { "put" };
-            points.push(format!("{how}:{}", write.name));
+            calls.push(format!("{how}:{}", write.name));
             if !first {
-                points.push(format!("wrote:{}", write.name));
+                calls.push(format!("wrote:{}", write.name));
             }
         }
         for event in self.bus.stored().iter().skip(stored) {
             if event.subject.starts_with("evt.usage.") {
-                points.push(format!("publish:{}", event.subject));
+                calls.push(format!("publish:{}", event.subject));
             }
         }
-        points.retain(|point| seen.insert(point.clone()));
-        points
+        calls
     }
 
-    /// The documents that others read, and the events: each one's id once, and the last
-    /// figures of the task.
-    async fn result(&self) -> Outcome {
-        let hub = self.bus.connect("usage");
+    /// Each value in turn of the documents that others read and of the task's own record,
+    /// and the bodies of the unit's events.
+    fn result(&self) -> Outcome {
         let at = self.ids();
-        let mut docs = BTreeMap::new();
-        for kind in ["account", "seat", "cost", "model", "host"] {
-            for name in hub.doc_keys(&format!("doc.usage.{kind}.")).await.unwrap() {
-                let doc = hub.doc_get(&name).await.unwrap().unwrap();
-                let contract = format!("doc.usage.{kind}.v1");
-                assert!(schema::accepts(&contract, &doc.value), "{name}");
-                let mut value = doc.value;
-                by_id(&mut value, &at);
-                docs.insert(name, value);
+        let mut docs = BTreeMap::<String, Vec<Value>>::new();
+        for write in self.bus.writes() {
+            let kind = write.name.split('.').nth(2).unwrap();
+            if !["account", "seat", "cost", "model", "host", "task"].contains(&kind) {
+                continue;
             }
+            let contract = format!("doc.usage.{kind}.v1");
+            assert!(
+                kind == "task" || schema::accepts(&contract, &write.value),
+                "{}",
+                write.name
+            );
+            let mut value = write.value;
+            by_id(&mut value, &at);
+            docs.entry(write.name).or_default().push(value);
         }
         let mut ids = BTreeSet::new();
-        let (mut cost, mut spent) = (None, Vec::new());
+        let (mut costs, mut spent) = (Vec::new(), Vec::new());
         for event in self.bus.stored() {
             let event = event.decode().unwrap();
             match event.env.kind.as_str() {
-                "evt.usage.cost" => cost = Some(event.body),
+                "evt.usage.cost" => costs.push(event.body),
                 "evt.usage.spent" => spent.push(event.body),
                 _ => {}
             }
             assert!(ids.insert(event.env.id.clone()), "{} twice", event.env.id);
         }
-        Outcome { docs, cost, spent }
+        Outcome { docs, costs, spent }
     }
 }
 
 #[derive(Debug, PartialEq)]
 struct Outcome {
-    docs: BTreeMap<String, Value>,
-    /// The last statement, which readers take as the whole.
-    cost: Option<Value>,
+    docs: BTreeMap<String, Vec<Value>>,
+    costs: Vec<Value>,
     spent: Vec<Value>,
+}
+
+impl Outcome {
+    /// The last of each: where events overlap, their writes and statements can be shared or
+    /// come in another order.
+    fn last(mut self) -> Self {
+        for values in self.docs.values_mut() {
+            values.drain(..values.len() - 1);
+        }
+        self.costs.drain(..self.costs.len().saturating_sub(1));
+        self
+    }
 }
 
 /// Name each place by its event: each start puts an event of the kit's between them.
@@ -339,7 +376,7 @@ enum Held {
 }
 
 /// One instance alone: what it leaves, and the points of each event.
-async fn alone(events: &[Given]) -> (Outcome, Vec<Vec<String>>) {
+async fn alone(events: &[Given]) -> (Outcome, Vec<Vec<Point>>) {
     let pair = Pair::new();
     let mut one = pair.start().await;
     let mut points = Vec::new();
@@ -347,21 +384,21 @@ async fn alone(events: &[Given]) -> (Outcome, Vec<Vec<String>>) {
         let (writes, stored) = (pair.bus.writes().len(), pair.bus.stored().len());
         pair.publish(n, event).await;
         done(&mut one, n).await;
-        let mut of_event = pair.points(writes, stored);
-        assert!(!of_event.is_empty(), "{} does nothing", event.kind);
+        let mut calls = pair.calls(writes, stored);
+        assert!(!calls.is_empty(), "{} does nothing", event.kind);
         // All is done, and the hub does not know it.
-        of_event.push(ACK.into());
-        points.push(of_event);
+        calls.push(ACK.into());
+        points.push(numbered(calls));
     }
     one.stop().await.unwrap();
-    (pair.result().await, points)
+    (pair.result(), points)
 }
 
 /// Each instance is held at point `k` of an event that `holds` names, and there the next
 /// one starts beside it.
 async fn exchanged(
     events: &[Given],
-    points: &[Vec<String>],
+    points: &[Vec<Point>],
     k: usize,
     held: Held,
     holds: impl Fn(usize) -> bool,
@@ -376,7 +413,8 @@ async fn exchanged(
             continue;
         };
         let place = pair.next_event();
-        let gate = pair.bus.gate(&point.replace(ACK, &format!("ack:{place}")));
+        let call = point.0.replace(ACK, &format!("ack:{place}"));
+        let gate = pair.gate(&(call, point.1));
         assert_eq!(pair.publish(n, event).await, place);
         let reached = tokio::select! {
             () = gate.reached() => true,
@@ -384,14 +422,14 @@ async fn exchanged(
         };
         if !reached {
             // What lags behind can have left this event another way.
-            assert_eq!(held, Held::Lags, "e{n} passed {point}");
+            assert_eq!(held, Held::Lags, "e{n} passed {point:?}");
             gate.open();
             continue;
         }
         let one = std::mem::replace(&mut now, pair.start().await);
         if held == Held::Stops {
             let ended = one.stop_unless(std::future::ready(())).await;
-            assert!(ended.is_none(), "e{n} was not held at {point}");
+            assert!(ended.is_none(), "e{n} was not held at {point:?}");
         } else {
             // It takes nothing more: the rest is the next one's.
             waiting.push((gate, tokio::spawn(one.stop())));
@@ -409,13 +447,19 @@ async fn exchanged(
         stopping.await.unwrap().unwrap();
     }
     now.stop().await.unwrap();
-    pair.result().await
+    pair.result()
 }
 
 async fn each_point(events: &[Given], held: Held, holds: impl Fn(usize) -> bool) {
-    let (expected, points) = alone(events).await;
+    let (mut expected, points) = alone(events).await;
+    if held == Held::Lags {
+        expected = expected.last();
+    }
     for k in 0..points.iter().map(Vec::len).max().unwrap() {
-        let got = exchanged(events, &points, k, held, &holds).await;
+        let mut got = exchanged(events, &points, k, held, &holds).await;
+        if held == Held::Lags {
+            got = got.last();
+        }
         for (name, doc) in &expected.docs {
             assert_eq!(got.docs.get(name), Some(doc), "{held:?} at {k}: {name}");
         }
@@ -428,7 +472,7 @@ async fn each_point(events: &[Given], held: Held, holds: impl Fn(usize) -> bool)
 async fn a_stop_at_any_write_leaves_the_rest_to_the_next() {
     let events = events();
     let (expected, _) = alone(&events).await;
-    assert!(expected.cost.is_some() && expected.spent.len() == 1);
+    assert!(expected.costs.len() == 2 && expected.spent.len() == 1);
     each_point(&events, Held::Stops, |_| true).await;
 }
 
@@ -470,31 +514,49 @@ fn rewrite() -> Draft {
 }
 
 /// What a `rewrite` leaves where its instance is held at a point: the state of its answer,
-/// the account's document and the records of the override; and its points.
-async fn rewritten(held: Option<(&str, Held)>) -> ((Value, Value, Vec<Value>), Vec<String>) {
+/// the account's document in each revision and the records of the override; and its points.
+async fn rewritten(
+    held: Option<(&Point, Held)>,
+) -> ((Value, Option<Vec<Value>>, Vec<Value>), Vec<Point>) {
     let pair = Pair::new();
     let mut one = pair.start().await;
     pair.publish(0, &events()[1]).await;
     done(&mut one, 0).await;
     let (writes, stored) = (pair.bus.writes().len(), pair.bus.stored().len());
-    let gate = held.map(|(point, _)| pair.bus.gate(point));
+    let gate = held.map(|(point, _)| pair.gate(point));
     let operator = pair.bus.connect("operator");
     let until = pair.clock.now() + chrono::Duration::hours(1);
     let asked = tokio::spawn(async move { operator.request(rewrite(), until).await });
+    // The request, and the unit's own event of it once that is there.
+    let given = |bus: &MemoryHub| -> Vec<_> {
+        let stored = bus.stored().into_iter();
+        stored
+            .filter(|m| m.subject.ends_with(".usage.override"))
+            .collect()
+    };
+    let settled = |bus: &MemoryHub| {
+        let given = given(bus);
+        given.len() > 1
+            && given
+                .iter()
+                .all(|m| bus.events(&m.place).contains(&Ev::Ack))
+    };
     let mut last = one;
     if let (Some(gate), Some((point, held))) = (gate, held) {
-        gate.reached().await;
+        tokio::select! {
+            () = gate.reached() => {}
+            () = pair.bus.until(settled) => panic!("it passed {point:?}"),
+        }
         let one = std::mem::replace(&mut last, pair.start().await);
         if held == Held::Stops {
             let ended = one.stop_unless(std::future::ready(())).await;
-            assert!(ended.is_none(), "it was not held at {point}");
+            assert!(ended.is_none(), "it was not held at {point:?}");
         } else {
-            let stored = pair.bus.stored();
-            let request = stored.iter().find(|m| m.subject == "req.usage.override");
-            pair.bus.redeliver(&request.unwrap().place);
+            for message in given(&pair.bus) {
+                pair.bus.redeliver(&message.place);
+            }
             let stopping = tokio::spawn(one.stop());
-            last.wait(|s| s.answered.iter().any(|id| id == "ov-1"))
-                .await;
+            pair.bus.until(settled).await;
             gate.open();
             stopping.await.unwrap().unwrap();
         }
@@ -502,41 +564,39 @@ async fn rewritten(held: Option<(&str, Held)>) -> ((Value, Value, Vec<Value>), V
     let Answer::Reply(reply) = asked.await.unwrap().unwrap() else {
         panic!("no answer");
     };
-    let records: Vec<_> = pair
-        .bus
-        .stored()
-        .iter()
-        .filter(|m| m.subject == "evt.usage.override")
-        .map(|m| m.decode().unwrap())
-        .collect();
-    // The first instance may have had the record's own event.
-    let hub = pair.bus.connect("usage");
-    pair.bus
-        .until(|bus| bus.events(&records[0].place).contains(&Ev::Ack))
-        .await;
-    let points = pair.points(writes, stored);
+    pair.bus.until(settled).await;
+    let mut calls = pair.calls(writes, stored);
+    let given = given(&pair.bus);
+    let request = given[0].decode().unwrap();
+    calls.push(format!("answer:{}", request.env.reply.unwrap()));
+    calls.extend(given.iter().map(|m| format!("ack:{}", m.place)));
     last.stop().await.unwrap();
     let name = format!("doc.usage.account.claude.{HELD}");
-    let mut doc = hub.doc_get(&name).await.unwrap().unwrap().value;
-    by_id(&mut doc, &pair.ids());
-    let records = records.into_iter().map(|m| m.body).collect();
-    ((reply.body["state"].clone(), doc, records), points)
+    let doc = pair.result().docs.remove(&name);
+    let records = given[1..].iter().map(|m| m.decode().unwrap().body);
+    let state = reply.body["state"].clone();
+    ((state, doc, records.collect()), numbered(calls))
 }
 
-/// The operator's `rewrite` and the unit's own event of it, `evt.usage.override`.
+/// The operator's `rewrite` and the unit's own event of it, `evt.usage.override`: also held
+/// at the answer and at each acknowledgement.
 #[tokio::test]
 async fn a_rewrite_is_made_once() {
     let (expected, points) = rewritten(None).await;
     assert_eq!(expected.0, "done");
-    assert_eq!(expected.1["buckets"][0]["used_pct"], 0.0);
+    // The reading, the rewrite, and its place by its own event.
+    let doc = expected.1.as_ref().unwrap();
+    assert_eq!(doc.len(), 3);
+    assert_eq!(doc[2]["buckets"][0]["used_pct"], 0.0);
     assert_eq!(expected.2.len(), 1);
-    assert!(points.contains(&"publish:evt.usage.override".into()));
+    let account = format!("put:doc.usage.account.claude.{HELD}");
+    assert!(points.contains(&(account, 2)), "{points:?}");
     for point in &points {
         for held in [Held::Stops, Held::IsLate] {
             let (got, _) = rewritten(Some((point, held))).await;
-            assert_eq!(got.0, expected.0, "{held:?} at {point}");
-            assert_eq!(got.1, expected.1, "{held:?} at {point}");
-            assert_eq!(got.2.len(), 1, "{held:?} at {point}");
+            assert_eq!(got.0, expected.0, "{held:?} at {point:?}");
+            assert_eq!(got.1, expected.1, "{held:?} at {point:?}");
+            assert_eq!(got.2.len(), 1, "{held:?} at {point:?}");
         }
     }
 }
@@ -589,4 +649,107 @@ async fn a_rewrite_that_a_reading_ended_is_not_made_again() {
     assert!(doc.get("operator").is_none(), "{doc}");
     let journal = hub.doc_get(journal).await.unwrap().unwrap().value;
     assert_eq!(journal["state"], "done");
+}
+
+const TASK: &str = "doc.usage.task.demo.12";
+const COST: &str = "publish:evt.usage.cost";
+
+/// A hub with the binding counted, the two runs of the task to come, and what gives one to
+/// an instance of its own.
+async fn two_runs() -> (Pair, [Message; 2], Ctx) {
+    let pair = Pair::new();
+    let hub = Arc::new(pair.bus.connect("usage"));
+    let ctx = Ctx {
+        unit: "usage".into(),
+        hub: hub.clone(),
+    };
+    let events = events();
+    let mut given = Vec::new();
+    for (n, event) in [&events[2], &events[5], &events[7]].into_iter().enumerate() {
+        pair.publish(n, event).await;
+        given.push(hub.fetch(&format!("e{n}")).await.unwrap().unwrap());
+    }
+    handle(&ctx, &given[0]).await.unwrap();
+    let [_, first, second] = given.try_into().unwrap();
+    (pair, [first, second], ctx)
+}
+
+fn handle(ctx: &Ctx, msg: &Message) -> tokio::task::JoinHandle<()> {
+    let (ctx, msg) = (ctx.clone(), msg.clone());
+    tokio::spawn(async move {
+        let handled = UsageService::default().handle(&ctx, &msg).await;
+        assert_eq!(handled, Handled::Done);
+    })
+}
+
+fn stated(pair: &Pair) -> Vec<Value> {
+    let costs = pair.result().costs;
+    let tokens = costs
+        .iter()
+        .map(|body| body["cost"]["input_tokens"].clone());
+    tokens.collect()
+}
+
+/// The hub's other events come between any two calls, and hold up no statement.
+#[tokio::test]
+async fn a_busy_hub_does_not_hold_up_a_statement() {
+    let (pair, [first, _], ctx) = two_runs().await;
+    let other = pair.bus.connect("forge");
+    let mut work = handle(&ctx, &first);
+    for n in 0.. {
+        assert!(n < 10, "it is held up by the events of others");
+        let read = pair.bus.gate(&format!("get:{TASK}"));
+        tokio::select! {
+            () = read.reached() => {}
+            worked = &mut work => {
+                worked.unwrap();
+                break;
+            }
+        }
+        let draft = Draft::new("evt.forge.issue", events().remove(4).body);
+        other.publish(draft.id(format!("other-{n}"))).await.unwrap();
+        read.open();
+    }
+    assert_eq!(stated(&pair), [json!(100)]);
+}
+
+/// An instance states older figures late, and stops before it can mend that: its event,
+/// given again, does.
+#[tokio::test]
+async fn older_figures_that_came_last_are_mended_after_a_stop() {
+    let (pair, [first, second], ctx) = two_runs().await;
+    let late = pair.bus.gate(COST);
+    let mut one = handle(&ctx, &first);
+    late.reached().await;
+    handle(&ctx, &second).await.unwrap();
+    assert_eq!(stated(&pair), [json!(300)]);
+    let mending = pair.bus.gate(COST);
+    late.open();
+    tokio::select! {
+        () = mending.reached() => {}
+        _ = &mut one => panic!("it left the older figures last"),
+    }
+    one.abort();
+    assert!(one.await.unwrap_err().is_cancelled());
+    assert_eq!(stated(&pair), [json!(300), json!(100)]);
+
+    // More than once: it is mended once.
+    for _ in 0..2 {
+        handle(&ctx, &first).await.unwrap();
+        assert_eq!(stated(&pair), [json!(300), json!(100), json!(300)]);
+    }
+}
+
+/// An event given again after the hub's duplicate window states nothing again.
+#[tokio::test]
+async fn a_replay_after_days_states_nothing_twice() {
+    let (pair, [first, second], ctx) = two_runs().await;
+    for msg in [&first, &second] {
+        handle(&ctx, msg).await.unwrap();
+    }
+    pair.clock.advance(chrono::Duration::days(3));
+    for msg in [&first, &second] {
+        handle(&ctx, msg).await.unwrap();
+    }
+    assert_eq!(stated(&pair), [json!(100), json!(300)]);
 }
