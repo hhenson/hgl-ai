@@ -303,8 +303,9 @@ the writer lists them before the first save after it claims, and then keeps the 
 itself. It claims at a start, and again for a full read while it runs. It also lists
 at the first save after it finds that another build tried to save beside it, whether
 that was completed or not: such a save ends with a write of `doc.state.picture.mark`,
-which the writer writes too before each list. A part that another wrote after the list,
-or whose write by the writer had no answer, stays until the next list.
+which the writer writes too before each list. A part that another wrote after the list
+stays until the next list. A part has the revision of that mark as `list`, so after a
+write with no answer the writer reads whether the part is its own.
 
 Two folds can write a document otherwise. So the picture also has a digest of each
 document as its fold left it. Where another build wrote last, a start compares every
@@ -367,6 +368,14 @@ one after another instance took over the writer. Only the log tells of those.
 A stop does not wait for a full read: the event comes again.
 A picture that cannot be saved is the warning `saved picture`.
 Where an event that state did not finish is the reason, it names the place.
+
+A rebuild tries at most `rebuild_attempts` times per delivery (1 to 255 in
+`[state]`, default 8). If hub errors persist, state logs the request, operation
+and cause. The kit delays redelivery while other requests proceed. The same
+request resumes from its journal. A new writer can keep the finished result
+in its own document and project events while the copy is unavailable.
+The kit receives no final answer until the result
+copy is safe.
 
 ### Beside a running state
 

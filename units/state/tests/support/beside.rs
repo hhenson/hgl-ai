@@ -453,6 +453,40 @@ async fn a_part_that_an_unmarked_picture_names_outlives_the_writers_own_use_of_i
     }
 }
 
+// The writer's own write of the part had no answer, so only the part says whose it is.
+#[tokio::test]
+async fn a_part_that_the_writer_lost_the_answer_for_stays_for_an_unmarked_picture() {
+    let (_, old, new, counted) = pair();
+    let failing = rejection::RejectOnce::new(old.hub.clone());
+    let held = Ctx {
+        unit: "state".into(),
+        hub: failing.clone(),
+    };
+    let first = of("old");
+    apply(&first, &held, issue(101), 1).await;
+    let parts = async || {
+        let keys = old.hub.doc_keys("doc.state.picture.").await.unwrap();
+        BTreeSet::from_iter(keys)
+    };
+    let before = parts().await;
+    failing.fail_part(0, true);
+    apply(&first, &held, issue(102), 2).await;
+    assert!(failing.part_failed());
+    let after = parts().await;
+    let lost = after.difference(&before).next().unwrap();
+    let lost = lost.strip_prefix("doc.state.picture.").unwrap();
+
+    counted.refuse(Some(MARK));
+    round(&of("new"), &new).await;
+    let head = get(&old, "picture.head.new").await;
+    assert!(head.to_string().contains(lost));
+    for seq in 3..=4 {
+        apply(&first, &held, issue(100 + seq), seq).await;
+        assert_whole(&old, "new").await;
+        assert_whole(&old, "old").await;
+    }
+}
+
 // Of the other folds' pictures only the furthest stays.
 #[tokio::test]
 async fn parts_that_a_dropped_picture_got_after_the_list_are_removed() {
