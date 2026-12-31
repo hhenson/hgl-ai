@@ -489,13 +489,27 @@ impl Plan {
         };
         let same = |r: &Roll| r.unit == roll.unit && r.version == roll.version;
         let last = self.roll_of(&roll.unit);
-        if roll.set_at.is_some()
-            && !roll.adopted
-            && last.is_some_and(|(version, _)| *version == roll.version)
-            && !self.asks.values().any(|r| same(r) && r.set_at.is_some())
-        {
-            self.set_roll(&roll.unit, roll.instead_of.zip(roll.instead_at));
+        let last = last.filter(|(version, _)| *version == roll.version);
+        let Some(at) = last.map(|(_, at)| *at) else {
+            return;
+        };
+        // The last roll keeps its place and the prior version that its own request named,
+        // whichever of those for this version ends first.
+        if roll.set_at != Some(at) || roll.adopted {
+            return;
         }
+        // This one moved no host. Its roll gives way to the last one before it, as if it had
+        // never been: that of a request that still waits, or the one it found, whose request
+        // can have ended.
+        let others = self.asks.values().filter(|r| same(r));
+        let others = others.filter_map(|r| Some((r.set_at?, &r.version, &r.prior)));
+        let found = roll.instead_of.as_ref().zip(roll.instead_at);
+        let found = found.map(|(version, at)| (at, version, &roll.instead_prior));
+        let before = others.chain(found).max_by_key(|(at, ..)| *at);
+        let (before, prior) = before
+            .map(|(at, version, prior)| ((version.clone(), at), prior.clone()))
+            .unzip();
+        self.set_roll(&roll.unit, before, prior.flatten());
     }
 
     fn end(&mut self, id: &str, reason: &str, at: &str) -> Option<Roll> {
@@ -524,17 +538,25 @@ impl Plan {
         let mut others = self.asks.values().filter(|r| {
             r.unit == unit && Some(&r.version) == wanted && r.set_at.is_some() && !r.adopted
         });
-        let (instead_of, instead_at) = match (others.next(), self.roll_of(&unit)) {
-            (Some(other), _) => (other.instead_of.clone(), other.instead_at),
-            (_, Some((version, at))) => (Some(version.clone()), Some(*at)),
-            _ => (wanted.cloned(), None),
+        let (instead_of, instead_at, instead_prior) = match (others.next(), self.roll_of(&unit)) {
+            (Some(other), _) => (
+                other.instead_of.clone(),
+                other.instead_at,
+                other.instead_prior.clone(),
+            ),
+            (_, Some((version, at))) => {
+                let prior = self.prior_of(&unit).cloned();
+                (Some(version.clone()), Some(*at), prior)
+            }
+            _ => (wanted.cloned(), None, None),
         };
-        let at = self.seq;
+        let (at, prior) = (self.seq, ask.prior.clone());
         if let Some(ask) = self.asks.get_mut(id) {
             ask.set_at = Some(at);
             (ask.instead_of, ask.instead_at) = (instead_of, instead_at);
+            ask.instead_prior = instead_prior;
         }
-        self.set_roll(&unit, Some((version, at)));
+        self.set_roll(&unit, Some((version, at)), prior);
     }
 
     /// An order of `request`, if any, moved its host. A request for that
@@ -549,6 +571,7 @@ impl Plan {
         at: &str,
     ) {
         self.keep_target(op, request, hosts);
+        self.finish_rolls(hosts);
         let same = |r: &Roll| r.unit == op.unit && r.version == op.version;
         let met: Vec<_> = self
             .asks
@@ -590,7 +613,8 @@ impl Plan {
             && let Some(at) = roll.taken_at
             && self.roll_of(&op.unit).is_none_or(|(_, last)| *last <= at)
         {
-            self.set_roll(&op.unit, Some((op.version.clone(), at)));
+            let prior = roll.prior.clone();
+            self.set_roll(&op.unit, Some((op.version.clone(), at)), prior);
         }
     }
 
@@ -1118,6 +1142,9 @@ impl Proof<'_> {
             });
         }
         p.heads.retain(|_, versions| !versions.is_empty());
+        let used = live.iter().map(|(unit, version)| p.head(unit, version));
+        let used = used.map(String::from).collect();
+        p.line.prune(&used);
         let places = p.places.get_or_insert_default();
         for (unit, versions) in &mut places.landings {
             versions.retain(|version, _| known.contains(&(unit.clone(), version.clone())));
@@ -1418,7 +1445,7 @@ mod tests {
             let mut p = plan();
             p.main_versions.insert("builder".into(), version(1));
             p.places.get_or_insert_default();
-            p.set_roll("builder", Some((version(1), 5)));
+            p.set_roll("builder", Some((version(1), 5)), None);
             for (id, n) in [("b", 2), ("a", last)] {
                 p.seq += 10;
                 let version = version(n);
@@ -1518,10 +1545,10 @@ mod tests {
             let found = places.found.entry("builder".into()).or_default();
             found.insert(version.into());
         }
-        p.set_roll("builder", Some(("a".into(), 70)));
+        p.set_roll("builder", Some(("a".into(), 70)), None);
         let live = p.live_versions(&Map::new());
         assert!(live.contains(&("builder".into(), "l".into())), "{live:?}");
-        p.set_roll("builder", None);
+        p.set_roll("builder", None, None);
         assert_eq!(p.wanted["builder"], "l");
     }
 

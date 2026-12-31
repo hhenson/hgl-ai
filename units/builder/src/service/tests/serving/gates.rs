@@ -653,7 +653,12 @@ async fn waits_for_owner(site: &Site, id: &str) {
         .unwrap()
         .value;
     assert_eq!(row["status"], "queued", "{row}");
-    assert_eq!(row["reason"], format!("waits for the checkout of {FIRST}"));
+    assert!(
+        field(&row, "reason")
+            .unwrap()
+            .starts_with(&format!("waits for the checkout of {FIRST} (queue order: ")),
+        "{row}"
+    );
     assert!(!site.root.path().join("task/tmp").join(id).exists());
 }
 

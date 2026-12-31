@@ -16,6 +16,18 @@ would publish without publishing any event or writing the ledger.
 
 `hgl-ai watcher health` prints the service's own checks and fails where one does.
 
+## Partial state
+
+A live check catches up the held host, seat, task and pull request prefixes before
+evaluating them. A tick past `not_after` records its slot and skips the check.
+A row outside its schema is skipped. A failed catch-up, including malformed JSON,
+makes that prefix unavailable until a successful read. Independent checks continue.
+The ledger keeps incidents and observation times where the evidence is incomplete.
+
+Service health warns about the last check's unreadable inputs. The standalone
+`health` and `check` commands read current state. An incomplete `check` returns an
+error and includes `state_errors` alongside `stalls` in JSON.
+
 ## A stopped scheduler
 
 A stopped scheduler sends no tick. So the watcher keeps a deadline on
