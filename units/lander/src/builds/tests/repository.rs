@@ -5,6 +5,7 @@ use crate::{
     landing::Staged,
     plan::{self, State},
     queue::LandAsk,
+    tier::MemberPaths,
 };
 
 const RELEASE: &str = "[release]\npaths=['docs/releases']\nsteps=['full','mac-full']\n\
@@ -12,6 +13,15 @@ const RELEASE: &str = "[release]\npaths=['docs/releases']\nsteps=['full','mac-fu
 
 fn change(tests: &str, paths: &[&str]) -> Result<Change> {
     Change::of(tests, &paths.iter().map(|p| p.to_string()).collect())
+}
+
+/// A member whose merge changes what its branch does.
+fn member(paths: &BTreeSet<String>) -> MemberPaths {
+    MemberPaths {
+        fork: "e".repeat(40),
+        branch: paths.clone(),
+        merged: paths.clone(),
+    }
 }
 
 fn by_path(name: &str) -> Value {
@@ -95,7 +105,7 @@ async fn the_train_proves_the_comparison_of_the_actual_work_even_with_no_skips()
     let mut g = Gate::planned(json!([{"name":"unit"}]));
     let paths = BTreeSet::from(["layers.toml".into(), "docs/b".into()]);
     g.change = Some(
-        Change::union("", &[], &paths, &paths)
+        Change::union("", &[], &member(&paths), &paths)
             .unwrap()
             .for_train("this".into()),
     );
@@ -118,7 +128,7 @@ async fn a_release_in_the_first_member_still_needs_its_steps_at_the_tip() {
     let paths = &a | &b;
     g.build["asked"]["request"]["env"]["id"] = json!("gate-this-id");
     g.change = Some(
-        Change::union(RELEASE, &[a], &b, &paths)
+        Change::union(RELEASE, &[member(&a)], &member(&b), &paths)
             .unwrap()
             .for_train("this".into()),
     );
@@ -128,15 +138,73 @@ async fn a_release_in_the_first_member_still_needs_its_steps_at_the_tip() {
 #[test]
 fn ordinary_changes_can_share_a_gate_unless_a_member_edits_the_recipe() {
     let src = BTreeSet::from(["src/a".into()]);
-    let earlier = std::slice::from_ref(&src);
+    let earlier = &[member(&src)];
     let docs = BTreeSet::from(["docs/b".into()]);
-    Change::union(RELEASE, earlier, &docs, &(&src | &docs)).unwrap();
+    Change::union(RELEASE, earlier, &member(&docs), &(&src | &docs)).unwrap();
     for file in ["recipe.toml", "tests.toml"] {
         let edit = BTreeSet::from([file.into()]);
         let both = &src | &edit;
-        Change::union(RELEASE, &[], &edit, &edit).unwrap();
-        assert!(Change::union(RELEASE, earlier, &edit, &both).is_err());
-        assert!(Change::union(RELEASE, &[edit], &src, &both).is_err());
+        let recipe = member(&edit);
+        let change = Change::union(RELEASE, &[], &recipe, &edit).unwrap();
+        assert!(!change.hides_path());
+        assert!(Change::union(RELEASE, earlier, &recipe, &both).is_err());
+        assert!(Change::union(RELEASE, &[recipe], &member(&src), &both).is_err());
+        // Main already holds the edit, so the comparison does not show it. Forge still
+        // reads it in the branch.
+        let mut landed = member(&both);
+        landed.merged.clone_from(&src);
+        let change = Change::union(RELEASE, &[], &landed, &src).unwrap();
+        assert!(change.hides_path());
+        assert!(Change::union(RELEASE, &[member(&docs)], &landed, &(&src | &docs)).is_err());
+    }
+}
+
+/// hgl-ai#7195
+#[test]
+fn a_member_joins_when_main_already_holds_one_of_its_edits() {
+    let own = BTreeSet::from(["src/b".into()]);
+    let mut next = member(&BTreeSet::from(["src/b".into(), "src/shared".into()]));
+    next.merged.clone_from(&own);
+    let alone = Change::union(RELEASE, &[], &next, &own).unwrap();
+    assert!(alone.hides_path());
+    let docs = BTreeSet::from(["docs/a".into()]);
+    let other = [member(&docs)];
+    let both = &own | &docs;
+    Change::union(RELEASE, &other, &next, &both).unwrap();
+    let earlier = std::slice::from_ref(&next);
+    let change = Change::union(RELEASE, earlier, &other[0], &both).unwrap();
+    assert!(change.hides_path());
+    // An earlier member shows the shared edit to the builder.
+    let shared = [member(&next.branch)];
+    let change = Change::union(RELEASE, &shared, &next, &next.branch).unwrap();
+    assert!(!change.hides_path());
+    // What its merge does change has to be in the comparison.
+    let err = Change::union(RELEASE, &other, &next, &docs).unwrap_err();
+    assert!(err.to_string().contains("omits src/b"), "{err}");
+    next.merged.clear();
+    let err = Change::union(RELEASE, &other, &next, &docs).unwrap_err();
+    assert!(err.to_string().contains("changes nothing"), "{err}");
+}
+
+/// The builder did not see src/x, so a step for it can be among those left out.
+#[tokio::test]
+async fn a_path_that_only_the_branch_shows_needs_every_step() {
+    let own = BTreeSet::from(["src/b".into()]);
+    let mut next = member(&BTreeSet::from(["src/b".into(), "src/x".into()]));
+    next.merged.clone_from(&own);
+    for (plan, passes) in [
+        (json!([{"name":"unit"}]), true),
+        (json!([{"name":"unit"}, by_path("x")]), false),
+    ] {
+        let mut g = Gate::planned(plan);
+        g.build["asked"]["request"]["env"]["id"] = json!("gate-this-id");
+        let change = Change::union("", &[], &next, &own).unwrap();
+        g.change = Some(change.for_train("this".into()));
+        if passes {
+            g.pass().await.unwrap();
+        } else {
+            g.refused("does not show each path").await;
+        }
     }
 }
 
@@ -145,7 +213,7 @@ fn the_last_members_paths_cannot_hide_an_earlier_member() {
     let docs = BTreeSet::from(["docs/b".into()]);
     for path in ["native/a", "docs/releases/a", "tests.toml"] {
         let earlier = BTreeSet::from([path.into()]);
-        let err = Change::union(RELEASE, &[earlier], &docs, &docs).unwrap_err();
+        let err = Change::union(RELEASE, &[member(&earlier)], &member(&docs), &docs).unwrap_err();
         assert!(err.to_string().contains(path), "{err}");
     }
 }

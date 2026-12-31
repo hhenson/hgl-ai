@@ -85,6 +85,28 @@ struct Seat {
     turns: Vec<serde_json::Value>,
 }
 
+/// Whether a task in hand keeps places for its coming reviews (#7194).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stand {
+    /// A worker of it runs a turn or waits for a build, a test run or a helper,
+    /// or its author has a note to take.
+    Works,
+    /// Its Ready waits for review, sign-off or landing.
+    Asked,
+    /// Neither: it is blocked, held, or waits for a person.
+    Parked,
+}
+
+impl Stand {
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Self::Works => "in work",
+            Self::Asked => "review asked for",
+            Self::Parked => "parked",
+        }
+    }
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct Snapshot {
     pub(crate) labels: BTreeMap<Task, Vec<String>>,
@@ -107,6 +129,8 @@ pub struct Snapshot {
     /// The tasks with a worker that an open question to the owner holds,
     /// whoever asked it (question.rs).
     pub(crate) asked: BTreeSet<Task>,
+    /// How the other tasks in hand stand. One that is not in it keeps its places.
+    pub stands: BTreeMap<Task, Stand>,
     /// Hosts whose bridge gave no answer to a bind of another task.
     pub(crate) silent: BTreeSet<String>,
     /// The tasks with a seat document that cannot be read, and why. Each goes
@@ -331,13 +355,18 @@ impl Snapshot {
         let own = self.workers.iter();
         let own = own.filter(|(w, h)| w.task == *task && !h.cleared);
         let mut asks = self.asked.contains(task);
-        for (w, h) in own {
-            if h.busy || self.ask_open(w) {
-                return false;
-            }
+        for (_, h) in own {
             asks |= h.asks_owner;
         }
-        asks && !self.pending.keys().any(|w| w.task == *task)
+        asks && !self.at_work(task)
+    }
+
+    /// Whether a worker of the task runs a turn, waits for a build, a test run or
+    /// a helper, or is about to be bound.
+    pub(crate) fn at_work(&self, task: &Task) -> bool {
+        let mut own = self.workers.iter().filter(|(w, _)| w.task == *task);
+        own.any(|(w, h)| !h.cleared && (h.busy || self.ask_open(w)))
+            || self.pending.keys().any(|w| w.task == *task)
     }
 
     /// The tasks with a worker bound or about to be. The implementor's binding
@@ -371,6 +400,14 @@ impl Snapshot {
     /// the reviews of the others, which still hold the places they have.
     pub(crate) fn readable(&self, mut tasks: BTreeSet<Task>) -> BTreeSet<Task> {
         tasks.retain(|t| !self.unread.contains_key(t));
+        tasks
+    }
+
+    /// Those of these tasks that a pick for `own` keeps review places for. A
+    /// parked one takes its places again when it goes on.
+    pub(crate) fn keeping(&self, tasks: BTreeSet<Task>, own: &Task) -> BTreeSet<Task> {
+        let mut tasks = self.readable(tasks);
+        tasks.retain(|t| t == own || self.stands.get(t) != Some(&Stand::Parked));
         tasks
     }
 

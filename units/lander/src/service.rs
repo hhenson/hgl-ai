@@ -166,6 +166,8 @@ struct Lane {
     review_ancestry: BTreeMap<(String, String), bool>,
     /// Conflicts that cannot be decided on this look's view of main.
     main_wait: BTreeMap<String, (String, String)>,
+    /// Why the last formation that tried an ask left it out of the gate.
+    passed_over: BTreeMap<String, String>,
     train_recheck_at: Option<Time>,
     refused_push: bool,
     /// Synthetic gate heads must never be treated as old PR heads.
@@ -213,6 +215,7 @@ impl Lane {
             merges: BTreeMap::new(),
             review_ancestry: BTreeMap::new(),
             main_wait: BTreeMap::new(),
+            passed_over: BTreeMap::new(),
             train_recheck_at: None,
             refused_push: false,
             train_tip: None,
@@ -1868,6 +1871,7 @@ impl Lander {
         lane.pending_gates.retain(|gates| !gates.is_empty());
         lane.merges.retain(|request, _| open(request));
         lane.changes.retain(|request, _| open(request));
+        lane.passed_over.retain(|request, _| open(request));
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
         let selected = s.train_repositories.contains(&lane.repo) || lane.flow_destination;
@@ -3417,17 +3421,15 @@ impl Lander {
             checks: s.checks.as_deref(),
         };
         let targets = if let Some(e) = unplanned {
-            if lane.train.is_some() && !plan::whole(&j.rows) {
-                j.member_paths = Some(changes);
-            }
             Err(e)
         } else if lane.train.is_some() && !plan::whole(&j.rows) {
-            let result = source.member_targets(&unit, &changes).await;
-            j.member_paths = Some(changes);
-            result
+            source.member_targets(&unit, &changes).await
         } else {
             Box::pin(source.targets(&unit)).await
         };
+        if lane.train.is_some() {
+            j.member_paths = Some(changes);
+        }
         let gate = match targets {
             Ok(targets) => {
                 j.targets = targets;

@@ -423,6 +423,8 @@ impl Stamp {
 #[derive(Default)]
 pub(crate) struct Current<'a> {
     pub head: Option<&'a String>,
+    /// The EVT place that made this the head.
+    since: At,
     pub push: Option<u64>,
     pub ready_after: At,
     /// The EVT place after which receipts and refusals can count. An opening
@@ -770,6 +772,16 @@ impl Pull {
         self.stamps().first().map(|(at, _)| *at).unwrap_or_default()
     }
 
+    /// Whether the forge has named this head, and the PR has moved on to another one
+    /// since this place. An update that comes late brings no head back.
+    pub fn left(&self, head: &str, at: At) -> bool {
+        let now = self.current();
+        let named = |s: &Stamp| s.head.as_ref().is_some_and(|h| h == head);
+        now.head.is_some_and(|h| h != head)
+            && now.since.newer(&at)
+            && self.stamps().iter().any(|(_, s)| named(s))
+    }
+
     // A skipped push can make even a same-head supplement stale. Cache
     // the selected payload, and recover a reselected original by EVT ID.
     // EVT can expire before the journal. Missing paths leave the decision
@@ -890,6 +902,7 @@ impl Pull {
                 };
                 c = Current {
                     head,
+                    since: if same { c.since } else { place },
                     ready_after: place,
                     evidence_after,
                     returned,
@@ -965,6 +978,7 @@ impl Pull {
                 pending_read = None;
                 established = false;
                 c.head = Some(head);
+                c.since = place;
             }
             c.had_binding_or_read |= binding_or_read;
             if let Some(push) = push

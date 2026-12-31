@@ -1093,20 +1093,26 @@ mod train {
         overlap_dispatch(true).await
     }
 
-    // The second merge changes only b relative to the first merge, but
-    // both branches made the same edit to x relative to the merge base.
-    async fn identical_edit() -> Result<(Run, String)> {
-        let (run, _) = repository_sharing(
+    /// Two branches that made the same edit to x, and the passed gate of the first `asked`.
+    async fn shared_edit(asked: usize) -> Result<(Run, Vec<Draft>, Vec<Staged>)> {
+        let (run, later) = repository_sharing(
             TESTS,
             &["src/a", "src/b"],
-            2,
+            asked,
             Work::Slow("repository"),
             Some("src/x"),
         )
         .await?;
         let (all, _) = run.lander.preview_train_gate("demo").await?;
-        assert_eq!(all.len(), 2);
-        pass_tip(&run, &all[1]).await?;
+        assert_eq!(all.len(), asked);
+        pass_tip(&run, &all[asked - 1]).await?;
+        Ok((run, later, all))
+    }
+
+    // The second merge changes only b relative to the first merge, but
+    // both branches made the same edit to x relative to the merge base.
+    async fn identical_edit() -> Result<(Run, String)> {
+        let (run, _, all) = shared_edit(2).await?;
         run.hub.cut(LANDED, 0);
         assert!(run.lander.exercise_train("demo").await.is_err());
         let doc = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
@@ -1192,6 +1198,48 @@ mod train {
             assert_eq!(proof["members"][i]["merge"], m.merge);
             assert_eq!(proof["members"][i]["head"], m.head);
         }
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    /// hgl-ai#7195: main holds the edit of x by the time that the second is judged.
+    #[tokio::test]
+    async fn a_change_joins_the_next_train_after_one_of_its_edits_landed() -> Result<()> {
+        let (run, later, _) = shared_edit(1).await?;
+        assert!(run.lander.exercise_train("demo").await?);
+        assert_eq!(landings(&run.hub), [34]);
+        dispatch_later(&run, later, 35).await?;
+        assert_eq!(landings(&run.hub), [34, 35]);
+        // The builder does not see x for the second, so it may not choose by path.
+        let full = |m: &Message| m.body["full"] == true;
+        let asked: Vec<_> = stated(&run.hub, GATE).iter().map(full).collect();
+        assert_eq!(asked, [false, false, true, true]);
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    /// All that #35 changes is in #34. The gate goes on without it, and it says so.
+    #[tokio::test]
+    async fn a_member_that_is_passed_over_keeps_its_reason_behind_the_gate() -> Result<()> {
+        let (run, _) = repository_sharing(
+            TESTS,
+            &["src/a", "src/x", "src/c"],
+            3,
+            Work::Slow("repository"),
+            Some("src/x"),
+        )
+        .await?;
+        live::enable(&run, 16, 4)?;
+        run.until(|hub| {
+            told(hub, 35).last().is_some_and(|m| {
+                let why = row(m, 5).1;
+                why.contains("waiting for the preceding train to land")
+                    && why.contains("its merge changes nothing")
+            })
+        })
+        .await?;
+        assert_eq!(live::saved_tip(&run).await?.pr, 36);
+        assert!(stated(&run.hub, REFUSED).is_empty());
         run.running.stop().await?;
         Ok(())
     }
