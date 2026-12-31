@@ -80,6 +80,32 @@ impl Against {
         self.until.filter(|_| window)
     }
 
+    pub(crate) fn cause(&self) -> Option<Cause> {
+        self.refusal.cause
+    }
+
+    /// When it can end by itself, if a time still to come is known.
+    pub(crate) fn ends(&self, now: Time) -> Option<Time> {
+        self.until.filter(|t| *t > now)
+    }
+
+    /// For a person, after the name of the account.
+    pub(crate) fn told(&self) -> String {
+        match self.refusal.cause {
+            Some(Cause::Spent) => match (self.window.scope.as_deref(), &self.window.window) {
+                (None | Some("all"), Some(window)) => format!("{window} is spent"),
+                (Some(scope), Some(window)) => format!("{scope} {window} is spent"),
+                (_, None) => "the vendor's limit is reached".into(),
+            },
+            Some(Cause::Hold) => match &self.detail {
+                Some(why) => format!("held: {why}"),
+                None => "held".into(),
+            },
+            Some(Cause::SignedOut) => "signed out".into(),
+            _ => self.refusal.why.clone(),
+        }
+    }
+
     pub(crate) fn is_spent(&self) -> bool {
         self.refusal.cause == Some(Cause::Spent)
     }
@@ -127,6 +153,11 @@ pub(crate) struct Standing {
 }
 
 impl Standing {
+    pub(crate) fn all(self) -> impl Iterator<Item = Against> {
+        let holds = self.signed_out.into_iter().chain(self.holds);
+        holds.chain(self.limits).chain(self.usage)
+    }
+
     pub(crate) fn is_signed_out(&self) -> bool {
         self.signed_out.is_some()
     }

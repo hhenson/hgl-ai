@@ -48,6 +48,8 @@ static FILES: LazyLock<Value> = LazyLock::new(|| {
         "common" / "binding.v1",
         "coordinator" / "evt.coordinator.decision.v2",
         "coordinator" / "override.coordinator.v2",
+        "coordinator" / "override.coordinator.v3",
+        "coordinator" / "req.coordinator.move.v1",
         "coordinator" / "req.coordinator.again.v1",
         "coordinator" / "req.coordinator.ready-placement.v1",
         "coordinator" / "ready-placement-answer.v1",

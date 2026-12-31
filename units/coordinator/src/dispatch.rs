@@ -51,6 +51,7 @@ pub(crate) use held::Questions;
 pub use reading::Kept;
 pub(crate) use reading::{Reading, Text};
 pub use refill::Refiller;
+pub(crate) use routing::control;
 pub use triage::watch_retries;
 
 pub(crate) const KEY: &str = "doc.coordinator.pool";
@@ -1415,9 +1416,10 @@ impl Dispatch {
                 ]
                 .concat(),
             )
-            .ways(&step::WAYS)
-            // The kit's own ways come at v1 too, as they did before the step.
-            .override_versions(&[1, 2])
+            .ways(&[&step::WAYS[..], &crate::place::WAYS].concat())
+            // The kit's own ways come at v1 too, as they did before the step. Those of a
+            // standing role are of v3.
+            .override_versions(&[1, 2, 3])
             .start(self)
             .await
     }
@@ -3754,8 +3756,22 @@ impl Unit for Dispatch {
             .take_step(ctx.hub.as_ref(), req, ov)
             .await
     }
+    async fn way_or_later(&self, ctx: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
+        if !crate::place::WAYS.contains(&ov.way.as_str()) {
+            return Some(self.way(ctx, req, ov).await);
+        }
+        self.tuning.refresh();
+        let reading = || Reading::new(&self.kept, self.tuning.get());
+        let tries = self.tuning.get().step_tries;
+        Box::pin(crate::place::way(ctx.hub.as_ref(), reading, req, tries)).await
+    }
     async fn request(&self, ctx: &Ctx, req: &Message) -> Reply {
         self.tuning.refresh();
+        if req.env.kind == crate::place::MOVE {
+            let reading = || Reading::new(&self.kept, self.tuning.get());
+            let tries = self.tuning.get().step_tries;
+            return Box::pin(crate::place::request(ctx.hub.as_ref(), reading, req, tries)).await;
+        }
         if req.env.kind == crate::ready_placement::REQUEST {
             return crate::ready_placement::answer(req, self.tuning.get());
         }

@@ -133,6 +133,9 @@ pub struct Snapshot {
     pub stands: BTreeMap<Task, Stand>,
     /// Hosts whose bridge gave no answer to a bind of another task.
     pub(crate) silent: BTreeSet<String>,
+    /// By its seat, where each standing role serves (place.rs). One that is not in
+    /// it serves at its row's own account.
+    pub(crate) serves: BTreeMap<String, crate::allowance::Offered>,
     /// The tasks with a seat document that cannot be read, and why. Each goes
     /// no further until it can. No other task waits for it.
     pub(crate) unread: BTreeMap<Task, String>,
@@ -530,18 +533,42 @@ impl Counts {
 impl Pool<'_> {
     /// The places that control seats hold. No end of a task frees them.
     pub(crate) fn seats(&self) -> Counts {
+        self.seats_but(None)
+    }
+
+    /// The same without the place of this one.
+    fn seats_but(&self, without: Option<&str>) -> Counts {
         let mut counts = Counts::default();
         for seat in &self.rules.seat {
-            if let (Some(account), Some(model)) = (&seat.account, &seat.model) {
-                counts.add(account, model);
+            if let (Some(account), Some(model)) = (&seat.account, &seat.model)
+                && Some(seat.name.as_str()) != without
+            {
+                match self.snapshot.serves.get(&seat.name) {
+                    Some(at) => counts.add(&at.account, &at.model),
+                    None => counts.add(account, model),
+                }
             }
         }
         counts
     }
 
+    /// The places taken by all but this standing role.
+    pub(crate) fn counts_but(&self, seat: &str) -> Counts {
+        self.counted(self.seats_but(Some(seat)), None, &BTreeSet::new())
+    }
+
     /// The places taken, without those of a worker that is to be replaced.
     pub(crate) fn counts(&self, replacing: Option<&Worker>, landed: &BTreeSet<Task>) -> Counts {
-        let mut counts = self.seats();
+        self.counted(self.seats(), replacing, landed)
+    }
+
+    /// These places, and those of the workers.
+    fn counted(
+        &self,
+        mut counts: Counts,
+        replacing: Option<&Worker>,
+        landed: &BTreeSet<Task>,
+    ) -> Counts {
         let s = self.snapshot;
         for (w, h) in &s.workers {
             if Some(w) == replacing || h.cleared || s.ended(&w.task) || landed.contains(&w.task) {

@@ -257,9 +257,76 @@ impl Policy {
         let guards = self.guards(login, runtime, model);
         lowest(guards.flat_map(|g| g.limits(model)))
     }
+
+    /// Whether a window of this scope counts for the model. A vendor may report a
+    /// model under a scope of its own (AGY: `gemini`). Only a guard says which scope
+    /// holds the model.
+    fn applies(&self, login: &str, runtime: &str, model: &str, scope: &str) -> bool {
+        scope == "all"
+            || scope == model
+            || self
+                .guards(login, runtime, model)
+                .any(|g| g.limits(model).any(|l| l.scope == scope))
+    }
+}
+
+/// What is used of a window, and the figure at which it stops the model.
+#[derive(Clone, Debug)]
+pub(crate) struct Used {
+    pub window: String,
+    pub pct: f64,
+    /// 100 where the rules have no figure.
+    pub stop: f64,
+}
+
+impl Used {
+    /// What is left, as a share of the stop in percent.
+    pub fn left(&self) -> f64 {
+        if self.stop > 0.0 {
+            (self.stop - self.pct) / self.stop * 100.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Whether more than this share is left. It multiplies only, so a figure that is
+    /// exactly at the margin is.
+    pub fn over(&self, share: f64) -> bool {
+        (self.stop - self.pct) * 100.0 > share * self.stop
+    }
+
+    /// Whether at least this share is left.
+    pub fn at_least(&self, share: f64) -> bool {
+        self.stop > 0.0 && (self.stop - self.pct) * 100.0 >= share * self.stop
+    }
 }
 
 impl Rules {
+    /// Each window that counts for this model on the account, by its newest reading.
+    /// Whether that reading is good is what `against` says.
+    pub(crate) fn windows(
+        &self,
+        login: &str,
+        account: &Account,
+        model: &str,
+        records: &[UsageRecord],
+    ) -> Vec<Used> {
+        let policy = &self.usage_dispatch;
+        let Some(record) = reading(login, account, policy, records) else {
+            return Vec::new();
+        };
+        let stops = policy.stops(login, &account.runtime, model);
+        let applies = |b: &&Bucket| policy.applies(login, &account.runtime, model, &b.scope);
+        let used = |b: &Bucket| Used {
+            window: format!("{} {}", b.scope, b.window),
+            pct: b.used_pct,
+            stop: *stops
+                .get(&(b.scope.as_str(), b.window.as_str()))
+                .unwrap_or(&100.0),
+        };
+        record.buckets.iter().filter(applies).map(used).collect()
+    }
+
     /// A quota end on any login guarded by this vendor account invalidates
     /// earlier readings for all of them. Use each login's current host.
     fn spent_by_turn(
@@ -426,20 +493,8 @@ impl Rules {
                 }
             }
         }
-        // A vendor may report a model under a scope of its own (AGY: `gemini`).
-        // Only a guard says which scope holds the model.
-        let applies = |scope: &str| {
-            scope == "all"
-                || scope == model
-                || policy
-                    .guards(login, &record.runtime, model)
-                    .any(|g| g.limits(model).any(|l| l.scope == scope))
-        };
-        let counted: Vec<_> = record
-            .buckets
-            .iter()
-            .filter(|b| applies(&b.scope))
-            .collect();
+        let applies = |b: &&Bucket| policy.applies(login, &record.runtime, model, &b.scope);
+        let counted: Vec<_> = record.buckets.iter().filter(applies).collect();
         let pct = if counted.is_empty() && !record.buckets.is_empty() {
             let scopes: BTreeSet<_> = record.buckets.iter().map(|b| &b.scope).collect();
             let why = format!(
