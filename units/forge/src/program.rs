@@ -37,39 +37,54 @@ fn route(ctx: &Ctx) -> anyhow::Result<Target> {
     }
 }
 
-/// The words of a command line, without the flags that the kit takes out of it.
-fn words(args: &[String]) -> Vec<&str> {
-    let mut words = Vec::new();
+/// The words of a command line, and whether it has `--json` or a request. A flag without its
+/// file is the kit's usage error. Nothing is opened or read.
+fn words(args: &[String]) -> Result<(Vec<&str>, bool), Usage> {
+    let (mut words, mut flagged) = (Vec::new(), false);
     let mut rest = args.iter().map(String::as_str);
     while let Some(arg) = rest.next() {
         match arg {
-            "--json" => {}
-            "--host-file" | "--request" => drop(rest.next()),
-            _ if arg.starts_with("--host-file=") || arg.starts_with("--request=") => {}
+            "--json" => flagged = true,
+            "--host-file" | "--request" => {
+                rest.next()
+                    .ok_or_else(|| Usage(format!("{arg} needs a file")))?;
+                flagged |= arg == "--request";
+            }
+            _ if arg.starts_with("--host-file=") => {}
+            _ if arg.starts_with("--request=") => flagged = true,
             _ => words.push(arg),
         }
     }
-    words
+    Ok((words, flagged))
 }
 
 /// Why the client of a Mac does not do this. There only what goes by the relay of a seat's
-/// turn works: no credential of the forge or of the hub is read.
-fn refusal(args: &[String], turn: bool) -> Option<&'static str> {
-    match words(args).as_slice() {
-        ["receive", ..] => Some("the forge's hook runs on Linux only"),
-        [] | ["serve", ..] => Some("the adaptor runs on Linux only: here is the client of a turn"),
-        ["forge", ..] => Some("`hgl-ai forge` runs on Linux only: no turn's relay takes it"),
-        ["issues", ..] if !turn => {
-            Some("on a Mac `hgl-ai issues` works in a seat's turn only, by its relay")
+/// turn works: no credential of the forge or of the hub is read. What is wrong on Linux too
+/// is the same usage error here.
+fn refusal(args: &[String], turn: bool) -> Option<anyhow::Error> {
+    let (words, flagged) = match words(args) {
+        Ok(read) => read,
+        Err(usage) => return Some(usage.into()),
+    };
+    let why = match words.as_slice() {
+        ["receive", ..] => "the forge's hook runs on Linux only",
+        [] | ["serve"] if !flagged => {
+            "the adaptor runs on Linux only: here is the client of a turn"
         }
-        _ => None,
-    }
+        ["forge", ..] => "`hgl-ai forge` runs on Linux only: no turn's relay takes it",
+        ["issues", ..] if !turn => {
+            "on a Mac `hgl-ai issues` works in a seat's turn only, by its relay"
+        }
+        ["issues" | "health", ..] | ["help", "issues" | "forge", ..] => return None,
+        _ => return Some(Usage(USAGE.into()).into()),
+    };
+    Some(anyhow::anyhow!(why))
 }
 
 /// Refuse what the client of a Mac does not do, before the kit reads a request: its file can
 /// be missing, and standard input can stay open. Gives the exit code.
 fn refused(args: &[String], turn: bool, out: &mut dyn Write, err: &mut dyn Write) -> Option<i32> {
-    let why = anyhow::anyhow!(refusal(args, turn)?);
+    let why = refusal(args, turn)?;
     let mut nothing = std::io::empty();
     let code = command::run_parsed(&Program, args, Err(why), &mut nothing, out, err);
     Some(code)
@@ -220,32 +235,51 @@ mod tests {
             let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let code = refused(&args, turn, &mut out, &mut err)?;
-            assert_eq!((code, out.len()), (EXIT_FAIL, 0), "{args:?}");
-            Some(String::from_utf8(err).unwrap())
+            assert!(out.is_empty(), "{args:?}");
+            Some((code, String::from_utf8(err).unwrap()))
         };
         // Refused in a turn too. No request is read: this one is not there.
         for args in [
             &[][..],
             &["serve"],
-            &["serve", "--request", "-"],
             &["--host-file", "f.toml", "serve"],
-            &["--host-file=f.toml", "--request=no-such-file"],
+            &["--host-file=f.toml"],
             &["receive", "state"],
             &["forge", "override"],
             &["--request", "no-such-file", "forge", "override"],
         ] {
             for turn in [false, true] {
-                let why = call(args, turn).unwrap();
+                let (code, why) = call(args, turn).unwrap();
+                assert_eq!(code, EXIT_FAIL, "{args:?}");
                 assert!(why.contains("on Linux only"), "{args:?}: {why}");
             }
         }
         for args in [&["issues", "find", "x"][..], &["issues", "show", "demo#1"]] {
             assert_eq!(call(args, true), None);
-            let why = call(args, false).unwrap();
+            let (code, why) = call(args, false).unwrap();
+            assert_eq!(code, EXIT_FAIL, "{args:?}");
             assert!(why.contains("in a seat's turn only"), "{why}");
         }
-        for args in [&["help", "issues"][..], &["health"], &["other"]] {
+        for args in [&["help", "issues"][..], &["help", "forge"], &["health"]] {
             assert_eq!(call(args, false), None, "{args:?}");
+        }
+        // What is wrong on Linux too, in the same words. It reads no request either.
+        for (args, says) in [
+            (&["serve", "--host-file"][..], "--host-file needs a file"),
+            (&["issues", "find", "--request"], "--request needs a file"),
+            (&["serve", "extra"], USAGE),
+            (&["serve", "--json"], USAGE),
+            (&["--json"], USAGE),
+            (&["serve", "--request", "-"], USAGE),
+            (&["--request=no-such-file"], USAGE),
+            (&["other"], USAGE),
+            (&["help"], USAGE),
+        ] {
+            for turn in [false, true] {
+                let (code, why) = call(args, turn).unwrap();
+                assert_eq!(code, EXIT_USAGE, "{args:?}: {why}");
+                assert_eq!(why, format!("forge: {says}\n"), "{args:?}");
+            }
         }
     }
 
