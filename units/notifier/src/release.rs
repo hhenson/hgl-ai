@@ -32,7 +32,7 @@ impl Limits {
         } else if self.headlines > 1 {
             self.headlines -= 1;
         } else if self.listed > 1 {
-            self.listed -= 1;
+            self.listed -= (self.listed / 16).max(1);
         } else {
             return false;
         }

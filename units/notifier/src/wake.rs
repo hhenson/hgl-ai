@@ -1045,14 +1045,10 @@ impl Waker {
     pub(crate) async fn check(&self, reads: impl Fn(&str) -> bool) -> Check {
         let hub = self.hub.as_ref();
         let fix = "see hgl-ai rules show and hgl-ai notifier wakes";
-        let most = self
-            .live
-            .effective(self.hub.as_ref())
-            .await
-            .tuning
-            .wake_row_bytes as usize;
+        let (rules, settings, _) = self.live.read_rules(hub).await;
+        let most = settings.tuning.wake_row_bytes as usize;
         let read = async {
-            let rules = hub.doc_get(RULES).await.map_err(|e| e.to_string())?;
+            let rules = rules.map_err(|e| e.to_string())?;
             let rules = rules.ok_or_else(|| format!("{RULES} is not there"))?;
             let wakes = Wakes::of(&rules.value)?;
             let (mut record, _) = load(hub).await.map_err(|e| e.to_string())?;

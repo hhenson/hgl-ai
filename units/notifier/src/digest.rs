@@ -242,6 +242,15 @@ impl Summary {
         for q in self.questions.iter_mut().skip(questions) {
             q.title.clear();
         }
+        // Reserve space for the questions that can be shown before spilling any.
+        let overflow_candidates = self
+            .questions
+            .split_off(questions.min(self.questions.len()));
+        while json_bytes(self) > max_bytes && listed > 0 {
+            listed /= 2;
+            self.limit_lists(listed);
+        }
+        self.questions.extend(overflow_candidates);
         let mut omitted = Vec::new();
         while json_bytes(self) > max_bytes && !self.questions.is_empty() {
             let drop_n = (self.questions.len() / 8).max(1);
@@ -250,10 +259,6 @@ impl Summary {
                 omitted.push(q);
             }
             self.extra_questions += drop_n;
-        }
-        while json_bytes(self) > max_bytes && listed > 0 {
-            listed /= 2;
-            self.limit_lists(listed);
         }
         omitted.reverse();
         omitted
@@ -1609,9 +1614,9 @@ impl Limits {
         if self.chars > LEAST_CHARS {
             self.chars = (self.chars / 2).max(LEAST_CHARS);
         } else if self.questions > 1 {
-            self.questions -= 1;
+            self.questions -= (self.questions / 16).max(1);
         } else if self.listed > 1 {
-            self.listed -= 1;
+            self.listed -= (self.listed / 16).max(1);
         } else {
             return false;
         }
@@ -1950,6 +1955,32 @@ mod tests {
         assert_eq!(priority, Priority::High);
         assert!(title.starts_with("Digest: 1500 p2 questions, 25 landed\n"));
         assert!(title.len() + link.len() <= release::MOST_BYTES);
+    }
+
+    #[test]
+    fn oversized_lists_leave_room_for_displayable_questions() {
+        let tuning = Tuning {
+            digest_listed: 100,
+            digest_questions: 2,
+            ..Tuning::default()
+        };
+        let mut summary = Summary {
+            questions: (0..4)
+                .map(|id| Question {
+                    id: id.to_string(),
+                    seat: "seat-a".into(),
+                    title: format!("Question {id}"),
+                })
+                .collect(),
+            landings: vec!["x".repeat(100); 100],
+            ..Summary::default()
+        };
+        let omitted = summary.compact_with(200, &tuning, 512);
+        assert!(json_bytes(&summary) <= 512);
+        assert_eq!(summary.questions.len() + omitted.len(), 4);
+        assert_eq!(summary.questions[0].title, "Question 0");
+        assert_eq!(summary.questions[1].title, "Question 1");
+        assert_eq!(summary.landings.len() + summary.extra_landings, 100);
     }
 
     async fn compact_item(

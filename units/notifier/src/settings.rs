@@ -11,8 +11,8 @@ use std::{
 };
 
 use hgl_ai_kit::{
-    Check, Hub,
-    hub::{About, is_repo},
+    Check, Doc, Hub, Revision,
+    hub::{self, About, is_repo},
     settings,
 };
 use serde::Serialize;
@@ -258,10 +258,15 @@ pub struct Settings {
     pub tuning: Tuning,
 }
 
-fn repositories(v: &Value) -> Result<Vec<String>, String> {
-    let name = |v: &Value| v.as_str().filter(|s| is_repo(s)).map(str::to_owned);
-    v.as_array()
-        .and_then(|list| list.iter().map(name).collect())
+fn repositories<'a>(
+    values: Option<impl Iterator<Item = Option<&'a str>>>,
+) -> Result<Vec<String>, String> {
+    values
+        .and_then(|values| {
+            values
+                .map(|value| value.filter(|s| is_repo(s)).map(str::to_owned))
+                .collect()
+        })
         .ok_or_else(|| "gate_speed is not a list of repositories".into())
 }
 
@@ -312,7 +317,10 @@ impl Settings {
                 Some(Err(why)) => bad.push(why),
             }
         }
-        match table.get("gate_speed").map(repositories) {
+        match table
+            .get("gate_speed")
+            .map(|v| repositories(v.as_array().map(|values| values.iter().map(Value::as_str))))
+        {
             None => self.gate_speed.clear(),
             Some(Ok(repos)) => self.gate_speed = repos,
             Some(Err(why)) => bad.push(why),
@@ -386,19 +394,11 @@ impl Settings {
             }
         }
         if let Some(repos) = section.get("gate_speed") {
-            self.gate_speed = repos
-                .as_array()
-                .and_then(|repos| {
-                    repos
-                        .iter()
-                        .map(|repo| {
-                            repo.as_str()
-                                .filter(|repo| is_repo(repo))
-                                .map(str::to_owned)
-                        })
-                        .collect()
-                })
-                .ok_or("gate_speed must be a list of repositories")?;
+            self.gate_speed = repositories(
+                repos
+                    .as_array()
+                    .map(|values| values.iter().map(Json::as_str)),
+            )?;
         }
         Ok(())
     }
@@ -473,18 +473,25 @@ fn rule_integer(
 
 #[derive(Default)]
 struct Operating {
+    issued: u64,
+    applied: u64,
+    revision: Option<Revision>,
     last: Option<(Tuning, Vec<String>)>,
     bad: Option<String>,
 }
 
 impl Operating {
-    fn effective(&mut self, mut local: Settings, rules: Result<&Json, String>) -> Settings {
+    fn effective(&mut self, local: Settings, rules: Result<&Json, String>) -> Settings {
         let mut proposed = local.clone();
         self.bad = rules.and_then(|rules| proposed.apply_rules(rules)).err();
         if self.bad.is_none() {
             self.last = Some((proposed.tuning, proposed.gate_speed.clone()));
             return proposed;
         }
+        self.last_usable(local)
+    }
+
+    fn last_usable(&self, mut local: Settings) -> Settings {
         if let Some((tuning, repos)) = &self.last {
             local.tuning = *tuning;
             local.gate_speed.clone_from(repos);
@@ -492,7 +499,7 @@ impl Operating {
         local
     }
 
-    fn check(&self, settings: &Settings) -> Check {
+    fn check(settings: &Settings, bad: Option<&str>) -> Check {
         let t = settings.tuning;
         let shown = format!(
             "gate_speed {:?}, {}, wake_gather_minutes {}, gate_speed_hours {}, target_ms {}, digest.questions {}, digest.listed {}, release.listed {}",
@@ -505,7 +512,7 @@ impl Operating {
             t.digest_listed,
             t.release_listed
         );
-        match &self.bad {
+        match bad {
             Some(why) => Check::warn(
                 "operating settings",
                 format!("{why}; in force: {shown}"),
@@ -521,7 +528,7 @@ impl Operating {
 pub struct Live {
     path: Option<PathBuf>,
     state: Mutex<InForce>,
-    operating: tokio::sync::Mutex<Operating>,
+    operating: Mutex<Operating>,
 }
 
 #[derive(Default)]
@@ -577,26 +584,54 @@ impl Live {
     }
 
     pub(crate) async fn effective(&self, hub: &dyn Hub) -> Settings {
-        let mut operating = self.operating.lock().await;
-        self.read_operating(hub, &mut operating).await
+        self.read_rules(hub).await.1
     }
 
-    pub(crate) async fn operating_check(&self, hub: &dyn Hub) -> (Settings, Check) {
-        let mut operating = self.operating.lock().await;
-        let settings = self.read_operating(hub, &mut operating).await;
-        let check = operating.check(&settings);
-        (settings, check)
-    }
-
-    async fn read_operating(&self, hub: &dyn Hub, operating: &mut Operating) -> Settings {
+    pub(crate) async fn read_rules(
+        &self,
+        hub: &dyn Hub,
+    ) -> (hub::Result<Option<Doc>>, Settings, Option<String>) {
+        let request = {
+            let mut operating = self
+                .operating
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            operating.issued += 1;
+            operating.issued
+        };
         let rules = hub.doc_get(crate::service::RULES).await;
-        operating.effective(
-            self.refresh(),
-            rules
-                .as_ref()
-                .map(|doc| doc.as_ref().map_or(&Json::Null, |doc| &doc.value))
-                .map_err(|_| "could not read the rules record".into()),
-        )
+        let local = self.refresh();
+        let mut operating = self
+            .operating
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let revision = rules
+            .as_ref()
+            .ok()
+            .and_then(|doc| doc.as_ref())
+            .map(|doc| doc.revision);
+        // A delayed read must not roll back a newer policy. Keep the revision
+        // watermark even when a read fails or finds no document.
+        let stale = request < operating.applied
+            || revision.is_some_and(|new| operating.revision.is_some_and(|old| new < old));
+        let settings = if stale {
+            operating.last_usable(local)
+        } else {
+            operating.applied = request;
+            operating.revision = revision.or(operating.revision);
+            operating.effective(
+                local,
+                rules
+                    .as_ref()
+                    .map(|doc| doc.as_ref().map_or(&Json::Null, |doc| &doc.value))
+                    .map_err(|_| "could not read the rules record".into()),
+            )
+        };
+        (rules, settings, operating.bad.clone())
+    }
+
+    pub(crate) fn operating_check(settings: &Settings, bad: Option<&str>) -> Check {
+        Operating::check(settings, bad)
     }
 
     /// The values in force, and what the file asks for in vain.
@@ -641,6 +676,34 @@ mod tests {
             Some("effective retry_min_seconds exceeds retry_max_seconds")
         );
         assert_eq!(operating.effective(local.clone(), Ok(&Json::Null)), local);
+    }
+
+    #[tokio::test]
+    async fn a_delayed_rules_read_does_not_hold_up_another_reader() {
+        let bus = hgl_ai_kit::hub::memory::MemoryHub::scripted().0;
+        let live = Live::default();
+        let hub = bus.connect("notifier");
+        let rules = bus.connect("rules");
+        let name = crate::service::RULES;
+        let revision = rules.doc_create(name, serde_json::json!({})).await.unwrap();
+        let gate = bus.gate(&format!("get:{name}"));
+
+        let (slow, ()) = tokio::join!(live.effective(&hub), async {
+            gate.reached().await;
+            rules
+                .doc_update(
+                    name,
+                    serde_json::json!({
+                        "notifier": { "title_chars": 81 },
+                    }),
+                    revision,
+                )
+                .await
+                .unwrap();
+            assert_eq!(live.effective(&hub).await.tuning.title_chars, 81);
+            gate.open();
+        });
+        assert_eq!(slow.tuning.title_chars, 81);
     }
 
     fn table(text: &str) -> Table {
