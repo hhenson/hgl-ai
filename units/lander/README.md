@@ -119,9 +119,18 @@ One loop for each repository of the landing settings, beside the kit's service:
    says whether an attempt landed, never the exit status or a refusal line.
 
    At SIGTERM the message in hand has `[kit] stop_for`. Then each repository's lease is
-   released, once the write or push that has it in use is done. The next lander watches the
-   lease and takes it at once, also where it was waiting before the stop. What is not done
-   20 s later is left, and its lease ends by itself, as after a kill (#7299).
+   released, once the write or push that has it in use is done. Nothing that still waits for
+   the lease begins. The next lander watches the lease and takes it at once, also where it was
+   waiting before the stop. What is not done 20 s later is left, and its lease ends by itself,
+   as after a kill (#7299). The service manager has a part in this:
+   - It has to leave the lander `stop_for` and 20 s more. systemd's default of 90 s fits the
+     default `stop_for` of 60 s. A longer one needs a longer `TimeoutStopSec`, or the lander
+     is killed with its leases.
+   - It has to send the signal to the lander alone, with systemd by `KillMode=mixed`. By
+     default the running `git push` gets it too and can be cut. The attempt is then settled
+     from Git, as after a restart, and the ask lands with a later one. `hgl-ai install pair`
+     sets `KillMode=mixed` for a unit with `hands_over = true`, which is not the lander's
+     default (#7337).
 
 `evt.lander.refused` ends an ask, once for each request. The refusal is saved
 before it is stated. After an interruption that same refusal is stated, even

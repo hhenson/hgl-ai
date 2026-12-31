@@ -359,17 +359,7 @@ pub(crate) fn manager(
         get("Id")? == expected.file_name().unwrap().to_str().unwrap(),
         "unexpected unit alias"
     );
-    let loaded = get("DropInPaths")?;
-    if !loaded.is_empty() {
-        // Their names have no space.
-        let own = crate::weight::drop_ins(managed, expected)?;
-        ensure!(
-            loaded
-                .split(' ')
-                .all(|path| own.iter().any(|p| p.as_os_str() == path)),
-            "unexpected unit overrides"
-        );
-    }
+    crate::weight::only_own(managed, expected, get("DropInPaths")?)?;
     if get("LoadState")? == "not-found" {
         ensure!(
             !installed

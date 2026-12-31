@@ -375,6 +375,13 @@ impl Roll {
     async fn until(&self) -> Result<Option<Time>> {
         Journal::held_until(self.new.hub.as_ref(), "demo").await
     }
+
+    fn ask(&self) -> Result<Message> {
+        let mut ask = fixture!("lander/req.lander.land.v1.examples/ok/reopened-task");
+        ask["env"]["about"] = json!({"repo":"demo","pr":1,"issue":2,"head":"a".repeat(40)});
+        let place = Place::new(hub::memory::REQUESTS, 1);
+        Message::decode(ask.to_string().as_bytes(), place).map_err(anyhow::Error::msg)
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -387,10 +394,7 @@ async fn an_orderly_stop_ends_its_write_and_the_next_lander_has_the_lease_at_onc
     let mut taken = std::pin::pin!(roll.new.open_slot(&next, "demo", &roll.figures));
     assert!(futures::poll!(&mut taken).is_pending());
 
-    let mut ask = fixture!("lander/req.lander.land.v1.examples/ok/reopened-task");
-    ask["env"]["about"] = json!({"repo":"demo","pr":1,"issue":2,"head":"a".repeat(40)});
-    let place = Place::new(hub::memory::REQUESTS, 1);
-    let ask = Message::decode(ask.to_string().as_bytes(), place).map_err(anyhow::Error::msg)?;
+    let ask = roll.ask()?;
     let gate = roll.memory.gate(&format!("put:{DISPATCH}"));
     let used = roll.old.repo("demo");
     let mut write = std::pin::pin!(async {
@@ -400,10 +404,13 @@ async fn an_orderly_stop_ends_its_write_and_the_next_lander_has_the_lease_at_onc
     });
     assert!(futures::poll!(&mut write).is_pending());
     gate.reached().await;
+    // Another use waits for the slot, ahead of the stop.
+    let mut queued = std::pin::pin!(used.slot.lock());
+    assert!(futures::poll!(&mut queued).is_pending());
 
     let mut stopped = std::pin::pin!(roll.old.work_until(async { Ok(()) }));
     assert!(futures::poll!(&mut stopped).is_pending());
-    assert!(roll.old.stopping());
+    assert!(roll.old.stopping.load(Ordering::Relaxed));
     assert_eq!(
         roll.until().await?,
         end,
@@ -412,7 +419,12 @@ async fn an_orderly_stop_ends_its_write_and_the_next_lander_has_the_lease_at_onc
     assert!(futures::poll!(&mut taken).is_pending());
 
     gate.open();
-    let (written, stopped, taken) = tokio::join!(write, stopped, taken);
+    let ended = async { tokio::join!(write, stopped, taken) };
+    let (written, stopped, taken) = tokio::select! {
+        biased;
+        _ = &mut queued => panic!("work began during the stop"),
+        ended = ended => ended,
+    };
     written?;
     stopped?;
     let slot = taken?;
@@ -425,8 +437,9 @@ async fn an_orderly_stop_ends_its_write_and_the_next_lander_has_the_lease_at_onc
     // The one that stops takes no lease again, also where it is free.
     roll.new.give_back().await;
     assert_eq!(roll.until().await?, None);
-    let again = roll.old.open_slot(&used, "demo", &roll.figures).await;
-    assert!(again.is_err_and(|e| lease_lost(&e)));
+    assert!(futures::poll!(&mut queued).is_pending());
+    let mut again = std::pin::pin!(roll.old.open_slot(&used, "demo", &roll.figures));
+    assert!(futures::poll!(&mut again).is_pending());
     assert_eq!(roll.until().await?, None);
     Ok(())
 }
@@ -465,5 +478,83 @@ async fn a_stop_leaves_the_lease_of_a_write_that_does_not_end() -> Result<()> {
     stopped.await?;
     assert_eq!(roll.until().await?, end);
     drop(slot);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_save_of_a_running_lander_is_no_release() -> Result<()> {
+    let roll = Roll::begin().await?;
+    let start = roll.clock.now();
+    let used = roll.old.repo("demo");
+    let mut slot = used.slot.lock().await;
+    let journal = slot.journal.as_mut().context("no journal")?;
+    journal.enqueue(&roll.ask()?, start).await?;
+    let next = roll.new.repo("demo");
+    let mut taken = std::pin::pin!(roll.new.open_slot(&next, "demo", &roll.figures));
+    assert!(futures::poll!(&mut taken).is_pending());
+
+    // The drop is saved, and the new lease is not taken yet.
+    let a = journal.queue().asks()[0].clone();
+    let item = json!({"repo":a.repo,"pr":a.pr,"head":a.head,"id":a.request,"at":a.revision});
+    let tail = roll.old.hub.stream_state("evt.>").await?;
+    let gate = roll.memory.gate(&format!("wrote:{DISPATCH}"));
+    let mut dropping = Box::pin(journal.drop_ask("drop-1", &item, &tail, &|| Ok(())));
+    assert!(futures::poll!(&mut dropping).is_pending());
+    gate.reached().await;
+    assert!(futures::poll!(&mut taken).is_pending());
+    assert!(roll.until().await?.is_some());
+    gate.open();
+    assert!((&mut dropping).await?.is_some());
+    drop(dropping);
+    assert!(futures::poll!(&mut taken).is_pending());
+    assert!(journal.queue().asks().is_empty());
+    journal.refresh().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_release_is_seen_also_after_the_lease_was_refreshed() -> Result<()> {
+    let roll = Roll::begin().await?;
+    let first = roll.until().await?.context("no lease")?;
+    let next = roll.new.repo("demo");
+    let mut taken = std::pin::pin!(roll.new.open_slot(&next, "demo", &roll.figures));
+    assert!(futures::poll!(&mut taken).is_pending());
+    roll.clock.set(first - seconds(1));
+    let used = roll.old.repo("demo");
+    let mut slot = used.slot.lock().await;
+    slot.journal
+        .as_mut()
+        .context("no journal")?
+        .refresh()
+        .await?;
+    drop(slot);
+    roll.clock.set(first);
+    assert!(taken.await.is_err_and(|e| held_elsewhere(&e)));
+
+    let mut news = next.news.subscribe();
+    let retry = first + seconds(roll.figures.retry_seconds);
+    let mut pause = std::pin::pin!(roll.new.pause("demo", &mut news, retry, true));
+    assert!(futures::poll!(&mut pause).is_pending());
+    roll.old.give_back().await;
+    assert!(pause.await);
+    let slot = roll.new.open_slot(&next, "demo", &roll.figures).await?;
+    assert!(slot.journal.is_some());
+    assert_eq!(roll.clock.now(), first);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_during_the_stop_is_told_after_the_release() -> Result<()> {
+    let roll = Roll::begin().await?;
+    let used = roll.old.repo("demo");
+    let slot = used.slot.lock().await;
+    let mut stopped = std::pin::pin!(roll.old.work_until(async { Ok(()) }));
+    assert!(futures::poll!(&mut stopped).is_pending());
+    roll.memory.remake_stream("EVT");
+    roll.old.remade.notify_one();
+    assert!(futures::poll!(&mut stopped).is_pending());
+    assert!(roll.until().await?.is_some());
+    drop(slot);
+    assert!(stopped.await.is_err_and(|e| e.is::<Remade>()));
+    assert_eq!(roll.until().await?, None);
     Ok(())
 }

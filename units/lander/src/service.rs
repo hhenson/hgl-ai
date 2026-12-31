@@ -68,7 +68,8 @@ mod train;
 use batch::Batch;
 
 /// Seconds that a stop waits for the writes in work, after the `[kit] stop_for` of the message
-/// in hand. Both together stay within the 90 that systemd gives a stop by default.
+/// in hand. With the default of that, 60, both stay within the 90 that systemd gives a stop by
+/// default. A longer `stop_for` needs a longer `TimeoutStopSec`.
 const STOP_WAIT: u32 = 20;
 
 /// The two Git ends of a repository. The test tier plays the forge. On any
@@ -127,8 +128,32 @@ impl Slot {
     }
 }
 
-struct Repo {
+/// The slot of one repository. Once the lander stops, nothing that waits for it begins.
+struct SlotLock {
     slot: Mutex<Slot>,
+    stopping: Arc<AtomicBool>,
+}
+
+impl SlotLock {
+    /// It never comes once the lander stops: work that is queued ahead of
+    /// [Self::last] would else start a write or a push with the lease that is to go.
+    async fn lock(&self) -> MutexGuard<'_, Slot> {
+        let slot = self.slot.lock().await;
+        if self.stopping.load(Ordering::Relaxed) {
+            drop(slot);
+            return std::future::pending().await;
+        }
+        slot
+    }
+
+    /// For the stop itself, after the use that is under way.
+    async fn last(&self) -> MutexGuard<'_, Slot> {
+        self.slot.lock().await
+    }
+}
+
+struct Repo {
+    slot: SlotLock,
     news: watch::Sender<u64>,
     /// The facts delivered during an attempt. `None`: there is none.
     heard: std::sync::Mutex<Option<Vec<Message>>>,
@@ -627,11 +652,15 @@ pub struct Lander {
     jobs: mpsc::UnboundedSender<merge::Job>,
     merging: Mutex<mpsc::UnboundedReceiver<merge::Job>>,
     late: std::sync::Mutex<merge::Late>,
-    /// The leases are given back: this run takes none again.
-    stopping: AtomicBool,
+    /// The leases are given back: see [SlotLock].
+    stopping: Arc<AtomicBool>,
 }
 
 struct Front(Arc<Lander>);
+
+fn held_elsewhere(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref(), Some(LeaseError::Held { .. }))
+}
 
 fn lease_lost(e: &anyhow::Error) -> bool {
     e.is::<LeaseError>() || e.is::<HubError>()
@@ -775,7 +804,7 @@ impl Lander {
             waiting: Default::default(),
             counted: Default::default(),
             gate_delays: Default::default(),
-            stopping: AtomicBool::new(false),
+            stopping: Default::default(),
         }))
     }
 
@@ -807,10 +836,12 @@ impl Lander {
         let mut given = std::pin::pin!(self.give_back());
         // The loops go on meanwhile: one of them can be in the middle of a write.
         tokio::select! {
-            () = &mut given => {}
-            _ = &mut work => given.await,
+            () = &mut given => Ok(()),
+            failed = &mut work => {
+                given.await;
+                failed
+            }
         }
-        Ok(())
     }
 
     /// Release every lease, each once the use of its journal that is under way is over. One
@@ -819,7 +850,7 @@ impl Lander {
         self.stopping.store(true, Ordering::Relaxed);
         let repos = self.repos.lock().expect("repositories").clone();
         let each = repos.iter().map(|(name, r)| async move {
-            let mut slot = r.slot.lock().await;
+            let mut slot = r.slot.last().await;
             self.let_go(name, &mut slot).await;
         });
         let clock = self.hub.clock();
@@ -833,10 +864,6 @@ impl Lander {
         }
     }
 
-    fn stopping(&self) -> bool {
-        self.stopping.load(Ordering::Relaxed)
-    }
-
     fn now(&self) -> Time {
         self.hub.clock().now()
     }
@@ -845,7 +872,10 @@ impl Lander {
         let mut repos = self.repos.lock().expect("repositories");
         let repo = repos.entry(name.to_owned()).or_insert_with(|| {
             Arc::new(Repo {
-                slot: Default::default(),
+                slot: SlotLock {
+                    slot: Default::default(),
+                    stopping: self.stopping.clone(),
+                },
                 news: watch::Sender::new(0),
                 heard: Default::default(),
             })
@@ -879,35 +909,28 @@ impl Lander {
     }
 
     /// The slot with its journal. The lease of another lander is waited for once: until that
-    /// one gives it back, or else to the end that it has now. The slot is free meanwhile.
+    /// one gives it back, or else to the end that it has now. If it was refreshed by then, the
+    /// loop goes on waiting ([Self::pause]). The slot is free meanwhile.
     async fn open_slot<'a>(
         &self,
         r: &'a Repo,
         repo: &str,
         figures: &Figures,
     ) -> Result<MutexGuard<'a, Slot>> {
-        let held = |e: &anyhow::Error| matches!(e.downcast_ref(), Some(LeaseError::Held { .. }));
         match self.free_slot(r, repo, figures).await {
-            Err(e) if held(&e) => {}
+            Err(e) if held_elsewhere(&e) => {}
             done => return done,
         }
         let hub = self.hub.as_ref();
-        let Some(until) = Journal::held_until(hub, repo).await? else {
-            return self.free_slot(r, repo, figures).await;
-        };
-        tracing::info!(repo, "waiting for the previous lease");
-        let clock = hub.clock();
-        loop {
+        if let Some(until) = Journal::held_until(hub, repo).await? {
+            tracing::info!(repo, "waiting for the previous lease");
+            let clock = hub.clock();
             tokio::select! {
                 () = clock.until(until) => {}
                 () = Journal::given_back(hub, repo) => {}
             }
-            match self.free_slot(r, repo, figures).await {
-                // A save of the holder can give up the lease for a moment.
-                Err(e) if held(&e) && self.now() < until => {}
-                done => return done,
-            }
         }
+        self.free_slot(r, repo, figures).await
     }
 
     /// The slot with its journal, if no other holder has the lease.
@@ -930,10 +953,6 @@ impl Lander {
         figures: &Figures,
     ) -> Result<&'a mut Journal> {
         if slot.journal.is_none() {
-            if self.stopping() {
-                let name = format!("of {repo}: this lander stops");
-                return Err(LeaseError::LeaseLost { name }.into());
-            }
             (slot.fenced, slot.fence) = (false, None);
             let ttl = seconds(figures.lease_seconds);
             let mut taken = Journal::acquire(self.hub.clone(), repo, &self.holder, ttl).await?;
