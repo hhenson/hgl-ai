@@ -1,5 +1,5 @@
 use hgl_ai_kit::testing::{contract, hub_process::OwnedDir};
-use hgl_ai_rules::{RULES, schema};
+use hgl_ai_rules::{RULES, runbook::revision_key, schema};
 use serde_json::{Value, json};
 use std::fs;
 
@@ -29,8 +29,8 @@ fn staged() -> OwnedDir {
 
 #[tokio::test]
 async fn service() {
-    // revert.json reads revision 40. Seed a real bucket revision before
-    // starting the service. The guarded edits name independent snapshots.
+    // Both versions of revert.json read revision 40. Keep its archive
+    // available even after the other examples fill the bucket's history.
     let dir = staged();
     contract::service(
         &[dir.path().join("contracts")],
@@ -42,6 +42,8 @@ async fn service() {
                 revision = hub.doc_update(RULES, value.clone(), revision).await?;
             }
             assert_eq!(revision.0, 40);
+            hub.doc_create(&revision_key(revision.0), json!({"document":value}))
+                .await?;
             hgl_ai_rules::start(hub).await
         },
     )
