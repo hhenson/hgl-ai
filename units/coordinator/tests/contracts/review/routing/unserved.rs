@@ -1263,3 +1263,48 @@ async fn a_build_that_was_given_up_does_not_hold_the_refusal_back() {
         assert_eq!(all(&p, "note.sendback").len(), times, "{case}");
     }
 }
+
+#[tokio::test]
+async fn a_moved_ready_fence_is_seen_without_reading_unrelated_runs() {
+    let (p, _, ctx) = coding().await;
+    let ready = sent(&p, &ctx, "ready-1").await;
+    build(&p, BUILD, |b| b["head"] = json!(NEXT)).await;
+    play(&ctx, &verdict(&p, RUN, NEXT, |_| ())).await;
+    run_doc(&p, RUN, |r| r["head"] = json!(NEXT)).await;
+    let other = "20261220-020400-cd0005";
+    let fence = "20261220-020500-cd0006";
+    for id in [other, fence] {
+        run_doc(&p, id, |r| {
+            r["asked"]["event"]["build"] = json!(RETRY);
+            r["ready_rebuild"] = json!(true);
+        })
+        .await;
+    }
+    asked(&p, NEXT, |d| d["asks"] = json!([])).await;
+    let m = left(&p, &ready);
+    let (counting, calls) = super::altered::counted(&ctx);
+    let d = played(false);
+    assert_eq!(d.handle(&counting, &m).await, Handled::Done);
+    silent(&p);
+    revise(
+        &p,
+        &p.identity("tester"),
+        &format!("doc.tester.run.{fence}"),
+        |r| {
+            r["asked"]["event"]["build"] = json!(BUILD);
+        },
+    )
+    .await;
+    assert_eq!(d.handle(&counting, &m).await, Handled::Done);
+    let next = sent(&p, &ctx, "ready-2").await;
+    let refusal = left(&p, &next);
+    assert_eq!(d.handle(&counting, &refusal).await, Handled::Done);
+    sent_back(&p);
+    let reads = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.starts_with("doc_get ") && s.ends_with(other))
+        .count();
+    assert_eq!(reads, 0);
+}

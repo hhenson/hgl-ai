@@ -1301,3 +1301,87 @@ async fn work_that_was_not_run_waits_while_its_repository_is_followed() {
         assert!(a.findings().is_empty(), "{:?}", a.findings());
     }
 }
+
+#[tokio::test]
+async fn due_retries_skip_unrelated_attempts() {
+    use crate::review::routing::{
+        altered::counted,
+        sendbacks::tested::{build, run_doc},
+    };
+    let work = Work { test: true };
+    let (p, _, ctx, _a) = answered(&work, runs(&work, 1)).await;
+    let unrelated = work.id(2);
+    build(&p, &unrelated, |b| {
+        b["asked"]["request"]["env"]["id"] = json!("other")
+    })
+    .await;
+    run_doc(&p, &unrelated, |r| {
+        r["asked"]["event"]["ask"] = json!("other")
+    })
+    .await;
+    play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+    let (counting, calls) = counted(&ctx);
+    after(&p, &counting, 60, true).await;
+    assert_eq!(work.asked(&p).len(), 1);
+    let calls = calls.lock().unwrap();
+    let reads = calls
+        .iter()
+        .filter(|c| c.starts_with("doc_get ") && c.ends_with(&unrelated))
+        .count();
+    assert_eq!(reads, 0);
+}
+
+#[tokio::test]
+async fn a_missing_seat_fold_is_visible_until_the_retry_can_run() {
+    let work = Work { test: true };
+    let (p, _, ctx, _a) = answered(&work, runs(&work, 1)).await;
+    let m = work.ends(&p, 0, |_| ()).await;
+    shows(&p, m.place.seq - 1, None).await;
+    play(&ctx, &m).await;
+    after(&p, &ctx, 60, true).await;
+    after(&p, &ctx, 300, true).await;
+    assert!(work.asked(&p).is_empty());
+    let check = run_health(&ctx).await;
+    work.ends(&p, 0, |_| ()).await;
+    after(&p, &ctx, 300, true).await;
+    assert_eq!(work.asked(&p).len(), 1);
+    assert_eq!(run_health(&ctx).await.0, Level::Ok);
+    stalled(check, "fold");
+}
+
+async fn run_health(ctx: &Ctx) -> (Level, String) {
+    let check = played(false)
+        .checks(ctx)
+        .await
+        .into_iter()
+        .find(|c| c.name == "run-asks")
+        .unwrap();
+    (check.level, check.detail)
+}
+
+fn stalled((level, detail): (Level, String), cause: &str) {
+    assert_eq!(level, Level::Warn, "{detail}");
+    for word in ["demo#12", "300s", cause] {
+        assert!(detail.contains(word), "{detail}");
+    }
+}
+
+#[tokio::test]
+async fn repeated_late_producer_replies_keep_the_request_and_show_the_wait() {
+    let work = Work { test: false };
+    let late = Reply::refused("late: received after its until");
+    let (p, _, ctx, _a) = answered(&work, late).await;
+    play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+    after(&p, &ctx, 60, true).await;
+    after(&p, &ctx, 300, true).await;
+    let ids: Vec<_> = p
+        .hub
+        .sent_calls()
+        .into_iter()
+        .filter(|(s, _)| s.starts_with("req.builder.again"))
+        .map(|(_, id)| id)
+        .collect();
+    assert_eq!(ids, vec![format!("again-{}", work.id(0)); 2]);
+    assert!(told(&p).is_empty());
+    stalled(run_health(&ctx).await, "late");
+}
