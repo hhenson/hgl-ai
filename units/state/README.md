@@ -132,7 +132,8 @@ When a landing is refused for a clash with main (kind `CONFLICT`),
 gives its `failure` (hgl-ai#4447).
 
 A `park` that states its cause in `for` gives that word to `state.for` and to
-`change.for` in the timeline. Without it the task waits for the owner. The
+`change.for` in the timeline. Without it the task waits for the owner, and so it
+does with `for: review` while it has had no Ready (below, hgl-ai#7498). The
 same events end the wait whatever its cause (hgl-ai#3880). An automatic
 `queue-assign` park also ends when the labels remove the issue from the
 queue. On re-entry a park must come from the current stay in the queue.
@@ -144,6 +145,18 @@ coordinator’s question park. During a dispatch pause
 the task waits for `hold` with `state.paused` true. The timeline row marking
 that change carries `paused` too. Both forms of `status` say `paused`, distinct
 from an ordinary `hold`, a full pool (`room`) and an `owner` wait (#5874).
+
+A task waits for `review` only once it has had a Ready since it began or was opened
+again. Without one, a review request or a reviewer's binding is no wait and ends no
+block, and a park for `review` waits for the owner. A turn that ended blocked after
+the last Ready is shown before a review, until that block ends; a park is not. A
+`held` seat is a wait for `hold` only while a note or a binding of the task waits for
+that seat. So `held` and `idle` after a turn's end change nothing about what the task
+waits for, nor since when (hgl-ai#7498).
+The `detail` of a worker's block is the word `blocked`, or the coordinator's reason
+once it escalates. While the issue has the label `blocked`, it is the text of the last
+`evt.roles.blocked`, also after that wait has ended with nothing else to wait for.
+A Ready that is newer than the note ends that. A later park keeps its own reason.
 
 `evt.roles.blocked` with `commit_refused` makes the task wait for `change`, with
 the rule, file and line in `state.detail` (hgl-ai#4243). Of several it gives the
