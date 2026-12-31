@@ -30,12 +30,17 @@ async fn reusing(p: &Player, built: &Value) -> Value {
 
 /// A role's build of tests for the packed `tested`, with the builder's record of it.
 async fn carrier(p: &Player, tested: &Value) -> Value {
+    carrier_of(p, tested, &["unit"]).await
+}
+
+/// The same for the tests `steps`.
+async fn carrier_of(p: &Player, tested: &Value, steps: &[&str]) -> Value {
     let mut built = fixture(p, "evt.builder.built.v2", "custom-final-review-x.json");
     built["env"]["about"]["repo"] = tested["body"]["repo"].clone();
     let b = &mut built["body"];
     b["id"] = CARRIER.into();
     b["for"] = tested["body"]["id"].clone();
-    b["test"] = json!({"steps":["unit"],"times":1});
+    b["test"] = json!({"steps":steps,"times":1});
     for k in ["repo", "platform", "arch", "steps", "unit"] {
         b[k] = tested["body"][k].clone();
     }
@@ -189,6 +194,38 @@ async fn a_replaced_build_under_test_gives_its_asker_no_result() {
         w.shutdown().await;
         server.abort();
     }
+}
+
+/// hgl-ai#7431: the coordinator reads the cause, and the author the reason in full.
+#[tokio::test]
+async fn a_wrong_test_name_ends_the_run_as_an_invalid_request_that_names_it() {
+    let long = "x".repeat(35);
+    let names = [1, 2, 3, 4, 5, 6, 7, 8].map(|n| format!("{long}-{n}"));
+    let mut asked = vec!["unit"];
+    asked.extend(names.iter().map(String::as_str));
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (tested, server) = pack(&p).await;
+    let built = carrier_of(&p, &tested, &asked).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    deliver(&mut p, &mut service, "evt.builder.built.v2", &built).await;
+    w.drained().await;
+    check_no_result(&p, "asking again with the same names cannot succeed");
+    let ended = events(&p, "evt.tester.not_run");
+    assert_eq!(ended[0].body["not_run_cause"], "invalid-request");
+    let reason = ended[0].body["reason"].as_str().unwrap();
+    for name in &names {
+        assert!(reason.contains(&format!("no step {name}")), "{reason}");
+    }
+    let (_, listed) = reason.split_once("; steps on ").unwrap();
+    assert!(listed.contains(": unit"), "{reason}");
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 /// Builds A and B state the work of one maker, and A alone is replaced.

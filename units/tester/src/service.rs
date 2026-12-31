@@ -18,6 +18,8 @@ pub(crate) const PREFIX: &str = "doc.tester.run.";
 // Reserve room for the event envelope, the verdict word and publication flags.
 // The run includes the original ask and about, which publication strips.
 const RUN_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
+/// The longest reason that refuses the steps a request names.
+const REFUSAL: usize = 4 << 10;
 
 /// Keep the outcome, the build's plan and the resources supplied or missing.
 const KEPT: [&str; 7] = [
@@ -505,7 +507,7 @@ pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
 }
 use crate::client::summary::HUB_MESSAGE;
 use crate::{
-    build::{BuildStatus, ReuseKind, StepStatus, Summary},
+    build::{BuildStatus, NotRunCause, ReuseKind, StepStatus, Summary},
     exec::{Cancel, launch::RECOVERY},
     lane::{self, Lane, field, task},
     plan,
@@ -1918,7 +1920,12 @@ impl Worker {
                 if s.status == BuildStatus::Fail {
                     r["kept"] = true.into()
                 }
-                if !judged(&r) {
+                if s.not_run_cause == Some(NotRunCause::InvalidRequest)
+                    && let Some(why) = &s.reason
+                {
+                    // The asker corrects the request from it, so it keeps its names.
+                    r["reason"] = self.shared(why, REFUSAL).into()
+                } else if !judged(&r) {
                     r["reason"] = self
                         .shared(
                             &bounded

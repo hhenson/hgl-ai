@@ -1496,13 +1496,14 @@ impl Lane {
         if let Some(names) = &only {
             for name in names {
                 if !recipe.steps.iter().any(|s| &s.name == name) {
-                    ensure!(
-                        crate::recipe::name_ok(name)
-                            && (pack.join("tests").join(name).is_file()
-                                || (cfg!(windows)
-                                    && pack.join("tests").join(format!("{name}.exe")).is_file())),
-                        "missing packed test"
-                    );
+                    let packed = crate::recipe::name_ok(name)
+                        && (pack.join("tests").join(name).is_file()
+                            || (cfg!(windows)
+                                && pack.join("tests").join(format!("{name}.exe")).is_file()));
+                    if !packed {
+                        // The driver refuses the run and names each such step.
+                        continue;
+                    }
                     let run = if cfg!(windows) {
                         format!("./tests/{name}")
                     } else {
