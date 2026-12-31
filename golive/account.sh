@@ -634,7 +634,10 @@ stop() {
         [ "$(date +%s)" -lt "$end" ] || no "job still $(job_state). Repeat stop to wait again"
         # launchd can miss that the queue directory is empty, and starts the job again and
         # again: a change in it makes launchd look.
-        if [ -z "$running" ]; then : >"${ready%/*}/look" && rm -f "${ready%/*}/look"; fi
+        if [ -z "$running" ]; then
+            (: >"${ready%/*}/look") 2>/dev/null || true
+            rm -f "${ready%/*}/look"
+        fi
         sleep "$RETRY_SECONDS"
     done
     rm -f "$here/stopping"
