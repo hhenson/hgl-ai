@@ -1663,7 +1663,8 @@ pub(crate) fn unmarked(root: &Path, id: &str) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// Takeover reconciles only local directories, however many runs the hub keeps.
+/// A failed probe goes to the same per-run retry as an absent marker.
+/// Only errors listing the directory require another scan.
 pub(crate) fn unmarked_runs(root: &Path) -> std::io::Result<BTreeSet<String>> {
     let entries = match fs::read_dir(root.join("logs")) {
         Ok(entries) => entries,
@@ -1673,7 +1674,7 @@ pub(crate) fn unmarked_runs(root: &Path) -> std::io::Result<BTreeSet<String>> {
     let mut runs = BTreeSet::new();
     for entry in entries {
         if let Ok(id) = entry?.file_name().into_string()
-            && unmarked(root, &id)?
+            && unmarked(root, &id).unwrap_or(true)
         {
             runs.insert(id);
         }
@@ -2780,6 +2781,7 @@ fn a_failed_output_scan_or_probe_is_distinct_from_missing_output() {
     let marker = logs.join(id).join(PUBLISHED);
     fs::create_dir_all(&marker).unwrap();
     assert!(unmarked(root.path(), id).is_err());
+    assert!(unmarked_runs(root.path()).unwrap().contains(id));
     fs::remove_dir(marker).unwrap();
     assert!(unmarked_runs(root.path()).unwrap().contains(id));
 }

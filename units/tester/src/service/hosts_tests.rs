@@ -1978,17 +1978,23 @@ async fn a_returning_owner_retires_the_first_attempt_even_without_another_take()
 }
 
 #[tokio::test(start_paused = true)]
-async fn takeover_retries_an_unreadable_publication_marker() {
-    let (two, h, tester, _, dir) = nightly_output("pass").await;
-    let marker = dir.join("published");
+async fn takeover_repairs_other_passes_while_one_marker_is_invalid() {
+    let (two, h, tester, mut run, dir) = nightly_output("pass").await;
+    let bad = "20261218-172241-4b5c6d";
+    run.value["id"] = bad.into();
+    h.doc_create(&key(bad), run.value.clone()).await.unwrap();
+    let marker = tester.jobs.lane.take(&run.value).unwrap().join("published");
     std::fs::create_dir(&marker).unwrap();
+    let probe = two.p.hub.gate(&format!("get:{}", key(bad)));
     tester.jobs.start(h.clone()).await.unwrap();
-    let probe = two.p.hub.gate(&format!("get:{}", key(OLD)));
-    std::fs::remove_dir(&marker).unwrap();
-    two.p.clock.advance(chrono::Duration::seconds(1));
-    probe.reached().await;
-    probe.open();
     wait_cleanup(&tester.jobs).await;
+    assert!(dir.join("published").is_file());
+    assert!(marker.is_dir());
+    probe.reached().await;
+    let changed = tester.jobs.cleanups.lock().unwrap()[bad].changed.clone();
+    std::fs::remove_dir(&marker).unwrap();
+    probe.open();
+    changed.closed().await;
     tester.jobs.shutdown().await;
     assert!(marker.is_file());
 }

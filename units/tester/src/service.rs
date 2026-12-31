@@ -542,7 +542,7 @@ enum Recovery {
     Nights,
     OutputScan,
     BindingList(Arc<BTreeSet<String>>),
-    Binding(Arc<BTreeSet<String>>),
+    Binding(Arc<BTreeSet<String>>, Option<Revision>),
     Run,
     Finish(Box<Result<Summary>>),
     Replacement(Value),
@@ -1029,8 +1029,10 @@ impl Worker {
                         Recovery::Nights => worker.restore_nights(h.as_ref()).await,
                         Recovery::OutputScan => worker.rescan_output(&h).await,
                         Recovery::BindingList(known) => worker.restore_prefix(&h, &id, known).await,
-                        Recovery::Binding(known) => {
-                            return worker.restore_binding(h.as_ref(), &id, known, None).await;
+                        Recovery::Binding(known, expected) => {
+                            return worker
+                                .restore_binding(h.as_ref(), &id, known, *expected)
+                                .await;
                         }
                         Recovery::Finish(outcome) => worker.finish(h.as_ref(), &id, outcome).await,
                         Recovery::Run => worker.recover(h.as_ref(), &id).await,

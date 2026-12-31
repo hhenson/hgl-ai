@@ -3,7 +3,7 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hgl_ai_kit::hub::Seat;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 const RUN: &str = "doc.tester.request.";
 const AGAIN: &str = "doc.tester.again.";
@@ -36,11 +36,50 @@ struct Intent {
     created: hgl_ai_kit::Time,
 }
 
-// A watch can see a binding between the scan's read and registration.
-// Keep such events only for the bounded set of reads in progress.
+// Read each name at most once per window. A read that got a permit
+// only after another finished may have had very little time to answer.
 #[derive(Default)]
+struct ReadWindow {
+    waiting: VecDeque<String>,
+    active: VecDeque<(String, bool)>,
+    finished: VecDeque<String>,
+}
+
+impl ReadWindow {
+    fn begin(&mut self, pending: &BTreeMap<String, Intent>) -> usize {
+        // Give interrupted late starts a full turn. Reads held from the
+        // outset move behind the unstarted keys, even if none completed.
+        while let Some((name, late)) = self.active.pop_back() {
+            if late {
+                self.waiting.push_front(name);
+            } else {
+                self.waiting.push_back(name);
+            }
+        }
+        self.waiting.append(&mut self.finished);
+        let mut added: BTreeSet<_> = pending.keys().collect();
+        self.waiting.retain(|name| added.remove(name));
+        self.waiting.extend(added.into_iter().cloned());
+        self.waiting.len()
+    }
+
+    fn start(&mut self) -> Option<String> {
+        let name = self.waiting.pop_front()?;
+        self.active
+            .push_back((name.clone(), !self.finished.is_empty()));
+        Some(name)
+    }
+
+    fn finish(&mut self, name: String) {
+        self.active.retain(|(key, _)| *key != name);
+        self.finished.push_back(name);
+    }
+}
+
+// The reader can pass a binding before the scan even gets a read permit
+// for it. Keep the highest observed revision until discovery hands it off.
 struct Discovery {
-    checking: BTreeMap<String, Option<Doc>>,
+    checking: BTreeMap<String, Revision>,
     pending: BTreeMap<String, Intent>,
 }
 
@@ -50,9 +89,7 @@ impl Discovery {
             return None;
         }
         if let Some(early) = self.checking.get_mut(&doc.name) {
-            if early.as_ref().is_none_or(|old| old.revision < doc.revision) {
-                *early = Some(doc);
-            }
+            *early = (*early).max(doc.revision);
             return None;
         }
         if doc.revision <= self.pending.get(&doc.name)?.expected {
@@ -60,6 +97,16 @@ impl Discovery {
         }
         let intent = self.pending.remove(&doc.name)?;
         Some((doc, intent))
+    }
+
+    fn report(&self, prefix: &str, now: hgl_ai_kit::Time) {
+        let count = self.pending.len();
+        if let Some(oldest) = self.pending.values().map(|i| i.created).min() {
+            let oldest_s = (now - oldest).num_seconds().max(0);
+            tracing::warn!(%prefix,count,oldest_s,"unresolved request intents");
+        } else {
+            tracing::debug!(%prefix,count,"no unresolved request intents");
+        }
     }
 }
 
@@ -267,21 +314,27 @@ impl Worker {
         };
         // Bound outstanding hub calls independently of test execution
         // slots. One slow binding cannot monopolize the scan.
-        let discovery = Arc::new(Mutex::new(Discovery::default()));
+        let keys = binding_keys(names, &self.lane.cfg.host);
+        let checking = keys
+            .iter()
+            .filter(|(_, revisions)| !revisions.is_empty())
+            .map(|(name, _)| (name.clone(), Revision(0)))
+            .collect();
+        let discovery = Arc::new(Mutex::new(Discovery {
+            checking,
+            pending: BTreeMap::new(),
+        }));
         let found = &discovery;
         let start_reader = &std::sync::Once::new();
         let (done, finished) = tokio::sync::watch::channel(false);
         let finished = &finished;
-        futures::stream::iter(binding_keys(names, &self.lane.cfg.host))
+        futures::stream::iter(keys)
             .take_until(async {
                 let _ = stop.wait_for(|s| *s).await;
             })
             .for_each_concurrent(MAX_READS, |(name, mut revisions)| async move {
                 revisions.sort_unstable();
                 let expected = revisions.last().copied();
-                if expected.is_some() {
-                    found.lock().unwrap().checking.insert(name.clone(), None);
-                }
                 let waiting = match self
                     .restore_binding(h.as_ref(), &name, known, expected)
                     .await
@@ -290,7 +343,7 @@ impl Worker {
                     Err(e) => {
                         tracing::warn!(%name, %e, "request binding needs recovery");
                         if expected.is_none() {
-                            self.retry(h.clone(), name, Recovery::Binding(known.clone()));
+                            self.retry(h.clone(), name, Recovery::Binding(known.clone(), None));
                             return;
                         }
                         true
@@ -311,23 +364,33 @@ impl Worker {
                     if waiting && Some(rev) == expected {
                         let info = info.ok().flatten();
                         let created = info.as_ref().map_or_else(|| h.clock().now(), |d| d.created);
-                        let intent = Intent {
-                            expected: rev,
-                            index: info.map(|d| d.revision),
-                            created,
-                        };
+                        let index_rev = info.map(|d| d.revision);
                         let early = {
                             let mut scan = found.lock().unwrap();
-                            match scan.checking.remove(&name).flatten() {
-                                Some(doc) if doc.revision > rev => Some((doc, intent)),
-                                _ => {
-                                    scan.pending.insert(name.clone(), intent);
-                                    None
-                                }
+                            let seen = scan.checking.remove(&name).is_some_and(|seen| seen > rev);
+                            if !seen {
+                                scan.pending.insert(
+                                    name.clone(),
+                                    Intent {
+                                        expected: rev,
+                                        index: index_rev,
+                                        created,
+                                    },
+                                );
                             }
+                            seen
                         };
-                        if let Some((doc, intent)) = early {
-                            self.resolve_intent(h, doc, intent).await;
+                        if early {
+                            // No further event is owed. Retry the committed binding
+                            // independently until a read crosses its precondition.
+                            self.retry(
+                                h.clone(),
+                                name.clone(),
+                                Recovery::Binding(known.clone(), Some(rev)),
+                            );
+                            if let Some(at) = index_rev {
+                                retire(h.as_ref(), &index, at).await;
+                            }
                         } else {
                             start_reader.call_once(|| {
                                 self.start_intents(h, prefix, found.clone(), finished.clone())
@@ -340,6 +403,7 @@ impl Worker {
                 }
             })
             .await;
+        discovery.lock().unwrap().report(prefix, h.clock().now());
         done.send_replace(true);
         Ok(())
     }
@@ -398,8 +462,11 @@ impl Worker {
         let mut delays = retry_delays();
         let mut delay = delays.next().unwrap();
         let mut next = start + delay;
-        let cursor = Mutex::new(String::new());
+        let mut window = Mutex::new(ReadWindow::default());
         let mut complete = *finished.borrow_and_update();
+        if !complete {
+            scan.lock().unwrap().report(prefix, clock.now());
+        }
         let observe = |doc| async {
             let ready = scan.lock().unwrap().observe(doc);
             if let Some(pair) = ready {
@@ -407,17 +474,7 @@ impl Worker {
             }
         };
         loop {
-            let (count, oldest) = {
-                let scan = scan.lock().unwrap();
-                (
-                    scan.pending.len(),
-                    scan.pending.values().map(|i| i.created).min(),
-                )
-            };
-            if let Some(oldest) = oldest {
-                let oldest_s = (clock.now() - oldest).num_seconds().max(0);
-                tracing::warn!(%prefix,count,oldest_s,"unresolved request intents");
-            } else if complete {
+            if complete && scan.lock().unwrap().pending.is_empty() {
                 return;
             }
             let open = tokio::select! {
@@ -453,6 +510,7 @@ impl Worker {
                 }
                 Err(e) => tracing::warn!(%prefix,%e,"request watch unavailable"),
             }
+            scan.lock().unwrap().report(prefix, clock.now());
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|s| *s) => return,
@@ -463,31 +521,18 @@ impl Worker {
             // A full consumer pool still allows direct reads. Only read
             // while disconnected, and never let a held read prevent reopen.
             complete = *finished.borrow_and_update();
-            let mut names = scan
-                .lock()
+            let count = window
+                .get_mut()
                 .unwrap()
-                .pending
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>();
-            let offset = {
-                let last = cursor.lock().unwrap();
-                names.partition_point(|key| key <= &*last)
-            };
-            names.rotate_left(offset);
-            // Remember starts, not replies. A permit can be held by the
-            // other prefix, so a window may start fewer than MAX_READS.
-            let cursor = &cursor;
-            // If the last read starts just before expiry, give it the
-            // first place next time instead of wrapping to the same head.
-            let count = names.len();
-            let reads = futures::stream::iter(names.into_iter().enumerate())
-                .map(|(i, name)| async move {
+                .begin(&scan.lock().unwrap().pending);
+            let window = &window;
+            let reads = futures::stream::iter(0..count)
+                .map(|_| async move {
                     let _permit = self.binding_reads.acquire().await.ok()?;
-                    if i + 1 < count {
-                        cursor.lock().unwrap().clone_from(&name);
-                    }
-                    h.doc_get(&name).await.ok().flatten()
+                    let name = window.lock().unwrap().start()?;
+                    let doc = h.doc_get(&name).await.ok().flatten();
+                    window.lock().unwrap().finish(name);
+                    doc
                 })
                 .buffer_unordered(MAX_READS);
             tokio::pin!(reads);
@@ -516,7 +561,11 @@ impl Worker {
         {
             tracing::warn!(%name,%e,"late binding needs recovery");
             if unreachable(&e) {
-                self.retry(h.clone(), name, Recovery::Binding(Arc::default()));
+                self.retry(
+                    h.clone(),
+                    name,
+                    Recovery::Binding(Arc::default(), Some(intent.expected)),
+                );
             }
         }
         if let Some(rev) = intent.index {
