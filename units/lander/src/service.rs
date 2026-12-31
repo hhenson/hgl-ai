@@ -511,7 +511,7 @@ impl Judged {
 
 /// The gates of one round, in the order of landing.
 struct Ahead {
-    eligible: BTreeMap<String, LandAsk>,
+    eligible: BTreeMap<String, (LandAsk, String)>,
     /// How many more asks can have one.
     left: u32,
     /// All open asks of this round (`request -> pr`), to see saved wide gates ahead of their turn.
@@ -531,14 +531,21 @@ struct Ahead {
     open: Vec<Asking>,
 }
 
+struct IndividualStack<'a> {
+    asks: Vec<&'a LandAsk>,
+    mirror_refs: Vec<(u64, String)>,
+}
+
 impl Ahead {
-    fn members(&self, under: &[String], tip: &str) -> Option<Vec<&LandAsk>> {
-        let mut members = Vec::new();
-        for request in under {
-            members.push(self.eligible.get(request)?);
+    fn members(&self, under: &[String], tip: &str) -> Option<IndividualStack<'_>> {
+        let mut asks = Vec::new();
+        let mut mirror_refs = Vec::new();
+        for request in under.iter().map(String::as_str).chain([tip]) {
+            let (ask, merge) = self.eligible.get(request)?;
+            asks.push(ask);
+            mirror_refs.push((ask.pr, merge.clone()));
         }
-        members.push(self.eligible.get(tip)?);
-        Some(members)
+        Some(IndividualStack { asks, mirror_refs })
     }
 
     /// Other wide asks currently active: already judged active in this round, confirmed begun

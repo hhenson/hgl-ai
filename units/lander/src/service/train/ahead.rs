@@ -997,7 +997,7 @@ impl Lander {
         if !later && ready && tip.compiled && passes.len() + failures.len() == tip.jobs.len() {
             return Ok(Progress::Passed(Box::new(TrainWork {
                 gate: gate.clone(),
-                stack: false,
+                stack: None,
                 passes,
             })));
         }

@@ -114,7 +114,7 @@ impl Lander {
             Ok((place, turns))
         };
         *r.heard.lock().expect("heard") = Some(Vec::new());
-        let stack = work.stack;
+        let stack = work.stack.is_some();
         let allowed = || {
             ensure!(
                 s.write_v5 == self.settings.current().write_v5,
