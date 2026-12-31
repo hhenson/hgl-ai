@@ -1,4 +1,5 @@
-use super::kept::kept;
+use super::kept::{few_edits, keep_longest, kept};
+use super::lines::{counted, functions};
 use super::*;
 use crate::{change, source::Mem};
 
@@ -80,7 +81,7 @@ fn spacing_comments_imports_attributes_and_brackets_do_not_hide_a_copy() {
     let imports: String = (0..12)
         .map(|n| format!("use std::{{\n    a{n},\n}};\n// {n}\n#[a{n}]\n}}\n\n"))
         .collect();
-    assert_eq!(Language::Rust.counted(&imports), []);
+    assert_eq!(counted(&imports), []);
 }
 
 #[test]
@@ -208,30 +209,88 @@ fn an_edit_of_both_old_copies_is_no_new_copy_unless_it_adds_ten_lines() {
     assert_eq!(same.len(), 1, "{same:?}");
 }
 
+/// The lines `step(n);` of a range.
+fn steps(lines: Range<usize>) -> String {
+    lines.map(|n| format!("step({n});\n")).collect()
+}
+
+const C: &str = "units/tree/src/c.rs";
+
 #[test]
-fn parts_that_are_deleted_and_put_together_are_moved() {
-    let line = |n: usize| format!("    step({n});\n");
-    let run = |lines: Range<usize>| lines.map(line).collect::<String>();
+fn whole_parts_that_are_put_together_are_moved_and_cut_ones_are_not() {
+    let whole = steps(0..24);
+    let apart = format!("{}between();\n{}", steps(12..24), steps(0..12));
+    let base = [(A, whole.as_str()), (B, &apart)];
+    assert_eq!(found(&base, &[(A, &whole), (C, &whole)]), []);
+    assert_eq!(found(&base, &[(A, &whole), (B, "x();\n"), (C, &whole)]), []);
+    // Two runs that overlap give no longer one: line 11 of it was moved from nowhere.
     let (whole, parts) = (
-        run(1..12),
-        format!("{}between();\n{}", run(1..11), run(2..12)),
+        steps(1..12),
+        format!("{}x();\n{}", steps(1..11), steps(2..12)),
     );
     let base = [(A, whole.as_str()), (B, &parts)];
-    assert_eq!(found(&base, &[(A, &whole), (B, &whole)]), []);
+    let told = found(&base, &[(A, &whole), (C, &whole)]);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].3.starts_with("11 lines"), "{told:?}");
+}
+
+#[test]
+fn a_waiver_of_one_source_hides_no_shorter_copy_of_another() {
+    let (long, short) = (steps(0..12), steps(2..12));
+    let base = [(A, long.as_str()), (B, &short)];
+    let new = format!("// new-copy: exception: a reason\n{long}");
+    let told = found(&base, &[base[0], base[1], (C, &new)]);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].1 == 4 && told[0].3.contains(B), "{told:?}");
+    // Without it the longer one says all that the author needs.
+    let told = found(&base, &[base[0], base[1], (C, &long)]);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].3.contains(A), "{told:?}");
+}
+
+#[test]
+fn an_old_block_is_credited_to_one_copy() {
+    let block = steps(0..10);
+    let twice = format!("{block}between();\n{block}");
+    let new = steps(100..120);
+    for base in [[(A, &block), (B, &twice)], [(A, &twice), (B, &block)]] {
+        let base = base.map(|(path, text)| (path, text.as_str()));
+        let told = found(&base, &[(A, &new), (B, &new)]);
+        assert_eq!(told.len(), 1, "{told:?}");
+        let less = steps(100..119);
+        assert_eq!(found(&base, &[(A, &less), (B, &less)]), []);
+    }
+}
+
+#[test]
+fn the_two_places_of_a_copy_in_one_file_share_no_line() {
+    for lines in [25, 40] {
+        let told = found(&[], &[(A, &"same();\n".repeat(lines))]);
+        assert!(!told.is_empty() && told.len() < 4, "{told:?}");
+        for (_, first, _, message) in &told {
+            let there = message.split_once("a.rs:").unwrap().1;
+            let mut ends = there.split(['.', ' ']).filter_map(|word| word.parse().ok());
+            let (_, last): (usize, usize) = (ends.next().unwrap(), ends.next().unwrap());
+            assert!(last < *first, "{message}");
+        }
+    }
+    let block = steps(0..12);
+    let told = found(&[], &[(A, &block.repeat(3))]);
+    let lines: Vec<_> = told.iter().map(|f| f.1).collect();
+    assert_eq!(lines, [13, 25], "{told:?}");
 }
 
 #[test]
 fn copies_of_two_places_that_overlap_are_both_told() {
-    let run = |lines: Range<usize>| -> String { lines.map(|n| format!("step({n});\n")).collect() };
-    let (one, two, new) = (run(1..11), run(10..20), run(1..20));
-    let (c, mark) = ("units/tree/src/c.rs", "// new-copy: exception: a reason\n");
+    let (one, two, new) = (steps(1..11), steps(10..20), steps(1..20));
+    let mark = "// new-copy: exception: a reason\n";
     let base = [(A, one.as_str()), (B, &two)];
-    let told = found(&base, &[base[0], base[1], (c, &new)]);
+    let told = found(&base, &[base[0], base[1], (C, &new)]);
     let lines: Vec<_> = told.iter().map(|f| (f.1, f.3.contains(A))).collect();
     assert_eq!(lines, [(1, true), (10, false)], "{told:?}");
     // A waiver of the first is none of the second.
     let waived = format!("{mark}{new}");
-    let told = found(&base, &[base[0], base[1], (c, &waived)]);
+    let told = found(&base, &[base[0], base[1], (C, &waived)]);
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].3.contains(B), "{told:?}");
 }
@@ -239,8 +298,8 @@ fn copies_of_two_places_that_overlap_are_both_told() {
 #[test]
 fn the_text_of_a_string_keeps_its_spaces() {
     let texts = |text: &str| -> Vec<String> {
-        let counted = Language::Rust.counted(text).into_iter();
-        counted.map(|(_, line)| line).collect()
+        let lines = counted(text).into_iter();
+        lines.map(|(_, line)| line).collect()
     };
     assert_ne!(texts("say(\"fall back\");"), texts("say(\"fallback\");"));
     assert_ne!(texts("say(r\"a\n  b\");"), texts("say(r\"a\n b\");"));
@@ -257,48 +316,9 @@ fn the_text_of_a_string_keeps_its_spaces() {
 }
 
 #[test]
-fn scripts_are_read_too() {
-    let body = |indent: &str| -> String {
-        (0..12)
-            .map(|n| format!("{indent}step {n} \"$input\"\n\n{indent}# {n}\n"))
-            .collect()
-    };
-    let old = format!("judge() {{\n{}}}\n", body("    "));
-    let new = format!("decide() {{\n{}}}\n", body("\t"));
-    let (a, b) = ("units/tree/pack.sh", "units/tree/run.sh");
-    let told = found(&[(a, &old)], &[(a, &old), (b, &new)]);
-    assert_eq!(told.len(), 1, "{told:?}");
-    let (message, advisory) = (&told[0].3, told[0].2);
-    assert!(
-        message.starts_with("12 lines, 2 to 35 (`decide`)"),
-        "{message}"
-    );
-    assert!(
-        message.contains("(`judge`)") && message.contains("`# new-copy:"),
-        "{message}"
-    );
-    assert!(!advisory);
-    let waived = format!("# new-copy: exception: a reason\n{new}");
-    assert_eq!(found(&[(a, &old)], &[(a, &old), (b, &waived)]), []);
-    let test = "units/tree/integration/run.sh";
-    assert!(found(&[(a, &old)], &[(a, &old), (test, &new)])[0].2);
-    let script = |name: &str| format!("export function {name}() {{\n{}}}\n", body("  "));
-    let (a, b) = ("units/tree/web/a.js", "units/tree/web/b.js");
-    let (old, new) = (script("one"), script("two"));
-    let told = found(&[(a, &old)], &[(a, &old), (b, &new)]);
-    assert!(
-        told[0].3.contains("(`two`)") && told[0].3.contains("(`one`)"),
-        "{told:?}"
-    );
-}
-
-#[test]
 fn a_raw_name_is_a_function() {
-    let functions = Language::Rust.functions("fn r#match() {\n    a();\n}\n");
-    let names: Vec<_> = functions
-        .iter()
-        .map(|f| (&*f.name, f.first, f.last))
-        .collect();
+    let found = functions("fn r#match() {\n    a();\n}\n");
+    let names: Vec<_> = found.iter().map(|f| (&*f.name, f.first, f.last)).collect();
     assert_eq!(names, [("r#match", 1, 3)]);
 }
 
@@ -327,4 +347,36 @@ fn kept_lines_are_those_of_the_old_text() {
     let new: Vec<u32> = [&[8, 8][..], &old, &[9, 9]].concat();
     let old = [&[5, 5][..], &old, &[6, 6]].concat();
     assert_eq!(marks(&old, &new), format!("++{}++", ".".repeat(2_100)));
+    // The work is bounded where nothing is the same, and where all of it is.
+    let (some, others): (Vec<u32>, Vec<u32>) = (0..200_000).map(|n| (n % 9, n % 9 + 9)).unzip();
+    assert!(kept(&some, &others).iter().all(Option::is_none));
+    let shifted = [&[20], &some[..], &[21]].concat();
+    let places = kept(&[&[22], &some[..], &[23]].concat(), &shifted);
+    assert_eq!(places.iter().flatten().count(), some.len());
+}
+
+#[test]
+fn both_comparisons_keep_as_many_lines() {
+    let mut seed = 7_u32;
+    let mut text = |lines: usize| -> Vec<u32> {
+        let mut next = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % 4
+        };
+        (0..lines).map(|_| next()).collect()
+    };
+    for round in 0..200 {
+        let (old, new) = (text(round % 17), text(round % 13));
+        let mut longest = vec![None; new.len()];
+        keep_longest(&old, &new, 0, &mut longest);
+        let mut pairs = few_edits(&old, &new).unwrap();
+        pairs.sort_unstable();
+        assert!(pairs.iter().all(|&(l, r)| old[l] == new[r]));
+        assert!(pairs.is_sorted_by(|a, b| a.0 < b.0 && a.1 < b.1));
+        assert_eq!(
+            pairs.len(),
+            longest.iter().flatten().count(),
+            "{old:?} {new:?}"
+        );
+    }
 }

@@ -7,107 +7,53 @@ use crate::rust_source::{
     strip_comments,
 };
 
-/// What a file is written in: Rust, or a language that is read line by line.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Language {
-    Rust,
-    Shell,
-    Script,
+/// Each line that counts, by its number, without the spacing that says nothing.
+pub(super) fn counted(raw: &str) -> Vec<(usize, String)> {
+    said(raw)
+        .lines()
+        .enumerate()
+        .map(|(at, line)| (at + 1, line.split_ascii_whitespace().collect::<String>()))
+        .filter(|(_, line)| !line.chars().all(|c| "(){}[];,?".contains(c)))
+        .collect()
 }
 
-impl Language {
-    pub(super) fn of(path: &str) -> Option<Self> {
-        match path.rsplit_once('.')?.1 {
-            "rs" => Some(Self::Rust),
-            "sh" => Some(Self::Shell),
-            "js" => Some(Self::Script),
-            _ => None,
-        }
-    }
+/// The lines that hold an exception comment with a reason.
+pub(super) fn marks(raw: &str) -> BTreeSet<usize> {
+    let starts = line_starts(raw);
+    line_comments(raw)
+        .into_iter()
+        .filter(|(_, comment)| re!(r"^//[ \t]*new-copy:[ \t]*exception:[ \t]*\S").is_match(comment))
+        .map(|(at, _)| line_at(&starts, at))
+        .collect()
+}
 
-    fn comment(self, line: &str) -> bool {
-        match self {
-            Self::Shell => line.starts_with('#'),
-            _ => ["//", "/*", "*/", "* "].iter().any(|c| line.starts_with(c)) || line == "*",
-        }
-    }
+/// A function, by its first and its last line.
+pub(super) struct Function {
+    pub(super) name: String,
+    pub(super) first: usize,
+    pub(super) last: usize,
+}
 
-    /// Each line that counts, by its number, without the spacing that says nothing.
-    pub(super) fn counted(self, raw: &str) -> Vec<(usize, String)> {
-        let lone = |line: &str| {
-            line.chars().all(|c| "(){}[];,?".contains(c))
-                || self == Self::Shell && matches!(line, "fi" | "done" | "esac")
-        };
-        let text = match self {
-            Self::Rust => rust(raw),
-            _ => raw.to_owned(),
-        };
-        text.lines()
-            .enumerate()
-            .map(|(at, line)| (at + 1, line.trim_ascii()))
-            .filter(|(_, line)| {
-                self == Self::Rust
-                    || !self.comment(line) && !(self == Self::Script && line.starts_with("import "))
+pub(super) fn functions(raw: &str) -> Vec<Function> {
+    let (_, code) = strip_comments(raw);
+    let starts = line_starts(raw);
+    re!(r"\bfn\s+((?:r#)?[A-Za-z_]\w*)")
+        .captures_iter(&code)
+        .filter_map(|found| {
+            let at = found.get(0)?.start();
+            let end = rust_construct_end(&code, at)?;
+            Some(Function {
+                name: found[1].to_owned(),
+                first: line_at(&starts, at),
+                last: line_at(&starts, end - 1),
             })
-            .map(|(at, line)| match self {
-                Self::Rust => (at, line.split_ascii_whitespace().collect()),
-                _ => (at, line.to_owned()),
-            })
-            .filter(|(_, line): &(_, String)| !lone(line))
-            .collect()
-    }
-
-    /// The lines that hold an exception comment with a reason.
-    pub(super) fn marks(self, raw: &str) -> BTreeSet<usize> {
-        let mark = re!(r"^(?://|#)[ \t]*new-copy:[ \t]*exception:[ \t]*\S");
-        if self == Self::Rust {
-            let starts = line_starts(raw);
-            return line_comments(raw)
-                .into_iter()
-                .filter(|(_, comment)| mark.is_match(comment))
-                .map(|(at, _)| line_at(&starts, at))
-                .collect();
-        }
-        raw.lines()
-            .enumerate()
-            .map(|(at, line)| (at + 1, line.trim_ascii()))
-            .filter(|(_, line)| self.comment(line) && mark.is_match(line))
-            .map(|(at, _)| at)
-            .collect()
-    }
-
-    pub(super) fn functions(self, raw: &str) -> Vec<Function> {
-        let code = match self {
-            Self::Rust => strip_comments(raw).1,
-            _ => raw.to_owned(),
-        };
-        let starts = line_starts(raw);
-        let name = match self {
-            Self::Rust => re!(r"\bfn\s+((?:r#)?[A-Za-z_]\w*)"),
-            Self::Shell => re!(r"(?m)^[ \t]*([A-Za-z_]\w*)[ \t]*\(\)"),
-            Self::Script => re!(r"(?m)^[ \t]*(?:export\s+)?(?:async\s+)?function\s+(\w+)"),
-        };
-        name.captures_iter(&code)
-            .filter_map(|found| {
-                let at = found.get(0)?.start();
-                let first = line_at(&starts, at);
-                let last = match self {
-                    Self::Rust => line_at(&starts, rust_construct_end(&code, at)? - 1),
-                    _ => closing(raw, first)?,
-                };
-                Some(Function {
-                    name: found[1].to_owned(),
-                    first,
-                    last,
-                })
-            })
-            .collect()
-    }
+        })
+        .collect()
 }
 
 /// Rust without its comments, `use` lines and attributes. Spaces of a string literal are
 /// other characters, so that they stay.
-fn rust(raw: &str) -> String {
+fn said(raw: &str) -> String {
     let (text, code) = strip_comments(raw);
     let mut left_out: Vec<Span> = re!(r"(?m)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?use\s[^;]*;")
         .find_iter(&code)
@@ -138,29 +84,6 @@ fn rust(raw: &str) -> String {
         &String::from_utf8(bytes).expect("one ASCII byte for another"),
         &left_out,
     )
-}
-
-/// A function, by its first and its last line.
-pub(super) struct Function {
-    pub(super) name: String,
-    pub(super) first: usize,
-    pub(super) last: usize,
-}
-
-/// The line of the brace that ends a block of a script: the next as far in as line `first`.
-fn closing(raw: &str, first: usize) -> Option<usize> {
-    let mut lines = raw.lines().enumerate().skip(first - 1);
-    let (_, line) = lines.next()?;
-    let indent = &line[..line.len() - line.trim_ascii_start().len()];
-    if line.trim_ascii_end().ends_with('}') {
-        return Some(first);
-    }
-    lines
-        .find(|(_, line)| {
-            line.strip_prefix(indent)
-                .is_some_and(|rest| rest.starts_with('}'))
-        })
-        .map(|(at, _)| at + 1)
 }
 
 fn line_starts(text: &str) -> Vec<usize> {

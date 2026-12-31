@@ -3,11 +3,12 @@
 //!
 //! Only lines that say something count (`lines.rs`): no blank line, comment, `use`,
 //! attribute or lone bracket, and spacing is left out. A run is new where each of its lines
-//! is added (`kept.rs`) and the tree holds each ten lines of it more often than at the base,
-//! so moved code and old copies are none.
+//! is added (`kept.rs`). It is moved where text that the change takes away gives all of it
+//! (`pieces.rs`). The rule reads Rust, as the count of hgl-ai#5724 does for this repository.
 
 mod kept;
 mod lines;
+mod pieces;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
@@ -21,7 +22,7 @@ use crate::{
     source::Source,
     test_code::{test_code, test_directory},
 };
-use lines::Language;
+use pieces::{MANY, Side, pieces};
 
 const RULE: &str = "new-copy";
 /// The lines of the shortest run that is a copy.
@@ -53,10 +54,9 @@ struct Lines {
 }
 
 impl Lines {
-    fn read(path: &str, raw: &str, mut number: impl FnMut(String) -> u32) -> Self {
+    fn read(raw: &str, mut number: impl FnMut(String) -> u32) -> Self {
         let mut lines = Self::default();
-        let counted = Language::of(path).map_or_else(Vec::new, |language| language.counted(raw));
-        for (at, text) in counted {
+        for (at, text) in lines::counted(raw) {
             lines.at.push(at);
             lines.text.push(number(text));
         }
@@ -98,14 +98,26 @@ struct File {
     /// Of a changed file: its path at the base, and the place there of each line that stays.
     was: String,
     kept: Vec<Option<usize>>,
-    /// Whether the change adds the window at each line and the tree holds it more often than
-    /// before. Empty for a file that the change leaves alone.
+    /// Whether the change adds the window at each line. Empty for a file that it leaves alone.
     new: Vec<bool>,
+    /// Whether each line is moved: it was elsewhere, in a run of `RUN` lines or more that is
+    /// there no more. An old line gives one new line.
+    moved: Vec<bool>,
     /// The lines that only tests compile or run, where that was needed.
     test: BTreeSet<usize>,
 }
 
 impl File {
+    /// Whether the window at `start` stands in the old text as it is.
+    fn stays(&self, start: usize) -> Option<usize> {
+        let kept = self.kept.get(start..start + RUN)?;
+        let first = kept[0]?;
+        let mut places = kept.iter().zip(first..);
+        places
+            .all(|(&place, at)| place == Some(at))
+            .then_some(first)
+    }
+
     fn is_new(&self, start: usize) -> bool {
         self.new.get(start) == Some(&true)
     }
@@ -118,6 +130,10 @@ impl File {
     }
 }
 
+/// How many lines two replaced stretches, each a file with its first line and its end, had
+/// in common.
+type Credits = HashMap<((usize, usize, usize), (usize, usize, usize)), usize>;
+
 struct Tree {
     paths: Vec<String>,
     /// The changed files at the base.
@@ -128,7 +144,7 @@ struct Tree {
 }
 
 /// Why a copy is reported and does not fail the run, after the one that does.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Weight {
     Fails,
     Test,
@@ -144,19 +160,43 @@ struct Copy {
     weight: Weight,
 }
 
+/// The first of `start..start + lines` and what follows the last.
+fn range(start: usize, lines: usize) -> Range<usize> {
+    start..start + lines
+}
+
+fn shared(a: &Range<usize>, b: &Range<usize>) -> usize {
+    a.end.min(b.end).saturating_sub(a.start.max(b.start))
+}
+
 impl Copy {
-    /// Whether `other` leaves nothing to say of this one: it covers its lines, or all but a
-    /// few of the same pair.
+    fn here(&self) -> Range<usize> {
+        range(self.place.start, self.lines)
+    }
+
+    fn there(&self) -> Range<usize> {
+        range(self.of.start, self.lines)
+    }
+
+    /// Whether `other` shows the same text of the same source, but for fewer than `RUN` lines.
+    fn repeats(&self, other: &Self) -> bool {
+        self.of.file == other.of.file
+            && shared(&self.there(), &other.there()) > 0
+            && self.lines < shared(&self.here(), &other.here()) + RUN
+    }
+
     fn within(&self, other: &Self) -> bool {
-        let range = |copy: &Self| copy.place.start..copy.place.start + copy.lines;
-        let (own, others) = (range(self), range(other));
-        let shared = own
-            .end
-            .min(others.end)
-            .saturating_sub(own.start.max(others.start));
-        let same_pair = self.of.file == other.of.file
-            && self.of.start + other.place.start == other.of.start + self.place.start;
-        shared == self.lines || same_pair && shared > 0 && self.lines - shared < RUN
+        shared(&self.here(), &other.here()) == self.lines
+    }
+
+    /// Whether `other` is this pair told from its other side, as long or longer. Of two that
+    /// are equal the later place is the copy.
+    fn mirrors(&self, other: &Self) -> bool {
+        self.of.file == other.place.file
+            && other.of.file == self.place.file
+            && self.place.start + other.place.start == self.of.start + other.of.start
+            && shared(&self.here(), &other.there()) == self.lines
+            && (self.lines, self.place) < (other.lines, other.place)
     }
 }
 
@@ -170,7 +210,7 @@ fn shares(a: &str, b: &str) -> bool {
 impl Tree {
     /// `None` where the change adds no run that is long enough.
     fn read(head: &dyn Source, base: &dyn Source, diff: &Diff) -> Result<Option<Self>> {
-        let code = |path: &str| Language::of(path).is_some();
+        let code = |path: &str| path.ends_with(".rs");
         let mut paths = head.paths()?;
         paths.retain(|path| code(path));
         let mut texts = Texts::default();
@@ -180,15 +220,10 @@ impl Tree {
             files: BTreeMap::new(),
             places: HashMap::new(),
         };
-        // How much more often the changed files hold a window than at the base.
-        let mut more: HashMap<Window, isize> = HashMap::new();
         let touched = diff.touched();
         for path in touched.iter().filter(|path| code(path)) {
             if let Some(raw) = base.read(path)? {
-                let lines = Lines::read(path, &raw, |text| texts.add(text));
-                for (_, window) in lines.windows() {
-                    *more.entry(window).or_default() -= 1;
-                }
+                let lines = Lines::read(&raw, |text| texts.add(text));
                 tree.old.insert((*path).to_owned(), lines);
             }
         }
@@ -199,13 +234,12 @@ impl Tree {
             let Some(raw) = head.read(path)? else {
                 continue;
             };
-            let lines = Lines::read(path, &raw, |text| texts.add(text));
+            let lines = Lines::read(&raw, |text| texts.add(text));
             let was = diff.moved.get(*path).map_or(*path, String::as_str);
             let old = tree.old.get(was).map_or(&[][..], |old| &old.text);
             let kept = kept::kept(old, &lines.text);
             let mut new = Vec::new();
             for (start, window) in lines.windows() {
-                *more.entry(window).or_default() += 1;
                 let added = kept[start..start + RUN].iter().all(Option::is_none);
                 if added {
                     tree.places.entry(window).or_default();
@@ -218,6 +252,7 @@ impl Tree {
                 was: was.to_owned(),
                 kept,
                 new,
+                moved: Vec::new(),
                 test: BTreeSet::new(),
             };
             tree.files.insert(file, file_);
@@ -228,11 +263,7 @@ impl Tree {
         for file in 0..tree.paths.len() {
             tree.find_places(file, head, &texts)?;
         }
-        for file in tree.files.values_mut() {
-            for (new, (_, window)) in file.new.iter_mut().zip(file.lines.windows()) {
-                *new = *new && more[&window] > 0 && tree.places[&window].len() > 1;
-            }
-        }
+        tree.find_moves();
         tree.find_tests(head)?;
         Ok(Some(tree))
     }
@@ -243,8 +274,11 @@ impl Tree {
             let mut found = false;
             for (start, window) in lines.windows() {
                 if let Some(places) = self.places.get_mut(&window) {
-                    places.push(Place { file, start });
                     found = true;
+                    let mut last = places.iter().rev().take(MANY);
+                    if !last.all(|place| place.file == file) || places.len() < MANY {
+                        places.push(Place { file, start });
+                    }
                 }
             }
             found
@@ -257,7 +291,7 @@ impl Tree {
         let Some(raw) = head.read(path)? else {
             return Ok(());
         };
-        let lines = Lines::read(path, &raw, |text| texts.get(&text));
+        let lines = Lines::read(&raw, |text| texts.get(&text));
         if find(&lines) {
             let read = File {
                 raw,
@@ -265,11 +299,51 @@ impl Tree {
                 was: path.clone(),
                 kept: Vec::new(),
                 new: Vec::new(),
+                moved: Vec::new(),
                 test: BTreeSet::new(),
             };
             self.files.insert(file, read);
         }
         Ok(())
+    }
+
+    /// Which lines of the changed files are moved. Text that stays as it is gives none and
+    /// needs none.
+    fn find_moves(&mut self) {
+        // One text for each side. No open window spans two files.
+        let mut stay: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+        let (mut text, mut open) = (Vec::new(), Vec::new());
+        let changed = |file: &&File| !file.new.is_empty();
+        for file in self.files.values().filter(changed) {
+            let at = |start| file.stays(start);
+            let starts = 0..file.lines.text.len();
+            stay.entry(&file.was)
+                .or_default()
+                .extend(starts.clone().filter_map(at));
+            open.extend(starts.map(|start| start < file.new.len() && at(start).is_none()));
+            text.extend(&file.lines.text);
+        }
+        let (mut old_text, mut old_open) = (Vec::new(), Vec::new());
+        for (path, lines) in &self.old {
+            let stay = stay.get(path.as_str());
+            old_open.extend((0..lines.text.len()).map(|start| {
+                start + RUN <= lines.text.len() && !stay.is_some_and(|stay| stay.contains(&start))
+            }));
+            old_text.extend(&lines.text);
+        }
+        let head = Side { text: &text, open };
+        let old = Side {
+            text: &old_text,
+            open: old_open,
+        };
+        let mut moved = vec![false; text.len()];
+        for piece in pieces(&head, &old, false) {
+            moved[range(piece.left, piece.lines)].fill(true);
+        }
+        let mut moved = moved.into_iter();
+        for file in self.files.values_mut().filter(|file| !file.new.is_empty()) {
+            file.moved = moved.by_ref().take(file.lines.text.len()).collect();
+        }
     }
 
     /// Which lines are test code, in the units and the kit where a copy could fail.
@@ -287,8 +361,7 @@ impl Tree {
         }
         let mut texts = BTreeMap::new();
         for path in &self.paths {
-            if Language::of(path) == Some(Language::Rust)
-                && targets.contains(&owner(path))
+            if targets.contains(&owner(path))
                 && let Some(raw) = head.read(path)?
             {
                 texts.insert(path.clone(), raw);
@@ -315,12 +388,10 @@ impl Tree {
     fn weight(&self, place: Place, of: Place) -> Option<Weight> {
         let (file, other) = (&self.files[&place.file], &self.files[&of.file]);
         let apart = place.file != of.file || place.start.abs_diff(of.start) >= RUN;
-        // Of two new places the later one is the copy.
-        let later = of < place || !other.is_new(of.start);
         let text =
             |file: &File, start: usize| file.lines.text.get(start..start + RUN)?.try_into().ok();
         let (here, there): (Option<Window>, _) = (text(file, place.start), text(other, of.start));
-        if !apart || !later || !file.is_new(place.start) || here != there {
+        if !apart || !file.is_new(place.start) || here != there {
             return None;
         }
         let test = |file: &File, start: usize| {
@@ -336,8 +407,8 @@ impl Tree {
         })
     }
 
-    /// Each copy of one file, those that fail first, then the longest.
-    fn copies(&self, file: usize) -> Vec<Copy> {
+    /// Each copy that the change makes in one file.
+    fn copies(&self, file: usize, credits: &mut Credits) -> Vec<Copy> {
         let read = &self.files[&file];
         let mut copies = Vec::new();
         for (start, window) in read.lines.windows().filter(|(at, _)| read.is_new(*at)) {
@@ -353,31 +424,34 @@ impl Tree {
                 let more = (1..)
                     .take_while(|&n| self.weight(place.on(n), of.on(n)) == Some(weight))
                     .count();
-                let copy = Copy {
-                    place,
-                    of,
-                    lines: RUN + more,
-                    weight,
+                // In one file a run ends where its other place begins.
+                let most = if place.file == of.file {
+                    place.start.abs_diff(of.start)
+                } else {
+                    usize::MAX
                 };
-                if !self.edits_an_old_copy(&copy) {
-                    copies.push(copy);
+                let mut done = 0;
+                while done + RUN <= RUN + more {
+                    let copy = Copy {
+                        place: place.on(done),
+                        of: of.on(done),
+                        lines: (RUN + more - done).min(most),
+                        weight,
+                    };
+                    done += copy.lines;
+                    let moved = read.moved[copy.here()].iter().all(|&line| line);
+                    if !moved && !self.edits_an_old_copy(&copy, credits) {
+                        copies.push(copy);
+                    }
                 }
             }
         }
-        copies.sort_by_key(|copy| {
-            (
-                copy.weight,
-                std::cmp::Reverse(copy.lines),
-                copy.place,
-                copy.of,
-            )
-        });
         copies
     }
 
     /// Whether the change writes both places over old copies of each other, and gives them
     /// fewer than `RUN` lines more than they had in common.
-    fn edits_an_old_copy(&self, copy: &Copy) -> bool {
+    fn edits_an_old_copy(&self, copy: &Copy, credits: &mut Credits) -> bool {
         let (file, other) = (&self.files[&copy.place.file], &self.files[&copy.of.file]);
         if !other.is_new(copy.of.start) {
             return false;
@@ -386,59 +460,84 @@ impl Tree {
         else {
             return false;
         };
-        let around = |lines: &Range<usize>| lines.start.saturating_sub(RUN - 1)..lines.end;
-        let replaced = file.replaced(copy.place.start, old);
-        let replaced_other = around(&other.replaced(copy.of.start, old_other));
-        let mut there: HashMap<Window, Vec<usize>> = HashMap::new();
-        for (start, window) in old_other.windows() {
-            if replaced_other.contains(&start) {
-                there.entry(window).or_default().push(start);
-            }
-        }
-        let near = around(&replaced);
-        let mut common = BTreeSet::new();
-        for (start, window) in old.windows().filter(|(start, _)| near.contains(start)) {
-            let copied = there.get(&window).is_some_and(|places| {
-                let mut places = places.iter();
-                places.any(|&at| file.was != other.was || at.abs_diff(start) >= RUN)
-            });
-            if copied {
-                common.extend((start..start + RUN).filter(|line| replaced.contains(line)));
-            }
-        }
-        copy.lines < common.len() + RUN
+        let here = file.replaced(copy.place.start, old);
+        let there = other.replaced(copy.of.start, old_other);
+        let key = (
+            (copy.place.file, here.start, here.end),
+            (copy.of.file, there.start, there.end),
+        );
+        let common = *credits.entry(key).or_insert_with(|| {
+            let side = |lines: &'_ Range<usize>, text| {
+                let near = lines.start.saturating_sub(RUN - 1)..lines.end;
+                let open = (0..lines.end).map(|start| near.contains(&start)).collect();
+                Side { text, open }
+            };
+            let (left, right) = (side(&here, &old.text), side(&there, &old_other.text));
+            let pieces = pieces(&left, &right, file.was == other.was);
+            let sum = |of: &dyn Fn(&pieces::Piece) -> usize| pieces.iter().map(of).sum::<usize>();
+            let left = sum(&|piece| shared(&range(piece.left, piece.lines), &here));
+            left.min(sum(&|piece| {
+                shared(&range(piece.right, piece.lines), &there)
+            }))
+        });
+        copy.lines < common + RUN
     }
 
     fn findings(&self) -> Vec<Finding> {
+        let mut credits = Credits::new();
+        let changed = self.files.iter().filter(|(_, file)| !file.new.is_empty());
+        let mut copies: Vec<Copy> = changed
+            .flat_map(|(&file, _)| self.copies(file, &mut credits))
+            .collect();
+        let mut pairs: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+        for (at, copy) in copies.iter().enumerate() {
+            let pair = (copy.place.file, copy.of.file);
+            pairs.entry(pair).or_default().push(at);
+        }
+        let mirrored: Vec<bool> = copies
+            .iter()
+            .map(|copy| {
+                let others = pairs.get(&(copy.of.file, copy.place.file));
+                let mut others = others.into_iter().flatten();
+                others.any(|&other| copy.mirrors(&copies[other]))
+            })
+            .collect();
+        let mut mirrored = mirrored.into_iter();
+        copies.retain(|_| mirrored.next() == Some(false));
+        // First those that fail, so that no longer copy of another unit hides one.
+        copies.sort_by_key(|copy| {
+            let longest = std::cmp::Reverse(copy.lines);
+            (copy.place.file, copy.weight, longest, copy.place, copy.of)
+        });
         let mut findings = Vec::new();
-        for (&file, read) in &self.files {
-            let mut told: Vec<Copy> = Vec::new();
-            for copy in self.copies(file) {
-                if !told.iter().any(|other| copy.within(other)) {
+        for copies in copies.chunk_by(|a, b| a.place.file == b.place.file) {
+            let marked = Self::marked(&self.files[&copies[0].place.file]);
+            let (mut told, mut waived): (Vec<&Copy>, Vec<&Copy>) = (Vec::new(), Vec::new());
+            for copy in copies {
+                // A waiver holds for its own source. It hides no copy of another.
+                if waived.iter().any(|other| copy.repeats(other))
+                    || told
+                        .iter()
+                        .any(|other| copy.repeats(other) || copy.within(other))
+                {
+                    continue;
+                }
+                if marked.contains(&copy.place.start) {
+                    waived.push(copy);
+                } else {
                     told.push(copy);
+                    findings.push(self.finding(copy));
                 }
             }
-            if told.is_empty() {
-                continue;
-            }
-            let marked = self.marked(file, read);
-            let copies = told
-                .iter()
-                .filter(|copy| !marked.contains(&copy.place.start));
-            findings.extend(copies.map(|copy| self.finding(copy)));
         }
         findings
     }
 
     /// The lines at which a run that starts there has an exception comment: beside it, above
     /// it, or above the function that it starts in.
-    fn marked(&self, file: usize, read: &File) -> BTreeSet<usize> {
-        let Some(language) = Language::of(&self.paths[file]) else {
-            return BTreeSet::new();
-        };
+    fn marked(read: &File) -> BTreeSet<usize> {
         // The line that counts, beside a comment or next below it.
-        let named: BTreeSet<_> = language
-            .marks(&read.raw)
+        let named: BTreeSet<_> = lines::marks(&read.raw)
             .into_iter()
             .map(|mark| read.lines.at.partition_point(|&line| line < mark))
             .collect();
@@ -446,7 +545,7 @@ impl Tree {
         if named.is_empty() {
             return marked;
         }
-        let functions = language.functions(&read.raw);
+        let functions = lines::functions(&read.raw);
         for (start, line) in read.lines.at.iter().enumerate() {
             let inner = functions
                 .iter()
@@ -464,8 +563,7 @@ impl Tree {
         let read = &self.files[&place.file];
         let at = &read.lines.at;
         let (first, last) = (at[place.start], at[place.start + lines - 1]);
-        let language = Language::of(&self.paths[place.file]);
-        let functions = language.map_or_else(Vec::new, |l| l.functions(&read.raw));
+        let functions = lines::functions(&read.raw);
         // The function that it starts in, and those that start in it.
         let outer = functions
             .iter()
@@ -491,17 +589,11 @@ impl Tree {
         let (first, here) = self.told(copy.place, copy.lines);
         let (_, there) = self.told(copy.of, copy.lines);
         let what = match copy.weight {
-            Weight::Fails => {
-                let mark = match Language::of(path) {
-                    Some(Language::Shell) => "#",
-                    _ => "//",
-                };
-                format!(
-                    "Use that code, or move it to where both reach it. A copy that has to stay \
-                     is marked `{mark} {RULE}: exception: <why>` above its first line or above \
-                     the function that it starts in"
-                )
-            }
+            Weight::Fails => format!(
+                "Use that code, or move it to where both reach it. A copy that has to stay is \
+                 marked `// {RULE}: exception: <why>` above its first line or above the \
+                 function that it starts in"
+            ),
             Weight::Test => "Test code: a shared helper may serve both".into(),
             Weight::OtherUnit => {
                 "One change does not touch both: the kit may be the place for it".into()
