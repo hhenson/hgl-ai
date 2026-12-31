@@ -2,7 +2,80 @@
 //! sample is below it and a later sample crosses it again.
 use super::{CapOutcome, CapSpec, PREFIX};
 use serde_json::{Value, json};
+use std::io::{self, Write};
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
+
+/// The two thresholds can both fire before the writer runs. Only progress
+/// can follow them during supervision, and may be dropped under backpressure.
+#[derive(Default)]
+pub(super) struct Output {
+    sender: Option<mpsc::SyncSender<String>>,
+    writer: Option<thread::JoinHandle<()>>,
+}
+
+impl Output {
+    fn start(mut write: impl FnMut(&str) -> io::Result<()> + Send + 'static) -> Self {
+        let (sender, lines) = mpsc::sync_channel::<String>(2);
+        let writer = thread::Builder::new().spawn(move || {
+            for line in lines {
+                let _ = write(&line);
+            }
+        });
+        // Even thread exhaustion must not stop supervision. The disconnected
+        // sender then discards diagnostics without retrying on every poll.
+        Self {
+            sender: Some(sender),
+            writer: writer.ok(),
+        }
+    }
+
+    pub(super) fn queue(&mut self, line: String) {
+        if self.sender.is_none() {
+            *self = Self::start(|line| writeln!(io::stderr(), "{line}"));
+        }
+        if let Some(sender) = &self.sender {
+            let _ = sender.try_send(line);
+        }
+    }
+
+    /// Only wait for stderr after cleanup, before returning the result.
+    pub(super) fn finish(self) {
+        drop(self.sender);
+        if let Some(writer) = self.writer {
+            let _ = writer.join();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct KillProgress {
+    last: Duration,
+    error: Option<String>,
+}
+
+impl KillProgress {
+    pub(super) fn report(
+        &mut self,
+        pid: u32,
+        elapsed: Duration,
+        error: Option<&io::Error>,
+    ) -> Option<String> {
+        if let Some(error) = error {
+            self.error = Some(error.to_string());
+        }
+        if elapsed.saturating_sub(self.last) < crate::REPORT_GRACE {
+            return None;
+        }
+        self.last = elapsed;
+        let error = self.error.as_deref().unwrap_or("none");
+        Some(format!(
+            "{PREFIX}: still waiting for PID {pid} {elapsed:?} after KILL, last inspection error: {}",
+            error.escape_debug()
+        ))
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct SoftLimits {
@@ -16,19 +89,22 @@ impl SoftLimits {
         elapsed: Duration,
         peak: Option<u64>,
         hard_at_ms: Option<u64>,
+        output: &mut Output,
     ) {
         for line in self
             .crossings(elapsed, peak, hard_at_ms)
             .into_iter()
             .flatten()
         {
-            eprintln!("{line}");
+            output.queue(line.to_string());
         }
     }
 
     pub(super) fn observe_peak(&mut self, peak: Option<u64>) {
         self.time = None;
-        self.observe(Duration::ZERO, peak, None);
+        if let Some(line) = self.crossings(Duration::ZERO, peak, None)[1].as_ref() {
+            let _ = writeln!(io::stderr(), "{line}");
+        }
     }
 
     fn crossings(
@@ -81,6 +157,58 @@ impl CapOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_warning_does_not_hold_up_supervision() {
+        let supervisor = std::thread::current().id();
+        let (entered, writing) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (sent, lines) = mpsc::channel();
+        let mut output = Output::start(move |line| {
+            assert_ne!(std::thread::current().id(), supervisor);
+            if line.contains("time") {
+                entered.send(()).unwrap();
+                resume.recv().unwrap();
+            }
+            sent.send(line.to_owned()).unwrap();
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        });
+        let mut soft = SoftLimits {
+            time: Some((Duration::ZERO, "0s".into())),
+            memory: Some((512, "512B".into())),
+        };
+        soft.observe(Duration::ZERO, None, None, &mut output);
+        writing.recv().unwrap();
+        soft.observe(Duration::ZERO, Some(512), None, &mut output);
+        for _ in 0..10 {
+            output.queue("still waiting".into());
+        }
+        release.send(()).unwrap();
+        output.finish();
+        let records: Vec<_> = lines.into_iter().collect();
+        assert_eq!(records.len(), 3);
+        assert!(records[0].contains("time"));
+        assert!(records[1].contains("memory"));
+        assert_eq!(records[2], "still waiting");
+    }
+
+    #[test]
+    fn leader_still_alive_after_kill_reports_at_grace_intervals() {
+        let mut progress = KillProgress::default();
+        let grace = crate::REPORT_GRACE;
+        let error = io::Error::other("list failed");
+        assert!(progress.report(42, Duration::ZERO, Some(&error)).is_none());
+        assert!(progress.report(42, grace - crate::POLL, None).is_none());
+        let first = progress.report(42, grace, None).unwrap();
+        assert!(first.contains("PID 42"));
+        assert!(first.contains(&format!("{grace:?}")));
+        assert!(first.contains("list failed"));
+        assert!(progress.report(42, grace + crate::POLL, None).is_none());
+        let latest = io::Error::other("new failure");
+        let second = progress.report(42, grace * 2, Some(&latest)).unwrap();
+        assert!(second.contains(&format!("{:?}", grace * 2)));
+        assert!(second.contains("new failure"));
+    }
 
     #[test]
     fn thresholds_are_independent_and_keep_the_callers_spelling() {
