@@ -464,3 +464,28 @@ fn the_usual_length_is_the_median_of_the_passes_of_the_same_tests() {
 }
 
 crate::integration_items!("src_service_progress.rs");
+
+#[tokio::test(start_paused = true)]
+async fn execution_reads_only_its_own_run_to_state_the_actual_recipe_time() {
+    let e = crate::examples::Examples::new();
+    let p = hgl_ai_kit::testing::player::Player::new(&e.roots()).unwrap();
+    let h = p.connect("tester");
+    let cut = crate::cut::Cut::new(h.clone());
+    let run = json!({"id":"20261218-181500-000001","host":"test-a","repo":"demo",
+        "unit":"builder","platform":"linux","arch":"x86_64","kind":"release",
+        "status":"running","asked":{"event":{}}});
+    let id = field(&run, "id").unwrap();
+    h.doc_create(&key(id), run.clone()).await.unwrap();
+    for n in 0..10 {
+        let mut pass = run.clone();
+        let old = format!("20261217-181500-{n:06}");
+        pass["id"] = old.clone().into();
+        pass["status"] = "pass".into();
+        pass["recipe_rev"] = n.into();
+        pass["wall_ms"] = (100 + n).into();
+        h.doc_create(&key(&old), pass).await.unwrap();
+    }
+    state_usual(cut.as_ref(), &run, Some(7)).await;
+    assert_eq!(get(h.as_ref(), id).await.unwrap().value["usual_ms"], 107);
+    assert_eq!(cut.reads.load(Ordering::SeqCst), 1);
+}

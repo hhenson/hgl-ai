@@ -26,6 +26,9 @@ pub(crate) struct Cut {
     delayed: Mutex<Option<(String, oneshot::Sender<Value>)>>,
     readback: Mutex<Option<String>>,
     lose_update: Mutex<Option<String>>,
+    pub late_update: Mutex<Option<String>>,
+    pending_update: Mutex<Option<(String, Value, Revision)>>,
+    pub reads: AtomicUsize,
     pub offline: Mutex<Option<String>>,
     pub empty_read: Notify,
     pub stop_on_hold: Mutex<Option<(String, Arc<Notify>)>>,
@@ -61,6 +64,9 @@ impl Cut {
             delayed: Mutex::default(),
             readback: Mutex::default(),
             lose_update: Mutex::default(),
+            late_update: Mutex::default(),
+            pending_update: Mutex::default(),
+            reads: AtomicUsize::default(),
             offline: Mutex::default(),
             empty_read: Notify::new(),
             stop_on_hold: Mutex::default(),
@@ -181,6 +187,16 @@ fn lost() -> HubError {
 #[async_trait]
 impl Hub for Cut {
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
+        if self
+            .late_update
+            .lock()
+            .unwrap()
+            .take_if(|k| k == name)
+            .is_some()
+        {
+            *self.pending_update.lock().unwrap() = Some((name.into(), value, revision));
+            return Err(lost());
+        }
         let rival = self.competing.lock().unwrap().take_if(|(key, skip, _)| {
             let due = key == name && *skip == 0;
             if key == name && !due {
@@ -207,6 +223,7 @@ impl Hub for Cut {
     }
 
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         if self
             .unreadable
             .lock()
@@ -230,6 +247,14 @@ impl Hub for Cut {
             return Err(lost());
         }
         let doc = self.hub.doc_get(name).await?;
+        let pending = self
+            .pending_update
+            .lock()
+            .unwrap()
+            .take_if(|(k, _, _)| k == name);
+        if let Some((_, value, revision)) = pending {
+            self.hub.doc_update(name, value, revision).await?;
+        }
         if doc.is_none()
             && self
                 .readback

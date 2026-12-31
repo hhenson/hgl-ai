@@ -1900,3 +1900,147 @@ async fn a_full_nightly_plan_can_move_twice_without_losing_selection_or_history(
 }
 
 mod programs;
+
+#[tokio::test(start_paused = true)]
+async fn startup_resumes_the_same_history_after_a_lost_batch() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let cut = crate::cut::Cut::new(h);
+    let point = format!("newest:{PREFIX}");
+    let gate = two.p.hub.gate(&point);
+    two.p.hub.cut(&point, 0);
+    let start = tester.jobs.prepare(cut.clone());
+    tokio::pin!(start);
+    tokio::select! {
+        _ = gate.reached() => {}
+        _ = &mut start => panic!("startup skipped history"),
+    }
+    gate.open();
+    assert!(futures::poll!(&mut start).is_pending());
+    two.p.clock.advance(chrono::Duration::seconds(1));
+    drop(start.await.unwrap());
+    assert_eq!(cut.holds.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_queue_read_rechecks_the_owner_before_launch() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);
+    two.row(OLD, "test-a", &linux(), |r| r["status"] = "queued".into())
+        .await;
+    let cut = crate::cut::Cut::new(h.clone());
+    cut.fail_next_read(&key(OLD));
+    let cancel = Cancel::default();
+    let begun = AtomicBool::new(false);
+    let job = tester.jobs.run_job(cut.clone(), OLD, &cancel, &begun);
+    tokio::pin!(job);
+    assert!(futures::poll!(&mut job).is_pending());
+    amend(h.as_ref(), OLD, |r| {
+        r["host"] = "test-b".into();
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    two.p.clock.advance(chrono::Duration::seconds(1));
+    job.await.unwrap();
+    assert_eq!(cut.reads.load(Ordering::SeqCst), 2);
+    assert!(!begun.load(Ordering::SeqCst));
+}
+
+#[tokio::test(start_paused = true)]
+async fn takeover_repairs_a_local_pass_missing_its_marker() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    two.row(OLD, "test-a", &linux(), |r| {
+        r["purpose"] = "nightly".into();
+        r["status"] = "pass".into();
+        r["taking"] = true.into();
+    })
+    .await;
+    let run = get(h.as_ref(), OLD).await.unwrap();
+    let dir = tester.jobs.lane.take(&run.value).unwrap();
+    tester.jobs.start(h.clone()).await.unwrap();
+    wait_cleanup(&tester.jobs).await;
+    tester.jobs.shutdown().await;
+    assert!(dir.join("published").is_file());
+    assert_eq!(get(h.as_ref(), OLD).await.unwrap(), run);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_published_nightly_without_a_verdict_releases_its_copy_and_keeps_diagnostics() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    two.row(OLD, "test-a", &linux(), |r| {
+        r["purpose"] = "nightly".into();
+        r["status"] = "not-run".into();
+        r["taking"] = true.into();
+    })
+    .await;
+    let run = get(h.as_ref(), OLD).await.unwrap();
+    let dir = tester.jobs.lane.take(&run.value).unwrap();
+    std::fs::create_dir(dir.join("work")).unwrap();
+    std::fs::write(dir.join("diagnostic"), b"fetch failed").unwrap();
+    tester.jobs.complete(h.as_ref(), OLD).await.unwrap();
+    assert!(!dir.join("work").exists());
+    assert!(dir.join("diagnostic").is_file());
+    assert_eq!(get(h.as_ref(), OLD).await.unwrap(), run);
+}
+
+#[tokio::test(start_paused = true)]
+async fn night_selection_refreshes_one_copy_and_skips_an_omitted_artifact() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let cut = crate::cut::Cut::new(h);
+    let mut tick = two.example("evt.scheduler.tick.v1", "slot.json");
+    tick["body"]["schedule"] = "nightly".into();
+    let mut build = two.example("doc.builder.build.v2", "artifact-files.json");
+    let name = format!("{}{}", lane::BUILDS, build["id"].as_str().unwrap());
+    let builder = two.p.connect("builder");
+    let rev = builder.doc_create(&name, build.clone()).await.unwrap();
+    cut.exhaust_next_listing(lane::BUILDS);
+    for (id, count) in [("first", 1), ("second", 0)] {
+        tick["env"]["id"] = id.into();
+        tester
+            .jobs
+            .plan_night(cut.as_ref(), &message(&tick))
+            .await
+            .unwrap();
+        let plan = cut
+            .doc_get(&format!("doc.tester.nightly.{id}.{}", linux()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.value["runs"].as_array().unwrap().len(), count);
+        if count == 1 {
+            build["without"] = json!(["tests"]);
+            builder.doc_update(&name, build.clone(), rev).await.unwrap();
+        }
+    }
+    assert_eq!(cut.holds.load(Ordering::SeqCst), 1);
+    assert!(cut.doc_keys(lane::BUILDS).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn abandoned_intents_share_recovery_and_resolved_indices_retire() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let binding = "doc.tester.request.resolved";
+    let index = format!("{binding}.intent.0.test-a");
+    h.doc_create(&index, true.into()).await.unwrap();
+    h.doc_create(binding, json!({"expired":true}))
+        .await
+        .unwrap();
+    for n in 0..20 {
+        h.doc_create(
+            &format!("doc.tester.request.lost-{n}.intent.0.test-a"),
+            true.into(),
+        )
+        .await
+        .unwrap();
+    }
+    tester.jobs.restore_requests(&h, Arc::default()).await;
+    let jobs = tester.jobs.retries.lock().unwrap().len();
+    tester.jobs.shutdown().await;
+    assert!(jobs <= 1, "{jobs} recovery jobs for one prefix");
+    assert!(h.doc_get(&index).await.unwrap().is_none());
+}
