@@ -20,9 +20,6 @@ const FEED: [&str; 3] = ["evt.bridge.note", "evt.bridge.seat", "evt.bridge.up"];
 /// How many documents are read at once.
 const AHEAD: usize = 32;
 
-/// A bridge is silent once its last sign is older than this many of its intervals (alive.v1).
-const MISSED: i64 = 3;
-
 /// The states of a row that the bridge alone can tell.
 const STATED: [&str; 4] = ["held", "limited", "stopped", "off"];
 
@@ -471,8 +468,13 @@ impl View {
     /// Whether what `sign` says is too old to be so now (alive.v1, doc.bridge.load.v1).
     fn silent(&self, sign: &Value) -> bool {
         let at = parse_stamp(sign["at"].as_str().unwrap_or_default());
-        let every = sign["every_s"].as_i64().unwrap_or(0);
-        at.is_none_or(|at| self.now - at > chrono::Duration::seconds(every * MISSED))
+        let every = sign["every_s"].as_u64().unwrap_or(0);
+        let beats = sign["silent_after"].as_u64();
+        let beats = beats.unwrap_or(kit::Alive::SILENT_AFTER);
+        let lasts = i64::try_from(every.saturating_mul(beats)).ok();
+        // None: longer than any time that has passed.
+        let lasts = lasts.and_then(chrono::Duration::try_seconds);
+        at.is_none_or(|at| lasts.is_some_and(|lasts| self.now - at > lasts))
     }
 
     /// What the seat's bridge last stated of it, on the host that has it now.
@@ -1373,6 +1375,44 @@ mod tests {
         assert_eq!(hosts[1]["down_since"], hosts[1]["updated_at"]);
         assert_eq!(hosts[1]["seats"][0]["account"], "login");
         assert!(done.text.contains("note none --at none"), "{}", done.text);
+    }
+
+    /// A sign lasts for as many of its intervals as it states, and for 3 where it states none.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_is_away_after_as_many_intervals_as_its_sign_states() {
+        let mut rig = Rig::new().await;
+        rig.alive("absent").await;
+        let at = utc_stamp(rig.p.clock.now());
+        let sign = json!({"unit":"bridge","host":"alive","version":"1","id":"i","started_at":at,
+            "at":at,"every_s":30,"silent_after":5});
+        rig.doc("doc.bridge.alive.alive", sign).await;
+        let now = json!({"disk_total_bytes":9_000_000_000_u64,"disk_used_bytes":1_000_000_000});
+        for (host, more) in [
+            ("absent", json!({})),
+            ("alive", json!({"silent_after":4})),
+            ("load", json!({"silent_after":5})),
+        ] {
+            let mut load = json!({"host":host,"at":at,"every_s":30,"now":now});
+            merge(&mut load, more);
+            rig.doc(&format!("doc.bridge.load.{host}"), load).await;
+        }
+        // By host: whether it is there, and whether the figures of its load still count.
+        let mut after = 0;
+        for (seconds, rows) in [
+            (90, [(true, true), (true, true), (true, true)]),
+            (91, [(false, false), (true, true), (true, true)]),
+            (121, [(false, false), (true, false), (true, true)]),
+            (150, [(false, false), (true, false), (true, true)]),
+            (151, [(false, false), (false, false), (false, false)]),
+        ] {
+            let step = chrono::Duration::seconds(seconds - after);
+            rig.p.clock.advance(step);
+            after = seconds;
+            let done = rig.look().await;
+            let hosts = list(&done.value, "hosts").iter();
+            let is = hosts.map(|h| (h.get("down_since").is_none(), h["free_measured"] == true));
+            assert_eq!(is.collect::<Vec<_>>(), rows, "{seconds}");
+        }
     }
 
     /// Each note says what keeps it, and names the command that ends that.
