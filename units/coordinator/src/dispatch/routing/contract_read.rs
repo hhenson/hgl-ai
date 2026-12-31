@@ -551,6 +551,118 @@ impl Routing {
 }
 
 impl Handling<'_> {
+    /// Replace a completed read under the same pool revision as the operator's
+    /// step. The request is on REQ. Its trigger is the EVT tail before the note,
+    /// since the Ready may predate a second push of the same commit.
+    pub(in crate::dispatch) async fn reserve_read(
+        &self,
+        hub: &dyn Hub,
+        row: &mut Row,
+        rev: Revision,
+        change: (u64, &str),
+        by: &crate::events::AskedBy,
+    ) -> Result<Result<(), String>> {
+        let Some(now) = row.review.visit() else {
+            return Ok(Err(
+                "the task has no open pull request with a known head".into()
+            ));
+        };
+        if (now.pr, now.head.as_str()) != change || row.review.awaits_push() {
+            return Ok(Err(format!(
+                "the change is pull request {} at {} now",
+                now.pr, now.head
+            )));
+        }
+        let doc = hub.doc_get(RULES).await?.context("missing rules")?;
+        let rules: Rules = serde_json::from_value(doc.value)?;
+        let candidate = row
+            .review
+            .current(&row.task, &rules, &self.landing)
+            .and_then(|step| step.choice.ok());
+        let Some(c) = candidate.filter(|c| (c.pr, c.head.as_str()) == change) else {
+            return Ok(Err("no current Ready for this change".into()));
+        };
+        if !c.area.needs_read() {
+            return Ok(Err("this change needs no designer's read".into()));
+        }
+        let to = match reader(row, &c, &rules) {
+            Ok(to) => to,
+            Err(why) => return Ok(Err(why)),
+        };
+        let Some(old) = row.routing.read.as_ref().filter(|r| {
+            r.order.sent
+                && r.order.intent.pr == c.pr
+                && r.order.intent.head == c.head
+                && r.through.is_some()
+                && matches!(
+                    r.holds(
+                        &self.landing,
+                        subject(&c),
+                        self.tuning.get().escalation_bytes
+                    ),
+                    Ok(true)
+                )
+        }) else {
+            return Ok(Err("no completed designer's read for this change".into()));
+        };
+        let from = self.place_of(hub, hub.events_tail().await?.seq).await?;
+        if now.after.newer(&from) || !now.holds(from) {
+            return Ok(Err("EVT has not reached the present visit".into()));
+        }
+        let ready = row.review.ready_place(&row.task, &rules, &c);
+        let order = request(
+            &row.task,
+            (&c, ready),
+            to,
+            (from, rev, doc.revision),
+            Some(old.order.id.clone()),
+            Some(by.clone()),
+        );
+        row.routing.read = Some(Box::new(Read::new(order)));
+        Ok(Ok(()))
+    }
+
+    /// A lost answer can leave the note or both writes out. Finish those even
+    /// if the head has moved, but never start a turn for a superseded visit.
+    pub(in crate::dispatch) async fn send_read(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+    ) -> Result<Handled> {
+        let Some(order) = j.row.routing.untold_read().cloned() else {
+            return Ok(Handled::Done);
+        };
+        if !self.record_told(hub, &j.row.task, &order).await? {
+            let now = j.row.review.visit();
+            if !j.row.visits(&order)
+                || j.row.review.awaits_push()
+                || now.is_some_and(|v| v.after.newer(&order.cause()))
+            {
+                return Ok(Handled::Refused(
+                    "the pull request or its visit has changed".into(),
+                ));
+            }
+            self.deliver(
+                hub,
+                j,
+                &order,
+                rev,
+                (order.revision, &inputs::Step::Designer),
+                false,
+            )
+            .await?;
+        }
+        j.row
+            .routing
+            .read
+            .as_mut()
+            .context("missing read")?
+            .order
+            .sent = true;
+        Ok(Handled::Done)
+    }
+
     /// Finish a request whose note is out, even when its head has gone.
     pub(super) async fn settle_read(
         &self,
@@ -612,7 +724,14 @@ impl Handling<'_> {
                     let supersedes = old.filter(|o| o.sent).map(|o| o.id.clone());
                     let ready = j.row.review.ready_place(&j.row.task, rules, c);
                     let from = self.place_of(hub, trigger).await?;
-                    request(&j.row.task, (c, ready), to, (from, *rev, at), supersedes)
+                    request(
+                        &j.row.task,
+                        (c, ready),
+                        to,
+                        (from, *rev, at),
+                        supersedes,
+                        None,
+                    )
                 }
             };
             let earlier = j.row.routing.read.as_ref();
@@ -654,9 +773,13 @@ fn request(
     to: Seat,
     (from, pool, rules): (At, Revision, Revision),
     supersedes: Option<String>,
+    by: Option<crate::events::AskedBy>,
 ) -> Order {
     let trigger = from.seq;
-    let id = format!("read-{trigger}-{}-{}", pool.0, crate::review::scope(task));
+    let id = match &by {
+        Some(by) => format!("read-{}", by.key()),
+        None => format!("read-{trigger}-{}-{}", pool.0, crate::review::scope(task)),
+    };
     let (why, title) = if c.area.contracts {
         (
             "a contract change: the designer reads it before the last review",
@@ -682,7 +805,7 @@ fn request(
         bind: false,
         sent: false,
         again: None,
-        by: None,
+        by: by.map(Box::new),
     };
     let (repo, issue, what) = (&task.repo, task.issue, subject(c));
     order.intent.text = Some(format!(

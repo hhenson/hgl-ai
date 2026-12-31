@@ -884,6 +884,89 @@ async fn a_read_of_the_same_head_on_another_pull_request_does_not_count() {
 }
 
 #[tokio::test]
+async fn an_operator_renews_the_read_after_a_second_push_of_the_same_head() {
+    use super::ask_again::{step, take};
+    use crate::step::{refusal, set_aside};
+
+    let (mut p, unit, ctx, _) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut first = pr(7, "synchronized-with-files", HEAD, Some(12));
+    first.body["push"] = json!(71);
+    first.body["files"] = json!(["contracts/demo/a.json"]);
+    first.body["whole"] = json!(true);
+    give(&ctx, &first).await;
+    give(&ctx, &pr(8, "read", HEAD, Some(12))).await;
+    give(&ctx, &ready(9, HEAD, Some(40))).await;
+    let old = requests(&p).remove(0);
+    give(&ctx, &word(&old, 10, false)).await;
+    give(&ctx, &ended(&old, 11)).await;
+    let early = asks(&p).remove(0);
+    upgrade(&p, 20);
+    let mut push = pr(0, "synchronized-with-files", HEAD, Some(12));
+    push.env.id = "same-head-push".into();
+    push.body["push"] = json!(73);
+    push.body["files"] = json!(["contracts/demo/a.json"]);
+    push.body["whole"] = json!(true);
+    inject(&p, &mut push);
+    give(&ctx, &push).await;
+    let mut read = pr(0, "read", HEAD, Some(12));
+    read.env.id = "same-head-read".into();
+    inject(&p, &mut read);
+    give(&ctx, &read).await;
+    let mut repeated = ready(0, HEAD, Some(40));
+    repeated.env.id = "same-head-ready".into();
+    inject(&p, &mut repeated);
+    give(&ctx, &repeated).await;
+    assert_eq!(requests(&p).len(), 1);
+
+    let request = step("ov-read", |b| b["value"]["step"] = json!("again"));
+    for (field, value) in [("head", json!(NEXT)), ("pr", json!(41))] {
+        let mut stale = request.clone();
+        stale.env.id = format!("stale-{field}");
+        stale.body["item"][field] = value;
+        let why = refusal(take(&reads(), &ctx, &stale).await);
+        assert!(why.contains(HEAD), "{why}");
+    }
+    assert_eq!(requests(&p).len(), 1);
+    let tail = ctx.hub.events_tail().await.unwrap().seq;
+    let mut cut = reads();
+    cut.notes = Arc::new(LoseAck);
+    for d in [&cut, &reads()] {
+        assert!(set_aside(take(d, &ctx, &request).await).is_empty());
+    }
+    let notes = requests(&p);
+    let said = decisions(&p, "forward");
+    assert_eq!((notes.len(), said.len()), (2, 2));
+    let (fresh, decision) = (&notes[1], &said[1]);
+    assert_ne!(fresh.env.id, old.env.id);
+    assert_eq!(fresh.env.recipient(), Some(designer()));
+    assert_eq!(decision.body["trigger"], tail);
+    assert!(tail >= push.place.seq);
+    assert!(said[0].body["trigger"].as_u64().unwrap() < push.place.seq);
+    assert_eq!(decision.body["rule"], "contract-read");
+    assert_eq!(decision.body["override"]["request"], request.env.id);
+    assert_eq!(decision.body["supersedes"], said[0].env.id);
+    assert_eq!(decision.body["note"]["id"], fresh.env.id);
+    assert_eq!(about_asked(fresh)["step"], decision.env.id);
+
+    let at = decision.place.seq;
+    give(&ctx, &word(&old, at + 1, false)).await;
+    give(&ctx, &ended(&old, at + 2)).await;
+    give(&ctx, &receipt(&early, at + 3, NEON, "clean")).await;
+    assert!(asked(&p).is_empty());
+    give(&ctx, &word(fresh, at + 4, false)).await;
+    assert_eq!(asks(&p).len(), 1);
+    give(&ctx, &ended(fresh, at + 5)).await;
+    let reviews = asks(&p);
+    assert_eq!(reviews.len(), 2);
+    assert!(asked(&p).is_empty());
+    give(&ctx, &receipt(&reviews[1], at + 6, NEON, "clean")).await;
+    assert_eq!(asked(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
 async fn a_last_review_from_before_the_read_is_asked_for_again() {
     let (p, unit, ctx, m) = contract(19).await;
     let answering = p.answer_requests(&unit).await;

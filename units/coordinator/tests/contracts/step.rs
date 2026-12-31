@@ -906,6 +906,19 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
         "{said}"
     );
 
+    let read = format!("override step hgl-ai#999 read --pr 3 --head {head} --reason now");
+    let (code, said) = ask(&format!("{read} --id ov-read")).await;
+    assert_eq!(code, 1);
+    assert!(
+        said.contains("refused ov-read: state has no such task"),
+        "{said}"
+    );
+    let sent = sent(&p, "req.coordinator.override");
+    let read = sent.iter().find(|m| m.env.id == "ov-read").unwrap();
+    assert_eq!(read.body["value"]["step"], "again");
+    assert_eq!(read.body["item"]["pr"], 3);
+    assert_eq!(read.body["item"]["head"], head);
+
     let (code, said) = ask("override step hgl-ai#77 closed --reason now --id ov-4").await;
     assert_eq!(code, 1);
     assert!(said.contains("close it first"), "{said}");
@@ -922,6 +935,8 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
     for args in [
         on_an_account.as_str(),
         "override step hgl-ai#66 review --reason r",
+        "override step hgl-ai#66 read --reason r",
+        "override step hgl-ai#66 read --pr 3 --head abc --reason r",
         "override step hgl-ai#66 review --pr 3 --head abc --reason r",
         "override step hgl-ai#66 assign --pr 3 --reason r",
         "override",

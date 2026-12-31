@@ -648,6 +648,10 @@ impl Order {
         }
         if let Some(by) = &self.by {
             by.mark(&mut body);
+            // The lander finds a designer's request by its rule, also on override.
+            if i.action == "forward" {
+                body["rule"] = json!(i.rule);
+            }
             let reason = body["reason"].as_str().unwrap_or_default();
             body["reason"] = json!(format!("{reason}; {}: {}", by.who(), by.reason));
         }

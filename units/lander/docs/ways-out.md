@@ -85,6 +85,10 @@ hgl-ai land override set-aside REPO#PR HEAD --at REVISION --ask-id LAND_ID \
   every question, as before `renew`, the lander cannot know the [visit](attempt.md#attempt). A review,
   sign-off or build from that time does not count for such a head, and line 2, 3 or 5
   says that it is from before the branch's present visit: ask for it again.
+- If line 1 puts the designer's request before this visit, use
+  `hgl-ai coordinator override step REPO#N read --pr PR --head HEAD --reason TEXT`
+  with the current PR and full head. Wait for the designer's clean turn and
+  the final review requested after it. A repeated Ready keeps the old read.
 - `evt.lander.override` has the way `set-aside` (`override.lander.v2`, #4321). It keeps
   who asked, when and why, the ask, the attempt with its merge, both identities, what `main`
   showed and the outcome. A refused one is recorded too.

@@ -5,14 +5,15 @@
 `hgl-ai coordinator override step REPO#N assign --reason TEXT [--account
 ACCOUNT [--model MODEL] [--over]]` starts one task, or gives its worker one more turn
 (#3644). `hgl-ai coordinator override step REPO#N land --reason TEXT` asks for
-its landing again (#3908), `review` asks its reviewer again (#3722, below), and
+its landing again (#3908), `review` asks its reviewer again (#3722, below),
+`read` asks the designer again (#7703, below), and
 `closed` ends a task whose merge has no record (#4308, below).
 Each sends `override.coordinator.v2` as the operator, the one identity whose
 step is taken. `--id` names the request: the same one twice is one step.
 `--wait` is how long the command waits for the answer
 (`override_request_seconds` of the host file, 300 by default).
 
-`assign`, `land`, `review` and `closed` are served. Every other step, the way
+`assign`, `land`, `review`, `read` and `closed` are served. Every other step, the way
 `unblock`, and an `assign` with `to`, `carried` or `wrote` are refused as not
 served yet. Nothing writes the state that `unblock` clears.
 So `unit.toml` does not list the contract in `provides`. Of v3 the ways of v2 are taken as
@@ -118,6 +119,20 @@ records the merge later, that corrects the end.
 It is refused, with the reason, while the issue is open, while a pull request of
 the task can still land, and once the task is over. It is served for a followed
 repository too, since it starts and lands nothing.
+
+### Ask the designer again
+
+`hgl-ai coordinator override step REPO#N read --pr N --head HEAD --reason TEXT`
+renews a completed [designer's read](contract-read.md#the-designers-read-of-a-contract)
+when the branch returns to the same commit. Use the open PR and its full head
+after the coordinator has seen the push and the lander has seen the visit.
+The step requires a current Ready for a change that needs the read.
+
+The request uses `step: again`. The coordinator saves it, sends a new
+`note.assign` and records a `contract-read` decision that supersedes the old
+one. Its trigger is the last EVT place seen before the note. Retry with the
+same `--id` to finish an interrupted step. The designer must answer the new
+note and end the turn cleanly before the final review is requested again.
 
 ### Ask a reviewer again
 
