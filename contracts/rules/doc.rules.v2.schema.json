@@ -1622,6 +1622,8 @@
         "checkout_git_retry": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 60}},
         "record_answer": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 5, "maximum": 600}},
         "help_answer": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 60}},
+        "prepare_answer": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 3600}},
+        "state_sweep": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 60, "maximum": 604800}},
         "bundle_least": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 2, "maximum": 50}},
         "bundle_most": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 2, "maximum": 50}},
         "comment_bytes": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1024, "maximum": 8388608}},
