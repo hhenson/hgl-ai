@@ -454,7 +454,8 @@ loss of both records lets the same ID start afresh.
 | An index entry that cannot be read | no way yet: every full read and start fails (hgl-ai#4777) |
 
 Preserve the index, the rebuild journals and their copies with the durable consumer.
-The index grows with history. Each entry
+The index grows with history: [where old events live](docs/old-events.md) proposes
+how to end that. Each entry
 keeps the time at which the hub took the event. An entry that an earlier
 version wrote keeps the time of its index write.
 The CLI applies timeline retention using the hub clock. Expired documents
