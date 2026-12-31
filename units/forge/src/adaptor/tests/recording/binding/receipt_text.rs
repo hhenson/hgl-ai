@@ -389,8 +389,9 @@ async fn designer_reads_are_masked_and_posted_once_with_the_head_and_place() {
 async fn a_withheld_sign_off_survives_a_lost_answer_and_replay_in_full() {
     let mut rig = Rig::new().await;
     let said = format!(
-        "First edit.\n{}\ntoken=abc123\n````\ncloses #7\n{}\nLast edit.",
+        "First edit.\n{}\ntoken=abc123\n````\ncloses #7\n{}\n{}\nLast edit.",
         "é".repeat(59_982),
+        "patch line with spaces ".repeat(20),
         "字".repeat(60_000)
     );
     let mut m = designer_read(receipts::BLOCKED, "objection", 17, &said);
@@ -534,6 +535,48 @@ async fn the_first_start_recovers_both_kinds_of_retained_designer_read() {
     for read in &reads {
         assert_eq!(rig.hear(read).await, Handled::Done);
     }
+    rig.restart().await;
+    assert_eq!(rig.comments(), comments);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_upgrade_recovers_an_objection_behind_the_saved_designer_position() {
+    const DESIGNER: &str = "doc.forge.contract-read-blocked";
+    const ARCHITECT: &str = "doc.forge.architect-objection";
+    let mut rig = Rig::new().await;
+    rig.bus
+        .rights(&json!({"unit":"bridge","identity":"bridge","per_host":true}));
+    rig.bus.grant("bridge", "evt.roles.>");
+    let bridge = rig.bus.connect("bridge.host-a");
+    rig.restart().await;
+    // Before the upgrade only the designer had a saved position.
+    let hub = &rig.ingress.hub;
+    let saved = hub.doc_get(ARCHITECT).await.unwrap().unwrap();
+    hub.doc_delete(ARCHITECT, saved.revision).await.unwrap();
+    let draft = Draft::new(receipts::BLOCKED, json!({"text": "Earlier objection."}))
+        .id("earlier")
+        .about(example("earlier", 0).env.about.unwrap())
+        .from_seat("arch", "architect");
+    let earlier = bridge.publish(draft).await.unwrap().place;
+    let mut read = designer_read(receipts::BLOCKED, "later", 0, "Later edits.");
+    read.place = bridge
+        .publish(read_draft(read.clone()))
+        .await
+        .unwrap()
+        .place;
+    assert!(earlier.seq < read.place.seq);
+    assert_eq!(rig.hear(&read).await, Handled::Done);
+    assert_eq!(
+        hub.doc_get(DESIGNER).await.unwrap().unwrap().value["seq"],
+        read.place.seq
+    );
+    assert_eq!(rig.comments().len(), 1);
+
+    rig.restart().await;
+    let comments = rig.comments();
+    assert_eq!(comments.len(), 2);
+    assert!(comments[1].contains(&format!("at EVT {}, part 1 of 1.", earlier.seq)));
+    assert!(comments[1].contains("Earlier objection."));
     rig.restart().await;
     assert_eq!(rig.comments(), comments);
 }

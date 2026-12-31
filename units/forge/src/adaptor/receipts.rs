@@ -267,12 +267,11 @@ pub(super) fn block(said: &str) -> String {
         Some((end, _)) => (&said[..end], "\n\nThe rest is left out: it is too long."),
         None => (said.as_str(), ""),
     };
-    format!("{}{cut}", fenced(said))
+    format!("{}{cut}", fenced(&broken(said)))
 }
 
 fn fenced(said: &str) -> String {
-    let said = broken(said);
-    let fence = fence(&said);
+    let fence = fence(said);
     format!("{fence}text\n{said}\n{fence}")
 }
 
@@ -330,11 +329,27 @@ fn fence(text: &str) -> String {
     "`".repeat(runs.max().unwrap_or(0).max(2) + 1)
 }
 
+/// A designer's block and an architect's objection share a subject. Each must
+/// resume from its own position, including when an older Forge saved only reads.
+struct Cursor {
+    missed: Missed,
+    role: Option<&'static str>,
+}
+
+impl Cursor {
+    fn accepts(&self, msg: &Message) -> bool {
+        self.missed.kind() == msg.env.kind
+            && self
+                .role
+                .is_none_or(|role| msg.env.role.as_deref() == Some(role))
+    }
+}
+
 /// What is not settled, by document. A start finds it in the documents again.
 pub(super) struct Receipts {
     figures: Source<Figures>,
     due: Due,
-    missed: [Missed; 3],
+    cursors: [Cursor; 4],
 }
 
 impl Receipts {
@@ -344,43 +359,58 @@ impl Receipts {
             due: Due::new(
                 "a review receipt, contract read or architect objection is not on its pull request",
             ),
-            missed: [
-                Missed::new(
-                    SUBJECT,
-                    THROUGH,
-                    "a review receipt among them may not be on its pull request",
-                )
-                .starting_now(),
-                Missed::new(
-                    BLOCKED,
-                    "doc.forge.contract-read-blocked",
-                    "a blocked contract read or architect objection among them may not be on its pull request",
-                ),
-                Missed::new(
-                    DONE,
-                    "doc.forge.contract-read-done",
-                    "a passed contract read among them may not be on its pull request",
-                ),
+            cursors: [
+                Cursor {
+                    missed: Missed::new(
+                        SUBJECT,
+                        THROUGH,
+                        "a review receipt among them may not be on its pull request",
+                    )
+                    .starting_now(),
+                    role: None,
+                },
+                Cursor {
+                    missed: Missed::new(
+                        BLOCKED,
+                        "doc.forge.contract-read-blocked",
+                        "a blocked contract read among them may not be on its pull request",
+                    ),
+                    role: Some("designer"),
+                },
+                Cursor {
+                    missed: Missed::new(
+                        DONE,
+                        "doc.forge.contract-read-done",
+                        "a passed contract read among them may not be on its pull request",
+                    ),
+                    role: Some("designer"),
+                },
+                Cursor {
+                    missed: Missed::new(
+                        BLOCKED,
+                        "doc.forge.architect-objection",
+                        "an architect objection among them may not be on its pull request",
+                    ),
+                    role: Some("architect"),
+                },
             ],
         }
     }
 
-    fn cursor(&self, kind: &str) -> Option<&Missed> {
-        self.missed.iter().find(|cursor| cursor.kind() == kind)
-    }
-
     /// How far the read of EVT is, while one runs.
     pub fn reading(&self) -> Option<String> {
-        self.missed.iter().find_map(Missed::reading)
+        self.cursors
+            .iter()
+            .find_map(|cursor| cursor.missed.reading())
     }
 
     pub fn check(&self) -> Check {
         let (Figures { retry_s }, wrong) = self.figures.now();
         let figures = format!("retry_s {retry_s}");
         let gone = self
-            .missed
+            .cursors
             .iter()
-            .filter_map(Missed::gone)
+            .filter_map(|cursor| cursor.missed.gone())
             .collect::<Vec<_>>();
         let told = gone
             .iter()
@@ -408,15 +438,20 @@ impl Receipts {
 }
 
 pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Handled {
-    let Some(cursor) = ingress.receipts.cursor(&msg.env.kind) else {
-        return Handled::Done;
-    };
     let comments = match comments(msg) {
         Ok(comments) if comments.is_empty() => return Handled::Done,
         Ok(comments) => comments,
         Err(refused) => return refused,
     };
-    if cursor.leaves_out(&msg.place) {
+    let Some(cursor) = ingress
+        .receipts
+        .cursors
+        .iter()
+        .find(|cursor| cursor.accepts(msg))
+    else {
+        return Handled::Done;
+    };
+    if cursor.missed.leaves_out(&msg.place) {
         return Handled::Done;
     }
     for comment in &comments {
@@ -424,7 +459,7 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
             return Handled::Stuck("could not save the pull request comment".into());
         }
     }
-    cursor.passed(hub, &msg.place).await;
+    cursor.missed.passed(hub, &msg.place).await;
     Handled::Done
 }
 
@@ -473,11 +508,14 @@ pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<(
             hgl_ai_kit::redact::redact(&error.to_string())
         ))
     };
-    for missed in &ingress.receipts.missed {
-        let Some(mut scan) = missed.scan(ingress, which).await? else {
+    for cursor in &ingress.receipts.cursors {
+        let Some(mut scan) = cursor.missed.scan(ingress, which).await? else {
             continue;
         };
         while let Some(msg) = scan.next().await? {
+            if !cursor.accepts(&msg) {
+                continue;
+            }
             if let Ok(comments) = comments(&msg) {
                 for comment in &comments {
                     take(ingress, hub, comment, Some(&mut scan))
