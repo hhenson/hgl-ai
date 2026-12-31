@@ -1,0 +1,11 @@
+{
+  "args": ["--unit", "demo", "--json"],
+  "exit": 0,
+  "result": {
+    "unit": "demo",
+    "platform": "linux",
+    "arch": "x86_64",
+    "steps": ["Compile"],
+    "deferred": true
+  }
+}

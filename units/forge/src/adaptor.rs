@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -18,7 +19,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::Sha256;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 use url::{Host, Url};
 
 use super::ForgejoForge;
@@ -56,6 +57,8 @@ pub(crate) use risk::watched;
 
 mod normalize;
 mod review;
+mod standby;
+pub use standby::Figures as StandbyFigures;
 mod sync;
 pub(crate) use sync::Anchor;
 mod threads;
@@ -139,6 +142,8 @@ pub struct Settings {
     pub find: FindFigures,
     #[serde(default)]
     pub comparison: ComparisonFigures,
+    #[serde(default)]
+    pub standby: StandbyFigures,
 }
 
 struct Comparison {
@@ -201,6 +206,7 @@ struct Ingress {
     find: find::Texts,
     later: later::Later,
     writes: write::Writes,
+    standby: figures::Source<StandbyFigures>,
     stats: Arc<Stats>,
 }
 
@@ -226,16 +232,17 @@ impl Stats {
 }
 
 pub struct Receiver {
-    listener: TcpListener,
+    address: SocketAddr,
     ingress: Arc<Ingress>,
 }
 
 impl Receiver {
     /// `file` is the host file that `cfg` came from: `[[forge.ready]]`, `[forge.refused]`,
     /// `[forge.comparison]`, `[forge.risk]`, `[forge.read]`, `[forge.tier]`, `[forge.landed]`,
-    /// `[forge.decided]`, `[forge.write]`, `[forge.receipt]` and `[forge.find]` are read again
-    /// there, and the landing settings in their own file.
-    pub async fn bind(cfg: &Settings, file: Option<PathBuf>, hub: Arc<dyn Hub>) -> Result<Self> {
+    /// `[forge.decided]`, `[forge.write]`, `[forge.receipt]`, `[forge.find]` and
+    /// `[forge.standby]` are read again there, and the landing settings in their own file.
+    /// [`Self::run`] binds the address.
+    pub fn new(cfg: &Settings, file: Option<PathBuf>, hub: Arc<dyn Hub>) -> Result<Self> {
         if hub.identity() != ROLE {
             return Err(invalid("expected the forge hub identity"));
         }
@@ -265,7 +272,8 @@ impl Receiver {
         );
         let receipts = receipts::Receipts::new(cfg.receipt.valid()?, file.clone());
         let texts = cfg.find.clone().valid()?;
-        let (addr, path) = endpoint(&cfg.url)?;
+        let standby = standby::source(cfg, file.clone())?;
+        let (address, path) = endpoint(&cfg.url)?;
         let key = signing_key(Path::new(&cfg.secret_file))?;
         let token = private_text::read(Path::new(&cfg.token_file))
             .map(|s| s.trim_end_matches(['\r', '\n']).to_owned())
@@ -323,7 +331,7 @@ impl Receiver {
             .collect();
         let find = find::Texts::new(copied, texts.place(), texts, file.clone());
         Ok(Self {
-            listener: TcpListener::bind(addr).await?,
+            address,
             ingress: Arc::new(Ingress {
                 path,
                 key,
@@ -345,6 +353,7 @@ impl Receiver {
                 find,
                 later: Default::default(),
                 writes,
+                standby,
                 repos,
                 hub,
                 stats: Arc::default(),
@@ -355,84 +364,154 @@ impl Receiver {
         })
     }
 
-    pub async fn run(self) -> anyhow::Result<()> {
-        let ingress = self.ingress.clone();
-        ready::load(&ingress).await?;
-        risk::load(&ingress).await?;
-        tiers::load(&ingress).await?;
-        landings::load(&ingress).await?;
-        decisions::load(&ingress).await?;
-        receipts::load(&ingress).await?;
-        let service = async move {
-            // First what landed, so the scan does not report its issue as open.
-            landings::once(&ingress).await;
-            for (repo, number) in ingress.reconcile().await? {
-                ingress.defer(repo, number);
-            }
-            risk::start(&ingress).await?;
-            let mut workers = ready::workers(&ingress);
-            workers.spawn(risk::work(ingress.clone(), risk::Kind::Risk));
-            workers.spawn(risk::work(ingress.clone(), risk::Kind::OwnerReview));
-            workers.spawn(pulls::work(ingress.clone()));
-            workers.spawn(tiers::work(ingress.clone()));
-            workers.spawn(landings::work(ingress.clone()));
-            workers.spawn(decisions::work(ingress.clone()));
-            workers.spawn(receipts::work(ingress.clone()));
-            workers.spawn(resend::work(ingress.clone()));
-            workers.spawn(later::work(ingress.clone()));
-            workers.spawn(find_work(ingress.clone()));
-            let hub = Arc::new(later::LaterHub::new(ingress.clone()));
-            let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), hub)
-                .consume(&[
-                    ready::SUBJECT,
-                    tiers::SUBJECT,
-                    landings::SUBJECT,
-                    decisions::DECIDED,
-                    decisions::ANSWER,
-                    receipts::SUBJECT,
-                    receipts::BLOCKED,
-                    receipts::DONE,
-                ])
-                .ways(&["read"])
-                .start(read::Reader(ingress.clone()))
-                .await?;
-            let service = running.join();
-            let refreshes = ingress.refreshes();
-            tokio::pin!(service, refreshes);
-            tokio::select! {
-                result = &mut service => result?,
-                () = &mut refreshes => anyhow::bail!("forge refresh stopped"),
-                Some(result) = workers.join_next() => {
-                    result?;
-                    anyhow::bail!("forge worker stopped");
-                }
-            }
-            Ok::<_, anyhow::Error>(())
+    /// Serve until `stop`, first as a standby while another adaptor has the address.
+    pub async fn run(self, stop: impl Future<Output = ()>) -> anyhow::Result<()> {
+        let Self { address, ingress } = self;
+        let mut stop = std::pin::pin!(stop);
+        let hub = Arc::new(later::LaterHub::standby(ingress.clone()));
+        let standby = Service::new(ROLE, env!("CARGO_PKG_VERSION"), hub);
+        let bind = async || TcpListener::bind(address).await;
+        let bound = standby::bound(&ingress, standby, bind, stop.as_mut()).await?;
+        let Some(listener) = bound else {
+            return Ok(());
         };
         tokio::select! {
-            result=self.serve(std::future::pending())=>result?,
-            result=service=>result?,
+            biased;
+            () = &mut stop => return Ok(()),
+            loaded = load(&ingress) => loaded?,
+        }
+        let listener = listener.into_std()?;
+        // The address stays this adaptor's until it ends, also once it takes no webhook.
+        let held = TcpListener::from_std(listener.try_clone()?)?;
+        let listener = TcpListener::from_std(listener)?;
+        let (close, closed) = oneshot::channel::<()>();
+        let mut served = std::pin::pin!(serve(listener, ingress.clone(), closed));
+        tokio::select! {
+            result = &mut served => return Ok(result?),
+            result = work(ingress.clone(), stop) => result?,
+        }
+        // Forgejo does not send a webhook again, so those that have begun are answered. All
+        // else goes on from the documents at the next start.
+        let _ = close.send(());
+        tracing::info!("stopping: no new webhook, and those that run are answered");
+        let (clock, drain_s) = (ingress.hub.clock(), ingress.standby.now().0.drain_s);
+        let end = clock.now() + Duration::from_secs(drain_s.into());
+        tokio::select! {
+            biased;
+            result = served => result?,
+            result = refuse(held) => result?,
+            () = clock.until(end) => {
+                tracing::warn!("a webhook is not answered in {drain_s}s: it is cut");
+            }
         }
         Ok(())
-    }
-
-    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.listener.local_addr()
     }
 
     pub fn stats(&self) -> Arc<Stats> {
         self.ingress.stats.clone()
     }
+}
 
-    pub async fn serve(
-        self,
-        shutdown: impl Future<Output = ()> + Send + 'static,
-    ) -> std::io::Result<()> {
-        let router = Router::new().fallback(receive).with_state(self.ingress);
-        axum::serve(self.listener, router)
-            .with_graceful_shutdown(shutdown)
-            .await
+/// Until `closed`, and then until each webhook that has begun is answered.
+async fn serve(
+    listener: TcpListener,
+    ingress: Arc<Ingress>,
+    closed: oneshot::Receiver<()>,
+) -> std::io::Result<()> {
+    let router = Router::new().fallback(receive).with_state(ingress);
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async { drop(closed.await) })
+        .await
+}
+
+/// Answer each new webhook at once, so that its sender does not wait for this one's end.
+async fn refuse(listener: TcpListener) -> std::io::Result<()> {
+    let router = Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE });
+    axum::serve(listener, router).await
+}
+
+/// What a stop left, and what came since.
+async fn load(ingress: &Arc<Ingress>) -> anyhow::Result<()> {
+    ready::load(ingress).await?;
+    risk::load(ingress).await?;
+    tiers::load(ingress).await?;
+    landings::load(ingress).await?;
+    decisions::load(ingress).await?;
+    receipts::load(ingress).await?;
+    Ok(())
+}
+
+async fn work(
+    ingress: Arc<Ingress>,
+    mut stop: Pin<&mut impl Future<Output = ()>>,
+) -> anyhow::Result<()> {
+    let read = async {
+        // First what landed, so the scan does not report its issue as open.
+        landings::once(&ingress).await;
+        for (repo, number) in ingress.reconcile().await? {
+            ingress.defer(repo, number);
+        }
+        risk::start(&ingress).await?;
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        biased;
+        () = &mut stop => return Ok(()),
+        read = read => read?,
     }
+    let mut workers = ready::workers(&ingress);
+    workers.spawn(risk::work(ingress.clone(), risk::Kind::Risk));
+    workers.spawn(risk::work(ingress.clone(), risk::Kind::OwnerReview));
+    workers.spawn(pulls::work(ingress.clone()));
+    workers.spawn(tiers::work(ingress.clone()));
+    workers.spawn(landings::work(ingress.clone()));
+    workers.spawn(decisions::work(ingress.clone()));
+    workers.spawn(receipts::work(ingress.clone()));
+    workers.spawn(resend::work(ingress.clone()));
+    workers.spawn(later::work(ingress.clone()));
+    workers.spawn(find_work(ingress.clone()));
+    let hub = Arc::new(later::LaterHub::new(ingress.clone()));
+    let started = Service::new(ROLE, env!("CARGO_PKG_VERSION"), hub)
+        .consume(&[
+            ready::SUBJECT,
+            tiers::SUBJECT,
+            landings::SUBJECT,
+            decisions::DECIDED,
+            decisions::ANSWER,
+            receipts::SUBJECT,
+            receipts::BLOCKED,
+            receipts::DONE,
+        ])
+        .ways(&["read"])
+        .start(read::Reader(ingress.clone()));
+    let mut running = tokio::select! {
+        biased;
+        () = &mut stop => return Ok(()),
+        started = started => started?,
+    };
+    let service = async move {
+        let stopped = tokio::select! {
+            biased;
+            // No status is waited for, so this is the service's own end.
+            _ = running.wait(|_| false) => false,
+            () = &mut stop => true,
+        };
+        match stopped {
+            true => running.stop_in_time().await,
+            false => running.join().await,
+        }
+    };
+    let refreshes = ingress.refreshes();
+    tokio::pin!(service, refreshes);
+    tokio::select! {
+        result = &mut service => result?,
+        () = &mut refreshes => anyhow::bail!("forge refresh stopped"),
+        Some(result) = workers.join_next() => {
+            result?;
+            anyhow::bail!("forge worker stopped");
+        }
+    }
+    Ok(())
 }
 
 async fn find_work(ingress: Arc<Ingress>) {

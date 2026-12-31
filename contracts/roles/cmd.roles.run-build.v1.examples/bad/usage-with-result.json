@@ -1,0 +1,7 @@
+{
+  "args": ["--tests", "unit", "--json", "--host-file"],
+  "exit": 2,
+  "result": {
+    "error": "--host-file needs a file"
+  }
+}
