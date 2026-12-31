@@ -385,6 +385,10 @@ It repeats unchanged state for `bridge status` on the first loop pass at or afte
 `seat_alive_s` seconds since the last announcement. Work can prompt a pass, and an idle
 bridge makes one each beat. The end of a turn changes `activity.last_turn_ended_at`.
 The legacy `[bridge]` key supplies the interval when `[bridge.tuning]` omits it.
+Before rolling back to a release that reads `seat_alive_s` from `[bridge]`, move
+the key there to preserve a custom interval. Remove it from `[bridge.tuning]`
+before starting any release whose kit predates the nested key. If the rollback
+release also predates the `[bridge]` key, remove it from both tables.
 Topics do not publish their own state.
 Legacy tier rows use `models.<family>.<tier>` pins.
 
