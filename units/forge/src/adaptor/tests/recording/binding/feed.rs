@@ -250,10 +250,7 @@ async fn a_start_goes_on_past_an_open_pull_request_with_an_unseen_pusher() {
 #[tokio::test(start_paused = true)]
 async fn a_scan_warms_a_moving_feed_before_ready_even_across_restart() {
     let (bus, state, ingress) = opened().await;
-    let key = format!(
-        "doc.forge.last.{}",
-        crate::fact::digest(&("demo", None::<u64>, 40, "open"))
-    );
+    let key = open_key();
     let hub = ingress.hub.as_ref();
     let mut doc = hub.doc_get(&key).await.unwrap().unwrap();
     // A cursor from before the upgrade has only the activity ID.
@@ -308,4 +305,118 @@ async fn first_sight_saves_history_without_claiming_the_pr_or_spending_a_push() 
     let origin = record::saved_origin(hub, repo, 40).await.unwrap();
     assert!(origin.anchor.is_some());
     assert_eq!(snapshots(&bus).len(), 1);
+}
+
+fn open_key() -> String {
+    format!(
+        "doc.forge.last.{}",
+        crate::fact::digest(&("demo", None::<u64>, 40, "open"))
+    )
+}
+
+async fn cold() -> (
+    MemoryHub,
+    hgl_ai_kit::ScriptedClock,
+    Arc<StdMutex<Forge>>,
+    Arc<Ingress>,
+) {
+    let (bus, clock) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    assert_eq!(apply(&ingress, &ready_note(&ingress)).await, Handled::Done);
+    let mut doc = ingress.hub.doc_get(&open_key()).await.unwrap().unwrap();
+    doc.value["progress"]["anchor"] = Value::Null;
+    ingress
+        .hub
+        .doc_update(&open_key(), doc.value, doc.revision)
+        .await
+        .unwrap();
+    let scan = start(&bus, &state);
+    assert!(scan.reconcile().await.unwrap().is_empty());
+    (bus, clock, state, scan)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_push_before_the_first_turn_stays_pending_for_ready() {
+    let (bus, _, state, scan) = cold().await;
+    {
+        let mut f = state.lock().unwrap();
+        f.first_push();
+        f.growing = Some(30_000);
+        f.growing_push = Some(29_930);
+    }
+    let ready = at(&scan, &state, NEXT);
+    assert!(
+        matches!(apply(&scan, &ready).await, Handled::Stuck(why) if why.contains("history is pending"))
+    );
+    assert_eq!(state.lock().unwrap().growing, Some(30_000));
+    record::anchors::once(&scan).await;
+    let doc = scan.hub.doc_get(&open_key()).await.unwrap().unwrap();
+    let progress = &doc.value["progress"];
+    assert_eq!(progress["anchor"]["head"], HEAD);
+    assert_eq!(progress["anchor"]["push"], 81);
+    assert_eq!(progress["through"], 81);
+    assert_eq!(doc.value["observed_head"], NEXT);
+    assert_eq!(snapshots(&bus).len(), 1);
+    let before = state.lock().unwrap().growing.unwrap();
+    assert!(before > 30_600);
+    assert_eq!(apply(&scan, &ready).await, Handled::Done);
+    assert!(state.lock().unwrap().growing.unwrap() - before < 20);
+    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 82);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_background_hole_names_the_missing_push_and_waits_for_a_fresh_failure() {
+    let (_, clock, state, scan) = cold().await;
+    {
+        let mut f = state.lock().unwrap();
+        f.timeline = json!([push(81, HEAD), push(83, LAST)]);
+        f.ref_updates = vec![NEXT, LAST];
+        f.lost_push = Some(NEXT);
+    }
+    let ready = at(&scan, &state, LAST);
+    record::anchors::once(&scan).await;
+    let Handled::Stuck(why) = apply(&scan, &ready).await else {
+        panic!("missing background failure")
+    };
+    for sha in [HEAD, NEXT, LAST] {
+        assert!(why.contains(sha), "{why}");
+    }
+    clock.advance(chrono::Duration::seconds(301));
+    assert!(
+        matches!(apply(&scan, &ready).await, Handled::Stuck(why) if why.contains("history is pending"))
+    );
+    record::anchors::once(&scan).await;
+    assert!(matches!(apply(&scan, &ready).await, Handled::Refused(why) if why.contains(NEXT)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_replay_discards_an_id_only_anchor_but_keeps_the_verified_push() {
+    let (bus, state, ingress) = opened().await;
+    state.lock().unwrap().first_push();
+    let next = at(&ingress, &state, NEXT);
+    bus.cut("evt.forge.pr", 0);
+    assert!(matches!(apply(&ingress, &next).await, Handled::Stuck(_)));
+    let hub = ingress.hub.as_ref();
+    let key = record::key("demo", 40);
+    for key in [&key, &open_key()] {
+        let mut doc = hub.doc_get(key).await.unwrap().unwrap();
+        let saved = if doc.value.get("progress").is_some() {
+            &mut doc.value["progress"]
+        } else {
+            &mut doc.value
+        };
+        saved["anchor"].as_object_mut().unwrap().remove("created");
+        hub.doc_update(key, doc.value, doc.revision).await.unwrap();
+    }
+    let restarted = start(&bus, &state);
+    record::resume(restarted.hub.as_ref(), &restarted.docs, &key)
+        .await
+        .unwrap();
+    let doc = hub.doc_get(&open_key()).await.unwrap().unwrap();
+    let progress = &doc.value["progress"];
+    assert!(progress["anchor"].is_null(), "{progress}");
+    assert_eq!(progress["through"], 82);
+    assert_eq!(progress["updates"], 1);
+    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 82);
 }

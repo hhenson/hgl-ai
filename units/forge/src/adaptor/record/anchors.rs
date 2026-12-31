@@ -1,7 +1,7 @@
 //! Verify history outside the PR lock. A scan, delivery or Ready that changes
 //! the cursor while the feed is being read wins over this observation.
-use super::{ForgejoForge, Outcome, lookup_error, order, put, state_key, sync};
-use crate::adaptor::Ingress;
+use super::{ForgejoForge, lookup_error, order, put, state_key, sync};
+use crate::adaptor::{Ingress, sync::Unplaced};
 use axum::http::StatusCode;
 use hgl_ai_kit::About;
 use serde_json::json;
@@ -22,13 +22,14 @@ pub(in crate::adaptor) struct Queue {
 #[derive(Default)]
 struct State {
     pending: VecDeque<Target>,
-    failed: BTreeMap<Target, StatusCode>,
+    failed: BTreeMap<Target, Unplaced>,
 }
 
 impl Queue {
     pub(in crate::adaptor) fn put(&self, target: Target) {
         let mut state = self.state.lock().unwrap();
         if !state.pending.contains(&target) {
+            state.failed.remove(&target);
             state.pending.push_back(target);
             self.wake.notify_one();
         }
@@ -43,31 +44,29 @@ impl Queue {
         }
     }
 
-    fn finish(&self, result: Outcome<bool>) {
+    fn finish(&self, result: Result<bool, Unplaced>) {
         let mut state = self.state.lock().unwrap();
         let target = state.pending.pop_front().expect("current history read");
         state.failed.remove(&target);
         match result {
             Ok(true) => state.pending.push_back(target),
             Ok(false) => (),
-            Err(status) => {
-                tracing::warn!(repo=%target.0, pr=target.1, %status, "could not refresh branch history");
-                state.failed.insert(target, status);
+            Err(failure) => {
+                tracing::warn!(repo=%target.0, pr=target.1, ?failure, "could not refresh branch history");
+                state.failed.insert(target, failure);
             }
         }
     }
 
     // A failed read is retried by the worker. Report its cause to Ready
     // while keeping the normal refusal deadline for unproved histories.
-    pub(in crate::adaptor) fn waiting(&self, target: Target) -> Result<bool, StatusCode> {
+    pub(in crate::adaptor) fn waiting(&self, target: Target) -> Result<bool, Unplaced> {
         let mut state = self.state.lock().unwrap();
         let pending = state.pending.contains(&target);
-        if let Some(&status) = state.failed.get(&target) {
-            if !pending {
-                state.pending.push_back(target);
-                self.wake.notify_one();
-            }
-            return Err(status);
+        if let Some(failure) = state.failed.remove(&target) {
+            state.pending.push_back(target);
+            self.wake.notify_one();
+            return Err(failure);
         }
         Ok(pending)
     }
@@ -91,7 +90,7 @@ pub(in crate::adaptor) async fn once(ingress: &Ingress) {
 
 // Revisit a changed cursor, and catch up with rows that arrived during
 // a long first walk. Periodic PR reads retry unavailable histories.
-async fn refresh(ingress: &Ingress, repo: &ForgejoForge, pr: u64) -> Outcome<bool> {
+async fn refresh(ingress: &Ingress, repo: &ForgejoForge, pr: u64) -> Result<bool, Unplaced> {
     let hub = ingress.hub.as_ref();
     let stripe = super::key(&repo.repo, pr);
     let key = state_key(
@@ -111,32 +110,28 @@ async fn refresh(ingress: &Ingress, repo: &ForgejoForge, pr: u64) -> Outcome<boo
         return Ok(false);
     };
     let mut seen = order::progress(&doc.value)?;
-    // The next binding still needs to replay these visits.
-    if seen.has_gap() || seen.needs_sync {
-        return Ok(false);
-    }
     let pull = repo
         .pr_value(&repo.repo, pr, crate::MAX_JSON)
         .await
-        .map_err(|_| axum::http::StatusCode::BAD_GATEWAY)?;
-    if pull["number"] != pr
-        || pull["state"] != "open"
-        || pull["head"]["sha"] != head
-        || !sync::local_head(repo, &pull)
-    {
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if pull["number"] != pr || pull["state"] != "open" || !sync::local_head(repo, &pull) {
         return Ok(false);
     }
-    let position = sync::current_position(repo, pr, &pull, &seen, false, None).await?;
-    if position.anchor == seen.anchor {
+    let moved = pull["head"]["sha"] != head;
+    // A first exact observation lives outside Progress until the next
+    // move. Even a return to the published head must leave it replayable.
+    let observed = doc.value.get("observed_head").is_some();
+    let anchor = sync::background_anchor(repo, pr, &pull, &seen, moved, observed).await?;
+    if anchor == seen.anchor {
         return Ok(false);
     }
     let cold = seen.anchor.is_none();
     if doc.value.get("progress").is_some() {
-        seen.anchor = position.anchor;
+        seen.anchor = anchor;
         doc.value["progress"] = json!(seen);
     } else {
         // A scan alone must not enable claim tracking or spend a push.
-        doc.value["anchor"] = json!(position.anchor);
+        doc.value["anchor"] = json!(anchor);
     }
     let _guard = ingress.lock(&stripe).await;
     if hub
@@ -162,8 +157,12 @@ async fn waiting_reads_precede_catch_up_periodic_and_failed_retries() {
     assert_eq!(queue.next().await, key(1));
     queue.finish(Ok(true));
     assert_eq!(queue.next().await, key(2));
-    queue.finish(Err(StatusCode::BAD_GATEWAY));
-    assert_eq!(queue.waiting(key(2)), Err(StatusCode::BAD_GATEWAY));
+    queue.finish(Err(Unplaced::Status(StatusCode::BAD_GATEWAY)));
+    assert_eq!(
+        queue.waiting(key(2)),
+        Err(Unplaced::Status(StatusCode::BAD_GATEWAY))
+    );
+    assert_eq!(queue.waiting(key(2)), Ok(true));
     queue.put(key(1));
     assert_eq!(queue.next().await, key(3));
     queue.finish(Ok(false));

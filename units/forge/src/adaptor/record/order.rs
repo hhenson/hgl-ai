@@ -91,6 +91,14 @@ async fn legacy_head(
     Ok(Some(head))
 }
 
+// Pending publications carry the same hint as a saved cursor. Remove it
+// before deserialization can turn an absent creation time into JSON null.
+pub(super) fn discard_legacy_anchor(saved: &mut Value) {
+    if saved["anchor"].is_object() && saved["anchor"].get("created").is_none() {
+        saved["anchor"] = Value::Null;
+    }
+}
+
 pub(super) fn progress(cursor: &Value) -> Outcome<sync::Progress> {
     let mut saved = cursor
         .get("progress")
@@ -98,9 +106,7 @@ pub(super) fn progress(cursor: &Value) -> Outcome<sync::Progress> {
         .unwrap_or_else(|| json!({"through": 0, "moves": [], "anchor": cursor["anchor"]}));
     // ID-only positions can skip a push written at a second boundary.
     // Rebuild these hints without losing the published push or pending moves.
-    if saved["anchor"].is_object() && saved["anchor"].get("created").is_none() {
-        saved["anchor"] = Value::Null;
-    }
+    discard_legacy_anchor(&mut saved);
     if saved["reopen_action"][1].is_u64() {
         saved["reopen_action"] = Value::Null;
     }

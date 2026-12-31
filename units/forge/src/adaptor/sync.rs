@@ -315,7 +315,11 @@ struct Target {
 enum Source {
     Hook(i64),
     Snapshot,
-    Current { moved: bool, signed: Option<u64> },
+    Current {
+        moved: bool,
+        signed: Option<u64>,
+        preserve_visits: bool,
+    },
 }
 
 #[derive(Default)]
@@ -351,7 +355,18 @@ pub(super) async fn current_position(
     moved: bool,
     signed: Option<u64>,
 ) -> Result<Position, Unplaced> {
-    let mut rows = pushes(repo, pr, pull, Source::Current { moved, signed }, progress).await?;
+    let mut rows = pushes(
+        repo,
+        pr,
+        pull,
+        Source::Current {
+            moved,
+            signed,
+            preserve_visits: false,
+        },
+        progress,
+    )
+    .await?;
     // Both histories can still lack a return, so only a signed push ends this.
     if signed.is_none() && progress.needs_sync {
         return Err(Unplaced::Unproved);
@@ -361,6 +376,24 @@ pub(super) async fn current_position(
         updates: rows.updates,
         anchor: rows.anchor,
     })
+}
+
+// A background read publishes nothing. Keep all pending visits available
+// to the Ready or signed hook that will have to prove them again.
+pub(super) async fn background_anchor(
+    repo: &ForgejoForge,
+    pr: u64,
+    pull: &Value,
+    progress: &Progress,
+    moved: bool,
+    observed: bool,
+) -> Result<Option<Anchor>, Unplaced> {
+    let source = Source::Current {
+        moved,
+        signed: None,
+        preserve_visits: moved || observed || progress.has_gap() || progress.needs_sync,
+    };
+    Ok(pushes(repo, pr, pull, source, progress).await?.anchor)
 }
 
 async fn pushes(
@@ -470,7 +503,12 @@ async fn pushes(
         }
     }
 
-    if let Source::Current { moved, signed } = source {
+    if let Source::Current {
+        moved,
+        signed,
+        preserve_visits,
+    } = source
+    {
         // The timeline may have regressed since webhook normalization.
         // Retry without spending the signed push if it disappeared.
         if let Some(push) = signed
@@ -479,7 +517,9 @@ async fn pushes(
             return Err(Unplaced::Unproved);
         }
         let mut feed = creation::Feed::new(repo, pr, pull)?;
-        let proof = feed.prove_current(&timeline, &targets, progress).await?;
+        let proof = feed
+            .prove_current(&timeline, &targets, progress, preserve_visits)
+            .await?;
         let Some(proof) = proof.filter(|proof| {
             proof.updates > progress.updates || (!moved && proof.updates == progress.updates)
         }) else {

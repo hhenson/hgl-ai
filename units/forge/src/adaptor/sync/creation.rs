@@ -58,10 +58,13 @@ impl Cursor {
         }
         let mut start = 0;
         if let Some((id, cursor)) = &self.last {
-            if !changed && !self.seeking && ids.first().is_some_and(|first| first >= id) {
+            // Inserts and removals can cancel in the count. Accept overlap
+            // only when the boundary agrees and the page advances past it.
+            let overlap = !changed && !self.seeking && ids.first().is_some_and(|first| first >= id);
+            if overlap && ids.last().is_some_and(|last| last >= id) {
                 return Err("activity rows out of order across pages");
             }
-            if changed || self.seeking {
+            if changed || self.seeking || overlap {
                 self.seeking = true;
                 let offset = ids.partition_point(|row| row > id);
                 if ids.get(offset) == Some(id) {
@@ -529,10 +532,11 @@ impl<'a> Feed<'a> {
         timeline: &Value,
         targets: &[Target],
         progress: &super::Progress,
+        preserve_visits: bool,
     ) -> Result<Option<Proof>, Unplaced> {
         let pull = self.pull;
         let origin = progress.origin();
-        let feed = self.opened(Some(timeline), &origin).await?;
+        let mut feed = self.opened(Some(timeline), &origin).await?;
         let updates = &feed.updates;
         // A published opening row can disappear from a later timeline.
         // A background proof can also be ahead of publication. Never skip
@@ -591,6 +595,19 @@ impl<'a> Feed<'a> {
                     Unplaced::Unproved
                 })?,
         };
+        if preserve_visits {
+            // Only edges through the last published target are settled.
+            // The first edge after it may itself lack a timeline row.
+            let published = targets.partition_point(|row| row.id <= progress.through);
+            let first = positions[..published].last().map_or(0, |edge| edge + 1);
+            if let Some(row) = updates.get(first) {
+                let mut before = activity(row).ok_or(UPSTREAM)?;
+                // IDs are positive. This exclusive boundary retains the
+                // push even when it has aged off the newest page.
+                before.activity -= 1;
+                feed.recent = feed.recent.min(before);
+            }
+        }
         let anchor = feed.anchor(&tips, targets, &positions, matched_push, lost_rows);
         let mut remaining = targets.iter().zip(positions).peekable();
         let mut visits = 0;
@@ -1006,7 +1023,9 @@ mod tests {
                 reopen: None,
             })
             .collect();
-        let proof = feed.prove_current(&timeline, &targets, &progress).await;
+        let proof = feed
+            .prove_current(&timeline, &targets, &progress, false)
+            .await;
         // What was not read is not missing.
         assert!(!matches!(proof, Err(Unplaced::Hole(_))), "{proof:?}");
         let proof = proof.ok().flatten()?;
@@ -1324,6 +1343,32 @@ mod tests {
             current_position(&repo, 7, &pull, &seen, false, None).await,
             Err(UPSTREAM)
         );
+    }
+
+    #[test]
+    fn an_insert_and_a_removal_can_leave_a_partial_overlap_at_the_same_total() {
+        for changed in [false, true] {
+            let mut cursor = Cursor {
+                page: 1,
+                ..Default::default()
+            };
+            let mut page = |rows: [Value; 2]| {
+                let keys = rows.each_ref().map(|row| activity(row).unwrap());
+                cursor.resume(5, &rows, &keys)
+            };
+            assert_eq!(page([json!({"id":5}), json!({"id":4})]), Ok(Some(0)));
+            let mut boundary = json!({"id":4});
+            if changed {
+                boundary["content"] = json!("different");
+            }
+            let result = page([boundary, json!({"id":3})]);
+            if changed {
+                assert_eq!(result, Err("activity changed at page boundary"));
+            } else {
+                assert_eq!(result, Ok(Some(1)));
+                assert_eq!(cursor.remaining, 1);
+            }
+        }
     }
 
     #[test]

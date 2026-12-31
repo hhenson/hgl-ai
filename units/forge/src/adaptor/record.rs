@@ -920,6 +920,7 @@ async fn drain(
     recovering: bool,
 ) -> Outcome<Revision> {
     while !value.is_null() {
+        order::discard_legacy_anchor(&mut value);
         let Ok(pending) = serde_json::from_value::<Pending>(value.clone()) else {
             reject(hub, value).await?;
             return put(hub, key, Value::Null, Some(revision)).await;
