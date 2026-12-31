@@ -351,6 +351,10 @@ impl Choice {
             let known = all.iter().filter(|s| s.runs_on(os, arch));
             let known = known.filter(|step| step.left_out(unit).is_none());
             let known: Vec<_> = known.map(|step| step.name.as_str()).collect();
+            ensure!(
+                !known.is_empty(),
+                "{path} has no step {test}{on}, and none there that --tests can name"
+            );
             bail!("{path} has no step {test}{on}, only: {}", known.join(", "));
         }
         ensure!(!fit.is_empty(), "{path} has no step{on}");
@@ -381,7 +385,8 @@ impl Step {
             return None;
         }
         // The test plan of a repository has the steps for pull requests, and the whole tests of
-        // a unit those for a release too.
+        // a unit those for a release too. A Ready leaves each step with `train` and without
+        // `pull-request` for the landing, whatever else it lists (the tester's `ready_omission`).
         let ready = has("pull-request")
             || (unit != REPOSITORY && !has("train") && on.iter().any(|t| t != "nightly"));
         let by = if ready {
@@ -391,7 +396,18 @@ impl Step {
         } else {
             "if the change needs it, ask the operator"
         };
-        Some(format!("{} (on: {}; {by})", self.name, on.join(", ")))
+        // The plan of a repository also goes by path, and that of a release cut by the night.
+        let limit = match unit {
+            _ if !ready && !has("train") => "",
+            REPOSITORY => " where its platform and paths fit, unless the change cuts a release",
+            _ if self.is_limited() => " on its own platform",
+            _ => "",
+        };
+        Some(format!(
+            "{} (on: {}; {by}{limit})",
+            self.name,
+            on.join(", ")
+        ))
     }
 
     fn is_limited(&self) -> bool {
@@ -877,31 +893,45 @@ mod tests {
             [[step]]\nname = 'main'\nrun = 'a'\non = ['main', 'nightly']\n\
             [[step]]\nname = 'pull'\nrun = 'a'\non = ['pull-request', 'nightly']\n\
             [[step]]\nname = 'train'\nrun = 'a'\non = ['train']\n\
+            [[step]]\nname = 'mixed'\nrun = 'a'\non = ['release', 'train']\n\
+            [[step]]\nname = 'mac'\nrun = 'a'\non = ['pull-request']\nplatforms = ['macos']\n\
             [[step]]\nname = 'tag'\nrun = 'a'\non = ['release']\n\
             [[step]]\nname = 'night'\nrun = 'a'\non = ['nightly']\nplatforms = ['macos']\n";
         const ASK: &str = "if the change needs it, ask the operator";
         const READY: &str = "a Ready runs it";
-        let trial = |unit: &str, tests: &[&str]| {
+        const LANDING: &str = "the landing runs it";
+        const NIGHT: &str = "[[step]]\nname = 'night'\nrun = 'a'\non = ['nightly']\n";
+        let trial_in = |text: &str, unit: &str, tests: &[&str]| {
             let choice = Choice::new(Some(unit.into()), None).unwrap();
             let tests: Vec<_> = tests.iter().map(|t| (*t).to_owned()).collect();
             let local = Platform::parse("linux-x86_64").unwrap();
             let listed = |_: &str| Ok(Some(BOTH.to_owned()));
-            let file = |_: &str| Ok(Some(TESTS.to_owned()));
+            let file = |_: &str| Ok(Some(text.to_owned()));
             choice
                 .trial_of(true, listed, file, &local, ("demo", &tests))
                 .map_err(|e| e.to_string())
         };
-        for (unit, tag) in [("demo", READY), ("kit", READY), (REPOSITORY, ASK)] {
+        let trial = |unit: &str, tests: &[&str]| trial_in(TESTS, unit, tests);
+        let fits = " where its platform and paths fit, unless the change cuts a release";
+        let own = " on its own platform";
+        for (unit, tag, limit, mac) in [
+            ("demo", READY, "", own),
+            ("kit", READY, "", own),
+            (REPOSITORY, ASK, fits, fits),
+        ] {
             assert!(trial(unit, &["unit", "main"]).is_ok(), "{unit}");
-            for (test, on, by) in [
-                ("pull", "pull-request, nightly", READY),
-                ("train", "train", "the landing runs it"),
-                ("tag", "release", tag),
-                // Told before its platform: there it would be refused as well.
-                ("night", "nightly", ASK),
+            for (test, on, by, limit) in [
+                ("pull", "pull-request, nightly", READY, limit),
+                ("train", "train", LANDING, limit),
+                // A Ready leaves it for the train, though it is for a release too.
+                ("mixed", "release, train", LANDING, limit),
+                // Told before their platform: there they would be refused as well.
+                ("mac", "pull-request", READY, mac),
+                ("night", "nightly", ASK, ""),
+                ("tag", "release", tag, ""),
             ] {
                 let why = trial(unit, &[test]).unwrap_err();
-                let row = format!("leaves out {test} (on: {on}; {by}). Nothing");
+                let row = format!("leaves out {test} (on: {on}; {by}{limit}). Nothing");
                 assert!(why.contains(&row), "{unit}: {why}");
             }
         }
@@ -914,6 +944,11 @@ mod tests {
         // A wrong name is answered with those that can be asked for.
         let why = trial("demo", &["other"]).unwrap_err();
         assert!(why.ends_with("only: unit, main"), "{why}");
+        let why = trial_in(NIGHT, "demo", &["other"]).unwrap_err();
+        assert!(
+            why.ends_with("no step other for linux/x86_64, and none there that --tests can name"),
+            "{why}"
+        );
         // Without tests the steps are the builder's.
         assert!(trial("demo", &[]).is_ok());
     }
