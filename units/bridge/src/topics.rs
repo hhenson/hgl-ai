@@ -873,8 +873,8 @@ impl SeatRt {
         };
         job.tree = held.tree.clone();
         let asked = Some((parent.name.as_str(), &parent.value));
-        let rules = state.revision;
-        let begun = work::begin(bus, &doc, &mut job, Some(&msg), rules, asked, &admission).await?;
+        let basis = state.basis(&self.cfg.name);
+        let begun = work::begin(bus, &doc, &mut job, Some(&msg), basis, asked, &admission).await?;
         drop((held, parent));
         self.settle_claim(bus, &doc).await?;
         match begun {
@@ -890,6 +890,7 @@ impl SeatRt {
                 run.topic = Some(doc);
                 run.claims = claims;
                 self.running = Some(run);
+                self.desk.started(&self.cfg.binding);
                 Ok(Taken::Started)
             }
         }
@@ -968,7 +969,7 @@ impl SeatRt {
                     &doc,
                     &mut job,
                     None,
-                    state.revision,
+                    state.basis(&self.cfg.name),
                     None,
                     &Default::default()
                 )
@@ -981,6 +982,7 @@ impl SeatRt {
                 run.topic = Some(doc);
                 run.claims = seat::task_tree(&task, &opts.host);
                 self.running = Some(run);
+                self.desk.started(&self.cfg.binding);
                 return Ok(true);
             }
         }
@@ -994,6 +996,7 @@ impl SeatRt {
         out: TurnOut,
     ) -> Result<()> {
         self.activity.turn_ended(bus.hub.clock().now());
+        self.desk.running = None;
         let doc = run.topic.clone().context("no topic")?;
         let name = seat::name_of(&doc.lock().await.name).to_owned();
         self.ends.insert(name.clone(), (run, out));
@@ -1008,6 +1011,7 @@ impl SeatRt {
         let Some((run, out)) = self.ends.get(name) else {
             return Ok(());
         };
+        self.desk.running = None;
         let doc = run.topic.clone().context("no topic")?;
         let ended = match work::finish(bus, &doc, &run.id, out, true).await {
             // The end that the document has instead is out before the note goes.

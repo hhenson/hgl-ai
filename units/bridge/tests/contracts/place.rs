@@ -1,0 +1,271 @@
+//! Two bridges on two hosts, and the place document of a standing role (hgl-ai#7336). The
+//! program of `roles` is not there, so each turn ends at once and starts no process: what
+//! counts is where a turn starts, and how often. A move while a turn runs is of the
+//! integration tier.
+use super::*;
+
+pub(super) const PLACE: &str = "doc.coordinator.place.desk";
+const SECOND: &str = "second";
+
+/// The rules of a desk at `login` on the first host, with `other` on the second.
+fn two_hosts(role: &str) -> Value {
+    let mut rules = rules(json!([]));
+    rules["accounts"]["other"] = json!({"host":SECOND,"user":own(),"runtime":"claude"});
+    rules["models"]["model-b"] = json!({"family":"claude"});
+    rules["seat"][0]["role"] = json!(role);
+    rules["seat"][0]["then"] = json!([{"account":"other","model":"model-b"}]);
+    rules
+}
+
+pub(super) fn first_place() -> Value {
+    json!({"account":"login","model":"model-a","host":PLAYED_HOST})
+}
+
+pub(super) fn second_place() -> Value {
+    json!({"account":"other","model":"model-b","effort":"high","host":SECOND})
+}
+
+pub(super) fn at(number: u64, place: Value) -> Value {
+    json!({"seat":"desk","role":"designer","number":number,"place":place,"cause":"margin",
+        "reason":"all week is 77% used, stop 80%","since":"20261219T120000Z","rules":1})
+}
+
+/// The same with no room anywhere.
+fn full(number: u64, place: Value) -> Value {
+    let mut value = at(number, place);
+    value["wait"] = json!(1);
+    value["waits"] = json!({"since":"20261219T120000Z","reason":"both are spent",
+        "first":{"account":"other","model":"model-b","until":"20261219T160000Z"}});
+    value
+}
+
+/// The coordinator writes the desk's place.
+pub(super) async fn put(p: &Player, value: Value) {
+    let hub = p.connect("coordinator");
+    match hub.doc_get(PLACE).await.unwrap() {
+        Some(doc) => hub.doc_update(PLACE, value, doc.revision).await.unwrap(),
+        None => hub.doc_create(PLACE, value).await.unwrap(),
+    };
+}
+
+struct Two {
+    h: H,
+    running: Vec<Running>,
+}
+
+impl Two {
+    async fn new(role: &str) -> Self {
+        let mut h = H::new(json!([])).await;
+        h.change(two_hosts(role)).await;
+        h.opts.roles = h.opts.data_dir.join("no-roles");
+        Self {
+            h,
+            running: Vec::new(),
+        }
+    }
+
+    async fn start(&mut self, host: &str) {
+        let mut opts = on(&self.h.opts, host);
+        opts.data_dir.push(host);
+        let hub = self.h.p.connect(&format!("bridge.{host}"));
+        let bridge = Bridge::start(hub, opts, self.h.p.clock.now(), None);
+        self.running.push(bridge.await.unwrap());
+    }
+
+    /// Both bridges, once the desk is served on `host`.
+    async fn both(role: &str, place: Option<Value>, host: &str) -> Self {
+        let mut two = Self::new(role).await;
+        if let Some(place) = place {
+            put(&two.h.p, place).await;
+        }
+        two.start(PLAYED_HOST).await;
+        two.start(SECOND).await;
+        two.served(host).await;
+        two
+    }
+
+    /// Step the clock until `ready`. Each step is a beat of both bridges, which writes.
+    async fn until(&self, ready: impl Fn(&MemoryHub) -> bool) {
+        let hub = &self.h.p.hub;
+        while !ready(hub) {
+            let seen = hub.writes().len();
+            self.h.p.clock.advance(chrono::Duration::seconds(31));
+            hub.until(|hub| ready(hub) || hub.writes().len() > seen)
+                .await;
+        }
+    }
+
+    async fn served(&self, host: &str) {
+        self.until(|hub| {
+            let writes = hub.writes();
+            let last = writes.iter().rev().find(|w| w.name == SEAT);
+            last.is_some_and(|w| w.value["serving"] == host)
+        })
+        .await;
+    }
+
+    /// The note has had its turn, and that has its end.
+    async fn ran(&self, id: &str) {
+        self.until(|hub| ends(hub).iter().any(|end| end.0 == id))
+            .await;
+    }
+
+    async fn stop(mut self) {
+        for running in self.running.drain(..) {
+            running.stop().await.unwrap();
+        }
+        self.h.check();
+    }
+}
+
+/// Each turn that has ended: its note, and the host.
+fn ends(hub: &MemoryHub) -> Vec<(String, String)> {
+    let turns = messages(hub, "evt.bridge.turn").into_iter();
+    let ends = turns.filter(|turn| turn.body["phase"] != "started");
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    ends.map(|end| (text(&end.body["notes"][0]["id"]), text(&end.body["host"])))
+        .collect()
+}
+
+fn turns(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    let own = |(note, host): &(&str, &str)| ((*note).to_owned(), (*host).to_owned());
+    rows.iter().map(own).collect()
+}
+
+/// The role goes to the other host and comes back, and each note has its turn where the role
+/// is then. The controller is moved as any other role.
+#[tokio::test(start_paused = true)]
+async fn a_role_moves_to_another_host_and_back() {
+    let _tree = scope::shared(&contracts(), false);
+    for role in ["designer", "controller"] {
+        let two = Two::both(role, Some(at(1, first_place())), PLAYED_HOST).await;
+        two.h.send("one").await;
+        two.ran("one").await;
+        put(&two.h.p, at(2, second_place())).await;
+        two.served(SECOND).await;
+        two.h.send("two").await;
+        two.ran("two").await;
+        let seats = two.h.events("evt.bridge.seat");
+        let there = seats.iter().rfind(|e| e.body["host"] == SECOND).unwrap();
+        for (key, value) in [
+            ("account", "other"),
+            ("model", "model-b"),
+            ("family", "claude"),
+            ("runtime", "claude"),
+            ("effort", "high"),
+        ] {
+            assert_eq!(there.body[key], value, "{role}: {key}");
+        }
+        put(&two.h.p, at(3, first_place())).await;
+        two.served(PLAYED_HOST).await;
+        two.h.send("three").await;
+        two.ran("three").await;
+        let expected = [
+            ("one", PLAYED_HOST),
+            ("two", SECOND),
+            ("three", PLAYED_HOST),
+        ];
+        assert_eq!(ends(&two.h.p.hub), turns(&expected), "{role}");
+        two.stop().await;
+    }
+}
+
+/// No turn starts while the role waits, also where a `deliver` names the note. The note
+/// that the first bridge had in hand is done once, at the new place.
+#[tokio::test(start_paused = true)]
+async fn a_note_that_waits_for_room_is_done_once_at_the_new_place() {
+    let two = Two::both("designer", Some(full(1, first_place())), PLAYED_HOST).await;
+    two.h.send("waits").await;
+    two.h.state("held", Some(1)).await;
+    let held = two.h.events("evt.bridge.seat").pop().unwrap();
+    let why = held.body["held"]["reason"].as_str().unwrap();
+    assert!(why.contains("both are spent"), "{why}");
+    assert!(why.contains("model-b@other at 20261219T160000Z"), "{why}");
+    let operator = two.h.p.connect("operator");
+    let deliver = json!({"way":"deliver","item":{"id":"waits","at":"none"},"reason":"now"});
+    let until = two.h.p.clock.now() + chrono::Duration::hours(1);
+    let deliver = Draft::new("req.bridge.override", deliver);
+    let asked = tokio::spawn(async move { operator.request(deliver, until).await.unwrap() });
+    // It stands in the note's document, and waits for the turn.
+    let stands = |w: &kit::hub::memory::Write| {
+        w.name == "doc.bridge.note.waits" && w.value["overrides"][0]["way"] == "deliver"
+    };
+    two.until(|hub| hub.writes().iter().any(stands)).await;
+    let beats = two.h.events("evt.bridge.seat").len() + 4;
+    two.until(|hub| messages(hub, "evt.bridge.seat").len() >= beats)
+        .await;
+    assert!(two.h.events("evt.bridge.turn").is_empty());
+    put(&two.h.p, at(2, second_place())).await;
+    two.ran("waits").await;
+    two.until(|_| asked.is_finished()).await;
+    let kit::Answer::Reply(reply) = asked.await.unwrap() else {
+        panic!("no answer")
+    };
+    assert_eq!(reply.body["state"], "done", "{}", reply.body);
+    two.h.send("next").await;
+    two.ran("next").await;
+    let expected = [("waits", SECOND), ("next", SECOND)];
+    assert_eq!(ends(&two.h.p.hub), turns(&expected));
+    two.stop().await;
+}
+
+/// The role moves after its turn is written and before that is looked at again: the turn is
+/// taken back, and the note has it at the new place.
+#[tokio::test(start_paused = true)]
+async fn a_move_during_a_start_takes_the_turn_back() {
+    let two = Two::both("designer", Some(at(1, first_place())), PLAYED_HOST).await;
+    let wrote = two.h.p.hub.gate(&format!("wrote:{SEAT}"));
+    two.h.send("raced").await;
+    wrote.reached().await;
+    assert_eq!(two.h.record().await["turn"]["notes"], json!(["raced"]));
+    put(&two.h.p, at(2, second_place())).await;
+    wrote.open();
+    two.ran("raced").await;
+    assert_eq!(ends(&two.h.p.hub), turns(&[("raced", SECOND)]));
+    two.stop().await;
+}
+
+/// With no document the row says where: a coordinator from before the documents changes
+/// nothing. The first document goes before the row, and without it the row says it again.
+#[tokio::test(start_paused = true)]
+async fn without_a_document_the_row_says_where() {
+    let two = Two::both("designer", None, PLAYED_HOST).await;
+    two.h.send("row").await;
+    two.ran("row").await;
+    put(&two.h.p, at(1, second_place())).await;
+    two.served(SECOND).await;
+    let hub = two.h.p.connect("coordinator");
+    let doc = hub.doc_get(PLACE).await.unwrap().unwrap();
+    hub.doc_delete(PLACE, doc.revision).await.unwrap();
+    two.served(PLAYED_HOST).await;
+    two.h.send("again").await;
+    two.ran("again").await;
+    let expected = [("row", PLAYED_HOST), ("again", PLAYED_HOST)];
+    assert_eq!(ends(&two.h.p.hub), turns(&expected));
+    two.stop().await;
+}
+
+/// A document that cannot be gone by moves nobody and starts nothing. The next one does.
+#[tokio::test(start_paused = true)]
+async fn a_document_with_a_lower_number_or_no_place_starts_nothing() {
+    let _tree = scope::shared(&contracts(), false);
+    let mut broken = at(3, second_place());
+    broken.as_object_mut().unwrap().remove("place");
+    for (bad, why) in [
+        (at(1, second_place()), "number 1 after 2"),
+        (broken, "contract"),
+    ] {
+        let two = Two::both("designer", Some(at(2, first_place())), PLAYED_HOST).await;
+        put(&two.h.p, bad).await;
+        two.h.send("later").await;
+        two.h.state("held", Some(1)).await;
+        let held = two.h.events("evt.bridge.seat").pop().unwrap();
+        let reason = held.body["held"]["reason"].as_str().unwrap();
+        assert!(reason.contains(why), "{reason}");
+        assert!(two.h.events("evt.bridge.turn").is_empty());
+        put(&two.h.p, at(4, second_place())).await;
+        two.ran("later").await;
+        assert_eq!(ends(&two.h.p.hub), turns(&[("later", SECOND)]));
+        two.stop().await;
+    }
+}

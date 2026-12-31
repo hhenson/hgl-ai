@@ -230,6 +230,36 @@ v2's source is `UsageCollector` of `crates/seats/src/usage.rs` and
 `crates/gh/src/sequence/dispatch/usage.rs`, at `9266812bb`. Not carried: `FallbackAccounts`
 and the refusal worker (#2407).
 
+### Where a standing role serves
+
+A control seat's account, model and effort are its row's in `doc.rules` `seat`, and its host
+is the account's. The coordinator moves the role along the row's list, away from an account
+that is nearly used up and back later, and says where it serves in
+`doc.coordinator.place.<seat>` (`src/place.rs`, hgl-ai#7336; the rule is
+[contracts/README.md](../../contracts/README.md), "The places of a standing role"). It is
+one mechanism for each role with a row, the controller too, and each runtime.
+
+- **With a document the next turn goes by it,** and not by the row: host, account, model and
+  effort. Without one the row holds, so the bridge may be exchanged before the coordinator
+  or after it. No row is written.
+- **Only the bridge of the document's host serves the role.** A turn that runs ends where it
+  started, and its seat event keeps that account. The bridge that is left keeps the lease
+  until that end is on record, returns the notes that it had in hand and lets the seat go.
+  The other takes it at a beat, and has each waiting note once.
+- **A start reads the document again** once the turn is written, as it does the rules. A move
+  that came between takes the turn back before its note ends.
+- **What moves with it** is what moves with a changed row, one topic at a time and each with
+  its next note. Another effort alone is no handover.
+- **While no place has room** (`waits`) no turn starts and the notes stay. The seat is `held`
+  with the reason and no hold id. A `deliver` gives no room: it stands until the role serves.
+- A document that is not by its contract, is of another seat or has a lower number than the
+  one before starts nothing, and the seat stays where it was, `held` with that reason. A
+  place whose account or model the rules no longer have is served by nobody until the
+  coordinator chooses again.
+- `hgl-ai bridge status` has a line for each document: the place and its number, since when,
+  the cause, the pin and the wait. The JSON has the account, model and effort in the seat's
+  row, and the wait as its `held`.
+
 ## The load of the machine
 
 `src/load.rs` writes `doc.bridge.load.<host>` at the start and then every
@@ -431,6 +461,7 @@ without its group is one of these.
 | What stalls | Where it shows | The way past it |
 | --- | --- | --- |
 | A dispatch hold | `evt.bridge.seat` `held`, `notes` | `hgl-ai hold clear ID`, or `deliver` one note |
+| No place of a standing role has room | `held` with "no place has room", `bridge status` | It goes on by itself once one has. `move` or `drop` one note |
 | A login is spent, signed out, or its reading is too old | `held`, `notes`, the login's check | It ends at the reset or the sign-in, or `deliver` one note |
 | The bridge answered `stopped` to a restart hold | `stopped`, `notes` | Restart the host. `drop` and `move` still go; `deliver` is refused |
 | The rules cannot be read | `held`, `notes` | Correct them: `hgl-ai rules`. No note passes them |

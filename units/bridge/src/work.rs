@@ -610,7 +610,7 @@ pub(super) async fn begin(
     doc: &Document,
     job: &mut Job,
     msg: Option<&Message>,
-    rules: u64,
+    basis: impl Into<place::Basis>,
     // The control seat of a topic, for a wait from before its topics.
     parent: Option<(&str, &Value)>,
     admission: &bound::Admission,
@@ -708,10 +708,10 @@ pub(super) async fn begin(
         return Ok(Begun::Not);
     }
     // The other bridge of this host can have written a wait since admission looked. From
-    // here on it writes one after this turn. A rule or the login's allowance changed
+    // here on it writes one after this turn. A rule, the place or the login's allowance changed
     // during admission is processed in watch order.
     if !admission.free_elsewhere(bus).await
-        || !dispatch::current(bus, rules).await?
+        || !basis.into().stands(bus).await?
         || accounts::unheard(bus, &job.request["binding"]["account"]).await?
         || ways::expired(&job.turn, bus.hub.clock().now())
     {

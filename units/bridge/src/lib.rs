@@ -28,6 +28,7 @@ mod note_send;
 mod outage;
 mod owner_ways;
 mod passed;
+mod place;
 mod prepared;
 mod program;
 mod recovery;
@@ -559,6 +560,8 @@ struct RunState {
     rules: Value,
     invalid: bool,
     holds: Vec<Hold>,
+    /// Where the coordinator says that the standing roles serve.
+    places: place::Places,
     stopped: bool,
     /// This bridge was told to stop, and only ends its last turns ([`leaving`]).
     leaving: bool,
@@ -683,10 +686,13 @@ impl Bridge {
             .hub
             .doc_watch(&accounts::last_turns(&self.opts.host))
             .await?;
+        // Open before the first read of what it watches.
+        let mut places = self.bus.hub.doc_watch_all(place::PLACES).await?;
         // A stop during the start ends it, as a crash does.
         let start = async {
             // A host can restart before the rules document exists. Recover
             // saved decisions without inferring that a pending hold was cleared.
+            self.read_places().await?;
             let ruled = self.bus.hub.doc_get(RULES).await?.is_some();
             if !ruled {
                 self.state.invalid = true;
@@ -773,6 +779,12 @@ impl Bridge {
                         self.reload(next.context("rules watch ended")??).await?;
                         self.recover_retired().await?;
                         self.list_waiting().await;
+                    }
+                    next = places.next() => {
+                        if self.moved(next.context("places watch ended")??).await? {
+                            self.recover_retired().await?;
+                            self.list_waiting().await;
+                        }
                     }
                     Some(completed) = self.turns.join_next(), if !self.turns.is_empty() => {
                         self.turn_over(&bus, completed?).await?;

@@ -23,7 +23,15 @@ impl SeatConfig {
         }
     }
 
-    fn resolve(row: &Value, rules: &Value, opts: &Options) -> Result<Option<Self>> {
+    /// `place`: where the coordinator says that the seat serves. It goes before the row.
+    fn resolve(
+        row: &Value,
+        rules: &Value,
+        opts: &Options,
+        place: Option<&Value>,
+    ) -> Result<Option<Self>> {
+        let placed = place.map(|place| place::placed(row, place));
+        let row = placed.as_ref().unwrap_or(row);
         let host = opts.host.as_str();
         let name = row["name"].as_str().context("no name")?;
         ensure!(kit::hub::is_seat(name), "invalid seat name");
@@ -37,8 +45,10 @@ impl SeatConfig {
         let a = login_of(row, name);
         let (account, runtime) = if row["account"].is_string() {
             let account = &rules["accounts"][a];
-            ensure!(account.is_object(), "unknown account");
-            if account["host"] != host {
+            // A move is of one host at a time, whatever the account's row says by now.
+            let on = place.map_or(&account["host"], |place| &place["host"]);
+            ensure!(place.is_some() || account.is_object(), "unknown account");
+            if on != host {
                 return Ok(None);
             }
             (a, &account["runtime"])
@@ -199,7 +209,7 @@ impl RunState {
 }
 
 impl Bridge {
-    fn read_rules(&self, value: &Value) -> Result<(Vec<SeatConfig>, Vec<Hold>)> {
+    pub(super) fn read_rules(&self, value: &Value) -> Result<(Vec<SeatConfig>, Vec<Hold>)> {
         self.bus.check("doc.rules.v2", value)?;
         let mut seats = Vec::new();
         let mut names = std::collections::BTreeSet::new();
@@ -208,8 +218,15 @@ impl Bridge {
                 names.insert(row["name"].as_str().unwrap()),
                 "duplicate seat"
             );
-            if let Some(cfg) = SeatConfig::resolve(row, value, &self.opts)? {
-                seats.push(cfg);
+            let place = self.state.places.of(row["name"].as_str().unwrap());
+            match SeatConfig::resolve(row, value, &self.opts, place) {
+                Ok(cfg) => seats.extend(cfg),
+                // The rules lost the place, and the coordinator chooses again. The other
+                // seats go on.
+                Err(error) if place.is_some() => {
+                    tracing::warn!("{} is not served at its place: {error:#}", row["name"]);
+                }
+                Err(error) => return Err(error),
             }
         }
         seats.extend(deputy::config(value, &self.opts.host));
@@ -234,6 +251,12 @@ impl Bridge {
         self.state.holds = holds;
         // A restart can be cleared while even the first seat read is pending.
         self.remember_holds().await?;
+        self.assign(seats).await
+    }
+
+    /// Serve `seats` and no others: a seat that is not among them is let go once no turn
+    /// of it runs.
+    pub(super) async fn assign(&mut self, seats: Vec<SeatConfig>) -> Result<()> {
         for seat in self.seats.values_mut() {
             seat.retiring = true;
         }
@@ -374,26 +397,26 @@ mod tests {
             row
         };
         // The rules' family, never the runtime's.
-        let cfg = SeatConfig::resolve(&row(json!({"model":"model-a"})), &rules, &opts)
+        let cfg = SeatConfig::resolve(&row(json!({"model":"model-a"})), &rules, &opts, None)
             .unwrap()
             .unwrap();
         assert_eq!(cfg.binding["family"], "claude");
         // An unmapped model takes no work, named or picked locally.
         let named = row(json!({"model":"model-b"}));
         assert!(
-            SeatConfig::resolve(&named, &rules, &opts)
+            SeatConfig::resolve(&named, &rules, &opts, None)
                 .unwrap()
                 .is_none()
         );
         let picked = row(json!({"tier":"high"}));
         assert!(
-            SeatConfig::resolve(&picked, &rules, &opts)
+            SeatConfig::resolve(&picked, &rules, &opts, None)
                 .unwrap()
                 .is_none()
         );
         let mut mapped = rules.clone();
         mapped["models"]["model-b"] = json!({"family":"gpt"});
-        let cfg = SeatConfig::resolve(&picked, &mapped, &opts)
+        let cfg = SeatConfig::resolve(&picked, &mapped, &opts, None)
             .unwrap()
             .unwrap();
         assert_eq!(cfg.binding["model"], "model-b");

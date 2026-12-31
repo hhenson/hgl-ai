@@ -353,6 +353,9 @@ pub(super) fn held_back(
     if state.invalid {
         return Some(UNREAD.into());
     }
+    if let Some(why) = state.places.bars(&cfg.name) {
+        return Some(why);
+    }
     if let Some(hold) = state.holding(cfg, task) {
         return Some(format!("held by hold {} ({})", hold.id, hold.reason));
     }
