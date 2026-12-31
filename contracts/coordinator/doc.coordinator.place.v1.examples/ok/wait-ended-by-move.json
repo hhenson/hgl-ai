@@ -1,0 +1,24 @@
+{
+  "seat": "designer",
+  "role": "designer",
+  "number": 4,
+  "place": {
+    "account": "claude-b",
+    "model": "model-a",
+    "effort": "high",
+    "host": "host-a"
+  },
+  "from": {
+    "account": "codex-b",
+    "model": "model-b",
+    "host": "host-b"
+  },
+  "cause": "spent",
+  "reason": "codex-b is spent; claude-b has room again",
+  "since": "20261231T160000Z",
+  "rules": 41,
+  "wait": 1,
+  "untold": [
+    "moved"
+  ]
+}

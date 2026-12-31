@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "doc.rules: key `rules` of the bucket doc_rules, one document; its revision is the bucket's. Each section is the v2 value it names, which v2 keeps in separate hub keys or in the fleet and host files. Every section is optional. Added (#2445, #2452, decision 15; hgl-ai#2448): tasks_in_hand (N), accounts with their limits, mix, context, timeline_kept, a hold's `covers`, a control seat's `account`, the designer role, and the stall rows handover, unbound_work, bound_after_task and round_end_owed. Added (hgl-ai#3953): deputy; (hgl-ai#3964): powers; (hgl-ai#3983): ways and wakes; (hgl-ai#4061): triage. v2 (hgl-ai#2448; the designer's ruling, PR #2478 comment 88713): a seat row gains a v3 arm and the role designer, so the document takes the next major number. doc.rules.v1 stays unchanged beside it, as kit code and a file.unit.v1 example name it; both describe the one document `rules`.",
+  "description": "doc.rules: key `rules` of the bucket doc_rules, one document; its revision is the bucket's. Each section is the v2 value it names, which v2 keeps in separate hub keys or in the fleet and host files. Every section is optional. Added (#2445, #2452, decision 15; hgl-ai#2448): tasks_in_hand (N), accounts with their limits, mix, context, timeline_kept, a hold's `covers`, a control seat's `account`, the designer role, and the stall rows handover, unbound_work, bound_after_task and round_end_owed. Added (hgl-ai#3953): deputy; (hgl-ai#3964): powers; (hgl-ai#3983): ways and wakes; (hgl-ai#4061): triage. v2 (hgl-ai#2448; the designer's ruling, PR #2478 comment 88713): a seat row gains a v3 arm and the role designer, so the document takes the next major number. doc.rules.v1 stays unchanged beside it, as kit code and a file.unit.v1 example name it; both describe the one document `rules`. Added (hgl-ai#7215): a seat row's `then`, and standing.",
   "properties": {
     "dispatch_hold": {
       "type": "object",
@@ -1659,6 +1659,35 @@
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
             "description": "Added (#2445, decision 15): the control seat's account, a row of `accounts`, which places it: its host and its user are the account's. Absent: v2's placement, by fleet.bridge_hosts."
+          },
+          "then": {
+            "type": "array",
+            "description": "Added (hgl-ai#7215): the places after the row's own, in order. A place is an account with a model and an effort. The row's `account`, `model` and `effort` are the first place, so a row without `then` is a list of one, and a reader that does not know `then` stays at the first. A place may be of another runtime, provider or model. The coordinator chooses the place that serves (doc.coordinator.place) and never writes here. Only on a v3 control seat's row (reader check). An account with a model stands once in the whole list, and each has its row in `accounts` and in `models` (reader check).",
+            "items": {
+              "type": "object",
+              "properties": {
+                "account": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                  "description": "The account, a row of `accounts`, which gives the runtime, the host and the user."
+                },
+                "model": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+                  "description": "The model, a row of `models`."
+                },
+                "effort": {
+                  "type": "string",
+                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                  "maxLength": 128,
+                  "description": "The effort of this place. Absent: the runtime's default, never the effort of the place before."
+                }
+              },
+              "required": [
+                "account",
+                "model"
+              ]
+            }
           }
         },
         "required": [
@@ -1812,6 +1841,24 @@
         ]
       },
       "description": "v2's [[seat]] tables: the card's seats (model, account, role). v2's field `seats` is `seat` on the wire (#[serde(rename = \"seat\")], crates/config/src/lib.rs). In v3 (#2445) the rows are the control seats: a worker has no row, and is bound to a task by the coordinator. A control seat is placed by its account (`account`): its host and its user are the account's, and the row names none of its own. The designer is a role of its own."
+    },
+    "standing": {
+      "type": "object",
+      "description": "Added (hgl-ai#7215): the two margins by which the coordinator moves a standing role along the list of its row in `seat` (contracts/README.md, \"The places of a standing role\"). Both are a share of a window's stop: `(stop - used) / stop`, in percent, where the stop is the guard's `stop_at_pct`, and 100 where there is none. A window with a stop of 80 that is 76 used has 5 left. They hold for every role and every runtime. `return_pct` is more than `leave_pct`, each with its default where it is absent (reader check).",
+      "properties": {
+        "leave_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "A role leaves its place once a window there has this much left or less, if another place has more. Absent: 5."
+        },
+        "return_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "A role goes back to an earlier place once every window there has at least this much left. Absent: 20."
+        }
+      }
     },
     "review_pools": {
       "type": "object",

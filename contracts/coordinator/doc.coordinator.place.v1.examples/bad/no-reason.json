@@ -1,0 +1,14 @@
+{
+  "seat": "architect",
+  "role": "architect",
+  "number": 1,
+  "place": {
+    "account": "claude-a",
+    "model": "model-a",
+    "effort": "high",
+    "host": "host-a"
+  },
+  "cause": "start",
+  "since": "20261231T060000Z",
+  "rules": 41
+}
