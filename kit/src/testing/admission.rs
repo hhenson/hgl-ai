@@ -100,7 +100,7 @@ pub fn legacy<L: Send + 'static, C, P, T: Fn(u64)>(
         drop((next, gate));
     }
 
-    let (path, marker) = files(42);
+    let (path, _) = files(42);
     let hold = |bytes| hold_at(&path, bytes);
 
     // Reap both stale and live originals, then relock in place with and
@@ -125,26 +125,46 @@ pub fn legacy<L: Send + 'static, C, P, T: Fn(u64)>(
             assert!(!path.exists());
             held
         });
-        at(1);
-        assert!(take(&client, 70, true).is_none());
-        drop((held, old));
-        at(10);
-        if matches!(case, Restart) {
-            owner.fetch_add(1, Ordering::SeqCst);
-        }
-        let replacement = restarted.unwrap_or_else(|| lock(&path).unwrap().unwrap());
-        fs::write(&path, b"30\n").unwrap();
-        fs::write(&marker, b"[[10,0],[130,0]]").unwrap();
-        at(250);
-        if matches!(case, SameOwner) {
-            assert!(take(&client, 70, true).is_none());
-            fs::remove_file(&marker).unwrap();
-        }
-        assert!(take(&client, 70, true).is_some(), "{case:?} with 70 free");
-        assert!(take(&client, 71, false).is_none());
-        drop(replacement);
-        assert!(take(&client, 71, false).is_some());
+        let keeps = matches!(case, SameOwner);
+        relock(&path, &client, &take, &at, keeps, &case, || {
+            drop((held, old));
+            at(10);
+            if matches!(case, Restart) {
+                owner.fetch_add(1, Ordering::SeqCst);
+            }
+            restarted.unwrap_or_else(|| lock(&path).unwrap().unwrap())
+        });
     }
+}
+
+/// Queue 70 behind a charge of 60. `replace` frees the 60 and gives the ledger's new lock,
+/// which reserves 30 and queues later. That queue holds up the 70 only if it `keeps` the
+/// old place. The 30 count in each case.
+fn relock<L, C, P>(
+    path: &std::path::Path,
+    client: &C,
+    take: &impl Fn(&C, u64, bool) -> Option<P>,
+    at: &impl Fn(u64),
+    keeps: bool,
+    case: &dyn std::fmt::Debug,
+    replace: impl FnOnce() -> L,
+) {
+    use std::fs;
+    let marker = crate::admission::sidecar(path, "wait");
+    at(1);
+    assert!(take(client, 70, true).is_none());
+    let replacement = replace();
+    fs::write(path, b"30\n").unwrap();
+    fs::write(&marker, b"[[10,0],[130,0]]").unwrap();
+    at(250);
+    if keeps {
+        assert!(take(client, 70, true).is_none());
+        fs::remove_file(&marker).unwrap();
+    }
+    assert!(take(client, 70, true).is_some(), "{case:?} with 70 free");
+    assert!(take(client, 71, false).is_none());
+    drop(replacement);
+    assert!(take(client, 71, false).is_some());
 }
 
 /// A dead owner's child keeps its lock, and the PID is another process's before the join.
@@ -177,21 +197,10 @@ pub fn legacy_reuse<L, C, P, T: Fn(u64)>(
         // The dead owner's queue holds up nothing. Its child's lock still reserves.
         assert_eq!(take(&client, 10, false).is_some(), !owner);
         assert!(take(&client, 41, false).is_none());
-        at(1);
-        assert!(take(&client, 70, true).is_none());
-        at(10);
-        drop(old);
-        let replacement = lock(&path).unwrap().unwrap();
-        fs::write(&path, b"30\n").unwrap();
-        fs::write(&marker, b"[[10,0],[130,0]]").unwrap();
-        at(250);
-        if owner {
-            assert!(take(&client, 70, true).is_none());
-            fs::remove_file(&marker).unwrap();
-        }
-        assert!(take(&client, 70, true).is_some(), "owner {owner}");
-        assert!(take(&client, 71, false).is_none());
-        drop(replacement);
-        assert!(take(&client, 71, false).is_some());
+        relock(&path, &client, &take, &at, owner, &("owner", owner), || {
+            drop(old);
+            at(10);
+            lock(&path).unwrap().unwrap()
+        });
     }
 }

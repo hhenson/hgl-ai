@@ -40,7 +40,7 @@ struct Peer {
     // delay deletion and prevent the legacy writer reopening the name.
     #[cfg(unix)]
     _pin: File,
-    legacy: Option<(u32, u64)>,
+    legacy: Option<(u32, Lifetime)>,
 }
 
 pub struct Predecessors {
@@ -70,15 +70,23 @@ fn gone(e: &io::Error) -> bool {
     e.raw_os_error() == Some(libc::ESRCH) || e.kind() == io::ErrorKind::NotFound
 }
 
-fn token(start: &StartToken, pid: u32) -> io::Result<Option<u64>> {
+/// What identifies the lifetime of a legacy PID.
+#[derive(Debug, PartialEq, Eq)]
+enum Lifetime {
+    Started(u64),
+    /// PID 1 without a readable token. No real token equals it, 0 included.
+    Init,
+}
+
+fn lifetime(start: &StartToken, pid: u32) -> io::Result<Option<Lifetime>> {
     match start(pid) {
         // Callers refuse to open PID 1, so that nothing can signal it. The held lock shows
-        // that it lives, so a constant stands for its lifetime. A restarted container that
+        // that it lives, and no other process follows it. A restarted container that
         // locks the same file again is not told apart and keeps the old place.
-        Err(e) if gone(&e) && pid == INIT => Ok(Some(0)),
+        Err(e) if gone(&e) && pid == INIT => Ok(Some(Lifetime::Init)),
         // The owner can exit without the gate.
         Err(e) if gone(&e) => Ok(None),
-        result => result.map(Some),
+        result => result.map(|token| Some(Lifetime::Started(token))),
     }
 }
 
@@ -122,7 +130,7 @@ impl Predecessors {
                 result => result?,
             };
             let legacy = if let Some(pid) = legacy_pid(&path) {
-                let Some(id) = token(&start, pid)? else {
+                let Some(id) = lifetime(&start, pid)? else {
                     continue;
                 };
                 // Ask after the token: a PID reused before it does not hold the file,
@@ -170,8 +178,8 @@ impl Predecessors {
             result => result?,
         };
         Ok(peer.identity == identity(&current)?
-            && match peer.legacy {
-                Some((pid, id)) => token(&self.start, pid)? == Some(id),
+            && match &peer.legacy {
+                Some((pid, id)) => lifetime(&self.start, *pid)?.as_ref() == Some(id),
                 None => true,
             })
     }
@@ -348,5 +356,71 @@ mod tests {
             },
             take,
         );
+    }
+
+    /// The place of a legacy ledger whose lock stays held, with its queue published.
+    fn queued_after(pid: u32, start: StartToken, holds: Holder) -> io::Result<bool> {
+        let dir = OwnedDir::new("kit-admission")?;
+        let path = dir.path().join(format!("{LEDGER_PREFIX}{pid}.0"));
+        fs::write(&path, b"60\n")?;
+        fs::write(sidecar(&path, "wait"), b"[[0,0]]")?;
+        Predecessors::snapshot_held(dir.path(), |_| Ok(true), start, holds)?.queued(&path)
+    }
+
+    fn os_error<T>(code: i32) -> io::Result<T> {
+        Err(io::Error::from_raw_os_error(code))
+    }
+
+    #[test]
+    fn a_pid_reused_between_the_token_and_the_holder_gets_no_place() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // The owner answers the first read, whichever it is. Its successor answers the rest.
+        let first = Arc::new(AtomicBool::new(true));
+        let again = first.clone();
+        let queued = queued_after(
+            42,
+            Box::new(move |_| {
+                Ok(if first.swap(false, Ordering::SeqCst) {
+                    1
+                } else {
+                    2
+                })
+            }),
+            Box::new(move |_, _| Ok(again.swap(false, Ordering::SeqCst))),
+        );
+        assert!(!queued.unwrap());
+    }
+
+    #[test]
+    fn only_a_gone_holder_loses_its_place_and_other_errors_fail_the_snapshot() {
+        let ask = |code| {
+            queued_after(
+                42,
+                Box::new(|_| Ok(1)),
+                Box::new(move |_, _| os_error(code)),
+            )
+        };
+        for code in [libc::ESRCH, libc::ENOENT] {
+            assert!(!ask(code).unwrap());
+        }
+        assert_eq!(
+            ask(libc::EACCES).unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
+    }
+
+    #[test]
+    fn pid_1_keeps_its_place_without_a_holder_read_or_a_token() {
+        let gone: StartToken = Box::new(|_| os_error(libc::ESRCH));
+        let zero: StartToken = Box::new(|_| Ok(0));
+        assert_ne!(
+            lifetime(&gone, INIT).unwrap(),
+            lifetime(&zero, INIT).unwrap()
+        );
+        for start in [gone, zero] {
+            let holds: Holder = Box::new(|_, _| panic!("asked for the holder of PID 1"));
+            assert!(queued_after(INIT, start, holds).unwrap());
+        }
     }
 }
