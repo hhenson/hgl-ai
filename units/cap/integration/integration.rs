@@ -1476,6 +1476,93 @@ if (echo x >> "$1/toolchain/bin/tool") 2>/dev/null; then exit 13; fi"#;
     }
 }
 
+// The login's launcher stands in the home and starts the program in the unit's place.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_starts_a_program_from_its_protected_place_and_reads_nothing_beside_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let places = root.join("units");
+    let home = root.join("home");
+    let put = |path: &Path, text: &str, mode| {
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for unit in ["tree", ".new-roles"] {
+        for name in ["bin", "stage", "private"] {
+            std::fs::create_dir_all(places.join(unit).join(name)).unwrap();
+        }
+        let program = places.join(unit).join("bin/tree");
+        put(&program, "#!/bin/sh\necho \"ran $1\"\n", 0o755);
+        for name in ["stage/tree", "private/tree", "profile"] {
+            put(&places.join(unit).join(name), "#!/bin/sh\n", 0o755);
+        }
+    }
+    for path in ["", "tree", "tree/bin", ".new-roles", ".new-roles/bin"] {
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(places.join(path), mode).unwrap();
+    }
+    std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+    let launcher = home.join(".local/bin/tree");
+    let start = format!(
+        "#!/bin/sh\nexec '{}' \"$@\"\n",
+        places.join("tree/bin/tree").display()
+    );
+    put(&launcher, &start, 0o755);
+    let named = root.join("host.toml");
+    let text = format!("[cap]\nunit_places = '{}'\n", places.display());
+    std::fs::write(&named, text).unwrap();
+    let unnamed = root.join("other.toml");
+    std::fs::write(&unnamed, "[cap]\n").unwrap();
+
+    let runs = r#"test "$("$1" now)" = "ran now" || exit 11
+if (echo x >> "$2/tree/bin/tree") 2>/dev/null; then exit 12; fi
+if (echo x > "$2/tree/bin/new") 2>/dev/null; then exit 13; fi"#;
+    // Named directly: fetch and source cannot read the launcher either.
+    let refused = r#"if "$2/tree/bin/tree" now >/dev/null 2>&1; then exit 14; fi
+if cat "$2/tree/bin/tree" >/dev/null 2>&1; then exit 18; fi
+if ls "$2/tree/bin" >/dev/null 2>&1; then exit 19; fi"#;
+    let hidden = r#"
+for path in tree/stage/tree tree/private/tree tree/profile .new-roles/bin/tree; do
+    if cat "$2/$path" >/dev/null 2>&1; then exit 15; fi
+done
+for path in . tree tree/stage tree/private; do
+    if ls "$2/$path" >/dev/null 2>&1; then exit 16; fi
+done
+if "$2/tree/stage/tree" >/dev/null 2>&1; then exit 17; fi"#;
+    for (profile, host, first) in [
+        ("seat", &named, runs),
+        ("implementor", &named, runs),
+        ("build", &named, runs),
+        ("test", &named, runs),
+        ("fetch", &named, refused),
+        ("source", &named, refused),
+        ("seat", &unnamed, refused),
+        ("build", &unnamed, refused),
+    ] {
+        let script = format!("{first}{hidden}");
+        let args = [
+            "1G",
+            "--profile",
+            profile,
+            "--",
+            "sh",
+            "-c",
+            &script,
+            "sh",
+            launcher.to_str().unwrap(),
+            places.to_str().unwrap(),
+        ];
+        let out = cap(&args)
+            .env("HOME", &home)
+            .env("HGL_AI_HOST_FILE", host)
+            .output()
+            .unwrap();
+        assert!(checked_sandbox_run(&args, &out), "{profile}: {out:?}");
+    }
+}
+
 // From its build directory a step's source is the directory above.
 #[test]
 fn a_parent_directory_can_be_named_by_two_dots() {
