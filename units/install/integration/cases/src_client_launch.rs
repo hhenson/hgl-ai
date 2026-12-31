@@ -643,10 +643,11 @@ if [ "$1" = builder ]; then checks change; fi
         Ok(settings)
     }
 
-    // The file system's own times, over the rename by which a stage publishes. An agent that
-    // starts before it reads the old file, though the new text is already written.
+    // One rename with the file system's own times. The text is an hour older than the file's last
+    // change, so its age alone would call this agent up to date. The unit case has the start
+    // between the two (`a_program_waits_for_an_agent_that_has_not_read_its_settings`).
     #[test]
-    fn an_agent_that_starts_before_the_rename_has_not_read_the_new_settings() -> Result<()> {
+    fn a_renamed_settings_file_counts_from_its_change_and_not_from_its_text() -> Result<()> {
         use crate::pair::times;
         let dir = OwnedDir::new("rename")?;
         let host = shared_host(&dir)?;
@@ -663,29 +664,21 @@ if [ "$1" = builder ]; then checks change; fi
             };
             host.agent_knows_its_units(control, times)
         };
-        // More than the step of the clock that stamps files.
-        let step = std::time::Duration::from_millis(15);
         let draft = services.join("draft");
         host.managed.write(&draft, "# new\n", None)?;
-        let [_, written] = times(&draft)?;
-        let between = written + step;
-        asked(between)?;
-        // Until a rename has a later time than that start. Nothing else touches the file.
-        let mut renamed = false;
-        for _ in 0..10_000_000 {
-            fs::rename(&draft, &path)?;
-            renamed = times(&path)?[1] > between;
-            if renamed {
-                break;
-            }
-            fs::rename(&path, &draft)?;
-        }
-        assert!(renamed, "a rename leaves the change time");
-        let [text, named] = times(&path)?;
-        assert!(text <= written);
-        let why = asked(between).unwrap_err().to_string();
+        let [text, _] = times(&draft)?;
+        let text = text - std::time::Duration::from_secs(3600);
+        File::options()
+            .write(true)
+            .open(&draft)?
+            .set_modified(text)?;
+        let [_, before] = times(&draft)?;
+        fs::rename(&draft, &path)?;
+        let [kept, named] = times(&path)?;
+        assert!(kept == text && named >= before);
+        let why = asked(before).unwrap_err().to_string();
         assert!(why.contains("since before its settings changed"), "{why}");
-        asked(named + step)
+        asked(named + std::time::Duration::from_millis(15))
     }
 
     #[test]
