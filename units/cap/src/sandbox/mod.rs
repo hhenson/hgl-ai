@@ -874,6 +874,17 @@ impl Launch {
         {
             run.toolchain(&home)?;
         }
+        let mut path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+        // The builder and the tester give their steps the tools that they chose.
+        let named = std::env::var_os("DEVELOPER_DIR");
+        let selected = Path::new(seatbelt::compiler::SELECTED);
+        if opts.role == Role::Seat
+            && let Some(tools) = run.compiler(named.as_deref(), selected)
+        {
+            let sdkroot = std::env::var_os("SDKROOT");
+            path = run.use_compiler(&tools, &path, sdkroot.as_deref())?;
+            run.set_env("PATH", &path);
+        }
         for path in &opts.read {
             if opts.pinned_cwds.iter().any(|root| root.path == *path) {
                 continue;
@@ -941,7 +952,7 @@ impl Launch {
                     }
                 }
                 if let Some(bin_dir) = &view.bin_dir {
-                    run.set_env("PATH", git::prepend_path(bin_dir)?);
+                    run.set_env("PATH", git::prepend_path(bin_dir, &path)?);
                 }
                 direct_git_shim = direct_git.zip(view.direct_shim);
             }
