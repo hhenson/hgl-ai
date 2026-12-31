@@ -31,7 +31,7 @@
     }
   },
   "result": {
-    "error": "the branch of demo#12 is not known on this host: 2 branches on the forge stand at 0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+    "error": "the branch of demo#12 is not known on this host, and the request names none",
     "code": "branch-unknown"
   }
 }
