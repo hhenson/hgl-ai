@@ -103,9 +103,6 @@ impl Held {
             return (String::new(), None);
         };
         let gate = self.is_gate(*turn, build);
-        if self.policy.order.is_empty() {
-            return ("gates first, then arrival".into(), None);
-        }
         let deadline = self.policy.deadline(build);
         if deadline.is_some_and(|at| now >= at) {
             return (
@@ -113,8 +110,26 @@ impl Held {
                 None,
             );
         }
-        let label = if build.priority { ", priority" } else { "" };
-        (format!("{}{label}", build.kind(gate)), deadline)
+        let mut rule = if self.policy.order.is_empty() {
+            if !gate {
+                return ("arrival after gates".into(), None);
+            }
+            "gates first".to_owned()
+        } else {
+            let label = if build.priority { ", priority" } else { "" };
+            format!("{}{label}", build.kind(gate))
+        };
+        if gate {
+            let running = self
+                .running
+                .values()
+                .filter(|(turn, other)| other.repo == build.repo && self.is_gate(*turn, other))
+                .count();
+            rule.push_str(&format!(
+                ", fewer running gates first ({running} in repo), then arrival"
+            ));
+        }
+        (rule, deadline)
     }
 }
 

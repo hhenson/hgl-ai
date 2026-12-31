@@ -24,6 +24,10 @@ mod tests {
     async fn later_gates_from_another_repo_take_turns_at_two_places() {
         for later in [1, 2] {
             let places = Places::new(2);
+            if later == 2 {
+                let policy = Policy::read(&json!({"queue_order":{"a":[]}}), "a").unwrap();
+                places.configure(2, BTreeMap::new(), policy);
+            }
             let ask = |repo, n| places.build(places.number(), &gate(repo, n)).unwrap();
             let a: Vec<_> = (1..=24).map(|n| ask("a", n)).collect();
             let first = a[0].take().unwrap();
@@ -31,6 +35,15 @@ mod tests {
             let b: Vec<_> = (1..=later).map(|n| ask("b", 24 + n)).collect();
             assert!(b[0].take().is_none());
             drop(first);
+            let now = crate::parse_stamp("20261218T163500Z").unwrap();
+            for (asker, position, count) in [(&a[2], later as usize + 1, 1), (&b[0], 1, 0)] {
+                let (at, _, rule, _) = asker.position(&places.0.borrow(), now);
+                assert_eq!(at, position);
+                assert!(
+                    rule.contains(&format!("fewer running gates first ({count} in repo)")),
+                    "{rule}"
+                );
+            }
             assert!(a[2].take().is_none());
             let other = b[0].take().unwrap();
             drop(second);
@@ -1096,6 +1109,7 @@ impl Worker {
         let issue = r["asked"]["request"]["env"]["about"]["issue"]
             .as_u64()
             .or_else(|| r["issue"].as_u64())
+            .or_else(|| r["landing"].as_u64())
             .filter(|n| *n > 0);
         let repo = field(r, "repo")?.to_owned();
         self.slots.0.send_if_modified(|held| {
@@ -1159,9 +1173,9 @@ impl Worker {
             let stated = {
                 let mut write = pin!(self.state(h, row, |r| {
                     r["queue_position"] = position.into();
-                    let eligible = what == For::Slot;
+                    let ranked = matches!(what, For::Slot | For::Tree(_));
                     let mut reason = self.wait_reason(what, r, input);
-                    if eligible && !rule.is_empty() {
+                    if ranked && !rule.is_empty() {
                         reason.push_str(&format!(" (queue order: {rule})"));
                     }
                     r["reason"] = reason.into();

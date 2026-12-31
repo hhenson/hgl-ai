@@ -111,7 +111,8 @@ size limit can reduce the available budget.
 Among builds able to start on a host, the default order is gate, ready,
 artifact (including release), iterate, then other purposes. Within a kind
 the issue's priority wins. The builder reads `priority` from
-`doc.state.task.<repo>.<issue>` on joining the line. A missing, failed or
+`doc.state.task.<repo>.<issue>` on joining the line. Landed artifacts use
+the issue saved in `landing`. A missing, failed or
 outstanding read counts as ordinary and never holds a start. Gate ties
 still favour a repository with fewer gates running, then arrival order.
 After 60 minutes from the saved `started_at`, eligible builds go first,
@@ -135,8 +136,9 @@ build or bypasses checkout, slot or memory limits.
 
 `build list` shows the position and reason in QUEUE. `build status` shows
 them in the queue and reason lines. A blocked build names what it needs.
-An eligible one shows its kind, priority if present, or the wait threshold
-that moved it ahead.
+Builds competing for a checkout or a slot show their kind, priority if
+present, or the wait threshold that moved them ahead. Gate ties show
+the repository's running gate count.
 
 ## Past a stall
 
