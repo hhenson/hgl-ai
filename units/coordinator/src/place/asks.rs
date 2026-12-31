@@ -3,11 +3,11 @@
 //! `req.coordinator.move`. Each is taken once, by its id, in the write of the document that
 //! it changes.
 use super::{
-    Asked, CONTROLLER, Pin, Taken,
+    Asked, CONTROLLER, Now, Pin, Record, Taken,
     serve::{At, Facts, current, load, store, tell},
 };
 use crate::{dispatch::Reading, redact::single_line, schema::accepts};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use hgl_ai_kit::{
     Hub, HubError, Message, Reply, Revision, Seat, State,
     clock::utc_stamp,
@@ -187,6 +187,7 @@ async fn take(
             let at = current(hub, &facts, row).await?;
             facts.judge(&at.0)?;
             let at = tell(hub, &facts.rules, at).await?;
+            let at = on_host(hub, &facts, &now, at, to).await?;
             let mut next = at.0.clone();
             let before = next.pin.replace(ask.pin(account, model, &stamp));
             next.taken.push(ask.taken(&stamp, before));
@@ -202,6 +203,17 @@ async fn take(
         Some(taken) => Ok(Ok(ask.changed(&taken))),
         None => bail!("the override was not added"),
     }
+}
+
+/// Where the ask names the place where the role is and its account has another host now,
+/// follow it first. That move is the rules' and not the ask's, which then moves nothing.
+async fn on_host(hub: &dyn Hub, facts: &Facts, now: &Now<'_>, at: At, to: usize) -> Result<At> {
+    let there = &now.spots[to].place;
+    if !at.0.place.is(&there.account, &there.model) || at.0.place.host == there.host {
+        return Ok(at);
+    }
+    let at = store(hub, Some(&at), at.0.follows(now, to)).await?;
+    tell(hub, &facts.rules, at).await
 }
 
 fn said(told: Result<At>) {
@@ -264,10 +276,15 @@ fn answer_key(request: &str) -> String {
     format!("doc.coordinator.move.{request}")
 }
 
-/// Keep the answer to an ask. The first one stands.
-pub(super) async fn keep(hub: &dyn Hub, request: &str, answer: Value) -> Result<()> {
-    match hub.doc_create(&answer_key(request), answer).await {
-        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+/// Keep the answer to an ask. The first one stands, and is given.
+pub(super) async fn keep(hub: &dyn Hub, request: &str, answer: Value) -> Result<Value> {
+    let key = answer_key(request);
+    match hub.doc_create(&key, answer.clone()).await {
+        Ok(_) => Ok(answer),
+        Err(HubError::Conflict { .. }) => {
+            let first = hub.doc_get(&key).await?;
+            Ok(first.context("the answer to an ask has gone")?.value)
+        }
         Err(e) => Err(e.into()),
     }
 }
@@ -303,31 +320,29 @@ pub(crate) async fn request(
 }
 
 async fn answered(hub: &dyn Hub, reading: Reading, ask: &Move) -> Result<Reply> {
-    if let Some(before) = hub.doc_get(&answer_key(&ask.request)).await? {
-        let reply = match before.value["refused"].as_str() {
-            Some(why) => Reply::refused(why),
-            None => Reply::value(json!({"number":before.value["number"]})),
-        };
-        return Ok(Reply {
-            repeated: true,
-            ..reply
-        });
-    }
-    match serve_at(hub, reading, ask).await? {
-        Ok((number, repeated)) => {
-            let value = json!({"number":number});
-            keep(hub, &ask.request, value.clone()).await?;
-            Ok(Reply {
-                repeated,
-                ..Reply::value(value)
-            })
+    // The answer is saved before the document loses the ask or its number. So with none
+    // after this read, the document as it was read has the ask, or it was never taken.
+    let found = load(hub, &ask.seat).await?;
+    let (answer, before) = match hub.doc_get(&answer_key(&ask.request)).await? {
+        Some(saved) => (saved.value, true),
+        None => {
+            let (answer, before) = match serve_at(hub, reading, ask, found).await? {
+                Ok((number, before)) => (json!({"number":number}), before),
+                Err(why) => (json!({"refused":single_line(&why, REFUSAL)}), false),
+            };
+            let first = keep(hub, &ask.request, answer.clone()).await?;
+            let before = before || first != answer;
+            (first, before)
         }
-        Err(why) => {
-            let why = single_line(&why, REFUSAL);
-            keep(hub, &ask.request, json!({"refused":why})).await?;
-            Ok(Reply::refused(why))
-        }
-    }
+    };
+    let reply = match answer["refused"].as_str() {
+        Some(why) => Reply::refused(why),
+        None => Reply::value(answer),
+    };
+    Ok(Reply {
+        repeated: before,
+        ..reply
+    })
 }
 
 /// The number of the place where the role serves for this ask, and whether it was taken
@@ -336,10 +351,12 @@ async fn serve_at(
     hub: &dyn Hub,
     reading: Reading,
     ask: &Move,
+    found: Option<At>,
 ) -> Result<Result<(u64, bool), String>> {
     // What was taken stays so, whatever the rules say by now.
-    if let Some((record, _)) = load(hub, &ask.seat).await?
-        && record.asked.is_some_and(|a| a.request == ask.request)
+    if let Some((record, _)) = &found
+        && let Some(asked) = &record.asked
+        && asked.request == ask.request
     {
         return Ok(Ok((record.number, true)));
     }
@@ -360,20 +377,26 @@ async fn serve_at(
     if !there.over(now.margins.leave_pct) {
         return Ok(Err(format!("it is near its stop: {}", there.figures())));
     }
-    let at = current(hub, &facts, row).await?;
+    // The write below is for the document as it was read before the answer.
+    let at = match found {
+        Some(at) => at,
+        None => current(hub, &facts, row).await?,
+    };
     facts.judge(&at.0)?;
-    let mut old = at.0.clone();
     // A pin to a place that the row no longer has is over.
-    old.pin = old.pin.filter(|p| now.find(&p.account, &p.model).is_some());
-    if let Some(pin) = &old.pin {
+    let pin = at.0.pin.as_ref();
+    if let Some(pin) = pin.filter(|p| now.find(&p.account, &p.model).is_some()) {
         return Ok(Err(format!(
             "{} is pinned to {} ({}) by {}",
             ask.seat, pin.account, pin.model, pin.by
         )));
     }
     let at = tell(hub, &facts.rules, at).await?;
-    old.untold.clear();
-    old.taken.clone_from(&at.0.taken);
+    let at = on_host(hub, &facts, &now, at, to).await?;
+    let old = Record {
+        pin: None,
+        ..at.0.clone()
+    };
     let mut next = old.taken_to(&now, to, "asked", &ask.reason, &ask.request);
     next.asked = Some(Asked {
         request: ask.request.clone(),

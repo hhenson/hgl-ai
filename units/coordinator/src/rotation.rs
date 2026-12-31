@@ -303,8 +303,14 @@ impl Used {
         self.pct < self.used_at(share) - Self::EXACT
     }
 
+    /// Whether a role that left at the one share comes back at the other. Never where it
+    /// would leave again, however close the two are.
+    pub fn returns(&self, leave: f64, back: f64) -> bool {
+        self.over(leave) && self.at_least(back)
+    }
+
     /// Whether at least this share is left.
-    pub fn at_least(&self, share: f64) -> bool {
+    fn at_least(&self, share: f64) -> bool {
         self.stop > 0.0 && self.pct <= self.used_at(share) + Self::EXACT
     }
 }
@@ -553,6 +559,13 @@ mod tests {
             assert!(used(pct - 0.01).over(share), "{pct}");
             assert!(!used(pct + 0.01).at_least(share), "{pct}");
         }
+        // Two margins closer than `EXACT` do not both hold.
+        let near = Used {
+            window: "all 5h".into(),
+            pct: 95.0,
+            stop: 100.0,
+        };
+        assert!(!near.over(5.0) && !near.returns(5.0, 5.000_000_000_5));
     }
 
     #[test]

@@ -383,19 +383,8 @@ async fn a_note_in_hand_stays_the_roles_and_is_sent_by_nobody_again() {
 async fn a_move_that_was_cut_is_told_after_a_restart_and_once() {
     for point in ["evt.coordinator.place", "note.control.controller"] {
         let mut rig = Rig::new().await;
-        rig.p.hub.cut(point, 0);
-        rig.next_look(rig.used(A, 100.0, 10.0, None)).await;
-        rig.p.hub.until(|hub| numbered(hub, ARCHITECT, 2)).await;
-        rig.stop();
-        rig.start();
-        rig.looked(async {}).await;
-        rig.looked(async {}).await;
+        rig.restarted_after_a_cut(point, |_| ()).await;
         assert_eq!(rig.at(ARCHITECT).await, is(B.0, 2, "spent"), "{point}");
-        assert!(rig.doc(ARCHITECT).await.get("untold").is_none(), "{point}");
-        let events = rig.ids("evt.coordinator.place");
-        assert_eq!(events, ["place-moved-architect-2"], "{point}");
-        let notes = rig.ids("note.place");
-        assert_eq!(notes, ["note-place-moved-architect-2"], "{point}");
         rig.clean();
     }
 }
@@ -496,12 +485,7 @@ async fn a_change_of_the_rules_is_followed() {
     assert!(rig.sent("evt.coordinator.place").is_empty());
 
     // The account is on another host, whose bridge takes over.
-    rig.looked(async {
-        revise(&rig.p, "usage", A.1, |r| r["host"] = json!("host-b")).await;
-        rig.rules(|r| r["accounts"][A.0]["host"] = json!("host-b"))
-            .await;
-    })
-    .await;
+    rig.looked(rig.moves_host(A)).await;
     assert_eq!(rig.at(ARCHITECT).await, is(A.0, 2, "rules"));
     assert_eq!(rig.doc(ARCHITECT).await["place"]["host"], "host-b");
 
@@ -707,6 +691,42 @@ impl Rig {
         .await;
     }
 
+    /// The architect moves, and the hub goes away at this point of telling it. The watcher
+    /// starts again with these rules, and tells it once.
+    async fn restarted_after_a_cut(&mut self, point: &str, edit: impl FnOnce(&mut Value)) {
+        self.p.hub.cut(point, 0);
+        self.next_look(self.used(A, 100.0, 10.0, None)).await;
+        self.p.hub.until(|hub| numbered(hub, ARCHITECT, 2)).await;
+        self.stop();
+        self.rules(edit).await;
+        self.start();
+        self.looked(async {}).await;
+        self.looked(async {}).await;
+        let doc = self.doc(ARCHITECT).await;
+        assert!(doc.get("untold").is_none(), "{point}: {doc}");
+        let events = self.ids("evt.coordinator.place");
+        assert_eq!(events, ["place-moved-architect-2"], "{point}");
+        let notes = self.ids("note.place");
+        assert_eq!(notes, ["note-place-moved-architect-2"], "{point}");
+    }
+
+    /// The architect's ask is taken, and the hub loses each write of its answer.
+    async fn unanswered(&self, m: &Message) -> Reply {
+        for _ in 0..Tuning::default().step_tries {
+            self.p
+                .hub
+                .cut(&format!("doc.coordinator.move.{}", m.env.id), 0);
+        }
+        self.asked(m).await
+    }
+
+    /// The account is on the other host from now on.
+    async fn moves_host(&self, (login, key): (&str, &str)) {
+        revise(&self.p, "usage", key, |r| r["host"] = json!("host-b")).await;
+        self.rules(|r| r["accounts"][login]["host"] = json!("host-b"))
+            .await;
+    }
+
     /// The reading of this account is too old to say anything.
     async fn unread(&self, (_, key): (&str, &str)) {
         revise(&self.p, "usage", key, |r| {
@@ -771,23 +791,15 @@ async fn a_look_with_older_rules_clears_no_pin_that_newer_ones_allowed() {
 async fn an_ask_whose_answer_is_lost_is_answered_as_it_was_taken() {
     let rig = Rig::new().await;
     let m = ask("move-1", B.0, OPUS);
-    for _ in 0..Tuning::default().step_tries {
-        rig.p.hub.cut("doc.coordinator.move.move-1", 0);
-    }
     // It is taken and has no answer yet, so none goes out.
-    let reply = rig.asked(&m).await;
+    let reply = rig.unanswered(&m).await;
     assert_eq!(reply.state, State::Accepted);
     let given = dispatch().answer_or_later(&rig.ctx, &m, reply).await;
     assert!(!given.unwrap());
     assert_eq!(rig.at(ARCHITECT).await, is(B.0, 2, "asked"));
 
     // The role follows the account to another host, with another number.
-    rig.looked(async {
-        revise(&rig.p, "usage", B.1, |r| r["host"] = json!("host-b")).await;
-        rig.rules(|r| r["accounts"][B.0]["host"] = json!("host-b"))
-            .await;
-    })
-    .await;
+    rig.looked(rig.moves_host(B)).await;
     assert_eq!(rig.at(ARCHITECT).await, is(B.0, 3, "rules"));
     assert!(rig.doc(ARCHITECT).await["asked"].is_object());
     let again = rig.asked(&m).await;
@@ -908,23 +920,11 @@ async fn a_note_is_owed_until_there_is_one_controller() {
 #[tokio::test]
 async fn a_move_is_told_after_its_row_is_gone() {
     let mut rig = Rig::new().await;
-    rig.p.hub.cut("evt.coordinator.place", 0);
-    rig.next_look(rig.used(A, 100.0, 10.0, None)).await;
-    rig.p.hub.until(|hub| numbered(hub, ARCHITECT, 2)).await;
-    rig.stop();
-    rig.rules(|r| {
+    let gone = |r: &mut Value| {
         r["seat"].as_array_mut().unwrap().remove(0);
-    })
-    .await;
-    rig.start();
-    rig.looked(async {}).await;
-    rig.looked(async {}).await;
-    assert_eq!(
-        rig.ids("evt.coordinator.place"),
-        ["place-moved-architect-2"]
-    );
-    assert_eq!(rig.ids("note.place"), ["note-place-moved-architect-2"]);
-    assert!(rig.doc(ARCHITECT).await.get("untold").is_none());
+    };
+    rig.restarted_after_a_cut("evt.coordinator.place", gone)
+        .await;
     rig.clean();
 }
 
@@ -1016,5 +1016,116 @@ async fn a_time_is_named_only_where_it_brings_room() {
     .await;
     let first = &rig.doc(ARCHITECT).await["waits"]["first"];
     assert_eq!(first["account"], B.0, "{first}");
+    rig.clean();
+}
+
+#[tokio::test]
+async fn an_ask_given_again_while_the_role_moves_on_keeps_its_answer() {
+    for spent in [false, true] {
+        let rig = Rig::new().await;
+        let m = ask("move-1", B.0, OPUS);
+        assert_eq!(rig.unanswered(&m).await.state, State::Accepted);
+        // The second delivery has read the place, and the watcher is faster from there.
+        let gate = rig.p.hub.gate(&format!("get:{ARCHITECT}"));
+        let (reply, ()) = tokio::join!(rig.asked(&m), async {
+            gate.reached().await;
+            if spent {
+                rig.looked(rig.used(B, 100.0, 10.0, None)).await;
+            } else {
+                rig.looked(rig.moves_host(B)).await;
+            }
+            gate.open();
+        });
+        assert_eq!(reply.value, Some(json!({"number":2})), "{spent}");
+        let now = if spent {
+            is(A.0, 3, "spent")
+        } else {
+            is(B.0, 3, "rules")
+        };
+        assert_eq!(rig.at(ARCHITECT).await, now);
+        rig.clean();
+    }
+}
+
+#[tokio::test]
+async fn a_pin_where_the_role_is_waits_for_a_reading() {
+    let rig = Rig::new().await;
+    rig.looked(rig.unread(A)).await;
+    // Without a pin it serves on.
+    assert!(rig.doc(ARCHITECT).await.get("waits").is_none());
+    done(rig.way(&pin("ov-1", A.0, OPUS)).await);
+    let doc = rig.doc(ARCHITECT).await;
+    assert_eq!((&doc["number"], &doc["wait"]), (&json!(1), &json!(1)));
+    assert!(doc["waits"].is_object(), "{doc}");
+    rig.looked(rig.used(A, 10.0, 10.0, None)).await;
+    assert!(rig.doc(ARCHITECT).await.get("waits").is_none());
+    // Also where the reading grows old under the pin.
+    rig.looked(rig.unread(A)).await;
+    assert_eq!(rig.doc(ARCHITECT).await["wait"], 2);
+    rig.clean();
+}
+
+#[tokio::test]
+async fn a_pin_or_an_ask_at_a_place_on_a_new_host_is_one_move_of_the_rules() {
+    for cause in ["pin", "asked"] {
+        let rig = Rig::new().await;
+        rig.moves_host(A).await;
+        if cause == "pin" {
+            done(rig.way(&pin("ov-1", A.0, OPUS)).await);
+        } else {
+            let reply = rig.asked(&ask("move-1", A.0, OPUS)).await;
+            assert_eq!(reply.value, Some(json!({"number":2})));
+        }
+        assert_eq!(rig.at(ARCHITECT).await, is(A.0, 2, cause));
+        assert_eq!(rig.doc(ARCHITECT).await["place"]["host"], "host-b");
+        let moves = rig.sent("evt.coordinator.place");
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].body["cause"], "rules");
+        rig.clean();
+    }
+}
+
+#[tokio::test]
+async fn a_look_with_older_rules_tells_no_controller_of_before() {
+    let rig = Rig::new().await;
+    let row = rig.doc("doc.rules.rules").await["seat"][0].clone();
+    rig.looked(rig.rules(|r| {
+        r["seat"].as_array_mut().unwrap().remove(0);
+    }))
+    .await;
+    // The look has read the rules, and not yet what is left over.
+    let gate = rig.p.hub.gate("get:doc.coordinator.allowances");
+    rig.used(A, 11.0, 10.0, None).await;
+    rig.p.clock.advance(seconds(5));
+    gate.reached().await;
+    rig.rules(|r| {
+        r["seat"][0]["role"] = json!("designer");
+        let seats = r["seat"].as_array_mut().unwrap();
+        seats.push(row);
+        seats.push(json!({"name":"lead","role":"controller","account":B.0,"model":OPUS}));
+    })
+    .await;
+    rig.p.hub.cut("note.control.lead", 0);
+    done(rig.way(&pin("ov-1", C.0, GPT)).await);
+    assert_eq!(rig.doc(ARCHITECT).await["untold"], json!(["moved"]));
+    gate.open();
+    rig.looked(async {}).await;
+    let notes = rig.sent("note.place");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].env.to.as_deref(), Some("lead"));
+    rig.clean();
+}
+
+#[tokio::test]
+async fn two_margins_that_all_but_meet_do_not_swing_the_role() {
+    let rig = Rig::new().await;
+    rig.looked(async {
+        let near = json!({"leave_pct":5,"return_pct":5.000_000_000_5});
+        rig.rules(|r| r["standing"] = near).await;
+        rig.used(A, 95.0, 10.0, None).await;
+    })
+    .await;
+    rig.looked(async {}).await;
+    assert_eq!(rig.at(ARCHITECT).await, is(B.0, 2, "margin"));
     rig.clean();
 }

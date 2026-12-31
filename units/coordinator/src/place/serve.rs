@@ -92,6 +92,12 @@ impl Facts {
         Ok(())
     }
 
+    /// Whether the document of this key is of a role that has a row to serve by.
+    fn has(&self, name: &str) -> bool {
+        let mut rows = self.roles.rows.iter();
+        rows.any(|r| key(&r.name).is_ok_and(|key| key == name))
+    }
+
     /// The role takes its place there from now on, also for the limits of the others.
     fn serves(&mut self, record: &Record) {
         let serves = &mut self.snapshot.serves;
@@ -218,26 +224,13 @@ async fn settle(hub: &dyn Hub, facts: &mut Facts, row: &Row) -> Result<()> {
 }
 
 /// Tell what is still owed of a role that has no row to serve by any more.
-async fn left_over(hub: &dyn Hub, facts: &Facts) -> Result<Vec<String>> {
-    let rows = facts.roles.rows.iter();
-    let served = rows
-        .map(|r| key(&r.name))
-        .collect::<Result<BTreeSet<_>>>()?;
-    let mut faults = Vec::new();
-    for key in hub.doc_keys(PREFIX).await? {
-        if served.contains(&key) {
-            continue;
-        }
-        let told = match load_key(hub, &key).await {
-            Ok(Some(at)) => tell(hub, &facts.rules, at).await.map(drop),
-            Ok(None) => Ok(()),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = told {
-            faults.push(format!("{key}: {e:#}"));
-        }
-    }
-    Ok(faults)
+async fn left_over(hub: &dyn Hub, facts: &Facts, key: &str) -> Result<()> {
+    let Some(at) = load_key(hub, key).await? else {
+        return Ok(());
+    };
+    // By newer rules it can have a row, and another controller to tell.
+    facts.judge(&at.0)?;
+    tell(hub, &facts.rules, at).await.map(drop)
 }
 
 /// Whether another writer was first, so that the same can go well with what is there now.
@@ -249,7 +242,22 @@ fn overtaken(e: &Error) -> bool {
 async fn look(hub: &dyn Hub, kept: &Kept, tuning: &Live) -> Result<Option<Time>> {
     let read = || Facts::read(hub, dispatch::Reading::new(kept, tuning.get()));
     let mut facts = read().await?;
-    let mut faults = left_over(hub, &facts).await?;
+    let mut faults = Vec::new();
+    for key in hub.doc_keys(PREFIX).await? {
+        for left in (0..WRITES).rev() {
+            if facts.has(&key) {
+                break;
+            }
+            let Err(e) = left_over(hub, &facts, &key).await else {
+                break;
+            };
+            facts = read().await?;
+            if left == 0 || !overtaken(&e) {
+                faults.push(format!("{key}: {e:#}"));
+                break;
+            }
+        }
+    }
     let wrong = facts
         .roles
         .wrong

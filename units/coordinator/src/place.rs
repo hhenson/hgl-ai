@@ -291,8 +291,14 @@ impl Spot {
         self.windows.iter().all(|w| w.over(share))
     }
 
-    fn at_least(&self, share: f64) -> bool {
-        self.windows.iter().all(|w| w.at_least(share))
+    /// It has the room that a role goes back for.
+    fn returns(&self, margins: Margins) -> bool {
+        let Margins {
+            leave_pct,
+            return_pct,
+        } = margins;
+        let mut windows = self.windows.iter();
+        self.open() && windows.all(|w| w.returns(leave_pct, return_pct))
     }
 
     fn tightest(&self) -> Option<&Used> {
@@ -525,13 +531,13 @@ impl Record {
 
     /// A person or the controller has the role serve there. That is one write, whatever
     /// the rule has not done yet, so no bridge sees a place between the two. The pin is in
-    /// the document already. Nothing may be untold.
+    /// the document already, and `follows` was made where it was due. Nothing may be untold.
     fn taken_to(&self, now: &Now<'_>, to: usize, cause: &str, reason: &str, request: &str) -> Self {
         let there = &now.spots[to];
         let place = &there.place;
         let mut next = self.clone();
         now.role.clone_into(&mut next.role);
-        if self.place.is(&place.account, &place.model) && self.place.host == place.host {
+        if self.place.is(&place.account, &place.model) {
             next.place = place.clone();
             next.cause = cause.into();
             next.reason = single_line(reason, REASON);
@@ -540,7 +546,7 @@ impl Record {
             match next.waits.take() {
                 Some(waits) if there.open() => next.end_wait(now, waits, &there.label),
                 Some(waits) => next.waits = Some(now.wait(next.pin.as_ref(), waits.since)),
-                None if there.closed() => next.begin_wait(now, utc_stamp(now.at)),
+                None if !there.open() => next.begin_wait(now, utc_stamp(now.at)),
                 None => (),
             }
         } else {
@@ -548,6 +554,24 @@ impl Record {
         }
         next.request = Some(request.into());
         next
+    }
+
+    /// Whether the role waits where it is, if it goes nowhere else. One that waits or is
+    /// pinned needs room there. Any other leaves only for a reason, and a reading that is
+    /// missing is none.
+    fn stuck(&self, here: &Spot) -> bool {
+        here.closed() || ((self.waits.is_some() || self.pin.is_some()) && !here.open())
+    }
+
+    /// The account of its place is on another host now. A pin or an ask stays.
+    fn follows(&self, now: &Now<'_>, at: usize) -> Self {
+        let here = &now.spots[at];
+        let why = format!("{} is on {} now", self.place.account, here.place.host);
+        Self {
+            asked: self.asked.clone(),
+            role: now.role.into(),
+            ..self.moved(now, at, "rules", &why, self.stuck(here))
+        }
     }
 
     /// What the rule makes of it, if that is another document. Nothing may be untold.
@@ -565,9 +589,7 @@ impl Record {
             return Some(own.moved(now, to.unwrap_or(0), "rules", &why, to.is_none()));
         };
         let here = &now.spots[at];
-        // A role that waits needs room here again. One that serves leaves only for a
-        // reason, and a reading that is missing is none.
-        let stuck = here.closed() || (self.waits.is_some() && !here.open());
+        let stuck = self.stuck(here);
         let elsewhere = match self.pin {
             None if stuck => now.choice(),
             _ => None,
@@ -578,10 +600,7 @@ impl Record {
                 let why = format!("{why}; {}", here.lacks());
                 return Some(own.moved(now, to, "rules", &why, false));
             }
-            return Some(Self {
-                asked: self.asked.clone(),
-                ..own.moved(now, at, "rules", &why, stuck)
-            });
+            return Some(self.follows(now, at));
         }
         if let Some(to) = elsewhere {
             let there = &now.spots[to];
@@ -601,7 +620,7 @@ impl Record {
                 }
             }
             // The controller's ask keeps it from going back, and from nothing else.
-            let back = |s: &Spot| s.open() && s.at_least(now.margins.return_pct);
+            let back = |s: &Spot| s.returns(now.margins);
             if self.asked.is_none()
                 && let Some(to) = now.spots[..at].iter().position(back)
             {

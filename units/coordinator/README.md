@@ -702,9 +702,12 @@ no role, so it moves the controller while that cannot run.
 - The document names the place of the next turn. The coordinator stops no turn and sends no
   waiting note again: a note is addressed to the role, and the bridge of the new place
   takes it. That the bridge reads the document is its own part.
-- A reading that is missing or too old is no room to go to, and no reason to leave.
+- A reading that is missing or too old is no room to go to, and no reason to leave. A role
+  that is pinned waits for one.
 - A pin or the controller's ask is one write, also where the rule had a move to make: no
-  bridge sees a place in between. A pin to a place with no room, or with no reading, waits.
+  bridge sees a place in between. A pin to a place with no room, or with no reading, waits,
+  also where the role is already. Where the account of that place has another host by then, the
+  role follows it first, as a move of the rules.
 - A document that newer rules decided is not judged by older ones. They are read again.
 - Each role counts in the limits of `accounts` where it serves, also for the workers. Its
   own place is not counted against it.
