@@ -50,11 +50,14 @@ pub fn legacy<L: Send + 'static, C, P, T: Fn(u64)>(
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     };
-    let path = dir.join(".pool.42.0");
-    let marker = dir.join(".wait.pool.42.0");
-    let hold = |bytes| {
-        let guard = lock(&path).unwrap().unwrap();
-        fs::write(&path, format!("{bytes}\n")).unwrap();
+    let files = |pid: u32| {
+        let path = dir.join(format!(".pool.{pid}.0"));
+        let marker = crate::admission::sidecar(&path, "wait");
+        (path, marker)
+    };
+    let hold_at = |path: &std::path::Path, bytes: u64| {
+        let guard = lock(path).unwrap().unwrap();
+        fs::write(path, format!("{bytes}\n")).unwrap();
         guard
     };
     let owner = Arc::new(AtomicU64::new(1));
@@ -62,6 +65,10 @@ pub fn legacy<L: Send + 'static, C, P, T: Fn(u64)>(
         let owner = owner.clone();
         let crash = Mutex::new(crash);
         open(Box::new(move |pid| {
+            // The units' process handles refuse PID 1, so that nothing can signal it.
+            if pid == 1 {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
             assert_eq!(pid, 42);
             if crash.lock().unwrap().take().is_some() {
                 owner.fetch_add(1, Ordering::SeqCst);
@@ -71,23 +78,30 @@ pub fn legacy<L: Send + 'static, C, P, T: Fn(u64)>(
     };
 
     // A torn marker still blocks ordinary steps. A gate counts the full charge.
-    let old = hold(60);
-    let (next, gate, ledger, _) = join(None);
-    fs::write(&marker, b"\n").unwrap();
-    assert!(take(&next, 10, true).is_none());
-    assert!(take(&gate, 41, false).is_none());
-    assert!(take(&gate, 40, false).is_some());
-    assert!(!crate::admission::sidecar(&ledger, "wait").exists());
-    fs::remove_file(&marker).unwrap();
-    assert!(take(&next, 41, false).is_none());
-    assert!(take(&next, 10, true).is_some());
-    fs::write(&marker, b"[[0,0],[120,0]]").unwrap();
-    assert!(take(&next, 10, true).is_none());
-    drop(old);
-    assert!(take(&next, 10, true).is_some());
-    assert!(take(&next, 100, false).is_some());
-    assert!(!marker.exists());
-    drop((next, gate));
+    // The first process of a container has PID 1.
+    for pid in [42, 1] {
+        let (path, marker) = files(pid);
+        let old = hold_at(&path, 60);
+        let (next, gate, ledger, _) = join(None);
+        fs::write(&marker, b"\n").unwrap();
+        assert!(take(&next, 10, true).is_none());
+        assert!(take(&gate, 41, false).is_none());
+        assert!(take(&gate, 40, false).is_some());
+        assert!(!crate::admission::sidecar(&ledger, "wait").exists());
+        fs::remove_file(&marker).unwrap();
+        assert!(take(&next, 41, false).is_none());
+        assert!(take(&next, 10, true).is_some());
+        fs::write(&marker, b"[[0,0],[120,0]]").unwrap();
+        assert!(take(&next, 10, true).is_none());
+        drop(old);
+        assert!(take(&next, 10, true).is_some());
+        assert!(take(&next, 100, false).is_some());
+        assert!(!marker.exists());
+        drop((next, gate));
+    }
+
+    let (path, marker) = files(42);
+    let hold = |bytes| hold_at(&path, bytes);
 
     // Reap both stale and live originals, then relock in place with and
     // without PID reuse. Only the original owner on the original file wins.
@@ -127,6 +141,55 @@ pub fn legacy<L: Send + 'static, C, P, T: Fn(u64)>(
             fs::remove_file(&marker).unwrap();
         }
         assert!(take(&client, 70, true).is_some(), "{case:?} with 70 free");
+        assert!(take(&client, 71, false).is_none());
+        drop(replacement);
+        assert!(take(&client, 71, false).is_some());
+    }
+}
+
+/// A dead owner's child keeps its lock, and the PID is another process's before the join.
+/// `open` gives the start token and the [`crate::admission::Holder`] to
+/// `Predecessors::snapshot_held`.
+pub fn legacy_reuse<L, C, P, T: Fn(u64)>(
+    dir: &std::path::Path,
+    lock: impl Fn(&std::path::Path) -> std::io::Result<Option<L>>,
+    open: impl Fn(crate::admission::StartToken, crate::admission::Holder) -> (C, T),
+    take: impl Fn(&C, u64, bool) -> Option<P>,
+) {
+    use std::fs;
+    let path = dir.join(".pool.42.0");
+    let marker = crate::admission::sidecar(&path, "wait");
+    // The same reads, but for whose descriptor it is. A live owner keeps its place.
+    for owner in [false, true] {
+        let old = lock(&path).unwrap().unwrap();
+        fs::write(&path, b"60\n").unwrap();
+        fs::write(&marker, b"[[0,0],[120,0]]").unwrap();
+        let (client, at) = open(
+            Box::new(|pid| {
+                assert_eq!(pid, 42);
+                Ok(2)
+            }),
+            Box::new(move |pid, _| {
+                assert_eq!(pid, 42);
+                Ok(owner)
+            }),
+        );
+        // The dead owner's queue holds up nothing. Its child's lock still reserves.
+        assert_eq!(take(&client, 10, false).is_some(), !owner);
+        assert!(take(&client, 41, false).is_none());
+        at(1);
+        assert!(take(&client, 70, true).is_none());
+        at(10);
+        drop(old);
+        let replacement = lock(&path).unwrap().unwrap();
+        fs::write(&path, b"30\n").unwrap();
+        fs::write(&marker, b"[[10,0],[130,0]]").unwrap();
+        at(250);
+        if owner {
+            assert!(take(&client, 70, true).is_none());
+            fs::remove_file(&marker).unwrap();
+        }
+        assert!(take(&client, 70, true).is_some(), "owner {owner}");
         assert!(take(&client, 71, false).is_none());
         drop(replacement);
         assert!(take(&client, 71, false).is_some());
