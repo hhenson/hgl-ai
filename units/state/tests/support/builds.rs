@@ -576,9 +576,16 @@ async fn a_start_ends_a_build_by_the_record_of_the_builder() {
         let counted = rejection::RejectOnce::new(b.c.hub.clone());
         let p = Projector::saving_every(1);
         let service = hgl_ai_state::start_with(counted.clone(), p).await.unwrap();
-        let read = saved::entries(&counted).contains(&1);
+        let reads = counted.take_reads();
         service.stop().await.unwrap();
-        read
+        let of = |name: &str| reads.iter().filter(|read| *read == name).count();
+        let entries = [1, 2].map(|n| of(&format!("doc.state.event.{n:020}")));
+        // The history is folded again from memory, so that no entry is read twice. A
+        // full read asks for the record once more.
+        assert!(entries[0] < 2 && entries[1] < 2, "{entries:?}");
+        let record = of(&format!("doc.builder.build.{}", b.id));
+        assert!(record <= 1 + entries[0], "{record} reads of the record");
+        entries[0] == 1
     };
     for status in ["pass", "fail", "not-run", "stopped"] {
         let b = Begun::new().await;
