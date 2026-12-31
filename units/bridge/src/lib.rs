@@ -57,6 +57,7 @@ use hgl_ai_kit::{
     self as kit, Delivery, Doc, Draft, Hub, Message, Reply, Revision, Time, clock::utc_stamp,
     hub::new_id, redact, testing::player::Contracts,
 };
+pub use kit::tuning::Tuning;
 use leaving::{Leaving, Stop};
 use lock::{FileLock, Locks, SeatLock, Serving};
 pub use program::Program;
@@ -72,7 +73,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::{mpsc, oneshot};
-pub use tuning::Tuning;
 pub use ways::PlayedTree;
 
 const RULES: &str = "doc.rules.rules";
@@ -97,7 +97,8 @@ pub struct Options {
     /// The seat adaptor's program for a runtime. Without a row, `seat-<runtime>`.
     #[serde(default)]
     pub adaptors: BTreeMap<String, PathBuf>,
-    #[serde(default)]
+    /// The defaults by serde alone: `load_host` reads the file's figures.
+    #[serde(default, deserialize_with = "tuning::read_apart")]
     pub tuning: Tuning,
     /// How the program reaches the hub. `Bridge::start` is given its hub.
     #[serde(default)]
@@ -144,8 +145,14 @@ impl Options {
     }
 
     pub(crate) fn load_host(file: &std::path::Path) -> kit::settings::Result<Self> {
-        let mut opts: Self = kit::settings::load_from(file, "bridge")?;
-        opts.tuning = opts.tuning.valid()?;
+        // One read of the file for both, so that they are of the same text.
+        let read = std::fs::read_to_string(file);
+        let text = read.map_err(|source| kit::settings::ConfigError::Read {
+            path: file.into(),
+            source,
+        })?;
+        let mut opts: Self = kit::settings::parse_at(&text, file, "bridge")?;
+        opts.tuning = kit::settings::parse_at::<tuning::Table>(&text, file, "bridge")?.read()?;
         opts.file = Some(file.into());
         Ok(opts)
     }
