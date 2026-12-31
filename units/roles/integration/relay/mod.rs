@@ -490,6 +490,52 @@ fn a_worker_s_run_without_a_bridge_has_no_relay() {
     assert!(!prompt.contains("hgl-ai test log") && !prompt.contains("hgl-ai build log"));
 }
 
+/// The prompt of a worker's turn with a relay.
+fn prompt_of(f: &Fixture) -> String {
+    let r = f.while_held(&assign(), |_| {});
+    assert_eq!(r["outcome"], "clean", "{r}");
+    fs::read_to_string(f.root.join("prompt")).unwrap()
+}
+
+/// hgl-ai#7236: a conflict of two units ends `help` with 1, and its list still counts.
+#[test]
+fn a_prompt_names_only_the_groups_that_the_installed_program_lists() {
+    let f = Fixture::implementor();
+    let help = json!({"groups":[{"group":"build","unit":"builder"}],
+        "conflicts":[{"group":"test","units":["a","b"]}]});
+    fs::write(f.root.join("help-answer"), help.to_string()).unwrap();
+    let prompt = prompt_of(&f);
+    assert!(prompt.contains("hgl-ai build log BUILD"), "{prompt}");
+    assert!(!prompt.contains("hgl-ai test log") && !prompt.contains("hgl-ai issues find"));
+    assert!(
+        prompt.contains("installed here: `hgl-ai test`, `hgl-ai issues`."),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn a_prompt_names_no_group_that_is_listed_without_its_program() {
+    let f = Fixture::implementor();
+    fs::write(f.root.join("no-test"), "").unwrap();
+    let prompt = prompt_of(&f);
+    assert!(prompt.contains("hgl-ai build log") && prompt.contains("hgl-ai issues find"));
+    assert!(!prompt.contains("hgl-ai test log"), "{prompt}");
+    assert!(
+        prompt.contains("installed here: `hgl-ai test`."),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn a_list_that_fails_holds_up_no_turn() {
+    let f = Fixture::implementor();
+    let failed = json!({"groups":[],"message":"cannot read installed units: bad unit.toml"});
+    fs::write(f.root.join("help-answer"), failed.to_string()).unwrap();
+    let prompt = prompt_of(&f);
+    assert!(prompt.contains("could not be read (cannot read installed units: bad unit.toml)"));
+    assert!(!prompt.contains("hgl-ai build log"), "{prompt}");
+}
+
 #[test]
 fn a_worker_is_told_why_no_issue_came_and_sends_nothing_else() {
     let f = Fixture::implementor();

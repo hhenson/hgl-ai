@@ -1,2 +1,4 @@
-- `hgl-ai build log BUILD` and `hgl-ai test log RUN` print the end of the first step that failed. BUILD and RUN are the ID in the note. `--step STEP` gives another step, and a STEP that is not there is answered with the names of those that have a log.
-- They serve the builds and runs of this task only. A nightly, release or artifact run is no task's, and is refused.
+- `hgl-ai build log BUILD` prints the end of the first step that failed in a build. BUILD is the ID in the note.
+- `hgl-ai test log RUN` prints the end of the first step that failed in a test run. RUN is the ID in the note.
+- `--step STEP` gives another step, and a STEP that is not there is answered with the names of those that have a log.
+- Only the builds and runs of this task are served. A nightly, release or artifact run is no task's, and is refused.

@@ -1,0 +1,28 @@
+{
+  "env": {
+    "id": "place-moved-controller-2",
+    "kind": "evt.coordinator.place",
+    "v": 1,
+    "time": "20261231T110000Z",
+    "sender": "coordinator"
+  },
+  "body": {
+    "seat": "controller",
+    "role": "controller",
+    "state": "moved",
+    "number": 2,
+    "from": {
+      "account": "claude-b",
+      "model": "model-a",
+      "host": "host-a"
+    },
+    "to": {
+      "account": "codex-b",
+      "model": "model-b",
+      "host": "host-b",
+      "effort": "medium"
+    },
+    "cause": "spent",
+    "reason": "claude-b: 5h is spent"
+  }
+}

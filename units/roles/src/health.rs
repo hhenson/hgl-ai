@@ -4,7 +4,8 @@
 //! - `git`: `git --version` succeeds with a recognizable Git version (bounded stdout/stderr).
 //! - `settings`: `[roles]` host-file settings parse cleanly and report effective tuning values.
 //! - `tools`: `PATH` `hgl-ai` install root (and `HGL_AI_ROOT` when set) registers and provides
-//!   executable `tree` and `cap` sibling units.
+//!   executable `tree` and `cap` sibling units. It warns with the names of the groups that
+//!   a prompt would name and that are missing there.
 
 use crate::limits::{self, Limits, SettingsInspect};
 use crate::{Env, redact};
@@ -411,7 +412,8 @@ fn read_manifest(path: &Path) -> std::io::Result<String> {
     String::from_utf8(buf).map_err(err)
 }
 
-fn inspect_install_root(root: &Path) -> std::result::Result<(), String> {
+/// Which of [`crate::groups::NAMED`] the install lacks, or why it cannot run a turn.
+fn inspect_install_root(root: &Path) -> std::result::Result<Vec<&'static str>, String> {
     if !std::fs::metadata(root).is_ok_and(|m| m.is_dir()) {
         return Err(format!("{} is not an existing directory", root.display()));
     }
@@ -419,10 +421,11 @@ fn inspect_install_root(root: &Path) -> std::result::Result<(), String> {
     let entries = match std::fs::read_dir(&units_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(format!(
+            let why = format!(
                 "no units/ directory under {} (missing tree, cap)",
                 root.display()
-            ));
+            );
+            return Err(with_missing(why, &crate::groups::NAMED));
         }
         Err(e) => return Err(format!("cannot read {}: {e}", units_dir.display())),
     };
@@ -465,8 +468,7 @@ fn inspect_install_root(root: &Path) -> std::result::Result<(), String> {
                 problems.push(format!("{group} not registered in units/*/unit.toml"));
             }
             Some([unit]) => {
-                let bin = unit_binary(root, unit);
-                if !is_executable_file(&bin) {
+                if !runs(root, unit) {
                     problems.push(format!("{group} binary missing or not executable"));
                 }
             }
@@ -476,11 +478,44 @@ fn inspect_install_root(root: &Path) -> std::result::Result<(), String> {
             }
         }
     }
+    let answers = |group: &str| {
+        let owners = owners.get(group).map(Vec::as_slice);
+        matches!(owners, Some([unit]) if runs(root, unit))
+    };
+    let named = crate::groups::NAMED.into_iter();
+    let missing: Vec<_> = named.filter(|group| !answers(group)).collect();
     if problems.is_empty() {
-        Ok(())
+        Ok(missing)
     } else {
-        Err(problems.join("; "))
+        Err(with_missing(problems.join("; "), &missing))
     }
+}
+
+/// Whether the program of `unit` is there to be started.
+fn runs(root: &Path, unit: &str) -> bool {
+    is_executable_file(&unit_binary(root, unit))
+}
+
+fn install_root(cli: &Path) -> Option<PathBuf> {
+    let resolved = canonical_or_self(cli);
+    Some(resolved.parent()?.parent()?.to_path_buf())
+}
+
+fn with_missing(detail: String, missing: &[&str]) -> String {
+    if missing.is_empty() {
+        return detail;
+    }
+    format!("{detail}; missing groups: {}", missing.join(", "))
+}
+
+/// `detail` of a usable install, as a warning where it lacks `missing`.
+fn tools_ready(detail: String, missing: &[&str]) -> Check {
+    if missing.is_empty() {
+        return Check::ok("tools", detail);
+    }
+    let detail = with_missing(detail, missing);
+    let fix = "install the units of the missing groups under the hgl-ai install root";
+    Check::warn("tools", detail, fix)
 }
 
 fn canonical_or_self(path: &Path) -> PathBuf {
@@ -496,11 +531,15 @@ pub(crate) fn check_tools_from(var: impl Fn(&str) -> Option<OsString>) -> Check 
 
     if let Some(root) = root_var {
         let shown = root.display();
-        if let Err(why) = inspect_install_root(&root) {
-            let detail = format!("HGL_AI_ROOT ({shown}): {why}");
-            let fix = "install tree and cap with unit.toml under HGL_AI_ROOT or fix HGL_AI_ROOT";
-            return Check::fail("tools", detail, fix);
-        }
+        let root_missing = match inspect_install_root(&root) {
+            Ok(missing) => missing,
+            Err(why) => {
+                let detail = format!("HGL_AI_ROOT ({shown}): {why}");
+                let fix =
+                    "install tree and cap with unit.toml under HGL_AI_ROOT or fix HGL_AI_ROOT";
+                return Check::fail("tools", detail, fix);
+            }
+        };
         let Some(cli_path) = cli_on_path else {
             let cli_in_root = root
                 .join("bin")
@@ -508,15 +547,14 @@ pub(crate) fn check_tools_from(var: impl Fn(&str) -> Option<OsString>) -> Check 
             if is_executable_file(&cli_in_root) {
                 let detail = format!("HGL_AI_ROOT ({shown}): tree, cap ready, hgl-ai not on PATH");
                 let fix = "add HGL_AI_ROOT/bin to PATH";
-                return Check::warn("tools", detail, fix);
+                return Check::warn("tools", with_missing(detail, &root_missing), fix);
             }
             let detail = format!("HGL_AI_ROOT ({shown}): tree, cap ready, hgl-ai not found");
             let fix = "install hgl-ai on PATH";
-            return Check::warn("tools", detail, fix);
+            return Check::warn("tools", with_missing(detail, &root_missing), fix);
         };
         let cli_shown = cli_path.display();
-        let resolved = canonical_or_self(&cli_path);
-        let Some(path_root) = resolved.parent().and_then(Path::parent) else {
+        let Some(path_root) = install_root(&cli_path) else {
             let detail = format!(
                 "PATH hgl-ai ({cli_shown}) has no install root; \
                  roles does not forward HGL_AI_ROOT ({shown})"
@@ -524,41 +562,43 @@ pub(crate) fn check_tools_from(var: impl Fn(&str) -> Option<OsString>) -> Check 
             let fix = "put HGL_AI_ROOT/bin first on PATH";
             return Check::fail("tools", detail, fix);
         };
-        if let Err(why) = inspect_install_root(path_root) {
-            let detail = format!(
-                "PATH hgl-ai ({cli_shown}) cannot dispatch tree/cap ({why}); \
-                 roles does not forward HGL_AI_ROOT ({shown})"
-            );
-            let fix = "put HGL_AI_ROOT/bin first on PATH or repair the PATH install root";
-            return Check::fail("tools", detail, fix);
-        }
-        if canonical_or_self(path_root) != canonical_or_self(&root) {
+        let missing = match inspect_install_root(&path_root) {
+            Ok(missing) => missing,
+            Err(why) => {
+                let detail = format!(
+                    "PATH hgl-ai ({cli_shown}) cannot dispatch tree/cap ({why}); \
+                     roles does not forward HGL_AI_ROOT ({shown})"
+                );
+                let fix = "put HGL_AI_ROOT/bin first on PATH or repair the PATH install root";
+                return Check::fail("tools", detail, fix);
+            }
+        };
+        if canonical_or_self(&path_root) != canonical_or_self(&root) {
             let path_shown = path_root.display();
             let detail = format!(
                 "PATH hgl-ai uses {path_shown} (tree, cap ready), differing from \
                  HGL_AI_ROOT ({shown}) which roles does not forward"
             );
             let fix = "align PATH and HGL_AI_ROOT";
-            return Check::warn("tools", detail, fix);
+            return Check::warn("tools", with_missing(detail, &missing), fix);
         }
         let detail = format!("HGL_AI_ROOT ({shown}): tree, cap ready; hgl-ai on PATH");
-        return Check::ok("tools", detail);
+        return tools_ready(detail, &missing);
     }
 
     if let Some(cli_path) = cli_on_path {
         let cli_shown = cli_path.display();
-        let resolved = canonical_or_self(&cli_path);
-        let Some(path_root) = resolved.parent().and_then(Path::parent) else {
+        let Some(path_root) = install_root(&cli_path) else {
             let detail =
                 format!("hgl-ai on PATH ({cli_shown}) has no install root (missing tree, cap)");
             let fix = "install hgl-ai, tree, and cap in an install root on PATH";
             return Check::warn("tools", detail, fix);
         };
-        return match inspect_install_root(path_root) {
-            Ok(()) => {
+        return match inspect_install_root(&path_root) {
+            Ok(missing) => {
                 let root_shown = path_root.display();
                 let detail = format!("hgl-ai on PATH; tree, cap ready ({root_shown})");
-                Check::ok("tools", detail)
+                tools_ready(detail, &missing)
             }
             Err(why) => {
                 let detail = format!("hgl-ai on PATH ({cli_shown}): {why}");
@@ -665,6 +705,9 @@ mod tests {
         make_executable(&bin_dir.join("hgl-ai"));
         write_unit(&root, "tree", &["tree"], true);
         write_unit(&root, "cap", &["cap"], true);
+        write_unit(&root, "builder", &["build", "builder"], true);
+        write_unit(&root, "tester", &["test"], true);
+        write_unit(&root, "forge", &["forge", "issues"], true);
         (root, bin_dir)
     }
 
@@ -948,6 +991,7 @@ mod tests {
             "checkout_git=300s",
             "checkout_git_retry=2s",
             "record_answer=60s",
+            "help_answer=10s",
             "bundle_least=4",
             "bundle_most=8",
             "comment_bytes=65536",
@@ -1195,6 +1239,77 @@ mod tests {
         let empty = check_tools_from(|_| None);
         assert_eq!(empty.level, Level::Warn, "{empty:?}");
         assert!(empty.fix.is_some());
+    }
+
+    #[test]
+    fn tools_check_warns_with_the_names_of_the_missing_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        for (unit, group) in [
+            ("builder", "build"),
+            ("tester", "test"),
+            ("forge", "issues"),
+        ] {
+            let (root, bin) = make_named_install_root(dir.path(), unit);
+            std::fs::remove_file(root.join("units").join(unit).join("unit.toml")).unwrap();
+            for with_root in [true, false] {
+                let check = check_tools_from(|key| match key {
+                    "PATH" => Some(bin.clone().into()),
+                    "HGL_AI_ROOT" if with_root => Some(root.clone().into()),
+                    _ => None,
+                });
+                assert_eq!(check.level, Level::Warn, "{check:?}");
+                let named = format!("; missing groups: {group}");
+                assert!(check.detail.ends_with(&named), "{check:?}");
+                assert!(check.fix.is_some());
+            }
+        }
+        // The other diagnostics name them too.
+        let (whole, _) = make_named_install_root(dir.path(), "whole");
+        let (root, bin) = make_named_install_root(dir.path(), "lacks-test");
+        std::fs::remove_file(unit_binary(&root, "tester")).unwrap();
+        let check = |set: Option<&Path>, path: Option<&Path>| {
+            let check = check_tools_from(|key| match key {
+                "PATH" => path.map(|p| p.as_os_str().to_owned()),
+                "HGL_AI_ROOT" => set.map(|p| p.as_os_str().to_owned()),
+                _ => None,
+            });
+            (check.level, check.detail)
+        };
+        let named = |(level, detail): (Level, String), want: Level, part: &str| {
+            assert_eq!(level, want, "{detail}");
+            assert!(detail.contains(part), "{part}: {detail}");
+            assert!(detail.contains("; missing groups: test"), "{detail}");
+        };
+        // Roles uses the install on PATH, so its groups count.
+        named(
+            check(Some(&whole), Some(&bin)),
+            Level::Warn,
+            "differing from",
+        );
+        named(check(Some(&root), None), Level::Warn, "not on PATH");
+        std::fs::remove_file(root.join("bin/hgl-ai")).unwrap();
+        named(check(Some(&root), None), Level::Warn, "not found");
+        make_executable(&root.join("bin/hgl-ai"));
+        std::fs::remove_file(unit_binary(&root, "cap")).unwrap();
+        named(check(Some(&root), None), Level::Fail, "cap binary missing");
+        named(check(None, Some(&bin)), Level::Warn, "cap binary missing");
+        named(
+            check(Some(&whole), Some(&bin)),
+            Level::Fail,
+            "cannot dispatch",
+        );
+
+        // A group that is registered without its program does not answer.
+        let (root, bin) = make_named_install_root(dir.path(), "no-programs");
+        for unit in ["builder", "forge"] {
+            std::fs::remove_file(unit_binary(&root, unit)).unwrap();
+        }
+        let check = check_tools_from(|key| (key == "PATH").then(|| bin.clone().into()));
+        assert_eq!(check.level, Level::Warn, "{check:?}");
+        assert!(
+            check.detail.ends_with("; missing groups: build, issues"),
+            "{check:?}"
+        );
     }
 
     #[test]

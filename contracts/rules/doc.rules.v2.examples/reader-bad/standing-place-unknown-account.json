@@ -1,0 +1,42 @@
+{
+  "accounts": {
+    "claude-a": {
+      "host": "host-a",
+      "user": "hgl",
+      "runtime": "claude"
+    },
+    "claude-b": {
+      "host": "host-a",
+      "user": "hgl2",
+      "runtime": "claude"
+    },
+    "codex-b": {
+      "host": "host-b",
+      "user": "hgl",
+      "runtime": "codex"
+    }
+  },
+  "models": {
+    "model-a": {
+      "family": "family-a"
+    },
+    "model-b": {
+      "family": "family-b"
+    }
+  },
+  "seat": [
+    {
+      "name": "architect",
+      "role": "architect",
+      "account": "claude-a",
+      "model": "model-a",
+      "effort": "high",
+      "then": [
+        {
+          "account": "claude-z",
+          "model": "model-a"
+        }
+      ]
+    }
+  ]
+}

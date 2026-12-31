@@ -228,6 +228,13 @@ tree)
         exec tree/program "$@"
     fi ;;
 note|ask|act|roles|issue|record) exec roles "$@" ;;
+help)
+    if [ -f help-answer ]; then cat help-answer; exit 1; fi
+    echo '{"groups":[{"group":"build","unit":"builder"},{"group":"issues","unit":"forge"},{"group":"test","unit":"tester"}],"conflicts":[]}' ;;
+build|test|issues)
+    # The answer of `hgl-ai` where the unit's program is not there, else a unit's own.
+    if [ -f "no-$1" ]; then echo '{"error":"no program"}'; exit 1; fi
+    exit 2 ;;
 cap)
     # Play cap's own failures and kills, including a truncated stream.
     cap/program "$@" </dev/null >cap-record || {

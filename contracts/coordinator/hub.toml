@@ -5,7 +5,7 @@ unit = "coordinator"
 identity = "coordinator"
 
 # Exception: its notes to seats (assign, review, signoff, sendback, landed,
-# closed, pin, debug, write-tests), to the controller (escalate) and to the triage
+# closed, pin, debug, write-tests), to the controller (escalate, place) and to the triage
 # seat (triage).
 [[access]]
 target = { kind = "subjects", subject = "note.>" }
@@ -26,6 +26,12 @@ name = "req.coordinator.again"
 senders = ["bridge"]
 roles = ["controller"]
 note = "one more turn for a worker, once for each escalation (hgl-ai#3654)"
+
+[[request]]
+name = "req.coordinator.move"
+senders = ["bridge"]
+roles = ["controller"]
+note = "a standing role to another place of its list; an operator pins by `override pin-seat` (hgl-ai#7215)"
 
 [[request]]
 name = "req.coordinator.review"

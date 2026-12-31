@@ -94,6 +94,9 @@ pub struct Job {
     /// The rules' `roles`, as the turn read them for its base. Null where it could not.
     #[serde(skip)]
     pub figures: std::cell::OnceCell<Value>,
+    /// The groups of the installed `hgl-ai`, as the turn read them for its prompt.
+    #[serde(skip)]
+    pub groups: std::cell::OnceCell<crate::groups::Groups>,
     /// The versions of the base layers that the session has. A new session reads them at
     /// these, and without one at `main`'s.
     #[serde(default)]
@@ -192,6 +195,10 @@ fn flow(row: &Value) -> bool {
 }
 
 impl Job {
+    /// What the turn read of the installed `hgl-ai`. Before that nothing counts as missing.
+    pub fn installed(&self) -> &crate::groups::Groups {
+        self.groups.get_or_init(Default::default)
+    }
     pub fn parse(v: &Value) -> Result<Self> {
         let mut j: Self = serde_json::from_value(v.clone()).context("invalid worker request")?;
         let reviewer = j.role == "reviewer";
