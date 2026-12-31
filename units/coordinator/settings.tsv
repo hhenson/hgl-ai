@@ -1,1 +1,1 @@
-coordinator	tuning.contract_rounds	4	service	file	Bounds designer and architect correction rounds before operator escalation (#7678)	coordinator/tuning:Tuning
+coordinator	tuning.contract_rounds	4	service	file	move: service policy #7678	coordinator/tuning:Tuning
