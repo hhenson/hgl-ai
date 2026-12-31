@@ -568,8 +568,7 @@ impl Running {
             biased;
             ended = self.ended() => Some(ended),
             () = end => {
-                self.task.abort();
-                drop((&mut self.task).await);
+                self.abort().await;
                 None
             }
         }
@@ -582,10 +581,33 @@ impl Running {
         self.stop_in_time_on(std::future::ready(())).await
     }
 
+    /// Stop as [`stop_in_time`](Self::stop_in_time) does; but where `end` comes first, as
+    /// where a lease is lost, end the service there: the running unit of work, or the wait
+    /// for what goes back to the hub. `None`: so ended. For a program that has to keep
+    /// something while it stops (hgl-ai#7449).
+    pub async fn stop_in_time_unless(
+        mut self,
+        end: impl Future<Output = ()>,
+    ) -> Option<Result<()>> {
+        tokio::select! {
+            biased;
+            ended = self.drain(std::future::ready(())) => Some(ended),
+            () = end => {
+                self.abort().await;
+                None
+            }
+        }
+    }
+
     /// Stop now as [`stop`](Self::stop) does, with no limit until `signal` arrives.
     /// From that signal the running work has `[kit] stop_for` to finish. A program
     /// replacing its binary can keep listening for SIGTERM during the stop.
     pub async fn stop_in_time_on(mut self, signal: impl Future<Output = ()>) -> Result<()> {
+        self.drain(signal).await
+    }
+
+    /// The stop of [`stop_in_time_on`](Self::stop_in_time_on). Dropped, it cuts nothing.
+    async fn drain(&mut self, signal: impl Future<Output = ()>) -> Result<()> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -619,9 +641,9 @@ impl Running {
     /// SIGTERM it stops as [`stop_in_time`](Self::stop_in_time) does (hgl-ai#4869).
     ///
     /// A program with a way of its own to stop calls [`stop`](Self::stop),
-    /// [`stop_in_time`](Self::stop_in_time) or [`stop_unless`](Self::stop_unless). It may call
-    /// this once the service has ended ([`wait`](Self::wait)): the signal then stays as the
-    /// program has it.
+    /// [`stop_in_time`](Self::stop_in_time), [`stop_unless`](Self::stop_unless) or
+    /// [`stop_in_time_unless`](Self::stop_in_time_unless). It may call this once the service
+    /// has ended ([`wait`](Self::wait)): the signal then stays as the program has it.
     pub async fn join(self) -> Result<()> {
         self.join_or(stopping::asked()).await
     }
@@ -637,6 +659,12 @@ impl Running {
             () = asked => {}
         }
         self.stop_in_time().await
+    }
+
+    /// End the service where it is. Once this returns, its task is gone.
+    async fn abort(&mut self) {
+        self.task.abort();
+        drop((&mut self.task).await);
     }
 
     async fn ended(&mut self) -> Result<()> {
@@ -3155,7 +3183,7 @@ mod tests {
             Self { hub, clock, dir }
         }
 
-        async fn start(&self, unit: &Slow) -> Running {
+        async fn start(&self, unit: &(impl Unit + Clone)) -> Running {
             Service::new("worker", "v1", self.hub.clone())
                 .boot(self.clock.now(), None)
                 .host_file(&self.dir.path().join("host.toml"))
@@ -3199,6 +3227,110 @@ mod tests {
         bench.clock.advance(chrono::Duration::seconds(1));
         stop.await.unwrap();
         assert!(!bench.hub.settled("worker", "worker", &first).await.unwrap());
+    }
+
+    /// Never done with its message. Dropped at it, it gives something back, which takes
+    /// until it is let go.
+    #[derive(Clone, Default)]
+    struct Returning {
+        began: Arc<tokio::sync::Notify>,
+        dropped: Arc<tokio::sync::Notify>,
+        go: Arc<tokio::sync::Notify>,
+    }
+
+    struct Back(Returning);
+
+    impl Drop for Back {
+        fn drop(&mut self) {
+            let go = self.0.go.clone();
+            crate::hub::returns::begin(async move { go.notified().await });
+            self.0.dropped.notify_one();
+        }
+    }
+
+    #[async_trait]
+    impl Unit for Returning {
+        async fn handle(&self, _: &Ctx, _: &Message) -> Handled {
+            let _back = Back(self.clone());
+            self.began.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    /// At the deadline, the last good `stop_for` after a bad edit, the work is cut and its
+    /// return waited for. An `end` that comes during that wait still ends the service.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_in_time_unless_waits_for_a_return_until_its_end_comes() {
+        for lost in [false, true] {
+            let bench = Bench::new();
+            let host = bench.dir.path().join("host.toml");
+            std::fs::write(&host, "[kit]\nstop_for = \"2s\"\n").unwrap();
+            let unit = Returning::default();
+            let running = bench.start(&unit).await;
+            let status = running.status.clone();
+            let first = bench.publish().await;
+            unit.began.notified().await;
+            std::fs::write(&host, "[kit]\nstop_for = \"0s\"\n").unwrap();
+            let (lose, end) = oneshot::channel::<()>();
+            let end = async { end.await.unwrap() };
+            let mut stop = std::pin::pin!(running.stop_in_time_unless(end));
+            assert!(futures::poll!(&mut stop).is_pending());
+            bench.clock.advance(chrono::Duration::seconds(1));
+            assert!(futures::poll!(&mut stop).is_pending());
+            assert!(unit.dropped.notified().now_or_never().is_none());
+            bench.clock.advance(chrono::Duration::seconds(1));
+            assert!(futures::poll!(&mut stop).is_pending());
+            unit.dropped.notified().await;
+            assert!(futures::poll!(&mut stop).is_pending());
+            if lost {
+                // The return is still pending: only `end` ends the stop.
+                lose.send(()).unwrap();
+                assert!(stop.await.is_none());
+            } else {
+                unit.go.notify_one();
+                stop.await.expect("no end came").unwrap();
+            }
+            // The runner is gone.
+            assert!(status.has_changed().is_err());
+            let settled = bench.hub.settled("worker", "worker", &first).await;
+            assert!(!settled.unwrap());
+        }
+    }
+
+    /// With the clock still, only `end` can end the blocked work. Its task is gone then.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_in_time_unless_ends_blocked_work_at_its_end() {
+        let bench = Bench::new();
+        let unit = Returning::default();
+        let running = bench.start(&unit).await;
+        let status = running.status.clone();
+        let first = bench.publish().await;
+        unit.began.notified().await;
+        let (lose, end) = oneshot::channel::<()>();
+        let end = async { end.await.unwrap() };
+        let mut stop = std::pin::pin!(running.stop_in_time_unless(end));
+        assert!(futures::poll!(&mut stop).is_pending());
+        assert!(unit.dropped.notified().now_or_never().is_none());
+        lose.send(()).unwrap();
+        assert!(stop.await.is_none());
+        assert!(unit.dropped.notified().now_or_never().is_some());
+        assert!(status.has_changed().is_err());
+        assert!(!bench.hub.settled("worker", "worker", &first).await.unwrap());
+    }
+
+    /// Work that is done in time ends the stop as `stop_in_time` does.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_in_time_unless_lets_the_work_finish() {
+        let bench = Bench::new();
+        let slow = Slow::default();
+        let running = bench.start(&slow).await;
+        let first = bench.publish().await;
+        slow.began.notified().await;
+        let mut stop = std::pin::pin!(running.stop_in_time_unless(std::future::pending()));
+        assert!(futures::poll!(&mut stop).is_pending());
+        slow.go.notify_one();
+        stop.await.expect("no end came").unwrap();
+        assert!(bench.hub.settled("worker", "worker", &first).await.unwrap());
     }
 
     #[tokio::test]
