@@ -165,6 +165,10 @@ impl std::fmt::Display for AfterFailure {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Figures {
+    pub scratch_free_gib: u32,
+    pub scratch_memory_gib: u32,
+    pub reuse_seconds: u64,
+    pub queue_stall_seconds: u32,
     /// Concurrent diagnostic runs on this host (applied at startup).
     pub program_slots: u32,
     /// Maximum number of programs in one diagnostic request.
@@ -212,6 +216,10 @@ pub struct Figures {
 impl Default for Figures {
     fn default() -> Self {
         Self {
+            scratch_free_gib: 2,
+            scratch_memory_gib: 0,
+            reuse_seconds: 7 * 24 * 3600,
+            queue_stall_seconds: 180,
             program_slots: 2,
             program_names: 32,
             artifact_wait_seconds: 300,
@@ -373,6 +381,10 @@ impl Figures {
 impl std::fmt::Display for Figures {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
+            scratch_free_gib,
+            scratch_memory_gib,
+            reuse_seconds,
+            queue_stall_seconds,
             program_slots,
             program_names,
             artifact_wait_seconds: artifact,
@@ -402,7 +414,9 @@ impl std::fmt::Display for Figures {
         let rustup_home = rustup_home.as_ref().map_or("unset", |_| "set");
         write!(
             f,
-            "program_slots={program_slots} program_names={program_names} artifact_wait_seconds={artifact} artifact_tries={tries} \
+            "scratch_free_gib={scratch_free_gib} scratch_memory_gib={scratch_memory_gib} \
+             reuse_seconds={reuse_seconds} queue_stall_seconds={queue_stall_seconds} \
+             program_slots={program_slots} program_names={program_names} artifact_wait_seconds={artifact} artifact_tries={tries} \
              progress_per_minute={progress_per_minute} progress_wait_seconds={progress} \
              step_artifacts_mib={step} build_artifacts_gib={build} \
              standby_return_seconds={standby} rules_retry_seconds={rules} \

@@ -25,7 +25,6 @@ pub(super) struct Scratch {
     /// The directory in it that is this tester's alone. Another `root` has another.
     own: String,
     /// What must be free when a run starts.
-    least: u64,
     /// The log has said that runs use the default.
     told: AtomicBool,
     /// Each name that the system had for `dir` so far. A run can still have an earlier one.
@@ -83,7 +82,6 @@ impl Scratch {
         Some(Self {
             dir: cfg.scratch.clone()?,
             own: format!("t-{:016x}", digest(root.as_os_str().as_encoded_bytes())),
-            least: u64::from(cfg.scratch_free_gib) << 30,
             told: AtomicBool::new(false),
             seen: Mutex::default(),
         })
@@ -96,7 +94,7 @@ impl Scratch {
         names
     }
 
-    fn look(&self) -> Found {
+    fn look(&self, least: u64) -> Found {
         #[cfg(windows)]
         let Ok(_pin) = hgl_ai_kit::windows::Directory::open(&self.dir, false) else {
             return Found::Unusable("is not a plain directory");
@@ -120,29 +118,30 @@ impl Scratch {
         match tempfile::tempfile_in(&dir) {
             Err(e) if e.kind() == ErrorKind::StorageFull => Found::Full(0),
             Err(_) => Found::Unusable("cannot be written to"),
-            Ok(_) if free < self.least => Found::Full(free),
+            Ok(_) if free < least => Found::Full(free),
             Ok(_) => Found::Good { dir, free },
         }
     }
 
-    fn full(&self, free: u64) -> String {
+    fn full(free: u64, least: u64) -> String {
         format!(
             "the scratch directory has no room: {} free, and a run needs {} \
              (tester.scratch_free_gib)",
             format_size(free),
-            format_size(self.least)
+            format_size(least)
         )
     }
 
     /// For those who ask the running service. It names no path.
-    pub fn check(&self) -> Check {
+    pub fn check(&self, free_gib: u32) -> Check {
         const NAME: &str = "scratch";
-        match self.look() {
+        let least = u64::from(free_gib) << 30;
+        match self.look(least) {
             Found::Good { free, .. } => Check::ok(
                 NAME,
                 format!("in the directory that is set, {} free", format_size(free)),
             ),
-            Found::Full(free) => Check::warn(NAME, self.full(free), FIX),
+            Found::Full(free) => Check::warn(NAME, Self::full(free, least), FIX),
             Found::Unusable(why) => {
                 let why = format!("the directory that is set {why}: runs use the default");
                 Check::warn(NAME, why, FIX)
@@ -152,12 +151,13 @@ impl Scratch {
 
     /// Make the place of the run `id`. `None`: the directory cannot be used, and the run
     /// has the default.
-    pub fn place(&self, id: &str, root: &Path) -> Result<Option<Place>> {
+    pub fn place(&self, id: &str, root: &Path, free_gib: u32) -> Result<Option<Place>> {
         #[cfg(windows)]
         let _ = root;
-        let dir = match self.look() {
+        let least = u64::from(free_gib) << 30;
+        let dir = match self.look(least) {
             Found::Good { dir, .. } => dir,
-            Found::Full(free) => bail!(self.full(free)),
+            Found::Full(free) => bail!(Self::full(free, least)),
             Found::Unusable(why) => {
                 if !self.told.swap(true, Ordering::Relaxed) {
                     tracing::warn!("the scratch directory {why}: runs use the default");
