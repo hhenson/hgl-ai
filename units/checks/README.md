@@ -189,7 +189,14 @@ literal table, named wait, count and switch descriptors, and literal keys in
 entry points independently of the settings rows. Register indirect readers
 and ambiguous imports there or in the unit's own `service-readers.tsv`.
 Give the reader and its table prefix separated by a tab. Use `-` for the
-root and `module:@` for manual tables with constant keys or literal lookups.
+root. Repeat a registration for each prefix. `module:@` covers constant
+keys and `get` or `remove` on `table`. Name another variable explicitly,
+as in `roles/limits:@tree`. An unresolved record or module fails the gate.
+
+Append inline modules with `/` and function scopes with `#`. For example,
+`builder/waits#Live#reread:Table` names the local record in `Live::reread`.
+Adjacent tags include the content key in the path. Children inherit the
+variant suffix on the reader.
 
 Each use of a record contributes its full paths, including nested records
 in maps and lists. Resolution uses the local module, a module qualifier or

@@ -3,6 +3,7 @@ bridge/lib:Options	-
 bridge/load/store:Set	hub_store
 bridge/load/volumes:Table	load
 bridge/logins:Entry	login
+bridge/tuning:@	-
 builder/lane:Settings	-
 builder/waits:Waits	waits
 cap/settings:RawCapSettings	-
@@ -14,6 +15,8 @@ coordinator/dispatch:Settings	-
 coordinator/tier:LandingSettings	-
 coordinator/tuning:Tuning	tuning
 deploy/limits:Limits	limits
+deploy/local:Config	agent
+deploy/proto:HostKeys	keys
 deploy/service:Options	-
 deploy/windows:Settings	-
 forge/adaptor/decisions:Figures	decided
@@ -67,11 +70,13 @@ release/main:Copied	-
 release/main:Settings	-
 release/sync:Table	sync
 roles/limits:@	-
+roles/limits:@tree	tree
 rules/health:Settings	-
 scheduler/main:Settings	-
 seat-agy/agy/mod:Settings	-
 seat-claude/claude/mod:Settings	-
 seat-codex/codex/mod:Settings	-
+slack/settings:@	-
 slack/settings:Slack	-
 state/program:Settings	-
 tester/lane:Settings	-

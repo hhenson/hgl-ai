@@ -34,8 +34,10 @@ fn test_only(attrs: &[syn::Attribute]) -> bool {
 }
 
 fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Readers> {
-    let mut roots = BTreeSet::new();
-    let mut manual = BTreeSet::new();
+    let mut roots = Vec::new();
+    let mut manual = Readers::new();
+    let mut explicit = Vec::new();
+    let mut modules = BTreeSet::new();
     for path in paths.iter().filter(|p| sidecar(p, "service-readers.tsv")) {
         for (i, line) in head.read(path)?.unwrap_or_default().lines().enumerate() {
             if line.starts_with('#') || line.is_empty() {
@@ -48,18 +50,18 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
                         && !prefix.is_empty()
                         && !prefix.contains('\t') =>
                 {
-                    if let Some(m) = reader.strip_suffix(":@") {
-                        manual.insert(m.to_string());
+                    let prefix = if prefix == "-" {
+                        String::new()
                     } else {
-                        roots.insert((
-                            reader.to_string(),
-                            if prefix == "-" {
-                                String::new()
-                            } else {
-                                prefix.into()
-                            },
-                        ));
+                        prefix.to_string()
+                    };
+                    if reader.contains(":@") {
+                        manual
+                            .entry(reader.into())
+                            .or_default()
+                            .insert(prefix.clone());
                     }
+                    explicit.push((path, i + 1, reader.to_string(), prefix));
                 }
                 _ => {
                     out.push(Finding::new(RULE, path, "expected reader and table prefix").at(i + 1))
@@ -91,48 +93,69 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
         let Some(text) = head.read(path)? else {
             continue;
         };
-        let is_manual = manual.contains(&module);
-        if is_manual
-            || crate::rust_source::re!(
-                r"\b(Every|Count)\s*::\s*new|:\s*(Wait|Count|Switch)\s*=|\bload_from\b"
-            )
+        if !crate::rust_source::re!(r"\b(struct|enum|Every|Count|Switch|Wait|load_from)\b")
             .is_match(&text)
+            && !manual.keys().any(|r| r.starts_with(&format!("{module}:@")))
         {
-            let file = match syn::parse_file(&text) {
-                Ok(file) => file,
-                Err(error) => {
-                    out.push(Finding::new(
-                        RULE,
-                        path,
-                        format!("cannot read settings: {error}"),
-                    ));
-                    continue;
-                }
-            };
-            if test_only(&file.attrs) {
+            continue;
+        }
+        let file = match syn::parse_file(&text) {
+            Ok(file) => file,
+            Err(error) => {
+                out.push(Finding::new(
+                    RULE,
+                    path,
+                    format!("cannot read settings: {error}"),
+                ));
                 continue;
             }
-            Calls {
-                module: &module,
-                manual: is_manual,
-                actual: &mut actual,
-                roots: &mut roots,
+        };
+        if test_only(&file.attrs) {
+            continue;
+        }
+        modules.insert(module.clone());
+        let constants = file
+            .items
+            .iter()
+            .filter_map(|item| {
+                if let syn::Item::Const(c) = item
+                    && !test_only(&c.attrs)
+                {
+                    Some((c.ident.to_string(), literal(&c.expr)?))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        Calls {
+            module: &module,
+            scope: module.clone(),
+            manual: &manual,
+            constants,
+            records: &mut records,
+            actual: &mut actual,
+            roots: &mut roots,
+        }
+        .visit_file(&file);
+    }
+    let mut resolved = BTreeSet::new();
+    for (path, line, reader, prefix) in explicit {
+        if let Some((module, _)) = reader.split_once(":@") {
+            if modules.contains(module) {
+                continue;
             }
-            .visit_file(&file);
-            records.modules.insert(module.clone(), file.items);
+        } else if let Some(id) = records.registered(&reader) {
+            resolved.insert((id, prefix));
+            continue;
         }
-        for cap in crate::rust_source::re!(r"\b(?:struct|enum)\s+(\w+)").captures_iter(&text) {
-            records
-                .index
-                .entry((unit.into(), cap[1].into()))
-                .or_default()
-                .insert(module.clone());
-        }
-        if !records.modules.contains_key(&module) {
-            records.texts.insert(module, text);
+        out.push(Finding::new(RULE, path, format!("unresolved service reader {reader}")).at(line));
+    }
+    for (scope, ty, mut prefix) in roots {
+        if let Some(id) = records.resolve(&scope, &ty, &mut prefix) {
+            resolved.insert((id, prefix));
         }
     }
-    for (reader, prefix) in roots {
+    for (reader, prefix) in resolved {
         if let Err(e) = records.walk(&reader, &prefix, &mut actual) {
             out.push(Finding::new(
                 RULE,
@@ -249,11 +272,12 @@ mod tests {
     use crate::source::Mem;
 
     fn findings(source: &str, list: &str) -> Vec<Finding> {
+        registered("demo/main:Settings\t-", source, list)
+    }
+
+    fn registered(roots: &str, source: &str, list: &str) -> Vec<Finding> {
         let head = Mem::new([
-            (
-                "units/demo/service-readers.tsv",
-                "demo/main:Settings\t-\ndemo/main:Waits\twaits\ndemo/main:@\t-",
-            ),
+            ("units/demo/service-readers.tsv", roots),
             (LIST, list),
             ("units/demo/src/main.rs", source),
         ]);
@@ -316,7 +340,11 @@ mod tests {
         let row = ROW
             .replace("Settings", "Waits")
             .replace("poll_ms", "waits.poll_ms");
-        let result = findings("struct Waits { pub(crate) next: u32 }", &row);
+        let result = registered(
+            "demo/main:Waits\twaits",
+            "struct Waits { pub(crate) next: u32 }",
+            &row,
+        );
         assert_eq!(result.len(), 2);
         assert!(result[0].message.contains("next"));
         assert!(result[1].message.contains("poll_ms"));
@@ -394,7 +422,8 @@ mod tests {
             .replace("service", "repository")
             .replace("Settings", "Config");
         assert!(
-            findings(
+            registered(
+                "",
                 r#"
             #[derive(Deserialize)] struct Config { poll_ms: u64 }
             fn read() { let c: Config = repo::load_from(path, "demo")?; }
@@ -409,7 +438,8 @@ mod tests {
 
     #[test]
     fn manual_and_call_keys_need_no_previous_rows() {
-        let result = findings(
+        let result = registered(
+            "demo/main:@\t-",
             r#"
             const NEW: &str = "new_key";
             fn read() {
@@ -430,5 +460,173 @@ mod tests {
                     .any(|f| f.message.contains(&format!("field {name} ")))
             );
         }
+    }
+
+    #[test]
+    fn function_local_and_inline_types_follow_their_own_loads() {
+        let result = registered(
+            "demo/main#second:Table\textra\ndemo/main:Typo\t-",
+            r#"
+            fn first() {
+                struct Table { one: u32 }
+                settings::load_from::<Table>(file,"demo");
+            }
+            fn second() { struct Table { two: u32 } }
+            mod inner {
+                struct Table { three: bool }
+                fn read() { let cfg: Table = settings::load_from(file,"third")?; }
+            }
+            "#,
+            "",
+        );
+        assert_eq!(result.len(), 4);
+        for expected in [
+            "unresolved service reader demo/main:Typo",
+            "#first:Table field one ",
+            "#second:Table field extra.two ",
+            "/inner:Table field third.three ",
+        ] {
+            assert!(
+                result.iter().any(|f| f.message.contains(expected)),
+                "{expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_records_only_and_full_rust_module_paths() {
+        let head = Mem::new([
+            ("units/demo/service-readers.tsv", "demo/main:Root\t-"),
+            (
+                "units/demo/src/main.rs",
+                r#"
+                struct Root { worker: worker::Worker, #[serde(flatten)] remote: Remote }
+                mod inner { pub struct Settings { value: super::worker::Worker } }
+                fn read() { settings::load_from::<crate::inner::Settings>(file, "inner"); }
+                // struct Remote {}
+                const EXAMPLE: &str = "struct Remote {}";
+            "#,
+            ),
+            (
+                "units/demo/src/worker/mod.rs",
+                "pub struct Worker { binary: String }",
+            ),
+            (
+                "units/demo/src/other/worker.rs",
+                "pub struct Worker { unrelated: String }",
+            ),
+            (
+                "units/demo/src/other.rs",
+                "#[cfg(test)] struct Remote { ignored: bool }",
+            ),
+            (
+                "units/demo/src/model.rs",
+                "pub struct Remote { url: String }",
+            ),
+            (
+                "units/demo/settings.tsv",
+                "demo\tworker\tdefault\tservice\tno\trights: trusted worker\tdemo/main:Root",
+            ),
+        ]);
+        let mut report = Report::new("units");
+        check(&head, &head.paths().unwrap(), &mut report).unwrap();
+        let messages: Vec<_> = report
+            .findings()
+            .iter()
+            .map(|f| f.message.as_str())
+            .collect();
+        assert_eq!(messages.len(), 4, "{messages:?}");
+        for expected in [
+            "field url ",
+            "worker.binary",
+            "inner.value.binary",
+            "field inner.value ",
+        ] {
+            assert!(
+                messages.iter().any(|m| m.contains(expected)),
+                "{messages:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn manual_tables_keep_each_prefix_and_ignore_other_maps() {
+        let result = registered(
+            "demo/main:@\tprimary\ndemo/main:@\tbackup",
+            r#"
+            const NAME: &str = "name";
+            fn read(){
+                table.get("port");
+                table.remove("hub");
+                cache.get("other");
+                cache.remove("old");
+            }
+        "#,
+            "",
+        );
+        assert_eq!(result.len(), 6);
+        for prefix in ["primary", "backup"] {
+            for name in ["port", "hub", "name"] {
+                assert!(
+                    result
+                        .iter()
+                        .any(|f| f.message.contains(&format!("field {prefix}.{name} ")))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_impls_and_associated_items_do_not_register_keys() {
+        assert!(
+            registered(
+                "",
+                r#"
+            #[cfg(test)] impl Loader { fn read() { Every::new(file,"fake",1,5); } }
+            impl Input {
+                #[cfg(test)] fn test() { Count::new(file,"fake",1,5); }
+                #[cfg(test)] const KEY: Wait = Wait { name:"fake" };
+            }
+        "#,
+                ""
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn adjacent_content_and_children_are_specific_to_each_variant() {
+        let result = findings(
+            r#"
+            #[serde(tag="kind",content="params")]
+            enum Settings { Mail { server: Server }, Push { server: Server }, Off }
+            struct Server { url: String }
+        "#,
+            "demo\tparams.server.url\tnone\tservice\tno\trights: destination\tdemo/main:Server[kind=Mail]",
+        );
+        assert_eq!(result.len(), 6);
+        for expected in [
+            "field kind ",
+            "[kind=Mail] field params ",
+            "[kind=Push] field params ",
+            "Server[kind=Push] field params.server.url ",
+        ] {
+            assert!(
+                result.iter().any(|f| f.message.contains(expected)),
+                "{expected}"
+            );
+        }
+    }
+    #[test]
+    fn conversion_reads_input_fields_only() {
+        let result = findings(
+            r#"
+            #[serde(try_from="Input")] struct Settings { internal: bool }
+            struct Input { visible: String }
+        "#,
+            "",
+        );
+        assert_eq!(result.len(), 1);
+        assert!(result[0].message.contains("Input field visible"));
     }
 }

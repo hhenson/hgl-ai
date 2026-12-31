@@ -14,6 +14,8 @@ struct Serde {
     rename_all_fields: Option<String>,
     aliases: Vec<String>,
     tag: Option<String>,
+    content: Option<String>,
+    from: Option<Type>,
     skip: bool,
     flatten: bool,
 }
@@ -42,6 +44,8 @@ fn serde(attrs: &[Attribute]) -> syn::Result<Serde> {
                 Some("rename") => info.rename = Some(value),
                 Some("rename_all") => info.rename_all = Some(value),
                 Some("rename_all_fields") => info.rename_all_fields = Some(value),
+                Some("content") => info.content = Some(value),
+                Some("from" | "try_from") => info.from = Some(syn::parse_str(&value)?),
                 Some("tag") => info.tag = Some(value),
                 _ => {}
             }
@@ -92,7 +96,7 @@ fn spelling(id: &syn::Ident, rule: Option<&str>, variant: bool) -> String {
     }
 }
 
-fn join(prefix: &str, key: &str) -> String {
+pub(super) fn join(prefix: &str, key: &str) -> String {
     if prefix.is_empty() {
         key.into()
     } else {
@@ -102,15 +106,65 @@ fn join(prefix: &str, key: &str) -> String {
 
 #[derive(Default)]
 pub(super) struct Records {
-    pub(super) modules: BTreeMap<String, Vec<Item>>,
-    pub index: BTreeMap<(String, String), BTreeSet<String>>,
-    pub texts: BTreeMap<String, String>,
+    items: BTreeMap<String, Item>,
+    paths: BTreeMap<String, String>,
+    index: BTreeMap<(String, String), BTreeSet<String>>,
     stack: BTreeSet<String>,
     visited: BTreeSet<(String, String)>,
 }
 
+// Keep file spellings in the inventory, but look up Rust paths by module.
+fn logical(module: &str) -> String {
+    let mut parts = module.split('/');
+    let mut path = parts.next().unwrap().to_string();
+    for (i, part) in parts.enumerate() {
+        if part != "mod" && !(i == 0 && matches!(part, "lib" | "main")) {
+            path.push('/');
+            path.push_str(part);
+        }
+    }
+    path
+}
+
 impl Records {
-    fn resolve(&self, module: &str, ty: &Type, prefix: &mut String) -> Option<String> {
+    pub fn add(&mut self, module: &str, id: &syn::Ident, item: &Item) {
+        let reader = format!("{module}:{id}");
+        if !module.contains('#') {
+            let unit = module.split('/').next().unwrap();
+            self.index
+                .entry((unit.into(), id.to_string()))
+                .or_default()
+                .insert(reader.clone());
+            self.paths
+                .insert(format!("{}:{id}", logical(module)), reader.clone());
+        }
+        self.items.insert(reader, item.clone());
+    }
+
+    pub fn registered(&self, reader: &str) -> Option<String> {
+        if self.items.contains_key(reader) {
+            return Some(reader.to_string());
+        }
+        let (module, name) = reader.split_once(':')?;
+        let mut local = self.items.keys().filter(|key| {
+            key.starts_with(&format!("{module}#")) && key.ends_with(&format!(":{name}"))
+        });
+        let first = local.next()?;
+        local.next().is_none().then(|| first.clone())
+    }
+
+    fn local(&self, scope: &str, name: &str) -> Option<String> {
+        let mut current = scope;
+        loop {
+            let reader = format!("{current}:{name}");
+            if self.items.contains_key(&reader) {
+                return Some(reader);
+            }
+            current = current.rsplit_once('#')?.0;
+        }
+    }
+
+    pub fn resolve(&self, module: &str, ty: &Type, prefix: &mut String) -> Option<String> {
         let Type::Path(t) = ty else { return None };
         let last = t.path.segments.last()?;
         let name = last.ident.to_string();
@@ -125,19 +179,24 @@ impl Records {
             };
             return self.resolve(module, inner, prefix);
         }
-        let unit = module.split_once('/')?.0;
-        let targets = self.index.get(&(unit.to_string(), name.clone()))?;
-        let parent = t.path.segments.iter().rev().nth(1);
-        let mut candidates = targets.iter().filter(|m| match parent {
-            Some(p) => m.rsplit('/').next().is_some_and(|tail| p.ident == tail),
-            None => m.as_str() == module,
-        });
-        let found = match candidates.next() {
-            Some(m) if candidates.next().is_none() => m,
-            None if targets.len() == 1 && parent.is_none() => targets.first()?,
-            _ => return None,
-        };
-        Some(format!("{found}:{name}"))
+        let unit = module.split('/').next()?;
+        if t.path.segments.len() == 1 {
+            if let Some(reader) = self.local(module, &name) {
+                return Some(reader);
+            }
+            let targets = self.index.get(&(unit.into(), name))?;
+            return (targets.len() == 1).then(|| targets.first().unwrap().clone());
+        }
+        let mut base = logical(module.split('#').next()?);
+        for part in t.path.segments.iter().take(t.path.segments.len() - 1) {
+            match part.ident.to_string().as_str() {
+                "crate" => base = unit.to_string(),
+                "self" => (),
+                "super" => base = base.rsplit_once('/')?.0.into(),
+                other => base = format!("{base}/{other}"),
+            }
+        }
+        self.paths.get(&format!("{base}:{name}")).cloned()
     }
 
     fn fields(
@@ -171,7 +230,8 @@ impl Records {
             }
             for mut path in paths {
                 if let Some(child) = self.resolve(module, &field.ty, &mut path) {
-                    self.walk(&child, &path, actual)?;
+                    let suffix = reader.find('[').map_or("", |at| &reader[at..]);
+                    self.walk(&format!("{child}{suffix}"), &path, actual)?;
                 }
             }
         }
@@ -179,41 +239,31 @@ impl Records {
     }
 
     pub fn walk(&mut self, reader: &str, prefix: &str, actual: &mut Readers) -> syn::Result<()> {
-        let Some((module, name)) = reader.split_once(':') else {
-            return Ok(());
-        };
-        if self.stack.contains(reader) || !self.visited.insert((reader.into(), prefix.into())) {
+        let id = reader.split('[').next().unwrap();
+        if self.stack.contains(id) || !self.visited.insert((reader.into(), prefix.into())) {
             return Ok(());
         }
-        if let Some(text) = self.texts.remove(module) {
-            let file = syn::parse_file(&text)?;
-            if super::test_only(&file.attrs) {
-                return Ok(());
-            }
-            self.modules.insert(module.into(), file.items);
-        }
-        let Some(items) = self.modules.get(module) else {
-            return Ok(());
-        };
-        self.stack.insert(reader.into());
-        let record = items
-            .iter()
-            .find(|item| match item {
-                Item::Struct(s) => s.ident == name && !super::test_only(&s.attrs),
-                Item::Enum(e) => e.ident == name && !super::test_only(&e.attrs),
-                _ => false,
-            })
-            .cloned();
+        self.stack.insert(id.into());
+        let record = self.items.get(id).cloned();
         match record {
             Some(Item::Struct(s)) => {
                 let info = serde(&s.attrs)?;
-                self.fields(
-                    reader,
-                    prefix,
-                    &s.fields,
-                    info.rename_all.as_deref(),
-                    actual,
-                )?;
+                if let Some(ty) = info.from {
+                    // Serde reads the conversion input. The resulting members are internal.
+                    let mut path = prefix.to_string();
+                    if let Some(child) = self.resolve(id.split_once(':').unwrap().0, &ty, &mut path)
+                    {
+                        self.walk(&format!("{child}{}", &reader[id.len()..]), &path, actual)?;
+                    }
+                } else {
+                    self.fields(
+                        reader,
+                        prefix,
+                        &s.fields,
+                        info.rename_all.as_deref(),
+                        actual,
+                    )?;
+                }
             }
             Some(Item::Enum(e)) => {
                 let info = serde(&e.attrs)?;
@@ -235,9 +285,19 @@ impl Records {
                         Some(tag) => format!("{reader}[{tag}={kind}]"),
                         None => reader.into(),
                     };
+                    let mut path = prefix.to_string();
+                    if let Some(content) = &info.content
+                        && !matches!(v.fields, Fields::Unit)
+                    {
+                        path = join(prefix, content);
+                        actual
+                            .entry(branch.clone())
+                            .or_default()
+                            .insert(path.clone());
+                    }
                     self.fields(
                         &branch,
-                        prefix,
+                        &path,
                         &v.fields,
                         attr.rename_all
                             .as_deref()
@@ -248,7 +308,7 @@ impl Records {
             }
             _ => (),
         }
-        self.stack.remove(reader);
+        self.stack.remove(id);
         Ok(())
     }
 }

@@ -98,6 +98,7 @@ bridge	seat.*.then.*.effort	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#se
 bridge	seat.*.then.*.model	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#seat.*.then.*.model
 bridge	seat.*.tier	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#seat.*.tier
 bridge	seat.*.user	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#seat.*.user
+bridge	seat_alive_s	600	service	file	move: service policy #7613	bridge/lib:Options
 bridge	service.WHOLE_REQUEST	4 << 10	constant	no	move: operating limit #7613	bridge/service:WHOLE_REQUEST
 bridge	standing	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#standing
 bridge	standing.leave_pct	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#standing.leave_pct
@@ -107,10 +108,11 @@ bridge	tree.clone_url	required without roles.clone_url	service	file	rights: dest
 bridge	tree.work_root	none	service	file	rights: local filesystem access	bridge/load:Tree
 bridge	tuning	type default	service	file	move: service policy #7613	bridge/lib:Options
 bridge	tuning	type default	service	file	move: service policy #7613	bridge/tuning:Table
+bridge	tuning	type default	service	file	move: service policy #7613	bridge/tuning:remove
 bridge	tuning.BEAT_S	30	constant	no	move: heartbeat interval #7613	kit/tuning:BEAT_S
 bridge	tuning.close_again_s	30	service	file	move: service policy #7613	kit/tuning:Tuning
 bridge	tuning.debt_retry_s	3600	service	file	move: service policy #7613	kit/tuning:Tuning
-bridge	tuning.held_notes	ignored	service	file	retired: compatibility only	kit/tuning:Tuning
+bridge	tuning.held_notes	ignored	service	no	retired: compatibility only	kit/tuning:Tuning
 bridge	tuning.helper_report_s	3600	service	file	move: service policy #7613	kit/tuning:Tuning
 bridge	tuning.host_every_s	600	service	file	move: service policy #7613	kit/tuning:Tuning
 bridge	tuning.hub_retry_s	2	service	file	move: service policy #7613	kit/tuning:Tuning
@@ -150,8 +152,9 @@ builder	builder.gate_cpu_weight	400	rules	yes	rules: doc.rules.v2	doc.rules.v2#b
 builder	builder.gate_cpu_weight.*	400	rules	yes	rules: by host	doc.rules.v2#builder.gate_cpu_weight.*
 builder	builder.jobs_by_step	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.jobs_by_step
 builder	builder.jobs_by_step.*	empty	rules	yes	rules: by host	doc.rules.v2#builder.jobs_by_step.*
-builder	builder.jobs_by_step.*.*	step_jobs	rules	yes	rules: by host and step	doc.rules.v2#builder.jobs_by_step.*.*
-builder	builder.resource_store_mib	absent	rules	no	retired: schema only, no service reader	doc.rules.v2#builder.resource_store_mib
+builder	builder.jobs_by_step.*.*	recipe jobs, then min_jobs, then step_jobs (subject to CPU and memory limits)	rules	yes	rules: by host and step	doc.rules.v2#builder.jobs_by_step.*.*
+builder	builder.resource_store_mib	1024	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.resource_store_mib
+builder	builder.resource_store_mib.*	1024 (0 means unlimited)	rules	yes	rules: by host	doc.rules.v2#builder.resource_store_mib.*
 builder	builder.slots	max(1,concurrency)	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.slots
 builder	builder.slots.*	max(1,concurrency)	rules	yes	rules: by host	doc.rules.v2#builder.slots.*
 builder	builder.step_artifacts_mib	256	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_artifacts_mib
@@ -378,6 +381,7 @@ builder	resources.build_cpu_weight	100	service	no	rules: fallback for builder.bu
 builder	resources.concurrency	0	service	no	rules: fallback for builder.slots	builder/config:Builder
 builder	resources.gate_cpu_weight	400	service	no	rules: fallback for builder.gate_cpu_weight	builder/config:Builder
 builder	resources.jobs_by_step	empty	service	no	rules: fallback for builder.jobs_by_step	builder/config:Builder
+builder	resources.resource_store_mib	1024 (0 means unlimited)	service	no	rules: fallback for builder.resource_store_mib	builder/config:Builder
 builder	resources.slots	max(1,concurrency)	service	no	rules: fallback for builder.slots	builder/config:Builder
 builder	resources.step_artifacts_mib	256	service	no	rules: fallback for builder.step_artifacts_mib	builder/config:Builder
 builder	resources.step_backfill_seconds	120	service	no	rules: fallback for builder.step_backfill_seconds	builder/config:Builder
@@ -419,6 +423,7 @@ builder	summary.KEEP	200	constant	no	move: operating limit #7614	builder/summary
 builder	toolchain	required	service	no	rights: trusted code or destination	builder/lane:Settings
 builder	tree	required	service	no	rights: trusted code or destination	builder/lane:Settings
 builder	unit	required	service	no	rights: trusted code or destination	builder/windows/prepared/hub:Settings
+builder	waits	empty	service	file	move: service policy #7614	builder/waits#Live#reread:Table
 builder	waits.MOST_ALIVE_FOR	Duration::from_secs(3600)	constant	no	rights: input or resource ceiling	builder/waits:MOST_ALIVE_FOR
 builder	waits.absent_for	45 * 60s	service	file	move: service policy #7614	builder/waits:Waits
 builder	waits.alive_every	30s	service	file	move: service policy #7614	builder/waits:Waits
@@ -714,11 +719,11 @@ coordinator	github.gate.*.gpt_review_waiver	none	service	no	rights: reviewed lan
 coordinator	github.gate.*.hosted	none	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
 coordinator	github.gate.*.owner_bar	false	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
 coordinator	github.gate.*.read_paths	empty	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
-coordinator	github.gate.*.review_receipt	none	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
+coordinator	github.gate.*.review_receipt	true (always true for architect bar)	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
 coordinator	github.gate.*.signoff_paths	empty	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
 coordinator	github.gate.*.tier3_paths	none	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
 coordinator	github.gate.*.tiers	empty	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
-coordinator	github.gate.*.tiers.*.review_receipt	none	service	no	rights: reviewed landing requirements	coordinator/tier:Tier
+coordinator	github.gate.*.tiers.*.review_receipt	gate review_receipt, then true (always true for architect bar)	service	no	rights: reviewed landing requirements	coordinator/tier:Tier
 coordinator	github.gate.*.train_wait_minutes	none	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
 coordinator	github.gate.*.units	empty	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
 coordinator	github.gate.*.units.*.left_out	empty	service	no	rights: reviewed landing requirements	coordinator/tier:Unit
@@ -1020,7 +1025,7 @@ forge	github.gate.*.bar	none	service	file	receiver: independent push verificatio
 forge	github.gate.*.followed	false	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
 forge	github.gate.*.followed	false	service	file	rights: repositories served by the adaptor	forge/adaptor/followed:Gate
 forge	github.gate.*.owner_bar	false	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
-forge	github.gate.*.owner_question_labels	none	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
+forge	github.gate.*.owner_question_labels	[needs-owner] ([] disables label check)	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
 forge	github.gate.*.read_paths	empty	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
 forge	github.gate.*.signoff_paths	empty	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
 forge	github.gate.*.units	empty	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
@@ -1042,6 +1047,7 @@ forge	lib.MAX_LIST	64 << 20	constant	no	rights: input or resource ceiling	forge/
 forge	lib.PAGE_LIMIT	50	constant	no	move: operating limit #7619	forge/lib:PAGE_LIMIT
 forge	main_branch	required	service	no	rights: trusted code or destination	forge/adaptor:Settings
 forge	override	type default	service	file	move: service policy #7619	forge/adaptor:Settings
+forge	override	type default	service	file	move: service policy #7619	forge/way#Figures#for_command:Table
 forge	override.answer_wait_s	300	service	file	move: service policy #7619	forge/way:Figures
 forge	owner	required	service	no	rights: trusted code or destination	forge/adaptor:Settings
 forge	read	type default	service	file	move: service policy #7619	forge/adaptor:Settings
@@ -1106,7 +1112,7 @@ install	client.COMMAND_SECONDS_LEAST	10	constant	no	rights: input or resource ce
 install	client.build_home	type default	service	no	rights: administrator provisioning	install/client:Settings
 install	client.build_home.read_seconds	30	service	no	move: installation limits #7620	install/client/build_home:BuildHome
 install	client.build_home.repository	none	service	no	rights: administrator provisioning	install/client/build_home:BuildHome
-install	client.build_home.tools	none	service	no	rights: administrator provisioning	install/client/build_home:BuildHome
+install	client.build_home.tools	RUST plus OTHERS	service	no	rights: administrator provisioning	install/client/build_home:BuildHome
 install	client.contracts	empty	service	no	rights: administrator provisioning	install/client:Settings
 install	client.endpoint	required	service	no	rights: trusted code or destination	install/client:Settings
 install	client.files	required	service	no	rights: administrator provisioning	install/client:Settings
@@ -1267,10 +1273,10 @@ install	release.settings	type default	service	no	rights: administrator provision
 install	release.step_wait	10m	service	no	move: installation limits #7620	install/owner/release:Plan
 install	stage.bridge	none	service	no	rights: administrator provisioning	install/client:Stage
 install	stage.bridge.tuning	required	service	no	rights: administrator provisioning	install/client/tuning:Bridge
-install	stage.build_home	none	service	no	rights: administrator provisioning	install/client:Stage
-install	stage.build_home.read_seconds	30	service	no	move: installation limits #7620	install/client/build_home:BuildHome
-install	stage.build_home.repository	none	service	no	rights: administrator provisioning	install/client/build_home:BuildHome
-install	stage.build_home.tools	none	service	no	rights: administrator provisioning	install/client/build_home:BuildHome
+install	stage.build_home	retain saved settings, initially member defaults	service	no	rights: administrator provisioning	install/client:Stage
+install	stage.build_home.read_seconds	retain saved value, initially 30	service	no	move: installation limits #7620	install/client/build_home:BuildHome
+install	stage.build_home.repository	retain saved value, initially none	service	no	rights: administrator provisioning	install/client/build_home:BuildHome
+install	stage.build_home.tools	retain saved value, initially RUST plus OTHERS	service	no	rights: administrator provisioning	install/client/build_home:BuildHome
 install	stage.contracts	none	service	no	rights: administrator provisioning	install/client:Stage
 install	stage.contracts.path	required	service	no	rights: local account or filesystem access	install/client:Policy
 install	stage.contracts.sha256	required	service	no	rights: administrator provisioning	install/client:Policy
@@ -1439,13 +1445,13 @@ lander	git.SURE_BATCH	MOST_BATCH / MOST_BYTES as usize - 1	constant	no	rights: i
 lander	github.gate.*.bar	architect	service	file	rights: reviewed landing requirements	lander/tier:Gate
 lander	github.gate.*.global_paths	empty	service	file	rights: reviewed landing requirements	lander/tier:Gate
 lander	github.gate.*.owner_bar	false	service	file	rights: reviewed landing requirements	lander/tier:Gate
-lander	github.gate.*.owner_question_labels	none	service	file	rights: reviewed landing requirements	lander/tier:Gate
+lander	github.gate.*.owner_question_labels	[needs-owner] ([] disables label check)	service	file	rights: reviewed landing requirements	lander/tier:Gate
 lander	github.gate.*.read_paths	empty	service	file	rights: reviewed landing requirements	lander/tier:Gate
-lander	github.gate.*.review_receipt	none	service	file	rights: reviewed landing requirements	lander/tier:Gate
+lander	github.gate.*.review_receipt	true (always true for architect bar)	service	file	rights: reviewed landing requirements	lander/tier:Gate
 lander	github.gate.*.signoff_paths	empty	service	file	rights: reviewed landing requirements	lander/tier:Gate
 lander	github.gate.*.tier3_paths	none	service	file	rights: reviewed landing requirements	lander/tier:Gate
 lander	github.gate.*.tiers	empty	service	file	rights: reviewed landing requirements	lander/tier:Gate
-lander	github.gate.*.tiers.*.review_receipt	none	service	file	rights: reviewed landing requirements	lander/tier:Tier
+lander	github.gate.*.tiers.*.review_receipt	gate review_receipt, then true (always true for architect bar)	service	file	rights: reviewed landing requirements	lander/tier:Tier
 lander	history/mend.NAMED	4096	constant	no	move: operating limit #7621	lander/history/mend:NAMED
 lander	hold_labels	hold,freeze	service	file	move: service policy #7621	lander/settings:Settings
 lander	hub	required	service	no	hub: bootstrap address and credential	lander/main:Settings
@@ -1722,8 +1728,8 @@ release	release.name	none	repository	no	rights: reviewed release inputs	release/
 release	release.target	empty	repository	no	rights: reviewed release inputs	release/list:AdapterRelease
 release	release.target	empty	repository	no	rights: reviewed release inputs	release/list:Release
 release	release.target.*.*	adapter specific	repository	no	rights: reviewed release inputs	release/list:AdapterTarget
-release	release.target.*.assets	all release files	repository	no	rights: reviewed release inputs	release/list:AdapterTarget
 release	release.target.*.assets	required	repository	no	rights: reviewed release inputs	release/list:Target[kind=github-release]
+release	release.target.*.assets	required for publication (nonempty list of nonempty names without {target})	repository	no	rights: reviewed release inputs	release/list:AdapterTarget[kind=github-release]
 release	release.target.*.bottle	none	repository	no	rights: reviewed release inputs	release/list:Target[kind=homebrew-tap]
 release	release.target.*.bottle.anchor	required	repository	no	rights: reviewed release inputs	release/list:Bottle[kind=homebrew-tap]
 release	release.target.*.bottle.tag	required	repository	no	rights: reviewed release inputs	release/list:Bottle[kind=homebrew-tap]
@@ -1735,15 +1741,15 @@ release	release.target.*.checksums	required	repository	no	rights: reviewed relea
 release	release.target.*.companions	empty	repository	no	rights: reviewed release inputs	release/list:Target[kind=github-release]
 release	release.target.*.flow	required	repository	no	rights: reviewed release inputs	release/list:Target[kind=homebrew-tap]
 release	release.target.*.formula	required	repository	no	rights: reviewed release inputs	release/list:Target[kind=homebrew-tap]
-release	release.target.*.formula	target name	repository	no	rights: reviewed release inputs	release/list:AdapterTarget
+release	release.target.*.formula	target name	repository	no	rights: reviewed release inputs	release/list:AdapterTarget[kind=homebrew-tap]
 release	release.target.*.kind	required	repository	no	rights: reviewed release inputs	release/list:AdapterTarget
 release	release.target.*.kind	required	repository	no	rights: reviewed release inputs	release/list:Target
 release	release.target.*.merge	false	repository	no	rights: reviewed release inputs	release/list:Target[kind=homebrew-tap]
 release	release.target.*.name	required	repository	no	rights: reviewed release inputs	release/list:AdapterTarget
 release	release.target.*.name	required	repository	no	rights: reviewed release inputs	release/list:Target
 release	release.target.*.optional_bottles	empty	repository	no	rights: reviewed release inputs	release/list:Target[kind=homebrew-tap]
-release	release.target.*.plugin	adapter specific	repository	no	rights: reviewed release inputs	release/list:AdapterTarget
-release	release.target.*.repo	adapter specific	repository	no	rights: reviewed release inputs	release/list:AdapterTarget
+release	release.target.*.plugin	required for publication (positive integer)	repository	no	rights: reviewed release inputs	release/list:AdapterTarget[kind=jetbrains-marketplace]
+release	release.target.*.repo	adapter specific	repository	no	rights: reviewed release inputs	release/list:AdapterTarget[kind=homebrew-tap]
 release	release.target.*.repo	required	repository	no	rights: reviewed release inputs	release/list:Target[kind=homebrew-tap]
 release	release.target.*.targets	empty	repository	no	rights: reviewed release inputs	release/list:Target[kind=github-release]
 release	release.target.*.template	none	repository	no	rights: reviewed release inputs	release/list:Target[kind=homebrew-tap]
@@ -1856,7 +1862,7 @@ roles	relay_answer	75	service	file	move: service policy #7625	roles/limits:@RELA
 roles	roles	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles
 roles	roles.author_cargo	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles.author_cargo
 roles	roles.author_cargo.*	empty	rules	yes	rules: by host	doc.rules.v2#roles.author_cargo.*
-roles	roles.author_cargo.*.*	true	rules	yes	rules: by host and repository	doc.rules.v2#roles.author_cargo.*.*
+roles	roles.author_cargo.*.*	host file author_cargo for repository, then true	rules	yes	rules: by host and repository	doc.rules.v2#roles.author_cargo.*.*
 roles	roles.cargo_build_jobs	4	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles.cargo_build_jobs
 roles	roles.cargo_build_jobs.*	4	rules	yes	rules: by host	doc.rules.v2#roles.cargo_build_jobs.*
 roles	roles.rust_test_threads	4	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles.rust_test_threads
@@ -1871,6 +1877,7 @@ roles	soft_limit.HARD_SECS	7200	constant	no	move: operating limit #7625	roles/so
 roles	soft_limit.SOFT_MINS	90	constant	no	move: operating limit #7625	roles/soft_limit:SOFT_MINS
 roles	state_sweep	86400	service	file	move: interval between state sweeps #7625	roles/limits:@STATE_SWEEP
 roles	target.MAX	1 << 16	constant	no	move: operating limit #7625	roles/target:MAX
+roles	tree.clone_url	none	service	file	rights: fallback for authenticated Git destination	roles/limits:remove
 roles	turn_gib	16	service	file	move: service policy #7625	roles/limits:@TURN_GIB
 roles	way.MOST	512	constant	no	move: operating limit #7625	roles/way:MOST
 roles	way.WAY	MOST - 60	constant	no	move: operating limit #7625	roles/way:WAY
@@ -2143,6 +2150,7 @@ slack	digest.QUESTIONS	8	constant	no	move: operating limit #7627	slack/digest:QU
 slack	digest.REPORTS	6	constant	no	move: operating limit #7627	slack/digest:REPORTS
 slack	digest.SLACK_BLOCKS	50	constant	no	move: operating limit #7627	slack/digest:SLACK_BLOCKS
 slack	handle	required	service	no	rights: workspace identity and recipients	slack/settings:Slack
+slack	hub	required	service	no	hub: bootstrap address and credential	slack/settings:remove
 slack	interaction.MAX_OPTION_BUTTONS	100	constant	no	move: operating limit #7627	slack/interaction:MAX_OPTION_BUTTONS
 slack	lib.CLOCK_SKEW	5 * 60	constant	no	move: operating limit #7627	slack/lib:CLOCK_SKEW
 slack	lib.DELIVERY_TIMEOUT	Duration::from_secs(45)	constant	no	move: operating limit #7627	slack/lib:DELIVERY_TIMEOUT
@@ -2340,7 +2348,7 @@ tester	tester.after_failure_minutes	5	rules	yes	rules: doc.rules.v2	doc.rules.v2
 tester	tester.after_failure_minutes.*	5	rules	yes	rules: by host	doc.rules.v2#tester.after_failure_minutes.*
 tester	tester.jobs_by_step	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.jobs_by_step
 tester	tester.jobs_by_step.*	empty	rules	yes	rules: by host	doc.rules.v2#tester.jobs_by_step.*
-tester	tester.jobs_by_step.*.*	step_jobs	rules	yes	rules: by host and step	doc.rules.v2#tester.jobs_by_step.*.*
+tester	tester.jobs_by_step.*.*	recipe jobs, then min_jobs, then step_jobs (subject to CPU and memory limits)	rules	yes	rules: by host and step	doc.rules.v2#tester.jobs_by_step.*.*
 tester	tester.short_minutes	6	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.short_minutes
 tester	tester.short_minutes.*	6	rules	yes	rules: by host	doc.rules.v2#tester.short_minutes.*
 tester	tester.short_slots	1	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.short_slots
