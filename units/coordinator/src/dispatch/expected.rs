@@ -542,6 +542,9 @@ pub async fn watch(
     let mut failed = false;
     loop {
         tuning.refresh();
+        if let Some(landing) = tuning.landing() {
+            monitor.followed = landing.followed_repos();
+        }
         if changes.is_none() {
             changes = hub.doc_watch(RULES).await.ok();
         }
