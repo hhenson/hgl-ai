@@ -989,12 +989,12 @@ impl LinkedFixture {
     /// Run every command under this tree's cap from here on. The upstream is a
     /// directory, so a copy of it goes inside the fetch's one grant.
     #[cfg(target_os = "linux")]
-    fn use_real_cap(&self) {
+    fn use_real_cap(&self, cap: &str) {
         let (from, to) = (self.root.join("origin"), self.common.join("upstream"));
         let [from, to] = [&from, &to].map(|p| p.to_str().unwrap());
         git(&self.root, &["clone", "--quiet", "--bare", from, to]);
         git(&self.common, &["remote", "set-url", "origin", to]);
-        fs::write(self.common.join("real-cap"), real_cap()).unwrap();
+        fs::write(self.common.join("real-cap"), cap).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -1608,7 +1608,7 @@ denied 'cat "$common/../../../secret"'
     fs::write(root.join("secret"), "private").unwrap();
     let origin = root.join("origin");
     git(&origin, &["commit", "--allow-empty", "-m", "advance main"]);
-    fixture.use_real_cap();
+    fixture.use_real_cap(&real_cap());
     let task = fixture.linked("task", ".tasks/hgl-ai#12", head);
     fixture.play("make", "host-a=hgl-ai=12", &task);
     let record = json!({"id":"20261218-163500-4c2a40","repo":"hgl-ai","issue":12,"head":head,
@@ -1664,7 +1664,10 @@ fn resource_cap(test: &str) -> Option<String> {
         profile.detail.clone()
     } else {
         match UnixStream::pair() {
-            Ok(_) => return Some(cap),
+            Ok(_) => match probe_source_profile(&cap) {
+                Some(reason) => reason,
+                None => return Some(cap),
+            },
             Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
                 format!("the host refuses the source profile's Unix socketpair: {e}")
             }
@@ -1673,6 +1676,33 @@ fn resource_cap(test: &str) -> Option<String> {
     };
     writeln!(std::io::stderr(), "not run: {test}: {reason}").unwrap();
     None
+}
+
+/// Health can query Landlock even if the host denies applying a ruleset.
+#[cfg(target_os = "linux")]
+fn probe_source_profile(cap: &str) -> Option<String> {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path().canonicalize().unwrap();
+    let result = Command::new(cap)
+        .current_dir(&dir)
+        .env("HGL_AI_STEP_POOLED", "1")
+        .args(["cap", "1G", "--profile", "source", "--writable"])
+        .arg(&dir)
+        .args(["--", "/bin/true"])
+        .output()
+        .unwrap();
+    if result.status.success() {
+        return None;
+    }
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    for errno in [libc::EACCES, libc::EPERM] {
+        let error = std::io::Error::from_raw_os_error(errno);
+        let refusal = format!("hgl-ai cap: cannot apply the sandbox: {error}");
+        if result.status.code() == Some(1) && stderr.lines().any(|line| line == refusal) {
+            return Some(refusal);
+        }
+    }
+    panic!("source profile probe failed: {}", stderr.trim());
 }
 
 /// The producer sees only the selected source. A test may read the
@@ -1717,7 +1747,7 @@ cp unit.toml "$HGL_AI_BUILD_DIR/out/data"
         .into(),
     )
     .await;
-    fixture.use_real_cap();
+    fixture.use_real_cap(&cap);
     let lane = &fixture.lane;
     fs::copy(
         fixture.common.join("real-cap"),
@@ -1849,7 +1879,7 @@ if (echo no > "$(dirname "$HGL_AI_CHECKS")/new") 2>/dev/null; then exit 11; fi
     assert!(copied.unwrap().success());
     let row = json!({"repo":"hgl-ai","unit":"checks","version":version});
     let landed = [fixture.lane.landed_checks(&row, build).unwrap()];
-    fixture.use_real_cap();
+    fixture.use_real_cap(&real_cap());
     for (n, head, passes) in [(1, clean, true), (2, own, false)] {
         let task = fixture.linked(&format!("task-{n}"), &format!(".tasks/hgl-ai#1{n}"), &head);
         fixture.play("make", &format!("host-a=hgl-ai=1{n}"), &task);
@@ -2078,7 +2108,7 @@ async fn real_cap_gives_a_step_no_compiler_wrapper() {
     let recipe = "repo='hgl-ai'\nunit='demo'\n[[step]]\nname='seen'\n\
                   run='env > \"$HGL_AI_BUILD_DIR/env\"'\n";
     let mut fixture = LinkedFixture::with_recipe(recipe).await;
-    fixture.use_real_cap();
+    fixture.use_real_cap(&real_cap());
     let service = fixture.root.join("service");
     let cfg = serde_json::from_value(json!({"host":"host-a","root":service,"tree":fixture.root.join("tree"),"checks":fixture.lane.cfg.checks,"toolchain":"fixture",
         "sccache":"/usr/bin/true"}))
@@ -2151,7 +2181,7 @@ parser='cargo'
     let merged = git(&origin, &["rev-parse", "HEAD"]);
     git(&fixture.common, &["fetch", "--quiet", "origin"]);
     git(&origin, &["reset", "--quiet", "--hard", base]);
-    fixture.use_real_cap();
+    fixture.use_real_cap(&real_cap());
     // As the service does before its first job: a lane can have a rustup home of its own.
     fixture.lane.exec.take_over(&Default::default()).unwrap();
 

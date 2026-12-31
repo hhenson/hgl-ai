@@ -244,10 +244,15 @@ fn permitted() -> io::Result<bool> {
 pub(super) fn require_private_mounts(test: &str) -> bool {
     let reason = if unsafe { libc::geteuid() } == 0 {
         "private job mounts require a non-root builder"
-    } else if !permitted().expect("probe private job mounts") {
-        "the host refuses private job mounts"
     } else {
-        return true;
+        match permitted() {
+            Ok(true) => return true,
+            Ok(false) => "the host refuses private job mounts",
+            Err(error) if error.raw_os_error() == Some(libc::EROFS) => {
+                "the host's read-only filesystem prevents private job mounts"
+            }
+            Err(error) => panic!("cannot probe private job mounts: {error}"),
+        }
     };
     writeln!(io::stderr(), "not run: {test}: {reason}").unwrap();
     false

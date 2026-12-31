@@ -20,7 +20,7 @@ resource_root=
 case "$PWD" in
   */service/artifacts/*/src/units/demo|*/service/artifacts/*/fetch|*/service/artifacts/*/locate-project)
     # There can be a packing stage between artifacts/ and this workspace.
-    resource_root=${PWD%%/artifacts/*}
+    resource_root=${PWD%%/service/artifacts/*}/service
     # Seed the offline cache. Cargo must still unpack the locked crate.
     if [ "${PWD##*/}" = fetch ] && [ -d "$resource_root/registry-seed" ]; then
       cp -R "$resource_root/registry-seed/." ../cargo/ || exit 1
