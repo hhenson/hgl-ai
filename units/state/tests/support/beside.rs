@@ -522,6 +522,7 @@ async fn deliver(bus: &MemoryHub, c: &Ctx, n: u64) -> u64 {
 }
 
 struct Pair {
+    faults: Arc<rejection::RejectOnce>,
     bus: MemoryHub,
     clock: ScriptedClock,
     c: Ctx,
@@ -539,12 +540,14 @@ async fn serving(limit: Duration, number: u64) -> Pair {
         hub: Arc::new(bus.connect("state")),
     };
     let (first, stop) = mpsc::unbounded();
-    let old = tokio::spawn(serve(c.hub.clone(), of("old"), limit, stop));
+    let faults = rejection::RejectOnce::new(c.hub.clone());
+    let old = tokio::spawn(serve(faults.clone(), of("old"), limit, stop));
     let seq = deliver(&bus, &c, number).await;
     let original = writer(&c).await;
     assert_eq!(saved::health(&bus.connect("operator")).await["level"], "ok");
     let reading = bus.gate(&format!("get:doc.state.event.{seq:020}"));
     Pair {
+        faults,
         bus,
         clock,
         c,
@@ -566,6 +569,7 @@ async fn a_stop_waits_for_the_reader_and_only_the_successor_takes_the_tail() {
         old,
         original,
         reading,
+        ..
     } = serving(limit, 101).await;
     let operator = bus.connect("operator");
     let (second, stop) = mpsc::unbounded();
@@ -651,6 +655,91 @@ async fn a_stop_waits_for_the_reader_and_only_the_successor_takes_the_tail() {
 }
 
 #[tokio::test]
+async fn a_failed_listener_withdraws_before_the_writer_can_accept() {
+    let limit = Duration::minutes(1);
+    let Pair {
+        bus,
+        c,
+        first,
+        old,
+        reading,
+        original,
+        ..
+    } = serving(limit, 110).await;
+    let client = rejection::RejectOnce::new(Arc::new(bus.connect("state")));
+    let fail = client.fail_requests();
+    let standby = tokio::spawn(serve(client, of("new"), limit, futures::stream::pending()));
+    reading.reached().await;
+    let mut tickets = c.hub.doc_watch("doc.state.handoff").await.unwrap();
+    let _registered = tickets.try_next().await.unwrap().unwrap();
+    first.unbounded_send(()).unwrap();
+    let _asked = tickets.try_next().await.unwrap().unwrap();
+    let ready = bus.gate("put:doc.state.handoff");
+    reading.open();
+    ready.reached().await;
+    let accept = bus.gate("put:doc.state.handoff");
+    ready.open();
+    accept.reached().await;
+    fail.send(()).unwrap();
+    assert!(standby.await.unwrap().is_err());
+    let ticket = get(&c, "handoff").await;
+    assert_eq!(ticket["ready"], ticket["request"]);
+    assert_eq!(ticket["withdrawn"], true);
+    accept.open();
+    deliver(&bus, &c, 111).await;
+    assert_eq!(writer(&c).await, original);
+    drop(first);
+    old.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_lost_acceptance_reply_and_a_failed_listener_do_not_break_transfer() {
+    let limit = Duration::minutes(1);
+    let Pair {
+        bus,
+        c,
+        first,
+        old,
+        reading,
+        faults,
+        ..
+    } = serving(limit, 120).await;
+    let client = rejection::RejectOnce::new(Arc::new(bus.connect("state")));
+    let fail = client.fail_requests();
+    let (stop, stops) = mpsc::unbounded();
+    let standby = tokio::spawn(serve(client, of("new"), limit, stops));
+    reading.reached().await;
+    let release = bus.gate("put:doc.state.service");
+    faults.arm("accepted");
+    first.unbounded_send(()).unwrap();
+    reading.open();
+    release.reached().await;
+    assert!(faults.fired());
+    let accepted = get(&c, "handoff").await;
+    assert_eq!(accepted["accepted"], true);
+    fail.send(()).unwrap();
+    bus.until(|hub| {
+        hub.stored()
+            .iter()
+            .filter(|s| s.subject == "evt.state.up")
+            .count()
+            == 3
+    })
+    .await;
+    assert_eq!(
+        saved::health(&bus.connect("operator")).await["detail"],
+        "standby: reading"
+    );
+    assert_eq!(get(&c, "handoff").await, accepted);
+    release.open();
+    old.await.unwrap().unwrap();
+    deliver(&bus, &c, 121).await;
+    assert_eq!(get(&c, "event.writer").await["fold"], "new");
+    stop.unbounded_send(()).unwrap();
+    standby.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn a_dead_standby_cannot_retire_the_writer_even_after_the_limit() {
     let limit = Duration::seconds(10);
     let Pair {
@@ -661,6 +750,7 @@ async fn a_dead_standby_cannot_retire_the_writer_even_after_the_limit() {
         old,
         original,
         reading,
+        ..
     } = serving(limit, 201).await;
     let (second, stop) = mpsc::unbounded();
     let new = tokio::spawn(serve(

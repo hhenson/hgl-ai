@@ -23,24 +23,14 @@ pub async fn serve(
         Ok(lease) => (lease, None),
         Err(LeaseError::Held { .. }) => {
             register(hub.as_ref(), &id).await?;
-            let (mut running, gate) = listen(hub.clone(), &projector, true).await?;
-            let turn = tokio::select! {
-                biased;
-                _ = running.wait(|_| false) => return Ok(running.join().await?),
-                r = wait_turn(hub.as_ref(), &id, &projector, &mut stops) => r,
+            let Some((running, gate)) = wait_turn(&hub, &id, &projector, &mut stops).await? else {
+                return Ok(());
             };
-            let acquired = match turn {
-                Ok(true) => lock_acquire(hub.clone(), OWNER, &id, TTL)
-                    .await
-                    .map_err(anyhow::Error::from),
-                Ok(false) => return Ok(running.stop_in_time().await?),
-                Err(e) => Err(e),
-            };
-            match acquired {
+            match lock_acquire(hub.clone(), OWNER, &id, TTL).await {
                 Ok(lease) => (lease, Some((running, gate))),
                 Err(e) => {
                     let _ = running.stop_in_time().await;
-                    return Err(e);
+                    return Err(e.into());
                 }
             }
         }
@@ -172,8 +162,21 @@ async fn handoff(hub: &dyn Hub, token: &str, limit: Duration) -> Result<()> {
     // The deadline bounds the wait, never cancels a commit in flight.
     if let Some(mut ticket) = reply {
         ticket.value["accepted"] = json!(true);
-        hub.doc_update(HANDOFF, ticket.value, ticket.revision)
-            .await?;
+        if let Err(error) = hub
+            .doc_update(HANDOFF, ticket.value.clone(), ticket.revision)
+            .await
+        {
+            // The acknowledgement can be lost after the CAS. Only this exact
+            // offer and acceptance authorize release. Keep serving meanwhile.
+            loop {
+                match hub.doc_get(HANDOFF).await {
+                    Ok(Some(current)) if current.value == ticket.value => break,
+                    Ok(_) => return Err(error.into()),
+                    Err(e) => tracing::warn!(%e, "cannot confirm handoff acceptance"),
+                }
+                clock.until(clock.now() + Duration::seconds(1)).await;
+            }
+        }
     }
     Ok(())
 }
@@ -182,7 +185,8 @@ async fn ask(hub: &dyn Hub, token: &str) -> Result<Option<Doc>> {
     let Some(mut ticket) = hub.doc_get(HANDOFF).await? else {
         return Ok(None);
     };
-    if ticket.value["owner"] != token {
+    // Never replace a request that this owner already accepted.
+    if ticket.value["owner"] != token || ticket.value["accepted"] == true {
         return Ok(None);
     }
     let request = new_id();
@@ -222,36 +226,52 @@ async fn withdraw(hub: &dyn Hub, id: &str) -> Result<bool> {
 }
 
 async fn wait_turn(
-    hub: &dyn Hub,
+    hub: &Arc<dyn Hub>,
     id: &str,
     projector: &Projector,
     stops: &mut (impl Stream<Item = ()> + Unpin),
-) -> Result<bool> {
-    let released = released(hub);
+) -> Result<Option<(Running, reading::Gate)>> {
+    let (mut running, mut gate) = listen(hub.clone(), projector, true).await?;
+    let released = released(hub.as_ref());
     tokio::pin!(released);
-    let reason = tokio::select! {
-        biased;
-        _ = stops.next() => Ok(()),
-        () = &mut released => return Ok(true),
-        r = answer(hub,id,projector) => r,
-    };
     let clock = hub.clock();
+    let mut committed = false;
     loop {
-        match withdraw(hub, id).await {
-            Ok(true) => return reason.map(|_| false),
-            Ok(false) => break,
-            Err(e) => {
-                tracing::warn!(%e,"cannot confirm withdrawal");
-                tokio::select! {
-                    () = &mut released => return Ok(true),
-                    () = clock.until(clock.now()+Duration::seconds(1)) => {}
+        // A failed runner must withdraw just as a deliberate stop would.
+        // After acceptance only the listener can be replaced, not the standby.
+        let reason = tokio::select! {
+            biased;
+            _ = running.wait(|_| false) => None,
+            _ = stops.next(), if !committed => Some(Ok(())),
+            () = &mut released => return Ok(Some((running,gate))),
+            r = answer(hub.as_ref(),id,projector), if !committed => Some(r),
+        };
+        while !committed {
+            match withdraw(hub.as_ref(), id).await {
+                Ok(true) => {
+                    running.stop_in_time().await?;
+                    return reason.unwrap_or(Ok(())).map(|_| None);
+                }
+                Ok(false) => committed = true,
+                Err(e) => {
+                    tracing::warn!(%e, "cannot confirm withdrawal");
+                    clock.until(clock.now() + Duration::seconds(1)).await;
                 }
             }
         }
+        if reason.is_none() {
+            if let Err(e) = running.join().await {
+                tracing::warn!(%e,"committed standby lost its listener");
+            }
+            (running, gate) = loop {
+                match listen(hub.clone(), projector, true).await {
+                    Ok(pair) => break pair,
+                    Err(e) => tracing::warn!(%e,"cannot restore standby listener"),
+                }
+                clock.until(clock.now() + Duration::seconds(1)).await;
+            };
+        }
     }
-    // The writer accepted. Keep answering even on stop or watch failure.
-    released.await;
-    Ok(true)
 }
 
 async fn released(hub: &dyn Hub) {

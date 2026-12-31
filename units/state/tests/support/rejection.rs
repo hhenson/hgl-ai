@@ -14,6 +14,7 @@ pub struct RejectOnce {
     reads: Arc<Mutex<Vec<String>>>,
     removal: Mutex<Option<(String, Arc<Removal>)>>,
     consumer: Mutex<Option<Arc<Removal>>>,
+    requests: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     always: Mutex<Option<String>>,
 }
 
@@ -32,8 +33,16 @@ impl RejectOnce {
             reads: Arc::default(),
             removal: Mutex::default(),
             consumer: Mutex::default(),
+            requests: Mutex::default(),
             always: Mutex::default(),
         })
+    }
+
+    /// Inject an error into the next request stream on signal.
+    pub fn fail_requests(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        *self.requests.lock().unwrap() = Some(receive);
+        send
     }
 
     pub fn hold_consumer(&self) -> Arc<Removal> {
@@ -108,7 +117,15 @@ impl Hub for RejectOnce {
         self.hub.request(request, until).await
     }
     async fn requests(&self, unit: &str) -> Result<Deliveries> {
-        self.hub.requests(unit).await
+        let requests = self.hub.requests(unit).await?;
+        let Some(signal) = self.requests.lock().unwrap().take() else {
+            return Ok(requests);
+        };
+        let failure = futures::stream::once(async move {
+            signal.await.unwrap();
+            Err(HubError::Invalid("lost request stream".into()))
+        });
+        Ok(futures::stream::select(requests, failure).boxed())
     }
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
         self.hub.pass(request, host).await
@@ -148,7 +165,15 @@ impl Hub for RejectOnce {
     }
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
         self.check(name)?;
-        self.hub.doc_update(name, value, revision).await
+        let accepting = name == "doc.state.handoff" && value["accepted"] == true;
+        let written = self.hub.doc_update(name, value, revision).await?;
+        if accepting && self.check("accepted").is_err() {
+            return Err(HubError::Unreachable {
+                url: "memory".into(),
+                reason: "lost acceptance reply".into(),
+            });
+        }
+        Ok(written)
     }
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
         let held = {
