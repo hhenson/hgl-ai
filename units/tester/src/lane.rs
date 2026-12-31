@@ -1291,7 +1291,7 @@ impl Lane {
         if let Ok(Some(dir)) = self.attempt_dir(r)
             && let Ok(id) = field(r, "id")
         {
-            crate::log::attach_failure_logs(&dir, id, &self.cfg.host, body);
+            crate::log::attach_failure_logs(&dir, id, &self.cfg.host, &self.figures().failed, body);
         }
     }
     pub fn remove(&self, t: &Value, ids: &[String]) -> Result<()> {
@@ -1578,6 +1578,7 @@ impl Lane {
             time_scope: driver::times::scope(r),
             env,
             artifact_limit: figures.step_artifacts(),
+            run: field(r, "id")?.to_owned(),
             failed: figures.failed,
             log_dir: dir,
             ..Default::default()

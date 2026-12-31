@@ -37,17 +37,22 @@ fn rest_but(change: impl Fn(&mut Seen)) -> Seen {
     seen
 }
 
-/// A host. The releases in `bad` never get healthy.
+/// A host. The releases in `bad` never get healthy, and nothing does in the slot `broken`.
 #[derive(Clone)]
 struct World {
     seen: Seen,
     bad: Vec<&'static str>,
+    broken: Option<Slot>,
 }
 
 impl World {
     fn new(seen: Seen, bad: &[&'static str]) -> Self {
         let bad = bad.to_vec();
-        Self { seen, bad }
+        Self {
+            seen,
+            bad,
+            broken: None,
+        }
     }
 
     fn slot(&mut self, slot: Slot) -> &mut Found {
@@ -95,7 +100,7 @@ impl World {
             }
             Healthy(at) => {
                 let release = self.that(*at, Runs, step).release.clone().unwrap();
-                let good = !self.bad.contains(&release.as_str());
+                let good = !self.bad.contains(&release.as_str()) && self.broken != Some(*at);
                 self.slot(*at).health = if good { Good } else { Bad };
                 return good;
             }
@@ -109,6 +114,8 @@ impl World {
             Stop(at) => self.that(*at, Runs, step).service = Stopping,
             Ended(at) | End(at) => {
                 let found = self.slot(*at);
+                // Windows would start it again after a kill.
+                assert!(*step == Ended(*at) || !found.boots, "{step:?}");
                 (found.service, found.health) = (Stopped, Unknown);
             }
         }
@@ -119,27 +126,25 @@ impl World {
         steps.iter().all(|step| self.step(step))
     }
 
-    /// Windows starts what boots, and a slot that the journal retired ends by itself.
+    /// Windows starts what boots, and a slot that the journal retired ends by itself. But one
+    /// that did not fail serves where the slot in charge does not start.
     fn reboot(&mut self) {
-        let text = match self.seen.journal.unwrap() {
-            Selection::Legacy => unreachable!(),
-            Active(slot) => slot.letter().to_owned(),
-            Starting(slot) => format!("start {}", slot.letter()),
-            Switching(slot) => format!("switch {}", slot.letter()),
-            Failed(slot) => format!("fail {}", slot.letter()),
-        };
+        let journal = self.seen.journal.unwrap();
+        let text = journal.text().unwrap();
+        let starts = |found: &Found| found.boots && found.release.is_some();
+        let alone = matches!(journal, Active(slot) if !starts(self.seen.at(slot)));
         for at in [A, B] {
             let found = self.slot(at);
-            let runs = found.boots && found.release.is_some() && !retired(at, Some(&text));
+            let runs = starts(found) && (alone || !retired(at, Some(&text)));
             found.service = if runs { Runs } else { Stopped };
             found.health = Unknown;
         }
     }
 
-    /// Mend until nothing is left to mend. A start that fails takes another round. With no
-    /// program at all only a roll helps.
+    /// Mend until nothing is left to mend. A start that fails takes another round, and it can
+    /// fail in each of the slots. With no program at all only a roll helps.
     fn mended(mut self) -> Seen {
-        for _ in 0..4 {
+        for _ in 0..6 {
             let steps = mend(&self.seen).unwrap_or_else(|why| {
                 assert!(matches!(why, Refused::NoProgram(_)), "{why}");
                 vec![]
@@ -231,10 +236,14 @@ fn back_leaves_an_old_process_that_still_works_alone() {
     let steps = back(&ending()).unwrap();
     let want = [
         Mark(A, Rejected),
+        Boots(B, true),
+        Boots(A, false),
         End(A),
         Copy(A),
         Start(A),
-        Healthy(A),
+        Confirm(A),
+        Boots(A, true),
+        Boots(B, false),
         Mark(A, Proved),
     ];
     assert_eq!(steps, want);
@@ -256,15 +265,58 @@ fn each_cut_of_a_back_beside_an_old_process_leads_to_mend_which_ends_it() {
                 assert_eq!(back(&found.seen), Err(Refused::Mend), "{cut}");
             }
             let mut after = found.mended();
-            assert_eq!(after.journal, Some(Active(A)), "{cut}");
-            assert_eq!(after.a.release.as_deref(), Some("v1"), "{cut}");
+            // One that fails gives way to the other slot, which has the same version.
             let good = bad.is_empty();
-            assert_eq!(after.a.mark == Proved, good, "{cut}");
-            let needs = if good { Needs::Nothing } else { Needs::Roll };
+            let slot = if good { A } else { B };
+            assert_eq!(after.journal, Some(Active(slot)), "{cut}");
+            assert_eq!(after.at(slot).release.as_deref(), Some("v1"), "{cut}");
+            assert_eq!(after.at(slot).mark, Proved, "{cut}");
+            // One that still ran is not asked before the next look.
+            let needs = match after.at(slot).health {
+                Good => Needs::Nothing,
+                Bad => Needs::Roll,
+                Unknown => Needs::Time,
+            };
             assert_eq!(look(&after).needs, needs, "{cut}");
+            assert!(!good || needs == Needs::Nothing, "{cut}");
             // Once the old process has ended, a roll is possible in any case.
-            after.b.service = Stopped;
+            if good {
+                after.b.service = Stopped;
+            }
             assert!(roll(&after, "v3").is_ok(), "{cut}");
+        }
+    }
+}
+
+/// The version before is good, and does not get up in the slot that `back` gives it to.
+#[test]
+fn a_replacement_that_fails_never_takes_the_working_slot_with_it() {
+    let check = |case: &str, before: Service, found: &World| {
+        let b = &found.seen.b;
+        assert!(before != Runs || b.service == Runs, "{case}");
+        assert!(b.boots || found.seen.a.mark == Rejected, "{case}");
+        let (mut booted, after) = (found.clone(), found.clone().mended());
+        booted.reboot();
+        assert!(
+            [&booted.seen.a, &booted.seen.b]
+                .iter()
+                .any(|s| s.service == Runs)
+        );
+        assert_eq!(after.journal, Some(Active(B)), "{case}");
+        assert_eq!(after.b, slot("v1", Runs, true, after.b.health), "{case}");
+        assert!(after.a.service == Stopped && !after.a.boots, "{case}");
+        assert!(roll(&after, "v3").is_ok(), "{case}");
+    };
+    let mut world = World::new(ending(), &[]);
+    world.broken = Some(A);
+    let steps = back(&ending()).unwrap();
+    // Before it is proved, so on both sides of `Copy`.
+    let proof = steps.iter().position(|s| *s == Confirm(A)).unwrap();
+    for (cut, found) in states(&world, &steps[..=proof]) {
+        let steps = mend(&found.seen).unwrap();
+        for (again, next) in states(&found, &steps) {
+            let before = found.seen.b.service;
+            check(&format!("{cut}, {again}"), before, &next);
         }
     }
 }

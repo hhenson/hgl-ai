@@ -53,8 +53,9 @@ fn fit_rows(run: &mut Value) -> Result<bool> {
     Ok(false)
 }
 
-/// Halve what the failed tests show of their output, but for the first line of each. False
-/// if there is no more to give. Then only the first tests stay.
+/// Halve what the failed tests show of their output, but for the first line of each and the
+/// one that names the log. Then those lines go, and then all but the first tests. False if
+/// there is no more to give.
 fn shorten_failures(run: &mut Value) -> bool {
     let Some(rows) = run
         .get_mut("tests")
@@ -63,26 +64,23 @@ fn shorten_failures(run: &mut Value) -> bool {
     else {
         return false;
     };
-    let mut shorter = false;
-    for row in rows.iter_mut() {
-        let lines: Vec<_> = row["message"]
-            .as_str()
-            .unwrap_or_default()
-            .split('\n')
-            .collect();
-        if let [first, rest @ ..] = &lines[..]
-            && !rest.is_empty()
-        {
-            let kept = &rest[rest.len().div_ceil(2)..];
-            row["message"] = [&[*first], kept].concat().join("\n").into();
-            shorter = true;
+    let mut give = |less: fn(&str) -> Option<String>| {
+        let mut shorter = false;
+        for row in rows.iter_mut() {
+            if let Some(message) = row["message"].as_str().and_then(less) {
+                row["message"] = message.into();
+                shorter = true;
+            }
         }
+        shorter
+    };
+    if give(crate::reason::shorten) || give(crate::reason::first_line) {
+        return true;
     }
-    if !shorter && rows.len() > crate::render::SHOWN {
-        rows.truncate(crate::render::SHOWN);
-        shorter = true;
-    }
-    shorter
+    let most = crate::render::SHOWN;
+    let more = rows.len() > most;
+    rows.truncate(most);
+    more
 }
 
 fn fit_result(run: &mut Value) -> Result<()> {
@@ -2857,6 +2855,29 @@ mod tests {
         assert_eq!(run["tests"]["failures"].as_array().unwrap().len(), 200);
         let message = run["tests"]["failures"][199]["message"].as_str().unwrap();
         assert!(message.starts_with("why\nx\n") && message.ends_with("\nlast"));
+
+        // Where the reasons come first, they stay, with a count of those that do.
+        let mut fitted = |count: usize, message: &str| {
+            let row = json!({"step":"unit","name":"t","message":message});
+            run["tests"]["failures"] = json!(vec![row; count]);
+            fit_result(&mut run).unwrap();
+            let rows = run["tests"]["failures"].as_array().unwrap();
+            (rows.len(), rows[0]["message"].as_str().unwrap().to_owned())
+        };
+        let blocks: String = (0..5000).map(|n| format!("error: e{n}\n")).collect();
+        let closing = "[reasons 5001, shown 5000; output: LOG]";
+        let (rows, message) = fitted(200, &format!("why\n{blocks}{closing}"));
+        let left = message.matches("error: ").count();
+        assert!(rows == 200 && message.starts_with("why\nerror: e0\n"));
+        assert!(message.ends_with(&format!(
+            "\n[reasons 5001, shown at most {}; output: LOG]",
+            left + 1
+        )));
+        // The line that names the log goes after all other output, and before a test does.
+        let bare = format!("why\nerror: {}\n{closing}", "e".repeat(60));
+        let closed = "why\n[reasons 5001, shown at most 1; output: LOG]";
+        assert_eq!(fitted(10_300, &bare), (10_300, closed.to_owned()));
+        assert_eq!(fitted(18_000, &bare), (18_000, "why".to_owned()));
 
         // Without more output to lose, the first tests stay.
         let failures = vec![json!({"step":"unit","name":"n".repeat(300)}); 4000];

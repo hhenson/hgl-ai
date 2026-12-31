@@ -653,6 +653,7 @@ mod tests {
                 formatted: None,
                 format_errors: None,
                 passed: None,
+                elsewhere: &Default::default(),
                 build: kept.as_ref(),
                 merge: None,
                 ready: &crate::target::Ask::Plain,

@@ -1,0 +1,35 @@
+{
+  "seat": {
+    "kind": "worker",
+    "role": "impl",
+    "repo": "demo",
+    "issue": 7
+  },
+  "repo": "demo",
+  "issue": 7,
+  "bindings": [
+    {
+      "number": 1,
+      "host": "host-a",
+      "account": "worker-a",
+      "model": "vendor/model-1",
+      "session": "vendor/model-1-[impl-demo#7]"
+    }
+  ],
+  "asks": [
+    {
+      "id": "ask-iterate-no-tester",
+      "kind": "build",
+      "ref": "20261221-090900-ab7305",
+      "turn": "20261221T085500Z-host-a-impl-demo-7-1-21",
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "purpose": "iterate",
+      "platform": "linux",
+      "arch": "x86_64"
+    }
+  ],
+  "handoff": {
+    "revision": 6,
+    "turn": "20261221T085500Z-host-a-impl-demo-7-1-21"
+  }
+}

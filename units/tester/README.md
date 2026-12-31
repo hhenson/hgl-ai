@@ -94,7 +94,10 @@ sends `note.test` once, as `test-RUN` with the original ask in
 Failed test notes carry redacted excerpts from available failed step logs.
 Set `HGL_AI_FAILURE_LOG_BYTES` in the tester service environment to change
 the total excerpt budget. The default is 24 KiB, and 0 omits excerpts. The
-message size limit can reduce the available budget.
+message size limit can reduce the available budget. An excerpt starts with
+the reasons of the step's failed tests, in at most the lines that one test
+has for them, and ends with the end of its log. A test of an XML report has
+its reasons from there, as text without the tags. If the reports give none, the step's log is searched.
 
 On a coordinator retry of a partly completed run, the tester saves the
 remaining names in `retry_steps` when it binds `req.tester.again`. The
@@ -345,13 +348,26 @@ stopped it, and as `stopped` if the whole run was stopped (hgl-ai#3856).
 
 The result of a failed step names its failed tests in `tests.failures`, also where the
 recipe names no `parser` or the wrong one: the log is then read as `cargo test`, `ctest`,
-`pytest` and `hgl test` output (hgl-ai#4205). A `message` is the reason, and below it the
-last lines of what the test printed, masked as a log reply is. If no failed test can be
-read, the step itself is the one failure, under its own name and with its own last lines.
+`pytest` and `hgl test` output (hgl-ai#4205). A `message` is the reason, and below it what
+the test printed that says why, masked as a log reply is (hgl-ai#7234, `src/reason.rs`):
+- first the blocks that begin with a panic, a `FAILED` case, an error of a compiler or a
+  build tool, a failed check or a Python error, in the order of the log. Each has at most 8
+  lines, and gives 2 before any gives more;
+- then `[the last lines]`, without blank lines, passed cases, warnings and progress;
+- then one line with the number of blocks, what was left out, and the command that shows
+  this test's own output, with its byte range. One reply has at most 64 KiB, so for a
+  longer output the line names the range that is left.
+
+A `left:` and `right:` that are too long show the part around their first difference. Where
+no block is found, the last lines are shown without warnings, and the closing line says so.
+If no failed test can be read, the step itself is the one failure, under its own name and
+with its own output.
 So `tests.failed` is never 0 in a run that failed by a step; for such a step it is the
 least that failed. A result names up to 20 tests of each step. `start` and `end` say where
 the whole output is, for `hgl-ai test log`. A result too large for a hub message gives up
-these lines first.
+these lines first: the reasons after the others, then the closing line, and the names last.
+The closing line then says `shown at most`, as it is known how many lines are left and not
+which of them begin a block.
 
 The first permit starts cap. Its inner launcher reports readiness and
 waits for a second permit before starting a test. Cancellation before
@@ -961,8 +977,8 @@ files that one test step leaves may take together. `build_artifacts_gib` (1 to
 1024, default 16) is what a run takes of one build. `standby_return_seconds` (1
 to 300, default 2) is after how long a request that a standby gave back is given
 again. `rules_retry_seconds` (1 to 3600, default 30) is how long before the rules document
-is watched again after its watch ended. `failed_tests` (1 to 20, default 10) is how many failed tests of a step show the
-end of their output, `failed_lines` (1 to 1000, default 40) how many lines each, and
+is watched again after its watch ended. `failed_tests` (1 to 20, default 10) is how many failed tests of a step show
+their output, `failed_lines` (1 to 1000, default 40) how many lines each, a quarter of them the last ones, and
 `failed_line_bytes` (40 to 4096, default 300) how much of a line. One test shows at most
 64 KiB. The builder has its own
 `step_artifacts_mib` for what a build step leaves, so a build can be larger
