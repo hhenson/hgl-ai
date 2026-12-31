@@ -26,8 +26,8 @@ A task ends once, by the first of these:
   any, closed without a merge and is not open again. While one is open or
   merged the task waits, and its `park` decision says for what. Only the
   lander's record ends the task of a merged PR, or the operator's step
-  `closed` where that record never comes (see "End a task whose merge has no
-  record").
+  `closed` where that record never comes (see ["End a task whose merge has no
+  record"](operator.md#end-a-task-whose-merge-has-no-record)).
 
 The later EVT place says whether the issue, or a PR, is open or closed,
 whatever comes first.

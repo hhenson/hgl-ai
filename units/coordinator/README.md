@@ -8,7 +8,7 @@ from v2 at `9176d7662c1a0b140d9fd489eb2748e4d367b543`. Sources are
 
 The kit runs the service. The host file supplies `[coordinator.hub]`,
 `coordinator.bind_seconds` and `coordinator.landing` (the shared landing TOML).
-`[coordinator.tuning]` holds figures that change live (see below).
+`[coordinator.tuning]` holds figures that change live (see [Live figures](docs/accounts.md#live-figures)).
 The rules supply the mix, model families and limits. Offers are ordered. Within one offer,
 accounts compete by remaining allowance, task and worker history, host load,
 host name and login. Each review row for the class requires a distinct
@@ -82,7 +82,7 @@ A task that waits for the owner's answer gives up its place until a turn takes
 the answer (the owner, 2026-12-24, hgl-ai#4401). For this case that replaces the
 rule of 2026-12-19 (hgl-ai#2452), by which a started task holds its place until
 it ends. It waits if the seat document of one of its workers has an open
-`question`, or if a question of any seat holds it (next section, hgl-ai#4570),
+`question`, or if a question of any seat holds it (see [A question to the owner](docs/owner-questions.md), hgl-ai#4570),
 while no worker of the task runs a turn, waits for a build, a test run or a
 helper, or is about to be bound. The end of the turn that leaves it so offers the
 room to the tasks that wait. So does a question that comes while the task is

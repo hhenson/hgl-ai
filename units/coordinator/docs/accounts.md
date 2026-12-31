@@ -126,15 +126,15 @@ answer is kept in `doc.coordinator.move.<id>`, so the same request moves the rol
 | `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request |
 | `land_valid_seconds` | 1209600 | 86401 to 31536000 | Seconds for which the lander can take one land request, from each time it is sent. Longer than the day for which the hub takes a repeat for sent already, so that a later try is a new message |
 | `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
-| `not_run_tries` | 3 | 0 to 20 | How often work that was not run is asked for again before the controller is told, where the rules have no `stall_limits.not_run_tries`. The wait is the rules' or `not_run_wait_seconds` (see "Work that was not run") |
-| `failed_turn_tries` | 3 | 0 to 20 | How often in a row a worker's failed turn is run again before the controller is told (see "A turn that failed") |
+| `not_run_tries` | 3 | 0 to 20 | How often work that was not run is asked for again before the controller is told, where the rules have no `stall_limits.not_run_tries`. The wait is the rules' or `not_run_wait_seconds` (see ["Work that was not run"](not-run.md#work-that-was-not-run)) |
+| `failed_turn_tries` | 3 | 0 to 20 | How often in a row a worker's failed turn is run again before the controller is told (see ["A turn that failed"](not-run.md#a-turn-that-failed)) |
 | `accounts_look_seconds` | 5 | 1 to 3600 | Seconds from one look at the accounts' state to the next, at least (see "The state of each account"), and the same for the free places and the places of the standing roles |
 | `account_wait_seconds` | 1800 | 60 to 604800 | Seconds that an implementor's note may still wait for its spent account. Where the stated end is further off, the worker goes to an account with room |
-| `refill_files` | 200 | 0 to 10000 | Paths of one task in hand that a request for more work names, at most (see "Asking triage for more work") |
-| `forge_conflicts` | 0 | 0 to 1 | 1: the forge's word that a head does not merge sends it back by itself. Only with an adaptor that says so after the forge's check alone (see "Send-backs") |
-| `seat_repeat_s` | 300 | 0 to 86400 | Seconds for which a reviewer's stated state stands for each repeat of it, by the events' own times. The next repeat routes the task again; 0 lets each one (see "A seat's state that comes again") |
+| `refill_files` | 200 | 0 to 10000 | Paths of one task in hand that a request for more work names, at most (see ["Asking triage for more work"](expected.md#asking-triage-for-more-work)) |
+| `forge_conflicts` | 0 | 0 to 1 | 1: the forge's word that a head does not merge sends it back by itself. Only with an adaptor that says so after the forge's check alone (see ["Send-backs"](sendbacks.md#send-backs)) |
+| `seat_repeat_s` | 300 | 0 to 86400 | Seconds for which a reviewer's stated state stands for each repeat of it, by the events' own times. The next repeat routes the task again; 0 lets each one (see ["A seat's state that comes again"](contract-read.md#a-seats-state-that-comes-again)) |
 | `document_reads` | 64 | 1 to 1024 | Documents asked for at once |
-| `not_run_wait_seconds` | 60 | 1 to 86400 | Seconds before work that was not run is first asked for again, where the rules have no `stall_limits.not_run_wait` (see "Work that was not run") |
+| `not_run_wait_seconds` | 60 | 1 to 86400 | Seconds before work that was not run is first asked for again, where the rules have no `stall_limits.not_run_wait` (see ["Work that was not run"](not-run.md#work-that-was-not-run)) |
 | `worker_stop_reminder_seconds` | 86400 | 1 to 86400 | Seconds before the one reminder for an unanswered worker stop |
 | `override_request_seconds` | 300 | 1 to 86400 | Seconds that `hgl-ai coordinator override` waits for the answer, without `--wait` |
 | `again_request_seconds` | 70 | 1 to 3600 | Seconds that `hgl-ai coordinator again` waits for the answer. In a turn the bridge's deadline counts as well (see below) |

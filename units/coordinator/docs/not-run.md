@@ -98,7 +98,7 @@ The worker keeps its binding, session and branch. An implementor gets a
 with the same stamp. The text has the controller's reason. The decision has the
 rule `asked`, names the request, the seat, the worker and the note, and
 supersedes the escalation. IDs come from the request, so the same one twice is
-one note. A cut one is finished as an operator's step is (see below).
+one note. A cut one is finished as an [operator's step](operator.md#an-operators-step) is.
 
 It is refused, with the reason, if
 
@@ -226,8 +226,8 @@ one that a bind displaced is (#4254). It is told at once and not run again.
 
 - an implementor's task waits for an assign or a note, unless its Ready is in
   hand: that goes on;
-- a review that is still owed waits for the step `review` (see "Ask a reviewer
-  again"). An `assign` goes to the implementor and does not restart it.
+- a review that is still owed waits for the step `review` (see ["Ask a reviewer
+  again"](operator.md#ask-a-reviewer-again)). An `assign` goes to the implementor and does not restart it.
 
 ### A commit that was refused
 

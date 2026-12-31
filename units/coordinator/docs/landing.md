@@ -174,7 +174,7 @@ neither mends it.
 | --- | --- |
 | status, or a refusal with `retry` | hold: the lander keeps the ask |
 | `review` refused | a new step on newer evidence or when join stops requiring review |
-| `build_not_run` | a new step when its wait is over, or at once on a newer Ready of this head, a moved `main` or the operator's word. After the last try one `escalate` (see "Work that was not run") |
+| `build_not_run` | a new step when its wait is over, or at once on a newer Ready of this head, a moved `main` or the operator's word. After the last try one `escalate` (see ["Work that was not run"](not-run.md#work-that-was-not-run)) |
 | failed gate, also of a red shared train | slice 4 sends it back; a new head asks again. So does one more Ready of this head after the refusal: its fault was elsewhere (#6624). That is one new step. If `main` moved first, nothing goes back and a new step gets a fresh gate |
 | conflict | a new head, a moved main or removal of the merge requirement allows a fresh ask |
 | `stacked`, `WAIT`, `BEHIND` | a new step when `main` moves, and on nothing else; if it names no `main`, one `escalate` |

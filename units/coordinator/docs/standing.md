@@ -4,7 +4,7 @@
 
 `hgl-ai coordinator why REPO#N [--json]` shows a task's decisions as they were
 published (`cmd.coordinator.why.v1`): trigger, rule, reason and candidates.
-For a standing role it is `why --seat SEAT` (see "Where each standing role serves").
+For a standing role it is `why --seat SEAT` (see ["Where each standing role serves"](accounts.md#where-each-standing-role-serves)).
 The command reads no rules and no task row, so nothing is decided again, and
 it writes nothing. A task is its issue: the PR is shown apart from it.
 

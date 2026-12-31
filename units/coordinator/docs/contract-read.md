@@ -6,7 +6,7 @@ A bridge states what each seat does now (`idle`, `busy`, `held`, `limited` and s
 on) over and over (#4679). Of a seat that is no reviewer such an `evt.bridge.seat`
 is done at once, with one read, by which the task's row comes to know of each EVT
 that it had an event in. Only `limited` of an implementor looks for another account
-each time (see the accounts above). For a reviewer it routes the task when it says something new: a
+each time (see [the accounts](room.md#room)). For a reviewer it routes the task when it says something new: a
 state, a hold, a binding number, a host, an account or a model. The times of its
 turns are nothing new. A repeat can find that what stood in the way of a review or
 of a closing note is gone, though no event says so. So it routes too, but only
@@ -65,7 +65,7 @@ due. The request asks the designer to begin with `could not read` (or `cannot
 read`) where that is so. The names of the runtime and the role can stand before it.
 Any other `blocked` asks for edits.
 
-The edits go to the author as findings do (#6151, "Send-backs" below), with the rule
+The edits go to the author as findings do (#6151, ["Send-backs"](sendbacks.md#send-backs)), with the rule
 `contract-read`, or `receipt-findings` where review findings or an architect's
 objection go with them. If a send-back for this head was out before the designer's
 turn was over, one more takes its place, with the edits and what else still stands.

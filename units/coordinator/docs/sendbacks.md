@@ -10,7 +10,7 @@ slice 1. Bridge writers and lander events replace forge reads and comments.
 
 Work goes back for findings in a receipt that answers a request of the
 current visit, for an architect's objection at the current head (below), for the
-edits of the designer's read (above), for a `BLOCKED` with failure `checks_failed` or
+edits of [the designer's read](contract-read.md#the-designers-read-of-a-contract), for a `BLOCKED` with failure `checks_failed` or
 `build_failed`, and for a `CONFLICT` with failure `blocked`. A `CONFLICT`
 with any other failure is refused as contradictory. It can also go
 back where the forge itself says that the head does not merge (below). Only the
@@ -54,7 +54,7 @@ no turn runs, one `escalate` says so, and the same pick is not asked for
 again under the same rules. An author that cannot be named goes to the controller.
 
 A send-back is made once for each visit, but for a newer `main` (below), for
-edits of the designer that came after it (above), and for what is found once a failed
+edits of [the designer](contract-read.md#the-designers-read-of-a-contract) that came after it, and for what is found once a failed
 gate was asked for again (above). It stays as decided once its note,
 decision or bind is out, and until then it is decided again from what is known.
 While it stands, no review goes out for that head. Each Ready that arrives there

@@ -129,7 +129,7 @@ precedes the note. Replay checks both IDs.
 
 A missing route records one `escalate` decision for the controller with
 the rule, stage and constraint, unless a place or an allowance is all that is
-short (see `for` above). Changes to the explanation keep the same
+short (see [`for`](room.md#room)). Changes to the explanation keep the same
 step under that head and policy. Where the rules name one controller seat, the
 live service sends one `note.escalate.v1` under the decision's ID; otherwise it
 stays a decision only. Pending orders from before #3677 send their note once at

@@ -178,7 +178,7 @@ task of its queue. A task that is held takes no place and has no decision. It
 is offered again when its labels change, and with the waiting tasks when the
 rules do. A task in hand keeps its worker, and a pin update whose failure
 starts an implementor is in hand already. The health check `start-labels` shows
-the lists in force. An operator's step is not held to them (see below).
+the lists in force. An [operator's step](operator.md#an-operators-step) is not held to them.
 
 A repository whose row in the landing settings says `followed = true` is not
 served (#3110): another lander lands there. Its events are folded, and a landing
@@ -187,7 +187,7 @@ no review input is published, and an operator's step but `closed` and the contro
 more turn are refused. Without the line
 it is served. The health check `followed` names each repository of the settings
 as `followed` or `served`, so a mistyped line shows as `served`. The settings are
-read again for each message (see "Review inputs").
+read again for each message (see ["Review inputs"](review.md#review-inputs)).
 
 If they stop serving a repository, a bind, a note or an operator's step that is
 already under way is still finished, and a worker in hand keeps its binding until

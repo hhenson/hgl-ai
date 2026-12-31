@@ -16,7 +16,7 @@ step is taken. `--id` names the request: the same one twice is one step.
 `unblock`, and an `assign` with `to`, `carried` or `wrote` are refused as not
 served yet. Nothing writes the state that `unblock` clears.
 So `unit.toml` does not list the contract in `provides`. Of v3 the ways of v2 are taken as
-they were, and those of a standing role (see "Where each standing role serves").
+they were, and those of a standing role (see ["Where each standing role serves"](accounts.md#where-each-standing-role-serves)).
 
 | The task | The step |
 | --- | --- |
