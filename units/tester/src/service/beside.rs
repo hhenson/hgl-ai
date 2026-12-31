@@ -154,7 +154,7 @@ impl Worker {
                 biased;
                 () = &mut stopped => return,
                 free = released(clock.as_ref(), &path) => free,
-                () = worker.free_place(&h, &id) => unreachable!(),
+                () = worker.free_place(clock.as_ref(), &id) => unreachable!(),
             };
             let cleared = loop {
                 let next = clock.now() + chrono::Duration::seconds(1);
@@ -183,23 +183,12 @@ impl Worker {
         self.retries.lock().unwrap().spawn(work);
     }
 
-    /// A run that has its result keeps no place while that is still to be sent. Its record
-    /// alone proves nothing: another host can have taken the run over and ended it while the
-    /// steps go on here. So each change of the record is only a reason to read the file.
-    pub(super) async fn free_place(&self, h: &Bus, id: &str) {
-        let ended = async || -> Result<()> {
-            let mut rows = h.doc_watch(&key(id)).await?;
-            while let Some(row) = rows.next().await {
-                row?;
-                if self.lane.live.has_ended(id) {
-                    return Ok(());
-                }
-            }
-            bail!("the watch ended")
-        };
-        while let Err(e) = ended().await {
-            tracing::warn!(%id, %e, "cannot see whether a former run has its result");
-            pause(h.clock().as_ref()).await;
+    /// A run that has its result keeps no place while that is still to be sent. Its file is
+    /// read each second. Its record proves nothing: it says nothing while the hub is away,
+    /// and another host can have ended the run while the steps go on here.
+    pub(super) async fn free_place(&self, clock: &dyn hgl_ai_kit::Clock, id: &str) {
+        while !self.lane.live.has_ended(id) {
+            pause(clock).await;
         }
         self.line.send_modify(|line| line.leave(id));
         std::future::pending().await
@@ -256,8 +245,8 @@ impl Worker {
             #[cfg(unix)]
             {
                 let survey = lane.launcher.take_over_beside();
-                let unseen = survey.is_err();
-                line.send_if_modified(|line| std::mem::replace(&mut line.unseen, unseen) != unseen);
+                let fenced = lane.launcher.fenced();
+                line.send_if_modified(|line| std::mem::replace(&mut line.fenced, fenced) != fenced);
                 if !survey?.unproven.is_empty() {
                     return Ok(false);
                 }

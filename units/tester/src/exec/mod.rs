@@ -21,6 +21,7 @@ pub mod own {
 pub mod record;
 #[cfg(unix)]
 pub mod share;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -214,23 +215,51 @@ struct Up {
     unseen: bool,
 }
 
+/// The reason that counts where there are two: the one that a next look cannot lift.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Why {
+    Unproven,
+    Unseen,
+}
+
+impl Why {
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Self::Unproven => launch::RECOVERY,
+            Self::Unseen => {
+                "the launch records of an earlier tester cannot be read: no test starts until they can"
+            }
+        }
+    }
+}
+
+impl Up {
+    fn why(self) -> Option<Why> {
+        match self {
+            Up { unproven: true, .. } => Some(Why::Unproven),
+            Up { unseen: true, .. } => Some(Why::Unseen),
+            _ => None,
+        }
+    }
+}
+
 impl Fence {
     fn change(&self, change: impl FnOnce(&mut Up)) {
         change(&mut self.0.lock().unwrap());
     }
-    fn state(&self) -> Up {
-        *self.0.lock().unwrap()
+    pub fn why(&self) -> Option<Why> {
+        self.0.lock().unwrap().why()
     }
     pub fn is_up(&self) -> bool {
-        self.state() != Up::default()
+        self.why().is_some()
     }
-    pub fn is_unproven(&self) -> bool {
-        self.state().unproven
-    }
-    /// Up for lack of a look alone.
-    pub fn is_unseen(&self) -> bool {
-        let up = self.state();
-        up.unseen && !up.unproven
+    /// Do `start` unless a command may not start. The fence cannot go up before it is done.
+    pub fn permit<T>(&self, start: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let up = self.0.lock().unwrap();
+        match up.why() {
+            Some(why) => Err(io::Error::other(why.text())),
+            None => start(),
+        }
     }
     pub fn raise(&self) {
         self.change(|up| up.unproven = true);
@@ -258,17 +287,27 @@ impl Fence {
 fn a_fence_goes_from_unseen_to_unproven_in_one_step_and_stays() {
     let fence = Fence::default();
     fence.look(None);
-    assert!(fence.is_unseen());
+    assert_eq!(fence.why(), Some(Why::Unseen));
     fence.look(Some(false));
     assert!(!fence.is_up());
     fence.look(None);
     fence.look(Some(true));
-    assert!(fence.is_unproven() && !fence.is_unseen());
+    assert_eq!(fence.why(), Some(Why::Unproven));
     fence.look(None);
     fence.look(Some(false));
-    assert!(fence.is_unproven());
+    assert_eq!(fence.why(), Some(Why::Unproven));
     fence.reset(false);
     assert!(!fence.is_up());
+}
+
+#[test]
+fn a_fence_cannot_go_up_between_its_check_and_the_permit() {
+    let fence = Fence::default();
+    let held = || Ok(fence.0.try_lock().is_err());
+    assert!(fence.permit(held).unwrap());
+    fence.look(None);
+    let refused = fence.permit(|| -> io::Result<()> { panic!("a permit") });
+    assert_eq!(refused.unwrap_err().to_string(), Why::Unseen.text());
 }
 
 /// If supervision is lost, cleanup waits for takeover to prove the cap ended.

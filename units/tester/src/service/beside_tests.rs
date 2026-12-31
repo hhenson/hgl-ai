@@ -413,6 +413,8 @@ async fn a_command_that_may_still_run_keeps_the_place_and_the_claim() {
     drop((command, held));
     join_retries(&w.retries).await;
     assert!(w.lane.launcher.fenced());
+    // The place that is free takes no run either: it stays queued.
+    assert!(w.line.borrow().fenced);
     assert_eq!(w.line.borrow().running(), [RUN]);
     let run = get(site.h.as_ref(), RUN).await.unwrap().value;
     assert_eq!(run["status"], "running");
@@ -457,10 +459,10 @@ async fn a_closed_task_keeps_the_output_of_a_run_that_an_earlier_tester_has() {
     w.shutdown().await;
 }
 
-/// A run whose tester has its result, which the hub does not take yet.
-async fn unsent(site: &Site, earlier: &Worker, held: live::Run) {
+/// A run whose tester has its result. The hub takes no write of `name` for it yet.
+async fn unsent(site: &Site, earlier: &Worker, held: live::Run, name: &str) {
     for _ in 0..2 {
-        site.p.hub.cut("evt.tester.verdict", 0);
+        site.p.hub.cut(name, 0);
     }
     let summary = example(&site.p, "doc.tester.run.v2", "ready-worker.json");
     let summary = serde_json::from_value(summary).unwrap();
@@ -475,7 +477,7 @@ async fn the_file_of_a_run_is_held_until_its_result_is_sent() {
     let site = Site::new(json!({}));
     let earlier = Worker::new(site.lane());
     let held = site.former(&earlier.lane).await;
-    unsent(&site, &earlier, held).await;
+    unsent(&site, &earlier, held, "evt.tester.verdict").await;
     earlier.quiesce();
     earlier.hand_over().await;
     let next = site.lane().live;
@@ -496,42 +498,82 @@ async fn a_run_with_its_result_keeps_no_place_while_that_is_still_to_be_sent() {
     let w = Worker::new(site.lane());
     w.start(site.h.clone()).await.unwrap();
     assert_eq!(w.line.borrow().running(), [RUN]);
-    unsent(&site, &earlier, held).await;
+    let name = "evt.tester.verdict";
+    unsent(&site, &earlier, held, name).await;
+    refuse_again(&site, name);
     let mut line = w.line.subscribe();
+    site.p.clock.advance(chrono::Duration::seconds(1));
     line.wait_for(|l| l.running().is_empty()).await.unwrap();
     assert!(w.is_beside(RUN));
+    assert_eq!(site.sent(name), 0);
     earlier.shutdown().await;
     w.shutdown().await;
+}
+
+/// The next try of the earlier tester, in the same second as the look, fails too.
+fn refuse_again(site: &Site, name: &str) {
+    for _ in 0..2 {
+        site.p.hub.cut(name, 0);
+    }
+}
+
+/// A tester that has counted the held run and looks at nothing by itself.
+async fn counting(site: &Site) -> Worker {
+    let row = get(site.h.as_ref(), RUN).await.unwrap().value;
+    let w = Worker::new(site.lane());
+    w.beside.lock().unwrap().insert(RUN.into());
+    w.count_beside(&[row]);
+    assert_eq!(w.line.borrow().running(), [RUN]);
+    w
+}
+
+/// The next look, a second after the last one, frees the place.
+async fn frees(site: &Site, w: &Worker, free: impl Future<Output = ()>) {
+    assert_eq!(w.line.borrow().running(), [RUN]);
+    let mut line = w.line.subscribe();
+    site.p.clock.advance(chrono::Duration::seconds(1));
+    tokio::select! {
+        () = free => {}
+        freed = line.wait_for(|l| l.running().is_empty()) => drop(freed.unwrap()),
+    }
+}
+
+/// The hub can also be away before the record has the result: then nothing on it changes.
+#[tokio::test(start_paused = true)]
+async fn steps_that_end_after_a_look_free_the_place_without_the_hub() {
+    for name in ["evt.tester.verdict", &key(RUN)] {
+        let site = Site::new(json!({}));
+        let earlier = Worker::new(site.lane());
+        let held = site.former(&earlier.lane).await;
+        let w = counting(&site).await;
+        let clock = site.h.clock();
+        let mut free = std::pin::pin!(w.free_place(clock.as_ref(), RUN));
+        assert!(futures::poll!(&mut free).is_pending());
+        unsent(&site, &earlier, held, name).await;
+        refuse_again(&site, name);
+        frees(&site, &w, free).await;
+        assert_eq!(site.sent("evt.tester.verdict"), 0);
+        earlier.shutdown().await;
+    }
 }
 
 /// While the hub was away another host took the run over and ended it. Its steps go on here.
 #[tokio::test(start_paused = true)]
 async fn a_result_from_elsewhere_does_not_free_the_place_of_a_held_run() {
     let site = Site::new(json!({}));
-    let h = site.h.as_ref();
     let held = site.former(&site.lane()).await;
     let ended = |r: &mut Value| {
         r["status"] = "pass".into();
         r["published"] = true.into();
         Ok(true)
     };
-    let row = amend(h, RUN, ended).await.unwrap().value;
-    let w = Worker::new(site.lane());
-    w.beside.lock().unwrap().insert(RUN.into());
-    w.count_beside(&[row]);
-    assert_eq!(w.line.borrow().running(), [RUN]);
-    let free = w.free_place(&site.h, RUN);
-    tokio::pin!(free);
+    amend(site.h.as_ref(), RUN, ended).await.unwrap();
+    let w = counting(&site).await;
+    let clock = site.h.clock();
+    let mut free = std::pin::pin!(w.free_place(clock.as_ref(), RUN));
     assert!(futures::poll!(&mut free).is_pending());
-    assert_eq!(w.line.borrow().running(), [RUN]);
-
     held.note_ended().unwrap();
-    publish::mark(h, RUN, "freed").await.unwrap();
-    let mut line = w.line.subscribe();
-    tokio::select! {
-        () = &mut free => {}
-        freed = line.wait_for(|l| l.running().is_empty()) => drop(freed.unwrap()),
-    }
+    frees(&site, &w, free).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -551,7 +593,7 @@ async fn no_run_starts_until_the_records_of_a_dead_tester_can_be_read() {
     std::fs::write(&records, b"").unwrap();
     let mut line = w.line.subscribe();
     drop(held);
-    line.wait_for(|l| l.unseen).await.unwrap();
+    line.wait_for(|l| l.fenced).await.unwrap();
     assert!(w.lane.launcher.fenced());
     assert_eq!(w.line.borrow().running(), [RUN]);
     // The tester looks again by itself: nobody has to restart the host.
@@ -566,7 +608,7 @@ async fn no_run_starts_until_the_records_of_a_dead_tester_can_be_read() {
     site.p.clock.advance(chrono::Duration::seconds(1));
     until(&mut rows, |r| r["published"] == true).await;
     assert!(cap_check(&w.lane).is_none());
-    assert!(!w.line.borrow().unseen && w.line.borrow().running().is_empty());
+    assert!(!w.line.borrow().fenced && w.line.borrow().running().is_empty());
     w.shutdown().await;
 }
 

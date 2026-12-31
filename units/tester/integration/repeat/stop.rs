@@ -794,8 +794,10 @@ async fn a_stop_keeps_the_lock_until_the_takeover_has_ended() {
     assert!(futures::poll!(&mut served).is_pending());
     signal.unbounded_send(()).unwrap();
     assert!(futures::poll!(&mut served).is_pending());
-    let lock = dir.path().join("tester.lock");
+    let [lock, work] = ["tester.lock", "tester.work"].map(|name| dir.path().join(name));
     assert!(FileLock::try_lock(&lock).unwrap().is_none());
+    // Shared by all that have not ended. This one says who takes work.
+    assert!(FileLock::try_lock(&work).unwrap().is_none());
     drop(cap);
     let done = served.await.unwrap();
     assert_eq!(done.value, json!({"stopped":true}));
@@ -844,8 +846,10 @@ async fn a_stop_keeps_the_lock_until_startup_scratch_cleanup_has_ended() {
     }
     signal.unbounded_send(()).unwrap();
     assert!(futures::poll!(&mut served).is_pending());
-    let lock = dir.path().join("tester.lock");
+    let [lock, work] = ["tester.lock", "tester.work"].map(|name| dir.path().join(name));
     assert!(FileLock::try_lock(&lock).unwrap().is_none());
+    // Shared by all that have not ended. This one says who takes work.
+    assert!(FileLock::try_lock(&work).unwrap().is_none());
 
     release.send(()).unwrap();
     let done = served.await.unwrap();

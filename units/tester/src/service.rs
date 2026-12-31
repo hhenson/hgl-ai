@@ -304,7 +304,7 @@ impl Tester {
             }
             "evt.builder.built" => {
                 // Validate the declared version without falling back to an older reader.
-                ensure!(matches!(m.env.v, 1..=3), "unsupported version");
+                ensure!(matches!(m.env.v, 1..=4), "unsupported version");
                 format!("evt.builder.built.v{}", m.env.v)
             }
             kind => format!("{kind}.v1"),
@@ -505,7 +505,7 @@ pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
 use crate::client::summary::HUB_MESSAGE;
 use crate::{
     build::{BuildStatus, ReuseKind, StepStatus, Summary},
-    exec::{Cancel, launch::RECOVERY},
+    exec::{Cancel, Why, launch::RECOVERY},
     lane::{self, Lane, field, task},
     plan,
 };
@@ -779,17 +779,17 @@ pub struct Worker {
 }
 /// Why no test starts where a command may be left, and the way past that.
 fn cap_check(lane: &Lane) -> Option<hgl_ai_kit::Check> {
-    #[cfg(unix)]
-    if lane.launcher.fenced.is_unseen() {
-        let why = "the launch records of an earlier tester cannot be read, and no test starts";
-        let fix = "the tester looks again each second: if this stays, read its log";
-        return Some(hgl_ai_kit::Check::warn("cap recovery", why, fix));
-    }
-    lane.launcher.fenced().then(|| {
-        let why = "a cap ended without its result, and no test starts";
-        let fix = "restart this host with `hgl-ai restart HOST`";
-        hgl_ai_kit::Check::warn("cap recovery", why, fix)
-    })
+    let (why, fix) = match lane.launcher.why()? {
+        Why::Unseen => (
+            "the launch records of an earlier tester cannot be read, and no test starts",
+            "the tester looks again each second: if this stays, read its log",
+        ),
+        Why::Unproven => (
+            "a cap ended without its result, and no test starts",
+            "restart this host with `hgl-ai restart HOST`",
+        ),
+    };
+    Some(hgl_ai_kit::Check::warn("cap recovery", why, fix))
 }
 /// `r` ends with no result. Its rows are the last ones stated, and nothing runs now.
 fn not_run(r: &mut Value, reason: &str, cause: Option<&str>) {

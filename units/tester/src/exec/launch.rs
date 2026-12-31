@@ -243,18 +243,6 @@ type ResultProbe = Arc<dyn Fn(&std::fs::File) + Send + Sync>;
 pub(crate) const RECOVERY: &str =
     "cap recovery required: `hgl-ai restart HOST` of this tester's host clears that";
 
-/// Why nothing starts while the tester cannot read what another one left. It looks again.
-pub(crate) const UNSEEN: &str =
-    "the launch records of an earlier tester cannot be read: no test starts until they can";
-
-fn may_start(fence: &super::Fence) -> io::Result<()> {
-    match fence.is_up() {
-        false => Ok(()),
-        true if fence.is_unseen() => Err(io::Error::other(UNSEEN)),
-        true => Err(io::Error::other(RECOVERY)),
-    }
-}
-
 /// The one profile that this unit asks cap for. `tests/cap.rs` asks the real cap for
 /// it (hgl-ai#3006).
 pub const PROFILE: &str = "test";
@@ -379,12 +367,15 @@ impl Launcher {
     }
 
     pub fn fenced(&self) -> bool {
-        self.fenced.is_up()
+        self.why().is_some()
+    }
+    pub fn why(&self) -> Option<super::Why> {
+        self.fenced.why()
     }
 
     /// An error while no command may start.
     pub fn check(&self) -> io::Result<()> {
-        may_start(&self.fenced)
+        self.fenced.permit(|| Ok(()))
     }
 
     /// Record a command that is about to start: `what` it is and everything it may write.
@@ -933,15 +924,14 @@ impl Launch {
         cancel: &Cancel,
     ) -> io::Result<Option<(SignalTarget, super::Hook)>> {
         use std::io::Write;
-        // The fence can be up since this launch was made.
-        may_start(&self.fenced)?;
         cancel.launch(|| {
             let pid = Arc::new(std::sync::Mutex::new(Some(child)));
             let active = pid.clone();
             if let Some((held, _)) = &mut self.recorded {
                 held.set_container(Container::Cap { pid: child, leader })?;
             }
-            input.write_all(b"run\n")?;
+            // The fence can be up since this launch was made.
+            self.fenced.permit(|| input.write_all(b"run\n"))?;
             if let Some(registration) = &self.registration {
                 registration.started(self.nonce().map(str::to_owned));
             }

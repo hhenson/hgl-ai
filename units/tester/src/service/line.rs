@@ -77,8 +77,8 @@ pub(super) struct Line {
     held: BTreeSet<String>,
     /// Nothing counts the memory of two testers: no run starts beside a held one.
     pub(super) apart: bool,
-    /// What a dead tester left could not be seen: no run starts until it is.
-    pub(super) unseen: bool,
+    /// What a dead tester left could not be seen, or may still run: no run starts.
+    pub(super) fenced: bool,
 }
 
 impl Line {
@@ -190,7 +190,7 @@ impl Line {
     /// Pick the highest-priority eligible run, using line order for ties.
     /// An extra place can only go to a run once its short duration is known.
     fn take(&mut self, id: &str) -> bool {
-        if self.draining || self.unseen || self.held_back() {
+        if self.draining || self.fenced || self.held_back() {
             return false;
         }
         let at = if self.count(At::Runs) < self.limits.slots as usize {

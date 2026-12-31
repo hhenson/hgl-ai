@@ -85,6 +85,12 @@ head, as a probe on top of it. An event that does not, that names a test
 twice or none, whose build record is missing or invalid, or that leaves no
 space for a result in a hub message, is refused: it starts no run and holds
 up no later event.
+A Ready merged onto main comes as `evt.builder.built.v4`. The run and
+`evt.tester.verdict.v2` keep its `head`, `base_sha` and `tree`. A Ready of the
+head alone, and every other purpose, keeps verdict v1.
+Keep the builder's `waits.ready_mode` at `head` until the readers that
+contracts/README.md names under "Ready on current main" are deployed: this
+tester, state (hgl-ai#7392), release and deploy (hgl-ai#7506).
 While the build record cannot be reached, the kit gives the event again
 and takes requests. The start event names the asker. A completed run
 sends `note.test` once, as `test-RUN` with the original ask in
@@ -300,15 +306,16 @@ past their preparation. It keeps the file of each such run, `logs.live/<run>` be
   With one place the next run waits. With two, another one starts. Which kind of place
   such a run has is not known, so it gets an ordinary one as soon as one is free. A run
   whose steps have ended keeps no place while its result is still to be sent. The old
-  tester notes that end in the file of the run: a result on the hub can be of another host
-  that took the run over. Without a memory pool
-  no run starts beside one of these, whatever the places. The new tester also writes that
-  row from then on;
+  tester notes that end in the file of the run, and the new one looks there each second: the
+  hub can be away, and a result on it can be of another host that took the run over.
+  Without a memory pool no run starts beside one of these, whatever the places. The new
+  tester also writes that row from then on;
 - leaves each of them alone and serves its log. When the old tester lets one go, also by
   its death, the new one ends the commands that were left, frees the place, and ends the
   run or finishes its sends as after a restart. While it cannot read what was left, no test
   starts, no step that waits for its permit gets it, `health` says so, and it looks again
-  each second;
+  each second. Where a command that was left may still run, the same holds until the host is
+  restarted. The other runs stay queued;
 - cannot stop them yet (hgl-ai#7289). `override end` of such a run is refused. A stop by
   the lander or the end of its task ends it as not run, but only when its steps have ended,
   and its output is removed after that, by the next start where this tester has ended;
