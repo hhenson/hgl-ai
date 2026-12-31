@@ -298,6 +298,19 @@ test("a thread opens at its place, and older and newer messages are put on their
   assert.equal(find.edge({ messages: [{ at: "x" }] }, "older"), null);
 });
 
+test("a lagging document leaves newer messages reachable after either join", () => {
+  const messages = (...ids) => ids.map((id) => ({ id }));
+  const read = { messages: messages("a", "b"), older: 0, newer: 2 };
+  for (const doc of [{ older: 2, messages: messages("c") }, { older: 1, messages: messages("b", "c") }]) {
+    const shown = find.joined(read, doc);
+    assert.deepEqual(shown.messages, messages("a", "b", "c"));
+    assert.equal(shown.newer, 1);
+    assert.equal(find.edge(shown, "newer"), "c");
+  }
+  assert.equal(find.joined(read, { older: 1, messages: messages("b") }).newer, 2);
+  assert.equal(find.joined(read, { older: 2, messages: messages("c", "d", "e") }).newer, 0);
+});
+
 test("a late older reply joins an adjacent one-message window and exposes gaps", () => {
   const message = (id) => ({ id, body: id });
   const window = (id, older) => ({ messages: [message(id)], older });

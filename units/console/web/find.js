@@ -321,17 +321,19 @@ export function joined(read, doc) {
   if (!read) return { messages: doc?.messages ?? [], older: doc?.older ?? 0, newer: 0 };
   // A document can have shortened a long message, which unit owner gives whole.
   if (!doc || (read.newer && doc.cut)) return read;
+  // The feed can lag behind the owner's reply. Count only the messages it adds.
+  const append = (more) => ({
+    ...read, messages: [...read.messages, ...more], newer: Math.max(0, read.newer - more.length),
+  });
   const id = read.messages.at(-1)?.id;
   const at = id ? (doc.messages ?? []).findIndex((m) => m.id === id) : -1;
-  if (at >= 0) return { ...read, messages: [...read.messages, ...doc.messages.slice(at + 1)], newer: 0 };
+  if (at >= 0) return append(doc.messages.slice(at + 1));
   // With one message kept, even the next reply displaces the anchor. Both
   // windows count from the start of the thread. Never splice across a gap.
   const start = doc.older ?? 0;
   const end = read.older + read.messages.length;
   if (!doc.messages?.length || start < end) return read;
-  if (start === end && !doc.cut) {
-    return { ...read, messages: [...read.messages, ...doc.messages], newer: 0 };
-  }
+  if (start === end && !doc.cut) return append(doc.messages);
   return { ...read, newer: Math.max(read.newer, start + doc.messages.length - end) };
 }
 
