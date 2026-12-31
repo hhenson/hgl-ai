@@ -921,7 +921,7 @@ impl Handling<'_> {
         let bind = step.request().of_life(j.row.life());
         let mut evidence = reconcile((hub, &self.reading), &bind, "", &mut None).await?;
         if evidence == Evidence::Unknown {
-            let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
+            let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds().into());
             let answer = self.reading.ask(hub, bind.void_at(host), until).await?;
             evidence = reconcile((hub, &self.reading), &bind, "", &mut None).await?;
             ensure!(

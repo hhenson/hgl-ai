@@ -8,7 +8,8 @@ from v2 at `9176d7662c1a0b140d9fd489eb2748e4d367b543`. Sources are
 
 The kit runs the service. The host file supplies `[coordinator.hub]`,
 `coordinator.bind_seconds` and `coordinator.landing` (the shared landing TOML).
-`[coordinator.tuning]` holds figures that change live (see [Live figures](docs/accounts.md#live-figures)).
+`[coordinator.tuning]` supplies local figures. Live rules can override dispatch
+limits, bind waits and follow settings (see [Live figures](docs/accounts.md#live-figures)).
 The rules supply the mix, model families and limits. Offers are ordered. Within one offer,
 accounts compete by remaining allowance, task and worker history, host load,
 host name and login. Each review row for the class requires a distinct

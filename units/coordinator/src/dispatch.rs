@@ -178,6 +178,10 @@ struct Handling<'a> {
 }
 
 impl<'a> Handling<'a> {
+    fn bind_seconds(&self) -> u32 {
+        self.tuning.bind_seconds(self.dispatch.bind_seconds)
+    }
+
     fn new(dispatch: &'a Dispatch) -> Self {
         Self {
             dispatch,
@@ -806,6 +810,7 @@ impl Dispatch {
 
     /// The review inputs of every task. Routing fences the bind separately.
     pub async fn review_inputs(&self, hub: &dyn Hub) -> Result<Vec<crate::ReviewDecision>> {
+        self.tuning.refresh_from(hub).await;
         Handling::new(self).review_inputs(hub).await
     }
 
@@ -991,6 +996,7 @@ impl Handling<'_> {
 #[async_trait]
 impl Unit for Dispatch {
     async fn checks(&self, ctx: &Ctx) -> Vec<Check> {
+        self.tuning.refresh_from(ctx.hub.as_ref()).await;
         let rules = rules(ctx.hub.as_ref()).await;
         let writers = match &rules {
             Ok(Rules {
@@ -1054,6 +1060,7 @@ impl Unit for Dispatch {
             Check::ok("start-labels", starts),
             self.check_followed(),
             self.tuning.check(),
+            self.tuning.check_rules(self.bind_seconds),
             crate::wake::check(ctx.hub.as_ref()).await,
             crate::again::check(&crate::again::LAND, ctx.hub.as_ref()).await,
             crate::again::check(&crate::again::STEP, ctx.hub.as_ref()).await,
@@ -1076,7 +1083,7 @@ impl Unit for Dispatch {
         checks
     }
     async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
-        self.tuning.refresh();
+        self.tuning.refresh_from(ctx.hub.as_ref()).await;
         Handling::new(self)
             .take_step(ctx.hub.as_ref(), req, ov)
             .await
@@ -1096,13 +1103,13 @@ impl Unit for Dispatch {
         if !crate::place::WAYS.contains(&ov.way.as_str()) {
             return Some(self.way(ctx, req, ov).await);
         }
-        self.tuning.refresh();
+        self.tuning.refresh_from(ctx.hub.as_ref()).await;
         let reading = || Reading::new(&self.kept, self.tuning.get());
         let tries = self.tuning.get().step_tries;
         Box::pin(crate::place::way(ctx.hub.as_ref(), reading, req, tries)).await
     }
     async fn request(&self, ctx: &Ctx, req: &Message) -> Reply {
-        self.tuning.refresh();
+        self.tuning.refresh_from(ctx.hub.as_ref()).await;
         if req.env.kind == crate::place::MOVE {
             let reading = || Reading::new(&self.kept, self.tuning.get());
             let tries = self.tuning.get().step_tries;
@@ -1117,22 +1124,40 @@ impl Unit for Dispatch {
         Box::pin(Handling::new(self).take_again(ctx.hub.as_ref(), req)).await
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
-        self.tuning.refresh();
         let hub = ctx.hub.as_ref();
-        let mut pass = Handling::new(self);
-        // What a seat of no task says is of no use here.
-        if m.env.kind != "evt.bridge.seat" || !named(m).is_empty() {
-            pass.evt = match Origin::today(hub).await {
+        let seat = m.env.kind == "evt.bridge.seat";
+        if seat {
+            // Use the overlay from rules changes for the repeat filter. A
+            // duplicate or irrelevant statement needs no extra document read.
+            self.tuning.refresh();
+        } else {
+            self.tuning.refresh_from(hub).await;
+        }
+        let task = !seat || !named(m).is_empty();
+        let evt = if task {
+            match Origin::today(hub).await {
                 Ok(evt) => Some(evt),
                 Err(e) => return Handled::Stuck(e.to_string()),
-            };
-        }
+            }
+        } else {
+            None
+        };
         let seconds = self.tuning.get().seat_repeat_s;
-        let done = match seats::says_now(hub, m, seconds, pass.evt).await {
-            Ok(seats::Now::New) => Box::pin(pass.take(hub, m)).await,
-            Ok(seats::Now::Again) => return Handled::Done,
-            Ok(seats::Now::Aside) => Handled::Done,
+        let now = match seats::says_now(hub, m, seconds, evt).await {
+            Ok(now) => now,
             Err(e) => return Handled::Stuck(e.to_string()),
+        };
+        if matches!(now, seats::Now::Again) {
+            return Handled::Done;
+        }
+        if seat && task && matches!(now, seats::Now::New) {
+            self.tuning.refresh_from(hub).await;
+        }
+        let mut pass = Handling::new(self);
+        pass.evt = evt;
+        let done = match now {
+            seats::Now::New => Box::pin(pass.take(hub, m)).await,
+            seats::Now::Again | seats::Now::Aside => Handled::Done,
         };
         // Also of an event that is refused, or that no task's row is changed by.
         if !matches!(done, Handled::Stuck(_))
