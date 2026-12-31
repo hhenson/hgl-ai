@@ -108,6 +108,16 @@ impl Repair {
             && self.change.after == decided.change.after
     }
 
+    // A pending writer decision can be finished in the journal. Once the
+    // writer holds the result, even an intact earlier decision is stale.
+    fn agrees_with_writer(&self, writer: &Self) -> bool {
+        if writer.pending() {
+            self.is_of(writer)
+        } else {
+            self == writer
+        }
+    }
+
     fn refused(key: &str, why: &anyhow::Error) -> Self {
         Self {
             key: key.into(),
@@ -673,7 +683,7 @@ pub(super) async fn claim_writer(hub: &dyn Hub, fold: Option<&saved::Fold>) -> R
         let (repair, intact) = readable(&name, doc.value.clone(), None)?;
         let sound = decided
             .as_ref()
-            .is_none_or(|decided| intact && repair.is_of(decided));
+            .is_none_or(|decided| intact && repair.agrees_with_writer(decided));
         sound.then_some((repair, doc.revision))
     });
     let (repair, at) = match known {
@@ -832,7 +842,9 @@ async fn attempt(
     match journal {
         Journal::Known(repair, _)
             if !repair.pending()
-                && decided.as_ref().is_none_or(|decided| repair.is_of(decided)) =>
+                && decided
+                    .as_ref()
+                    .is_none_or(|decided| repair.agrees_with_writer(decided)) =>
         {
             return Ok(*repair);
         }
@@ -851,6 +863,13 @@ async fn attempt(
         revision: writer,
         epoch,
     } = claim_writer(hub, None).await?;
+    // Taking over can restore or finish this very request. A later broken
+    // index entry cannot change a result that is already durable.
+    if let Journal::Known(repair, _) = read_journal(hub, name, key).await?
+        && !repair.pending()
+    {
+        return Ok(*repair);
+    }
     let mut picture = Picture::default();
     // The kit answers no health while a request of it runs, so only the log
     // tells of this one.

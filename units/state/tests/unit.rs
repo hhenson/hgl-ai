@@ -10913,6 +10913,15 @@ include!("../../../ci/v3-unit.rs");
 
 #[tokio::test]
 async fn regression_copy_failure_defers_the_same_rebuild() {
+    recover_deferred_rebuild(false).await;
+}
+
+#[tokio::test]
+async fn terminal_writer_result_supersedes_a_restored_pending_journal() {
+    recover_deferred_rebuild(true).await;
+}
+
+async fn recover_deferred_rebuild(restore_pending: bool) {
     let (bus, c) = context();
     let p = Projector::default();
     apply(&p, &c, example("evt.forge.pr.v1", "read"), 1).await;
@@ -10939,16 +10948,43 @@ async fn regression_copy_failure_defers_the_same_rebuild() {
         get(&c, "event.writer").await["repair"]["change"]["revision"],
         written.revision.0
     );
-    // Even losing the journal now must not repeat the target write.
     let journal = "doc.state.rebuild.event-2";
     let at = c.hub.doc_get(journal).await.unwrap().unwrap().revision;
-    c.hub.doc_delete(journal, at).await.unwrap();
+    let mut latest = written.revision;
+    if restore_pending {
+        let mut later = example("evt.forge.pr.v1", "read");
+        later["body"]["draft"] = json!(true);
+        apply(&p, &c, later, 4).await;
+        latest = c.hub.doc_get(key).await.unwrap().unwrap().revision;
+        assert!(latest > written.revision);
+        let pending = bus
+            .writes()
+            .into_iter()
+            .find(|w| w.name == journal)
+            .unwrap()
+            .value;
+        assert!(pending["change"]["revision"].is_null());
+        c.hub.doc_update(journal, pending, at).await.unwrap();
+        // A new projection takes over before the request returns.
+        apply(&Projector::default(), &c, saved::issue(19), 5).await;
+    } else {
+        c.hub.doc_delete(journal, at).await.unwrap();
+        // Recovery already knows the answer even when replay would fail.
+        c.hub
+            .doc_create(&format!("doc.state.event.{:020}", 4), json!({}))
+            .await
+            .unwrap();
+    }
     let result = p.way_or_later(&c, &req, &ov).await;
-    assert!(matches!(result, Some(hgl_ai_kit::WayOutcome::Done(_))));
-    assert_eq!(
-        c.hub.doc_get(key).await.unwrap().unwrap().revision,
-        written.revision
-    );
+    let Some(hgl_ai_kit::WayOutcome::Done(change)) = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(change.revision, Some(written.revision.0));
+    for name in [journal, copy] {
+        let doc = c.hub.doc_get(name).await.unwrap().unwrap();
+        assert_eq!(doc.value["change"]["revision"], written.revision.0);
+    }
+    assert_eq!(c.hub.doc_get(key).await.unwrap().unwrap().revision, latest);
 }
 
 #[tokio::test]
@@ -11025,5 +11061,59 @@ async fn regression_index_error_names_the_entry() {
             "{why}"
         );
         assert!(!why.contains("secret"));
+    }
+}
+
+#[tokio::test]
+async fn no_answer_reports_the_id_assigned_by_the_hub() {
+    let (bus, clock) = MemoryHub::scripted();
+    bus.only("req.*.override", &["operator"]);
+    let hub = rejection::RejectOnce::new(Arc::new(bus.connect("operator")));
+    hub.arm("assign request id");
+    let line = args(&[
+        "state",
+        "override",
+        "rebuild",
+        "pr.hgl-ai.2410",
+        "--id",
+        "local",
+        "--reason",
+        "repair",
+    ]);
+    let (result, ()) = tokio::join!(command::run(hub.as_ref(), &line), async {
+        bus.until(|h| !h.stored().is_empty()).await;
+        clock.advance(chrono::Duration::minutes(5));
+    });
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("--id assigned"), "{err}");
+    assert_eq!(
+        err.downcast_ref::<hgl_ai_kit::command::WithValue>()
+            .unwrap()
+            .value["id"],
+        "assigned"
+    );
+}
+
+#[tokio::test]
+async fn an_override_refused_at_publication_has_no_retry_id() {
+    let (bus, _) = MemoryHub::scripted();
+    let operator = bus.connect("operator");
+    let line = args(&[
+        "state",
+        "override",
+        "rebuild",
+        "pr.hgl-ai.2410",
+        "--reason",
+        "repair",
+    ]);
+    for why in ["no right", "no responder"] {
+        let err = command::run(&operator, &line).await.unwrap_err();
+        assert!(
+            err.is::<hgl_ai_kit::HubError>() && err.to_string().contains(why),
+            "{err}"
+        );
+        assert!(bus.stored().is_empty());
+        bus.only("req.*.override", &["operator"]);
+        bus.answered_by(&[]);
     }
 }

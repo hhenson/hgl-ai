@@ -97,6 +97,11 @@ impl Hub for RejectOnce {
         self.hub.send_note_to(seat, note).await
     }
     async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
+        let request = if self.check("assign request id").is_err() {
+            request.id("assigned")
+        } else {
+            request
+        };
         let answer = self.hub.request(request, until).await?;
         self.check("reply reader")?;
         Ok(answer)

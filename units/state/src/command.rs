@@ -424,6 +424,8 @@ pub fn ways(args: &[String]) -> Option<Done> {
     })
 }
 
+const OVERRIDE_SUBJECT: &str = "req.state.override";
+
 // A way names one document by its key or one message by its id. The key may
 // omit `doc.state.`, as for `state get`.
 fn override_request(args: &[&str]) -> Result<Draft> {
@@ -482,7 +484,7 @@ fn override_request(args: &[&str]) -> Result<Draft> {
         "{} is no document that state can rebuild{other}",
         single_line(&id, 256)
     );
-    let draft = Draft::new("req.state.override", body).v(version.unwrap_or(1));
+    let draft = Draft::new(OVERRIDE_SUBJECT, body).v(version.unwrap_or(1));
     Ok(match request {
         Some(id) => draft.id(id),
         None => draft,
@@ -493,6 +495,9 @@ fn override_request(args: &[&str]) -> Result<Draft> {
 async fn send_override(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
     let until = hub.clock().now() + chrono::Duration::minutes(5);
     let mut draft = override_request(args)?;
+    // The bridge assigns its own ID and reports a refusal or an uncertain
+    // send itself. The draft ID is only a retry handle on a direct hub.
+    let relay = hub.identity() == hgl_ai_kit::hub::relay::IDENTITY;
     let id = draft.id.get_or_insert_with(hgl_ai_kit::hub::new_id).clone();
     let unknown = |cause: anyhow::Error| {
         let value = json!({"id":id, "outcome":"unknown", "cause":cause.to_string()});
@@ -501,17 +506,29 @@ async fn send_override(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
     };
     let reply = match hub.request(draft, until).await {
         Ok(Answer::Reply(m)) => m.body,
-        Ok(Answer::NoAnswer { .. }) => {
+        Ok(Answer::NoAnswer { id }) => {
             return Err(WithValue::new(
                 anyhow::anyhow!("no answer, so the outcome is unknown; ask again with --id {id}"),
                 json!({"id":id, "outcome":"unknown", "cause":"no answer"}),
             )
             .into());
         }
-        Err(e) => return Err(unknown(e.into()).into()),
+        Err(e) => {
+            // Denial of the reply reader can follow a successful send.
+            let refused = match &e {
+                HubError::Denied { subject, .. } | HubError::NoRoute(subject) => {
+                    subject == OVERRIDE_SUBJECT
+                }
+                _ => false,
+            };
+            if relay || refused {
+                return Err(e.into());
+            }
+            return Err(unknown(e.into()).into());
+        }
     };
-    let (_, answer) = Reply::of(&reply)
-        .filter(|(request, _)| request == &id)
+    let (id, answer) = Reply::of(&reply)
+        .filter(|(request, _)| relay || request == &id)
         .ok_or_else(|| unknown(anyhow::anyhow!("invalid reply")))?;
     if answer.state == State::Refused {
         let reason = answer.with_reason().reason.unwrap_or_default();
