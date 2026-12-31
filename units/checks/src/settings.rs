@@ -27,7 +27,7 @@ fn sidecar(path: &str, name: &str) -> bool {
 fn test_only(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|a| match &a.meta {
         syn::Meta::List(list) if a.path().is_ident("cfg") => {
-            crate::rust_source::test_only_cfg(&list.tokens.to_string())
+            crate::test_code::requires_test(&list.tokens.to_string())
         }
         _ => a.path().segments.last().is_some_and(|p| p.ident == "test"),
     })
@@ -37,7 +37,7 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
     let mut roots = Vec::new();
     let mut manual = Readers::new();
     let mut explicit = Vec::new();
-    let mut modules = BTreeSet::new();
+    let mut matched = BTreeSet::new();
     for path in paths.iter().filter(|p| sidecar(p, "service-readers.tsv")) {
         for (i, line) in head.read(path)?.unwrap_or_default().lines().enumerate() {
             if line.starts_with('#') || line.is_empty() {
@@ -71,6 +71,7 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
     }
     let mut records = records::Records::default();
     let mut actual = Readers::new();
+    let mut files = BTreeMap::new();
     for path in paths {
         let Some(source) = path.strip_suffix(".rs") else {
             continue;
@@ -89,13 +90,26 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
         {
             continue;
         }
-        let module = format!("{unit}/{file}");
-        let Some(text) = head.read(path)? else {
+        if let Some(text) = head.read(path)? {
+            files.insert(path.clone(), text);
+        }
+    }
+    // Follow out-of-line test modules even when their files sort before the parent.
+    let tests = crate::test_code::test_only_modules(&files);
+    for (path, text) in files {
+        if tests.contains(&path) {
             continue;
-        };
+        }
+        let module = path
+            .strip_prefix("units/")
+            .unwrap_or(&path)
+            .trim_end_matches(".rs")
+            .replacen("/src/", "/", 1);
         if !crate::rust_source::re!(r"\b(struct|enum|Every|Count|Switch|Wait|load_from)\b")
             .is_match(&text)
-            && !manual.keys().any(|r| r.starts_with(&format!("{module}:@")))
+            && !manual.keys().any(|r| {
+                r.starts_with(&format!("{module}:@")) || r.starts_with(&format!("{module}/"))
+            })
         {
             continue;
         }
@@ -113,25 +127,11 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
         if test_only(&file.attrs) {
             continue;
         }
-        modules.insert(module.clone());
-        let constants = file
-            .items
-            .iter()
-            .filter_map(|item| {
-                if let syn::Item::Const(c) = item
-                    && !test_only(&c.attrs)
-                {
-                    Some((c.ident.to_string(), literal(&c.expr)?))
-                } else {
-                    None
-                }
-            })
-            .collect();
         Calls {
-            module: &module,
-            scope: module.clone(),
+            matched: &mut matched,
+            scope: module,
             manual: &manual,
-            constants,
+            constants: calls::constants(&file.items),
             records: &mut records,
             actual: &mut actual,
             roots: &mut roots,
@@ -140,8 +140,8 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
     }
     let mut resolved = BTreeSet::new();
     for (path, line, reader, prefix) in explicit {
-        if let Some((module, _)) = reader.split_once(":@") {
-            if modules.contains(module) {
+        if reader.contains(":@") {
+            if matched.contains(&reader) {
                 continue;
             }
         } else if let Some(id) = records.registered(&reader) {
@@ -163,6 +163,9 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
                 format!("cannot read {reader}: {e}"),
             ));
         }
+    }
+    for why in records.collisions {
+        out.push(Finding::new(RULE, LIST, why));
     }
     Ok(actual)
 }
@@ -623,6 +626,203 @@ mod tests {
             r#"
             #[serde(try_from="Input")] struct Settings { internal: bool }
             struct Input { visible: String }
+        "#,
+            "",
+        );
+        assert_eq!(result.len(), 1);
+        assert!(result[0].message.contains("Input field visible"));
+    }
+
+    #[test]
+    fn platform_records_contribute_all_fields() {
+        let result = findings(
+            r#"
+            #[cfg(unix)] struct Settings { socket: String }
+            #[cfg(windows)] struct Settings { pipe: String }
+        "#,
+            "",
+        );
+        assert_eq!(result.len(), 2);
+        assert!(result.iter().any(|f| f.message.contains("field socket ")));
+        assert!(result.iter().any(|f| f.message.contains("field pipe ")));
+    }
+
+    #[test]
+    fn overlapping_local_readers_fail_explicitly() {
+        let result = registered(
+            "",
+            r#"
+            fn read() {
+                { struct Table { first: u32 } settings::load_from::<Table>(file,"left"); }
+                { struct Table { second: u32 } settings::load_from::<Table>(file,"right"); }
+            }
+        "#,
+            "",
+        );
+        assert!(
+            result
+                .iter()
+                .any(|f| f.message.contains("ambiguous local service reader"))
+        );
+    }
+
+    #[test]
+    fn crate_paths_stay_with_their_root() {
+        let head = Mem::new([
+            (
+                "units/demo/src/main.rs",
+                r#"
+                struct Settings { binary: bool }
+                fn load() { settings::load_from::<crate::Settings>(file,"run"); }
+            "#,
+            ),
+            (
+                "units/demo/src/lib.rs",
+                r#"
+                struct Settings { library: bool }
+                fn load() { settings::load_from::<crate::Settings>(file,"api"); }
+            "#,
+            ),
+        ]);
+        let mut out = Report::new("units");
+        check(&head, &head.paths().unwrap(), &mut out).unwrap();
+        assert_eq!(out.findings().len(), 2);
+        assert!(
+            out.findings()
+                .iter()
+                .any(|f| f.message.contains("demo/main:Settings field run.binary"))
+        );
+        assert!(
+            out.findings()
+                .iter()
+                .any(|f| f.message.contains("demo/lib:Settings field api.library"))
+        );
+    }
+
+    #[test]
+    fn imported_modules_and_external_test_files() {
+        let head = Mem::new([
+            (
+                "units/demo/src/lib.rs",
+                "mod settings; mod worker; mod model; #[cfg(test)] mod fixture; #[cfg(any(windows, test))] mod windows;",
+            ),
+            (
+                "units/demo/src/fixture.rs",
+                r#"struct Remote { fake: u32 }
+                fn read(){ Every::new(file,"test",1,2); }"#,
+            ),
+            ("units/demo/src/model.rs", "struct Remote { port: u32 }"),
+            (
+                "units/demo/src/windows.rs",
+                r#"fn read(){ Every::new(file,"windows_interval",1,2); }"#,
+            ),
+            ("units/demo/src/worker.rs", "struct Worker { user: String }"),
+            (
+                "units/demo/src/settings.rs",
+                r#"
+                use crate::worker;
+                use crate::{worker as other};
+                struct Settings {
+                    first: worker::Worker,
+                    second: other::Worker,
+                    #[serde(flatten)] remote: Remote,
+                }
+            "#,
+            ),
+            (
+                "units/demo/service-readers.tsv",
+                "demo/settings:Settings\t-",
+            ),
+        ]);
+        let mut out = Report::new("units");
+        check(&head, &head.paths().unwrap(), &mut out).unwrap();
+        for key in ["first.user", "second.user", "port", "windows_interval"] {
+            assert!(
+                out.findings()
+                    .iter()
+                    .any(|f| f.message.contains(&format!("field {key} "))),
+                "{key}"
+            );
+        }
+        assert_eq!(out.findings().len(), 6);
+    }
+
+    #[test]
+    fn manual_registrations_match_the_receiver_in_the_module() {
+        let result = registered(
+            "demo/main/inner:@\tservice\ndemo/main:@tre\ttree",
+            r#"
+            mod inner { fn read(){ table.remove("enabled"); } }
+            fn read(){ tree.get("url"); }
+        "#,
+            "",
+        );
+        assert_eq!(result.len(), 2);
+        assert!(result.iter().any(|f| {
+            f.message
+                .contains("demo/main/inner:remove field service.enabled")
+        }));
+        assert!(result.iter().any(|f| {
+            f.message
+                .contains("unresolved service reader demo/main:@tre")
+        }));
+    }
+
+    #[test]
+    fn production_associated_descriptors_are_settings() {
+        let result = registered(
+            "",
+            r#"
+            impl Limits {
+                const WAIT: Wait = Wait { name:"retry", default:1 };
+                #[cfg(test)] const TEST: Wait = Wait { name:"fixture", default:1 };
+            }
+            trait Defaults {
+                const LIMIT: Count = Count { name:"count", default:2 };
+            }"#,
+            "",
+        );
+        assert_eq!(result.len(), 2);
+        assert!(
+            result
+                .iter()
+                .any(|f| f.message.contains("@WAIT field retry "))
+        );
+        assert!(
+            result
+                .iter()
+                .any(|f| f.message.contains("@LIMIT field count "))
+        );
+    }
+
+    #[test]
+    fn grouped_imports_can_reach_a_grandparent() {
+        let result = registered(
+            "demo/main/outer/inner:Settings\t-",
+            r#"
+            mod worker { struct Details { host: String } }
+            mod outer {
+                mod inner {
+                    use super::super::{worker as target};
+                    struct Settings { #[serde(flatten)] details: target::Details }
+                }
+            }"#,
+            "",
+        );
+        assert_eq!(result.len(), 1);
+        assert!(
+            result[0]
+                .message
+                .contains("demo/main/worker:Details field host ")
+        );
+    }
+
+    #[test]
+    fn enum_conversion_reads_only_the_wire_record() {
+        let result = findings(
+            r#"
+            #[serde(try_from="Input")] enum Settings { Mode { internal: bool } }
+            struct Input { visible: u32 }
         "#,
             "",
         );

@@ -705,7 +705,7 @@ fn eval_cfg(expr: &str, test: bool, features: &[&str], os: &str, arch: &str) -> 
 
 /// Whether the predicate needs `test` or a test feature, whatever its other
 /// conditions (a target, say) turn out to be.
-fn requires_test(expression: &str) -> bool {
+pub(crate) fn requires_test(expression: &str) -> bool {
     let expression = expression.trim();
     if expression == "test"
         || re!(r#"^feature\s*=\s*"(?:integration|integration-tests|test-util)"$"#)
@@ -836,8 +836,8 @@ fn test_fn_spans(code: &str) -> Vec<Span> {
 }
 
 /// Items of a production file that only tests compile.
-fn test_spans(code: &str, text: &str) -> Vec<Span> {
-    let mut spans = cfg_item_spans(code, text, test_gated);
+fn test_spans(code: &str, text: &str, predicate: fn(&str) -> bool) -> Vec<Span> {
+    let mut spans = cfg_item_spans(code, text, predicate);
     spans.extend(test_fn_spans(code));
     spans
 }
@@ -1088,6 +1088,19 @@ fn test_modules(path: &str, text: &str, raw: &str) -> impl Iterator<Item = Strin
 /// Each file with test code, cut to that code; its lines stay where they were.
 /// Test directories and modules declared only by test code count whole.
 pub fn test_code(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    collect_tests(files, test_gated).0
+}
+
+/// A settings reader counts on every production platform. A module behind
+/// any(windows, test) is a production reader even on a Unix builder.
+pub(crate) fn test_only_modules(files: &BTreeMap<String, String>) -> BTreeSet<String> {
+    collect_tests(files, requires_test).1
+}
+
+fn collect_tests(
+    files: &BTreeMap<String, String>,
+    predicate: fn(&str) -> bool,
+) -> (BTreeMap<String, String>, BTreeSet<String>) {
     // An integration harness can include the library or import a private
     // production module. Keep scanning its test spans without treating every
     // deadline in the program under test as a test deadline.
@@ -1096,16 +1109,16 @@ pub fn test_code(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
         .filter(|p| p.ends_with("/src/lib.rs") || p.ends_with("/src/main.rs"))
         .cloned()
         .collect();
-    let production = production_files(files, &roots, test_gated);
+    let production = production_files(files, &roots, predicate);
     let mut found = BTreeMap::new();
     let mut whole = Vec::new();
     for (path, raw) in files {
         let (text, code) = strip_comments(raw);
-        if test_directory(path) || file_cfg(&code, &text, test_gated) {
+        if test_directory(path) || file_cfg(&code, &text, predicate) {
             whole.push(path.clone());
             continue;
         }
-        let test = retain_spans(raw, test_spans(&code, &text));
+        let test = retain_spans(raw, test_spans(&code, &text, predicate));
         if !test.trim().is_empty() {
             whole.extend(test_modules(path, &test, raw));
             found.insert(path.clone(), test);
@@ -1121,7 +1134,8 @@ pub fn test_code(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
             found.insert(path, raw.clone());
         }
     }
-    found
+    seen.retain(|path| !production.contains(path));
+    (found, seen)
 }
 
 struct TargetConfig {

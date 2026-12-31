@@ -106,8 +106,10 @@ pub(super) fn join(prefix: &str, key: &str) -> String {
 
 #[derive(Default)]
 pub(super) struct Records {
-    items: BTreeMap<String, Item>,
-    paths: BTreeMap<String, String>,
+    items: BTreeMap<String, Vec<Item>>,
+    paths: Readers,
+    imports: BTreeMap<(String, String), BTreeSet<String>>,
+    pub collisions: BTreeSet<String>,
     index: BTreeMap<(String, String), BTreeSet<String>>,
     stack: BTreeSet<String>,
     visited: BTreeSet<(String, String)>,
@@ -136,9 +138,121 @@ impl Records {
                 .or_default()
                 .insert(reader.clone());
             self.paths
-                .insert(format!("{}:{id}", logical(module)), reader.clone());
+                .entry(format!("{}:{id}", logical(module)))
+                .or_default()
+                .insert(reader.clone());
         }
-        self.items.insert(reader, item.clone());
+        self.items.entry(reader).or_default().push(item.clone());
+    }
+
+    // Store import targets in Rust module coordinates. Keep the lexical
+    // scope separately so a function's imports do not affect its siblings.
+    pub fn import(&mut self, scope: &str, tree: &syn::UseTree) {
+        self.use_tree(scope, None, tree);
+    }
+
+    fn use_tree(&mut self, scope: &str, prefix: Option<&str>, tree: &syn::UseTree) {
+        use syn::UseTree;
+        let root = scope.split('/').next().unwrap();
+        let base = prefix.unwrap_or(root);
+        let (alias, target) = match tree {
+            UseTree::Path(p) => {
+                let current = logical(scope.split('#').next().unwrap());
+                let next = match p.ident.to_string().as_str() {
+                    "crate" => root.into(),
+                    "self" => current,
+                    "super" => prefix
+                        .unwrap_or(&current)
+                        .rsplit_once('/')
+                        .map_or(root, |(parent, _)| parent)
+                        .into(),
+                    part => format!("{base}/{part}"),
+                };
+                return self.use_tree(scope, Some(&next), &p.tree);
+            }
+            UseTree::Group(group) => {
+                for item in &group.items {
+                    self.use_tree(scope, prefix, item);
+                }
+                return;
+            }
+            UseTree::Name(n) if n.ident == "self" => {
+                (base.rsplit('/').next().unwrap().into(), base.into())
+            }
+            UseTree::Name(n) => (n.ident.to_string(), format!("{base}/{}", n.ident)),
+            UseTree::Rename(r) => (
+                r.rename.to_string(),
+                if r.ident == "self" {
+                    base.into()
+                } else {
+                    format!("{base}/{}", r.ident)
+                },
+            ),
+            UseTree::Glob(_) => ("*".into(), base.into()),
+        };
+        self.imports
+            .entry((scope.into(), alias))
+            .or_default()
+            .insert(target);
+    }
+
+    fn select(&mut self, scope: &str, path: &str) -> Option<String> {
+        let (parent, name) = path.rsplit_once('/')?;
+        let choices = self.paths.get(&format!("{parent}:{name}"))?;
+        if choices.len() == 1 {
+            return choices.first().cloned();
+        }
+        // lib.rs and main.rs are separate roots even in the same unit.
+        let root = scope
+            .split('#')
+            .next()?
+            .split('/')
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("/");
+        let mut here = choices.iter().filter(|id| {
+            id.starts_with(&format!("{root}:")) || id.starts_with(&format!("{root}/"))
+        });
+        if let Some(one) = here.next()
+            && here.next().is_none()
+        {
+            return Some(one.clone());
+        }
+        self.collisions
+            .insert(format!("ambiguous service path {path} in {scope}"));
+        None
+    }
+
+    fn imported(&mut self, module: &str, parts: &[String]) -> Option<String> {
+        let mut scope = module;
+        loop {
+            for alias in [parts[0].as_str(), "*"] {
+                let Some(bases) = self.imports.get(&(scope.into(), alias.into())).cloned() else {
+                    continue;
+                };
+                let suffix = if alias == "*" { parts } else { &parts[1..] };
+                let mut matches = BTreeSet::new();
+                for base in bases {
+                    let target = if suffix.is_empty() {
+                        base
+                    } else {
+                        format!("{base}/{}", suffix.join("/"))
+                    };
+                    if let Some(reader) = self.select(module, &target) {
+                        matches.insert(reader);
+                    }
+                }
+                if matches.len() > 1 {
+                    self.collisions
+                        .insert(format!("ambiguous import {} in {scope}", parts.join("::")));
+                    return None;
+                }
+                if let Some(reader) = matches.pop_first() {
+                    return Some(reader);
+                }
+            }
+            scope = scope.rsplit_once('#')?.0;
+        }
     }
 
     pub fn registered(&self, reader: &str) -> Option<String> {
@@ -164,7 +278,7 @@ impl Records {
         }
     }
 
-    pub fn resolve(&self, module: &str, ty: &Type, prefix: &mut String) -> Option<String> {
+    pub fn resolve(&mut self, module: &str, ty: &Type, prefix: &mut String) -> Option<String> {
         let Type::Path(t) = ty else { return None };
         let last = t.path.segments.last()?;
         let name = last.ident.to_string();
@@ -180,12 +294,24 @@ impl Records {
             return self.resolve(module, inner, prefix);
         }
         let unit = module.split('/').next()?;
+        let parts: Vec<_> = t
+            .path
+            .segments
+            .iter()
+            .map(|p| p.ident.to_string())
+            .collect();
         if t.path.segments.len() == 1 {
             if let Some(reader) = self.local(module, &name) {
                 return Some(reader);
             }
+            if let Some(reader) = self.imported(module, &parts) {
+                return Some(reader);
+            }
             let targets = self.index.get(&(unit.into(), name))?;
             return (targets.len() == 1).then(|| targets.first().unwrap().clone());
+        }
+        if let Some(reader) = self.imported(module, &parts) {
+            return Some(reader);
         }
         let mut base = logical(module.split('#').next()?);
         for part in t.path.segments.iter().take(t.path.segments.len() - 1) {
@@ -196,7 +322,7 @@ impl Records {
                 other => base = format!("{base}/{other}"),
             }
         }
-        self.paths.get(&format!("{base}:{name}")).cloned()
+        self.select(module, &format!("{base}/{name}"))
     }
 
     fn fields(
@@ -244,29 +370,47 @@ impl Records {
             return Ok(());
         }
         self.stack.insert(id.into());
-        let record = self.items.get(id).cloned();
-        match record {
-            Some(Item::Struct(s)) => {
-                let info = serde(&s.attrs)?;
-                if let Some(ty) = info.from {
-                    // Serde reads the conversion input. The resulting members are internal.
-                    let mut path = prefix.to_string();
-                    if let Some(child) = self.resolve(id.split_once(':').unwrap().0, &ty, &mut path)
-                    {
-                        self.walk(&format!("{child}{}", &reader[id.len()..]), &path, actual)?;
-                    }
-                } else {
-                    self.fields(
-                        reader,
-                        prefix,
-                        &s.fields,
-                        info.rename_all.as_deref(),
-                        actual,
-                    )?;
-                }
+        let records = self.items.get(id).cloned().unwrap_or_default();
+        if id.contains('#') && records.len() > 1 {
+            self.collisions
+                .insert(format!("ambiguous local service reader {id}"));
+        }
+        for record in records {
+            self.declaration(reader, prefix, actual, record)?;
+        }
+        self.stack.remove(id);
+        Ok(())
+    }
+
+    fn declaration(
+        &mut self,
+        reader: &str,
+        prefix: &str,
+        actual: &mut Readers,
+        record: Item,
+    ) -> syn::Result<()> {
+        let info = match &record {
+            Item::Struct(s) => serde(&s.attrs)?,
+            Item::Enum(e) => serde(&e.attrs)?,
+            _ => return Ok(()),
+        };
+        if let Some(ty) = info.from {
+            let id = reader.split('[').next().unwrap();
+            let mut path = prefix.to_string();
+            if let Some(child) = self.resolve(id.split_once(':').unwrap().0, &ty, &mut path) {
+                self.walk(&format!("{child}{}", &reader[id.len()..]), &path, actual)?;
             }
-            Some(Item::Enum(e)) => {
-                let info = serde(&e.attrs)?;
+            return Ok(());
+        }
+        match record {
+            Item::Struct(s) => self.fields(
+                reader,
+                prefix,
+                &s.fields,
+                info.rename_all.as_deref(),
+                actual,
+            )?,
+            Item::Enum(e) => {
                 if let Some(tag) = &info.tag {
                     actual
                         .entry(reader.into())
@@ -308,7 +452,6 @@ impl Records {
             }
             _ => (),
         }
-        self.stack.remove(id);
         Ok(())
     }
 }

@@ -191,7 +191,8 @@ and ambiguous imports there or in the unit's own `service-readers.tsv`.
 Give the reader and its table prefix separated by a tab. Use `-` for the
 root. Repeat a registration for each prefix. `module:@` covers constant
 keys and `get` or `remove` on `table`. Name another variable explicitly,
-as in `roles/limits:@tree`. An unresolved record or module fails the gate.
+as in `roles/limits:@tree`. An unresolved record or a manual registration
+that matches no key in its module fails the gate.
 
 Append inline modules with `/` and function scopes with `#`. For example,
 `builder/waits#Live#reread:Table` names the local record in `Live::reread`.
@@ -199,8 +200,10 @@ Adjacent tags include the content key in the path. Children inherit the
 variant suffix on the reader.
 
 Each use of a record contributes its full paths, including nested records
-in maps and lists. Resolution uses the local module, a module qualifier or
-a unique type name in the unit. Review aliases of Rust types, dynamic keys,
+in maps and lists. Resolution follows local declarations, imports, qualified
+paths and unique type names in the unit. All platform declarations count.
+Test-only modules are excluded. Rename colliding function-local readers
+if two blocks use the same name. Review type aliases, dynamic keys,
 effective defaults, refresh behavior and reasons separately.
 
 ## Context layers

@@ -1,12 +1,12 @@
 //! Settings accessed through calls and named descriptors.
 use super::records::{Records, join};
 use super::{Readers, literal, test_only};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use syn::{Expr, visit::Visit};
 
 // Manual tables use key constants and literal lookups instead of serde.
 pub(super) struct Calls<'a> {
-    pub module: &'a str,
+    pub matched: &'a mut BTreeSet<String>,
     pub scope: String,
     pub manual: &'a Readers,
     pub constants: BTreeMap<String, String>,
@@ -16,6 +16,20 @@ pub(super) struct Calls<'a> {
 }
 
 impl Calls<'_> {
+    fn module(&self) -> &str {
+        self.scope.split('#').next().unwrap()
+    }
+
+    fn constant(&mut self, id: &syn::Ident, ty: &syn::Type, expr: &Expr) {
+        if let Some(name) = setting_name(expr)
+            && (descriptor(ty)
+                || (self.manual.contains_key(&format!("{}:@", self.module()))
+                    && crate::rust_source::re!(r"^[a-z][a-z0-9_]*$").is_match(&name)))
+        {
+            self.record(&format!("@{id}"), &name, "");
+        }
+    }
+
     // The table is implicit for the unit's own settings. Keep it for
     // readers of a different unit's table in the same host file.
     fn loaded(&mut self, call: &syn::ExprCall, ty: &syn::Type) {
@@ -35,7 +49,7 @@ impl Calls<'_> {
         let Some(table) = call.args.get(1).and_then(literal) else {
             return;
         };
-        let prefix = if self.module.split('/').next() == Some(table.as_str()) {
+        let prefix = if self.module().split('/').next() == Some(table.as_str()) {
             String::new()
         } else {
             table
@@ -58,14 +72,16 @@ impl Calls<'_> {
     }
 
     fn record(&mut self, reader: &str, key: &str, receiver: &str) {
-        let prefixes = self.manual.get(&format!("{}:@{receiver}", self.module));
+        let registration = format!("{}:@{receiver}", self.module());
+        let prefixes = self.manual.get(&registration);
+        if prefixes.is_some() {
+            self.matched.insert(registration);
+        }
+        let reader = format!("{}:{reader}", self.module());
         if prefixes.is_none() && !receiver.is_empty() {
             return;
         }
-        let keys = self
-            .actual
-            .entry(format!("{}:{reader}", self.module))
-            .or_default();
+        let keys = self.actual.entry(reader).or_default();
         if let Some(prefixes) = prefixes {
             for prefix in prefixes {
                 keys.insert(join(prefix, key));
@@ -118,8 +134,13 @@ impl<'ast> Visit<'ast> for Calls<'_> {
                 self.records.add(&self.scope, &s.ident, item)
             }
             Item::Enum(e) if !test_only(&e.attrs) => self.records.add(&self.scope, &e.ident, item),
+            Item::Use(u) if !test_only(&u.attrs) => self.records.import(&self.scope, &u.tree),
             Item::Mod(m) if !test_only(&m.attrs) => {
-                self.enter('/', &m.ident, |v| syn::visit::visit_item_mod(v, m))
+                if let Some((_, items)) = &m.content {
+                    let outer = std::mem::replace(&mut self.constants, constants(items));
+                    self.enter('/', &m.ident, |v| syn::visit::visit_item_mod(v, m));
+                    self.constants = outer;
+                }
             }
             Item::Fn(f) if !test_only(&f.attrs) => {
                 self.enter('#', &f.sig.ident, |v| syn::visit::visit_item_fn(v, f))
@@ -146,9 +167,19 @@ impl<'ast> Visit<'ast> for Calls<'_> {
                 self.enter('#', &f.sig.ident, |v| syn::visit::visit_impl_item_fn(v, f))
             }
             syn::ImplItem::Const(c) if !test_only(&c.attrs) => {
+                self.constant(&c.ident, &c.ty, &c.expr);
                 syn::visit::visit_impl_item_const(self, c)
             }
             _ => (),
+        }
+    }
+
+    fn visit_trait_item_const(&mut self, c: &'ast syn::TraitItemConst) {
+        if !test_only(&c.attrs)
+            && let Some((_, expr)) = &c.default
+        {
+            self.constant(&c.ident, &c.ty, expr);
+            syn::visit::visit_trait_item_const(self, c);
         }
     }
 
@@ -178,7 +209,7 @@ impl<'ast> Visit<'ast> for Calls<'_> {
                 }
                 (Some(f), _)
                     if f.ident == "hint"
-                        && self.manual.contains_key(&format!("{}:@", self.module)) =>
+                        && self.manual.contains_key(&format!("{}:@", self.module())) =>
                 {
                     if let Some(arg) = call.args.first() {
                         self.key("hint", arg, "");
@@ -203,7 +234,7 @@ impl<'ast> Visit<'ast> for Calls<'_> {
             };
             if self
                 .manual
-                .contains_key(&format!("{}:@{receiver}", self.module))
+                .contains_key(&format!("{}:@{receiver}", self.module()))
             {
                 self.key(&call.method.to_string(), arg, &receiver);
             }
@@ -212,21 +243,15 @@ impl<'ast> Visit<'ast> for Calls<'_> {
     }
 
     fn visit_item_const(&mut self, c: &'ast syn::ItemConst) {
-        if let Some(name) = setting_name(c)
-            && (descriptor(c)
-                || (self.manual.contains_key(&format!("{}:@", self.module))
-                    && crate::rust_source::re!(r"^[a-z][a-z0-9_]*$").is_match(&name)))
-        {
-            self.record(&format!("@{}", c.ident), &name, "");
-        }
+        self.constant(&c.ident, &c.ty, &c.expr);
         syn::visit::visit_item_const(self, c);
     }
 }
 
 // Roles uses descriptors instead of a deserialized struct.
-fn setting_name(item: &syn::ItemConst) -> Option<String> {
-    let Expr::Struct(value) = &*item.expr else {
-        return literal(&item.expr);
+fn setting_name(expr: &Expr) -> Option<String> {
+    let Expr::Struct(value) = expr else {
+        return literal(expr);
     };
     value.fields.iter().find_map(|f| match &f.member {
         syn::Member::Named(id) if id == "name" => literal(&f.expr),
@@ -234,11 +259,26 @@ fn setting_name(item: &syn::ItemConst) -> Option<String> {
     })
 }
 
-fn descriptor(item: &syn::ItemConst) -> bool {
-    let syn::Type::Path(t) = &*item.ty else {
+fn descriptor(ty: &syn::Type) -> bool {
+    let syn::Type::Path(t) = ty else {
         return false;
     };
     ["Wait", "Count", "Switch"]
         .iter()
         .any(|name| t.path.is_ident(*name))
+}
+
+pub(super) fn constants(items: &[syn::Item]) -> BTreeMap<String, String> {
+    items
+        .iter()
+        .filter_map(|item| {
+            if let syn::Item::Const(c) = item
+                && !test_only(&c.attrs)
+            {
+                Some((c.ident.to_string(), literal(&c.expr)?))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
