@@ -23,6 +23,8 @@ pub struct Figures {
     pub look_again_ms: u32,
     /// A request that a standby was given comes again after this.
     pub return_after_s: u32,
+    /// At a stop, the webhooks that are being answered have this long to end.
+    pub drain_s: u32,
 }
 
 impl Default for Figures {
@@ -30,6 +32,7 @@ impl Default for Figures {
         Self {
             look_again_ms: 200,
             return_after_s: 1,
+            drain_s: 10,
         }
     }
 }
@@ -37,11 +40,13 @@ impl Default for Figures {
 impl Figures {
     pub(super) fn valid(self) -> crate::Result<Self> {
         let look = (1..=60_000).contains(&self.look_again_ms);
-        if look && (1..=300).contains(&self.return_after_s) {
+        let back = (1..=300).contains(&self.return_after_s);
+        if look && back && (1..=60).contains(&self.drain_s) {
             return Ok(self);
         }
         Err(crate::invalid(
-            "[forge.standby] takes look_again_ms from 1 to 60000 and return_after_s from 1 to 300",
+            "[forge.standby] takes look_again_ms from 1 to 60000, return_after_s from 1 to 300 \
+             and drain_s from 1 to 60",
         ))
     }
 }
@@ -89,8 +94,11 @@ impl Standby {
         let Figures {
             look_again_ms,
             return_after_s,
+            drain_s,
         } = figures;
-        let shown = format!("look_again_ms {look_again_ms}, return_after_s {return_after_s}");
+        let shown = format!(
+            "look_again_ms {look_again_ms}, return_after_s {return_after_s}, drain_s {drain_s}"
+        );
         match wrong {
             None => Check::ok(NAME, shown),
             Some(why) => Check::warn(

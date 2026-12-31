@@ -7,7 +7,7 @@ use super::{
     due::{Due, Job, Trouble},
     figures::Source,
     landings,
-    missed::{Missed, Which},
+    missed::{Missed, Which, create},
     ready,
 };
 use crate::{MAX_JSON, fact::digest};
@@ -368,9 +368,7 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, comment: &Comment) -> Result<(),
     match hub.doc_get(&key).await? {
         Some(doc) if doc.value["settled"] == true => return Ok(()),
         Some(_) => (),
-        None => {
-            hub.doc_create(&key, json!(comment)).await?;
-        }
+        None => create(hub, &key, json!(comment)).await?,
     }
     ingress.receipts.due.add(key, hub.clock().now());
     Ok(())

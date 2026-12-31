@@ -8,7 +8,7 @@ use super::{
     due::{Due, Job, Trouble},
     figures::Source,
     landings,
-    missed::{Missed, Which},
+    missed::{Missed, Which, create},
     ready,
 };
 use crate::{fact::digest, http::Method};
@@ -785,7 +785,7 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<(), Hub
         },
         None => {
             let item = Item::new(hub, msg, false).await?;
-            hub.doc_create(&name, json!(item)).await?;
+            create(hub, &name, json!(item)).await?;
             item
         }
     };

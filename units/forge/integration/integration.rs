@@ -23,7 +23,10 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::{net::TcpListener, process::Command};
+use tokio::{
+    net::TcpListener,
+    process::{Child, Command},
+};
 
 /// The built command: `bin/hgl-ai-forge` beside the pack's `tests/`, else Cargo's. A
 /// pack without it fails; it never falls back to the build that made it.
@@ -50,6 +53,47 @@ fn private(dir: &Path, name: &str, text: &str) -> PathBuf {
         .write_all(text.as_bytes())
         .unwrap();
     path
+}
+
+/// The host file of an adaptor for `owner/demo` on the API `base`, and its webhook address,
+/// which is free. `ready` is its `[[forge.ready]]` rows.
+fn host_file(
+    hub: &LaidOut,
+    dir: &Path,
+    base: &str,
+    events: &[&str],
+    ready: Value,
+) -> (PathBuf, String) {
+    let hook = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/hook", hook.local_addr().unwrap());
+    let settings = json!({"forge":{
+        "hub":{"url":hub.url(),"credential":private(dir,"key",&hub.credential("forge").render())},
+        "url":url,"api_base":base,"owner":"owner","repositories":["demo"],"main_branch":"main",
+        "review_bot":"advisory","events":events,"ready":ready,
+        "find":{"dir":dir.join("copy"),"pace_ms":1},
+        "token_file":private(dir,"token","fixture"),"secret_file":private(dir,"sign",SECRET)
+    }});
+    let file = private(dir, "host.toml", &toml::to_string(&settings).unwrap());
+    (file, url)
+}
+
+/// The adaptor's program with this host file.
+fn adaptor(host_file: &Path) -> Child {
+    Command::new(program())
+        .env("HGL_AI_HOST_FILE", host_file)
+        .env("HGL_AI_LOG", "info")
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+/// What `story` gives, while the program runs.
+async fn beside<T>(child: &mut Child, story: impl Future<Output = T>) -> T {
+    tokio::select! {
+        status = child.wait() => panic!("adaptor exited {status:?}"),
+        done = story => done,
+    }
 }
 
 async fn next(events: &mut Deliveries, kind: &str) -> Message {
@@ -218,23 +262,18 @@ async fn signed_deliveries_after_catch_up_and_restart() {
         .await
         .unwrap();
     let server = tokio::spawn(async move { axum::serve(api, router).await.unwrap() });
-    let addr = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let url = format!("http://{addr}/hook");
     let dir = tempfile::tempdir().unwrap();
     let private = |name: &str, text: &str| private(dir.path(), name, text);
-    let settings = json!({"forge":{
-        "hub":{"url":hub.url(),"credential":private("key",&hub.credential("forge").render())},
-        "url":url,"api_base":base,"owner":"owner","repositories":["demo"],"main_branch":"main",
-        "review_bot":"advisory","events":["issues","issue_label","issue_comment","pull_request_label","pull_request_review"],
-        "ready":[{"repo":"demo","writer_id":7,"scope":[{"label":"ready","paths":["units/demo/"]}]}],
-        "find":{"dir":dir.path().join("copy"),"pace_ms":1},
-        "token_file":private("token","fixture"),"secret_file":private("sign",SECRET)
-    }});
-    let config = private("host.toml", &toml::to_string(&settings).unwrap());
+    let subscribed = [
+        "issues",
+        "issue_label",
+        "issue_comment",
+        "pull_request_label",
+        "pull_request_review",
+    ];
+    let rows =
+        json!([{"repo":"demo","writer_id":7,"scope":[{"label":"ready","paths":["units/demo/"]}]}]);
+    let (config, url) = host_file(&hub, dir.path(), &base, &subscribed, rows);
     let settings = json!({"hub":{"url":hub.url(),
         "credential":private("operator",&hub.credential("operator").render())}});
     let caller = private("caller.toml", &toml::to_string(&settings).unwrap());

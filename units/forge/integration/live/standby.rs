@@ -1,11 +1,13 @@
 //! A roll of the built program: two on one webhook address (hgl-ai#7291).
 use super::*;
-use tokio::process::Child;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::Notify;
 
 const DATE: &str = "2026-12-18T17:00:00Z";
 
-/// A repository with the open issue 12, whose comments 4 to 6 the webhooks tell of.
-fn forge() -> Router {
+/// A repository with the open issue 12, whose comments 4 to 7 the webhooks tell of. The
+/// answer for comment 6 waits: `asked` is told of the question, and `answer` lets it go.
+fn forge(asked: Arc<Notify>, answer: Arc<Notify>) -> Router {
     let comment = |id: u64| {
         let row = json!({"id":id,"body":"one","updated_at":DATE}).to_string();
         get(move || async move { row })
@@ -22,7 +24,15 @@ fn forge() -> Router {
         )
         .route(&format!("{comments}/4"), comment(4))
         .route(&format!("{comments}/5"), comment(5))
-        .route(&format!("{comments}/6"), comment(6))
+        .route(
+            &format!("{comments}/6"),
+            get(move || async move {
+                asked.notify_one();
+                answer.notified().await;
+                json!({"id":6,"body":"one","updated_at":DATE}).to_string()
+            }),
+        )
+        .route(&format!("{comments}/7"), comment(7))
         .fallback(|| async { ([("x-total-count", "0")], "[]") })
 }
 
@@ -31,11 +41,16 @@ fn issue() -> Value {
         "created_at":DATE,"updated_at":DATE})
 }
 
-/// As a service manager does. The program then ends without an error.
-async fn stop(mut child: Child) {
+/// SIGTERM, as a service manager sends it.
+fn term(child: &Child) {
     let pid = child.id().unwrap().try_into().unwrap();
     // SAFETY: the child is not waited for yet, so the ID is its own.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+}
+
+/// The program ends without an error.
+async fn stop(mut child: Child) {
+    term(&child);
     let ended = child.wait().await.unwrap();
     assert!(ended.success(), "{ended:?}");
 }
@@ -49,53 +64,58 @@ async fn a_second_program_stands_by_and_takes_the_webhooks_once_the_first_one_en
     let mut events = reader.consume("observe", &all).await.unwrap();
     let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/api/v1", api.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(api, forge()).await.unwrap() });
-    let hook = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/hook", hook.local_addr().unwrap());
-    drop(hook);
-
+    let (asked, answer) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let router = forge(asked.clone(), answer.clone());
+    let server = tokio::spawn(async move { axum::serve(api, router).await.unwrap() });
     let dir = tempfile::tempdir().unwrap();
-    let private = |name: &str, text: &str| private(dir.path(), name, text);
-    let settings = json!({"forge":{
-        "hub":{"url":hub.url(),"credential":private("key",&hub.credential("forge").render())},
-        "url":url,"api_base":base,"owner":"owner","repositories":["demo"],"main_branch":"main",
-        "review_bot":"advisory","events":["issue_comment"],
-        "find":{"dir":dir.path().join("copy"),"pace_ms":1},
-        "token_file":private("token","fixture"),"secret_file":private("sign",SECRET)
-    }});
-    let config = private("host.toml", &toml::to_string(&settings).unwrap());
-    let start = || {
-        let mut program = Command::new(program());
-        let program = program.env("HGL_AI_HOST_FILE", &config).kill_on_drop(true);
-        program.spawn().unwrap()
-    };
+    let (config, url) = host_file(&hub, dir.path(), &base, &["issue_comment"], json!([]));
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::new();
-    let commented = async |id: u64, events: &mut Deliveries| {
+    let told = async |id: u64| {
         let told = json!({"repository":{"full_name":"owner/demo"},"action":"created",
             "issue":issue(),"comment":{"id":id,"body":"one"}});
         assert_eq!(post(&client, &url, "issue_comment", told, true).await, 204);
+    };
+    let commented = async |id: u64, events: &mut Deliveries| {
+        told(id).await;
         assert_eq!(next(events, "comment").await.body["comment"], id);
     };
+    let up = async |child: &mut Child, events: &mut Deliveries| {
+        let pid = child.id().unwrap();
+        let up = beside(child, next(events, "up")).await;
+        assert_eq!(up.body["pid"], pid);
+    };
 
-    let first = start();
-    next(&mut events, "up").await;
+    let mut first = adaptor(&config);
+    up(&mut first, &mut events).await;
     // One that is stopped as a standby costs the first one nothing.
-    let stopped = start();
-    let up = next(&mut events, "up").await;
-    assert_eq!(up.body["pid"], stopped.id().unwrap());
+    let mut stopped = adaptor(&config);
+    up(&mut stopped, &mut events).await;
     stop(stopped).await;
-    commented(4, &mut events).await;
+    beside(&mut first, commented(4, &mut events)).await;
 
-    let second = start();
-    let up = next(&mut events, "up").await;
-    assert_eq!(up.body["pid"], second.id().unwrap());
-    commented(5, &mut events).await;
-    stop(first).await;
+    let mut second = adaptor(&config);
+    up(&mut second, &mut events).await;
+    beside(&mut first, commented(5, &mut events)).await;
+    // The first one is stopped while it answers a webhook. It still does, and only then the
+    // second one has the address.
+    let mut log = BufReader::new(first.stderr.take().unwrap()).lines();
+    let ending = async {
+        asked.notified().await;
+        term(&first);
+        while let Some(line) = log.next_line().await.unwrap() {
+            if line.contains("those that run are answered") {
+                break;
+            }
+        }
+        answer.notify_one();
+    };
+    tokio::join!(told(6), ending);
+    assert_eq!(next(&mut events, "comment").await.body["comment"], 6);
+    assert!(first.wait().await.unwrap().success());
     // It comes up again once it serves.
-    let up = next(&mut events, "up").await;
-    assert_eq!(up.body["pid"], second.id().unwrap());
-    commented(6, &mut events).await;
+    up(&mut second, &mut events).await;
+    beside(&mut second, commented(7, &mut events)).await;
     stop(second).await;
     server.abort();
 }

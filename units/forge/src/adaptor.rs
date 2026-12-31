@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::Sha256;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 use url::{Host, Url};
 
 use super::ForgejoForge;
@@ -380,9 +380,28 @@ impl Receiver {
             () = &mut stop => return Ok(()),
             loaded = load(&ingress) => loaded?,
         }
+        let listener = listener.into_std()?;
+        // The address stays this adaptor's until it ends, also once it takes no webhook.
+        let _held = listener.try_clone()?;
+        let listener = TcpListener::from_std(listener)?;
+        let (close, closed) = oneshot::channel::<()>();
+        let mut served = std::pin::pin!(serve(listener, ingress.clone(), closed));
         tokio::select! {
-            result = serve(listener, ingress.clone()) => result?,
-            result = work(ingress, stop) => result?,
+            result = &mut served => return Ok(result?),
+            result = work(ingress.clone(), stop) => result?,
+        }
+        // Forgejo does not send a webhook again, so those that have begun are answered. All
+        // else goes on from the documents at the next start.
+        tracing::info!("stopping: no new webhook, and those that run are answered");
+        let _ = close.send(());
+        let (clock, drain_s) = (ingress.hub.clock(), ingress.standby.now().0.drain_s);
+        let end = clock.now() + Duration::from_secs(drain_s.into());
+        tokio::select! {
+            biased;
+            result = served => result?,
+            () = clock.until(end) => {
+                tracing::warn!("a webhook is not answered in {drain_s}s: it is cut");
+            }
         }
         Ok(())
     }
@@ -392,9 +411,16 @@ impl Receiver {
     }
 }
 
-async fn serve(listener: TcpListener, ingress: Arc<Ingress>) -> std::io::Result<()> {
+/// Until `closed`, and then until each webhook that has begun is answered.
+async fn serve(
+    listener: TcpListener,
+    ingress: Arc<Ingress>,
+    closed: oneshot::Receiver<()>,
+) -> std::io::Result<()> {
     let router = Router::new().fallback(receive).with_state(ingress);
-    axum::serve(listener, router).await
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async { drop(closed.await) })
+        .await
 }
 
 /// What a stop left, and what came since.
@@ -438,7 +464,7 @@ async fn work(
     workers.spawn(later::work(ingress.clone()));
     workers.spawn(find_work(ingress.clone()));
     let hub = Arc::new(later::LaterHub::new(ingress.clone()));
-    let mut running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), hub)
+    let started = Service::new(ROLE, env!("CARGO_PKG_VERSION"), hub)
         .consume(&[
             ready::SUBJECT,
             tiers::SUBJECT,
@@ -450,8 +476,12 @@ async fn work(
             receipts::DONE,
         ])
         .ways(&["read"])
-        .start(read::Reader(ingress.clone()))
-        .await?;
+        .start(read::Reader(ingress.clone()));
+    let mut running = tokio::select! {
+        biased;
+        () = &mut stop => return Ok(()),
+        started = started => started?,
+    };
     let service = async move {
         let stopped = tokio::select! {
             biased;

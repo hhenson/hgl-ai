@@ -173,6 +173,36 @@ async fn it_is_not_ready_before_it_has_read_the_events_that_no_start_has_read() 
     assert_eq!(rig.state.lock().unwrap().posts, 0);
 }
 
+/// Neither has a saved place, and each finds the documents of the other in its way.
+#[tokio::test(start_paused = true)]
+async fn two_that_read_the_same_kind_at_once_both_go_on() {
+    let rig = Rig::new();
+    let bridge = json!({"unit":"bridge","identity":"bridge","per_host":true});
+    rig.bus.rights(&bridge);
+    rig.bus.grant("bridge", "evt.roles.>");
+    let bridge = rig.bus.connect("bridge.host-a");
+    let read = designer_read(receipts::DONE, "new", 0, "Here is the read.");
+    bridge.publish(read_draft(read)).await.unwrap();
+    let saved = format!("doc.forge.receipt.{}", crate::fact::digest(&"new"));
+    let first = start(&rig.bus, &rig.state);
+    // The first one is about to save the event, and later the place of a kind.
+    for held in [saved.as_str(), "doc.forge.contract-read-done"] {
+        rig.bus.drop_docs();
+        let gate = rig.bus.gate(&format!("create:{held}"));
+        let second = async {
+            gate.reached().await;
+            receipts::catch_up(&rig.ingress, missed::Which::New)
+                .await
+                .unwrap();
+            assert!(rig.saved(held).await);
+            gate.open();
+        };
+        let (loaded, ()) = tokio::join!(super::load(&first), second);
+        loaded.unwrap();
+        assert!(rig.saved("doc.forge.contract-read-done").await);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_address_that_is_free_or_cannot_be_bound_makes_no_standby() {
     let rig = Rig::new();
@@ -192,6 +222,8 @@ fn the_figures_have_bounds() {
         "look_again_ms = 60001",
         "return_after_s = 0",
         "return_after_s = 301",
+        "drain_s = 0",
+        "drain_s = 61",
     ] {
         assert!(figures(wrong).is_err(), "{wrong}");
     }

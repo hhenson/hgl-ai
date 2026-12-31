@@ -3,7 +3,7 @@
 //! that was saved.
 use hgl_ai_kit::{EventStep, Hub, HubError, Message, Place, Revision, hub::EVENTS};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -168,6 +168,15 @@ impl Missed {
     }
 }
 
+/// Save the document of an event. One that is there by now was made of the same event, by
+/// another adaptor that started at the same time (hgl-ai#7291).
+pub(super) async fn create(hub: &dyn Hub, key: &str, value: Value) -> Result<(), HubError> {
+    match hub.doc_create(key, value).await {
+        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) struct Scan<'a> {
     missed: &'a Missed,
     hub: &'a dyn Hub,
@@ -211,11 +220,24 @@ impl Scan<'_> {
             seq: self.at.seq,
             left_out: self.left_out,
         });
+        let mut left_out = self.left_out;
         match self.revision {
-            Some(revision) => self.hub.doc_update(name, through, revision).await?,
-            None => self.hub.doc_create(name, through).await?,
-        };
-        self.missed.left_out.store(self.left_out, Ordering::Relaxed);
+            Some(revision) => {
+                self.hub.doc_update(name, through, revision).await?;
+            }
+            None => match self.hub.doc_create(name, through).await {
+                Ok(_) => (),
+                // Another adaptor read the kind at the same time and was first. Its place
+                // stands for both, with what it left out.
+                Err(HubError::Conflict { .. }) => {
+                    let saved = self.hub.doc_get(name).await?;
+                    let saved = saved.and_then(|doc| serde_json::from_value(doc.value).ok());
+                    left_out = saved.map_or(0, |through: Through| through.left_out);
+                }
+                Err(error) => return Err(error),
+            },
+        }
+        self.missed.left_out.store(left_out, Ordering::Relaxed);
         *self.missed.at.lock().unwrap() = None;
         Ok(())
     }

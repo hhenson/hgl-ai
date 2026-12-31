@@ -9,7 +9,7 @@ use super::{
     closes::{Closes, Turn},
     due::{Due, Job, Trouble},
     figures::Source,
-    missed::{Missed, Which},
+    missed::{Missed, Which, create},
     ready, receipts, risk, sync,
 };
 use crate::{
@@ -438,7 +438,7 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, mut landed: Landed) -> crate::Re
         if landed.issue.is_none() {
             landed.issue = bound_issue(hub, repo, landed.pr).await?;
         }
-        let saved = hub.doc_create(&key, json!(landed)).await;
+        let saved = create(hub, &key, json!(landed)).await;
         saved.map_err(unsaved)?;
     }
     ingress.landings.add(landed, hub.clock().now());

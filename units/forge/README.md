@@ -1478,13 +1478,18 @@ and comes again after `return_after_s`.
    works on. Until it is done the health check `standby` fails and says `reads EVT for KIND,
    at N of M`, so under `Type=notify` the service manager is not told that it is ready.
    `TimeoutStartSec` has to allow for that: a read that is cut begins again.
-2. Then `standby` is ok, and the first one can be stopped. At SIGTERM that one finishes what
-   it runs within `[kit] stop_for`, and has the address until it ends.
+   If the first one still reads such a kind itself, the place that is saved first counts for
+   both.
+2. Then `standby` is ok, and the first one can be stopped. At SIGTERM that one finishes its
+   message or request within `[kit] stop_for`, and takes webhooks meanwhile. Then it takes no
+   new one and answers those that have begun, within `drain_s`. It has the address until it
+   ends. Its workers are cut where they are: what they do is in documents, and the next one
+   goes on from there. Keep `stop_for` and `drain_s` together under `TimeoutStopSec`.
 3. The standby binds the address, reads what came since, publishes `up` again with a new ID
    and takes the queue.
 
-A webhook between the end of the first one and the bind is refused, and one that comes
-before the read is done waits. The scan of the open items then states what such a webhook
+A webhook that comes while the first one ends, or before the bind, is refused, and one that
+comes before the read is done waits. The scan of the open items then states what such a webhook
 told, but for an inline review comment and a comment on a closed item.
 
 SIGTERM ends a standby at once. If the address cannot be bound for another reason than that
@@ -1496,6 +1501,7 @@ standby, and health answers only once all of EVT that is due is read.
 [forge.standby]
 look_again_ms = 200   # the address is tried again after this (1 to 60000)
 return_after_s = 1    # a request that it gives back comes again after this (1 to 300)
+drain_s = 10          # at a stop, webhooks that have begun have so long to end (1 to 60)
 ```
 
 The table is read again at each use. A value that is not valid leaves the last good ones in

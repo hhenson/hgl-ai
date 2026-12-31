@@ -184,17 +184,24 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, wanted: &Wanted) -> Result<(), H
 // newer one, changes nothing.
 async fn save(hub: &dyn Hub, wanted: &Wanted) -> Result<bool, HubError> {
     let key = wanted.key();
-    match hub.doc_get(&key).await? {
-        None => hub.doc_create(&key, json!(wanted)).await?,
-        Some(doc) => {
-            let saved = serde_json::from_value::<Wanted>(doc.value).ok();
-            if let Some(saved) = saved.filter(|saved| saved.at >= wanted.at) {
-                return Ok(!saved.settled);
+    loop {
+        let written = match hub.doc_get(&key).await? {
+            None => hub.doc_create(&key, json!(wanted)).await,
+            Some(doc) => {
+                let saved = serde_json::from_value::<Wanted>(doc.value).ok();
+                if let Some(saved) = saved.filter(|saved| saved.at >= wanted.at) {
+                    return Ok(!saved.settled);
+                }
+                hub.doc_update(&key, json!(wanted), doc.revision).await
             }
-            hub.doc_update(&key, json!(wanted), doc.revision).await?
+        };
+        match written {
+            Ok(_) => return Ok(true),
+            // Another adaptor that starts, or the worker, wrote it meanwhile: look again.
+            Err(HubError::Conflict { .. }) => (),
+            Err(error) => return Err(error),
         }
-    };
-    Ok(true)
+    }
 }
 
 /// Before the first event: what a stop left, and each decision in EVT since the last
