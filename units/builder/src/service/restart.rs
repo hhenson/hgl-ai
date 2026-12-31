@@ -160,6 +160,9 @@ impl Worker {
                 self.recover(h.as_ref(), &id, None).await?;
             } else {
                 self.keep(h.as_ref(), &d.value).await;
+                if d.value.get("final_progress").is_some() {
+                    self.retry_final_progress(h.as_ref(), d).await?;
+                }
             }
         }
         Ok(())

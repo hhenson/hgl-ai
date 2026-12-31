@@ -1005,53 +1005,50 @@ async fn a_build_outlives_the_progress_that_the_hub_does_not_take() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn final_progress_retries_before_publishing_the_result() {
-    let mut site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    let memory = site.memory.clone();
-    let name = key(FIRST);
-    let h = Faulty::picked(&site.h, move |call, doc, value| {
-        if call == "put" && doc == name && value["status"] == "pass" && value["published"] != true {
-            memory.cut("evt.builder.progress", 0);
+async fn a_progress_rejection_leaves_the_result_and_note_deliverable() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let h = Faulty::picked(&site.h, |call, name, _| {
+        if call == "publish" && name == "evt.builder.progress" {
+            Fault::Invalid
+        } else {
+            Fault::No
         }
-        Fault::No
     });
-    site.worker.submit(h, site.ask(FIRST)).await.unwrap();
-    let ended = site.ended(FIRST).await;
-    assert_eq!(ended["status"], "pass");
-    assert!(ended["final_progress"].is_object());
-    let retry = chrono::Duration::from_std(crate::waits::Waits::default().result_retry).unwrap();
-    let clock = &site.clock;
-    let armed = &mut site.armed;
-    let mut retried = false;
-    let advance = async {
-        while let Some(wait) = armed.recv().await {
-            if wait == retry {
-                retried = true;
-                clock.advance(retry);
-            }
-        }
-    };
-    tokio::select! {
-        () = site.worker.drained() => {},
-        () = advance => unreachable!("the site has the clock"),
-    }
-    assert!(retried);
+    let mut row = record(FIRST, "pass");
+    row["notify"] = "seat-a".into();
+    row["purpose"] = "iterate".into();
+    let fields = json!({"name":"steps","value":1,"total":1});
+    row["final_progress"] = json!({
+        "work":{"kind":"build","id":FIRST},
+        "platform":"linux-x86_64",
+        "fields":[fields]
+    });
+    site.h.doc_create(&key(FIRST), row).await.unwrap();
+    site.worker.reconcile_runs(h).await.unwrap();
 
+    let ended = site.saved(FIRST).await;
+    assert_eq!(ended["status"], "pass");
+    assert_eq!(ended["published"], true);
+    assert!(ended["final_progress"].is_object());
+    let stored = site.memory.stored();
+    let subjects: Vec<_> = stored.iter().map(|m| m.subject.as_str()).collect();
+    assert!(subjects.contains(&BUILT));
+    assert!(subjects.contains(&"note.seat-a"));
+    assert!(!subjects.contains(&"evt.builder.progress"));
+
+    // The regular scan can deliver the marker when the subject becomes writable.
+    for _ in 0..2 {
+        site.worker.discover_ends(site.h.as_ref()).await.unwrap();
+    }
     let events: Vec<_> = site
         .memory
         .stored()
         .into_iter()
         .map(|m| m.decode().unwrap())
-        .filter(|m| m.env.id == format!("progress-final-{FIRST}") || m.env.kind == BUILT)
+        .filter(|m| m.env.id == format!("progress-final-{FIRST}"))
         .collect();
-    let steps = ended["steps"].as_array().unwrap().len();
-    assert_eq!(events.len(), 2);
-    assert_eq!(
-        events[0].body["fields"][0],
-        json!({"name":"steps","value":steps,"total":steps})
-    );
-    assert_eq!(events[1].env.kind, BUILT);
-    assert!(events[1].body.get("final_progress").is_none());
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].body["fields"][0], fields);
     assert!(site.saved(FIRST).await.get("final_progress").is_none());
 }
 

@@ -142,6 +142,54 @@ pub(super) fn not_run(h: &dyn Hub, r: &mut Value, reason: &str, cause: Option<&s
     r["ended_at"] = utc_stamp(h.clock().now()).into();
 }
 
+/// The final snapshot is independent of the terminal result. Keep it in the row
+/// until the hub accepts it, with the same ID on each attempt.
+async fn send_final_progress(h: &dyn Hub, r: &Value, id: &str) -> bool {
+    let Some(body) = r.get("final_progress") else {
+        return false;
+    };
+    let event = Draft::new("evt.builder.progress", body.clone())
+        .id(format!("progress-final-{id}"))
+        .about(change(r));
+    match h.publish(event).await {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%id, %error, "final progress is still owed");
+            false
+        }
+    }
+}
+
+impl Worker {
+    pub(super) async fn retry_final_progress(&self, h: &dyn Hub, mut doc: Doc) -> Result<()> {
+        let id = field(&doc.value, "id")?;
+        if send_final_progress(h, &doc.value, id).await {
+            doc.value.as_object_mut().unwrap().remove("final_progress");
+            match h.doc_update(&doc.name, doc.value, doc.revision).await {
+                Ok(_) | Err(HubError::Conflict { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn retry_published_progress(
+        &self,
+        h: &dyn Hub,
+        history: &hgl_ai_kit::HeldDocs,
+    ) {
+        for doc in history.values().filter(|doc| {
+            doc.value["host"] == self.lane.cfg.host
+                && doc.value["published"] == true
+                && doc.value.get("final_progress").is_some()
+        }) {
+            if let Err(error) = self.retry_final_progress(h, doc.as_ref().clone()).await {
+                tracing::warn!(name = %doc.name, %error, "cannot settle final progress");
+            }
+        }
+    }
+}
+
 pub(super) async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
     if r["published"] == true {
         return Ok(());
@@ -153,13 +201,8 @@ pub(super) async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<
         return Err(IdTaken.into());
     }
     let mut body = r.clone();
-    // Retry with the same ID if the publish or the later result write lost its answer.
-    if let Some(final_progress) = body.as_object_mut().unwrap().remove("final_progress") {
-        let event = Draft::new("evt.builder.progress", final_progress)
-            .id(format!("progress-final-{id}"))
-            .about(change(r));
-        h.publish(event).await?;
-    }
+    let sent_progress = send_final_progress(h, r, id).await;
+    body.as_object_mut().unwrap().remove("final_progress");
     for k in [
         "gate_plan",
         "gate",
@@ -277,11 +320,13 @@ pub(super) async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<
             return Ok(());
         }
         latest.value["published"] = true.into();
-        latest
-            .value
-            .as_object_mut()
-            .unwrap()
-            .remove("final_progress");
+        if sent_progress {
+            latest
+                .value
+                .as_object_mut()
+                .unwrap()
+                .remove("final_progress");
+        }
         match h
             .doc_update(&latest.name, latest.value, latest.revision)
             .await
