@@ -273,7 +273,7 @@ impl Choice {
         let mut body = self.build(units, read, local)?;
         // Those are for a Ready alone.
         body.as_object_mut().unwrap().remove("ready_alternatives");
-        let unit = body["unit"].as_str().unwrap_or_default();
+        let unit = self.unit(units)?;
         let compiles = tests.is_empty();
         let name = if compiles {
             "recipe.toml"
@@ -295,6 +295,18 @@ impl Choice {
         }
         let text = text.with_context(|| format!("there is no {path} with the steps to name"))?;
         let all = steps(&text, &path)?;
+        // The tester would skip them, and could pass the run on the others (hgl-ai#7437).
+        let left_out: Vec<_> = all
+            .iter()
+            .filter(|step| tests.contains(&step.name))
+            .filter_map(|step| step.left_out(unit))
+            .collect();
+        ensure!(
+            left_out.is_empty(),
+            "a run of named tests has only steps of {path} without `on` or with `main` in it, so \
+             it leaves out {}. Nothing was asked for: name the other tests alone",
+            left_out.join("; ")
+        );
         let asked = |step: &&Step| compiles || tests.contains(&step.name);
         // The builder places the rest of the repository by its recipe. Where the steps differ
         // by platform or processor, they are named for one that has to be named with them.
@@ -335,7 +347,11 @@ impl Choice {
             on => format!(" for {on}"),
         };
         if let Some(test) = tests.iter().find(|t| !fit.contains(&t.as_str())) {
-            bail!("{path} has no step {test}{on}, only: {}", fit.join(", "));
+            // No name that the next ask would be refused for.
+            let known = all.iter().filter(|s| s.runs_on(os, arch));
+            let known = known.filter(|step| step.left_out(unit).is_none());
+            let known: Vec<_> = known.map(|step| step.name.as_str()).collect();
+            bail!("{path} has no step {test}{on}, only: {}", known.join(", "));
         }
         ensure!(!fit.is_empty(), "{path} has no step{on}");
         if compiles {
@@ -345,16 +361,39 @@ impl Choice {
     }
 }
 
-/// What a build or test recipe says of where a step runs. The rest is the builder's.
+/// What a build or test recipe says of where and when a step runs. The rest is the builder's.
 #[derive(serde::Deserialize)]
 struct Step {
     name: String,
     run: toml::Value,
     platforms: Option<Vec<String>>,
     arch: Option<Vec<String>>,
+    on: Option<Vec<String>>,
 }
 
 impl Step {
+    /// The step, its `on` and what runs it, where a run of named tests leaves it out. That run
+    /// has the tester's trigger `full`, which selects what has no `on` or has `main` in it.
+    fn left_out(&self, unit: &str) -> Option<String> {
+        let on = self.on.as_ref()?;
+        let has = |name: &str| on.iter().any(|t| t == name);
+        if has("main") {
+            return None;
+        }
+        // The test plan of a repository has the steps for pull requests, and the whole tests of
+        // a unit those for a release too.
+        let ready = has("pull-request")
+            || (unit != REPOSITORY && !has("train") && on.iter().any(|t| t != "nightly"));
+        let by = if ready {
+            "a Ready runs it"
+        } else if has("train") {
+            "the landing runs it"
+        } else {
+            "if the change needs it, ask the operator"
+        };
+        Some(format!("{} (on: {}; {by})", self.name, on.join(", ")))
+    }
+
     fn is_limited(&self) -> bool {
         self.platforms.is_some() || self.arch.is_some() || self.run.is_table()
     }
@@ -830,6 +869,53 @@ mod tests {
         assert!(
             steps("s3cret = [", "recipe.toml").is_err_and(|e| !e.to_string().contains("s3cret"))
         );
+    }
+
+    #[test]
+    fn a_trial_refuses_each_named_test_that_its_trigger_leaves_out() {
+        const TESTS: &str = "[[step]]\nname = 'unit'\nrun = 'a'\n\
+            [[step]]\nname = 'main'\nrun = 'a'\non = ['main', 'nightly']\n\
+            [[step]]\nname = 'pull'\nrun = 'a'\non = ['pull-request', 'nightly']\n\
+            [[step]]\nname = 'train'\nrun = 'a'\non = ['train']\n\
+            [[step]]\nname = 'tag'\nrun = 'a'\non = ['release']\n\
+            [[step]]\nname = 'night'\nrun = 'a'\non = ['nightly']\nplatforms = ['macos']\n";
+        const ASK: &str = "if the change needs it, ask the operator";
+        const READY: &str = "a Ready runs it";
+        let trial = |unit: &str, tests: &[&str]| {
+            let choice = Choice::new(Some(unit.into()), None).unwrap();
+            let tests: Vec<_> = tests.iter().map(|t| (*t).to_owned()).collect();
+            let local = Platform::parse("linux-x86_64").unwrap();
+            let listed = |_: &str| Ok(Some(BOTH.to_owned()));
+            let file = |_: &str| Ok(Some(TESTS.to_owned()));
+            choice
+                .trial_of(true, listed, file, &local, ("demo", &tests))
+                .map_err(|e| e.to_string())
+        };
+        for (unit, tag) in [("demo", READY), ("kit", READY), (REPOSITORY, ASK)] {
+            assert!(trial(unit, &["unit", "main"]).is_ok(), "{unit}");
+            for (test, on, by) in [
+                ("pull", "pull-request, nightly", READY),
+                ("train", "train", "the landing runs it"),
+                ("tag", "release", tag),
+                // Told before its platform: there it would be refused as well.
+                ("night", "nightly", ASK),
+            ] {
+                let why = trial(unit, &[test]).unwrap_err();
+                let row = format!("leaves out {test} (on: {on}; {by}). Nothing");
+                assert!(why.contains(&row), "{unit}: {why}");
+            }
+        }
+        // One that would run does not carry the others, and each of those is named.
+        let why = trial("demo", &["unit", "pull", "train"]).unwrap_err();
+        assert!(
+            why.contains("out pull (on: ") && why.contains("; train (on: "),
+            "{why}"
+        );
+        // A wrong name is answered with those that can be asked for.
+        let why = trial("demo", &["other"]).unwrap_err();
+        assert!(why.ends_with("only: unit, main"), "{why}");
+        // Without tests the steps are the builder's.
+        assert!(trial("demo", &[]).is_ok());
     }
 
     #[test]
