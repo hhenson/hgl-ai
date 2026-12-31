@@ -14,6 +14,7 @@ bridge	activity.GAP	TimeDelta::minutes(2)	constant	no	move: operating limit #761
 bridge	activity.MAX_FILE	4 << 10	constant	no	rights: input or resource ceiling	bridge/activity:MAX_FILE
 bridge	activity.REFRESH	TimeDelta::seconds(30)	constant	no	move: operating limit #7613	bridge/activity:REFRESH
 bridge	adaptors	empty	service	no	rights: trusted code or destination	bridge/lib:Options
+bridge	bridge_note_readers.per_minute	50	service	file	move: note readers inspected per minute by the background sweep #7613	bridge/tuning:Sweep
 bridge	cadence.SEARCH_DAYS	8 * 366	constant	no	move: operating limit #7613	bridge/cadence:SEARCH_DAYS
 bridge	command.LONGEST_ID	256	constant	no	move: operating limit #7613	bridge/command:LONGEST_ID
 bridge	contracts	ignored	service	no	retired: compatibility only	bridge/lib:Options
@@ -2240,6 +2241,7 @@ tester	peers.*.platform	required	service	file	rights: trusted code or destinatio
 tester	procs/macos.MAX_LISTINGS	8	constant	no	rights: input or resource ceiling	tester/procs/macos:MAX_LISTINGS
 tester	program_names	32	service	file	move: service policy #7629	tester/config:Figures
 tester	program_slots	2	service	file	move: service policy #7629	tester/config:Figures
+tester	progress_per_minute	4	service	file	move: ordinary progress events per minute per run #7629	tester/config:Figures
 tester	progress_wait_seconds	5	service	file	move: service policy #7629	tester/config:Figures
 tester	queue_stall_seconds	180	service	no	move: service policy #7629	tester/lane:Settings
 tester	reason.BLOCK	8	constant	no	move: operating limit #7629	tester/reason:BLOCK
