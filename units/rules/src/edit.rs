@@ -5,7 +5,7 @@ use crate::{
     redact::single_line,
     schema,
     screen::ScreenRule,
-    validate, waiver,
+    waiver,
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Message, Time, hub};
@@ -324,19 +324,20 @@ fn host_repo_key<'a>(
     names: &'a str,
     value: &Value,
 ) -> Result<Option<(&'a str, &'a str)>> {
-    let Some(spec) = validate::host_repo_field(section, field) else {
+    let Some(entry) = schema::host_repo_field(section, field) else {
         return Ok(None);
     };
     let Some((host, repo)) = names.split_once('.') else {
+        // Preserve the original whole-host author_cargo set and clear.
         ensure!(
-            spec.allow_host_row && (value.is_object() || value.is_null()),
+            (section, field) == ("roles", "author_cargo") && (value.is_object() || value.is_null()),
             "{key} expects {section}.{field}.HOST.REPO with {}",
-            spec.expected
+            schema::expected_entry(entry)
         );
         ensure!(
             value.is_null() || schema::host_repo_value(section, field, true, value),
             "{key} expects a map of repository names to {}",
-            spec.expected
+            schema::expected_entry(entry)
         );
         return Ok(None);
     };
@@ -351,7 +352,7 @@ fn host_repo_key<'a>(
     ensure!(
         value.is_null() || schema::host_repo_value(section, field, false, value),
         "{key} expects {}",
-        spec.expected
+        schema::expected_entry(entry)
     );
     Ok(Some((host, repo)))
 }
@@ -402,7 +403,7 @@ fn write(
         (None, sub)
     } else {
         let (f, k) = sub.split_once('.').with_context(|| {
-            if validate::host_repo_field(section, sub).is_some() {
+            if schema::host_repo_field(section, sub).is_some() {
                 format!("{key} expects {key}.HOST.REPO")
             } else {
                 "expected a map field and key".into()

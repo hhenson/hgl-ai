@@ -555,6 +555,26 @@ async fn test_slots_edit_one_repository_on_one_host() {
 }
 
 #[tokio::test]
+async fn a_step_map_keeps_its_whole_host_row() {
+    let (_, ctx) = fixture();
+    let row = json!({"compile.lib":2});
+    ok(
+        &ctx,
+        &set("jobs", "builder.jobs_by_step.host-1", row.clone()),
+    )
+    .await;
+    refuse(
+        &ctx,
+        &set("step", "builder.jobs_by_step.host-1.compile.lib", json!(3)),
+    )
+    .await;
+    assert_eq!(
+        current(&ctx).await["builder"]["jobs_by_step"]["host-1"],
+        row
+    );
+}
+
+#[tokio::test]
 async fn rules_set_and_clear_full_host_repository_pairs() {
     let (bus, ctx) = fixture();
     bus.only("req.rules.set", &["operator"]);

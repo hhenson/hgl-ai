@@ -298,38 +298,17 @@ pub fn warnings(doc: &Value, keys: &Value) -> Vec<String> {
     lines
 }
 
-pub struct HostRepoField {
-    pub expected: &'static str,
-    pub allow_host_row: bool,
-}
-
-/// Only these maps use repository names under a host. Other nested maps
-/// (such as jobs_by_step) have their own key syntax.
-pub fn host_repo_field(section: &str, field: &str) -> Option<HostRepoField> {
-    Some(match (section, field) {
-        ("builder", "test_slots") => HostRepoField {
-            expected: "an integer from 0 to 4294967295",
-            allow_host_row: false,
-        },
-        ("roles", "author_cargo") => HostRepoField {
-            expected: "true or false",
-            // Keep the existing whole-host set and clear commands.
-            allow_host_row: true,
-        },
-        _ => return None,
-    })
-}
-
 /// Per-host figures are read by host name. A stored invalid host key can be left
 /// in place or removed. Figures this version does not know are left alone.
 fn figure_hosts(section: &str, doc: &Value, old: &Value) -> Result<()> {
     for (figure, _) in map(&schema::sections()[section]["properties"]) {
+        let by_repo = schema::host_repo_field(section, figure).is_some();
         for (host, v) in map(&doc[section][figure]) {
             ensure!(
                 hub::is_host(host) || old[section][figure].get(host) == Some(v),
                 "{section}.{figure} needs a host name: 1 to 32 of a-z, 0-9 and -, not - first"
             );
-            if host_repo_field(section, figure).is_some() {
+            if by_repo {
                 for (repo, entry) in map(v) {
                     ensure!(
                         hub::is_repo(repo) || old[section][figure][host].get(repo) == Some(entry),

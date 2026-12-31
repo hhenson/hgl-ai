@@ -157,6 +157,15 @@ fn main() {
             &mut schemas,
         );
     }
+    // The editor classifies pair fields by the request key. A write must
+    // also fit the event key before the writer can commit its document.
+    let request = &schemas["req.rules.set.v2"]["properties"]["key"];
+    let event = &schemas["evt.rules.changed.v2"]["properties"]["keys"]["items"];
+    assert_eq!(
+        request["pattern"].as_str().unwrap(),
+        event["pattern"].as_str().unwrap(),
+        "rules request and event key patterns must agree"
+    );
     fs::write(
         out.join("schemas.json"),
         serde_json::to_vec(&schemas).unwrap(),
