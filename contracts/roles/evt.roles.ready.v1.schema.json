@@ -66,11 +66,13 @@
       "description": "Added (hgl-ai#7206): the passing release run that made this Ready and the build that it tested, written by roles from the note.test admitted to its turn (`id`, `build`) and never from the author's words. It is a pointer and proves no pass: a reader takes the pass from the tester's own verdict (evt.tester.verdict) on this run, with the same `build` and with `head` equal to env.about.head, and only while that work is in force. Roles omits it where no pass made the Ready: by `override`, from the pin updater, and where a `rule` whose `needs` lacks `tested-alone` sent it with no pass. Where the pass of an earlier wait made a Ready under such a rule, roles states `tested` beside the `rule`, and a reader uses it by the same checks against the verdict. Only an `override` makes a reader ignore it. The bridge omits it when it projects a Ready to a followed head (doc.bridge.follow.v1): the run is of the earlier head, and a clean merge proves no equivalence. An older Ready has none, which says nothing of its tests: a reader then does as it did before this field.",
       "properties": {
         "run": {
-          "$ref": "../builder/summary.v1.schema.json#/properties/id",
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
           "description": "The tester's run."
         },
         "build": {
-          "$ref": "../builder/summary.v1.schema.json#/properties/id",
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
           "description": "The build that the run tested."
         }
       },
