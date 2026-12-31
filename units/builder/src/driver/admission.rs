@@ -504,6 +504,9 @@ pub(crate) fn live_rss(steps: &[(&str, Duration)]) -> Vec<Option<u64>> {
         let process = crate::procs::Process::open(pid)?;
         let step = match process.carried(crate::container::NONCE_ENV, &nonces) {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if !holds_memory(&std::fs::read_to_string(format!("/proc/{pid}/status"))?) {
+                    return Ok(Reading::Other);
+                }
                 let cgroup = crate::procs::cgroup(pid)?;
                 let start = process.start_token()?;
                 let may_be = |i: &usize| may_be_the_steps(&own, &cgroup, start, steps[*i].1);
@@ -532,6 +535,13 @@ pub(crate) fn live_rss(steps: &[(&str, Duration)]) -> Vec<Option<u64>> {
         sums[*i] = sum;
     }
     sums
+}
+
+/// Whether the process of this `/proc/PID/status` has an address space. One that exits has
+/// given it back, and from then on Linux hides its environment. A large compiler stays so
+/// for some 80 ms, and with many of them there is nearly always one on the host.
+fn holds_memory(status: &str) -> bool {
+    status.lines().any(|line| line.starts_with("RssAnon:"))
 }
 
 /// Whether a process that may not be read can be of a step launched at `launched`. It is
@@ -4235,6 +4245,17 @@ mod tests {
         assert_eq!(residency(Err(ErrorKind::Other.into()), 1, none), [None]);
         let hold = Hold::new(60, 55, None, None);
         assert_eq!((hold.charged, hold.growth), (60, 0), "whole, no share");
+    }
+
+    /// A compiler that exits is hidden while its memory goes back, and it is no step's.
+    #[test]
+    fn a_process_that_exits_holds_no_memory() {
+        let own = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        assert_eq!(holds_memory(&own), cfg!(target_os = "linux"));
+        let running = "Name:\tcc1plus\nState:\tR (running)\nVmRSS:\t  900 kB\nRssAnon:\t  800 kB\nThreads:\t1\n";
+        assert!(holds_memory(running));
+        let exits = "Name:\tcc1plus\nState:\tR (running)\nThreads:\t1\n";
+        assert!(!holds_memory(exits));
     }
 
     /// hgl-ai#3008: a detached helper that may not be read has no parent of the step, so
