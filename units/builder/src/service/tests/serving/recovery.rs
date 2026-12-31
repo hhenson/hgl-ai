@@ -97,10 +97,10 @@ async fn fresh_marked_after_takeover_reaches_the_new_owner() {
                     .unwrap();
             }
             mark.open();
-            ownership
+            ownership.abort_handle()
         };
         let fresh = site.worker.again(site.h.clone(), &ask, &old, "fresh");
-        let (reply, ownership) = tokio::join!(fresh, takeover);
+        let (reply, stop_owner) = tokio::join!(fresh, takeover);
         let answer = reply.unwrap().value.unwrap();
         let id = field(&answer, "id").unwrap();
         assert_eq!(id != by, collision);
@@ -115,7 +115,7 @@ async fn fresh_marked_after_takeover_reaches_the_new_owner() {
                 .await
         );
         assert!(next.active.lock().unwrap().contains_key(id));
-        ownership.abort();
+        stop_owner.abort();
     }
 }
 
