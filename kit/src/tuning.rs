@@ -54,6 +54,8 @@ pub struct Tuning {
     /// again after this many beats without a change. Every reader of the event
     /// pays for each.
     pub state_beats: u32,
+    /// A control seat repeats its unchanged state after this many seconds.
+    pub seat_alive_s: u32,
     /// A late note for a clearing that is not marked yet is looked at again
     /// after this.
     pub late_note_s: u32,
@@ -134,6 +136,7 @@ impl Default for Tuning {
             quiet_beats: 10,
             note_reader_idle_s: LEAST_NOTE_READER_IDLE_S,
             state_beats: 20,
+            seat_alive_s: 600,
             late_note_s: 30,
             hub_retry_s: 2,
             seat_lease_s: LEAST_LEASE_S,
@@ -221,13 +224,14 @@ impl Tuning {
         Err(invalid(&wrong))
     }
 
-    fn rows(&self) -> [(&'static str, u32); 29] {
+    fn rows(&self) -> [(&'static str, u32); 30] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
             ("quiet_beats", self.quiet_beats),
             ("note_reader_idle_s", self.note_reader_idle_s),
             ("state_beats", self.state_beats),
+            ("seat_alive_s", self.seat_alive_s),
             ("late_note_s", self.late_note_s),
             ("hub_retry_s", self.hub_retry_s),
             ("seat_lease_s", self.seat_lease_s),
@@ -283,6 +287,10 @@ impl Tuning {
         TimeDelta::seconds(self.seat_lease_s.into())
     }
 
+    pub fn seat_alive(&self) -> TimeDelta {
+        TimeDelta::seconds(self.seat_alive_s.into())
+    }
+
     pub fn host_every(&self) -> TimeDelta {
         TimeDelta::seconds(self.host_every_s.into())
     }
@@ -323,6 +331,16 @@ mod tests {
     }
 
     #[test]
+    fn control_seat_seconds_are_independent_of_worker_beats() {
+        let workers = read("state_beats = 3").unwrap();
+        assert_eq!(workers.seat_alive(), TimeDelta::seconds(600));
+
+        let seats = read("seat_alive_s = 47").unwrap();
+        assert_eq!(seats.seat_alive(), TimeDelta::seconds(47));
+        assert_eq!(seats.state_beats, 20);
+    }
+
+    #[test]
     fn each_figure_is_shown_and_may_not_be_0() {
         // The parser's error lists every key that the type takes.
         let error = toml::from_str::<Tuning>("other = 1").unwrap_err();
@@ -346,6 +364,8 @@ mod tests {
     fn a_host_sets_figures_up_to_their_bounds() {
         for good in [
             "quiet_beats = 3",
+            "seat_alive_s = 1",
+            "seat_alive_s = 4294967295",
             "hub_retry_s = 30",
             "seat_lease_s = 120",
             "seat_lease_s = 121",
