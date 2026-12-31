@@ -21,6 +21,10 @@ pub(super) const UNREAD: &str = "the rules could not be read";
 /// What the documents of a seat's waiting notes last said, by the notes' ids.
 #[derive(Default)]
 pub(super) struct Known {
+    // The current pass owns a fixed set of note ids. Keep deliveries in
+    // pending until that pass finishes, even if the beat interrupts a read.
+    sweep: Option<BTreeSet<String>>,
+    over: BTreeSet<String>,
     at: BTreeMap<String, u64>,
     delivers: BTreeSet<String>,
     /// Moved to another seat, which has not started its turn yet.
@@ -41,6 +45,7 @@ pub(super) fn readable(bus: &Bus, id: &str, value: &Value) -> bool {
 
 impl Known {
     pub fn read(&mut self, bus: &Bus, name: &str, id: &str, doc: Option<&Doc>) {
+        self.over.remove(id);
         self.at.remove(id);
         self.delivers.remove(id);
         self.away.remove(id);
@@ -249,34 +254,42 @@ impl Known {
         pending: &mut VecDeque<Delivery>,
         held: impl Iterator<Item = &Delivery>,
     ) -> Result<Vec<Delivery>> {
-        let mut gone = Vec::new();
-        let mut ids: BTreeSet<_> = held.filter_map(id_of).map(str::to_owned).collect();
-        let mut i = 0;
-        while let Some(d) = pending.get(i) {
-            let Some(id) = id_of(d).map(str::to_owned) else {
-                i += 1;
-                continue;
-            };
+        let mut held_ids: BTreeSet<_> = held.filter_map(id_of).map(str::to_owned).collect();
+        let ids: BTreeSet<_> = pending
+            .iter()
+            .filter_map(id_of)
+            .map(str::to_owned)
+            .collect();
+        let remaining = self.sweep.get_or_insert_with(|| ids.clone());
+        remaining.retain(|id| ids.contains(id));
+        while let Some(id) = self.sweep.as_ref().and_then(|s| s.first()).cloned() {
             let doc = bus.hub.doc_get(&dispatch::note_key(&id)).await?;
             self.read(bus, name, &id, doc.as_ref());
-            // The end of a turn here, or at a clearing, has its own path. Only a
-            // document that can be read says that this note has an end.
-            let over = !self.unread.contains(&id)
+            self.sweep.as_mut().unwrap().remove(&id);
+            if !self.unread.contains(&id)
                 && doc.is_some_and(|doc| {
                     doc.value.get("end").is_some_and(|end| {
                         self.away.contains(&id)
                             || (end["kind"] == "drop" && end.get("cleared").is_none())
                     })
-                });
-            if over {
-                ids.insert(id);
+                })
+            {
+                self.over.insert(id);
+            }
+        }
+        self.sweep = None;
+        let over = std::mem::take(&mut self.over);
+        let mut gone = Vec::new();
+        let mut i = 0;
+        while let Some(d) = pending.get(i) {
+            if id_of(d).is_some_and(|id| over.contains(id)) {
                 gone.extend(pending.remove(i));
             } else {
-                ids.insert(id);
                 i += 1;
             }
         }
-        self.keep(&ids);
+        held_ids.extend(ids);
+        self.keep(&held_ids);
         Ok(gone)
     }
 

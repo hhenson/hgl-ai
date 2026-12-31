@@ -5,11 +5,12 @@ async fn a_request_deadline_kills_and_reaps_the_group_leader() {
     use kit::Clock;
     use std::os::unix::process::ExitStatusExt;
 
-    let mut child = session("sh".into())
+    let child = session("sh".into())
         .args(["-c", "kill -STOP $$"])
         .kill_on_drop(true)
         .spawn()
         .unwrap();
+    let mut child = Some(child);
     let clock = kit::ScriptedClock::at_epoch();
     let until = clock.now() + tuning::beat();
     {
@@ -19,16 +20,17 @@ async fn a_request_deadline_kills_and_reaps_the_group_leader() {
             "follow",
             &mut child,
             async |child| {
-                child.wait().await?;
+                child.as_mut().unwrap().wait().await?;
                 Ok(Value::Null)
             },
-            terminate,
+            async |slot| terminate(slot, &kit::clock::UtcClock, tuning::beat()).await,
         );
         tokio::pin!(request);
         assert!(futures::poll!(&mut request).is_pending());
         clock.set(until);
         assert!(request.await.is_err());
     }
+    let mut child = child.unwrap();
     assert!(child.id().is_none());
     assert_eq!(
         child.try_wait().unwrap().unwrap().signal(),
@@ -80,7 +82,9 @@ async fn a_follow_deadline_releases_the_nested_groups_claim() {
             }
             let claim = dir.path().join("claim");
             assert!(!FileLock::is_free(&claim).unwrap());
-            terminate(&mut child).await.unwrap();
+            terminate(&mut Some(child), &kit::clock::UtcClock, tuning::beat())
+                .await
+                .unwrap();
             assert!(FileLock::is_free(&claim).unwrap());
         }
     }

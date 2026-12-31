@@ -960,6 +960,25 @@ async fn a_gap_in_the_events_since_the_boot_counts_as_a_stopped_answer() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn rebuild_preserves_a_prior_answer_until_the_holds_are_known() {
+    let mut h = H::new(json!([])).await;
+    h.change(rules(json!([restart(), "broken"]))).await;
+    answered(&h, "drain-seven", 7, "20250101T000000Z").await;
+    let key = format!("doc.bridge.drains.{PLAYED_HOST}");
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    bridge.doc_create(&key, json!("broken")).await.unwrap();
+    let mut running = h.start().await;
+    h.check_loop(&mut running).await;
+    assert_eq!(h.doc(&key).await["7"]["id"], "drain-seven");
+    h.change(rules(json!([restart()]))).await;
+    h.check_loop(&mut running).await;
+    assert_eq!(h.doc(&key).await["7"]["id"], "drain-seven");
+    assert_eq!(h.events("evt.bridge.drain").len(), 1);
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_decided_drain_replays_under_invalid_rules_and_the_first_beat_is_stopped() {
     let mut h = H::new(json!([])).await;
     h.change(rules(json!("broken"))).await;

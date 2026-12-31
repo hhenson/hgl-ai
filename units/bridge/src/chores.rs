@@ -141,14 +141,15 @@ async fn bounded_request<C>(
     read: impl AsyncFnOnce(&mut C) -> Result<Value>,
     stop: impl AsyncFnOnce(&mut C) -> Result<()>,
 ) -> Result<Value> {
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         result = read(child) => result,
-        () = clock.until(until) => {
-            stop(child).await?;
-            anyhow::bail!("{command} took too long")
-        }
+        () = clock.until(until) => Err(anyhow::anyhow!("{command} took too long")),
+    };
+    if result.is_err() {
+        stop(child).await?;
     }
+    result
 }
 
 /// Roles gives remote Git its own process group and passes it the
@@ -185,67 +186,173 @@ fn processes() -> std::io::Result<Vec<i32>> {
 #[cfg(target_os = "macos")]
 fn processes() -> std::io::Result<Vec<i32>> {
     // SAFETY: a null buffer asks only for the number of processes.
-    let mut count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    loop {
-        if count <= 0 {
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if count <= 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut ids = vec![0i32; count as usize + 1];
+    let bytes =
+        i32::try_from(std::mem::size_of_val(ids.as_slice())).map_err(std::io::Error::other)?;
+    // SAFETY: ids is writable for bytes bytes. A full listing is inconclusive.
+    let count = unsafe { libc::proc_listallpids(ids.as_mut_ptr().cast(), bytes) };
+    if count > 0 && (count as usize) < ids.len() {
+        ids.truncate(count as usize);
+        return Ok(ids);
+    }
+    Err(std::io::Error::other("incomplete process listing"))
+}
+
+// Session signalling mirrors cap::procs until the kit exports it (#7610).
+// A number from a listing is only a candidate. Pin the process first,
+// then check the session and signal through that same identity.
+#[cfg(target_os = "linux")]
+fn kill_member(pid: i32, leader: i32) -> std::io::Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: pidfd_open returns a new descriptor on success.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: this function owns the new descriptor.
+    let handle = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    // SAFETY: getsid takes a pid. A reused pid cannot redirect the pidfd.
+    if unsafe { libc::getsid(pid) } == leader {
+        // SAFETY: the descriptor stays open and no siginfo is supplied.
+        let sent = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                handle.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if sent < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let mut ids = vec![0i32; count as usize + 1];
-        let bytes =
-            i32::try_from(std::mem::size_of_val(ids.as_slice())).map_err(std::io::Error::other)?;
-        // SAFETY: ids is writable for bytes bytes. Retry a full listing.
-        count = unsafe { libc::proc_listallpids(ids.as_mut_ptr().cast(), bytes) };
-        if count > 0 && (count as usize) < ids.len() {
-            ids.truncate(count as usize);
-            return Ok(ids);
-        }
-    }
-}
-
-/// Until wait collects the leader its ID cannot be reused. Rescan to
-/// catch a helper forked during the previous scan. Never signal a group
-/// merely because a past listing associated it with this command.
-fn kill_session(leader: i32) -> std::io::Result<()> {
-    loop {
-        let mut found = false;
-        for pid in processes()? {
-            // SAFETY: these lookups take only a process ID.
-            if pid <= 0 || unsafe { libc::getsid(pid) } != leader || !kit::adaptor::proc::alive(pid)
-            {
-                continue;
-            }
-            // SAFETY: only a positive group in the private session is targeted.
-            unsafe {
-                let group = libc::getpgid(pid);
-                if group > 1 && libc::getsid(pid) == leader && libc::getpgid(pid) == group {
-                    found = true;
-                    if libc::killpg(group, libc::SIGKILL) != 0 {
-                        let error = std::io::Error::last_os_error();
-                        if error.raw_os_error() != Some(libc::ESRCH) {
-                            return Err(error);
-                        }
-                    }
-                }
-            }
-        }
-        if !found {
-            return Ok(());
-        }
-        std::thread::yield_now();
-    }
-}
-
-async fn terminate(child: &mut tokio::process::Child) -> Result<()> {
-    if let Some(id) = child.id() {
-        // SAFETY: the child leads its own group and has not been reaped.
-        if unsafe { libc::killpg(id as i32, libc::SIGKILL) } != 0 {
-            child.start_kill()?;
-        }
-        let cleanup = tokio::task::spawn_blocking(move || kill_session(id as i32)).await;
-        child.wait().await?;
-        cleanup??;
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn kill_member(pid: i32, leader: i32) -> std::io::Result<()> {
+    // XNU proc_uniqidentifierinfo and audit_token_t, as in cap::procs.
+    const PROC_PIDUNIQIDENTIFIERINFO: i32 = 17;
+    #[repr(C)]
+    struct Identity {
+        uuid: [u8; 16],
+        unique: u64,
+        parent: u64,
+        version: i32,
+        parent_version: i32,
+        reserved: [u64; 2],
+    }
+    unsafe extern "C" {
+        fn proc_signal_with_audittoken(token: *mut [u32; 8], signal: i32) -> i32;
+    }
+    let mut info = std::mem::MaybeUninit::<Identity>::zeroed();
+    let size = std::mem::size_of::<Identity>() as i32;
+    // SAFETY: the buffer matches the requested libproc structure.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            PROC_PIDUNIQIDENTIFIERINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: libproc initialized the whole structure. The kernel checks
+    // the captured pid version when delivering the signal.
+    unsafe {
+        if libc::getsid(pid) == leader {
+            let mut token = [0u32; 8];
+            token[5] = pid as u32;
+            token[7] = info.assume_init().version as u32;
+            let error = proc_signal_with_audittoken(&mut token, libc::SIGKILL);
+            if error != 0 {
+                return Err(std::io::Error::from_raw_os_error(error));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One finite pass. The blocking task owns the unreaped child throughout,
+/// even if its caller times out. No later scan can run after cancellation.
+fn signal_session(leader: i32) -> std::io::Result<bool> {
+    let mut found = kit::adaptor::proc::alive(leader);
+    for pid in processes()? {
+        // SAFETY: getsid takes only the process number.
+        if pid <= 1
+            || pid == leader
+            || unsafe { libc::getsid(pid) } != leader
+            || !kit::adaptor::proc::alive(pid)
+        {
+            continue;
+        }
+        found = true;
+        if let Err(error) = kill_member(pid, leader)
+            && error.raw_os_error() != Some(libc::ESRCH)
+        {
+            return Err(error);
+        }
+    }
+    Ok(found)
+}
+
+async fn cleanup_until(
+    clock: &dyn kit::Clock,
+    until: Time,
+    cleanup: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    tokio::select! {
+        biased;
+        ()=clock.until(until)=>anyhow::bail!("command cleanup expired, claim unresolved"),
+        result=cleanup=>result.context("command cleanup failed, claim unresolved"),
+    }
+}
+
+async fn terminate(
+    slot: &mut Option<tokio::process::Child>,
+    clock: &dyn kit::Clock,
+    limit: chrono::Duration,
+) -> Result<()> {
+    let Some(id) = slot.as_ref().and_then(|child| child.id()) else {
+        return Ok(());
+    };
+    let mut child = slot.take().unwrap();
+    child
+        .start_kill()
+        .context("command leader still running, claim unresolved")?;
+    let until = clock.now() + limit.min(tuning::beat());
+    cleanup_until(clock, until, async move {
+        let mut retry = false;
+        loop {
+            let (held, result) = tokio::task::spawn_blocking(move || {
+                let result = signal_session(id as i32);
+                (child, result)
+            })
+            .await?;
+            child = held;
+            if !result? {
+                break;
+            }
+            if retry {
+                clock
+                    .until(clock.now() + Tuning::default().hub_retry())
+                    .await;
+            }
+            retry = true;
+        }
+        child.wait().await?;
+        *slot = Some(child);
+        Ok(())
+    })
+    .await
 }
 
 /// Run a single JSON request. The file remains alive until the child exits.
@@ -261,7 +368,7 @@ pub(super) async fn request_json(
     serde_json::to_writer(file.as_file(), request).context(NotStarted)?;
     let clock = bus.hub.clock();
     let until = clock.now() + limit;
-    let mut child = session(program)
+    let child = session(program)
         .args(args)
         .arg("--request")
         .arg(file.path())
@@ -272,6 +379,7 @@ pub(super) async fn request_json(
         .kill_on_drop(true)
         .spawn()
         .context(NotStarted)?;
+    let mut child = Some(child);
     bounded_request(
         &*clock,
         until,
@@ -280,15 +388,17 @@ pub(super) async fn request_json(
         async |child| {
             use tokio::io::AsyncReadExt;
             let mut bytes = Vec::new();
-            let mut stdout = child.stdout.take().context("missing request stdout")?;
-            if let Err(error) = stdout.read_to_end(&mut bytes).await {
-                terminate(child).await?;
-                return Err(error.into());
-            }
-            ensure!(child.wait().await?.success(), "{failure}");
+            let mut stdout = child
+                .as_mut()
+                .unwrap()
+                .stdout
+                .take()
+                .context("missing request stdout")?;
+            stdout.read_to_end(&mut bytes).await?;
+            ensure!(child.as_mut().unwrap().wait().await?.success(), "{failure}");
             Ok(serde_json::from_slice(&bytes)?)
         },
-        terminate,
+        async |child| terminate(child, &*clock, limit).await,
     )
     .await
 }
@@ -463,6 +573,20 @@ mod deadline_tests {
     use super::*;
 
     crate::integration_items!("src_chores_tests.rs");
+
+    #[tokio::test(start_paused = true)]
+    async fn cleanup_that_cannot_confirm_exit_leaves_the_claim_unresolved() {
+        use kit::Clock;
+        let clock = kit::ScriptedClock::at_epoch();
+        let until = clock.now() + tuning::beat();
+        let cleanup = cleanup_until(&clock, until, std::future::pending());
+        tokio::pin!(cleanup);
+        assert!(futures::poll!(&mut cleanup).is_pending());
+        clock.set(until);
+        let err = cleanup.await.unwrap_err();
+        assert!(err.to_string().contains("unresolved"));
+        assert!(!err.is::<NotStarted>());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_stuck_request_is_reaped_before_its_reservation_returns() {

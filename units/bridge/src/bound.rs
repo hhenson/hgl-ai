@@ -52,12 +52,126 @@ impl Documents {
 enum Maintenance {
     #[default]
     Beat,
+    Notes,
+    Refresh,
     Observe,
     Settle,
+    Statements,
     Recover,
     Open,
     Resume,
     Report,
+}
+
+type Verdict = (Vec<Value>, Vec<Value>);
+type Checked = (Verdict, BTreeMap<String, Revision>);
+
+/// Only the loop polls this future. A beat can interrupt a proof between
+/// any two reads without losing its place or starting a background task.
+pub(super) struct Judgment {
+    at: Revision,
+    key: String,
+    notes: Arc<Vec<Message>>,
+    work: futures::future::BoxFuture<'static, Checked>,
+    paused: bool,
+    checking: bool,
+}
+
+impl Judgment {
+    pub(super) fn new<'a>(
+        bus: &Bus,
+        name: &str,
+        at: Revision,
+        value: &Value,
+        messages: impl Iterator<Item = &'a Message>,
+    ) -> Self {
+        let notes = Arc::new(messages.cloned().collect::<Vec<_>>());
+        let snapshot = notes.clone();
+        let key = seat::document(name);
+        let (bus, name, value) = (bus.clone(), name.to_owned(), value.clone());
+        let work =
+            Box::pin(
+                async move { replies::tracked(Self::judge(&bus, &name, &value, &snapshot)).await },
+            );
+        Self {
+            at,
+            key,
+            notes,
+            work,
+            paused: false,
+            checking: false,
+        }
+    }
+
+    pub(super) async fn finish(&mut self, bus: &Bus, until: Option<Time>) -> Option<Verdict> {
+        loop {
+            let (verdict, mut reads) = if let Some(until) = until {
+                let clock = bus.hub.clock();
+                tokio::select! {
+                    biased;
+                    ()=clock.until(until)=>{self.paused=true;return None;}
+                    result=&mut self.work=>result,
+                }
+            } else {
+                (&mut self.work).await
+            };
+            if self.checking || !self.paused || verdict.0.is_empty() {
+                return Some(verdict);
+            }
+            // Check both the seat and the records behind a resumed proof.
+            // Admission still checks the reply again before claiming it.
+            reads.insert(self.key.clone(), self.at);
+            let hub = bus.hub.clone();
+            self.checking = true;
+            self.work = Box::pin(async move {
+                let checks = futures::stream::iter(reads)
+                    .map(|(key, at)| {
+                        let hub = hub.clone();
+                        async move {
+                            matches!(hub.doc_get(&key).await,Ok(Some(doc)) if doc.revision==at)
+                        }
+                    })
+                    .buffer_unordered(feed::AHEAD);
+                let current = checks.all(futures::future::ready).await;
+                (
+                    if current { verdict } else { Verdict::default() },
+                    BTreeMap::new(),
+                )
+            });
+        }
+    }
+
+    async fn judge(bus: &Bus, name: &str, value: &Value, messages: &[Message]) -> Verdict {
+        let (mut ended, mut given_up) = (Vec::new(), Vec::new());
+        // Whether the work is over is the same for each of them, however many wait. The
+        // admission asks for its own.
+        let assign = messages.iter().find(|msg| dispatch::assigns(value, msg));
+        for ask in list(value, "asks").iter().filter(|a| dispatch::waiting(a)) {
+            for msg in messages {
+                let proven = match replies::prove(bus, value, ask, msg).await {
+                    Ok(found) => found.is_some(),
+                    Err(error) => {
+                        tracing::warn!("a reply to {} is not proven: {error:#}", name);
+                        false
+                    }
+                };
+                if proven || dispatch::closes(value, ask, msg) {
+                    ended.push(ask["id"].clone());
+                    break;
+                }
+            }
+            if ended.contains(&ask["id"]) {
+                continue;
+            }
+            if let Some(msg) = assign
+                && replies::gives_up(bus, value, ask, msg).await
+            {
+                ended.push(ask["id"].clone());
+                given_up.push(ask["id"].clone());
+            }
+        }
+        (ended, given_up)
+    }
 }
 
 pub(super) struct Bound {
@@ -94,6 +208,7 @@ pub(super) struct Bound {
     pub unread: Option<seat::Unread>,
     /// The waits that a note taken here ends, as last judged.
     ended: Vec<Value>,
+    judgment: Option<Judgment>,
     /// Those of them that an `assign` ends, their work being over with no result.
     given_up: Vec<Value>,
     /// Notes held until what became of them is known and out: each with the
@@ -479,6 +594,7 @@ impl Bound {
             unread: None,
             settling: Vec::new(),
             ended: Vec::new(),
+            judgment: None,
             given_up: Vec::new(),
             running: None,
             done: None,
@@ -694,12 +810,14 @@ impl Bound {
         if !self.here(host) {
             return self.ack_settled(bus).await;
         }
-        {
+        if self.maintenance == Maintenance::Settle {
             let mut doc = self.doc.lock().await;
             seat::read(bus, &mut doc).await?;
             if bindings::host(&doc.value) == Some(host) {
                 work::publish_ends(bus, &mut doc).await?;
             }
+            // A later beat rechecks ownership before stating any binding.
+            self.maintenance = Maintenance::Statements;
         }
         self.look(bus).await?;
         self.ack_settled(bus).await?;
@@ -779,7 +897,10 @@ impl Bound {
             }
             self.maintenance = Maintenance::Settle;
         }
-        if self.maintenance == Maintenance::Settle {
+        if matches!(
+            self.maintenance,
+            Maintenance::Settle | Maintenance::Statements
+        ) {
             self.settle(bus, rules).await?;
             if !self.worker()
                 || !self.here(host)
@@ -936,6 +1057,11 @@ impl Bound {
     }
 
     async fn beat(&mut self, bus: &Bus, tuning: &Tuning) -> Result<()> {
+        self.chore.rested();
+        // The end of a turn waits for no document of another note.
+        if self.done.is_some() {
+            self.end(bus).await?;
+        }
         for d in self
             .pending
             .iter()
@@ -944,13 +1070,11 @@ impl Bound {
         {
             d.in_progress().await?;
         }
-        let looked = self.look_at_notes(bus).await;
-        self.chore.rested();
-        // The end of a turn waits for no document of another note.
-        if self.done.is_some() {
-            self.end(bus).await?;
+        if self.maintenance != Maintenance::Refresh {
+            self.maintenance = Maintenance::Notes;
+            self.look_at_notes(bus).await?;
+            self.maintenance = Maintenance::Refresh;
         }
-        looked?;
         if self.attends(bus.host()?) {
             self.activity.serving(bus.hub.clock().now());
             self.unchanged += 1;
@@ -1501,56 +1625,35 @@ impl Bound {
     async fn judge_until(&mut self, bus: &Bus, until: Option<Time>) -> bool {
         self.ended.clear();
         self.given_up.clear();
-        if let Some(until) = until {
-            let clock = bus.hub.clock();
-            tokio::select! {
-                biased;
-                ()=clock.until(until)=>return false,
-                ()=self.judge(bus)=>{}
-            }
-        } else {
-            self.judge(bus).await;
+        if until.is_some_and(|end| bus.hub.clock().now() >= end) {
+            return false;
         }
+        let messages = || self.pending.iter().filter_map(|d| d.message.as_ref().ok());
+        if self.judgment.as_ref().is_none_or(|j| {
+            // New deliveries can wait for the next pass. A note that
+            // vanished or was replaced cannot support this proof.
+            j.at != self.at || !j.notes.iter().eq(messages().take(j.notes.len()))
+        }) {
+            self.judgment = Some(Judgment::new(
+                bus,
+                &self.name,
+                self.at,
+                &self.seen,
+                messages(),
+            ));
+        }
+        let Some((ended, given_up)) = self.judgment.as_mut().unwrap().finish(bus, until).await
+        else {
+            return false;
+        };
+        self.judgment = None;
+        self.ended = ended;
+        self.given_up = given_up;
         true
     }
 
-    async fn judge(&mut self, bus: &Bus) {
-        let value = &self.seen;
-        let (mut ended, mut given_up) = (Vec::new(), Vec::new());
-        // Whether the work is over is the same for each of them, however many wait. The
-        // admission asks for its own.
-        let mut notes = self.pending.iter().filter_map(|d| d.message.as_ref().ok());
-        let assign = notes.find(|msg| dispatch::assigns(value, msg));
-        for ask in list(value, "asks").iter().filter(|a| dispatch::waiting(a)) {
-            for msg in self.pending.iter().filter_map(|d| d.message.as_ref().ok()) {
-                let proven = match replies::prove(bus, value, ask, msg).await {
-                    Ok(found) => found.is_some(),
-                    Err(error) => {
-                        tracing::warn!("a reply to {} is not proven: {error:#}", self.name);
-                        false
-                    }
-                };
-                if proven || dispatch::closes(value, ask, msg) {
-                    ended.push(ask["id"].clone());
-                    break;
-                }
-            }
-            if ended.contains(&ask["id"]) {
-                continue;
-            }
-            if let Some(msg) = assign
-                && replies::gives_up(bus, value, ask, msg).await
-            {
-                ended.push(ask["id"].clone());
-                given_up.push(ask["id"].clone());
-            }
-        }
-        self.ended = ended;
-        self.given_up = given_up;
-    }
-
     /// Whether `msg` is an `assign` that ends every wait of the worker, as
-    /// [`Self::judge`] found. Its admission looks again.
+    /// [`Self::judge_until`] found. Its admission looks again.
     fn gives_up(&self, msg: &Message) -> bool {
         dispatch::assigns(&self.seen, msg)
             && list(&self.seen, "asks")
@@ -1559,7 +1662,7 @@ impl Bound {
     }
 
     /// Whether a build or a test run of the worker is still awaited: for one
-    /// of them no note taken here ends it ([`Self::judge`]), and its task is
+    /// of them no note taken here ends it ([`Self::judge_until`]), and its task is
     /// not over.
     fn awaits(&self) -> bool {
         let value = &self.seen;
@@ -1885,6 +1988,10 @@ impl Bridge {
     /// Inventory before acquiring leases. A held copy only selects candidates.
     /// The live read, watch and lock in track still decide ownership.
     pub(super) async fn find_bound(&mut self) -> Result<Vec<String>> {
+        self.discover(true).await
+    }
+
+    async fn discover(&mut self, before_leases: bool) -> Result<Vec<String>> {
         if self.state.workers.is_none() {
             self.state.workers = self.bus.hub.doc_hold(seat::SEATS).await.ok();
         }
@@ -1901,7 +2008,24 @@ impl Bridge {
                 Err(error) => return Err(error.into()),
             }
         }
-        self.inventory_by_key().await
+        if before_leases {
+            self.inventory_by_key().await
+        } else {
+            self.keys_for_discovery().await
+        }
+    }
+
+    // On a beat let the ordinary maintenance queue reserve and read the
+    // keys. A damaged row must not force a serial scan on every retry.
+    pub(super) async fn keys_for_discovery(&mut self) -> Result<Vec<String>> {
+        Ok(self
+            .bus
+            .hub
+            .doc_keys(seat::SEATS)
+            .await?
+            .iter()
+            .map(|key| seat::name_of(key).to_owned())
+            .collect())
     }
 
     fn candidate(&self, doc: &Doc) -> bool {
@@ -2036,13 +2160,15 @@ impl Bridge {
                 .collect();
             self.state.maintenance.extend(names);
             if !self.state.leaving {
+                self.state.discovering = true;
                 let found = tokio::select! {
                     biased;
                     ()=clock.until(until)=>return,
-                    found=self.find_bound()=>found,
+                    found=self.discover(false)=>found,
                 };
                 match found {
                     Ok(names) => {
+                        self.state.discovering = false;
                         for name in names {
                             if matches!(seat::parts(&name), Ok(Seat::Worker { .. }))
                                 && !self.bound.contains_key(&name)
@@ -2089,7 +2215,10 @@ impl Bridge {
         } else {
             let bound = self.bound.get_mut(name).unwrap();
             let step = async {
-                if bound.maintenance == Maintenance::Beat {
+                if matches!(
+                    bound.maintenance,
+                    Maintenance::Beat | Maintenance::Notes | Maintenance::Refresh
+                ) {
                     bound.beat(&self.bus, &self.state.tuning).await?;
                     bound.maintenance = Maintenance::Observe;
                 }
@@ -2283,7 +2412,12 @@ impl Bridge {
         let mut tried = false;
         for name in names {
             let worker = self.bound.get_mut(&name).unwrap();
-            if worker.pending.is_empty() || self.state.proof_after.is_some() {
+            let needed = !worker.pending.is_empty()
+                && list(&worker.seen, "asks").iter().any(dispatch::waiting);
+            if !needed {
+                worker.judgment = None;
+            }
+            if !needed || self.state.proof_after.is_some() {
                 worker.ended.clear();
                 worker.given_up.clear();
                 continue;
@@ -2530,6 +2664,27 @@ mod tests {
         assert!(!worker.judge_until(&bus, Some(now)).await);
         assert!(worker.ended.is_empty() && worker.given_up.is_empty());
         assert!(worker.judge_until(&bus, Some(now + tuning::beat())).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_note_sweep_resumes_after_the_last_completed_read() {
+        let (bus, _, hub) = Bus::test_hub();
+        let mut worker = Bound::open(&bus, "worker.impl.demo.12", json!({}), Revision(1));
+        for id in ["first", "second", "third"] {
+            worker.pending.push_back(Delivery::detached(note(id)));
+        }
+        let gate = hub.gate(&format!("get:{}", dispatch::note_key("third")));
+        tokio::select! {
+            ()=gate.reached()=>{},
+            result=worker.look_at_notes(&bus)=>panic!("missed third read {result:?}"),
+        }
+        gate.open();
+        let repeated = hub.gate(&format!("get:{}", dispatch::note_key("first")));
+        tokio::select! {
+            ()=repeated.reached()=>panic!("restarted from the first note"),
+            result=worker.look_at_notes(&bus)=>result.unwrap(),
+        }
+        assert_eq!(worker.pending.len(), 3);
     }
 
     fn note(id: &str) -> Message {

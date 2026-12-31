@@ -559,6 +559,7 @@ struct SeatRt {
 #[derive(Default)]
 struct RunState {
     workers: Option<kit::Held>,
+    discovering: bool,
     maintenance: std::collections::VecDeque<String>,
     worker_until: Option<Time>,
     proof_after: Option<String>,

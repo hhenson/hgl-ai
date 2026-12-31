@@ -8,7 +8,7 @@ use kit::{
 };
 
 /// How many stretches are read at once, and how many places each has.
-const AHEAD: usize = 32;
+pub(super) const AHEAD: usize = 32;
 const STRETCH: u64 = 256;
 
 /// The events that a read found, in the hub's order.

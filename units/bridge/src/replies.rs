@@ -41,6 +41,20 @@ tokio::task_local! {
     static LOOK: Look;
 }
 
+tokio::task_local! {
+    static READS: std::cell::RefCell<BTreeMap<String, Revision>>;
+}
+
+/// Remember the first revision read, even if origin reads a record again.
+pub(super) async fn tracked<T>(look: impl Future<Output = T>) -> (T, BTreeMap<String, Revision>) {
+    READS
+        .scope(Default::default(), async {
+            let result = look.await;
+            (result, READS.with(|reads| reads.take()))
+        })
+        .await
+}
+
 /// Run `look` for the admission of `msg`. One within another is part of that. Once a last
 /// look has all that it needs, the next one asks anew.
 async fn looking<T>(bus: &Bus, msg: &Message, last: bool, look: impl Future<Output = T>) -> T {
@@ -937,6 +951,12 @@ async fn record(bus: &Bus, of: &str, id: &str) -> Result<Option<Value>> {
     let Some(doc) = bus.hub.doc_get(&format!("{of}{id}")).await? else {
         return Ok(None);
     };
+    let _ = READS.try_with(|reads| {
+        reads
+            .borrow_mut()
+            .entry(doc.name.clone())
+            .or_insert(doc.revision);
+    });
     let value = doc.value;
     let taken = if of == BUILDS {
         bus.check("doc.builder.build.v2", &value).is_ok()
@@ -3974,6 +3994,49 @@ mod tests {
         });
         rig.put(RUNS, &answer).await;
         assert!(rig.proves(&ask, &of(&answer)).await.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_interrupted_direct_proof_finishes_and_checks_its_inputs() {
+        use kit::Clock;
+        for replaced in [false, true] {
+            let rig = Rig::new();
+            let build = build(FIRST, "iterate");
+            let run = direct(LATER, LATER);
+            rig.put(BUILDS, &build).await;
+            rig.put(RUNS, &run).await;
+            let value =
+                json!({"seat":desk()["seat"],"asks":[{"id":"ask-a","kind":"test","ref":LATER}]});
+            let key = seat::document("desk");
+            let at = rig.bus.hub.doc_create(&key, value.clone()).await.unwrap();
+            let notes = [of(&run)];
+            let mut proof = bound::Judgment::new(&rig.bus, "desk", at, &value, notes.iter());
+            let gate = rig.memory.gate(&format!("get:{BUILDS}{FIRST}"));
+            let until = rig.clock.now() + tuning::beat();
+            {
+                let pass = proof.finish(&rig.bus, Some(until));
+                tokio::pin!(pass);
+                tokio::select! { ()=gate.reached()=>{}, _=&mut pass=>panic!("missed build read") }
+                rig.clock.set(until);
+                assert!(pass.await.is_none());
+            }
+            if replaced {
+                rig.put(RUNS, &changed(&run, |r| r["status"] = json!("stopped")))
+                    .await;
+            }
+            gate.open();
+            // The build read was already in flight. A restarted proof would
+            // read it again before it could return to the origin.
+            let repeated = rig.memory.gate(&format!("get:{BUILDS}{FIRST}"));
+            let origin = rig.memory.gate(&format!("get:{RUNS}{LATER}"));
+            let pass = proof.finish(&rig.bus, Some(until + tuning::beat()));
+            tokio::pin!(pass);
+            tokio::select! { ()=origin.reached()=>{}, ()=repeated.reached()=>panic!("proof restarted"), _=&mut pass=>panic!("missed origin") }
+            origin.open();
+            repeated.open();
+            let (ended, _) = pass.await.unwrap();
+            assert_eq!(ended.is_empty(), replaced);
+        }
     }
 
     /// A gate build is of its pull request, and the test of it is of the seat's task.

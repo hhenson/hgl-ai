@@ -1126,9 +1126,22 @@ struct Open {
 impl Open {
     /// None: its document says that it is over.
     async fn read(bus: &Bus, note: Note) -> Result<Option<Self>> {
-        let doc = bus.hub.doc_get(&dispatch::note_key(&note.id)).await?;
+        let doc = bus.hub.doc_get(&dispatch::note_key(&note.id)).await;
+        Self::resolve(bus, note, doc)
+    }
+
+    fn resolve(
+        bus: &Bus,
+        note: Note,
+        result: kit::hub::Result<Option<Doc>>,
+    ) -> Result<Option<Self>> {
+        let (doc, invalid) = match result {
+            Ok(doc) => (doc, false),
+            Err(kit::HubError::Invalid(_)) => (None, true),
+            Err(error) => return Err(error.into()),
+        };
         let readable = |doc: &Doc| passed::readable(bus, &note.id, &doc.value);
-        let unread = doc.as_ref().is_some_and(|doc| !readable(doc));
+        let unread = invalid || doc.as_ref().is_some_and(|doc| !readable(doc));
         let read = doc.as_ref().filter(|_| !unread);
         if read.is_some_and(|doc| doc.value.get("end").is_some()) {
             return Ok(None);
@@ -1327,6 +1340,7 @@ pub(super) async fn look(
     while let Some(result) = reads.next().await {
         open.extend(result?);
     }
+    let uncertain = open.iter().filter(|o| o.unread).count();
     let mut view = View::read(&bus, wanted, &mut history, &open).await?;
     let hosts = view.hosts()?;
     open.retain(|o| {
@@ -1354,7 +1368,10 @@ pub(super) async fn look(
         .map(|open| note_row(&view, open));
     let notes = rows.collect::<Result<Vec<_>>>()?;
     let (hosts, notes) = filter_results(&view, filter, hosts, notes);
-    let text = text(&view, &hosts, &notes, history.gone, filter);
+    let mut text = text(&view, &hosts, &notes, history.gone, filter);
+    if uncertain > 0 {
+        text.push_str(&format!("\nUnreadable note documents ({uncertain}). Destinations follow the last event and moves may be missing."));
+    }
     Ok(Done::new(json!({"hosts":hosts,"notes":notes}), text))
 }
 
@@ -2508,6 +2525,28 @@ mod tests {
             .iter()
             .map(|n| n["note"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bad_note_leaves_the_selection_visible_and_moves_uncertain() {
+        let mut rig = Rig::new().await;
+        rig.taken("bad", &worker("impl", 13)).await;
+        rig.taken("good", &worker("impl", 12)).await;
+        rig.doc("doc.bridge.note.bad", json!({})).await;
+        let selected = rig.look_args(&["--seat", "worker.impl.demo.12"]).await;
+        assert_eq!(note_ids(&selected), ["good"]);
+        assert!(selected.text.contains("moves may be missing"));
+        let bus = Bus::test_bus();
+        let note = Note {
+            id: "bad".into(),
+            seat: worker("impl", 13),
+            kind: Value::Null,
+            sender: Value::Null,
+            task: task(13),
+        };
+        let invalid = Err(kit::HubError::Invalid("invalid JSON".into()));
+        let open = Open::resolve(&bus, note, invalid).unwrap().unwrap();
+        assert!(open.unread && open.revision.is_none());
     }
 
     #[tokio::test(start_paused = true)]

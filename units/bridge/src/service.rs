@@ -563,11 +563,15 @@ impl Drain {
         // Rebuilding must fit in a single value even if years of old
         // answers are still on the stream. Only this boot and live holds
         // need their full published answers.
-        let rules = bus.hub.doc_get(RULES).await?;
-        let holds = rules.as_ref().map(|d| &d.value["dispatch_hold"]["holds"]);
-        let active: Vec<Hold> = holds
-            .and_then(|h| serde_json::from_value(h.clone()).ok())
-            .unwrap_or_default();
+        let rules = match bus.hub.doc_get(RULES).await {
+            Ok(doc) => doc,
+            Err(kit::HubError::Invalid(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let active = rules.and_then(|doc| {
+            bus.check("doc.rules.v2", &doc.value).ok()?;
+            Some((doc.revision.0, dispatch_hold::holds(&doc.value).ok()?))
+        });
         for answer in feed.events.iter().filter(own) {
             if let Some(hold) = answer.body["hold"].as_u64() {
                 // A later answer to the same hold takes its row.
@@ -576,8 +580,10 @@ impl Drain {
                     if receipted(bus, host, hold).await? {
                         continue;
                     }
-                    let active = active.iter().any(|h| h.id == hold && h.restart_for(host));
-                    if !active {
+                    if let Some((revision, holds)) = &active
+                        && answer.body["rules"].as_u64().is_none_or(|r| r <= *revision)
+                        && !holds.iter().any(|h| h.id == hold && h.restart_for(host))
+                    {
                         keep_receipt_id(bus, host, hold).await?;
                         continue;
                     }
@@ -725,10 +731,12 @@ impl Bridge {
                 || self.bound.get(name).is_some_and(|b| b.unread.is_some())
         };
         let mut retiring = self.state.retiring_docs.iter();
-        self.state
-            .maintenance
-            .iter()
-            .all(|name| self.bound.contains_key(name) || unread(name))
+        !self.state.discovering
+            && self
+                .state
+                .maintenance
+                .iter()
+                .all(|name| self.bound.contains_key(name) || unread(name))
             && self.astray.iter().all(|name| unread(name))
             && self.state.unavailable.iter().all(|s| unread(&s.name))
             && retiring.all(|key| unread(seat::name_of(key)))
@@ -1325,7 +1333,7 @@ mod tests {
         let name = "worker.impl.demo.12";
         let key = seat::document(name);
         let seat = json!(seat::parts(name).unwrap());
-        let binding = json!({"number":1,"host":PLAYED_HOST,"account":"login","model":"model-a"});
+        let binding = json!({"number":1,"host":PLAYED_HOST,"account":"login","model":"model-a","step":"dec-1"});
         let value = json!({"seat":seat,"repo":"demo","issue":12,"bindings":[binding]});
         bridge.bus.hub.doc_create(&key, value).await.unwrap();
         bridge.state.rules = json!({"models":{"model-a":{"family":"gpt"}},
@@ -1349,6 +1357,9 @@ mod tests {
             pass.await;
         }
         assert!(bridge.bound[name].serves(PLAYED_HOST));
+        assert!(p.hub.stored().iter().any(
+            |m| m.subject == "evt.bridge.seat" && m.decode().unwrap().body["state"] == "bound"
+        ));
         bridge.beat_bound(p.clock.now() + tuning::beat()).await;
         assert!(bridge.astray.is_empty());
 
@@ -1395,6 +1406,12 @@ mod tests {
             .unwrap();
         let fallback = bridge.inventory_by_key().await.unwrap();
         assert_eq!(fallback, ["worker.impl.demo.2"]);
+        // With no usable snapshot on a beat, reserve the keys first.
+        let gate = p.hub.gate(&format!("get:{key}"));
+        tokio::select! {
+            ()=gate.reached()=>panic!("discovery tried a serial live scan"),
+            result=bridge.keys_for_discovery()=>assert!(result.unwrap().contains(&"worker.impl.demo.1".to_string())),
+        }
     }
 
     #[tokio::test(start_paused = true)]
