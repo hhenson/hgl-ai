@@ -1,0 +1,169 @@
+//! The webhook of a push is lost, and its Ready comes (hgl-ai#7278).
+use super::*;
+use futures::StreamExt;
+use hgl_ai_kit::ScriptedClock;
+
+type Rig = (MemoryHub, ScriptedClock, Arc<StdMutex<Forge>>, Arc<Ingress>);
+
+/// As [`opened`], with the clock.
+async fn clocked() -> Rig {
+    let (bus, clock) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    assert_eq!(apply(&ingress, &ready_note(&ingress)).await, Handled::Done);
+    (bus, clock, state, ingress)
+}
+
+fn seconds(n: i64) -> chrono::Duration {
+    chrono::Duration::seconds(n)
+}
+
+/// The webhook of the push to NEXT comes while the pull request is still at HEAD,
+/// with a revision of the push's own second, and is answered 502.
+async fn lost_push() -> (Rig, Message) {
+    let (bus, clock, state, ingress) = clocked().await;
+    let next = at(&ingress, &state, NEXT);
+    let hook = sync_hook(&state);
+    let second = json!("2026-12-18T17:00:01Z");
+    {
+        let mut f = state.lock().unwrap();
+        f.first_push();
+        f.timeline[1]["created_at"] = second.clone();
+        f.pulls[1]["head"]["sha"] = json!(HEAD);
+        f.pulls[1]["updated_at"] = second;
+    }
+    assert_eq!(delivery(&ingress, hook).await, Err(StatusCode::BAD_GATEWAY));
+    state.lock().unwrap().pulls[1]["head"]["sha"] = json!(NEXT);
+    ((bus, clock, state, ingress), next)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_push_settles_what_a_lost_webhook_left_open() {
+    let ((bus, _, state, ingress), next) = lost_push().await;
+    assert!(matches!(apply(&ingress, &next).await, Handled::Stuck(_)));
+    let fresh = fresh_head(&ingress, &state, 83);
+    {
+        let mut f = state.lock().unwrap();
+        let later = json!("2026-12-18T17:00:02Z");
+        f.timeline[2]["created_at"] = later.clone();
+        f.pulls[1]["updated_at"] = later;
+    }
+    assert_eq!(apply(&ingress, &fresh).await, Handled::Done);
+    let last = snapshots(&bus).pop().unwrap();
+    assert_eq!(
+        (&last.body["push"], &last.body["whole"]),
+        (&json!(83), &json!(true))
+    );
+}
+
+fn stuck(outcome: Handled) -> String {
+    match outcome {
+        Handled::Stuck(why) => why,
+        other => panic!("not stuck: {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_read_after_the_pause_settles_the_lost_webhook() {
+    let ((bus, clock, _state, ingress), next) = lost_push().await;
+    for _ in 0..2 {
+        let why = stuck(apply(&ingress, &next).await);
+        assert!(why.contains(&format!("{BRANCH} came to {NEXT}")), "{why}");
+    }
+    clock.advance(seconds(59));
+    stuck(apply(&ingress, &next).await);
+    clock.advance(seconds(1));
+    assert_eq!(apply(&ingress, &next).await, Handled::Done);
+    let last = snapshots(&bus).pop().unwrap();
+    assert_eq!(
+        (&last.body["push"], &last.body["whole"]),
+        (&json!(82), &json!(true))
+    );
+    assert!(refused::events(&bus).is_empty());
+}
+
+// What the pause is for: both histories were behind a return of the branch.
+#[tokio::test(start_paused = true)]
+async fn a_return_that_shows_during_the_pause_is_not_settled_by_it() {
+    let ((bus, clock, state, ingress), next) = lost_push().await;
+    stuck(apply(&ingress, &next).await);
+    clock.advance(seconds(30));
+    {
+        let mut f = state.lock().unwrap();
+        f.ref_updates.extend([HEAD, NEXT]);
+        let rows = f.timeline.as_array_mut().unwrap();
+        rows.extend([push(83, HEAD), push(84, NEXT)]);
+        f.pulls[1]["updated_at"] = json!("2026-12-18T17:00:01Z");
+    }
+    clock.advance(seconds(31));
+    stuck(apply(&ingress, &next).await);
+    assert!(!snapshots(&bus).iter().any(|e| e.body["push"] == 82));
+}
+
+// Two moves outran both histories, so only a signed push ended this before.
+#[tokio::test(start_paused = true)]
+async fn the_pause_stands_in_for_a_signed_push_that_never_comes() {
+    let (bus, clock, state, ingress) = clocked().await;
+    for head in [NEXT, RETURN] {
+        at(&ingress, &state, head);
+        ingress.reconcile().await.unwrap();
+    }
+    let last = at(&ingress, &state, RETURN);
+    {
+        let mut f = state.lock().unwrap();
+        f.ref_updates = vec![NEXT, RETURN];
+        f.timeline = json!([push(81, HEAD), push(82, NEXT), push(83, RETURN)]);
+    }
+    stuck(apply(&ingress, &last).await);
+    // A restart begins the pause again.
+    let restarted = start(&bus, &state);
+    clock.advance(seconds(60));
+    stuck(apply(&restarted, &last).await);
+    clock.advance(seconds(60));
+    assert_eq!(apply(&restarted, &last).await, Handled::Done);
+    assert_eq!(snapshots(&bus).last().unwrap().body["whole"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forge_that_is_away_refuses_no_ready() {
+    let (bus, clock, state, ingress) = clocked().await;
+    state.lock().unwrap().first_push();
+    let next = at(&ingress, &state, NEXT);
+    state.lock().unwrap().timeline_unavailable = true;
+    for _ in 0..3 {
+        let why = stuck(apply(&ingress, &next).await);
+        assert!(why.contains("no usable answer"), "{why}");
+        clock.advance(seconds(400));
+    }
+    state.lock().unwrap().timeline_unavailable = false;
+    assert_eq!(apply(&ingress, &next).await, Handled::Done);
+    assert!(refused::events(&bus).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_push_notice_that_failed_is_tried_again_until_it_is_taken() {
+    let (bus, clock, state, ingress) = clocked().await;
+    state.lock().unwrap().first_push();
+    at(&ingress, &state, NEXT);
+    let hook = sync_hook(&state);
+    state.lock().unwrap().timeline_unavailable = true;
+    assert_eq!(delivery(&ingress, hook).await, Err(StatusCode::BAD_GATEWAY));
+    state.lock().unwrap().timeline_unavailable = false;
+    let hub = ingress.hub.clone();
+    let key = crate::fact::digest(&("demo", None::<u64>, 40, "push"));
+    let mut taken = hub.doc_watch(&format!("doc.forge.last.{key}")).await;
+    let taken = taken.as_mut().unwrap();
+    assert_eq!(taken.next().await.unwrap().unwrap().value, 81);
+    let pushed = taken.next();
+    let work = resend::work(ingress.clone());
+    tokio::pin!(work, pushed);
+    // It waits for its first pause.
+    assert!(futures::poll!(work.as_mut()).is_pending());
+    clock.advance(seconds(1));
+    tokio::select! {
+        () = &mut work => unreachable!("the worker ended"),
+        doc = &mut pushed => assert_eq!(doc.unwrap().unwrap().value, 82),
+    }
+    let events = snapshots(&bus);
+    assert_eq!(events.last().unwrap().body["push"], 82);
+}

@@ -711,6 +711,7 @@ impl Ingress {
                     .await
                     .map_err(|_| StatusCode::BAD_GATEWAY)?;
                 if head != tip {
+                    tracing::info!(repo=%repo.repo, number, "the pull request is not at its branch's tip yet");
                     let branch = record::Observation::Branch {
                         head: &tip,
                         verified_open: true,

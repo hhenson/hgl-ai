@@ -428,3 +428,56 @@ async fn a_ready_that_this_version_cannot_read_can_be_skipped() {
     running.stop().await.unwrap();
     drop(workers);
 }
+
+// Its webhook is lost, and neither history ever shows the push (hgl-ai#7278).
+#[tokio::test(start_paused = true)]
+async fn a_worker_is_told_once_of_a_ready_that_stays_unproved() {
+    use super::super::transitions::at;
+    let (bus, clock) = MemoryHub::scripted();
+    setup(&bus);
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    let mut running = serve(&ingress).await;
+    send(&bus, "opens").await;
+    running.wait(|s| s.handled.len() == 1).await;
+    assert_eq!(bound(&bus), 1);
+    at(&ingress, &state, NEXT);
+    send_at(&bus, "waits", NEXT).await;
+    running.wait(|s| s.handled.len() == 2).await;
+    assert!(super::super::refused::events(&bus).is_empty());
+    let mut told = ingress
+        .hub
+        .doc_watch("doc.forge.refused.waits")
+        .await
+        .unwrap();
+    clock.advance(chrono::Duration::seconds(300));
+    let workers = ready::workers(&ingress);
+    while told.next().await.unwrap().unwrap().value["sent"] != true {}
+    past(&ingress.hub, "waits").await;
+    let events = super::super::refused::events(&bus);
+    assert_eq!(events.len(), 1);
+    let body = &events[0].body;
+    let head = events[0].env.about.as_ref().unwrap().head.as_deref();
+    assert_eq!((&body["to"], head), (&json!("worker"), Some(NEXT)));
+    assert_eq!(body["ready"], "waits");
+    let line = body["line"].as_str().unwrap();
+    for part in [NEXT, "push a distinct commit, then ask Ready again"] {
+        assert!(line.contains(part), "{line}");
+    }
+
+    // What it asks for helps, and nothing more is told.
+    const LAST: &str = "ffffffffffffffffffffffffffffffffffffffff";
+    at(&ingress, &state, LAST);
+    {
+        let mut f = state.lock().unwrap();
+        f.first_push();
+        f.timeline.as_array_mut().unwrap().push(push(83, LAST));
+        f.ref_updates.push(LAST);
+    }
+    send_at(&bus, "helps", LAST).await;
+    running.wait(|s| s.handled.len() == 3).await;
+    assert_eq!(bound(&bus), 2);
+    assert_eq!(super::super::refused::events(&bus).len(), 1);
+    running.stop().await.unwrap();
+    drop(workers);
+}

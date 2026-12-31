@@ -40,6 +40,18 @@ struct History {
     whole: bool,
 }
 
+/// How the branch came to the live head.
+#[derive(Debug)]
+pub(super) struct Proof {
+    /// The branch updates since the opening.
+    pub updates: u64,
+    pub anchor: Anchor,
+    /// The pull request was once shown at the head before the first new push, not
+    /// earlier than that push. It can have lagged, or the branch can have been there
+    /// again. The histories have no such return, but they can both be behind.
+    pub unsettled: bool,
+}
+
 /// As [`History`], with the opening proved.
 struct Opened {
     initial: String,
@@ -368,7 +380,7 @@ impl<'a> Feed<'a> {
         timeline: &Value,
         targets: &[Target],
         progress: &super::Progress,
-    ) -> Result<Option<(u64, Anchor)>, Unplaced> {
+    ) -> Result<Option<Proof>, Unplaced> {
         let pull = self.pull;
         let origin = progress.origin();
         let feed = self.opened(Some(timeline), &origin).await?;
@@ -394,19 +406,20 @@ impl<'a> Feed<'a> {
         let mut tips = vec![feed.initial.clone()];
         for (index, action) in updates.iter().enumerate() {
             let tip = tips.last().ok_or(UPSTREAM)?;
-            let next = transition(action, tip).map_err(|status| {
+            let next = transition(action, tip).map_err(|_| {
                 // Rows past the read limit are unread, not missing.
                 let later = &updates[index + 1..];
                 let hole = (!feed.cut).then(|| hole(action, tip, later)).flatten();
-                hole.map_or(Unplaced::Status(status), Unplaced::Hole)
+                hole.map_or(Unplaced::Unproved, Unplaced::Hole)
             })?;
             tips.push(next);
         }
         let tip = tips.last().ok_or(UPSTREAM)?;
         if pull["head"]["sha"] != *tip {
-            return Err(UPSTREAM.into());
+            return Err(Unplaced::Unproved);
         }
-        let positions = positions(&tips, &feed, targets, progress)?;
+        let positions =
+            positions(&tips, &feed, targets, progress).map_err(|_| Unplaced::Unproved)?;
         let anchor = feed.anchor(&tips, targets, &positions, matched_push);
         let mut remaining = targets.iter().zip(positions).peekable();
         let mut visits = 0;
@@ -414,6 +427,8 @@ impl<'a> Feed<'a> {
         // A legacy cursor may name a later publication than the original
         // opening. Never count the opening itself as a pending ref move.
         let mut indexed = progress.indexed.clone();
+        // The preceding head, while only the lag of both histories can hide a return to it.
+        let mut doubt = None;
         let mut first = true;
         let mut unmatched = false;
         for (edge, pair) in tips.windows(2).enumerate() {
@@ -426,27 +441,26 @@ impl<'a> Feed<'a> {
             }
             // Only the first transition beyond the saved position can
             // explain a revision at the preceding head without a return.
-            // An earlier title row cannot identify a snapshot in the
-            // same second. Keep that push ineligible until a distinct,
-            // later target passes the visit checks below.
+            // One that is not older than that push can be a return. A later
+            // push to another head shows both histories past its time, so a
+            // return would be among the updates here.
             if first && target.id > progress.through {
                 first = false;
                 if matched
                     && let Some(&at) = progress.revisions.get(&pair[0])
-                    && (at < target.created
-                        || (at == target.created
-                            && target.title_change == Some(at)
-                            && targets
-                                .last()
-                                .is_some_and(|last| last.created > at && last.head != target.head)))
+                    && indexed.remove(&pair[0])
                 {
-                    indexed.remove(&pair[0]);
+                    let later = targets
+                        .last()
+                        .is_some_and(|last| last.created > at && last.head != target.head);
+                    doubt = (at >= target.created && !later).then_some(&pair[0]);
                 }
             }
             // The ref transition supplies the target even if the timeline
             // range was empty. It still counts as a visit in the gap.
             if target.id > progress.through {
                 indexed.remove(&pair[1]);
+                doubt = doubt.filter(|head| *head != &pair[1]);
                 if tip == &pair[1] {
                     visits += 1;
                 }
@@ -464,7 +478,11 @@ impl<'a> Feed<'a> {
         {
             return Ok(None);
         }
-        Ok(Some((feed.base + updates.len() as u64, anchor)))
+        Ok(Some(Proof {
+            updates: feed.base + updates.len() as u64,
+            anchor,
+            unsettled: doubt.is_some(),
+        }))
     }
 
     /// When the task of the PR was made. Its branch is not older.
@@ -806,14 +824,15 @@ mod tests {
                     .commit_ids
                     .pop(),
                 created: super::super::date(&row["created_at"]).unwrap(),
-                title_change: None,
                 reopen: None,
             })
             .collect();
         let proof = feed.prove_current(&timeline, &targets, &progress).await;
         // What was not read is not missing.
         assert!(!matches!(proof, Err(Unplaced::Hole(_))), "{proof:?}");
-        proof.ok().flatten()
+        let proof = proof.ok().flatten()?;
+        assert!(!proof.unsettled);
+        Some((proof.updates, proof.anchor))
     }
 
     #[tokio::test(start_paused = true)]
@@ -992,7 +1011,7 @@ mod tests {
             vec![action(15, A, B), action(13, B, C)],
         );
         let found = super::super::current_position(&repo, 7, &pull, &seen, true, None).await;
-        assert_eq!(found.err(), Some(Unplaced::Status(UPSTREAM)));
+        assert_eq!(found.err(), Some(Unplaced::Unproved));
     }
 
     #[tokio::test(start_paused = true)]

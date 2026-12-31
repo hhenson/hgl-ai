@@ -16,6 +16,11 @@ pub struct Figures {
     pub shown: u8,
     /// So many characters of a quoted name or list stand in a refusal.
     pub quoted: u16,
+    /// After so many seconds a second read of the forge's histories that shows the same
+    /// settles what only their lag speaks against.
+    pub settle_s: u32,
+    /// A Ready whose head they do not prove for so many seconds is refused.
+    pub unproved_s: u32,
 }
 
 impl Default for Figures {
@@ -23,14 +28,21 @@ impl Default for Figures {
         Self {
             shown: 5,
             quoted: 300,
+            settle_s: 60,
+            unproved_s: 300,
         }
     }
 }
 
 impl Figures {
     pub(in crate::adaptor) fn valid(self) -> crate::Result<Self> {
-        if self.shown == 0 || self.quoted == 0 {
+        if self.shown == 0 || self.quoted == 0 || self.settle_s == 0 {
             return Err(crate::invalid("a figure of [forge.refused] is 0"));
+        }
+        if self.unproved_s <= self.settle_s {
+            return Err(crate::invalid(
+                "unproved_s of [forge.refused] is not above its settle_s",
+            ));
         }
         Ok(self)
     }
@@ -59,8 +71,12 @@ impl Refusals {
         self.newest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(in crate::adaptor) fn figures(&self) -> Figures {
+        self.figures.now().0
+    }
+
     pub(super) fn quoted(&self) -> usize {
-        self.figures.now().0.quoted.into()
+        self.figures().quoted.into()
     }
 
     pub(super) fn add(&self, hub: &dyn Hub, task: String, why: &str) {
@@ -80,7 +96,8 @@ impl Refusals {
     }
 
     fn check(&self, rows: &Rows) -> Check {
-        let (Figures { shown, quoted }, wrong) = self.figures.now();
+        let (figures, wrong) = self.figures.now();
+        let Figures { shown, quoted, .. } = figures;
         let (rows, unread) = rows.now();
         let newest = self.newest();
         let lines = newest.iter().take(shown.into()).map(|r| {

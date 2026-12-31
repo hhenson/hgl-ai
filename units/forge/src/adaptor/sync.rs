@@ -36,6 +36,11 @@ pub(super) struct Hole {
 pub(super) enum Unplaced {
     Status(StatusCode),
     Hole(Hole),
+    /// Both histories were read, and they do not show how the branch came to its head.
+    Unproved,
+    /// They show it, and only a visit that both can still lack speaks against it. The
+    /// same position in a later read settles that (hgl-ai#7278).
+    Unsettled(Position),
 }
 
 impl From<StatusCode> for Unplaced {
@@ -49,7 +54,7 @@ impl From<Unplaced> for StatusCode {
     fn from(why: Unplaced) -> Self {
         match why {
             Unplaced::Status(status) => status,
-            Unplaced::Hole(_) => UPSTREAM,
+            Unplaced::Hole(_) | Unplaced::Unproved | Unplaced::Unsettled(_) => UPSTREAM,
         }
     }
 }
@@ -170,6 +175,7 @@ pub(super) async fn observe(
     )
     .await
     .map(|rows| rows.exact)
+    .map_err(StatusCode::from)
 }
 
 /// A verified place in the repository's activity feed. A later read stops
@@ -196,7 +202,7 @@ pub(super) struct Origin {
 }
 
 /// The current push, if any, and the branch updates at the live head.
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Position {
     pub push: Option<u64>,
     pub updates: u64,
@@ -298,7 +304,6 @@ struct Target {
     before: Option<String>,
     head: Option<String>,
     created: DateTime<FixedOffset>,
-    title_change: Option<DateTime<FixedOffset>>,
     /// Timeline close and reopen comments preceding the first push.
     reopen: Option<(u64, u64)>,
 }
@@ -314,8 +319,8 @@ struct PushRows {
     exact: Vec<(u64, String)>,
     updates: u64,
     anchor: Option<Anchor>,
-    /// The rest is empty then.
-    hole: Option<Hole>,
+    /// As in [`Unplaced::Unsettled`].
+    unsettled: bool,
 }
 
 // An ordinary scan may retire earlier deliveries only before a gap.
@@ -344,20 +349,17 @@ pub(super) async fn current_position(
     moved: bool,
     signed: Option<u64>,
 ) -> Result<Position, Unplaced> {
-    let mut found = pushes(repo, pr, pull, Source::Current { moved, signed }, progress).await;
-    if let Some(hole) = found.as_mut().ok().and_then(|rows| rows.hole.take()) {
-        return Err(Unplaced::Hole(hole));
-    }
-    // Only a signed push ends this wait, but a hole is named before it.
-    if progress.needs_sync && signed.is_none() {
-        return Err(UPSTREAM.into());
-    }
-    let mut rows = found?;
-    Ok(Position {
+    let mut rows = pushes(repo, pr, pull, Source::Current { moved, signed }, progress).await?;
+    let position = Position {
         push: rows.exact.pop().map(|(id, _)| id),
         updates: rows.updates,
         anchor: rows.anchor,
-    })
+    };
+    // A signed push ends this wait at once. Its webhook can be lost.
+    if signed.is_none() && (progress.needs_sync || rows.unsettled) {
+        return Err(Unplaced::Unsettled(position));
+    }
+    Ok(position)
 }
 
 async fn pushes(
@@ -366,7 +368,7 @@ async fn pushes(
     pull: &Value,
     source: Source,
     progress: &Progress,
-) -> Result<PushRows, StatusCode> {
+) -> Result<PushRows, Unplaced> {
     let revision = date(&pull["updated_at"]).ok_or(BAD)?;
     let head = sha(&pull["head"]["sha"]).ok_or(BAD)?;
     let opener = actor(&pull["user"]).ok_or(BAD)?;
@@ -377,7 +379,6 @@ async fn pushes(
     let mut ids = BTreeSet::new();
     let mut exact = Vec::new();
     let mut targets = Vec::new();
-    let mut title_change = None;
     let mut close = None;
     let mut reopen = None;
     let mut first_by_opener = None;
@@ -402,17 +403,12 @@ async fn pushes(
                     reopen = Some(((prior, status), at));
                 }
             }
-            if row["type"] == "change_title"
-                && let (Ok(id), Some(at)) = (id(&row["id"]), date(&row["created_at"]))
-            {
-                title_change = Some((id, at));
-            }
             continue;
         }
         let row_id = id(&row["id"]).map_err(|_| UPSTREAM)?;
         let first = ids.is_empty();
         if !ids.insert(row_id) {
-            return Err(UPSTREAM);
+            return Err(UPSTREAM.into());
         }
         let author = actor(&row["user"]).ok_or(UPSTREAM)?;
         let created = date(&row["created_at"]).ok_or(UPSTREAM)?;
@@ -431,12 +427,12 @@ async fn pushes(
         } else if created > revision || ids.last() != Some(&row_id) {
             // Ready needs the latest push. Retry on a newer timeline
             // than the live read or an out-of-order push history.
-            return Err(UPSTREAM);
+            return Err(Unplaced::Unproved);
         }
         let body = row["body"].as_str().ok_or(UPSTREAM)?;
         let push: Push = serde_json::from_str(body).map_err(|_| UPSTREAM)?;
         if push.is_force_push && push.commit_ids.len() != 2 {
-            return Err(UPSTREAM);
+            return Err(UPSTREAM.into());
         }
         if matches!(source, Source::Current { .. }) {
             targets.push(Target {
@@ -445,10 +441,6 @@ async fn pushes(
                 head: push.commit_ids.last().cloned(),
                 created,
                 reopen: preceding_reopen,
-                title_change: title_change
-                    .take()
-                    .filter(|(id, _)| *id > progress.through && *id < row_id)
-                    .map(|(_, at)| at),
             });
         }
         latest = Some((
@@ -469,7 +461,7 @@ async fn pushes(
                 }
             }
             Some(commit) if exact_commit(commit) => {}
-            Some(_) => return Err(UPSTREAM),
+            Some(_) => return Err(UPSTREAM.into()),
             None => latest_omitted = latest_omitted.max(Some(created)),
         }
     }
@@ -480,49 +472,44 @@ async fn pushes(
         if let Some(push) = signed
             && !exact.iter().any(|(id, _)| *id == push)
         {
-            return Err(UPSTREAM);
+            return Err(Unplaced::Unproved);
         }
         let feed = creation::Feed::new(repo, pr, pull)?;
-        let proof = match feed.prove_current(&timeline, &targets, progress).await {
-            Err(Unplaced::Hole(hole)) => {
-                return Ok(PushRows {
-                    hole: Some(hole),
-                    ..PushRows::default()
-                });
-            }
-            proof => proof?,
-        };
-        let Some((updates, anchor)) = proof.filter(|(count, _)| {
-            *count > progress.updates || (!moved && *count == progress.updates)
+        let proof = feed.prove_current(&timeline, &targets, progress).await?;
+        let Some(proof) = proof.filter(|proof| {
+            // A signed push alone does not settle it.
+            (signed.is_none() || !proof.unsettled)
+                && (proof.updates > progress.updates
+                    || (!moved && proof.updates == progress.updates))
         }) else {
             if signed.is_some() {
                 // Incomplete or ambiguous evidence cannot resolve the gap.
                 return Ok(PushRows::default());
             }
-            return Err(UPSTREAM);
+            return Err(Unplaced::Unproved);
         };
         match latest {
-            None if updates == 0 && progress.through == 0 => {}
+            None if proof.updates == 0 && progress.through == 0 => {}
             Some((id, true)) if id > progress.through || (!moved && id == progress.through) => {}
-            _ => return Err(UPSTREAM),
+            _ => return Err(Unplaced::Unproved),
         }
         return Ok(PushRows {
             exact,
-            updates,
-            anchor: Some(anchor),
-            hole: None,
+            updates: proof.updates,
+            anchor: Some(proof.anchor),
+            unsettled: proof.unsettled,
         });
     }
     let Some((last, true)) = latest else {
-        return Err(UPSTREAM);
+        return Err(UPSTREAM.into());
     };
     if last <= progress.through || progress.has_gap() {
-        return Err(UPSTREAM);
+        return Err(UPSTREAM.into());
     }
     // An empty range carries no target. A signed hook uses a live branch
     // lookup and could refer to another push in the same second.
     if matches!(source, Source::Hook(_)) && latest_omitted >= latest_exact {
-        return Err(UPSTREAM);
+        return Err(UPSTREAM.into());
     }
     if let Some((id, after_reopen)) = first_by_opener
         && id == last

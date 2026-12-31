@@ -22,6 +22,7 @@ mod queue;
 mod refusals;
 mod refused;
 mod rows;
+mod unproved;
 mod worker;
 pub(super) use claims::Claims;
 pub(super) use queue::{Held, Queues, checks, handle, held_key, leased, workers};
@@ -30,6 +31,7 @@ pub(super) use refusals::Refusals;
 use refused::{Cause, Refusal, To};
 pub use rows::Row;
 pub(super) use rows::{Rows, valid};
+pub(super) use unproved::Unproved;
 use worker::{Begun, Life, Standing};
 
 pub(super) const SUBJECT: &str = "evt.roles.ready";
@@ -904,8 +906,13 @@ async fn apply(
     };
     if let Err(stop) = outcome {
         let task = Some((work.repo.as_str(), work.issue));
-        unless_published(ingress, hub, task, &work.id, stop, attempt).await?;
+        let done = unless_published(ingress, hub, task, &work.id, stop, attempt).await;
+        if !matches!(done, Err(Stop::Stuck(_))) {
+            ingress.unproved.end(&work.id);
+        }
+        done?;
     }
+    ingress.unproved.end(&work.id);
     ingress.refusals.taken(&work.task());
     Ok(())
 }
@@ -1586,20 +1593,13 @@ async fn publish(
     }
     // Where the save failed, the next attempt at the evidence asks the hub.
     binding.saved();
+    let began = hub.clock().now();
+    let found = sync::current_position(repo, number, &pull, &progress, moved, None).await;
     let sync::Position {
         push: position,
         updates,
         anchor,
-    } = sync::current_position(repo, number, &pull, &progress, moved, None)
-        .await
-        .map_err(|e| match e {
-            sync::Unplaced::Hole(hole) => holed(&hole, &work.branch),
-            sync::Unplaced::Status(status) => failed(
-                status,
-                "the branch's history in the timeline and the activity feed",
-                &work.branch,
-            ),
-        })?;
+    } = unproved::place(ingress, hub, work, &progress, began, found)?;
     let fact = if moved {
         ForgeFact::PullRequestSynchronized {
             push: position.ok_or_else(|| retry("the timeline has no push to the new head yet"))?,

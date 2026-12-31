@@ -611,6 +611,10 @@ async fn drain_one(ingress: &Ingress, key: &str, failures: &mut u32) -> Result<b
     };
     match front {
         Front::Settled => {
+            // Also one that was skipped.
+            if let Some(id) = slot["id"].as_str() {
+                ingress.unproved.end(id);
+            }
             *failures = 0;
             cursor.advance(hub).await?;
         }
