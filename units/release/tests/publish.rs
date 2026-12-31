@@ -560,7 +560,7 @@ async fn the_plugin_has_its_dry_run_before_its_release_page() {
     assert_eq!(step(&run, "rehearsal")["state"], "open");
     assert!(!has(&run, "github-release"));
     look(&bench, PLUGIN).await;
-    assert_eq!(calls(), [start.clone()]);
+    assert_eq!(calls(), std::slice::from_ref(&start));
 
     ends(0);
     let run = look(&bench, PLUGIN).await;
