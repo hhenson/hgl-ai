@@ -1,0 +1,46 @@
+{
+  "env": {
+    "id": "compiled-train-17",
+    "kind": "evt.builder.compiled",
+    "v": 1,
+    "time": "20261231T120130Z",
+    "sender": "builder.lab1",
+    "about": {
+      "repo": "demo",
+      "issue": 13,
+      "pr": 14,
+      "head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    }
+  },
+  "body": {
+    "job": {
+      "id": "20261231-120000-ab7609",
+      "repo": "demo",
+      "issue": 14,
+      "head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "tree": "ffffffffffffffffffffffffffffffffffffffff",
+      "unit": "repository",
+      "platform": "linux",
+      "arch": "x86_64",
+      "recipe_rev": 41,
+      "purpose": "gate",
+      "group_proof": "compile",
+      "rules_rev": 31,
+      "classifier": "6666666666666666666666666666666666666666666666666666666666666666"
+    },
+    "host": "lab1",
+    "status": "fail",
+    "steps": [
+      {
+        "name": "generate",
+        "status": "pass"
+      },
+      {
+        "name": "build",
+        "status": "fail"
+      }
+    ],
+    "reason": "build exited with code 1"
+  }
+}
