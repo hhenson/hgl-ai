@@ -63,7 +63,8 @@ impl Leaving {
                     () = clock.until(*beat) => {
                         *beat = clock.now() + chrono::Duration::seconds(30);
                         *expiry = *beat + chrono::Duration::seconds(60);
-                        bridge.beat_leaving(&bus).await?;
+                        let until=bridge.worker_deadline(*beat,by);
+                        bridge.beat_leaving(&bus,until).await?;
                     }
                     Some(completed) = bridge.turns.join_next() => {
                         bridge.turn_over(&bus, completed?).await?;
@@ -160,9 +161,9 @@ impl Bridge {
     }
 
     /// Refresh the seats that are left, and state that their turns still run.
-    async fn beat_leaving(&mut self, bus: &Bus) -> Result<()> {
+    async fn beat_leaving(&mut self, bus: &Bus, until: Time) -> Result<()> {
         self.beat_seats(bus).await?;
-        self.beat_bound().await;
+        self.beat_bound(until).await;
         let busy = |seat: &&mut SeatRt| seat.running.is_some() && seat.held.is_none();
         for seat in self.seats.values_mut().filter(busy) {
             if let Err(error) = seat.beat(bus, &self.state).await {

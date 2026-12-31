@@ -623,13 +623,66 @@ impl Drain {
     }
 }
 
+/// A hold ID is never reused. Write its receipt before removing the
+/// answer by revision, so a stale rules reader cannot recreate the row.
+fn receipt(host: &str, id: u64) -> String {
+    format!("doc.bridge.drain-receipt.{host}.{id}")
+}
+
 impl Bridge {
     pub(super) async fn remember_holds(&mut self) -> Result<()> {
         let bus = self.bus.waiting();
         let host = &self.opts.host;
         loop {
             let mut changed = false;
+            let active: std::collections::BTreeSet<_> = self
+                .state
+                .holds
+                .iter()
+                .filter(|h| h.restart_for(host))
+                .map(|h| h.id)
+                .collect();
+            // A rebuilt record can protect this boot even where the
+            // event that stopped it is missing. Leave it intact until reboot.
+            if !self.drain.stopped {
+                let mut old = Vec::new();
+                for (&id, row) in &self.drain.rows {
+                    if row["published"] == true
+                        && !active.contains(&id)
+                        && !self.boot.is_in(&row["body"])
+                        && row["body"]["rules"]
+                            .as_u64()
+                            .is_none_or(|r| r <= self.state.revision)
+                    {
+                        let key = receipt(host, id);
+                        match bus.hub.doc_create(&key, json!(id)).await {
+                            Ok(_) => {}
+                            Err(kit::HubError::Conflict { .. }) => {
+                                ensure!(
+                                    bus.hub
+                                        .doc_get(&key)
+                                        .await?
+                                        .is_some_and(|doc| doc.value == id),
+                                    "invalid drain receipt"
+                                );
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                        old.push(id);
+                    }
+                }
+                for id in old {
+                    self.drain.rows.remove(&id);
+                    changed = true;
+                }
+            }
             for hold in self.state.holds.iter().filter(|h| h.restart_for(host)) {
+                if !self.drain.rows.contains_key(&hold.id)
+                    && let Some(doc) = bus.hub.doc_get(&receipt(host, hold.id)).await?
+                {
+                    ensure!(doc.value == hold.id, "invalid drain receipt");
+                    continue;
+                }
                 self.drain.rows.entry(hold.id).or_insert_with(|| {
                     changed = true;
                     let mut body = json!({"hold":hold.id,"rules":self.state.revision,"host":host,
@@ -654,7 +707,11 @@ impl Bridge {
                 || self.bound.get(name).is_some_and(|b| b.unread.is_some())
         };
         let mut retiring = self.state.retiring_docs.iter();
-        self.astray.iter().all(|name| unread(name))
+        self.state
+            .maintenance
+            .iter()
+            .all(|name| self.bound.contains_key(name) || unread(name))
+            && self.astray.iter().all(|name| unread(name))
             && self.state.unavailable.iter().all(|s| unread(&s.name))
             && retiring.all(|key| unread(seat::name_of(key)))
     }
@@ -1169,6 +1226,99 @@ impl RunningTurn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kit::Clock;
+
+    async fn maintenance() -> (Bridge, kit::testing::player::Player) {
+        use kit::testing::player::{PLAYED_HOST, Player};
+        let p = Player::new(&["../../contracts".into()]).unwrap();
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            ..Bus::test_bus()
+        };
+        let boot = Boot::new(bus.hub.clock().now(), None);
+        let opts =
+            serde_json::from_value(json!({"host":PLAYED_HOST,"roles":"roles","data_dir":"."}))
+                .unwrap();
+        (
+            Bridge {
+                drain: Drain::load(&bus, PLAYED_HOST, &boot).await.unwrap(),
+                opts,
+                bus,
+                boot,
+                shown: Default::default(),
+                waiting: Default::default(),
+                accounts: Default::default(),
+                claims: Default::default(),
+                seats: Default::default(),
+                state: Default::default(),
+                bound: Default::default(),
+                astray: Default::default(),
+                binds: Vec::new(),
+                chores: Default::default(),
+                turns: Turns::new(),
+            },
+            p,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unfinished_worker_yields_and_the_next_gets_a_beat() {
+        let (mut bridge, p) = maintenance().await;
+        let first = "worker.impl.demo.1";
+        let next = "worker.impl.demo.2";
+        bridge.astray.extend([first.into(), next.into()]);
+        let gate = p.hub.gate(&format!("get:{}", seat::document(first)));
+        let beat = p.clock.now() + tuning::beat();
+        let until = bridge.worker_deadline(beat, beat + tuning::beat());
+        assert!(until < beat);
+        {
+            let pass = bridge.beat_bound(until);
+            tokio::pin!(pass);
+            tokio::select! { ()=gate.reached()=>{}, ()=&mut pass=>panic!("missed first worker") }
+            p.clock.set(until);
+            assert!(futures::poll!(pass).is_ready());
+        }
+        assert!(bridge.astray.contains(first));
+        gate.open();
+        bridge.beat_bound(p.clock.now() + tuning::beat()).await;
+        assert!(!bridge.astray.contains(next));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inventory_skips_remote_workers_before_the_live_read() {
+        let (mut bridge, p) = maintenance().await;
+        let key = seat::document("worker.impl.demo.1");
+        let binding = json!({"number":1,"host":"other","account":"login","model":"model-a"});
+        let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":1});
+        let value = json!({"seat":seat,"repo":"demo","issue":1,"bindings":[binding]});
+        bridge.bus.hub.doc_create(&key, value).await.unwrap();
+        let gate = p.hub.gate(&format!("get:{key}"));
+        tokio::select! { ()=gate.reached()=>panic!("read a remote worker"), result=bridge.find_bound()=>assert!(result.unwrap().is_empty()) }
+        assert!(bridge.bound.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_previous_boot_leaves_no_inactive_answer_in_the_outbox() {
+        let (mut bridge, _) = maintenance().await;
+        let host = bridge.opts.host.clone();
+        let body =
+            json!({"hold":7,"host":host,"boot":"20250101T000000Z","outcome":"stopped","seats":[]});
+        bridge
+            .drain
+            .rows
+            .insert(7, json!({"id":"drain-seven","body":body,"published":true}));
+        assert!(bridge.drain.save(&bridge.bus, &bridge.boot).await.unwrap());
+        bridge.state.revision = 10;
+        bridge.remember_holds().await.unwrap();
+        let loaded = Drain::load(&bridge.bus, &host, &bridge.boot).await.unwrap();
+        assert!(loaded.rows.is_empty());
+        bridge.drain = loaded;
+        bridge.state.holds =
+            serde_json::from_value(json!([{"id":7,"host":host,"restart":true,"reason":"restart"}]))
+                .unwrap();
+        bridge.remember_holds().await.unwrap();
+        assert!(bridge.drain.rows.is_empty());
+    }
 
     #[test]
     fn the_oldest_receipts_go_first_whatever_the_clock_says() {
@@ -2004,7 +2154,7 @@ mod tests {
         bridge.state.rules = json!({"models":{"model-a":{"family":"gpt"}},
             "accounts":{"login":{"host":PLAYED_HOST,"runtime":"codex"}}});
         bridge.astray.insert(name.into());
-        bridge.beat_bound().await;
+        bridge.beat_bound(p.clock.now() + tuning::beat()).await;
         assert!(bridge.astray.is_empty());
         let now = hub.clock().now();
         let worker = &bridge.bound[name];

@@ -76,6 +76,7 @@ impl Bridge {
             doc: bound.doc.clone(),
             rules: self.state.rules.clone(),
             adaptors: self.opts.adaptors.clone(),
+            limit: chrono::Duration::seconds(self.state.tuning.usage_limit_s.into()),
         };
         self.chores
             .spawn(async move { (chore.name.clone(), chore.run().await) });
@@ -129,8 +130,42 @@ impl std::fmt::Display for NotStarted {
     }
 }
 
+/// A deadline after spawn leaves the outcome unknown. Keep the caller's
+/// reservation through termination and wait, including on a pipe error.
+async fn bounded_request<C>(
+    clock: &dyn kit::Clock,
+    until: Time,
+    command: &str,
+    child: &mut C,
+    read: impl AsyncFnOnce(&mut C) -> Result<Value>,
+    stop: impl AsyncFnOnce(&mut C) -> Result<()>,
+) -> Result<Value> {
+    tokio::select! {
+        biased;
+        result = read(child) => result,
+        () = clock.until(until) => {
+            stop(child).await?;
+            anyhow::bail!("{command} took too long")
+        }
+    }
+}
+
+async fn terminate(child: &mut tokio::process::Child) -> Result<()> {
+    if let Some(id) = child.id() {
+        // SAFETY: the child leads its own group and has not been reaped.
+        // A descendant can still be writing the tree or holding stdout.
+        if unsafe { libc::killpg(id as i32, libc::SIGKILL) } != 0 {
+            child.start_kill()?;
+        }
+        child.wait().await?;
+    }
+    Ok(())
+}
+
 /// Run a single JSON request. The file remains alive until the child exits.
 pub(super) async fn request_json(
+    bus: &Bus,
+    limit: chrono::Duration,
     program: PathBuf,
     args: &[&str],
     request: &Value,
@@ -138,7 +173,10 @@ pub(super) async fn request_json(
 ) -> Result<Value> {
     let file = tempfile::NamedTempFile::new().context(NotStarted)?;
     serde_json::to_writer(file.as_file(), request).context(NotStarted)?;
-    let out = Command::new(program)
+    let clock = bus.hub.clock();
+    let until = clock.now() + limit;
+    let mut child = Command::new(program)
+        .process_group(0)
         .args(args)
         .arg("--request")
         .arg(file.path())
@@ -148,16 +186,32 @@ pub(super) async fn request_json(
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .context(NotStarted)?
-        .wait_with_output()
-        .await?;
-    ensure!(out.status.success(), "{failure}");
-    Ok(serde_json::from_slice(&out.stdout)?)
+        .context(NotStarted)?;
+    bounded_request(
+        &*clock,
+        until,
+        failure,
+        &mut child,
+        async |child| {
+            use tokio::io::AsyncReadExt;
+            let mut bytes = Vec::new();
+            let mut stdout = child.stdout.take().context("missing request stdout")?;
+            if let Err(error) = stdout.read_to_end(&mut bytes).await {
+                terminate(child).await?;
+                return Err(error.into());
+            }
+            ensure!(child.wait().await?.success(), "{failure}");
+            Ok(serde_json::from_slice(&bytes)?)
+        },
+        terminate,
+    )
+    .await
 }
 
 /// Have the adaptor of `runtime` forget the session that `request` names.
 pub(super) async fn forget(
     bus: &Bus,
+    limit: chrono::Duration,
     adaptors: &BTreeMap<String, PathBuf>,
     runtime: &str,
     request: &Value,
@@ -167,7 +221,7 @@ pub(super) async fn forget(
         .cloned()
         .unwrap_or_else(|| format!("seat-{runtime}").into());
     let failure = format!("seat-{runtime} forget failed");
-    let result = request_json(program, &["forget"], request, &failure).await?;
+    let result = request_json(bus, limit, program, &["forget"], request, &failure).await?;
     bus.check(
         "cmd.seat.forget.v1",
         &json!({"args":["--request","request.json","--json"],"exit":0,
@@ -176,6 +230,7 @@ pub(super) async fn forget(
 }
 
 struct Task {
+    limit: chrono::Duration,
     bus: Bus,
     host: String,
     name: String,
@@ -247,7 +302,7 @@ impl Task {
             .with_context(|| format!("the runtime of {account} is not known"))?;
         let request = json!({"account":account,
             "binding":{"seat":value["seat"],"number":binding["number"]}});
-        forget(&self.bus, &self.adaptors, runtime, &request).await
+        forget(&self.bus, self.limit, &self.adaptors, runtime, &request).await
     }
 
     async fn clear(&self) -> Result<()> {
@@ -316,4 +371,41 @@ pub(super) async fn state_clearing(
     })
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    crate::integration_items!("src_chores_tests.rs");
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_request_is_reaped_before_its_reservation_returns() {
+        use kit::Clock;
+        for command in ["forget", "follow", "follow-check"] {
+            let clock = kit::clock::ScriptedClock::at_epoch();
+            let until = clock.now() + tuning::beat();
+            let mut reaped = false;
+            {
+                let wait = bounded_request(
+                    &clock,
+                    until,
+                    command,
+                    &mut reaped,
+                    async |_| std::future::pending().await,
+                    async |done| {
+                        *done = true;
+                        Ok(())
+                    },
+                );
+                tokio::pin!(wait);
+                assert!(futures::poll!(&mut wait).is_pending());
+                clock.set(until);
+                let error = wait.await.unwrap_err();
+                assert!(!error.is::<NotStarted>());
+                assert!(error.to_string().contains(command));
+            }
+            assert!(reaped);
+        }
+    }
 }

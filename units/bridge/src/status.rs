@@ -199,23 +199,52 @@ struct Note {
     task: Value,
 }
 
-/// The notes that wait, by their events in the hub's order.
-fn waiting(events: &[Message]) -> Vec<Note> {
-    let mut notes: BTreeMap<String, Note> = BTreeMap::new();
-    for event in events.iter().filter(|e| e.env.kind == "evt.bridge.note") {
+#[derive(Default)]
+struct History {
+    notes: BTreeMap<String, Note>,
+    up: BTreeMap<String, Value>,
+    stated: BTreeMap<String, Value>,
+    gone: u64,
+}
+
+impl History {
+    fn add(&mut self, event: Message, wanted: Option<&Seat>) {
+        if event.env.kind == "evt.bridge.note" {
+            self.note(&event, wanted);
+            return;
+        }
+        let body = event.body;
+        if event.env.kind == "evt.bridge.up" {
+            if let Some(host) = body["host"].as_str().map(str::to_owned) {
+                self.up.insert(host, body);
+            }
+        } else if event.env.kind == "evt.bridge.seat"
+                // What is stated once of a binding is not what the seat does now.
+                && !matches!(body["state"].as_str(), Some("bound" | "cleared" | "released"))
+                && let Some(name) = seat_of(&body["seat"]).and_then(|s| seat::key(&s).ok())
+        {
+            self.stated.insert(name, body);
+        }
+    }
+
+    fn note(&mut self, event: &Message, wanted: Option<&Seat>) {
         let body = &event.body;
         let Some(id) = body["note"].as_str() else {
-            continue;
+            return;
         };
         let seat = match (body["state"].as_str(), body["end"].as_str()) {
             (Some("taken"), _) => &body["seat"],
             // It waits at the next seat, whose bridge may not have taken it.
             (_, Some("move")) => &body["moved_to"],
             _ => {
-                notes.remove(id);
-                continue;
+                self.notes.remove(id);
+                return;
             }
         };
+        if wanted.is_some_and(|s| seat_of(seat).as_ref() != Some(s)) {
+            self.notes.remove(id);
+            return;
+        }
         let note = Note {
             id: id.into(),
             seat: seat.clone(),
@@ -223,11 +252,9 @@ fn waiting(events: &[Message]) -> Vec<Note> {
             sender: body["sender"].clone(),
             task: body["task"].clone(),
         };
-        notes.insert(id.into(), note);
+        self.notes.insert(id.into(), note);
     }
-    notes.into_values().collect()
 }
-
 fn seat_of(value: &Value) -> Option<Seat> {
     serde_json::from_value(value.clone()).ok()
 }
@@ -241,54 +268,110 @@ fn asks(value: &Value) -> impl Iterator<Item = &Value> {
     list(value, "asks").iter().filter(|a| dispatch::waiting(a))
 }
 
+/// A worker with a waiting note also needs the seats that can hold
+/// its tree. A control seat can wait on any task. Only keep a desk
+/// with a matching ask or one serving a topic on this task.
+async fn blockers(hub: &dyn Hub, worker: &Seat, docs: &mut Vec<Doc>) -> Result<()> {
+    let task = seat::task(worker);
+    let keys = hub.doc_keys(seat::SEATS).await?;
+    let mut desks = BTreeSet::new();
+    let mut related = Vec::new();
+    for key in keys {
+        let Ok(other) = seat::parts(seat::name_of(&key)) else {
+            continue;
+        };
+        if &other == worker {
+            continue;
+        }
+        if let Seat::Control { .. } = other {
+            related.push(key);
+        } else if seat::task(&other) == task {
+            if let Seat::Topic { name, .. } = other {
+                desks.insert(name);
+            }
+            related.push(key);
+        }
+    }
+    let mut read = futures::stream::iter(related)
+        .map(|key| async move { hub.doc_get(&key).await })
+        .buffered(AHEAD);
+    while let Some(result) = read.next().await {
+        let doc = match result {
+            Ok(None) | Err(kit::HubError::Invalid(_)) => continue,
+            Ok(Some(doc)) => doc,
+            Err(error) => return Err(error.into()),
+        };
+        let name = seat::name_of(&doc.name);
+        if seat::is_bound(name)
+            || desks.contains(name)
+            || asks(&doc.value).any(|ask| dispatch::ask_task(&doc.value, ask) == task)
+        {
+            docs.push(doc);
+        }
+    }
+    Ok(())
+}
+
 impl View {
-    async fn read(bus: &Bus, events: &[Message]) -> Result<Self> {
+    async fn read(bus: &Bus, wanted: Option<&Seat>, history: &mut History) -> Result<Self> {
         let hub = &*bus.hub;
         let mut seats = BTreeMap::new();
-        for doc in documents(hub, seat::SEATS).await? {
+        let mut places = Vec::new();
+        let docs = if let Some(seat) = wanted {
+            let key = seat::key(seat)?;
+            let mut docs = Vec::new();
+            docs.extend(hub.doc_get(&seat::document(&key)).await?);
+            if matches!(seat, Seat::Worker { .. }) && !history.notes.is_empty() {
+                blockers(hub, seat, &mut docs).await?;
+            }
+            let desk = match seat {
+                Seat::Control { name } => Some(name),
+                Seat::Topic { name, .. } => {
+                    docs.extend(hub.doc_get(&seat::document(name)).await?);
+                    Some(name)
+                }
+                _ => None,
+            };
+            if let Some(key) = desk.and_then(|name| place::document(name)) {
+                places.extend(hub.doc_get(&key).await?);
+            }
+            docs
+        } else {
+            places = documents(hub, place::PLACES).await?;
+            documents(hub, seat::SEATS).await?
+        };
+        for doc in docs {
             let name = seat::name_of(&doc.name).to_owned();
             if seat::parts(&name).is_ok() {
                 seats.insert(name, (doc.value, doc.created));
             }
         }
-        let places = documents(hub, place::PLACES).await?.into_iter();
+        let places = places.into_iter();
         let named = |doc: Doc| {
             let wrong = place::wrong(bus, &doc);
             Some((place::seat_of(&doc.name)?, (doc.value, wrong)))
         };
         let places = places.filter_map(named).collect();
-        let (mut stated, mut up) = (BTreeMap::new(), BTreeMap::new());
-        for event in events {
-            let body = event.body.clone();
-            if event.env.kind == "evt.bridge.up" {
-                if let Some(host) = body["host"].as_str().map(str::to_owned) {
-                    up.insert(host, body);
-                }
-            } else if event.env.kind == "evt.bridge.seat"
-                // What is stated once of a binding is not what the seat does now.
-                && !matches!(body["state"].as_str(), Some("bound" | "cleared" | "released"))
-                && let Some(name) = seat_of(&body["seat"]).and_then(|s| seat::key(&s).ok())
-            {
-                stated.insert(name, body);
-            }
-        }
         Ok(Self {
             now: hub.clock().now(),
             rules: hub.doc_get(RULES).await?.map_or(Value::Null, |d| d.value),
             alive: by_host(hub, "doc.bridge.alive.").await?,
             load: by_host(hub, "doc.bridge.load.").await?,
-            up,
+            up: std::mem::take(&mut history.up),
             seats,
             places,
-            stated,
+            stated: std::mem::take(&mut history.stated),
             answers: BTreeMap::new(),
         })
     }
 
     /// Find what the notes `open` answer, each only at a seat that takes it from where it
     /// waits, with the proof that its admission there needs.
-    async fn answer(&mut self, bus: &Bus, open: &[Open]) -> Result<()> {
+    async fn answer(&mut self, bus: &Bus, open: &[Open], wanted: Option<&Seat>) -> Result<()> {
         for (name, (value, _)) in &mut self.seats {
+            if wanted.is_some_and(|seat| !ways::ours(name, &json!(seat))) {
+                continue;
+            }
             let scoped = replies::scoped(bus, value).await?;
             for (ask, of) in asks(value).zip(asks(&scoped)) {
                 let Some(id) = ask["id"].as_str() else {
@@ -1222,18 +1305,33 @@ pub(super) async fn look(
         senders: Senders::built().map_err(anyhow::Error::msg)?,
         link: None,
     };
-    let feed = feed::read(&**hub, &FEED.map(String::from)).await?;
-    let mut view = View::read(&bus, &feed.events).await?;
+    let mut history = History::default();
+    let wanted = filter.seat.as_ref();
+    let tail = hub.events_tail().await?.seq;
+    feed::pages(&**hub, &FEED.map(String::from), 0, tail, |page| {
+        for (first, last) in page.gaps {
+            history.gone += last - first + 1;
+        }
+        for event in page.events {
+            history.add(event, wanted);
+        }
+    })
+    .await?;
+    let mut view = View::read(&bus, wanted, &mut history).await?;
     let hosts = view.hosts()?;
     let mut open = Vec::new();
-    for note in waiting(&feed.events) {
-        open.extend(Open::read(&bus, note).await?);
+    for note in history.notes.into_values() {
+        if let Some(note) = Open::read(&bus, note).await?
+            && wanted.is_none_or(|seat| seat == &note.seat)
+        {
+            open.push(note);
+        }
     }
-    view.answer(&bus, &open).await?;
+    view.answer(&bus, &open, wanted).await?;
     let rows = open.into_iter().map(|open| note_row(&view, open));
     let notes = rows.collect::<Result<Vec<_>>>()?;
     let (hosts, notes) = filter_results(&view, filter, hosts, notes);
-    let text = text(&view, &hosts, &notes, &feed, filter);
+    let text = text(&view, &hosts, &notes, history.gone, filter);
     Ok(Done::new(json!({"hosts":hosts,"notes":notes}), text))
 }
 
@@ -1243,13 +1341,7 @@ fn name_of(seat: &Value) -> String {
 }
 
 /// The same for a person, with the command that ends each wait.
-fn text(
-    view: &View,
-    hosts: &[Value],
-    notes: &[Value],
-    feed: &feed::Feed,
-    filter: &Filter,
-) -> String {
+fn text(view: &View, hosts: &[Value], notes: &[Value], gone: u64, filter: &Filter) -> String {
     let mut lines = Vec::new();
     for host in hosts {
         let name = host["host"].as_str().unwrap_or_default();
@@ -1300,8 +1392,7 @@ fn text(
         lines.push("no note that a bridge took waits".into());
     }
     lines.push("Not listed: a note that no bridge has taken yet.".into());
-    if !feed.gaps.is_empty() {
-        let gone: u64 = feed.gaps.iter().map(|(first, last)| last - first + 1).sum();
+    if gone > 0 {
         lines.push(format!(
             "Not listed either: a note taken in an event that {EVENTS} holds no longer ({gone} \
              places)."
@@ -1783,6 +1874,12 @@ mod tests {
             assert!(row["text"].as_str().unwrap().contains(part), "{row}");
         }
         assert_eq!(note(&done, "topic")["ask"], "a-2");
+        for id in ["tree", "desks", "topics", "topic"] {
+            let row = note(&done, id);
+            let key = name_of(&row["seat"]);
+            let single = rig.look_args(&["--seat", &key]).await;
+            assert_eq!(note(&single, id), row);
+        }
         let seats = list(&done.value["hosts"][0], "seats");
         let states: Vec<_> = seats
             .iter()
@@ -2384,6 +2481,18 @@ mod tests {
             .iter()
             .map(|n| n["note"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_worker_does_not_read_an_unrelated_worker() {
+        let mut rig = Rig::new().await;
+        rig.bound("impl", 12, "one", json!({})).await;
+        rig.bound("impl", 13, "two", json!({})).await;
+        rig.taken("other", &worker("impl", 13)).await;
+        let gate = rig.p.hub.gate("get:doc.bridge.seat.worker.impl.demo.13");
+        let done = tokio::select! { ()=gate.reached()=>panic!("unrelated read"), done=rig.look_args(&["--seat","worker.impl.demo.12"])=>done };
+        assert_eq!(host_names(&done), ["one"]);
+        assert!(note_ids(&done).is_empty());
     }
 
     #[tokio::test(start_paused = true)]

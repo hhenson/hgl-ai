@@ -558,6 +558,8 @@ struct SeatRt {
 
 #[derive(Default)]
 struct RunState {
+    workers: Option<kit::Held>,
+    maintenance: std::collections::VecDeque<String>,
     revision: u64,
     rules: Value,
     invalid: bool,
@@ -694,6 +696,7 @@ impl Bridge {
         let start = async {
             // A host can restart before the rules document exists. Recover
             // saved decisions without inferring that a pending hold was cleared.
+            let inventory = self.find_bound().await?;
             self.read_places().await?;
             let ruled = self.bus.hub.doc_get(RULES).await?.is_some();
             if !ruled {
@@ -706,7 +709,7 @@ impl Bridge {
                     .await?;
                 self.recover_retired().await?;
             }
-            self.find_bound().await?;
+            self.track_inventory(inventory).await;
             if ruled {
                 // As after the loop's first step: the rules are read.
                 self.reconcile().await?;
@@ -736,7 +739,6 @@ impl Bridge {
             late = start => late?,
         };
         let mut beat = clock.now() + chrono::Duration::seconds(30);
-        let mut workers = None;
         let mut follows = follow::Watch::default();
         // Each call of a control seat below waits a short outage out, up to
         // `expiry`. A worker's fail alone, and are made again at a beat.
@@ -760,9 +762,9 @@ impl Bridge {
                         beat = clock.now() + chrono::Duration::seconds(30);
                         self.refresh_logins();
                         self.beat_seats(&bus).await?;
-                        self.beat_bound().await;
+                        let until = self.worker_deadline(beat, expiry);
+                        self.beat_bound(until).await;
                         follows.beat();
-                        self.discover(&mut workers).await;
                         self.tell_unreported().await;
                         self.retry_binds().await;
                         self.claims.again(&self.bus);

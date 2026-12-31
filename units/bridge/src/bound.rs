@@ -16,6 +16,7 @@ const ANY_TREE: &str = "*";
 /// A record lives as long as a seat or a task holds it.
 #[derive(Default)]
 pub(super) struct Documents {
+    pub turns: routing::Index,
     open: Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<Record>>>>,
     /// The claims on trees that a recovery found, for the next pass of the loop to free.
     pub left: Mutex<Vec<claims::Claim>>,
@@ -1799,65 +1800,68 @@ pub(super) async fn save_binding(bus: &Bus, doc: &mut Record, next: Value) -> Re
 }
 
 impl Bridge {
-    /// Every worker and topic that a document gives this host work for.
-    pub(super) async fn find_bound(&mut self) -> Result<()> {
-        for key in self.bus.hub.doc_keys(seat::SEATS).await? {
-            let name = seat::name_of(&key).to_owned();
-            if seat::is_bound(&name) {
-                self.track(&name).await;
+    /// Inventory before acquiring leases. A held copy only selects candidates.
+    /// The live read, watch and lock in track still decide ownership.
+    pub(super) async fn find_bound(&mut self) -> Result<Vec<String>> {
+        if self.state.workers.is_none() {
+            self.state.workers = self.bus.hub.doc_hold(seat::SEATS).await.ok();
+        }
+        let host = &self.opts.host;
+        if let Some(held) = &self.state.workers {
+            match held.newest().await {
+                Ok(docs) => {
+                    let mut names = Vec::new();
+                    for (key, doc) in docs.iter() {
+                        let name = seat::name_of(key);
+                        if !seat::is_bound(name) {
+                            continue;
+                        }
+                        let worker = matches!(seat::parts(name), Ok(Seat::Worker { .. }));
+                        let value = &doc.value;
+                        // A damaged worker without a clear remote owner may
+                        // have run here. Keep it visible to health.
+                        if concerns(value, worker, host)
+                            || (worker
+                                && bindings::host(value).is_none_or(|h| h == host)
+                                && seat::check(&self.bus, name, Some(doc.revision), value).is_err())
+                        {
+                            names.push(name.to_owned());
+                        }
+                    }
+                    return Ok(names);
+                }
+                Err(kit::HubError::Invalid(_)) => {} // isolate non-JSON rows below
+                Err(error) => return Err(error.into()),
             }
         }
-        Ok(())
+        Ok(self
+            .bus
+            .hub
+            .doc_keys(seat::SEATS)
+            .await?
+            .iter()
+            .map(|key| seat::name_of(key))
+            .filter(|name| seat::is_bound(name))
+            .map(str::to_owned)
+            .collect())
     }
 
-    /// Follow the workers that another bridge of this host bound or opened again since the
-    /// start. `held` is the copy of the seats' documents, which reads what was written.
-    pub(super) async fn discover(&mut self, held: &mut Option<kit::hub::Held>) {
-        if held.is_none() {
-            *held = self.bus.hub.doc_hold(seat::SEATS).await.ok();
-        }
-        let docs = match held {
-            Some(held) => held.newest().await.map(Some),
-            None => Ok(None),
-        };
-        let docs = match docs {
-            Ok(docs) => docs,
-            // One of them is no JSON: the others are looked at one by one.
-            Err(kit::HubError::Invalid(_)) => None,
-            Err(error) => {
-                tracing::warn!("new workers are looked for at the next beat: {error}");
-                return;
-            }
-        };
-        let keys: Vec<String> = match &docs {
-            Some(docs) => (docs.iter())
-                .filter(|(_, doc)| concerns(&doc.value, true, &self.opts.host))
-                .map(|(key, _)| key.clone())
-                .collect(),
-            None => match self.bus.hub.doc_keys(seat::SEATS).await {
-                Ok(keys) => keys,
-                Err(error) => {
-                    tracing::warn!("new workers are looked for at the next beat: {error}");
-                    return;
-                }
-            },
-        };
-        for key in keys {
-            // A topic is found by its control seat.
-            let name = seat::name_of(&key);
-            if matches!(seat::parts(name), Ok(Seat::Worker { .. }))
-                && !self.bound.contains_key(name)
-                && !self.astray.contains(name)
-            {
-                self.track(name).await;
-            }
+    pub(super) async fn track_inventory(&mut self, names: Vec<String>) {
+        let mut listed = self.listed();
+        listed.extend(names);
+        for name in listed {
+            self.track(&name).await;
         }
     }
 
     /// Follow a seat whose document gives this host something to do. One that
     /// cannot be read now is looked at again at the next beat.
     pub(super) async fn track(&mut self, name: &str) {
-        if let Err(error) = self.try_track(name).await {
+        // Preserve the previous failure through a cancelled read.
+        let result = self.try_track(name).await;
+        self.astray.remove(name);
+        self.state.unread.remove(name);
+        if let Err(error) = result {
             tracing::warn!("{name} is looked at again at the next beat: {error:#}");
             self.astray.insert(name.to_owned());
             if let Some(bound) = self.bound.get_mut(name) {
@@ -1881,8 +1885,7 @@ impl Bridge {
 
     async fn try_track(&mut self, name: &str) -> Result<()> {
         // Each failed look leaves the name there, whatever its error was.
-        let failed = self.astray.remove(name);
-        self.state.unread.remove(name);
+        let failed = self.astray.contains(name);
         if !self.bound.contains_key(name) {
             let worker = matches!(seat::parts(name)?, Seat::Worker { .. });
             let key = seat::document(name);
@@ -1917,20 +1920,94 @@ impl Bridge {
             .collect()
     }
 
-    pub(super) async fn beat_bound(&mut self) {
-        for name in self.astray.clone() {
-            self.track(&name).await;
-        }
-        let (bus, opts, rules) = (&self.bus, &self.opts, &self.state.rules);
-        let tuning = &self.state.tuning;
-        for bound in self.bound.values_mut() {
-            let step = async {
-                bound.beat(bus, tuning).await?;
-                bound.take(bus, opts, rules).await
-            };
-            if let Err(error) = step.await {
-                bound.set_aside(&error).await;
+    /// Leave a hub retry for other work before the next beat where
+    /// possible, and always before the unchanged outer lease cutoff.
+    pub(super) fn worker_deadline(&self, beat: Time, expiry: Time) -> Time {
+        let retry = self.state.tuning.hub_retry();
+        let end = if retry < tuning::beat() {
+            beat - retry
+        } else {
+            beat
+        };
+        end.min(expiry - retry)
+    }
+
+    /// One round may span several beats. Pop before waiting so even a
+    /// permanently blocked first worker gives its successors a turn.
+    pub(super) async fn beat_bound(&mut self, until: Time) {
+        let clock = self.bus.hub.clock();
+        if self.state.maintenance.is_empty() {
+            let names: std::collections::BTreeSet<_> = self
+                .astray
+                .iter()
+                .chain(self.bound.keys())
+                .cloned()
+                .collect();
+            self.state.maintenance.extend(names);
+            if !self.state.leaving {
+                let found = tokio::select! {
+                    biased;
+                    ()=clock.until(until)=>return,
+                    found=self.find_bound()=>found,
+                };
+                match found {
+                    Ok(names) => {
+                        for name in names {
+                            if matches!(seat::parts(&name), Ok(Seat::Worker { .. }))
+                                && !self.bound.contains_key(&name)
+                                && !self.astray.contains(&name)
+                            {
+                                self.state.maintenance.push_back(name);
+                            }
+                        }
+                    }
+                    Err(error) => tracing::warn!("worker discovery deferred: {error}"),
+                }
             }
+        }
+        let mut first = true;
+        while clock.now() < until {
+            let Some(name) = self.state.maintenance.pop_front() else {
+                break;
+            };
+            let completed = tokio::select! {
+                biased;
+                () = clock.until(until) => false,
+                () = self.maintain(&name) => true,
+            };
+            if !completed {
+                if let Some(bound) = self.bound.get_mut(&name) {
+                    bound
+                        .set_aside(&anyhow::anyhow!("maintenance deferred"))
+                        .await;
+                } else {
+                    self.astray.insert(name.clone());
+                }
+                // A check that only got the tail of a beat gets a full
+                // chance next time. A stuck first check waits a round.
+                if !first {
+                    self.state.maintenance.push_front(name);
+                }
+                break;
+            }
+            first = false;
+        }
+    }
+
+    async fn maintain(&mut self, name: &str) {
+        if self.astray.contains(name) || !self.bound.contains_key(name) {
+            if !self.state.leaving {
+                self.track(name).await;
+            }
+            return;
+        }
+        let bound = self.bound.get_mut(name).unwrap();
+        let step = async {
+            bound.beat(&self.bus, &self.state.tuning).await?;
+            bound.take(&self.bus, &self.opts, &self.state.rules).await
+        };
+        if let Err(error) = step.await {
+            bound.set_aside(&error).await;
         }
     }
 

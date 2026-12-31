@@ -38,25 +38,35 @@ pub(super) async fn read(hub: &dyn Hub, filters: &[String]) -> kit::hub::Result<
 pub(super) async fn range(
     hub: &dyn Hub,
     filters: &[String],
-    mut from: u64,
+    from: u64,
     tail: u64,
 ) -> kit::hub::Result<Feed> {
-    let mut starts = Vec::new();
-    while from < tail {
-        starts.push(from);
-        from += STRETCH;
-    }
-    let mut parts = futures::stream::iter(starts)
-        .map(|from| stretch(hub, filters, from, tail.min(from + STRETCH)))
-        .buffered(AHEAD);
     let mut all = Feed::default();
-    while let Some(part) = parts.next().await {
-        let part = part?;
+    pages(hub, filters, from, tail, |part| {
         all.events.extend(part.events);
         all.gaps.extend(part.gaps);
         all.unread.extend(part.unread);
-    }
+    })
+    .await?;
     Ok(all)
+}
+
+/// Deliver each page in order, retaining only the in-flight stretches.
+pub(super) async fn pages(
+    hub: &dyn Hub,
+    filters: &[String],
+    from: u64,
+    tail: u64,
+    mut take: impl FnMut(Feed),
+) -> kit::hub::Result<()> {
+    let starts = (from..tail).step_by(STRETCH as usize);
+    let mut parts = futures::stream::iter(starts)
+        .map(|from| stretch(hub, filters, from, tail.min(from.saturating_add(STRETCH))))
+        .buffered(AHEAD);
+    while let Some(part) = parts.next().await {
+        take(part?);
+    }
+    Ok(())
 }
 
 /// The events after `from`, up to and including `through`.
