@@ -15,6 +15,17 @@ pub struct Parser {
     content_refusal: Option<&'static str>,
 }
 
+/// Fixed provider messages that can be reported verbatim. In particular,
+/// mentioning a limit in these refusals does not mean it was reached.
+pub(super) fn policy_message(msg: &str) -> Option<&'static str> {
+    const MESSAGES: [&str; 3] = [
+        "Request blocked by policy.",
+        "Request blocked by policy. This does not count toward your usage limit.",
+        "Request blocked by policy, not by a rate limit.",
+    ];
+    MESSAGES.into_iter().find(|&known| known == msg)
+}
+
 /// Whether a structured error is the provider's refusal of the content: by its code where
 /// the stream gives one, else by its wording. codex-cli gives only the message today.
 /// `invalid_prompt` also stands for malformed requests, so there the wording decides.
@@ -29,6 +40,9 @@ fn content_refusal(code: Option<&str>, msg: &str) -> Option<&'static str> {
         Some("misalignment_policy_violation") => Some(MISALIGNMENT),
         Some("content_policy_violation") => Some(POLICY),
         None | Some("invalid_prompt") => {
+            if let Some(reason) = policy_message(msg) {
+                return Some(reason);
+            }
             let t = msg.to_lowercase();
             [
                 ("flagged for possible cybersecurity risk", CYBER),
@@ -280,6 +294,8 @@ mod tests {
         for error in [
             r#"{"code":"cyber_policy","message":"Request blocked by policy. This does not count toward your usage limit."}"#,
             r#"{"code":"cyber_policy","message":"Request blocked by policy, not by a rate limit."}"#,
+            r#"{"message":"Request blocked by policy. This does not count toward your usage limit."}"#,
+            r#"{"message":"Request blocked by policy, not by a rate limit."}"#,
             r#"{"message":"This content was flagged for possible cybersecurity risk. This does not count toward your usage limit."}"#,
         ] {
             let mut parser = Parser::new();

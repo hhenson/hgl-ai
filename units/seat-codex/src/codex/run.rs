@@ -461,14 +461,7 @@ fn runtime_reason(message: &str, limit: usize) -> Option<String> {
         "stream disconnected before completion" => "stream disconnected before completion",
         "Invalid request." => "Invalid request.",
         "Request declined." => "Request declined.",
-        "Request blocked by policy." => "Request blocked by policy.",
-        "Request blocked by policy. This does not count toward your usage limit." => {
-            "Request blocked by policy. This does not count toward your usage limit."
-        }
-        "Request blocked by policy, not by a rate limit." => {
-            "Request blocked by policy, not by a rate limit."
-        }
-        _ => network_cause(reason)?,
+        _ => super::parser::policy_message(reason).or_else(|| network_cause(reason))?,
     };
     Some(format!("{start}{fixed}"))
 }

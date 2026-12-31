@@ -184,6 +184,8 @@ case "$prompt" in
   quota) echo "{\"type\":\"turn.failed\",\"error\":{\"message\":\"You've hit your usage limit. Try again in 2 days.\"}}"; exit 1 ;;
   refuse) echo '{"type":"turn.failed","error":{"message":"model unavailable"}}'; exit 1 ;;
   policy) echo '{"type":"turn.failed","error":{"message":"Request blocked by policy."}}'; exit 1 ;;
+  policy-usage) echo '{"type":"turn.failed","error":{"message":"Request blocked by policy. This does not count toward your usage limit."}}'; exit 1 ;;
+  policy-rate) echo '{"type":"turn.failed","error":{"message":"Request blocked by policy, not by a rate limit."}}'; exit 1 ;;
   network-after-answer)
     echo '{"type":"item.completed","item":{"type":"agent_message","text":"some work"}}'
     echo 'Error: connection reset by peer' >&2

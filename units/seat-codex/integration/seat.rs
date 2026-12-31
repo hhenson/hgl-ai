@@ -484,9 +484,25 @@ fn network_classification_uses_stderr_before_and_after_an_answer() {
 fn a_policy_refusal_without_a_code_keeps_its_reason() {
     let h = Host::new();
     h.signed_in("codex-a");
-    let out = h.run("codex-a", 1, MODEL, None, "policy");
-    assert_eq!(out.result()["refused"], true);
-    assert_eq!(out.result()["error"], "Request blocked by policy.");
+    for (prompt, reason) in [
+        ("policy", "Request blocked by policy."),
+        (
+            "policy-usage",
+            "Request blocked by policy. This does not count toward your usage limit.",
+        ),
+        (
+            "policy-rate",
+            "Request blocked by policy, not by a rate limit.",
+        ),
+    ] {
+        let out = h.run("codex-a", 1, MODEL, None, prompt);
+        assert_eq!(kinds(&out), ["started", "result"]);
+        assert_eq!(out.result()["refused"], true);
+        assert_eq!(out.result()["quota"], false);
+        assert_eq!(out.result()["rate_limit"], false);
+        assert_eq!(out.result()["error"], reason);
+        assert!(out.stderr.contains(reason));
+    }
 }
 
 #[test]

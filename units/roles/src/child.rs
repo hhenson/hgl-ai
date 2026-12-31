@@ -65,19 +65,39 @@ pub async fn output_with_input(
     limit: Option<&Wait>,
     input: Stdio,
 ) -> io::Result<Result<Output, String>> {
-    run(cmd, stop, limit, input, Child::wait_with_output).await
+    run(cmd, stop, limit, None, input, Child::wait_with_output).await
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Prefix {
+pub(crate) enum Prefix<'a> {
+    All,
+    MatchingLines(&'a std::collections::BTreeSet<&'a str>),
     Bytes(u64),
     FrontMatter(u64),
 }
 
-impl Prefix {
+impl Prefix<'_> {
     pub(crate) async fn read(self, input: impl AsyncBufRead + Unpin) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         match self {
+            Self::All => {
+                let mut input = input;
+                input.read_to_end(&mut bytes).await?;
+            }
+            Self::MatchingLines(wanted) => {
+                let mut remaining = wanted.clone();
+                let mut input = input;
+                let mut line = String::new();
+                while !remaining.is_empty() {
+                    line.clear();
+                    if input.read_line(&mut line).await? == 0 {
+                        break;
+                    }
+                    if remaining.remove(line.trim_end()) {
+                        bytes.extend_from_slice(line.as_bytes());
+                    }
+                }
+            }
             Self::Bytes(most) => {
                 input.take(most).read_to_end(&mut bytes).await?;
             }
@@ -116,15 +136,25 @@ pub(crate) async fn first(
     cmd: &mut Command,
     stop: &Stop,
     limit: Option<&Wait>,
-    prefix: Prefix,
+    prefix: Prefix<'_>,
 ) -> io::Result<Result<Output, String>> {
-    run(cmd, stop, limit, Stdio::null(), |child| {
+    first_with_limits(cmd, stop, limit, prefix, None).await
+}
+
+pub(crate) async fn first_with_limits(
+    cmd: &mut Command,
+    stop: &Stop,
+    limit: Option<&Wait>,
+    prefix: Prefix<'_>,
+    settings: Option<&Limits>,
+) -> io::Result<Result<Output, String>> {
+    run(cmd, stop, limit, settings, Stdio::null(), |child| {
         start_of(child, prefix)
     })
     .await
 }
 
-async fn start_of(mut child: Child, prefix: Prefix) -> io::Result<Output> {
+async fn start_of(mut child: Child, prefix: Prefix<'_>) -> io::Result<Output> {
     let stdout = child.stdout.take().expect("piped by `run`");
     let stderr = child.stderr.take().expect("piped by `run`");
     let start = prefix.read(BufReader::new(stdout));
@@ -157,12 +187,21 @@ async fn run<F: Future<Output = io::Result<Output>>>(
     cmd: &mut Command,
     stop: &Stop,
     limit: Option<&Wait>,
+    settings: Option<&Limits>,
     input: Stdio,
     read: impl FnOnce(Child) -> F,
 ) -> io::Result<Result<Output, String>> {
     if stop.stopped() {
         return Ok(Err("stopped by a controller's end".into()));
     }
+    let loaded;
+    let limits = match settings {
+        Some(limits) => limits,
+        None => {
+            loaded = Limits::read(&stop.env);
+            &loaded
+        }
+    };
     let child = cmd
         .stdin(input)
         .stdout(Stdio::piped())
@@ -179,10 +218,11 @@ async fn run<F: Future<Output = io::Result<Output>>>(
     tokio::pin!(done);
     let why = tokio::select! {
         biased;
-        out = &mut done => return out.map(Ok),
-        why = over(stop, limit) => why,
+        // Only a spawn failure proves the command never ran. An I/O error
+        // after spawn leaves the outcome as uncertain as an interruption.
+        out = &mut done => return Ok(out.map_err(|e| format!("reading command response: {e}"))),
+        why = over_with(stop, limit, limits) => why,
     };
-    let limits = Limits::read(&stop.env);
     reap(
         &group,
         limits.get(&CHILD_GRACE),
@@ -193,8 +233,12 @@ async fn run<F: Future<Output = io::Result<Output>>>(
 }
 
 /// Why a child that gives no answer is ended, once it is time for that.
+#[cfg(test)]
 pub(crate) async fn over(stop: &Stop, limit: Option<&Wait>) -> String {
-    let limits = Limits::read(&stop.env);
+    over_with(stop, limit, &Limits::read(&stop.env)).await
+}
+
+async fn over_with(stop: &Stop, limit: Option<&Wait>, limits: &Limits) -> String {
     let longest = limit.map(|wait| limits.get(wait)).unwrap_or_default();
     tokio::select! {
         biased;
@@ -221,4 +265,17 @@ async fn bounded_stderr_is_drained_and_marked_only_when_cut() {
         captured[..MAX_STDERR - STDERR_CUT.len()],
         exact[..MAX_STDERR - STDERR_CUT.len()]
     );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn matching_lines_stop_at_the_last_distinct_candidate() {
+    let wanted = ["a", "b"].into_iter().collect();
+    let mut history = b"c\nb\nb\na\nunread\n".as_slice();
+    let found = Prefix::MatchingLines(&wanted)
+        .read(&mut history)
+        .await
+        .unwrap();
+    assert_eq!(found, b"b\na\n");
+    assert_eq!(history, b"unread\n");
 }

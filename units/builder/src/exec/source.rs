@@ -29,8 +29,9 @@
 //!   builder can, so no extracted tree is shared. The verified archive is cached and
 //!   checked again on every use (a modified one is fetched again). Each build extracts
 //!   a fresh tree into a directory it [claims](claim) in its build directory, with its
-//!   run directories, so the move stays on one filesystem. The claim lasts as long as
-//!   the build; a later build removes the directories of builds that ended.
+//!   run directories, so the move stays on one filesystem. Its name follows from the
+//!   digest, as a compiler cache keys on the path. The claim lasts as long as the
+//!   build; a later build removes the directories of builds that ended.
 //!
 //! On a profiled macOS builder, the children run under the fetch profile with only
 //! their run directory, which is also their work root: not the checkout. The
@@ -749,6 +750,36 @@ pub(crate) fn stage(
     Ok(out)
 }
 
+/// Each source's variable and directory, from `stage_one` for the first of each digest.
+/// Sources that pin one archive share its tree, and the log of each later one names the
+/// first.
+pub(crate) fn per_digest(
+    sources: &[Source],
+    log_dir: &Path,
+    mut stage_one: impl FnMut(&Source) -> Result<Vec<(String, String)>, String>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut trees = std::collections::BTreeMap::new();
+    let mut out = Vec::new();
+    for s in sources {
+        if let Some((first, tree)) = trees.get(&s.sha256) {
+            note(
+                &log_dir.join(download_log(&s.name)),
+                &format!(
+                    "{}: shares the tree of {first}, sha256 {}",
+                    s.name, s.sha256
+                ),
+            );
+            out.push((source_var(&s.name), String::clone(tree)));
+            continue;
+        }
+        let staged = stage_one(s)?;
+        let tree = staged.first().map(|(_, tree)| tree.clone());
+        trees.extend(tree.map(|tree| (&s.sha256, (&s.name, tree))));
+        out.extend(staged);
+    }
+    Ok(out)
+}
+
 /// The cached archive of `s`, copied into `ex` and checked; `None` (and the cached copy
 /// removed) when it is absent or does not match.
 fn cached_archive(
@@ -865,9 +896,9 @@ pub(crate) fn archive_dir(sources: &Path) -> Result<PathBuf, String> {
     Ok(archives)
 }
 
-/// One build's own source directory, `<base>/b-<random>/`: its trees, and under
-/// `runs/` its run directories, on the trees' filesystem. A lock on `hold` marks it
-/// live; drop `hold` when the build's steps have finished.
+/// One build's own directory for one source, `<base>/b-<digest prefix>-<n>/`: its tree,
+/// and under `runs/` its run directories, on the tree's filesystem. A lock on `hold`
+/// marks it live; drop `hold` when the build's steps have finished.
 pub(crate) struct Claim {
     pub dir: PathBuf,
     pub runs: PathBuf,
@@ -885,33 +916,43 @@ impl Drop for Hold {
     }
 }
 
-/// Claim a source directory in `base`, first removing those no live build holds
-/// (builds that ended, an earlier layout). Two builds sharing `base` never share or
-/// remove each other's.
-pub(crate) fn claim(base: &Path) -> Result<Claim, String> {
-    claim_with(base, &mut || {})
+/// Claim a directory in `base` for the source `sha256`, first removing those no live
+/// build holds (builds that ended, an earlier layout). Two builds sharing `base` never
+/// share or remove each other's. The name is the same in each build that has `base` to
+/// itself (hgl-ai#7522): `n` is 0 unless a live claim of the same source has it.
+pub(crate) fn claim(base: &Path, sha256: &str) -> Result<Claim, String> {
+    claim_with(base, sha256, &mut || {})
 }
 
 /// [`claim`], running `created` between making a directory and opening it: the
 /// window another build's prune can remove it in.
-fn claim_with(base: &Path, created: &mut dyn FnMut()) -> Result<Claim, String> {
+fn claim_with(base: &Path, sha256: &str, created: &mut dyn FnMut()) -> Result<Claim, String> {
     use rustix::fs::{AtFlags, FlockOperation, Mode, flock, fstat, openat, statat};
     std::fs::create_dir_all(base).map_err(|e| format!("{}: {e}", base.display()))?;
-    let bfd = open_dir(base)?;
-    prune(&bfd);
-    for _ in 0..8 {
-        let dir = tempfile::Builder::new()
-            .prefix("b-")
-            .tempdir_in(base)
-            .map(|d| d.keep())
-            .map_err(|e| format!("a source directory in {}: {e}", base.display()))?;
-        let name = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or("a source directory without a name")?
-            .to_owned();
+    // One claim at a time in `base`. Another claim's prune would otherwise hold or remove
+    // this one's new directory, and which name a build gets would depend on that.
+    let base_lock = Hold(open_dir(base)?);
+    let bfd = &base_lock.0;
+    rustix::io::retry_on_intr(|| flock(bfd, FlockOperation::LockExclusive))
+        .map_err(|e| format!("locking {}: {e}", base.display()))?;
+    prune(bfd);
+    let prefix = &sha256[..sha256.len().min(12)];
+    let mut n = 0;
+    // A builder from before the lock on `base` can still prune at any time.
+    for _ in 0..64 {
+        let name = format!("b-{prefix}-{n}");
+        let dir = base.join(&name);
+        match rustix::fs::mkdirat(bfd, name.as_str(), Mode::RWXU) {
+            Ok(()) => {}
+            // A live claim, or a directory that could not be removed.
+            Err(rustix::io::Errno::EXIST) => {
+                n += 1;
+                continue;
+            }
+            Err(e) => return Err(format!("a source directory {}: {e}", dir.display())),
+        }
         created();
-        let hold = match openat(&bfd, name.as_str(), DIR, Mode::empty()) {
+        let hold = match openat(bfd, name.as_str(), DIR, Mode::empty()) {
             Ok(hold) => hold,
             // Another build's prune removed it before it was locked (hgl-ai#863
             // review 5914): make another.
@@ -926,7 +967,7 @@ fn claim_with(base: &Path, created: &mut dyn FnMut()) -> Result<Claim, String> {
         }
         // A build that pruned it before the lock removed it: the handle is not `name`.
         let st = fstat(&hold).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let same = statat(&bfd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+        let same = statat(bfd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
             .is_ok_and(|now| (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino));
         if !same {
             continue;
@@ -1088,7 +1129,10 @@ mod tests {
         build: &str,
         runner: &mut Script<'_>,
     ) -> Result<(Vec<(String, String)>, Claim), String> {
-        let c = claim(&f.dir.path().join(build).join("hgl-ai-sources"))?;
+        let c = claim(
+            &f.dir.path().join(build).join("hgl-ai-sources"),
+            &sum(ARCHIVE),
+        )?;
         let env = stage(
             &[date()],
             &Store::PerBuild {
@@ -1281,11 +1325,15 @@ mod tests {
             "project(date)\n"
         );
 
-        // A has ended: the next build removes its directory, not B's.
+        // A has ended: the next build removes its directory, not B's, and gets its name.
         drop(a_claim);
         let seen = RefCell::new(Vec::new());
-        let (_, c_claim) = per_build(&f, "build", &mut scripted(ARCHIVE, &seen)).unwrap();
-        assert!(!a_claim_dir(&a_tree).exists());
+        let (c, c_claim) = per_build(&f, "build", &mut scripted(ARCHIVE, &seen)).unwrap();
+        assert_eq!(Path::new(&c[0].1), a_tree);
+        assert_eq!(
+            fs::read_to_string(a_tree.join("date-3.0.4/CMakeLists.txt")).unwrap(),
+            "project(date)\n"
+        );
         assert!(b_tree.join("date-3.0.4/CMakeLists.txt").is_file());
         let mut live = vec![b_claim.dir.clone(), c_claim.dir.clone()];
         live.sort();
@@ -1294,28 +1342,97 @@ mod tests {
         assert_eq!(found, live);
     }
 
-    /// hgl-ai#863 review 5914: another build's whole claim, its prune included, runs
+    /// hgl-ai#7522: a compiler cache keys on the path of an unpacked source. It is the same
+    /// below each build directory, whatever else a build stages and in whatever order.
+    #[test]
+    fn a_source_has_one_path_below_every_build_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = ("1".repeat(64), "2".repeat(64));
+        let names = |build: &str, order: [&str; 2]| {
+            let base = dir.path().join(build).join("hgl-ai-sources");
+            let claims = order.map(|sha| (sha.to_owned(), claim(&base, sha).unwrap()));
+            let mut names = claims
+                .iter()
+                .map(|(sha, c)| (sha.clone(), c.dir.strip_prefix(&base).unwrap().to_owned()))
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let first = names("task-1/build", [&one, &two]);
+        assert_ne!(first[0].1, first[1].1);
+        assert_eq!(names("another-task/build", [&two, &one]), first);
+        // The next build in the same place.
+        assert_eq!(names("task-1/build", [&two, &one]), first);
+    }
+
+    /// Two names of one archive have one tree, whichever of them a build selects, and in
+    /// whatever order.
+    #[test]
+    fn names_that_pin_one_archive_share_its_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = |name: &str, digit: &str| Source {
+            name: name.into(),
+            sha256: digit.repeat(64),
+            ..date()
+        };
+        let (date, alias, other) = (named("date", "1"), named("alias", "1"), named("other", "2"));
+        let stage = |build: &str, sources: &[Source]| {
+            let base = dir.path().join(build);
+            let mut claims = Vec::new();
+            let staged = per_digest(sources, dir.path(), |s| {
+                let c = claim(&base, &s.sha256)?;
+                let tree = c.dir.strip_prefix(&base).unwrap().display().to_string();
+                claims.push(c);
+                Ok(vec![(source_var(&s.name), tree)])
+            })
+            .unwrap();
+            assert!(claims.len() <= 2);
+            staged
+        };
+        let both = stage("a", &[date.clone(), other.clone(), alias.clone()]);
+        let names: Vec<_> = both.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "HGL_AI_SOURCE_DATE",
+                "HGL_AI_SOURCE_OTHER",
+                "HGL_AI_SOURCE_ALIAS"
+            ]
+        );
+        assert_eq!(both[0].1, both[2].1);
+        let log = fs::read_to_string(dir.path().join(download_log("alias"))).unwrap();
+        assert!(
+            log.contains("alias: shares the tree of date, sha256 1111"),
+            "{log}"
+        );
+        assert_ne!(both[0].1, both[1].1);
+        assert_eq!(stage("b", &[alias.clone(), date])[1], both[0]);
+        assert_eq!(stage("c", &[alias])[0], both[2]);
+    }
+
+    /// hgl-ai#863 review 5914: the prune of a builder without the lock on the base runs
     /// between this claim making its directory and opening it. That prune removes the
-    /// unlocked new directory; this claim makes another and holds it, and the other
-    /// build's directory stays.
+    /// unlocked new directory; this claim makes it again and holds it.
     #[test]
     fn a_claim_survives_a_prune_before_it_locks() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("hgl-ai-sources");
-        let mut other = None;
         let mut attempts = 0;
-        let mine = claim_with(&base, &mut || {
+        let mine = claim_with(&base, &sum(ARCHIVE), &mut || {
             attempts += 1;
-            if other.is_none() {
-                other = Some(claim(&base).unwrap());
+            if attempts == 1 {
+                prune(&open_dir(&base).unwrap());
+                assert!(entries(&base).is_empty());
             }
         })
         .unwrap();
-        let other = other.unwrap();
         assert_eq!(attempts, 2);
-        assert!(mine.runs.is_dir() && other.runs.is_dir());
-        assert_ne!(mine.dir, other.dir);
-        assert_eq!(entries(&base).len(), 2);
+        prune(&open_dir(&base).unwrap());
+        assert!(mine.runs.is_dir());
+        assert_eq!(
+            entries(&base),
+            [mine.dir.file_name().unwrap().to_str().unwrap()]
+        );
     }
 
     /// hgl-ai#863 review 5914: an ended build's tree with read-only directories (a
@@ -1325,16 +1442,15 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("hgl-ai-sources");
-        let ended = claim(&base).unwrap();
+        let ended = claim(&base, &sum(ARCHIVE)).unwrap();
         let ro = ended.dir.join("tree/docs");
         fs::create_dir_all(&ro).unwrap();
         fs::write(ro.join("README"), "").unwrap();
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
         fs::set_permissions(ended.dir.join("tree"), fs::Permissions::from_mode(0o555)).unwrap();
-        let gone = ended.dir.clone();
         drop(ended);
-        let next = claim(&base).unwrap();
-        assert!(!gone.exists());
+        let next = claim(&base, &sum(ARCHIVE)).unwrap();
+        assert_eq!(entries(&next.dir), ["runs"]);
         assert_eq!(
             entries(&base),
             [next.dir.file_name().unwrap().to_str().unwrap()]
@@ -1348,22 +1464,17 @@ mod tests {
     fn a_released_claim_is_unlocked_despite_a_copied_descriptor() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("hgl-ai-sources");
-        let ended = claim(&base).unwrap();
+        let ended = claim(&base, &sum(ARCHIVE)).unwrap();
         let copy = rustix::io::dup(&ended.hold.0).unwrap();
-        let gone = ended.dir.clone();
+        fs::write(ended.dir.join("left"), "").unwrap();
         drop(ended);
-        let next = claim(&base).unwrap();
-        assert!(!gone.exists());
+        let next = claim(&base, &sum(ARCHIVE)).unwrap();
+        assert_eq!(entries(&next.dir), ["runs"]);
         assert_eq!(
             entries(&base),
             [next.dir.file_name().unwrap().to_str().unwrap()]
         );
         drop(copy);
-    }
-
-    /// The claimed directory a staged tree is in.
-    fn a_claim_dir(tree: &Path) -> PathBuf {
-        tree.parent().unwrap().to_path_buf()
     }
 
     /// hgl-ai#863 review 5853: two publishers of one pin in one process write separate

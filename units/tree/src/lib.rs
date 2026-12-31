@@ -15,6 +15,7 @@ mod work_locks;
 pub use model::*;
 pub mod clean;
 pub mod git;
+mod git_remote;
 pub mod layout;
 mod remove;
 mod restore;
