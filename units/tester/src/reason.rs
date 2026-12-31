@@ -17,8 +17,9 @@ const BLOCK: usize = 8;
 const FIRST: usize = 2;
 /// The most that one test shows, and one range of a log reply.
 const MAX: u64 = crate::log::MAX;
-/// What is read of a line to tell what it is.
+/// What is read of a line to tell what it is. In a report also the ends of its texts count.
 const READ: u64 = 64 << 10;
+const READ_REPORT: u64 = crate::log::MAX_REDACTION_LINE;
 const LAST: &str = "[the last lines]";
 
 fn regex(pattern: &str) -> Regex {
@@ -51,16 +52,27 @@ static START: LazyLock<Regex> = LazyLock::new(|| {
 static ERROR: LazyLock<Regex> = LazyLock::new(|| regex(r"^error(?:\[[^\]]+\])?: (?P<msg>.+)$"));
 static ASSERTION: LazyLock<Regex> = LazyLock::new(|| regex(r"^assertion (?:failed|`)"));
 static PYTHON: LazyLock<Regex> = LazyLock::new(|| regex(r"^[\w.]*(?:Error|Exception)(?:: .*)?$"));
-/// The elements of a JUnit or Catch2 report that hold a failure.
+/// The elements of JUnit and Catch2 reports. Another tag is text, as in a `CDATA` section.
+const NAMES: &str = "testsuites?|testcase|failure|error|skipped|system-out|system-err|\
+    properties|property|Catch2TestRun|TestCase|Section|Expression|Original|Expanded|Info|\
+    Warning|Failure|Exception|FatalErrorCondition|OverallResults?|OverallResultsCases";
+const ATTRIBUTES: &str = r#"(?:[^<>"']|"[^"]*"|'[^']*')*"#;
+/// The start tag of a failure. Without its `>` it goes on in the next line.
 static ELEMENT: LazyLock<Regex> = LazyLock::new(|| {
-    regex(
-        r#"<(?:(?i:failure|error)[\s/>]|Expression success="false"|(?:Exception|FatalErrorCondition)[\s>])"#,
-    )
+    regex(&format!(
+        r#"<(?:(?i:failure|error)|(?P<whole>Expression success="false")|Exception|FatalErrorCondition)(?:(?:[\s/]{ATTRIBUTES})?(?P<end>>)|\s)"#
+    ))
 });
-/// The tags before the text of a report's line.
-static TAGS: LazyLock<Regex> =
-    LazyLock::new(|| regex(r#"^(?:\s*<(?:!\[CDATA\[|(?:[^<>"'!]|"[^"]*"|'[^']*')*>))+"#));
-static END_TAGS: LazyLock<Regex> = LazyLock::new(|| regex(r"^\s*(?:\]\]>)?(?:\s*</[^>]+>)+\s*$"));
+static MESSAGE: LazyLock<Regex> =
+    LazyLock::new(|| regex(r#"\smessage=(?:"(?P<a>[^"]*)|'(?P<b>[^']*))"#));
+/// What is before and after the text of a report's line.
+static BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+    regex(&format!(
+        r"^(?:\s*<(?:!\[CDATA\[|\?xml{ATTRIBUTES}>|/?(?:{NAMES})(?:[\s/]{ATTRIBUTES})?>))+"
+    ))
+});
+static AFTER: LazyLock<Regex> = LazyLock::new(|| regex(&format!(r"\]\]>|</(?:{NAMES})\s*>")));
+static FAILURE_END: LazyLock<Regex> = LazyLock::new(|| regex(r"</(?i:failure|error)\s*>"));
 /// What stands between two tracebacks, where the later one has the reason.
 static CHAINED: LazyLock<Regex> = LazyLock::new(|| {
     regex("^(?:During handling of the above exception|The above exception was the direct cause)")
@@ -175,8 +187,9 @@ enum Warning {
 struct Line {
     /// Its number in the part.
     at: usize,
-    /// With its line break: a path is made relative in whole lines only.
+    /// With its line break, or the text that it has in a report.
     range: Range<u64>,
+    start: Option<Start>,
 }
 
 impl Line {
@@ -240,15 +253,20 @@ struct Part {
     plain: Ring,
     /// The last lines without warnings, up to the last one that is not blank.
     any: Ring,
+    blanks: Ring,
     lines: usize,
     passed: usize,
     warnings: usize,
+    open: Option<Open>,
+    warning: Warning,
+    /// Whether the last block is a Python error with nothing after it.
+    raised: bool,
 }
 
 impl Part {
     /// `input` starts at the part's first byte and can go on after its last.
     fn read(
-        mut input: impl BufRead,
+        input: impl BufRead,
         part: Range<u64>,
         report: bool,
         limits: &Failed,
@@ -260,146 +278,265 @@ impl Part {
             found: 0,
             plain: Ring::new(most + tail),
             any: Ring::new(most + tail),
+            blanks: Ring::new(most + tail),
             lines: 0,
             passed: 0,
             warnings: 0,
+            open: None,
+            warning: Warning::None,
+            raised: false,
         };
-        let mut blanks = Ring::new(most + tail);
-        let mut open: Option<Open> = None;
-        let mut warning = Warning::None;
-        // Whether the last block is a Python error with nothing after it.
-        let mut raised = false;
+        // A part ends before the line break of its last line, which one more byte shows.
+        let length = part.end.saturating_sub(part.start).saturating_add(1);
+        let mut input = input.take(length);
+        // Whether a failure has begun whose text is still to come.
+        let mut begun = false;
         let (mut at, mut raw) = (part.start, Vec::new());
+        let read = if report { READ_REPORT } else { READ };
         while at < part.end {
-            let Some(next) = read_line(&mut input, at, &mut raw)? else {
+            let Some((next, ended)) = read_line(&mut input, at, read, &mut raw)? else {
                 break;
             };
             raw.truncate((part.end - at).min(raw.len() as u64) as usize);
-            // A part ends before the line break of its last line.
-            let end = if next - 1 <= part.end { next } else { part.end };
+            let end = if ended { next } else { next.min(part.end) };
+            let raw = raw.strip_suffix(b"\n").unwrap_or(&raw);
             let line = Line {
                 at: out.lines,
                 range: at..end,
+                start: None,
             };
             out.lines += 1;
-            at = next;
-
-            let text = parse::line_text(raw.strip_suffix(b"\n").unwrap_or(&raw));
-            let inner = report.then(|| {
-                let tags = TAGS.find(&text).map_or(0, |m| m.end());
-                parse::xml::unescape(&text[tags..])
-            });
-            let t = inner.as_deref().unwrap_or(&text);
+            let from = std::mem::replace(&mut at, next);
+            let text = parse::line_text(raw);
             if text.trim().is_empty() {
-                // The one below a warning goes with it.
-                if std::mem::replace(&mut warning, Warning::None) == Warning::None {
-                    blanks.push(line);
-                }
-                open = None;
+                out.blank(line);
                 continue;
             }
-            let below = match warning {
-                Warning::None => false,
-                Warning::Compiler => SOURCE.is_match(t),
-                Warning::CMake => t.starts_with(char::is_whitespace),
+            let Some(xml) = report.then(|| std::str::from_utf8(raw).ok()).flatten() else {
+                out.take(&text, line, false);
+                continue;
             };
-            if below {
-                continue;
-            }
-            warning = Warning::None;
-            if WARNING.is_match(t) {
-                warning = match t.starts_with("CMake") {
-                    true => Warning::CMake,
-                    false => Warning::Compiler,
+            let said = Said::of(xml);
+            for (span, first) in said.texts {
+                let end = match span.end == xml.len() {
+                    true => end,
+                    false => from + span.end as u64,
                 };
-                out.warnings += 1;
-                (open, raised) = (None, false);
-                continue;
+                let line = Line {
+                    range: from + span.start as u64..end,
+                    ..line
+                };
+                let text = parse::xml::unescape(&xml[span]);
+                out.take(&text, line, first || std::mem::take(&mut begun));
             }
-            for blank in blanks.lines.drain(..) {
-                out.any.push(blank);
-            }
-            out.any.push(line.clone());
-
-            let passed = PASSED.is_match(t);
-            out.passed += usize::from(passed);
-            let echo = |c: regex::Captures<'_>| CARGO_ECHO.is_match(c["msg"].trim());
-            if passed
-                || HGL_PROGRESS.is_match(t)
-                || PROGRESS.is_match(t)
-                || ERROR.captures(t).is_some_and(echo)
-            {
-                (open, raised) = (None, false);
-                continue;
-            }
-            if report && END_TAGS.is_match(&text) {
-                // It says nothing, and an element's next part can follow it.
-                continue;
-            }
-            out.plain.push(line.clone());
-            if NOT_RUN.is_match(t) {
-                (open, raised) = (None, false);
-                continue;
-            }
-            if raised && CHAINED.is_match(t) {
-                // The later traceback has the reason.
-                out.found -= 1;
-                out.blocks.truncate(out.found);
-                (open, raised) = (None, false);
-                continue;
-            }
-            let start = match Start::of(t) {
-                None if report && ELEMENT.is_match(&text) => Some(Start::Other),
-                start => start,
-            };
-            if let Some(open) = &mut open
-                && open.has(t, start)
-                && (open.lines < BLOCK || open.start == Start::Case)
-            {
-                open.lines += 1;
-                open.left |= start == Some(Start::Left);
-                open.right |= start == Some(Start::Right);
-                if open.lines <= BLOCK && out.found <= out.most {
-                    out.blocks[out.found - 1].push(line);
-                }
-                continue;
-            }
-            raised = start == Some(Start::Python);
-            open = start.map(Open::new);
-            if open.is_some() {
-                out.found += 1;
-                if out.found <= out.most {
-                    out.blocks.push(vec![line]);
-                }
+            begun |= said.begins;
+            if FAILURE_END.is_match(xml) {
+                (out.open, begun) = (None, false);
             }
         }
         Ok(out)
     }
+
+    fn blank(&mut self, line: Line) {
+        // The one below a warning goes with it.
+        if std::mem::replace(&mut self.warning, Warning::None) == Warning::None {
+            self.blanks.push(line);
+        }
+        self.open = None;
+    }
+
+    /// Take a line that says `t`. `first` says that a report's failure begins with it.
+    fn take(&mut self, t: &str, mut line: Line, first: bool) {
+        let below = match self.warning {
+            Warning::None => false,
+            Warning::Compiler => SOURCE.is_match(t),
+            Warning::CMake => t.starts_with(char::is_whitespace),
+        };
+        if below && !first {
+            return;
+        }
+        self.warning = Warning::None;
+        if WARNING.is_match(t) && !first {
+            self.warning = match t.starts_with("CMake") {
+                true => Warning::CMake,
+                false => Warning::Compiler,
+            };
+            self.warnings += 1;
+            (self.open, self.raised) = (None, false);
+            return;
+        }
+        for blank in self.blanks.lines.drain(..) {
+            self.any.push(blank);
+        }
+        line.start = Start::of(t).or(first.then_some(Start::Other));
+        self.any.push(line.clone());
+
+        let passed = PASSED.is_match(t);
+        self.passed += usize::from(passed);
+        let echo = |c: regex::Captures<'_>| CARGO_ECHO.is_match(c["msg"].trim());
+        let noise = passed
+            || HGL_PROGRESS.is_match(t)
+            || PROGRESS.is_match(t)
+            || ERROR.captures(t).is_some_and(echo);
+        if noise && !first {
+            (self.open, self.raised) = (None, false);
+            return;
+        }
+        self.plain.push(line.clone());
+        if NOT_RUN.is_match(t) && !first {
+            (self.open, self.raised) = (None, false);
+            return;
+        }
+        if self.raised && CHAINED.is_match(t) {
+            // The later traceback has the reason.
+            self.found -= 1;
+            self.blocks.truncate(self.found);
+            (self.open, self.raised) = (None, false);
+            return;
+        }
+        if let Some(open) = &mut self.open
+            && !first
+            && open.has(t, line.start)
+            && (open.lines < BLOCK || open.start == Start::Case)
+        {
+            open.lines += 1;
+            open.left |= line.start == Some(Start::Left);
+            open.right |= line.start == Some(Start::Right);
+            if open.lines <= BLOCK && self.found <= self.most {
+                self.blocks[self.found - 1].push(line);
+            }
+            return;
+        }
+        self.raised = line.start == Some(Start::Python);
+        self.open = line.start.map(Open::new);
+        if self.open.is_some() {
+            self.found += 1;
+            if self.found <= self.most {
+                self.blocks.push(vec![line]);
+            }
+        }
+    }
 }
 
-/// Read the line at `at`: its first bytes into `raw`, and where the next one starts.
-fn read_line(input: &mut impl BufRead, at: u64, raw: &mut Vec<u8>) -> io::Result<Option<u64>> {
+/// What a line of a report says, without its tags.
+struct Said {
+    /// Each text, and whether a failure begins with it.
+    texts: Vec<(Range<usize>, bool)>,
+    /// A failure begins, and says nothing in this line.
+    begins: bool,
+}
+
+impl Said {
+    fn of(line: &str) -> Self {
+        let text = |from: usize| {
+            let from = from + BEFORE.find(&line[from..]).map_or(0, |m| m.end());
+            let end = AFTER
+                .find(&line[from..])
+                .map_or(line.len(), |m| from + m.start());
+            (!line[from..end].trim().is_empty()).then_some(from..end)
+        };
+        let Some(element) = ELEMENT.captures(line) else {
+            let texts = text(0).into_iter().map(|t| (t, false)).collect();
+            return Self {
+                texts,
+                begins: false,
+            };
+        };
+        let tag = element.get(0).expect("the whole match").range();
+        let closed = element.name("end").is_some();
+        let empty = line[..tag.end].ends_with("/>");
+        let attributes = if closed { tag.end } else { line.len() };
+        let message = MESSAGE
+            .captures(&line[tag.start..attributes])
+            .and_then(|c| c.name("a").or(c.name("b")))
+            .map(|m| tag.start + m.start()..tag.start + m.end())
+            .filter(|m| !line[m.clone()].trim().is_empty());
+        let body = (closed && !empty).then(|| text(tag.end)).flatten();
+        // A body that has the reason itself needs no message above it.
+        let alone = |body: &Range<usize>| {
+            let said = parse::xml::unescape(&line[body.clone()]);
+            Start::of(&said).is_some()
+                || message.as_ref().is_none_or(|m| {
+                    let message = parse::xml::unescape(&line[m.clone()]);
+                    said.trim_start().starts_with(message.trim())
+                })
+        };
+        let texts = match (&message, body) {
+            (_, Some(body)) if alone(&body) => vec![(body, true)],
+            (Some(message), body) => std::iter::once((message.clone(), true))
+                .chain(body.map(|b| (b, false)))
+                .collect(),
+            // A check of Catch2 has its place in its attributes.
+            _ if empty || element.name("whole").is_some() => vec![(tag, true)],
+            _ => Vec::new(),
+        };
+        let begins = texts.is_empty();
+        Self { texts, begins }
+    }
+}
+
+/// Read the line at `at`: its first `most` bytes into `raw`. Where the next one starts, and
+/// whether a line break is before it.
+fn read_line(
+    input: &mut impl BufRead,
+    at: u64,
+    most: u64,
+    raw: &mut Vec<u8>,
+) -> io::Result<Option<(u64, bool)>> {
     raw.clear();
-    let mut read = input.by_ref().take(READ).read_until(b'\n', raw)? as u64;
+    let mut read = input.by_ref().take(most).read_until(b'\n', raw)? as u64;
     let mut end = at + read;
     let mut ended = raw.ends_with(b"\n");
     let mut rest = Vec::new();
-    while read == READ && !ended {
+    while read == most && !ended {
         rest.clear();
-        read = input.by_ref().take(READ).read_until(b'\n', &mut rest)? as u64;
+        read = input.by_ref().take(most).read_until(b'\n', &mut rest)? as u64;
         ended = rest.ends_with(b"\n");
         end += read;
     }
-    Ok((end > at).then_some(end))
+    Ok((end > at).then_some((end, ended)))
 }
 
-/// Join lines that follow each other, up to what one log reply has. A longer line is alone.
-fn join<'a>(lines: impl IntoIterator<Item = &'a Line>) -> Vec<Range<u64>> {
-    let mut out: Vec<Range<u64>> = Vec::new();
-    for Line { range, .. } in lines {
+/// A range to mask, and the most masked bytes to keep of each of its lines.
+#[derive(Clone, Debug)]
+pub(crate) struct Wanted {
+    pub range: Range<u64>,
+    pub line: usize,
+}
+
+/// Join lines that follow each other, up to what one log reply has. A longer line is alone,
+/// and so is each side of a comparison that is too long to show: it is kept whole.
+fn join<'a>(lines: impl IntoIterator<Item = &'a Line>, limits: &Failed) -> Vec<Wanted> {
+    let lines: Vec<_> = lines.into_iter().collect();
+    let width = limits.failed_line_bytes as usize;
+    let long = |l: &Line| l.range.end - l.range.start > width as u64;
+    let pair = |i: usize| {
+        lines.get(i).zip(lines.get(i + 1)).is_some_and(|(l, r)| {
+            (l.start, r.start) == (Some(Start::Left), Some(Start::Right))
+                && r.at == l.at + 1
+                && (long(l) || long(r))
+        })
+    };
+    let mut out: Vec<Wanted> = Vec::new();
+    for (i, Line { range, .. }) in lines.iter().enumerate() {
+        if pair(i) || i > 0 && pair(i - 1) {
+            out.push(Wanted {
+                range: range.clone(),
+                line: usize::MAX,
+            });
+            continue;
+        }
         match out.last_mut() {
-            Some(r) if r.end == range.start && range.end - r.start <= MAX => r.end = range.end,
-            _ => out.push(range.clone()),
+            Some(Wanted { range: r, line })
+                if *line != usize::MAX && r.end == range.start && range.end - r.start <= MAX =>
+            {
+                r.end = range.end;
+            }
+            // Colours and entities take more bytes than they show.
+            _ => out.push(Wanted {
+                range: range.clone(),
+                line: width * 4,
+            }),
         }
     }
     out
@@ -436,10 +573,9 @@ fn split(limits: &Failed) -> (usize, usize) {
 
 /// What to show of one failed test.
 pub(crate) struct Choice {
-    /// Ranges of whole lines, each at most one log reply unless it is one line.
-    pub reasons: Vec<Range<u64>>,
+    pub reasons: Vec<Wanted>,
     /// The last lines, without those of `reasons`.
-    pub last: Vec<Range<u64>>,
+    pub last: Vec<Wanted>,
     blocks: usize,
     blocks_shown: usize,
     before: usize,
@@ -461,7 +597,9 @@ pub(crate) fn choose(text: &[u8], part: Range<u64>, report: bool, limits: &Faile
         part.any.last(most + tail, bytes, limits, |_| true)
     } else {
         part.plain.last(tail, bytes, limits, |line| {
-            shown.binary_search_by_key(&line.at, |l| l.at).is_err()
+            shown
+                .binary_search_by_key(&line.range.start, |l| l.range.start)
+                .is_err()
         })
     };
     Choice {
@@ -471,8 +609,8 @@ pub(crate) fn choose(text: &[u8], part: Range<u64>, report: bool, limits: &Faile
         lines: part.lines,
         passed: part.passed,
         warnings: part.warnings,
-        reasons: join(shown),
-        last: join(&last),
+        reasons: join(shown, limits),
+        last: join(&last, limits),
     }
 }
 
@@ -490,6 +628,11 @@ impl<'a> Pool<'a> {
         }
     }
 
+    /// Whether no other block can be shown.
+    pub(crate) fn full(&self) -> bool {
+        self.blocks.len() >= split(self.limits).0
+    }
+
     /// Read a part of the file with the number `file`. `input` is at its first byte.
     pub(crate) fn read(
         &mut self,
@@ -498,37 +641,39 @@ impl<'a> Pool<'a> {
         part: Range<u64>,
         report: bool,
     ) -> io::Result<()> {
-        let most = split(self.limits).0;
-        if self.blocks.len() < most {
+        if !self.full() {
             let part = Part::read(io::BufReader::new(input), part, report, self.limits)?;
             self.blocks
                 .extend(part.blocks.into_iter().map(|b| (file, b)));
-            self.blocks.truncate(most);
+            self.blocks.truncate(split(self.limits).0);
         }
         Ok(())
     }
 
-    /// The ranges of each of `files` files.
-    pub(crate) fn ranges(&self, files: usize) -> Vec<Vec<Range<u64>>> {
+    /// What to show of each of `files` files.
+    pub(crate) fn wanted(&self, files: usize) -> Vec<Vec<Wanted>> {
         let blocks = self.blocks.iter().map(|(_, block)| block);
         let shares = share(blocks, split(self.limits).0, &mut { MAX }, self.limits);
         let mut out = vec![Vec::new(); files];
         for ((file, block), n) in self.blocks.iter().zip(shares) {
-            out[*file].extend(join(&block[..n]));
+            out[*file].extend(join(&block[..n], self.limits));
         }
         out
     }
 }
 
-/// The command that shows a part of a log, and how to go on where one reply is too short.
+/// The command that shows a part of a log, and what is left where one reply is too short.
 pub(crate) fn command(run: &str, file: &str, part: Range<u64>) -> String {
-    let command = format!("hgl-ai test log {run} --step {file} --bytes {}", part.start);
-    let next = part.start + MAX;
-    if part.end <= next {
-        return format!("{command}-{}", part.end);
+    let next = part.start.saturating_add(MAX).min(part.end);
+    let command = format!(
+        "`hgl-ai test log {run} --step {file} --bytes {}-{next}`",
+        part.start
+    );
+    if next == part.end {
+        return command;
     }
     format!(
-        "{command}-{next}, and on from {next} to {} by {MAX} a reply",
+        "{command} (a reply has {MAX} bytes; the rest is {next}-{})",
         part.end
     )
 }
@@ -545,7 +690,8 @@ impl Choice {
     ) -> String {
         let known = |l: &String| l.trim() == first.trim();
         // The panic of a test that ran `hgl test` can begin with a case that passed.
-        let noise = self.blocks > 0 && (PASSED.is_match(&first) || WARNING.is_match(&first));
+        let noise = self.lines > 0 && WARNING.is_match(&first)
+            || self.blocks > 0 && PASSED.is_match(&first);
         let known = first.is_empty() || noise || reasons.iter().chain(&last).any(known);
         let mut message: Vec<_> = (!known).then_some(first).into_iter().collect();
         if self.blocks == 0 {
@@ -574,7 +720,9 @@ impl Choice {
 /// The closing line of a [`Choice::message`]: what is before its one figure that changes
 /// when the message is shortened, that figure, and what is after it.
 static CLOSING: LazyLock<Regex> = LazyLock::new(|| {
-    regex(r"^(\[reasons \d+, shown |\[no reason found; lines before these )(\d+)(;.*\])$")
+    regex(
+        r"^(\[reasons \d+, shown |\[no reason found; lines before these )(?:at most )?(\d+)(;.*\])$",
+    )
 });
 
 /// Halve what a message shows between its first line and its closing one, which then tells
@@ -597,14 +745,12 @@ pub(crate) fn shorten(message: &str) -> Option<String> {
         let kept = &shown[..shown.len() / 2];
         let kept = kept.strip_suffix(&[LAST]).unwrap_or(kept);
         let reasons = kept.iter().position(|l| *l == LAST).unwrap_or(kept.len());
-        let text = [&[*first], &kept[..reasons]].concat().join("\n");
-        let part = 0..text.len() as u64;
-        // Tags are read as in a report: other output has none at the start of a line.
-        let left = Part::read(text.as_bytes(), part, true, &Failed::default()).ok()?;
-        (kept, figure.min(left.found))
+        // The lines do not tell which of them begin a block. Each block has one, and the
+        // first line of the message can be one.
+        (kept, format!("at most {}", figure.min(reasons + 1)))
     } else {
         let gone = shown.len().div_ceil(2);
-        (&shown[gone..], figure + gone)
+        (&shown[gone..], (figure + gone).to_string())
     };
     let closing = format!("{}{figure}{}", &closing[1], &closing[3]);
     Some([&[*first], kept, &[closing.as_str()]].concat().join("\n"))
@@ -615,14 +761,19 @@ pub(crate) fn first_line(message: &str) -> Option<String> {
     message.split_once('\n').map(|(first, _)| first.to_owned())
 }
 
-/// Lay out the masked bytes of ranges: plain lines, each at most `width` bytes. The two
-/// sides of a comparison are compared whole, so their ranges may not be cut before.
-pub(crate) fn render(masked: &[Vec<u8>], width: usize) -> Vec<String> {
+/// Lay out the masked bytes of ranges: plain lines, each at most `width` bytes. `report`
+/// says that they are from an XML report.
+pub(crate) fn render(masked: &[Vec<u8>], report: bool, width: usize) -> Vec<String> {
+    let line = |line: &str| match report {
+        // An attribute has its line breaks as entities.
+        true => plain(&parse::xml::unescape(line).replace(['\r', '\n'], " ")),
+        false => plain(line),
+    };
     let mut lines: Vec<String> = masked
         .iter()
         .flat_map(|part| {
             let part = String::from_utf8_lossy(part);
-            part.lines().map(plain).collect::<Vec<_>>()
+            part.lines().map(line).collect::<Vec<_>>()
         })
         .collect();
     for i in 1..lines.len() {

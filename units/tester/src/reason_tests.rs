@@ -1,13 +1,17 @@
 use super::*;
 
 fn told_by(log: &str, limits: &Failed) -> String {
-    let choice = choose(log.as_bytes(), 0..log.len() as u64, false, limits);
-    let shown = |ranges: &[Range<u64>]| {
-        let masked = crate::log::redacted_ranges(log.as_bytes(), ranges).unwrap();
-        render(&masked, limits.failed_line_bytes as usize)
+    told_of(log, String::new(), false, limits)
+}
+
+fn told_of(log: &str, first: String, report: bool, limits: &Failed) -> String {
+    let choice = choose(log.as_bytes(), 0..log.len() as u64, report, limits);
+    let shown = |wanted: &[Wanted]| {
+        let masked = crate::log::redacted_lines(log.as_bytes(), wanted, None).unwrap();
+        render(&masked, report, limits.failed_line_bytes as usize)
     };
     let (reasons, last) = (shown(&choice.reasons), shown(&choice.last));
-    choice.message(String::new(), reasons, last, "LOG")
+    choice.message(first, reasons, last, "LOG")
 }
 
 fn told(log: &str) -> String {
@@ -260,12 +264,16 @@ fn the_reasons_of_several_tests_share_one_tests_lines() {
         let part = 0..one.len() as u64;
         pool.read(file, one.as_bytes(), part, false).unwrap();
     }
-    let ranges = pool.ranges(20).concat();
-    let lines: usize = ranges
+    let wanted = pool.wanted(20).concat();
+    let lines: usize = wanted
         .iter()
-        .map(|r| one[r.start as usize..r.end as usize].lines().count())
+        .map(|w| {
+            one[w.range.start as usize..w.range.end as usize]
+                .lines()
+                .count()
+        })
         .sum();
-    assert_eq!((ranges.len(), lines), (15, 30));
+    assert_eq!((wanted.len(), lines), (15, 30));
 }
 
 /// What a scan holds is bounded by what can be shown, whatever the log's length.
@@ -354,30 +362,142 @@ fn values_that_differ_after_a_whole_log_reply_are_compared() {
     );
 }
 
-#[test]
-fn a_report_has_its_reasons_inside_its_tags() {
-    let log = "<testcase name=\"a\">\n<failure message=\"m &gt; n\">thread 'a' panicked at a.rs:1:1:\nassertion `left == right` failed\n  left: 1\n right: 2</failure>\n</testcase>";
-    let choice = choose(
-        log.as_bytes(),
-        0..log.len() as u64,
-        true,
-        &Failed::default(),
-    );
-    let shown = &log[choice.reasons[0].start as usize..choice.reasons[0].end as usize];
-    assert_eq!((choice.blocks, choice.reasons.len()), (1, 1));
-    assert!(shown.starts_with("<failure") && shown.ends_with(" right: 2</failure>\n"));
+/// The reasons that a report's failure shows, and how many there are.
+fn reported(log: &str) -> (Vec<String>, usize) {
+    let limits = Failed::default();
+    let told = told_of(log, String::new(), true, &limits);
+    let reasons = told.lines().take_while(|l| !l.starts_with('['));
+    let blocks = choose(log.as_bytes(), 0..log.len() as u64, true, &limits).blocks;
+    (reasons.map(str::to_owned).collect(), blocks)
 }
 
 #[test]
-fn the_command_shows_the_part_and_how_to_go_on() {
+fn a_report_shows_its_texts_without_their_tags() {
+    let long = "n".repeat(400);
+    for (log, want, blocks) in [
+        (
+            format!("<testcase name=\"{long}\"><failure message=\"m\" type=\"{long}\">the body</failure><system-out>x</system-out></testcase>"),
+            &["m", "the body"][..],
+            1,
+        ),
+        (
+            format!("<testcase name=\"{long}\"><error type='{long}' message='a &lt; b&#10;c'/></testcase>"),
+            &["a < b c"],
+            1,
+        ),
+        (
+            "<testcase name=\"a\">\n<failure message=\"m &gt; n\">thread 'a' panicked at a.rs:1:1:\nassertion `left == right` failed\n  left: &quot;1&quot;\n right: 2</failure></testcase>\n<testcase/>".into(),
+            &["thread 'a' panicked at a.rs:1:1:", "assertion `left == right` failed", "  left: \"1\"", " right: 2"],
+            1,
+        ),
+        (
+            "<failure><![CDATA[error: no <a></a>]]></failure>".into(),
+            &["error: no <a></a>"],
+            1,
+        ),
+        // The text begins in the next line, or the start tag goes on there.
+        ("<failure type=\"x\">\n\nit is so\n  1 == 2\n</failure>\nother".into(), &["it is so", "  1 == 2"], 1),
+        ("<failure message=\"it is\nso\" type=\"x\"/>".into(), &["it is", "so\" type=\"x\"/>"], 1),
+        ("<failure/>".into(), &["<failure/>"], 1),
+    ] {
+        assert_eq!(reported(&log), (want.iter().map(|l| l.to_string()).collect(), blocks), "{log}");
+    }
+}
+
+#[test]
+fn the_sides_of_a_reports_comparison_have_no_tags() {
+    let same = "s".repeat(70 << 10);
+    let log = format!(
+        "<failure message=\"m\">assertion failed\n  left: {same}A\n right: {same}AB</failure></testcase>"
+    );
+    let (shown, _) = reported(&log);
+    let at = format!("[differs at {}] …", same.len() + 2);
+    assert!(
+        shown[1].contains(&at) && shown[1].ends_with("sA"),
+        "{}",
+        shown[1]
+    );
+    assert!(
+        shown[2].contains(&at) && shown[2].ends_with("sAB"),
+        "{}",
+        shown[2]
+    );
+}
+
+#[test]
+fn a_secret_in_a_report_is_masked_before_its_text_is_read() {
+    let log = "<failure message=\"it is password=&quot;hunter2 wide&quot; refused\">x</failure>";
+    let told = told_of(log, String::new(), true, &Failed::default());
+    assert!(
+        told.starts_with("it is [redacted] refused\nx\n[reasons 1,"),
+        "{told}"
+    );
+}
+
+/// Only a comparison keeps its lines whole until they are shown.
+#[test]
+fn long_ordinary_lines_are_shortened_when_they_are_masked() {
+    let long = "x".repeat(200 << 10);
+    let log =
+        format!("error: {long}\n{long}\n\n  left: {long}1\n right: {long}2\n\n{long}\n{long}\n");
+    let choice = choose(
+        log.as_bytes(),
+        0..log.len() as u64,
+        false,
+        &Failed::default(),
+    );
+    let masked = |wanted: &[Wanted]| -> Vec<usize> {
+        let all = crate::log::redacted_lines(log.as_bytes(), wanted, None).unwrap();
+        all.iter().map(Vec::len).collect()
+    };
+    let whole = long.len() + "  left: 1\n".len();
+    assert_eq!(masked(&choice.reasons), [1204, 1204, whole, whole]);
+    assert_eq!(masked(&choice.last), [1204, 1204]);
+}
+
+#[test]
+fn a_part_ends_where_it_says() {
+    let limits = Failed::default();
+    let of = |log: &str, end: u64| {
+        let part = Part::read(log.as_bytes(), 0..end, false, &limits).unwrap();
+        part.any.lines.back().unwrap().range.clone()
+    };
+    assert_eq!(of("one\ntwoX", 7), 4..7);
+    assert_eq!(of("one\ntwoX\n", 7), 4..7);
+    assert_eq!(of("one\ntwo\nmore", 7), 4..8);
+    assert_eq!(of("one\ntwo", 7), 4..7);
+    // Nothing more than the byte after it is read.
+    let mut input = io::BufReader::with_capacity(1, "one\ntwoXYZ".as_bytes());
+    Part::read(&mut input, 0..7, false, &limits).unwrap();
+    let mut rest = String::new();
+    input.read_to_string(&mut rest).unwrap();
+    assert_eq!(rest, "YZ");
+}
+
+#[test]
+fn a_warning_is_no_headline_of_its_own_output() {
+    let told = |first: &str| {
+        told_of(
+            "plain\nwarning: w\n",
+            first.into(),
+            false,
+            &Failed::default(),
+        )
+    };
+    assert!(told("warning: w").starts_with("plain\n[no reason found; "));
+    assert!(told("why").starts_with("why\nplain\n[no reason found; "));
+}
+
+#[test]
+fn the_command_shows_the_part_and_what_is_left() {
     let of = |part| command("R", "suite", part);
     assert_eq!(
         of(5..65541),
-        "hgl-ai test log R --step suite --bytes 5-65541"
+        "`hgl-ai test log R --step suite --bytes 5-65541`"
     );
     assert_eq!(
         of(5..70000),
-        "hgl-ai test log R --step suite --bytes 5-65541, and on from 65541 to 70000 by 65536 a reply"
+        "`hgl-ai test log R --step suite --bytes 5-65541` (a reply has 65536 bytes; the rest is 65541-70000)"
     );
 }
 
@@ -395,11 +515,11 @@ fn a_shortened_message_tells_what_it_still_shows() {
     }
     assert_eq!(
         seen[0],
-        "why\nerror: e0\n --> a.rs:0:1\nerror: e1\n --> a.rs:1:1\nerror: e2\n[reasons 9, shown 3; output: LOG]"
+        "why\nerror: e0\n --> a.rs:0:1\nerror: e1\n --> a.rs:1:1\nerror: e2\n[reasons 9, shown at most 4; output: LOG]"
     );
     assert_eq!(
         seen.last().unwrap(),
-        "why\n[reasons 9, shown 0; output: LOG]"
+        "why\n[reasons 9, shown at most 1; output: LOG]"
     );
     let message = "why\na\nb\nc\n[no reason found; lines before these 2; output: LOG]";
     let want = "why\nc\n[no reason found; lines before these 4; output: LOG]";

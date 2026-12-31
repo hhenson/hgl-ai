@@ -25,7 +25,7 @@ fn exited(code: i32) -> StepRun {
 fn closing(before: usize, part: std::ops::Range<usize>) -> String {
     format!(
         "[no reason found; lines before these {before}; left out: warnings 0; \
-         output: hgl-ai test log RUN --step suite --bytes {}-{}]",
+         output: `hgl-ai test log RUN --step suite --bytes {}-{}`]",
         part.start, part.end
     )
 }
@@ -92,7 +92,7 @@ fn a_failed_step_names_its_tests_whatever_tool_wrote_the_log() {
     assert!(
         tests[0]
             .1
-            .contains("; output: hgl-ai test log RUN --step suite --bytes ")
+            .contains("; output: `hgl-ai test log RUN --step suite --bytes ")
     );
     assert_eq!(s.steps[0].exit, Some(101));
 }

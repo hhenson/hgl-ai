@@ -101,11 +101,11 @@ fn show(
         .iter()
         .map(|t| reason::choose(text, t.start..t.end, report, limits))
         .collect();
-    let ranges: Vec<_> = choices
+    let wanted: Vec<_> = choices
         .iter()
         .flat_map(|c| c.reasons.iter().chain(&c.last).cloned())
         .collect();
-    let Ok(masked) = crate::log::redacted_ranges(text, &ranges) else {
+    let Ok(masked) = crate::log::redacted_lines(text, &wanted, None) else {
         return;
     };
     let width = limits.failed_line_bytes as usize;
@@ -113,7 +113,7 @@ fn show(
     let mut next = |count: usize| {
         let (these, others) = masked.split_at(count);
         masked = others;
-        reason::render(these, width)
+        reason::render(these, report, width)
     };
     for (test, choice) in tests.into_iter().zip(choices) {
         let first = reason::plain(test.message.lines().next().unwrap_or_default());

@@ -1,7 +1,7 @@
 use crate::build::Summary;
 use crate::config::Failed;
 use crate::parse::xml;
-use crate::reason;
+use crate::reason::{self, Wanted};
 use crate::redact::{redact_range, sensitive_ranges};
 use anyhow::Context;
 use hgl_ai_kit::failure_log::{self, CheckoutPaths, StepExcerpt};
@@ -14,7 +14,7 @@ use std::path::{Component, Path};
 
 pub const MAX: u64 = 64 << 10;
 // Redaction needs the complete source, including the start of a multiline match.
-const MAX_REDACTION_LINE: u64 = 4 << 20;
+pub(crate) const MAX_REDACTION_LINE: u64 = 4 << 20;
 pub(crate) const CHECKOUT_FILE: &str = "checkout-path";
 pub(crate) const MAX_STATUS: u64 = 4 << 20;
 
@@ -203,27 +203,30 @@ fn reasons(
         files.push(whole());
     }
     let read = |files: &[(Option<String>, Vec<Range<u64>>)]| {
-        let mut opened = Vec::new();
+        let open = |file: usize| open_output(dir, summary, step, files[file].0.as_deref());
         let mut pool = reason::Pool::new(limits);
-        for (source, parts) in files {
+        for (n, (source, parts)) in files.iter().enumerate() {
+            if pool.full() {
+                break;
+            }
             // A report that is gone or not named by the run leaves the others.
-            let Some(file) = open_output(dir, summary, step, source.as_deref()) else {
-                continue;
-            };
+            let Some(file) = open(n) else { continue };
             for part in parts {
                 let _ = (&file)
                     .seek(SeekFrom::Start(part.start))
-                    .and_then(|_| pool.read(opened.len(), &file, part.clone(), source.is_some()));
+                    .and_then(|_| pool.read(n, &file, part.clone(), source.is_some()));
             }
-            opened.push(file);
         }
-        let mut masked = Vec::new();
-        for (ranges, mut file) in pool.ranges(opened.len()).into_iter().zip(&opened) {
-            file.seek(SeekFrom::Start(0)).ok()?;
-            let cap = MAX_REDACTION_LINE as usize;
-            masked.extend(read_redacted_ranges(file, &ranges, checkout, false, cap).ok()?);
+        let mut lines = Vec::new();
+        for (n, wanted) in pool.wanted(files.len()).into_iter().enumerate() {
+            if !wanted.is_empty()
+                && let Some(file) = open(n)
+                && let Ok(masked) = redacted_lines(file, &wanted, checkout)
+            {
+                let width = limits.failed_line_bytes as usize;
+                lines.extend(reason::render(&masked, files[n].0.is_some(), width));
+            }
         }
-        let lines = reason::render(&masked, limits.failed_line_bytes as usize);
         (!lines.is_empty()).then(|| lines.join("\n"))
     };
     read(&files).or_else(|| reports.then(|| read(&[whole()])).flatten())
@@ -353,13 +356,13 @@ fn read_in(
     let range = byte_range(bytes, len)?;
     let redaction = match view {
         LogView::Raw => None,
-        LogView::Shared => Some((None, false)),
-        LogView::Excerpt(checkout) => Some((checkout, true)),
+        LogView::Shared => Some((None, Keep::Head)),
+        LogView::Excerpt(checkout) => Some((checkout, Keep::Tail)),
     };
-    if let Some((checkout, keep_tail)) = redaction {
+    if let Some((checkout, keep)) = redaction {
         let input = f.take(len);
-        let mut one = read_redacted_ranges(input, &[range], checkout, keep_tail, MAX as usize)
-            .map_err(|e| e.to_string())?;
+        let mut one =
+            read_redacted_ranges(input, &[range], checkout, keep).map_err(|e| e.to_string())?;
         return Ok(one.swap_remove(0));
     }
     f.seek(SeekFrom::Start(range.start))
@@ -444,21 +447,35 @@ fn open_named(dir: &LogDir, summary: &Summary, step: &str) -> Result<(std::fs::F
     Ok((f, metadata.len()))
 }
 
+/// What stays of a range that is longer than a reader takes.
+#[derive(Clone, Copy)]
+enum Keep<'a> {
+    /// Its first [`MAX`] bytes.
+    Head,
+    /// Its last [`MAX`] bytes.
+    Tail,
+    /// Of each line of a range its first bytes, as many as these say.
+    Lines(&'a [Wanted]),
+}
+
+/// Several parts of one input, in one pass. Each line is shortened once it is masked.
+pub(crate) fn redacted_lines(
+    input: impl Read,
+    wanted: &[Wanted],
+    checkout: Option<&CheckoutPaths<'_>>,
+) -> io::Result<Vec<Vec<u8>>> {
+    let ranges: Vec<_> = wanted.iter().map(|w| w.range.clone()).collect();
+    read_redacted_ranges(input, &ranges, checkout, Keep::Lines(wanted))
+}
+
 // Snapshot length bounds a live read. A private-key block can start far
 // before the requested bytes. Track it while streaming complete lines.
 // A line too large to inspect safely is masked, even across buffers.
-/// Several ranges of one input, in one pass. Each is given whole, as far as a line can be
-/// inspected: a reader who compares two long lines needs both, and shortens them then.
-pub(crate) fn redacted_ranges(input: impl Read, ranges: &[Range<u64>]) -> io::Result<Vec<Vec<u8>>> {
-    read_redacted_ranges(input, ranges, None, false, MAX_REDACTION_LINE as usize)
-}
-
 fn read_redacted_ranges(
     input: impl Read,
     ranges: &[Range<u64>],
     checkout: Option<&CheckoutPaths<'_>>,
-    keep_tail: bool,
-    cap: usize,
+    keep: Keep<'_>,
 ) -> io::Result<Vec<Vec<u8>>> {
     let mut reader = BufReader::new(input);
     let mut offset = 0u64;
@@ -467,7 +484,7 @@ fn read_redacted_ranges(
     let mut private = false;
     let mut long = false;
     let open = |range: &Range<u64>, output: &Vec<u8>, offset: u64| {
-        offset < range.end && (keep_tail || output.len() < cap)
+        offset < range.end && (!matches!(keep, Keep::Head) || output.len() < MAX as usize)
     };
     while std::iter::zip(ranges, &outputs).any(|(r, o)| open(r, o, offset)) {
         line.clear();
@@ -505,12 +522,13 @@ fn read_redacted_ranges(
                 private = false;
             }
         }
-        for (range, output) in std::iter::zip(ranges, &mut outputs) {
+        for (i, (range, output)) in std::iter::zip(ranges, &mut outputs).enumerate() {
             let start = (range.start.saturating_sub(offset) as usize).min(n);
             let stop = range.end.min(end).saturating_sub(offset) as usize;
             if start >= stop || !open(range, output, offset) {
                 continue;
             }
+            let before = output.len();
             if long || continued || was_private {
                 if !output.ends_with(b"[redacted]") {
                     output.extend_from_slice(b"[redacted]");
@@ -526,12 +544,20 @@ fn read_redacted_ranges(
                 }
             }) {
                 // Both original views must pass credential masking before changing offsets.
-                if start == 0
-                    && stop == n
-                    && credentials(text) == text
-                    && credentials(&decoded) == decoded.as_ref()
-                {
+                let clean = credentials(text) == text && credentials(&decoded) == decoded.as_ref();
+                if clean && start == 0 && stop == n {
                     output.extend(redacted_excerpt(&relative, 0..relative.len()));
+                } else if clean && matches!(keep, Keep::Lines(_)) {
+                    // One text of a report's line: it cuts no path.
+                    let part = &text[start..stop];
+                    let relative = checkout.and_then(|paths| {
+                        let relative = paths.repository_line(&xml::unescape(part));
+                        relative.or_else(|| paths.repository_line(part))
+                    });
+                    output.extend(match relative {
+                        Some(part) => redacted_excerpt(&part, 0..part.len()),
+                        None => redacted_excerpt(text, start..stop),
+                    });
                 } else {
                     output.extend_from_slice(b"[redacted]");
                     if line[stop - 1] == b'\n' {
@@ -542,22 +568,44 @@ fn read_redacted_ranges(
                 output.extend(redacted_excerpt(text, start..stop));
             }
             // Compact in batches so expansion cannot crowd out the end of the log.
-            if keep_tail && output.len() > 2 * MAX as usize {
-                retain_tail(output);
+            match keep {
+                Keep::Tail if output.len() > 2 * MAX as usize => retain_tail(output),
+                Keep::Lines(wanted) => shorten_line(output, before, wanted[i].line),
+                _ => {}
             }
         }
         long = continued;
         offset = end;
     }
     for output in &mut outputs {
-        if keep_tail {
-            retain_tail(output);
-        } else {
-            output.truncate(cap);
+        match keep {
+            Keep::Head => output.truncate(MAX as usize),
+            Keep::Tail => retain_tail(output),
+            Keep::Lines(_) => {}
         }
     }
     Ok(outputs)
 }
+
+/// Keep the first `most` bytes of the line that starts at `start`, and its line break.
+fn shorten_line(output: &mut Vec<u8>, start: usize, most: usize) {
+    if output.len() - start <= most {
+        return;
+    }
+    let ended = output.ends_with(b"\n");
+    let mut end = start + most;
+    while output[end] & 0xc0 == 0x80 {
+        end -= 1;
+    }
+    // The rest of a long log must not stay allocated.
+    output.truncate(end);
+    output.shrink_to_fit();
+    output.extend_from_slice("…".as_bytes());
+    if ended {
+        output.push(b'\n');
+    }
+}
+
 fn retain_tail(output: &mut Vec<u8>) {
     let mut start = output.len().saturating_sub(MAX as usize);
     while output.get(start).is_some_and(|byte| byte & 0xc0 == 0x80) {
@@ -848,16 +896,8 @@ mod tests {
     #[test]
     fn an_excerpt_has_the_reasons_of_a_report() {
         for (names, reason, want) in [
-            (
-                1,
-                "panicked",
-                "<failure>thread 'a' panicked at a.rs:1:1:\nwhy ",
-            ),
-            (
-                40_000,
-                "panicked",
-                "<failure>thread 'a' panicked at a.rs:1:1:\nwhy ",
-            ),
+            (1, "panicked", "thread 'a' panicked at a.rs:1:1:\nwhy "),
+            (40_000, "panicked", "thread 'a' panicked at a.rs:1:1:\nwhy "),
             // A report that is gone leaves the step's log.
             (1, "gone", "error: of the log\n"),
         ] {
@@ -899,6 +939,29 @@ mod tests {
             assert!(text.find(want) < text.find("clipped"));
             assert!(!text.contains("hunter2"));
         }
+    }
+
+    /// hgl-ai#7234: the path of a report's text is made relative, and no other shown.
+    #[cfg(unix)]
+    #[test]
+    fn a_text_of_a_reports_line_keeps_its_relative_path() {
+        let checkout = ["/", "home", "/fixture/checkout"].concat();
+        let paths = CheckoutPaths::new(&checkout).unwrap();
+        let text = format!("{checkout}/a.cpp:3: no x");
+        let line = format!("<failure file=\"{checkout}/b.cpp\" message=\"{text}\"/>\n");
+        let of = |line: &str, text: &str| {
+            let start = line.find(text).unwrap() as u64;
+            let wanted = Wanted {
+                range: start..start + text.len() as u64,
+                line: 300,
+            };
+            let masked = redacted_lines(line.as_bytes(), &[wanted], Some(&paths)).unwrap();
+            String::from_utf8(masked.concat()).unwrap()
+        };
+        assert_eq!(of(&line, &text), "a.cpp:3: no x");
+        let secret = line.replace("no x", "password=hunter2");
+        let text = text.replace("no x", "password=hunter2");
+        assert_eq!(of(&secret, &text), "[redacted]");
     }
 
     #[test]

@@ -2867,11 +2867,14 @@ mod tests {
         let (rows, message) = fitted(200, &format!("why\n{blocks}{closing}"));
         let left = message.matches("error: ").count();
         assert!(rows == 200 && message.starts_with("why\nerror: e0\n"));
-        assert!(message.ends_with(&format!("\n[reasons 5001, shown {left}; output: LOG]")));
+        assert!(message.ends_with(&format!(
+            "\n[reasons 5001, shown at most {}; output: LOG]",
+            left + 1
+        )));
         // The line that names the log goes after all other output, and before a test does.
-        let bare = format!("why\nerror: e\n{closing}");
-        let closed = "why\n[reasons 5001, shown 0; output: LOG]";
-        assert_eq!(fitted(12_000, &bare), (12_000, closed.to_owned()));
+        let bare = format!("why\nerror: {}\n{closing}", "e".repeat(60));
+        let closed = "why\n[reasons 5001, shown at most 1; output: LOG]";
+        assert_eq!(fitted(10_300, &bare), (10_300, closed.to_owned()));
         assert_eq!(fitted(18_000, &bare), (18_000, "why".to_owned()));
 
         // Without more output to lose, the first tests stay.
