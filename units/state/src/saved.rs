@@ -266,21 +266,33 @@ pub(super) async fn save(hub: &dyn Hub, picture: &Picture, reading: &Reading) ->
 /// No start uses the saved picture of `fold` after this. The next save removes
 /// its parts.
 pub(super) async fn discard(hub: &dyn Hub, fold: &Fold) -> Result<()> {
-    rewrite(hub, fold, |head| *head = json!({"discarded":true})).await
+    rewrite(hub, &fold.head(), discarded).await
+}
+
+/// [`discard`] for every fold: what earlier events mean has changed, or an
+/// operator asked for a full read.
+pub(super) async fn discard_all(hub: &dyn Hub) -> Result<()> {
+    for key in hub.doc_keys(HEADS).await? {
+        rewrite(hub, &key, discarded).await?;
+    }
+    Ok(())
+}
+
+fn discarded(head: &mut Value) {
+    *head = json!({"discarded":true});
 }
 
 /// Another build wrote documents after the saved picture of `fold`. Until the
 /// next save, each start from it compares them all.
 pub(super) async fn compare_next(hub: &dyn Hub, fold: &Fold) -> Result<()> {
-    rewrite(hub, fold, |head| head["compare"] = json!(true)).await
+    rewrite(hub, &fold.head(), |head| head["compare"] = json!(true)).await
 }
 
-async fn rewrite(hub: &dyn Hub, fold: &Fold, change: fn(&mut Value)) -> Result<()> {
-    let key = fold.head();
-    while let Some(mut doc) = hub.doc_get(&key).await? {
+async fn rewrite(hub: &dyn Hub, key: &str, change: fn(&mut Value)) -> Result<()> {
+    while let Some(mut doc) = hub.doc_get(key).await? {
         change(&mut doc.value);
         // Written also where nothing changes: a save under way must fail.
-        match hub.doc_update(&key, doc.value, doc.revision).await {
+        match hub.doc_update(key, doc.value, doc.revision).await {
             Err(HubError::Conflict { .. }) => {}
             written => return Ok(written.map(drop)?),
         }

@@ -283,7 +283,9 @@ decides how a build folds: its fold sources, the schemas and the kit's `hub`,
 `hub/seat`, `clock` and `way`. A build reads and writes the picture of its own fold
 alone. A save keeps that one and, of the others, the one that reaches furthest, and
 removes the rest. So a way back to the build before resumes that build's picture and
-folds what came since. A fold that has no picture reads everything.
+folds what came since. A fold that has no picture reads everything. A part that both
+pictures name stays until neither does. A `skip`, an `unskip`, an event given again by
+one, and a `rebuild` discard the pictures of every fold.
 
 Two folds can write a document otherwise. So the picture also has a digest of each
 document as its fold left it. Where another build wrote last, a start compares every

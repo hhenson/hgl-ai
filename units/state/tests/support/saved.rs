@@ -679,6 +679,70 @@ async fn saved_folds(c: &Ctx) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn a_skip_a_retry_and_a_rebuild_discard_the_pictures_of_both_folds() {
+    let mut skip = example("override-record.v1", "skip-done");
+    skip["env"]["kind"] = json!("evt.state.override");
+    skip["body"]["item"]["id"] = json!("event-1");
+    for case in ["skip", "retry", "rebuild"] {
+        let (_, c) = context();
+        let (_, whole) = context();
+        let counted = rejection::RejectOnce::new(c.hub.clone());
+        let c = Ctx {
+            unit: "state".into(),
+            hub: counted.clone(),
+        };
+        let of = |fold: &str| Projector::saving_as(fold, 1);
+        let both = async |fold: &str, event: Value, seq: u64| {
+            apply(&of(fold), &c, event.clone(), seq).await;
+            apply(&Projector::default(), &whole, event, seq).await;
+        };
+        both("a", issue(101), 1).await;
+        if case == "retry" {
+            both("a", skip.clone(), 2).await;
+        } else {
+            both("a", issue(102), 2).await;
+        }
+        both("a", issue(103), 3).await;
+        both("b", issue(104), 4).await;
+        assert_eq!(saved_folds(&c).await, ["a", "b"], "{case}");
+
+        // Each by `b`. None of them may leave the picture of `a` in use.
+        let last = match case {
+            "skip" => {
+                both("b", skip.clone(), 5).await;
+                5
+            }
+            // Given again by an unskip, whose record has not come.
+            "retry" => {
+                both("b", issue(101), 1).await;
+                4
+            }
+            _ => {
+                let mut request = example("override.state.v1", "rebuild");
+                request["body"]["item"]["id"] = json!("doc.state.task.demo.101");
+                let request = msg(request, 5);
+                let ov = serde_json::from_value(request.body.clone()).unwrap();
+                let done = of("b").way(&c, &request, &ov).await;
+                assert!(matches!(done, hgl_ai_kit::WayOutcome::Done(_)), "{done:?}");
+                4
+            }
+        };
+        // A save of `b` after it removes the discarded one.
+        let head = c.hub.doc_get("doc.state.picture.head.a").await.unwrap();
+        assert!(head.is_none_or(|head| head.value == json!({"discarded":true})));
+        entries(&counted);
+        both("a", issue(105), last + 1).await;
+        let read: BTreeSet<_> = entries(&counted).into_iter().collect();
+        assert_eq!(read, (1..=last + 1).collect(), "{case}");
+        // Not the other way round: `c` has the rebuild's own records too.
+        for (key, doc) in picture(&whole).await {
+            let found = c.hub.doc_get(&key).await.unwrap();
+            assert_eq!(found.unwrap().value, doc, "{case}: {key}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn each_of_two_folds_resumes_its_own_picture_and_a_third_removes_the_older() {
     let (_, c) = context();
     let (_, whole) = context();

@@ -1977,6 +1977,11 @@ impl Projector {
         let retry = picture.retry_after.take();
         if saved.value["pending"] == true || retry.is_some() {
             check_writer(hub, picture.writer).await?;
+            // It changes what earlier events mean, in each fold. Before the
+            // commit, so that a delivery cut short here does it again.
+            if retry.is_some() || disposition(msg).is_some() {
+                saved::discard_all(hub).await?;
+            }
             hub.doc_update(
                 &key,
                 json!({"message":msg.to_json(),"at":e.at,"retried_after":retry}),
@@ -2001,9 +2006,10 @@ impl Projector {
     async fn rebuild(&self, hub: &dyn Hub, req: &Message, ov: &Override) -> Result<Changed> {
         let mut guard = self.0.slot.lock().await;
         *guard = None;
-        // A rebuild folds everything again, and so does the event after it.
+        // A rebuild folds everything again, and so does the event after it,
+        // or the first one of a build with another fold.
         // A failure here is no refusal of the request.
-        let _ = saved::discard(hub, &self.0.reading.fold).await;
+        let _ = saved::discard_all(hub).await;
         rebuild::run(hub, req, ov).await
     }
 }
