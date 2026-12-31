@@ -638,27 +638,13 @@ impl Unit {
             "deploy's agent rolls {0} already. Take {0} out of its settings {when}, and restart it",
             self.name
         );
-        let settings = self.settings(AGENT);
-        let service = to_stop(&self.home, AGENT, |args| io.control(args, None))?;
-        if !there(settings.clone()) || idle(&self.state(io, &service)?) {
-            return Ok(());
+        if let Some(service) = stale_agent(host, |args| io.control(args, None))? {
+            anyhow::bail!(
+                "{service} runs since before its settings changed, so it can still roll {}. \
+                 Restart it: systemctl --user restart {service}",
+                self.name
+            );
         }
-        let ask = [
-            "--timestamp=us+utc",
-            "show",
-            "-p",
-            "ExecMainStartTimestamp",
-            "--value",
-            &service,
-        ];
-        let said = io.control(&ask, None)?;
-        let since = started(&said).with_context(|| format!("{service} runs since {said:?}?"))?;
-        ensure!(
-            since > settings.metadata()?.modified()?,
-            "{service} runs since before its settings changed, so it can still roll {}. Restart \
-             it: systemctl --user restart {service}",
-            self.name
-        );
         Ok(())
     }
 
@@ -948,6 +934,38 @@ fn agent(host: &Host) -> Result<Option<toml::Table>> {
         .map_err(|_| anyhow::anyhow!("the settings of deploy's agent are no TOML"))?;
     let agent = table.get("deploy").and_then(|d| d.get("agent"));
     Ok(agent.and_then(|a| a.as_table()).cloned())
+}
+
+/// The service of deploy's agent, if it runs since before its settings changed. It reads its
+/// units at its start, so it can still roll one that they no longer have.
+pub fn stale_agent(
+    host: &Host,
+    control: impl Fn(&[&str]) -> Result<String>,
+) -> Result<Option<String>> {
+    let settings = host.base.join(format!("services/{AGENT}.toml"));
+    if !there(settings.clone()) {
+        return Ok(None);
+    }
+    let service = to_stop(&host.home, AGENT, &control)?;
+    if idle(&control(&[
+        "show",
+        "-p",
+        "ActiveState",
+        "--value",
+        &service,
+    ])?) {
+        return Ok(None);
+    }
+    let said = control(&[
+        "--timestamp=us+utc",
+        "show",
+        "-p",
+        "ExecMainStartTimestamp",
+        "--value",
+        &service,
+    ])?;
+    let since = started(&said).with_context(|| format!("{service} runs since {said:?}?"))?;
+    Ok((since <= settings.metadata()?.modified()?).then_some(service))
 }
 
 /// The path of its lock, beside which it notes a roll of deploy itself.

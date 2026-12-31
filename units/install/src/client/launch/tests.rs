@@ -63,12 +63,13 @@ fn an_observed_path_without_a_program_is_refused() {
     let host = hub(&dir);
     let file = host.home.join("no-program");
     fs::write(&file, "text").unwrap();
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    // Another login could run it, and this one, its owner, cannot.
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o611)).unwrap();
     for path in [&file, &host.home, &host.home.join("absent")] {
         let observed = format!("[agent.observed.roles]\nbinary='{}'", path.display());
         let program = program(agent(&observed));
         let why = check_observed(&host, "deploy-agent", &program).unwrap_err();
-        let part = "agent.observed.roles: no program at";
+        let part = "agent.observed.roles: no program that this login can run at";
         assert!(why.to_string().contains(part), "{why}");
     }
     // Nothing observed: no program is asked.
@@ -137,55 +138,103 @@ fn the_operators_file_gets_deploy_and_follows_it() {
     let dir = OwnedDir::new("operator").unwrap();
     let host = hub(&dir);
     let path = host.base.join(OPERATOR);
+    let base = host.base.display();
     let mut settings = Settings::bootstrap("one", "svc", "nats://127.0.0.1:4222");
-    let stage = |settings: &mut Settings, given: &BTreeMap<String, Program>| {
+    // `text`: what the stage gives deploy.
+    let stage = |settings: &mut Settings, text: Option<&str>| {
         let mut bundle = Bundle::default();
-        bundle.operator(&host, settings, given)?;
+        if let Some(text) = text {
+            bundle.replacing(true);
+            bundle.add(reader_file(&host, "deploy"), Input::Text(text.into()))?;
+            bundle.replacing(false);
+        }
+        bundle.operator(&host, settings)?;
         bundle.check(&host, settings)?.publish(&host)?;
         let text = fs::read_to_string(&path)?;
         anyhow::Ok(toml::from_str::<toml::Table>(&text)?)
     };
-    let none = BTreeMap::new();
-    let first = stage(&mut settings, &none).unwrap();
+    let first = stage(&mut settings, None).unwrap();
     assert!(!first.contains_key("deploy"));
 
-    let given = |repo: &str| {
-        let table = format!("repo='{repo}'\nsigner='/secret'\ntaken='/copies'");
-        BTreeMap::from([(
-            "deploy".to_owned(),
-            program(toml::from_str(&table).unwrap()),
-        )])
-    };
-    for repo in ["demo", "other"] {
-        let mut file = stage(&mut settings, &given(repo)).unwrap();
-        let deploy = file.remove("deploy").unwrap();
-        assert_eq!(file, first);
-        let base = host.base.display();
-        let wanted = format!(
-            "repo='{repo}'\nhost='one'\nhub='nats://127.0.0.1:4222'\n\
-             credential='{base}/nats/credentials/operator.cred'\n\
-             manifests='{base}/manifests'\ntaken='/copies'"
-        );
-        let wanted: toml::Table = toml::from_str(&wanted).unwrap();
-        assert_eq!(deploy.as_table(), Some(&wanted));
+    settings.program.insert("deploy".into(), "x".into());
+    let default = format!("{base}/manifests");
+    let beside = format!("{base}/services/manifests-taken");
+    for (given, wanted) in [
+        (
+            format!("manifests='{default}'"),
+            format!("manifests='{default}'"),
+        ),
+        // Its own archive, with the copies beside it as deploy finds them.
+        (
+            "manifests='/own/archive'".into(),
+            "manifests='/own/archive'".into(),
+        ),
+        (
+            "manifests='/own/archive'\ntaken='/copies'".into(),
+            "manifests='/own/archive'\ntaken='/copies'".into(),
+        ),
+        // From before the archive: the copies are beside the service's file.
+        (String::new(), format!("taken='{beside}'")),
+    ] {
+        let common = "repo='demo'\nhost='one'\nhub='nats://127.0.0.1:4222'\n";
+        let text = format!("[deploy]\n{common}signer='/secret'\ncredential='/deploy'\n{given}\n");
+        let wanted: toml::Table = toml::from_str(&format!(
+            "{common}credential='{base}/nats/credentials/operator.cred'\n{wanted}"
+        ))
+        .unwrap();
+        // With deploy in the stage, and in a later one without it.
+        for text in [Some(text.as_str()), None] {
+            let mut file = stage(&mut settings, text).unwrap();
+            let deploy = file.remove("deploy").unwrap();
+            assert_eq!(deploy.as_table(), Some(&wanted));
+            assert_eq!(file, first);
+        }
     }
 
-    // A later stage without deploy takes it from what is staged.
-    let service = "[deploy]\nrepo='other'\ntaken='/copies'\n";
-    let file = host.base.join("services/deploy.toml");
-    host.managed.write(&file, service, None).unwrap();
-    settings.program.insert("deploy".into(), "x".into());
-    let before = fs::read_to_string(&path).unwrap();
-    stage(&mut settings, &none).unwrap();
-    assert_eq!(fs::read_to_string(&path).unwrap(), before);
-
     // Any other file is no work of a stage, and stays.
+    let before = fs::read_to_string(&path).unwrap();
     let foreign = "[hub]\nurl='elsewhere'\n";
     host.managed.write(&path, foreign, Some(&before)).unwrap();
     let key = path.strip_prefix(&host.home).unwrap().to_str().unwrap();
     settings.files.get_mut(key).unwrap().sha = digest(foreign.as_bytes());
-    let why = stage(&mut settings, &none).unwrap_err().to_string();
+    let why = stage(&mut settings, None).unwrap_err().to_string();
     assert!(why.contains("staged artifact changed"), "{why}");
+}
+
+#[test]
+fn a_program_waits_for_an_agent_that_has_not_read_its_settings() {
+    let dir = OwnedDir::new("stale").unwrap();
+    let host = hub(&dir);
+    let asked = |state: &'static str, since: &'static str| {
+        host.agent_knows_its_units(move |args: &[&str]| {
+            let start = args.contains(&"ExecMainStartTimestamp");
+            Ok(if start { since } else { state }.to_owned())
+        })
+    };
+    let (before, after) = (
+        "Thu 2026-12-31 08:00:00.000000 UTC",
+        "Thu 2026-12-31 10:00:00.000000 UTC",
+    );
+    // No agent is staged.
+    asked("active", before).unwrap();
+    let path = host.base.join("services/deploy-agent.toml");
+    host.managed.write(&path, "", None).unwrap();
+    let changed: std::time::SystemTime = hgl_ai_kit::clock::parse_stamp("20261231T090000Z")
+        .unwrap()
+        .into();
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(changed)
+        .unwrap();
+    asked("inactive", before).unwrap();
+    asked("active", after).unwrap();
+    let why = asked("active", before).unwrap_err().to_string();
+    assert!(
+        why.contains("systemctl --user restart hgl-v3-deploy-agent"),
+        "{why}"
+    );
 }
 
 #[test]

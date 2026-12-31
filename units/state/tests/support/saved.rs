@@ -4,7 +4,6 @@ use hgl_ai_kit::{Answer, Draft, Hub, Running};
 use hgl_ai_state::{Shown, start_with};
 use std::collections::BTreeSet;
 
-const HEAD: &str = "picture.head";
 const UP: &str = "evt.state.up";
 
 /// The places of the index entries read since the last call.
@@ -83,15 +82,7 @@ async fn a_start_reads_only_the_events_after_the_saved_picture() {
     assert_eq!(before, projections(&c).await);
 
     // A picture of a build that folds otherwise is not used.
-    let head = c.hub.doc_get("doc.state.picture.head").await.unwrap();
-    let head = head.unwrap();
-    let mut other = head.value;
-    other["fold"] = json!("another");
-    c.hub
-        .doc_update("doc.state.picture.head", other, head.revision)
-        .await
-        .unwrap();
-    let service = start_with(counted.clone(), Projector::default())
+    let service = start_with(counted.clone(), Projector::saving_as("another", 1_000))
         .await
         .unwrap();
     let read = entries(&counted);
@@ -589,38 +580,397 @@ async fn a_start_opens_its_consumer_before_up_and_reads_it_after() {
     assert_eq!(ups(), 1);
     let calls = hub.take_reads();
     let first = |call: &str| calls.iter().position(|c| c == call).expect(call);
-    let restored = first("doc.state.picture.head");
+    let restored = first(&format!("doc.state.{HEAD}"));
     let up = first(&format!("publish:{UP}"));
     assert!(first("consume:state") < restored, "{calls:?}");
     assert!(restored < up && up < first("given"), "{calls:?}");
     service.stop().await.unwrap();
 }
 
+async fn overwrite(c: &Ctx, key: &str, value: Value) {
+    let key = format!("doc.state.{key}");
+    let old = c.hub.doc_get(&key).await.unwrap().unwrap();
+    c.hub.doc_update(&key, value, old.revision).await.unwrap();
+}
+
+/// As if a build with `fold` was the last writer, or one that names none.
+async fn written_by(c: &Ctx, fold: Option<&str>) {
+    let mut writer = json!({});
+    if let Some(fold) = fold {
+        writer = get(c, "event.writer").await;
+        writer["fold"] = json!(fold);
+    }
+    overwrite(c, "event.writer", writer).await;
+}
+
 #[tokio::test]
-async fn an_older_build_in_between_makes_the_next_start_read_everything() {
-    let (_, c) = context();
+async fn a_row_of_another_build_in_between_makes_the_next_start_read_everything() {
+    // A build from before the saved picture claims with an empty value.
+    for writer in [None, Some("another")] {
+        let (_, c) = context();
+        let p = Projector::saving_every(1);
+        for seq in 1..=4 {
+            apply(&p, &c, issue(100 + seq), seq).await;
+        }
+        let good = picture(&c).await;
+        let task = "doc.state.task.demo.101";
+        let mut row = good[task].clone();
+        row["priority"] = json!("of another fold");
+        written_by(&c, writer).await;
+        overwrite(&c, "task.demo.101", row).await;
+
+        // The first try claims the writer and is then cut short. Without an epoch
+        // no picture holds, so there is nothing to compare.
+        let counted = rejection::RejectOnce::new(c.hub.clone());
+        let c = Ctx {
+            unit: "state".into(),
+            hub: counted.clone(),
+        };
+        let next = issue(105);
+        if writer.is_some() {
+            counted.arm("doc.state.task.");
+            let cut = Projector::default().handle(&c, &msg(next.clone(), 5)).await;
+            assert!(counted.fired() && matches!(cut, Handled::Stuck(_)));
+        }
+        entries(&counted);
+        apply(&Projector::default(), &c, next, 5).await;
+        let read = entries(&counted);
+        assert!((1..=5).all(|seq| read.contains(&seq)), "{read:?}");
+        assert_eq!(picture(&c).await[task], good[task]);
+    }
+}
+
+#[tokio::test]
+async fn a_usual_row_of_another_build_is_mended_without_a_full_read() {
+    let (bus, c) = context();
     let p = Projector::saving_every(1);
-    for (n, v) in some_events().into_iter().enumerate() {
-        apply(&p, &c, v, n as u64 + 1).await;
+    let first = c.hub.clock().now();
+    for n in 0..5 {
+        let m = wait_in_turn(&bus, first, n);
+        assert_eq!(p.handle(&c, &m).await, Handled::Done);
     }
-    let good = picture(&c).await;
-    // It claims with an empty value, and folds a row in its own way.
-    for (key, value) in [
-        ("event.writer", json!({})),
-        ("task.demo.12", {
-            let mut row = good["doc.state.task.demo.12"].clone();
-            row["priority"] = json!("of another fold");
-            row
-        }),
+    let good = get(&c, "usual.demo").await;
+    let mut other = good.clone();
+    other["rows"] = json!([]);
+    overwrite(&c, "usual.demo", other).await;
+    written_by(&c, Some("another")).await;
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    let c = Ctx {
+        unit: "state".into(),
+        hub: counted.clone(),
+    };
+    apply(&Projector::default(), &c, issue(12), 6).await;
+    let read = entries(&counted);
+    assert!(read.iter().all(|&seq| seq > 5), "{read:?}");
+    assert_eq!(get(&c, "usual.demo").await, good);
+}
+
+fn issue(number: u64) -> Value {
+    let mut issue = example("evt.forge.issue.v1", "opened-with-text");
+    issue["body"]["number"] = json!(number);
+    issue
+}
+
+/// The folds that have a saved picture. No part is without one, and none lacks a part.
+async fn saved_folds(c: &Ctx) -> Vec<String> {
+    let heads = "doc.state.picture.head.";
+    let (mut folds, mut parts, mut named) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
+    for key in c.hub.doc_keys("doc.state.picture.").await.unwrap() {
+        let Some(fold) = key.strip_prefix(heads) else {
+            parts.insert(key);
+            continue;
+        };
+        folds.push(fold.to_owned());
+        let head = c.hub.doc_get(&key).await.unwrap().unwrap().value;
+        for section in head["sections"].as_array().unwrap() {
+            let of = section["parts"].as_array().unwrap().iter();
+            named.extend(of.map(|p| format!("doc.state.picture.{}", p.as_str().unwrap())));
+        }
+    }
+    assert_eq!(parts, named);
+    folds
+}
+
+#[tokio::test]
+async fn a_skip_a_retry_and_a_rebuild_end_the_pictures_of_both_folds() {
+    let mut skip = example("override-record.v1", "skip-done");
+    skip["env"]["kind"] = json!("evt.state.override");
+    skip["body"]["item"]["id"] = json!("event-1");
+    for case in ["skip", "retry", "unskip", "rebuild"] {
+        let (_, c) = context();
+        let (_, whole) = context();
+        let counted = rejection::RejectOnce::new(c.hub.clone());
+        let c = Ctx {
+            unit: "state".into(),
+            hub: counted.clone(),
+        };
+        let of = |fold: &str| Projector::saving_as(fold, 1);
+        let both = async |fold: &str, event: Value, seq: u64| {
+            apply(&of(fold), &c, event.clone(), seq).await;
+            apply(&Projector::default(), &whole, event, seq).await;
+        };
+        both("a", issue(101), 1).await;
+        if matches!(case, "retry" | "unskip") {
+            both("a", skip.clone(), 2).await;
+        } else {
+            both("a", issue(102), 2).await;
+        }
+        both("a", issue(103), 3).await;
+        both("b", issue(104), 4).await;
+        assert_eq!(saved_folds(&c).await, ["a", "b"], "{case}");
+
+        // Each by `b`. None of them may leave the picture of `a` in use.
+        let last = match case {
+            "skip" => {
+                both("b", skip.clone(), 5).await;
+                5
+            }
+            // Given again by an unskip, whose record has not come.
+            "retry" => {
+                both("b", issue(101), 1).await;
+                4
+            }
+            // The record of an unskip that was done.
+            "unskip" => {
+                let mut unskip = skip.clone();
+                unskip["body"]["way"] = json!("unskip");
+                unskip["body"]["request"] = json!("give-again");
+                both("b", unskip, 5).await;
+                5
+            }
+            _ => {
+                let done = rebuild(&of("b"), &c, 5).await;
+                assert!(matches!(done, hgl_ai_kit::WayOutcome::Done(_)), "{done:?}");
+                4
+            }
+        };
+        assert!(!usable(&c, "a").await, "{case}");
+        entries(&counted);
+        both("a", issue(105), last + 1).await;
+        let read: BTreeSet<_> = entries(&counted).into_iter().collect();
+        assert_eq!(read, (1..=last + 1).collect(), "{case}");
+        // Not the other way round: `c` has the rebuild's own records too.
+        for (key, doc) in picture(&whole).await {
+            let found = c.hub.doc_get(&key).await.unwrap();
+            assert_eq!(found.unwrap().value, doc, "{case}: {key}");
+        }
+    }
+}
+
+async fn rebuild(p: &Projector, c: &Ctx, seq: u64) -> hgl_ai_kit::WayOutcome {
+    rebuild_key(p, c, "doc.state.task.demo.101", seq).await
+}
+
+async fn rebuild_key(p: &Projector, c: &Ctx, key: &str, seq: u64) -> hgl_ai_kit::WayOutcome {
+    let mut request = example("override.state.v2", "rebuild-thread");
+    request["body"]["item"]["id"] = json!(key);
+    let request = msg(request, seq);
+    let ov = serde_json::from_value(request.body.clone()).unwrap();
+    p.way(c, &request, &ov).await
+}
+
+/// Whether a start of `fold` can use a saved picture.
+async fn usable(c: &Ctx, fold: &str) -> bool {
+    let key = format!("doc.state.picture.head.{fold}");
+    let head = c.hub.doc_get(&key).await.unwrap();
+    let epoch = get(c, "event.writer").await["epoch"].clone();
+    head.is_some_and(|head| head.value["through"].is_u64() && head.value["epoch"] == epoch)
+}
+
+#[tokio::test]
+async fn a_rebuild_ends_every_picture_from_before_it_is_done() {
+    for key in ["task.demo.101", "thread.demo.101"] {
+        // `epoch` is false where a build that knows none began the rebuild.
+        for epoch in [true, false] {
+            let (bus, c) = context();
+            let counted = rejection::RejectOnce::new(c.hub.clone());
+            let held = Ctx {
+                unit: "state".into(),
+                hub: counted.clone(),
+            };
+            let of = |fold: &str| Projector::saving_as(fold, 1);
+            apply(&of("a"), &c, issue(101), 1).await;
+            apply(&of("b"), &c, issue(102), 2).await;
+            let good = get(&c, key).await;
+            overwrite(&c, key, json!({"damaged":true})).await;
+            // No write of a saved picture works, and none is needed.
+            counted.refuse(Some("doc.state.picture.head.a"));
+            let name = format!("doc.state.{key}");
+            let write = bus.gate(&format!("put:{name}"));
+            let first = of("a");
+            tokio::select! {
+                _ = rebuild_key(&first, &held, &name, 9) => panic!("{key} was not written"),
+                () = write.reached() => {}
+            }
+            assert!(!usable(&c, "a").await && !usable(&c, "b").await, "{key}");
+            if !epoch {
+                let mut writer = get(&c, "event.writer").await;
+                writer.as_object_mut().unwrap().remove("epoch");
+                overwrite(&c, "event.writer", writer).await;
+            }
+            // Another fold takes over in between, and saves its own.
+            apply(&of("b"), &c, issue(103), 3).await;
+            assert!(usable(&c, "b").await, "{key}");
+            let done = rebuild_key(&of("a"), &held, &name, 9).await;
+            assert!(matches!(done, hgl_ai_kit::WayOutcome::Done(_)), "{done:?}");
+            assert_eq!(get(&c, key).await, good, "{key}");
+            // The one of a task was finished as the other fold took over, before
+            // that read everything. Its picture is from after the rebuild.
+            assert_eq!(usable(&c, "b").await, key == "task.demo.101", "{key}");
+            assert!(!usable(&c, "a").await, "{key}");
+        }
+    }
+}
+
+// Another writer has a picture from before the commit, and no epoch can begin after
+// that. The delivery is not done until one does.
+#[tokio::test]
+async fn a_picture_from_before_the_commit_is_ended_on_redelivery() {
+    let mut skip = example("override-record.v1", "skip-done");
+    skip["env"]["kind"] = json!("evt.state.override");
+    skip["body"]["item"]["id"] = json!("event-1");
+    let mut unskip = skip.clone();
+    unskip["body"]["way"] = json!("unskip");
+    unskip["body"]["request"] = json!("give-again");
+    for (case, second, event, seq) in [
+        ("skip", issue(102), skip.clone(), 4),
+        ("unskip", skip.clone(), unskip, 4),
+        ("retry", skip, issue(101), 1),
     ] {
-        let key = format!("doc.state.{key}");
-        let old = c.hub.doc_get(&key).await.unwrap().unwrap();
-        c.hub.doc_update(&key, value, old.revision).await.unwrap();
+        let (bus, c) = context();
+        let counted = rejection::RejectOnce::new(c.hub.clone());
+        let held = Ctx {
+            unit: "state".into(),
+            hub: counted.clone(),
+        };
+        let a = Projector::saving_as("a", 1);
+        apply(&a, &c, issue(101), 1).await;
+        apply(&a, &c, second, 2).await;
+        apply(&Projector::saving_as("b", 1), &c, issue(103), 3).await;
+        let mut before = get(&c, "picture.head.b").await;
+        assert!(before["through"].is_u64());
+
+        let commit = bus.gate(&format!("put:doc.state.event.{seq:020}"));
+        let message = msg(event.clone(), seq);
+        let (cut, ()) = tokio::join!(a.handle(&held, &message), async {
+            commit.reached().await;
+            assert!(!usable(&c, "b").await, "{case}");
+            apply(&Projector::saving_as("b", 1), &c, issue(105), 5).await;
+            // It saves none itself where it sees the entry that is not committed.
+            if !usable(&c, "b").await {
+                before["epoch"] = get(&c, "event.writer").await["epoch"].clone();
+                overwrite(&c, "picture.head.b", before).await;
+            }
+            counted.refuse(Some("doc.state.event.writer"));
+            commit.open();
+        });
+        assert!(matches!(cut, Handled::Stuck(_)), "{case}: {cut:?}");
+        let entry = get(&c, &format!("event.{seq:020}")).await;
+        assert!(entry["pending"].is_null(), "{case}: it is committed");
+        assert!(usable(&c, "b").await, "{case}");
+        let again = a.handle(&held, &message).await;
+        assert!(matches!(again, Handled::Stuck(_)), "{case}: {again:?}");
+        counted.refuse(None);
+        apply(&a, &held, event, seq).await;
+        assert!(!usable(&c, "b").await, "{case}");
     }
-    let next = example("override-record.v1", "merge-done");
-    apply(&Projector::default(), &c, next, 9).await;
-    let task = "doc.state.task.demo.12";
-    assert_eq!(picture(&c).await[task], good[task]);
+}
+
+#[tokio::test]
+async fn a_picture_saved_as_a_rebuild_begins_is_ended() {
+    let (bus, c) = context();
+    let a = Projector::saving_as("a", 1);
+    apply(&a, &c, issue(101), 1).await;
+    let claim = bus.gate("put:doc.state.event.writer");
+    let b = Projector::saving_as("b", 1);
+    let (done, ()) = tokio::join!(rebuild(&b, &c, 3), async {
+        claim.reached().await;
+        apply(&a, &c, issue(102), 2).await;
+        assert!(usable(&c, "a").await);
+        claim.open();
+    });
+    assert!(matches!(done, hgl_ai_kit::WayOutcome::Done(_)), "{done:?}");
+    assert!(!usable(&c, "a").await);
+}
+
+#[tokio::test]
+async fn a_part_that_another_writer_uses_again_is_not_removed() {
+    let (_, c) = context();
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    let held = Ctx {
+        unit: "state".into(),
+        hub: counted.clone(),
+    };
+    let threads = async |fold: &str| {
+        let head = get(&c, &format!("picture.head.{fold}")).await;
+        let sections = head["sections"].as_array().unwrap().clone();
+        let of = sections.iter().find(|s| s["name"] == "threads/demo/2");
+        let part = of.unwrap()["parts"][0].as_str().unwrap();
+        format!("doc.state.picture.{part}")
+    };
+    // An edit, and back again: the last part is equal to the first.
+    let mut edited = issue(101);
+    edited["body"]["body"] = json!("Another text.");
+    let a = Projector::saving_as("a", 1);
+    apply(&a, &held, issue(101), 1).await;
+    let part = threads("a").await;
+    let removal = counted.hold_removal(&part);
+    let ((), ()) = tokio::join!(apply(&a, &held, edited, 2), async {
+        removal.reached.notified().await;
+        apply(&Projector::saving_as("b", 1), &c, issue(101), 3).await;
+        assert_eq!(threads("b").await, part);
+        removal.open.notify_one();
+    });
+    assert!(c.hub.doc_get(&part).await.unwrap().is_some());
+    // The next save removes what that one left.
+    let b = Projector::saving_as("b", 1);
+    entries(&counted);
+    apply(&b, &held, issue(104), 4).await;
+    assert_eq!(entries(&counted), [4, 4]);
+    assert_eq!(saved_folds(&c).await, ["a", "b"]);
+}
+
+#[tokio::test]
+async fn each_of_two_folds_resumes_its_own_picture_and_a_third_removes_the_older() {
+    let (_, c) = context();
+    let (_, whole) = context();
+    // What an earlier build left goes with the first save.
+    let legacy = json!({"fold":"old","through":1,"entries":1,"sections":[]});
+    let key = "doc.state.picture.head";
+    c.hub.doc_create(key, legacy).await.unwrap();
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    let c = Ctx {
+        unit: "state".into(),
+        hub: counted.clone(),
+    };
+    let one = Projector::default();
+    // Each line is a restart: the fold, the first entry that it reads, and the
+    // folds that have a picture after it.
+    for (n, (fold, from, kept)) in [
+        ("a", 1, vec!["a"]),
+        ("a", 2, vec!["a"]),
+        ("b", 1, vec!["a", "b"]),
+        ("a", 3, vec!["a", "b"]),
+        ("b", 4, vec!["a", "b"]),
+        ("b", 6, vec!["a", "b"]),
+        ("c", 1, vec!["b", "c"]),
+        ("b", 7, vec!["b", "c"]),
+        // Its own is gone, so it reads everything again.
+        ("a", 1, vec!["a", "b"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seq = n as u64 + 1;
+        let event = issue(100 + seq);
+        entries(&counted);
+        apply(&Projector::saving_as(fold, 1), &c, event.clone(), seq).await;
+        let read: BTreeSet<_> = entries(&counted).into_iter().collect();
+        assert_eq!(read, (from..=seq).collect(), "{fold} at {seq}");
+        assert_eq!(saved_folds(&c).await, kept, "{fold} at {seq}");
+        apply(&one, &whole, event, seq).await;
+        assert_eq!(picture(&c).await, picture(&whole).await, "{fold} at {seq}");
+    }
 }
 
 #[tokio::test]

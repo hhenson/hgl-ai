@@ -1087,6 +1087,19 @@ impl Host {
         Ok(())
     }
 
+    /// Refuse while deploy's agent runs since before its settings changed: it can still roll a
+    /// unit that they no longer have, and nothing here says which.
+    fn agent_knows_its_units(&self, control: impl Fn(&[&str]) -> Result<String>) -> Result<()> {
+        if let Some(service) = crate::pair::stale_agent(self, control)? {
+            anyhow::bail!(
+                "{service} runs since before its settings changed, so it can still roll a unit \
+                 that they no longer have. Before a program is replaced restart it: systemctl \
+                 --user restart {service}"
+            );
+        }
+        Ok(())
+    }
+
     /// The public key of a service that runs under a login of its own.
     pub fn apart(&self, role: &str) -> Result<Option<String>> {
         crate::hub::apart(&self.home, role)
@@ -1378,9 +1391,6 @@ impl Host {
         }
         bundle.manifests(self, &s.manifests)?;
         bundle.reconcile(self, &settings)?;
-        if self.role == Role::Hub {
-            bundle.operator(self, &settings, &s.program)?;
-        }
         let mut alone = vec![];
         for (role, input) in &s.program {
             bundle.replacing(input.replace);
@@ -1619,6 +1629,9 @@ impl Host {
         if !s.manifests.is_empty() {
             bundle.locate_readers(self, &settings)?;
         }
+        if self.role == Role::Hub {
+            bundle.operator(self, &settings)?;
+        }
         ensure!(
             open.iter().all(|path| bundle.holds(path)),
             "a replacement was interrupted. Repeat its stage first"
@@ -1661,6 +1674,11 @@ impl Host {
                 "deploy's agent rolls {unit} on this host. Leave its program out of this stage. {}",
                 launch::way_to_roll(unit)
             );
+        }
+        // A Mac's agent keeps the units that root's step gave it (`keeps_places`).
+        if self.role == Role::Hub && ready.exchanges(self) {
+            let io = crate::pair::Real(&self.home);
+            self.agent_knows_its_units(|args| crate::pair::Io::control(&io, args, None))?;
         }
         // One that is pending has asked the old adaptor what it can do.
         let mut adaptors = vec![];

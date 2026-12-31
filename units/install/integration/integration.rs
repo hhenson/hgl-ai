@@ -1099,7 +1099,7 @@ cat "$root/$VERSION/tree/unit.toml"
             let mut args = vec![
                 "install",
                 "deploy-setup",
-                "--places",
+                "--units",
                 units.to_str().unwrap(),
             ];
             args.extend(more);
@@ -1151,7 +1151,7 @@ cat "$root/$VERSION/tree/unit.toml"
             watched.display()
         );
         let e = a.stage(&(agent.clone() + &observed)).unwrap_err();
-        assert!(e.contains("agent.observed.roles: no program at"), "{e}");
+        assert!(e.contains("agent.observed.roles: no program that"), "{e}");
         let program = |path: &Path| {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         };
@@ -1268,7 +1268,16 @@ cat "$root/$VERSION/tree/unit.toml"
             rewind(&f, app, location);
             let config = f.base.join(format!("services/{app}.toml"));
             let before = fs::read_to_string(&config).unwrap();
-            let host = fs::read_to_string(&f.file).unwrap();
+            // The operator's file follows what the reader has now, so its pin alone may move.
+            let pins = || {
+                let mut host = f.host_tables();
+                let files = host["install"]["files"].as_table_mut().unwrap();
+                let operator = files.keys().find(|key| key.ends_with("/operator.toml"));
+                let operator = operator.unwrap().clone();
+                files.remove(&operator);
+                host
+            };
+            let host = pins();
             let result = a.stage(&program);
             match (app, location) {
                 (_, None) => result.unwrap(),
@@ -1278,7 +1287,15 @@ cat "$root/$VERSION/tree/unit.toml"
                 }
             }
             assert_eq!(fs::read_to_string(&config).unwrap(), before);
-            assert_eq!(fs::read_to_string(&f.file).unwrap(), host);
+            assert_eq!(pins(), host);
+            if location.is_none() {
+                let operator = f.base.join("operator.toml");
+                let deploy: toml::Table =
+                    hgl_ai_kit::settings::load_from(&operator, "deploy").unwrap();
+                assert!(!deploy.contains_key("manifests"));
+                let taken = deploy["taken"].as_str().unwrap();
+                assert!(taken.ends_with("/services/manifests-taken"), "{taken}");
+            }
             assert_eq!(doctor(&f), "fail");
             a.stage(&both).unwrap();
             ok(&start(&f, app, &version));
