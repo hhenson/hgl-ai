@@ -592,16 +592,40 @@ async fn a_fetch_whose_body_expires_after_its_header_keeps_the_index() {
 /// list (hgl-ai#6675).
 #[tokio::test]
 async fn a_listing_whose_pull_ends_early_is_whole() {
+    // A reader of only the shelf must use the filtered consumer. The
+    // fixture already holds shelf.a and keys outside the reader's grant.
+    let f = Read::start().await;
+    let keeper = f.connect("keeper").await;
+    let keys = [
+        "doc.keeper.shelf.a",
+        "doc.keeper.shelf.b",
+        "doc.keeper.shelf.c",
+    ];
+    keeper.doc_create(keys[1], json!(1)).await.unwrap();
+    // The consumer gives headers only. The size identifies the last key.
+    keeper
+        .doc_create(keys[2], json!("c".repeat(1000)))
+        .await
+        .unwrap();
+    let (url, lost) = line(f.hub.url(), "Nats-Msg-Size: 1002", None, true).await;
+    let key = f.hub.credential("reader");
+    let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    assert_eq!(hub.doc_keys("doc.keeper.shelf.").await.unwrap(), keys);
+    assert!(lost.load(Ordering::SeqCst));
+}
+
+/// The end of a direct batch still names its last sequence when that reply was lost.
+#[tokio::test]
+async fn a_listing_whose_direct_batch_loses_its_last_key_is_whole() {
     let f = Nats::start().await;
     let direct = f.connect("shelf").await;
     let keys = ["doc.shelf.list.a", "doc.shelf.list.b", "doc.shelf.list.c"];
-    for key in &keys[..2] {
+    for key in keys {
         direct.doc_create(key, json!(1)).await.unwrap();
     }
-    // A listing has headers only: the size tells the last one.
-    let last = json!("c".repeat(1000));
-    direct.doc_create(keys[2], last).await.unwrap();
-    let (url, lost) = line(f.hub.url(), "Nats-Msg-Size: 1002", None, true).await;
+    let (url, lost) = lossy(f.hub.url(), "Nats-Subject: $KV.doc_shelf.list.c", None).await;
     let key = f.hub.credential("shelf");
     let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
         .await
