@@ -2333,6 +2333,24 @@ impl Bridge {
         end.min(expiry - retry)
     }
 
+    /// A full seat pass also reads pending notes. If those took a beat,
+    /// renew the leases alone before budgeting work from the new writes.
+    pub(super) async fn refresh_for_workers(
+        &mut self,
+        bus: &Bus,
+        beat: Time,
+        leases: &Leases,
+    ) -> Result<Time> {
+        self.beat_seats(bus).await?;
+        leases.renewed(beat);
+        let now = bus.hub.clock().now();
+        if now >= beat {
+            self.renew_due(Some(leases)).await?;
+            return Ok(self.worker_deadline(now + tuning::beat(), leases.expiry()));
+        }
+        Ok(self.after_refresh(beat, leases.expiry()))
+    }
+
     /// The scheduled beat can already be past. Give the queues up to
     /// one beat from completion, reserving the observed refresh cost
     /// for the next pass and keeping the original lease cutoff.

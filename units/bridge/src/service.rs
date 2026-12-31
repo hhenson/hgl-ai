@@ -843,14 +843,30 @@ impl Bridge {
     pub(super) async fn reconcile_with(&mut self, leases: Option<&bound::Leases>) -> Result<()> {
         let bus = self.bus.waiting();
         let waiting = self.waiting.clone();
-        let _pass = self
-            .with_renewals(leases, async { Ok(waiting.pass().await) })
-            .await?;
+        // Renewal can extend the lease, but a stuck pass or rules read
+        // must give the loop back to completions and the next full beat.
+        let clock = bus.hub.clock();
+        let until = clock.now() + tuning::beat();
+        let valid = !self.state.invalid;
+        let revision = self.state.revision;
+        let check = async {
+            let pass = tokio::select! {
+                biased;
+                () = clock.until(until), if leases.is_some() => return Ok(None),
+                pass = waiting.pass() => pass,
+            };
+            let current = valid
+                && tokio::select! {
+                    biased;
+                    () = clock.until(until), if leases.is_some() => false,
+                    result = dispatch::current(&bus, revision) => result?,
+                };
+            Ok(Some((pass, current)))
+        };
+        let Some((_pass, current)) = self.with_renewals(leases, check).await? else {
+            return Ok(());
+        };
         self.free_left();
-        let current = !self.state.invalid
-            && self
-                .with_renewals(leases, dispatch::current(&bus, self.state.revision))
-                .await?;
         if !bus.stopping() {
             self.forget_sessions().await;
         }
@@ -1339,6 +1355,74 @@ pub(super) mod tests {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_rules_read_yields_even_when_the_seat_renews() {
+        let (mut bridge, p) = maintenance().await;
+        let dir = tempfile::tempdir().unwrap();
+        bridge.opts.data_dir = dir.path().into();
+        let seat = control(&bridge, "desk").await;
+        bridge.seats.insert("desk".into(), seat);
+        let beat = p.clock.now() + tuning::beat();
+        let cutoff = bound::Leases::cutoff(beat);
+        let leases = bound::Leases::new(beat, cutoff);
+        let rules = p.hub.gate(&format!("get:{RULES}"));
+        let pass = bridge.reconcile_with(Some(&leases));
+        tokio::pin!(pass);
+        tokio::select! {
+            () = rules.reached() => {},
+            _ = &mut pass => panic!("missed the rules read"),
+        }
+        p.clock.set(beat);
+        pass.await.unwrap();
+        assert!(leases.expiry() > cutoff);
+        rules.open();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_desk_renews_before_giving_workers_a_fresh_pass() {
+        let (mut bridge, p) = maintenance().await;
+        let dir = tempfile::tempdir().unwrap();
+        bridge.opts.data_dir = dir.path().into();
+        let mut seat = control(&bridge, "desk").await;
+        let mut reads = Vec::new();
+        for seq in 1..=5 {
+            let id = format!("held-{seq}");
+            reads.push(p.hub.gate(&format!("get:{}", dispatch::note_key(&id))));
+            let (env, body) = Draft::new("note.assign", json!({"text":"work"}))
+                .id(id)
+                .stamp("coordinator", &p.clock);
+            seat.pending.push_back(Delivery::detached(Message {
+                env,
+                body,
+                place: kit::Place::new("notes", seq),
+            }));
+        }
+        bridge.seats.insert("desk".into(), seat);
+        let bus = bridge.bus.waiting();
+        let beat = p.clock.now() + tuning::beat();
+        let cutoff = bound::Leases::cutoff(beat);
+        let leases = bound::Leases::new(beat, cutoff);
+        let until = {
+            let refresh = bridge.refresh_for_workers(&bus, beat, &leases);
+            tokio::pin!(refresh);
+            for read in reads {
+                tokio::select! {
+                    () = read.reached() => {},
+                    _ = &mut refresh => panic!("missed a pending note"),
+                }
+                p.clock.advance(chrono::Duration::seconds(9));
+                read.open();
+            }
+            refresh.await.unwrap()
+        };
+        assert!(leases.expiry() > cutoff);
+        assert!(until > p.clock.now());
+        let name = "worker.impl.demo.1";
+        bridge.astray.insert(name.into());
+        bridge.beat_bound(until).await;
+        assert!(!bridge.astray.contains(name));
     }
 
     #[tokio::test(start_paused = true)]

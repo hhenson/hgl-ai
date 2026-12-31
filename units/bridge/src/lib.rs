@@ -787,9 +787,7 @@ impl Bridge {
                         after_beat=true;
                         beat = clock.now() + tuning::beat();
                         self.refresh_logins();
-                        self.beat_seats(&bus).await?;
-                        leases.renewed(beat);
-                        let until = self.after_refresh(beat, leases.expiry());
+                        let until = self.refresh_for_workers(&bus, beat, &leases).await?;
                         self.state.worker_until = Some(until);
                         // If maintenance used the whole allowance and proofs
                         // still wait, give them the next beat. Never defer
