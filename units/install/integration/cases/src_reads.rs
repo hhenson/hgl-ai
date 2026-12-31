@@ -49,6 +49,26 @@ mod fixtures {
         let new = "$KV.doc_builder.request-claim.req.builder.artifact.new";
         let new = bucket.get_last_raw_message_by_subject(new).await.unwrap();
         let before = new.time.unix_timestamp_nanos();
+        // The hub gives the reader these alone.
+        let reads = bucket.create_consumer(reader(1)).await.unwrap();
+        let batch = reads.fetch().max_messages(100).messages().await.unwrap();
+        let given: BTreeSet<String> = batch
+            .map_ok(|record| record.subject.to_string())
+            .try_collect()
+            .await
+            .unwrap();
+        let expected = [
+            "request-claim.req.builder.artifact.a1",
+            "request-claim.req.builder.artifact.new",
+            "request-claim.req.builder.log.l1",
+            "request-claim.req.builder.log.l2",
+            "request-host.req.builder.artifact.a1",
+            "request-host.req.builder.log.l1",
+        ];
+        assert_eq!(
+            given,
+            expected.map(|key| format!("$KV.doc_builder.{key}")).into()
+        );
         // Two at a time: a page ends between those that go and those that stay.
         assert_eq!(clear(js, before, 2).await.unwrap(), (6, 6));
         assert_eq!(clear(js, before, 2).await.unwrap(), (0, 6));
