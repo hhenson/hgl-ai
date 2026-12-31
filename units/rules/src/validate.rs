@@ -298,6 +298,28 @@ pub fn warnings(doc: &Value, keys: &Value) -> Vec<String> {
     lines
 }
 
+pub struct HostRepoField {
+    pub expected: &'static str,
+    pub allow_host_row: bool,
+}
+
+/// Only these maps use repository names under a host. Other nested maps
+/// (such as jobs_by_step) have their own key syntax.
+pub fn host_repo_field(section: &str, field: &str) -> Option<HostRepoField> {
+    Some(match (section, field) {
+        ("builder", "test_slots") => HostRepoField {
+            expected: "an integer from 0 to 4294967295",
+            allow_host_row: false,
+        },
+        ("roles", "author_cargo") => HostRepoField {
+            expected: "true or false",
+            // Keep the existing whole-host set and clear commands.
+            allow_host_row: true,
+        },
+        _ => return None,
+    })
+}
+
 /// Per-host figures are read by host name. A stored invalid host key can be left
 /// in place or removed. Figures this version does not know are left alone.
 fn figure_hosts(section: &str, doc: &Value, old: &Value) -> Result<()> {
@@ -307,9 +329,12 @@ fn figure_hosts(section: &str, doc: &Value, old: &Value) -> Result<()> {
                 hub::is_host(host) || old[section][figure].get(host) == Some(v),
                 "{section}.{figure} needs a host name: 1 to 32 of a-z, 0-9 and -, not - first"
             );
-            if section == "builder" && figure == "test_slots" {
+            if host_repo_field(section, figure).is_some() {
                 for (repo, _) in map(v) {
-                    ensure!(hub::is_repo(repo), "invalid test_slots repository");
+                    ensure!(
+                        hub::is_repo(repo),
+                        "{section}.{figure}.{host}.{repo} needs a repository name"
+                    );
                 }
             }
         }

@@ -5,7 +5,7 @@ use crate::{
     redact::single_line,
     schema,
     screen::ScreenRule,
-    waiver,
+    validate, waiver,
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Message, Time, hub};
@@ -317,6 +317,40 @@ fn replace(map: &mut Value, key: &str, v: &Value) {
     }
 }
 
+fn host_repo_key<'a>(
+    section: &str,
+    field: &str,
+    key: &str,
+    names: &'a str,
+    value: &Value,
+) -> Result<Option<(&'a str, &'a str)>> {
+    let Some(spec) = validate::host_repo_field(section, field) else {
+        return Ok(None);
+    };
+    let Some((host, repo)) = names.split_once('.') else {
+        ensure!(
+            spec.allow_host_row && (value.is_object() || value.is_null()),
+            "{key} expects {section}.{field}.HOST.REPO with {}",
+            spec.expected
+        );
+        return Ok(None);
+    };
+    ensure!(
+        hub::is_host(host),
+        "{key} needs a host name before the repository"
+    );
+    ensure!(
+        hub::is_repo(repo),
+        "{key} needs a repository name after the host"
+    );
+    ensure!(
+        value.is_null() || schema::host_repo_value(section, field, value),
+        "{key} expects {}",
+        spec.expected
+    );
+    Ok(Some((host, repo)))
+}
+
 fn write(
     doc: &mut Value,
     key: &str,
@@ -362,14 +396,22 @@ fn write(
     let (field, k) = if shape.get("additionalProperties").is_some() {
         (None, sub)
     } else {
-        let (f, k) = sub
-            .split_once('.')
-            .context("expected a map field and key")?;
+        let (f, k) = sub.split_once('.').with_context(|| {
+            if validate::host_repo_field(section, sub).is_some() {
+                format!("{key} expects {key}.HOST.REPO")
+            } else {
+                "expected a map field and key".into()
+            }
+        })?;
         ensure!(
             shape["properties"][f].get("additionalProperties").is_some(),
             "not a map field"
         );
         (Some(f), k)
+    };
+    let pair = match field {
+        Some(f) => host_repo_key(section, f, key, k, value)?,
+        None => None,
     };
     if value.is_null()
         && (doc.get(section).is_none() || field.is_some_and(|f| doc[section].get(f).is_none()))
@@ -380,12 +422,10 @@ fn write(
     if let Some(f) = field {
         map = &mut map[f];
     }
-    if section == "builder" && field == Some("test_slots") {
-        let (host, repo) = k.split_once('.').context("expected test_slots.HOST.REPO")?;
-        ensure!(
-            hub::is_host(host) && hub::is_repo(repo),
-            "invalid host or repository"
-        );
+    if let Some((host, repo)) = pair {
+        if value.is_null() && map.get(host).is_none() {
+            return Ok(());
+        }
         replace(&mut map[host], repo, value);
         if map[host].as_object().is_none_or(|v| v.is_empty()) {
             replace(map, host, &Value::Null);

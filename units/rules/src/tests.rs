@@ -555,6 +555,101 @@ async fn test_slots_edit_one_repository_on_one_host() {
 }
 
 #[tokio::test]
+async fn author_cargo_edits_one_repository_and_keeps_the_other_entries() {
+    let (_, ctx) = fixture();
+    let row = "roles.author_cargo.host-1";
+    let key = "roles.author_cargo.host-1.demo.lib";
+    ok(&ctx, &set("row", row, json!({"demo":true}))).await;
+    ok(&ctx, &set("off", key, json!(false))).await;
+    ok(
+        &ctx,
+        &set("other", "roles.author_cargo.host-2.demo.lib", json!(true)),
+    )
+    .await;
+    refuse(&ctx, &controller(set("denied", key, json!(true)))).await;
+    assert_eq!(
+        current(&ctx).await["roles"]["author_cargo"],
+        json!({"host-1":{"demo":true,"demo.lib":false},"host-2":{"demo.lib":true}})
+    );
+    ok(&ctx, &set("clear", key, Value::Null)).await;
+    assert_eq!(
+        current(&ctx).await["roles"]["author_cargo"],
+        json!({"host-1":{"demo":true},"host-2":{"demo.lib":true}})
+    );
+    ok(
+        &ctx,
+        &set("last", "roles.author_cargo.host-1.demo", Value::Null),
+    )
+    .await;
+    assert_eq!(
+        current(&ctx).await["roles"]["author_cargo"],
+        json!({"host-2":{"demo.lib":true}})
+    );
+    let unchanged = ok(&ctx, &set("again", key, Value::Null)).await;
+    assert_eq!(unchanged["state"], "unchanged");
+}
+
+#[tokio::test]
+async fn host_repository_refusals_name_the_key_and_expected_input() {
+    let (_, ctx) = fixture();
+    for (id, key, value, expected) in [
+        (
+            "missing",
+            "roles.author_cargo.host-1",
+            json!(false),
+            "roles.author_cargo.HOST.REPO",
+        ),
+        (
+            "host",
+            "roles.author_cargo.bad_host.demo",
+            json!(false),
+            "host name",
+        ),
+        (
+            "repo",
+            "roles.author_cargo.host-1.",
+            Value::Null,
+            "repository name",
+        ),
+        (
+            "text",
+            "roles.author_cargo.host-1.demo",
+            json!("false"),
+            "true or false",
+        ),
+        (
+            "number",
+            "roles.author_cargo.host-1.demo",
+            json!(0),
+            "true or false",
+        ),
+        (
+            "slots",
+            "builder.test_slots.host-1.demo",
+            json!(-1),
+            "integer from 0 to 4294967295",
+        ),
+    ] {
+        let reply = Rules.request(&ctx, &set(id, key, value)).await;
+        assert_eq!(reply.state, State::Refused);
+        let reason = reply.reason.unwrap();
+        assert!(
+            reason.contains(key) && reason.contains(expected),
+            "{reason}"
+        );
+    }
+    refuse(
+        &ctx,
+        &set(
+            "section",
+            "roles",
+            json!({"author_cargo":{"host-1":{"bad/repo":false}}}),
+        ),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn a_builder_figure_is_set_only_for_a_host_name() {
     let (_, ctx) = fixture();
     let figure = "builder.step_backfill_seconds";

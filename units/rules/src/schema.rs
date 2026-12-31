@@ -187,6 +187,14 @@ fn same(a: &Value, b: &Value) -> bool {
 pub fn sections() -> &'static Value {
     &FILES["doc.rules.v2"]["properties"]
 }
+
+pub fn host_repo_value(section: &str, field: &str, value: &Value) -> bool {
+    let root = &FILES["doc.rules.v2"];
+    let entry =
+        &sections()[section]["properties"][field]["additionalProperties"]["additionalProperties"];
+    check(root, entry, value, 0)
+}
+
 pub fn section(name: &str, value: &Value) -> bool {
     let root = &FILES["doc.rules.v2"];
     root["properties"]
