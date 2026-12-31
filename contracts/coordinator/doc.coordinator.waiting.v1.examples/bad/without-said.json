@@ -1,0 +1,7 @@
+{
+  "task": {"repo": "demo", "issue": 12},
+  "waits_for": [
+    {"thread": "q-0a1b2c3d"}
+  ],
+  "since": "20261231T083400Z"
+}
