@@ -1,0 +1,6 @@
+{
+  "stall_limits": {
+    "turns_at_limit": 3,
+    "turns_at_limit_period": "4h"
+  }
+}
