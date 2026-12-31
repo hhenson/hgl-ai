@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Level: the task's. Common main tester fields. Copy scope, ask, tree and reserved run id from the passing build event. Build and builder name that build and its host.",
+  "description": "Level: the task's. Common main tester fields. Copy scope, ask, tree and reserved run id from the verified persisted build. Build and builder name that build and its host.",
   "type": "object",
   "properties": {
     "id": {
@@ -28,7 +28,16 @@
       "$ref": "../builder/summary.v1.schema.json#/properties/recipe_rev"
     },
     "tests": {
-      "$ref": "../builder/summary.v1.schema.json#/properties/tests"
+      "$ref": "../builder/summary.v1.schema.json#/properties/tests",
+      "properties": {
+        "unreported_steps": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "unreported_steps"
+      ]
     },
     "kind": {
       "const": "main"
@@ -43,7 +52,14 @@
       "$ref": "../common/envelope.v1.schema.json#/properties/id"
     },
     "steps": {
-      "$ref": "../builder/main-build.v1.schema.json#/properties/steps"
+      "$ref": "../builder/main-build.v1.schema.json#/properties/steps",
+      "items": {
+        "properties": {
+          "tests": {
+            "$ref": "evt.tester.verdict.v1.schema.json#/properties/steps/items/properties/tests"
+          }
+        }
+      }
     },
     "reason": {
       "type": "string",

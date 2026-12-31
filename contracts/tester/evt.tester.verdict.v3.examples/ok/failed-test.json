@@ -24,7 +24,12 @@
     "steps": [
       {
         "name": "unit",
-        "status": "fail"
+        "status": "fail",
+        "tests": {
+          "passed": 0,
+          "failed": 1,
+          "skipped": 0
+        }
       },
       {
         "name": "nightly",
@@ -37,7 +42,8 @@
     "tests": {
       "passed": 0,
       "failed": 1,
-      "skipped": 0
+      "skipped": 0,
+      "unreported_steps": 0
     },
     "reason": "unit failed"
   }

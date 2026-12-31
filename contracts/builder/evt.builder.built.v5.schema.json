@@ -7,6 +7,18 @@
       "properties": {
         "status": {
           "const": "pass"
+        },
+        "steps": {
+          "items": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "pass",
+                  "skipped"
+                ]
+              }
+            }
+          }
         }
       },
       "required": [
@@ -25,6 +37,21 @@
         },
         "handoff": {
           "enum": []
+        },
+        "steps": {
+          "items": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "pass",
+                  "skipped",
+                  "fail",
+                  "not-run",
+                  "stopped"
+                ]
+              }
+            }
+          }
         }
       },
       "required": [

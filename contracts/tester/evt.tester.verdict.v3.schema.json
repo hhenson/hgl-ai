@@ -7,34 +7,108 @@
       "properties": {
         "status": {
           "const": "pass"
+        },
+        "steps": {
+          "items": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "pass",
+                  "skipped"
+                ]
+              },
+              "tests": {
+                "properties": {
+                  "failed": {
+                    "const": 0
+                  }
+                }
+              }
+            }
+          }
+        },
+        "tests": {
+          "properties": {
+            "failed": {
+              "const": 0
+            }
+          }
         }
       },
       "required": [
         "status",
-        "recipe_rev"
+        "recipe_rev",
+        "tests"
       ]
     },
     {
       "properties": {
         "status": {
           "const": "fail"
+        },
+        "steps": {
+          "items": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "pass",
+                  "skipped",
+                  "fail",
+                  "not-run",
+                  "stopped"
+                ]
+              }
+            }
+          }
         }
       },
       "required": [
         "status",
         "recipe_rev",
-        "reason"
+        "reason",
+        "tests"
       ]
     },
     {
       "properties": {
         "status": {
           "const": "skipped"
+        },
+        "steps": {
+          "items": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "skipped"
+                ]
+              },
+              "tests": {
+                "enum": []
+              }
+            }
+          }
+        },
+        "tests": {
+          "properties": {
+            "passed": {
+              "const": 0
+            },
+            "failed": {
+              "const": 0
+            },
+            "skipped": {
+              "const": 0
+            },
+            "unreported_steps": {
+              "const": 0
+            }
+          }
         }
       },
       "required": [
         "status",
-        "reason"
+        "reason",
+        "tests"
       ]
     }
   ]

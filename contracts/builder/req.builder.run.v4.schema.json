@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Level: the task's. Operator-only request for one recipe platform at a fixed commit on main. Verify authenticated sender and main membership before accepting. See Full runs of a fixed main.",
+  "description": "Level: the task's. Operator-only request for one recipe platform at a fixed commit on main. Require main-envelope.v1 on the wire. Verify the authenticated sender, matrix membership and main membership before accepting. See Full runs of a fixed main.",
   "type": "object",
   "properties": {
     "id": {

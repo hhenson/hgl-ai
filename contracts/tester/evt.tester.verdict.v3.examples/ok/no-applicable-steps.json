@@ -33,7 +33,8 @@
     "tests": {
       "passed": 0,
       "failed": 0,
-      "skipped": 0
+      "skipped": 0,
+      "unreported_steps": 0
     },
     "reason": "no test steps apply to main"
   }

@@ -163,6 +163,9 @@
     },
     "packed": {
       "$ref": "evt.builder.built.v2.schema.json#/properties/packed"
+    },
+    "resources": {
+      "$ref": "summary.v1.schema.json#/properties/resources"
     }
   },
   "required": [
