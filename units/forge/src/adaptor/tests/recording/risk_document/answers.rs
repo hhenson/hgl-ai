@@ -310,7 +310,7 @@ async fn a_lost_create_reply_still_schedules_removal_after_the_startup_sweep() {
     let rig = rig().await;
     let mut hub = FailReads::new(rig.ingress.hub.clone());
     let key = "doc.forge.refreshed.ask-1";
-    hub.lose_create = Some(key);
+    hub.lose_create = Some(key.into());
     // Run the initial sweep before this answer exists.
     let mut work = std::pin::pin!(later::work(rig.ingress.clone()));
     assert!(futures::poll!(work.as_mut()).is_pending());

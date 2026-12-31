@@ -895,9 +895,7 @@ pub(super) fn see(doc: &mut Value, who: &Value, label: &str) {
 
 /// Before the first event is published: which issues each document has.
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
-    let hub = ingress.hub.as_ref();
-    let unread = |_| invalid("could not read the retained documents");
-    for (full, pr, issue) in ready::bindings(hub).await? {
+    for (full, pr, issue) in ready::indexed(ingress).await? {
         // Another owner's repository can have the same bare name.
         if let Some(repo) = ingress.repos.get(&full.to_ascii_lowercase()) {
             for queue in ingress.docs.all() {
@@ -907,8 +905,8 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
         }
     }
     for queue in ingress.docs.all() {
-        for key in hub.doc_keys(queue.kind.prefix()).await.map_err(unread)? {
-            let Some(doc) = hub.doc_get(&key).await.map_err(unread)? else {
+        for key in ingress.list(queue.kind.prefix()).await? {
+            let Some(doc) = ingress.get(&key).await? else {
                 continue;
             };
             // Also one of a repository that is no longer configured: it must not

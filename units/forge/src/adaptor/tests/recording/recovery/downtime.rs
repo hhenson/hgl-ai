@@ -299,6 +299,11 @@ async fn repeated_forbidden_snapshots_back_off() {
     );
     let ingress = fixture(Arc::new(bus.connect(ROLE)), provider(script.clone()));
     let deferred = ingress.reconcile().await.unwrap();
+    let checks = ingress.snapshots.checks();
+    assert_eq!(checks.len(), 1);
+    for part in ["alpha#12", "403", "retry at"] {
+        assert!(checks[0].detail.contains(part), "{}", checks[0].detail);
+    }
     let [(repo, number)] = deferred.as_slice() else {
         panic!("missing deferred item")
     };
@@ -311,4 +316,48 @@ async fn repeated_forbidden_snapshots_back_off() {
     clock.advance(chrono::Duration::seconds(1));
     assert!(futures::poll!(refresh.as_mut()).is_pending());
     assert_eq!(script.calls(), calls);
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_retries_a_failed_pending_listing_and_reports_a_terminal_read() {
+    let (bus, clock) = MemoryHub::scripted();
+    let mut hub = binding::skip::fault::FailReads::new(Arc::new(bus.connect(ROLE)));
+    hub.reads.lock().unwrap().push_back(record::PENDING.into());
+    let key = "doc.forge.pending.old";
+    hub.invalid = Some(key);
+    hub.doc_create(key, Value::Null).await.unwrap();
+    let ingress = fixture(Arc::new(hub), provider(Arc::new(Scripted::new(API))));
+    let mut start = std::pin::pin!(ingress.reconcile());
+    assert!(futures::poll!(start.as_mut()).is_pending());
+    clock.advance(chrono::Duration::seconds(1));
+    let Some(error) = start.await.err() else {
+        panic!("expected terminal read error")
+    };
+    let reason = error.to_string();
+    for part in ["read document", key, "unreadable document"] {
+        assert!(reason.contains(part), "{reason}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stale_worker_cannot_clear_a_newer_work_marker() {
+    let (bus, _) = MemoryHub::scripted();
+    let hub = bus.connect(ROLE);
+    let key = "doc.forge.tier.task";
+    let prefix = "doc.forge.tier.";
+    hub.doc_create(key, json!({"settled":true})).await.unwrap();
+    let ingress = receiver(&bus);
+    assert!(ingress.unfinished(prefix).await.unwrap().is_empty());
+    use crate::adaptor::recovery as index;
+    index::mark(&hub, key).await.unwrap();
+    let old = index::ticket(&hub, key).await.unwrap();
+    index::mark(&hub, key).await.unwrap();
+    let doc = hub.doc_get(key).await.unwrap().unwrap();
+    hub.doc_update(key, json!({"settled":false}), doc.revision)
+        .await
+        .unwrap();
+    index::clear(&hub, key, old).await;
+    let work = receiver(&bus).unfinished(prefix).await.unwrap();
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].name, key);
 }

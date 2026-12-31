@@ -137,12 +137,15 @@ impl Missed {
     /// None: the kind is not one of `which`.
     pub async fn scan<'a>(
         &'a self,
-        hub: &'a dyn Hub,
+        ingress: &'a super::Ingress,
         which: Which,
-    ) -> Result<Option<Scan<'a>>, HubError> {
-        let state = hub.stream_state(self.kind).await?;
+    ) -> crate::Result<Option<Scan<'a>>> {
+        let hub = ingress.hub.as_ref();
+        let state = ingress
+            .recover("read stream", self.kind, || hub.stream_state(self.kind))
+            .await?;
         let stream = state.created.to_rfc3339();
-        let saved = hub.doc_get(self.through).await?;
+        let saved = ingress.get(self.through).await?;
         if which == Which::New && saved.is_some() {
             return Ok(None);
         }
@@ -156,6 +159,7 @@ impl Missed {
         };
         *self.at.lock().unwrap() = Some((from, state.last));
         Ok(Some(Scan {
+            ingress,
             missed: self,
             hub,
             kinds: [self.kind.to_owned()],
@@ -178,6 +182,7 @@ pub(super) async fn create(hub: &dyn Hub, key: &str, value: Value) -> Result<(),
 }
 
 pub(super) struct Scan<'a> {
+    ingress: &'a super::Ingress,
     missed: &'a Missed,
     hub: &'a dyn Hub,
     kinds: [String; 1],
@@ -190,11 +195,13 @@ pub(super) struct Scan<'a> {
 
 impl Scan<'_> {
     /// The next event of the kind. None: the end is reached.
-    pub async fn next(&mut self) -> Result<Option<Message>, HubError> {
+    pub async fn next(&mut self) -> crate::Result<Option<Message>> {
         loop {
             let step = self
-                .hub
-                .event_next(&self.kinds, &self.at, &self.tail)
+                .ingress
+                .recover("read next event", self.missed.kind, || {
+                    self.hub.event_next(&self.kinds, &self.at, &self.tail)
+                })
                 .await?;
             let Some(place) = step.place() else {
                 return Ok(None);

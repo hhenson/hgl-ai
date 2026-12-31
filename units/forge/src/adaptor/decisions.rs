@@ -785,6 +785,7 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<(), Hub
         },
         None => {
             let item = Item::new(hub, msg, false).await?;
+            super::recovery::mark(hub, &name).await?;
             create(hub, &name, json!(item)).await?;
             item
         }
@@ -801,14 +802,9 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<(), Hub
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     let hub = ingress.hub.as_ref();
     let decisions = &ingress.decisions;
-    let unread = |_| crate::invalid("could not read the owner's decisions and answers");
-    for name in hub.doc_keys(PREFIX).await.map_err(unread)? {
-        let doc = hub.doc_get(&name).await.map_err(unread)?;
-        let Some(doc) = doc else { continue };
+    for doc in ingress.unfinished(PREFIX).await? {
+        let name = doc.name;
         let item = serde_json::from_value::<Item>(doc.value).ok();
-        if item.as_ref().is_some_and(|item| item.settled) {
-            continue;
-        }
         let entry = |item: Item| Some((item.entry()?, item));
         match item.and_then(entry) {
             Some((entry, item)) => decisions.add(&item, &entry, hub.clock().now()),
@@ -824,12 +820,17 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
 /// Save each event in EVT since the last one of its kind that was saved.
 pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<()> {
     let hub = ingress.hub.as_ref();
-    let unread = |_| crate::invalid("could not read the owner's decisions and answers");
+    let unread = |error: hgl_ai_kit::HubError| {
+        crate::invalid(format!(
+            "save decisions recovery progress: {}",
+            hgl_ai_kit::redact::redact(&error.to_string())
+        ))
+    };
     for missed in ingress.decisions.kinds() {
-        let Some(mut scan) = missed.scan(hub, which).await.map_err(unread)? else {
+        let Some(mut scan) = missed.scan(ingress, which).await? else {
             continue;
         };
-        while let Some(msg) = scan.next().await.map_err(unread)? {
+        while let Some(msg) = scan.next().await? {
             // One that is not valid is refused when it is delivered.
             if valid(&msg) {
                 save(ingress, hub, &msg).await.map_err(unread)?;
@@ -965,7 +966,9 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Handled {
             let Ok(new) = Item::new(hub, msg, true).await else {
                 return away();
             };
-            if hub.doc_create(&name, json!(new)).await.is_err() {
+            if super::recovery::mark(hub, &name).await.is_err()
+                || hub.doc_create(&name, json!(new)).await.is_err()
+            {
                 return away();
             }
             match hub.doc_get(&name).await {
@@ -1192,8 +1195,12 @@ async fn settle(hub: &dyn Hub, name: &str, item: Item, doc: &Doc) -> Result<(), 
         settled: true,
         ..item
     };
-    let saved = hub.doc_update(name, json!(settled), doc.revision).await;
-    saved.map(|_| ()).map_err(|_| HUB)
+    let ticket = super::recovery::ticket(hub, name).await.map_err(|_| HUB)?;
+    hub.doc_update(name, json!(settled), doc.revision)
+        .await
+        .map_err(|_| HUB)?;
+    super::recovery::clear(hub, name, ticket).await;
+    Ok(())
 }
 
 /// The issue that the rules name for a decision that states none.

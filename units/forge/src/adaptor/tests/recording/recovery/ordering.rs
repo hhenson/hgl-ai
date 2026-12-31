@@ -906,11 +906,17 @@ async fn a_signed_deletion_survives_a_failed_cursor_read_without_redelivery() {
     );
     assert!(bus.stored().is_empty());
     assert_eq!(ingress.kept.items().len(), 1);
+    let keys = ingress.hub.doc_keys("doc.forge.deletion.").await.unwrap();
+    assert_eq!(keys.len(), 1);
+    drop(ingress);
+    let ingress = receiver(&bus);
+    resend::load(&ingress).await.unwrap();
     let mut work = std::pin::pin!(resend::work(ingress.clone()));
     assert!(futures::poll!(work.as_mut()).is_pending());
     clock.advance(chrono::Duration::seconds(1));
     assert!(futures::poll!(work.as_mut()).is_pending());
     assert!(ingress.kept.items().is_empty());
+    assert!(ingress.hub.doc_get(&keys[0]).await.unwrap().is_none());
     let event = bus.stored()[0].decode().unwrap();
     assert_eq!(event.body["kind"], "comment-deleted");
     assert_eq!(event.body["comment"], 4);

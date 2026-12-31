@@ -839,6 +839,36 @@ pub(super) async fn bindings(hub: &dyn Hub) -> crate::Result<Vec<(String, u64, u
     Ok(bound.collect())
 }
 
+pub(super) async fn indexed(ingress: &Ingress) -> crate::Result<Vec<(String, u64, u64)>> {
+    if let Some(bound) = ingress.claims.bindings() {
+        return Ok(bound);
+    }
+    claims::load(ingress).await?;
+    Ok(ingress.claims.bindings().unwrap_or_default())
+}
+
+pub(super) async fn bound_issue(
+    ingress: &Ingress,
+    hub: &dyn Hub,
+    repo: &ForgejoForge,
+    pr: u64,
+) -> crate::Result<Option<u64>> {
+    let full = repo.full(&repo.repo);
+    let issue = match ingress.claims.issue(full.clone(), pr) {
+        Some(issue) => issue,
+        None => bindings(hub)
+            .await?
+            .into_iter()
+            .find(|b| b.0 == full && b.1 == pr)
+            .map(|b| b.2),
+    };
+    let Some(issue) = issue else { return Ok(None) };
+    let verified = is_bound(hub, repo, pr, issue)
+        .await
+        .map_err(|_| crate::invalid("cannot verify landing binding"))?;
+    Ok(verified.then_some(issue))
+}
+
 /// Before the first event: the tasks in hand and their queued Readies.
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     claims::load(ingress).await?;
@@ -1589,6 +1619,8 @@ async fn publish(
         intent.starts.clear();
         intent.rejected = None;
         intent.passing = passing;
+        // Include a commit whose reply is lost. Landings verify the document.
+        ingress.claims.index(&intent);
         revision = hub
             .doc_update(&key, json!(intent), revision)
             .await

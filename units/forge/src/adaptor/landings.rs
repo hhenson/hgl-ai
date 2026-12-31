@@ -374,7 +374,7 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
         return Handled::Done;
     }
     if landed.issue.is_none() {
-        let Ok(issue) = bound_issue(hub, repo, landed.pr).await else {
+        let Ok(issue) = ready::bound_issue(ingress, hub, repo, landed.pr).await else {
             return away();
         };
         landed.issue = issue;
@@ -413,13 +413,6 @@ fn copy(ingress: &Ingress, landed: &Landed) {
     }
 }
 
-async fn bound_issue(hub: &dyn Hub, repo: &ForgejoForge, pr: u64) -> crate::Result<Option<u64>> {
-    let full = repo.full(&repo.repo);
-    let bound = ready::bindings(hub).await?;
-    let own = bound.iter().find(|b| b.0 == full && b.1 == pr);
-    Ok(own.map(|b| b.2))
-}
-
 // A landing that comes again changes nothing.
 async fn save(ingress: &Ingress, hub: &dyn Hub, mut landed: Landed) -> crate::Result<()> {
     let unsaved = |_| crate::invalid("the hub could not be read or written");
@@ -436,7 +429,7 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, mut landed: Landed) -> crate::Re
         landed.issue = landed.issue.or(doc.value["issue"].as_u64());
     } else {
         if landed.issue.is_none() {
-            landed.issue = bound_issue(hub, repo, landed.pr).await?;
+            landed.issue = ready::bound_issue(ingress, hub, repo, landed.pr).await?;
         }
         let saved = create(hub, &key, json!(landed)).await;
         saved.map_err(unsaved)?;
@@ -450,9 +443,8 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, mut landed: Landed) -> crate::Re
 /// among its filters (#3469), and gives the others only after the scan.
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     let hub = ingress.hub.as_ref();
-    let unread = |_| crate::invalid("could not read the landings");
-    for key in hub.doc_keys(PREFIX).await.map_err(unread)? {
-        let doc = hub.doc_get(&key).await.map_err(unread)?;
+    for key in ingress.list(PREFIX).await? {
+        let doc = ingress.get(&key).await?;
         let Some(doc) = doc else { continue };
         if doc.value["settled"] == true {
             if let Ok(mut landed) = serde_json::from_value::<Landed>(doc.value) {
@@ -474,12 +466,17 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
 /// Save each landing in EVT since the last one that was saved.
 pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<()> {
     let hub = ingress.hub.as_ref();
-    let unread = |_| crate::invalid("could not read the landings");
-    let scan = ingress.landings.missed.scan(hub, which).await;
-    let Some(mut scan) = scan.map_err(unread)? else {
+    let unread = |error: hgl_ai_kit::HubError| {
+        crate::invalid(format!(
+            "save landings recovery progress: {}",
+            hgl_ai_kit::redact::redact(&error.to_string())
+        ))
+    };
+    let scan = ingress.landings.missed.scan(ingress, which).await?;
+    let Some(mut scan) = scan else {
         return Ok(());
     };
-    while let Some(msg) = scan.next().await.map_err(unread)? {
+    while let Some(msg) = scan.next().await? {
         // One that is not valid is refused when it is delivered.
         if let Ok(landed) = landed(&msg) {
             save(ingress, hub, landed).await?;

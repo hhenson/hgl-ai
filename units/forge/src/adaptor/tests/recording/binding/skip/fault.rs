@@ -22,7 +22,7 @@ pub(in super::super::super) struct Late {
 pub(in super::super::super) struct FailReads {
     pub hub: Arc<dyn Hub>,
     pub invalid: Option<&'static str>,
-    pub lose_create: Option<&'static str>,
+    pub lose_create: Option<String>,
     pub reads: Mutex<VecDeque<String>>,
     /// For each next update of a document named here, whether its answer is lost.
     pub answers: Mutex<VecDeque<(String, bool)>>,
@@ -150,7 +150,7 @@ impl Hub for FailReads {
 
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
         let revision = self.hub.doc_create(name, value).await?;
-        if self.lose_create == Some(name) {
+        if self.lose_create.as_deref() == Some(name) {
             self.failed.notify_one();
             return Err(HubError::Unreachable {
                 url: "memory".into(),
@@ -203,6 +203,16 @@ impl Hub for FailReads {
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        {
+            let mut reads = self.reads.lock().unwrap();
+            if reads.front().is_some_and(|key| key == prefix) {
+                reads.pop_front();
+                return Err(HubError::Unreachable {
+                    url: "memory".into(),
+                    reason: "one failed listing".into(),
+                });
+            }
+        }
         self.hub.doc_keys(prefix).await
     }
 }

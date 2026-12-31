@@ -566,3 +566,24 @@ async fn an_unskip_passes_no_refusal_of_which_one_event_went_out() {
         running.stop().await.unwrap();
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn startup_retires_only_consumed_slots_and_keeps_unskip_sources() {
+    let (bus, _) = MemoryHub::scripted();
+    let hub = bus.connect(ROLE);
+    let key = cursor("demo");
+    let source = "doc.forge.deferred.old";
+    hub.doc_create(source, json!({"id":"old"})).await.unwrap();
+    hub.doc_create(&key, json!(1)).await.unwrap();
+    for seq in [0, 1] {
+        hub.doc_create(&format!("{key}.{seq}"), json!({"id":seq}))
+            .await
+            .unwrap();
+    }
+    let ingress = receiver(&bus);
+    ready::load(&ingress).await.unwrap();
+    assert!(hub.doc_get(&format!("{key}.0")).await.unwrap().is_none());
+    assert!(hub.doc_get(&format!("{key}.1")).await.unwrap().is_some());
+    assert!(hub.doc_get(source).await.unwrap().is_some());
+    assert_eq!(hub.doc_get(&key).await.unwrap().unwrap().value, 1);
+}

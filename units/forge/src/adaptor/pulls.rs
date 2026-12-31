@@ -186,6 +186,9 @@ impl Pulls {
         idle.await.unwrap();
     }
 
+    pub(super) fn retry_cap(&self) -> i64 {
+        self.figures.now().0.retry_s.into()
+    }
     pub fn check(&self) -> Check {
         let (figures, wrong) = self.figures.now();
         let entries = self.entries.lock().unwrap();

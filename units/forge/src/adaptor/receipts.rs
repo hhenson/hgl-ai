@@ -368,7 +368,10 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, comment: &Comment) -> Result<(),
     match hub.doc_get(&key).await? {
         Some(doc) if doc.value["settled"] == true => return Ok(()),
         Some(_) => (),
-        None => create(hub, &key, json!(comment)).await?,
+        None => {
+            super::recovery::mark(hub, &key).await?;
+            create(hub, &key, json!(comment)).await?;
+        }
     }
     ingress.receipts.due.add(key, hub.clock().now());
     Ok(())
@@ -379,12 +382,8 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, comment: &Comment) -> Result<(),
 /// among its filters (#3469).
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     let hub = ingress.hub.as_ref();
-    let unread = |_| crate::invalid("could not recover pull request comments");
-    for key in hub.doc_keys(PREFIX).await.map_err(unread)? {
-        let doc = hub.doc_get(&key).await.map_err(unread)?;
-        if doc.is_some_and(|doc| doc.value["settled"] != true) {
-            ingress.receipts.due.add(key, hub.clock().now());
-        }
+    for doc in ingress.unfinished(PREFIX).await? {
+        ingress.receipts.due.add(doc.name, hub.clock().now());
     }
     catch_up(ingress, Which::All).await
 }
@@ -392,12 +391,17 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
 /// Save each event in EVT since the last one of its kind that was saved.
 pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<()> {
     let hub = ingress.hub.as_ref();
-    let unread = |_| crate::invalid("could not recover pull request comments");
+    let unread = |error: hgl_ai_kit::HubError| {
+        crate::invalid(format!(
+            "save receipts recovery progress: {}",
+            hgl_ai_kit::redact::redact(&error.to_string())
+        ))
+    };
     for missed in &ingress.receipts.missed {
-        let Some(mut scan) = missed.scan(hub, which).await.map_err(unread)? else {
+        let Some(mut scan) = missed.scan(ingress, which).await? else {
             continue;
         };
-        while let Some(msg) = scan.next().await.map_err(unread)? {
+        while let Some(msg) = scan.next().await? {
             if let Ok(Some(comment)) = comment(&msg) {
                 take(ingress, hub, &comment).await.map_err(unread)?;
             }
@@ -429,6 +433,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     const HUB: &str = "the hub could not be read or written";
     let hub = ingress.hub.as_ref();
     let failed = |_| (key.to_owned(), HUB.to_owned());
+    let ticket = super::recovery::ticket(hub, key).await.map_err(failed)?;
     let Some(doc) = hub.doc_get(key).await.map_err(failed)? else {
         return Ok(());
     };
@@ -436,6 +441,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         return Err((key.to_owned(), "its document is not readable".into()));
     };
     if comment.settled {
+        super::recovery::clear(hub, key, ticket).await;
         return Ok(());
     }
     // The row can have left the settings since.
@@ -447,7 +453,11 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     comment.settled = true;
     comment.text.clear();
     match hub.doc_update(key, json!(comment), doc.revision).await {
-        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Ok(_) => {
+            super::recovery::clear(hub, key, ticket).await;
+            Ok(())
+        }
+        Err(HubError::Conflict { .. }) => Ok(()),
         Err(_) => Err((comment.name(), HUB.into())),
     }
 }

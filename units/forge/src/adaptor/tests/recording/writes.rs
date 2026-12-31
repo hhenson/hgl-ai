@@ -1752,3 +1752,27 @@ async fn a_write_lookup_stops_at_the_deadline_before_binding() {
     assert!(rig.bus.connect(ROLE).doc_get(&doc).await.unwrap().is_none());
     assert!(rig.writes().is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_binding_reply_at_expiry_preserves_the_first_key() {
+    let rig = Rig::new();
+    let mut hub = binding::skip::fault::FailReads::new(rig.ingress.hub.clone());
+    let name = format!("doc.forge.write.{}", crate::fact::digest("k"));
+    hub.lose_create = Some(name);
+    let body = comment("k", 12);
+    let mut msg = rig.message("a", "operator", &body);
+    msg.env.until = Some(rig.clock.now() + chrono::Duration::seconds(1));
+    let mut asked = std::pin::pin!(write::answer(&rig.ingress, &hub, &msg));
+    assert!(futures::poll!(asked.as_mut()).is_pending());
+    rig.clock.advance(chrono::Duration::seconds(1));
+    let reply = asked.await;
+    assert_eq!(reply.state, State::Refused);
+    assert!(reply.reason.unwrap().contains("not confirmed"));
+    assert!(rig.writes().is_empty());
+    assert!(
+        rig.refused("b", "operator", &comment("k", 13))
+            .contains("another write")
+    );
+    assert_eq!(rig.done("c", "operator", &body)["outcome"], "posted");
+    assert_eq!(rig.writes().len(), 1);
+}
