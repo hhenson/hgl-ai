@@ -843,7 +843,7 @@ fn test_spans(code: &str, text: &str) -> Vec<Span> {
 }
 
 /// Test programs in both tiers, benches and the kit's shared test support.
-fn test_directory(path: &str) -> bool {
+pub(crate) fn test_directory(path: &str) -> bool {
     re!(r"^(?:units/[^/]+|kit)/(?:tests|integration|benches)/").is_match(path)
         || kit_test_support(path)
 }

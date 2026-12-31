@@ -11,6 +11,7 @@ pub mod batch;
 mod callers;
 pub mod change;
 pub mod contracts;
+pub mod copies;
 pub mod diff;
 #[cfg(test)]
 mod embed;

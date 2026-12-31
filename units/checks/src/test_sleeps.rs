@@ -526,7 +526,7 @@ pub fn check(head: &dyn Source, base: &dyn Source, diff: &Diff) -> Result<Vec<Fi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{change, source::Input, source::Mem};
+    use crate::{change, source::Mem};
 
     /// The fixtures are spelt apart, so that this file does not count its own.
     fn spelt(text: &str) -> String {
@@ -922,17 +922,9 @@ fn each() { for file in files { touch(file, SystemTime::now()); } }
 
     /// The `test-sleeps` findings of `change` from `base` to `head`, as file, line, message.
     fn judged(base: &[(&str, &str)], head: &[(&str, &str)]) -> Vec<(String, usize, String)> {
-        let input = Input {
-            head: Box::new(Mem(tree(head))),
-            base: Some(Box::new(Mem(tree(base)))),
-            git: None,
-        };
-        change::check(&input)
-            .unwrap()
-            .findings()
-            .iter()
-            .filter(|f| f.rule == RULE)
-            .map(|f| (f.file.clone(), f.line.unwrap(), f.message.clone()))
+        change::found(RULE, Mem(tree(base)), Mem(tree(head)))
+            .into_iter()
+            .map(|f| (f.file, f.line.unwrap(), f.message))
             .collect()
     }
 
