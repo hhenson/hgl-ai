@@ -293,13 +293,18 @@ decides how a build folds: its fold sources, the schemas and the kit's `hub`,
 alone. A save keeps that one and, of the others, the one that reaches furthest, and
 removes the rest. So a way back to the build before resumes that build's picture and
 folds what came since. A fold that has no picture reads everything. A part that both
-pictures name stays until neither does. State lists the stored parts once, before its
-first save, and then keeps the names itself: the hub looks through its whole store for a
-list. It lists again only after another build saved beside it, which writes
-`doc.state.picture.beside` (hgl-ai#7517). A `skip`, an `unskip`, an event given again by
+pictures name stays until neither does. A `skip`, an `unskip`, an event given again by
 one, and a `rebuild` end the pictures of every fold: each begins an `epoch` in the
 writer's document, `doc.state.event.writer`, and a picture holds only in the epoch in
 which it was saved. A build that knows no epoch drops it, which ends them too.
+
+For a list of the stored parts the hub looks through its whole store (hgl-ai#7517). So
+the writer lists them before the first save after it claims, and then keeps the names
+itself. It claims at a start, and again for a full read while it runs. It also lists
+at the first save after it finds that another build tried to save beside it, whether
+that was completed or not: such a save ends with a write of `doc.state.picture.mark`,
+which the writer writes too before each list. A part that another wrote after the list,
+or whose write by the writer had no answer, stays until the next list.
 
 Two folds can write a document otherwise. So the picture also has a digest of each
 document as its fold left it. Where another build wrote last, a start compares every
@@ -369,8 +374,10 @@ A build whose fold has no picture can read the history while another state goes 
 writing (hgl-ai#7283). `Projector::read_beside` does one round: it folds what the index
 has, and the next round adds what came since. It does not claim the writer, and the
 only documents that it writes are those of its own fold's saved picture, and
-`doc.state.picture.beside`. So the writer only lists the stored parts again, and its
-picture stays for a way back. No command calls it yet: that is
+`doc.state.picture.mark`. So the writer only lists the stored parts again, and its
+picture stays for a way back. Parts that are left over while both save go with the
+writer's first save after the one beside it has ended. Where that was cut short, they
+can stay until the next save beside the writer, or the writer's next claim. No command calls it yet: that is
 the pair of hgl-ai#7284.
 
 - It reads at most `beside_reads_per_second` entries of the index a second, from 1 to

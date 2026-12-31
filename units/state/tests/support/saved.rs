@@ -681,13 +681,15 @@ pub(super) fn issue(number: u64) -> Value {
     issue
 }
 
+/// It tells the writer to list the parts again, and is none itself.
+pub(super) const MARK: &str = "doc.state.picture.mark";
+
 /// The folds that have a saved picture. No part is without one, and none lacks a part.
 pub(super) async fn saved_folds(c: &Ctx) -> Vec<String> {
     let heads = "doc.state.picture.head.";
     let (mut folds, mut parts, mut named) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
     for key in c.hub.doc_keys("doc.state.picture.").await.unwrap() {
-        // It tells the writer of a save beside it.
-        if key == "doc.state.picture.beside" {
+        if key == MARK {
             continue;
         }
         let Some(fold) = key.strip_prefix(heads) else {
@@ -758,11 +760,14 @@ async fn a_save_that_fails_between_two_parts_leaves_the_right_ones_after_the_nex
         apply(&a, &held, issue(103), 3).await;
         assert_eq!(lists(&counted), [""; 0], "{written}");
         assert_eq!(get(&c, "picture.head.a").await["through"], 3);
-        assert_eq!(saved_folds(&c).await, ["a"], "{written}");
-        // A start can use it.
+        if !written {
+            assert_eq!(saved_folds(&c).await, ["a"]);
+        }
+        // A start can use it. Its list also finds the part whose writer is not known.
         apply(&Projector::saving_as("a", 1), &held, issue(104), 4).await;
         let read: BTreeSet<_> = entries(&counted).into_iter().collect();
         assert_eq!(read, [4].into(), "{written}");
+        assert_eq!(saved_folds(&c).await, ["a"], "{written}");
     }
 }
 

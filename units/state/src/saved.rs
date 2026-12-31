@@ -14,8 +14,9 @@ use std::collections::BTreeMap;
 
 const HEADS: &str = "doc.state.picture.head.";
 const PARTS: &str = "doc.state.picture.";
-/// Written by each save beside the writer, so that the writer lists again only then.
-const BESIDE: &str = "doc.state.picture.beside";
+/// Written by the writer just before it lists the stored pictures, and by each save
+/// beside it once that is done. So the writer sees whether to list again.
+const MARK: &str = "doc.state.picture.mark";
 // As a string in JSON a part can take twice its size, below the hub's limit.
 const PART_BYTES: usize = 500 * 1024;
 /// The issues whose tasks are saved together. Work is mostly on issues with
@@ -68,39 +69,66 @@ struct Section {
 }
 
 /// What the writer knows of the saved pictures in the hub. A list makes the hub look
-/// through its whole store, so there is one before the first save, and then only after
-/// a save beside the writer (`BESIDE`). It lasts as long as the claim.
-#[derive(Clone, Default)]
+/// through its whole store, so there is one before the first save of a claim, and then
+/// only after a save beside the writer.
+#[derive(Clone)]
 pub(super) struct Listed {
-    /// `BESIDE` as it was before the list.
-    beside: Option<Revision>,
+    /// `MARK` as the writer left it before the list. What has a lower revision was
+    /// there for the list.
+    mark: Revision,
+    /// A head was written after the list, so parts of it can be missing here.
+    again: bool,
     /// Of the other folds.
     heads: BTreeSet<String>,
-    parts: BTreeSet<String>,
-    /// Parts whose write or removal may have failed. Each is looked at by its key.
+    /// The parts that are there. Each with the revision up to which every head that can
+    /// rest on it is known: `mark`, or that of the writer's own write.
+    parts: BTreeMap<String, Revision>,
+    /// Parts whose write may have failed. Each is looked at by its key.
     unsure: BTreeSet<String>,
 }
 impl Listed {
-    async fn read(hub: &dyn Hub, own: &str, beside: Option<Revision>) -> Result<Self> {
-        let mut keys = hub.doc_keys(PARTS).await?;
-        keys.retain(|key| key != own && key != BESIDE);
-        let (heads, parts) = keys.into_iter().partition(|key| key.starts_with(HEADS));
-        Ok(Self {
-            beside,
-            heads,
-            parts,
+    fn at(mark: Revision) -> Self {
+        Self {
+            mark,
+            again: false,
+            heads: BTreeSet::new(),
+            parts: BTreeMap::new(),
             unsure: BTreeSet::new(),
-        })
+        }
+    }
+    async fn read(hub: &dyn Hub, own: &str) -> Result<Self> {
+        let mut listed = Self::at(write_again(hub, MARK, || json!({})).await?.1);
+        for key in hub.doc_keys(PARTS).await? {
+            if key.starts_with(HEADS) {
+                if key != own {
+                    listed.heads.insert(key);
+                }
+            } else if key != MARK {
+                listed.parts.insert(key, listed.mark);
+            }
+        }
+        Ok(listed)
+    }
+    async fn holds(&self, hub: &dyn Hub) -> Result<bool> {
+        let mark = hub.doc_get(MARK).await?;
+        Ok(!self.again && mark.is_some_and(|doc| doc.revision == self.mark))
+    }
+    /// Whether no unknown head can rest on the part `key` as it is at `revision`.
+    fn knows(&self, key: &str, revision: Revision) -> bool {
+        revision <= self.mark || self.parts.get(key) == Some(&revision)
+    }
+    fn wrote(&mut self, key: &str, before: Option<Revision>, now: Revision) {
+        // Written over the use of an unknown head, it still is that head's part.
+        let known = before.is_none_or(|before| self.knows(key, before));
+        let upto = if known { now } else { self.mark };
+        self.parts.insert(key.to_owned(), upto);
+        self.unsure.remove(key);
     }
     fn gone(&mut self, key: &str) {
         self.heads.remove(key);
         self.parts.remove(key);
         self.unsure.remove(key);
     }
-}
-
-async fn beside_mark(hub: &dyn Hub) -> Result<Option<Revision>> {
-    Ok(hub.doc_get(BESIDE).await?.map(|doc| doc.revision))
 }
 
 /// The saved picture with the entries after it, up to `before`, or why the
@@ -288,12 +316,16 @@ async fn save_listed(
     // removes them, it removes this head first: that or the write below fails.
     let kept: BTreeSet<_> = old.into_iter().flat_map(Head::parts).collect();
     check_writer(hub, picture.writer).await?;
-    let beside = beside_mark(hub).await?;
-    let listed = match listed {
-        Some(known) if known.beside == beside => known,
-        _ => listed.insert(Listed::read(hub, &own, beside).await?),
+    let holds = match &*listed {
+        Some(known) => known.holds(hub).await?,
+        None => false,
     };
-    let kept = kept.intersection(&listed.parts).cloned().collect();
+    let listed = match listed {
+        Some(known) if holds => known,
+        _ => listed.insert(Listed::read(hub, &own).await?),
+    };
+    let mut kept = kept;
+    kept.retain(|key| listed.parts.contains_key(key));
     let (sections, used) = put_parts(hub, picture, &kept, listed, reading).await?;
     let head = serde_json::to_value(Head {
         epoch: picture.epoch.clone(),
@@ -319,10 +351,11 @@ async fn save_listed(
 /// again.
 ///
 /// The writer goes on saving its own picture, and removes each part that no head
-/// names. So this one's head is set aside first: a removal of parts that began before
-/// the last write here removes that head first, or finds it changed (`reclaim`).
-/// `BESIDE` is written after that and before any part: it has the writer list again.
-/// Nothing is removed here.
+/// names. So this one's head is set aside first, and then each part is written, also
+/// over an equal one: the writer removes none that was written after its list, and one
+/// that lists later finds the head and removes that first (`reclaim`). Nothing is
+/// removed here. `MARK` is written last, also after a failure: it has the writer list
+/// again and remove what is left over.
 pub(super) async fn save_beside(
     hub: &dyn Hub,
     picture: &Picture,
@@ -331,6 +364,14 @@ pub(super) async fn save_beside(
     if !is_beside(hub, picture, reading).await? {
         return Ok(false);
     }
+    let done = write_beside(hub, picture, reading).await;
+    let marked = write_again(hub, MARK, || json!({})).await;
+    let done = done?;
+    marked?;
+    Ok(done)
+}
+
+async fn write_beside(hub: &dyn Hub, picture: &Picture, reading: &Reading) -> Result<bool> {
     let own = reading.fold.head();
     let mut head = Value::Null;
     discarded(&mut head);
@@ -342,8 +383,7 @@ pub(super) async fn save_beside(
         Err(HubError::Conflict { .. }) => return Ok(false),
         written => written?,
     };
-    write_again(hub, BESIDE, || json!({})).await?;
-    let (kept, mut listed) = (BTreeSet::new(), Listed::default());
+    let (kept, mut listed) = (BTreeSet::new(), Listed::at(Revision(0)));
     let (sections, _) = put_parts(hub, picture, &kept, &mut listed, reading).await?;
     if !is_beside(hub, picture, reading).await? {
         return Ok(false);
@@ -373,7 +413,7 @@ async fn is_beside(hub: &dyn Hub, picture: &Picture, reading: &Reading) -> Resul
 }
 
 /// Write the parts of `picture` but those in `kept`. Gives what its head says of
-/// them, and their keys. `listed` has each from before its write.
+/// them, and their keys. `listed` has each from before its write on.
 async fn put_parts(
     hub: &dyn Hub,
     picture: &Picture,
@@ -395,9 +435,8 @@ async fn put_parts(
             let key = format!("{PARTS}{part}");
             if !used.contains(&key) && !kept.contains(&key) {
                 listed.unsure.insert(key.clone());
-                write_again(hub, &key, || json!({"text":piece})).await?;
-                listed.unsure.remove(&key);
-                listed.parts.insert(key.clone());
+                let (before, now) = write_again(hub, &key, || json!({"text":piece})).await?;
+                listed.wrote(&key, before, now);
             }
             used.insert(key);
             parts.push(part);
@@ -409,25 +448,34 @@ async fn put_parts(
 
 /// Write a part that this fold's head does not name yet, also over an equal one:
 /// a writer from before can be about to remove that, by its revision. `value` is for
-/// one that is not there.
-async fn write_again(hub: &dyn Hub, key: &str, value: impl Fn() -> Value) -> Result<()> {
+/// one that is not there. Gives the revision that it replaced, and its own.
+async fn write_again(
+    hub: &dyn Hub,
+    key: &str,
+    value: impl Fn() -> Value,
+) -> Result<(Option<Revision>, Revision)> {
     loop {
-        let written = match hub.doc_get(key).await? {
+        let old = hub.doc_get(key).await?;
+        let before = old.as_ref().map(|doc| doc.revision);
+        let written = match old {
             Some(doc) => hub.doc_update(key, doc.value, doc.revision).await,
             None => hub.doc_create(key, value()).await,
         };
         match written {
             Err(HubError::Conflict { .. }) => {}
-            written => return Ok(written.map(drop)?),
+            written => return Ok((before, written?)),
         }
     }
 }
 
 /// Remove what neither this picture nor the furthest of the others names. The
 /// revisions are read before the check of the writer. So one that takes over
-/// later and uses a part has changed its revision, and the removal fails. One that
-/// saves beside this writer (`save_beside`) changes its head and then `BESIDE` before it
-/// uses a part. So `BESIDE` is looked at again after the revisions.
+/// later and uses a part has changed its revision, and the removal fails.
+///
+/// One that saves beside this writer (`save_beside`) can do so unseen, also a build that
+/// writes no `MARK`. Each sets its head aside before it writes a part. So a part that was
+/// written before the list has its head in the list, and one that another wrote after it
+/// stays until the next list.
 async fn reclaim(
     hub: &dyn Hub,
     picture: &Picture,
@@ -440,6 +488,7 @@ async fn reclaim(
             listed.gone(&key);
             continue;
         };
+        listed.again |= doc.revision > listed.mark;
         // None: it was discarded, or no longer holds.
         let head = serde_json::from_value::<Head>(doc.value)
             .ok()
@@ -449,34 +498,27 @@ async fn reclaim(
     }
     others.sort_by_key(|(through, revision, ..)| (*through, revision.0));
     if let Some((.., head)) = others.pop_if(|(through, ..)| through.is_some()) {
-        let parts: Vec<_> = head.into_iter().flat_map(Head::parts).collect();
-        // A save beside this one can have written some after the list.
-        listed.unsure.extend(parts.iter().cloned());
-        used.extend(parts);
+        used.extend(head.into_iter().flat_map(Head::parts));
     }
     // A head goes before its parts, so that none is left without them.
     let mut gone: Vec<_> = others
         .into_iter()
         .map(|(_, at, key, _)| (key, at))
         .collect();
-    let there: BTreeSet<_> = listed.parts.union(&listed.unsure).cloned().collect();
+    let there: BTreeSet<_> = listed.parts.keys().chain(&listed.unsure).cloned().collect();
     for key in there.difference(&used) {
         match hub.doc_get(key).await? {
-            Some(doc) => gone.push((key.clone(), doc.revision)),
-            None => listed.gone(key),
+            Some(doc) if listed.knows(key, doc.revision) => {
+                gone.push((key.clone(), doc.revision));
+            }
+            // It is gone, or only the next list can tell whose it is.
+            _ => listed.gone(key),
         }
-    }
-    if beside_mark(hub).await? != listed.beside {
-        // The next save lists again and removes the rest.
-        return Ok(());
     }
     if !owns(hub, picture.writer).await? {
         return Ok(());
     }
     for (key, revision) in gone {
-        if listed.parts.remove(&key) {
-            listed.unsure.insert(key.clone());
-        }
         hub.doc_delete(&key, revision).await?;
         listed.gone(&key);
     }

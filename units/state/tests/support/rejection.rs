@@ -183,13 +183,13 @@ impl Hub for RejectOnce {
         self.hub.doc_watch(name).await
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        self.reads.lock().unwrap().push(format!("list:{prefix}"));
         if self.check(&format!("listing timeout:{prefix}")).is_err() {
             return Err(HubError::Unreachable {
                 url: "memory".into(),
                 reason: "opening the listing timed out".into(),
             });
         }
-        self.reads.lock().unwrap().push(format!("list:{prefix}"));
         self.check(prefix)?;
         self.hub.doc_keys(prefix).await
     }
