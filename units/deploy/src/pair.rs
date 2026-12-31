@@ -1,0 +1,390 @@
+//! What the pair command of Windows decides: `look`, `roll`, `back` and `mend`, each a pure
+//! function of the two slots, the journal and health. It does nothing itself, and uses
+//! nothing of Unix or of Windows. See `docs/windows.md`.
+//!
+//! Windows does not let anybody replace the program of a running process, so each slot has
+//! a program of its own. Which slot is in charge is the journal's word (`slots.rs`).
+//!
+//! A command is a list of steps. Its caller does one after the other and stops at the first
+//! that fails. Wherever it stopped, `mend` of what is found then gives the steps that are left.
+use crate::slots::{Selection, Slot};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Service {
+    #[default]
+    Stopped,
+    /// Also while it starts.
+    Runs,
+    /// Told to stop. It finishes its work, which can take hours.
+    Stopping,
+}
+
+/// Of the process that a slot runs, or of its last start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Health {
+    /// No answer yet, and its time is not over.
+    #[default]
+    Unknown,
+    Good,
+    /// A bad answer, none in time, or an end before it was healthy.
+    Bad,
+}
+
+/// What is known of a program. It is kept with the program, on the disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mark {
+    /// It has not been in charge and healthy yet.
+    #[default]
+    Fresh,
+    /// It was in charge and healthy, so it is a version to go back to.
+    Proved,
+    /// `back` replaces it where it is.
+    Rejected,
+}
+
+/// One slot as it was found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    /// The release of its program. None: it has no whole one.
+    pub release: Option<String>,
+    /// Of that program.
+    pub mark: Mark,
+    pub service: Service,
+    /// Windows starts it at boot.
+    pub boots: bool,
+    pub health: Health,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub a: Found,
+    pub b: Found,
+    /// None: it is missing or cannot be read.
+    pub journal: Option<Selection>,
+}
+
+impl Seen {
+    pub fn at(&self, slot: Slot) -> &Found {
+        match slot {
+            Slot::A => &self.a,
+            Slot::B => &self.b,
+        }
+    }
+}
+
+/// Each is done whole or not at all, and is on the disk before the next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Replace the journal by one rename.
+    Journal(Selection),
+    /// Give the slot, which is stopped, the checked program of this release. It is `Fresh`
+    /// from the same moment.
+    Put(Slot, String),
+    /// Give the slot, which is stopped, the program that the other one has. It is `Fresh`
+    /// from the same moment.
+    Copy(Slot),
+    /// Take away the program of the slot, which is stopped.
+    Clear(Slot),
+    Mark(Slot, Mark),
+    /// Whether Windows starts it at boot.
+    Boots(Slot, bool),
+    Start(Slot),
+    /// Wait until it is healthy. This fails once health is `Bad`.
+    Healthy(Slot),
+    /// Tell it to stop, and do not wait for its end.
+    Stop(Slot),
+    /// Wait until it has ended by itself.
+    Ended(Slot),
+    /// End it now, with its work. It is told to stop first, or Windows takes its end for a
+    /// crash and starts it again.
+    End(Slot),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Refused {
+    #[error("a roll was cut off, or the pair was changed by hand: mend it first")]
+    Mend,
+    #[error("slot {} still finishes its work: wait for its end", .0.letter())]
+    Busy(Slot),
+    #[error("{0} is in charge already")]
+    Same(String),
+    #[error("the other slot has no version to go back to: roll one")]
+    NoWayBack,
+    #[error("the journal cannot be read, so nobody knows which slot is in charge")]
+    Journal,
+    #[error("slot {} has no program, and the other one has none either: roll one", .0.letter())]
+    NoProgram(Slot),
+}
+
+/// What the pair needs next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Needs {
+    Nothing,
+    /// The slot in charge has not answered yet.
+    Time,
+    Mend,
+    /// The slot in charge is not healthy, and the other one has a version to go back to.
+    Back,
+    /// The slot in charge is not healthy or has no program, and there is no other version here.
+    Roll,
+    /// No command here can settle it.
+    Hand(Refused),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Look {
+    pub in_charge: Option<Slot>,
+    /// What `back` goes to.
+    pub before: Option<String>,
+    /// This slot still finishes its work. Until its end `roll` is refused.
+    pub ending: Option<Slot>,
+    pub needs: Needs,
+}
+
+pub fn look(seen: &Seen) -> Look {
+    let in_charge = match seen.journal {
+        None | Some(Selection::Legacy) => None,
+        Some(selection) => Some(selection.slot()),
+    };
+    let before = way_back(seen).ok().map(|(_, release)| release.to_owned());
+    let needs = match (mend(seen), in_charge) {
+        (Err(Refused::NoProgram(_)), _) => Needs::Roll,
+        (Err(why), _) => Needs::Hand(why),
+        (Ok(_), None) => Needs::Hand(Refused::Journal),
+        (Ok(steps), Some(_)) if !steps.is_empty() => Needs::Mend,
+        (Ok(_), Some(slot)) => match seen.at(slot).health {
+            Health::Good => Needs::Nothing,
+            Health::Unknown => Needs::Time,
+            Health::Bad if before.is_some() => Needs::Back,
+            Health::Bad => Needs::Roll,
+        },
+    };
+    let other = in_charge.map(Slot::other);
+    Look {
+        in_charge,
+        before,
+        ending: other.filter(|slot| seen.at(*slot).service == Service::Stopping),
+        needs,
+    }
+}
+
+/// Bring `release` into the idle slot, and that slot in charge once it is healthy. The slot
+/// in charge can be down or unhealthy: a new version can be the way out.
+pub fn roll(seen: &Seen, release: &str) -> Result<Vec<Step>, Refused> {
+    let now = at_rest(seen)?;
+    if seen.at(now).release.as_deref() == Some(release) {
+        return Err(Refused::Same(release.into()));
+    }
+    let new = now.other();
+    let found = seen.at(new);
+    if found.service == Service::Stopping {
+        return Err(Refused::Busy(new));
+    }
+    let mut steps = vec![Step::Journal(Selection::Starting(new))];
+    let has = found.mark == Mark::Proved && found.release.as_deref() == Some(release);
+    if !has {
+        steps.push(Step::Put(new, release.into()));
+    }
+    steps.extend([Step::Start(new), Step::Healthy(new)]);
+    steps.extend(take_over(seen, new, has));
+    Ok(steps)
+}
+
+/// Bring the version before back in charge. If its old process still works, that one is left
+/// alone: the slot in charge is ended and starts again with the version before.
+pub fn back(seen: &Seen) -> Result<Vec<Step>, Refused> {
+    let (now, release) = way_back(seen)?;
+    if seen.at(now.other()).service != Service::Stopping {
+        return roll(seen, release);
+    }
+    // The mark comes first: by it `mend` goes on with this.
+    let mut steps = vec![Step::Mark(now, Mark::Rejected)];
+    steps.extend(replace(seen, now));
+    Ok(steps)
+}
+
+/// End what was cut off: no step if nothing was. A new slot that was not proved goes, and one
+/// that was healthy takes over, unless it is unhealthy by now.
+pub fn mend(seen: &Seen) -> Result<Vec<Step>, Refused> {
+    let (new, switching) = match seen.journal {
+        None | Some(Selection::Legacy) => return Err(Refused::Journal),
+        Some(Selection::Active(slot)) => return settle(seen, slot),
+        Some(Selection::Starting(new)) => (new, false),
+        Some(Selection::Switching(new)) => (new, true),
+    };
+    let found = seen.at(new);
+    if !switching || found.release.is_none() || found.health == Health::Bad {
+        return Ok(take_back(seen, new));
+    }
+    let mut steps = up(found, new);
+    steps.extend(take_over(seen, new, found.mark == Mark::Proved));
+    Ok(steps)
+}
+
+/// The slot in charge, where nothing is left to mend but its own start, and the other slot is
+/// idle or on its way there. One that is unhealthy needs no proof: a roll is its way out.
+fn at_rest(seen: &Seen) -> Result<Slot, Refused> {
+    let slot = match seen.journal {
+        None | Some(Selection::Legacy) => return Err(Refused::Journal),
+        Some(Selection::Active(slot)) => slot,
+        Some(_) => return Err(Refused::Mend),
+    };
+    let (found, other) = (seen.at(slot), seen.at(slot.other()));
+    let unproved =
+        found.release.is_some() && found.mark != Mark::Proved && found.health != Health::Bad;
+    if unproved || replaced(seen, slot) || other.boots || other.service == Service::Runs {
+        return Err(Refused::Mend);
+    }
+    Ok(slot)
+}
+
+/// Whether the slot in charge has to get the program of the other one: it has none, or a
+/// `back` was cut off.
+fn replaced(seen: &Seen, slot: Slot) -> bool {
+    let (found, other) = (seen.at(slot), seen.at(slot.other()));
+    match (&found.release, &other.release) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(_), Some(_)) => found.mark == Mark::Rejected && other.mark == Mark::Proved,
+    }
+}
+
+/// The slot in charge and the version before.
+fn way_back(seen: &Seen) -> Result<(Slot, &str), Refused> {
+    let now = at_rest(seen)?;
+    let other = seen.at(now.other());
+    let before = other.release.as_deref();
+    let before = before.filter(|release| {
+        other.mark == Mark::Proved && seen.at(now).release.as_deref() != Some(*release)
+    });
+    Ok((now, before.ok_or(Refused::NoWayBack)?))
+}
+
+/// The new slot is healthy. It starts at boot before the journal selects it, and the old one
+/// until after that. So a boot at any moment starts a slot that may serve. Its mark comes last:
+/// a version that fails in the switch is none to go back to.
+fn take_over(seen: &Seen, new: Slot, proved: bool) -> Vec<Step> {
+    let mut steps = vec![];
+    if !seen.at(new).boots {
+        steps.push(Step::Boots(new, true));
+    }
+    if seen.journal != Some(Selection::Switching(new)) {
+        steps.push(Step::Journal(Selection::Switching(new)));
+    }
+    steps.extend(retire(seen, new.other()));
+    steps.push(Step::Journal(Selection::Active(new)));
+    if !proved {
+        steps.push(Step::Mark(new, Mark::Proved));
+    }
+    steps
+}
+
+/// The new slot goes, and the old one is in charge, also of a pair that had no program: it has
+/// none again. The new program goes too, unless it was proved. Once
+/// the journal says `start`, no repeat of this starts the new slot. A boot still can, until
+/// `Boots(new, false)`.
+fn take_back(seen: &Seen, new: Slot) -> Vec<Step> {
+    let old = new.other();
+    let (old_found, found) = (seen.at(old), seen.at(new));
+    let empty = old_found.release.is_none();
+    let mut steps = vec![];
+    // Before the journal lets it serve again, so that a boot then starts it.
+    if !old_found.boots && !empty {
+        steps.push(Step::Boots(old, true));
+    }
+    if seen.journal != Some(Selection::Starting(new)) {
+        // By this a repeat knows that the new slot failed.
+        steps.push(Step::Journal(Selection::Starting(new)));
+    }
+    if found.boots {
+        steps.push(Step::Boots(new, false));
+    }
+    if found.service != Service::Stopped {
+        steps.push(Step::End(new));
+    }
+    if found.release.is_some() && found.mark != Mark::Proved {
+        steps.push(Step::Clear(new));
+    }
+    // Before the start: if the old version does not start either, a roll is possible again.
+    steps.push(Step::Journal(Selection::Active(old)));
+    if !empty && old_found.service != Service::Runs {
+        steps.extend(up(old_found, old));
+    }
+    steps
+}
+
+/// The journal is settled. The slots can differ from it, as after a crash or a `back` that was
+/// cut off.
+fn settle(seen: &Seen, slot: Slot) -> Result<Vec<Step>, Refused> {
+    let found = seen.at(slot);
+    let replaced = replaced(seen, slot);
+    if found.release.is_none() && !replaced {
+        // The other slot first, or a roll would be refused.
+        let steps = retire(seen, slot.other());
+        return match steps.is_empty() {
+            true => Err(Refused::NoProgram(slot)),
+            false => Ok(steps),
+        };
+    }
+    let mut steps = vec![];
+    if !found.boots {
+        steps.push(Step::Boots(slot, true));
+    }
+    steps.extend(retire(seen, slot.other()));
+    if replaced {
+        steps.extend(replace(seen, slot));
+        return Ok(steps);
+    }
+    let unproved = found.mark != Mark::Proved;
+    if found.service != Service::Runs || (unproved && found.health != Health::Bad) {
+        steps.extend(up(found, slot));
+        if unproved {
+            steps.push(Step::Mark(slot, Mark::Proved));
+        }
+    }
+    Ok(steps)
+}
+
+/// The slot in charge goes on with the program of the other one.
+fn replace(seen: &Seen, slot: Slot) -> Vec<Step> {
+    let mut steps = vec![];
+    if seen.at(slot).service != Service::Stopped {
+        steps.push(Step::End(slot));
+    }
+    steps.extend([
+        Step::Copy(slot),
+        Step::Start(slot),
+        Step::Healthy(slot),
+        Step::Mark(slot, Mark::Proved),
+    ]);
+    steps
+}
+
+fn retire(seen: &Seen, slot: Slot) -> Vec<Step> {
+    let mut steps = vec![];
+    if seen.at(slot).boots {
+        steps.push(Step::Boots(slot, false));
+    }
+    if seen.at(slot).service == Service::Runs {
+        steps.push(Step::Stop(slot));
+    }
+    steps
+}
+
+/// Until the slot runs and is healthy. Windows starts no service that is still stopping.
+fn up(found: &Found, slot: Slot) -> Vec<Step> {
+    let mut steps = vec![];
+    if found.service == Service::Stopping {
+        steps.push(Step::Ended(slot));
+    }
+    if found.service != Service::Runs {
+        steps.push(Step::Start(slot));
+    } else if found.health == Health::Good {
+        return steps;
+    }
+    steps.push(Step::Healthy(slot));
+    steps
+}
+
+#[cfg(test)]
+mod tests;
