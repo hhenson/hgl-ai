@@ -56,6 +56,21 @@ NATS name: `doc.owner.thread.>` gives `KV_doc_owner` and `$KV.doc_owner.thread.>
 stream that was deleted and made again has another `created`, whatever its sequence. In a
 test `MemoryHub::remake_stream` does that, and `cut("stream:<stream>", n)` fails a read.
 
+Use `Hub::doc_list(prefix, reads)` for current documents with revisions and creation
+times, in the same name order as `Hub::doc_keys(prefix)`. Both omit deletions.
+On NATS 2.11 and later (ADR-31, multi-subject requests)
+they ask once on `$JS.API.DIRECT.GET.KV_<bucket>` (imported as
+`JS.HUB.API.DIRECT.GET.KV_<bucket>`). This needs a streaming reply and whole-bucket
+read rights. A narrower grant keeps its filtered reader.
+
+A wildcard matching over 1,024 subjects gets a 413. The kit then lists subjects
+with `STREAM.INFO` and splits the request. The server defaults to `max_pending`
+(64 MiB by default). The kit asks for 4 MiB per reply batch. Further requests use
+the same `up_to_seq` while the bucket retains those revisions. If batching is
+unavailable the kit warns once per stream on that connection and uses a consumer.
+Only then does `reads` bound concurrent gets. A key lost between listing and
+reading fails the call.
+
 `Hub::doc_watch` gives the revisions of one bucket. Where the bucket is deleted and made
 again, or put back from an older copy, its revisions start again, so the watch ends with
 an error and never goes on in the new one: open another and read the document again. Only
@@ -208,7 +223,7 @@ that limit. Expiry gives `Unreachable`. Requests keep their own deadlines.
 
 | Through the relay | |
 | --- | --- |
-| `doc_get`, `doc_get_at`, `doc_keys` | As on the hub, but `Doc::created` is the Unix epoch: the relay does not give it. |
+| `doc_get`, `doc_get_at`, `doc_keys`, `doc_list` | As on the hub, but `Doc::created` is the Unix epoch: the relay does not give it. |
 | `request` | The bridge gives the id and the version and stamps the seat; the draft's own are not sent. So a draft with an earlier id asks for the first time, and a command's `--id` has no use in a turn. Of the reply only the body is the unit's. |
 | No answer to a request | `NoAnswer` with the bridge's id. Where the relay closes or the wait ends with no line, it is an error: the request may have been sent and its id is not known, so look before it is repeated. |
 | A request to one host, and any other call | Refused, with nothing sent. |

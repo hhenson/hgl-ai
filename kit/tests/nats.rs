@@ -1407,6 +1407,10 @@ async fn a_unit_reads_what_its_unit_toml_consumes() {
         let past = hgl_ai_kit::hub::Revision(second.0 + 1);
         assert_eq!(reader.doc_get_at(name, past).await.unwrap(), None);
         assert_eq!(reader.doc_keys(prefix).await.unwrap(), [name]);
+        assert_eq!(
+            reader.doc_list(prefix, 64).await.unwrap(),
+            [reader.doc_get(name).await.unwrap().unwrap()]
+        );
         let held = reader.doc_hold(prefix).await.unwrap();
         for value in [2, 3] {
             let docs = held.newest().await.unwrap();
@@ -1478,6 +1482,7 @@ async fn a_unit_is_denied_what_its_unit_toml_does_not_consume() {
         "doc.feed.",
     ] {
         refused(reader.doc_keys(prefix).await);
+        refused(reader.doc_list(prefix, 64).await);
         if prefix.ends_with('.') {
             let held = reader.doc_hold(prefix).await.unwrap();
             refused(held.newest().await);

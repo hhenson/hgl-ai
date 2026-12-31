@@ -2690,6 +2690,10 @@ impl Hub for Fence {
         self.hub.doc_hold(prefix).await
     }
 
+    async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
+        self.hub.doc_list(prefix, reads).await
+    }
+
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
     }
