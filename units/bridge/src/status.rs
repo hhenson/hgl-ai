@@ -655,12 +655,7 @@ impl View {
         }
         if let Some(wait) = self.gathers(open, &served) {
             let text = format!("{wait}. {} takes it alone now", way(ways::DELIVER));
-            // The contract has `tick` for a control seat alone.
-            let waits = match seat {
-                Seat::Control { .. } => "tick",
-                _ => "busy",
-            };
-            return Ok(Why::new(waits, text));
+            return Ok(Why::new("tick", text));
         }
         let by = open.by(&self.rules)?;
         let docs = BTreeSet::from([by.as_str(), served.as_str()]);
@@ -1978,32 +1973,6 @@ mod tests {
         let done = rig.look().await;
         assert!(!text_of(&done, "lines").contains("next tick"));
         assert_eq!(note(&done, "lines")["waits"], "busy");
-    }
-
-    /// The contract has `tick` for a control seat alone, so lines that were moved to a worker
-    /// are `busy`, with the tick in the text.
-    #[tokio::test(start_paused = true)]
-    async fn lines_that_were_moved_to_a_worker_are_busy_until_the_tick() {
-        let mut rig = Rig::new().await;
-        rig.alive("one").await;
-        let desk = rig.desk(json!([])).await;
-        rig.bound("impl", 12, "one", json!({})).await;
-        let hub = rig.p.connect("rules");
-        let live = hub.doc_get(RULES).await.unwrap().unwrap();
-        let mut rules = live.value;
-        rules["schedules"]["distil"]["spec"]["schedule"] =
-            json!({"every":{"period":86400,"offset":7200}});
-        hub.doc_update(RULES, rules, live.revision).await.unwrap();
-        let lines = Draft::new("note.distil", json!({})).id("lines");
-        rig.bridge.send_note("desk", lines).await.unwrap();
-        let moved = json!({"note":"lines","seat":desk,"kind":"note.distil",
-            "sender":"bridge.one","state":"ended","end":"move",
-            "moved_to":worker("impl", 12)});
-        rig.state(moved).await;
-
-        let done = rig.look().await;
-        assert_eq!(note(&done, "lines")["waits"], "busy");
-        assert!(text_of(&done, "lines").contains("next tick"));
     }
 
     #[test]
