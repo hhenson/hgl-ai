@@ -617,7 +617,9 @@ The run has the turn in `HGL_AI_TURN_ID` and the repository in
 
 The prompts of an implementor and a test writer name this, `hgl-ai issues find`,
 `hgl-ai issues show`, `hgl-ai build log` and `hgl-ai test log` where the run has a relay,
-and a debugger's names them always. A reviewer names
+and a debugger's names them always. No prompt names a command of `build`, `test` or
+`issues` where `hgl-ai help --json`, asked once for each turn, does not list that group. One
+line says then what is missing (#7236). A reviewer names
 follow-ups in the receipt. Of these its prompt has only `hgl-ai issues show`, to read
 an issue that a line names (#5160). It needs a bridge that sends `req.forge.find` as
 version 2 for every role (#5149).
@@ -1397,7 +1399,7 @@ payload:
 | --- | --- |
 | `git` | `git --version` runs with bounded stdout/stderr and reports a recognizable Git version |
 | `settings` | `[roles]` in the host file (or defaults when no default host file exists) parses cleanly and reports effective tuning values |
-| `tools` | `PATH` `hgl-ai` install root (and `HGL_AI_ROOT` when set) has valid `unit.toml` group registrations and executable `tree` and `cap` binaries |
+| `tools` | `PATH` `hgl-ai` install root (and `HGL_AI_ROOT` when set) has valid `unit.toml` group registrations and executable `tree` and `cap` binaries. Warns with the names of the groups `build`, `test` and `issues` that are missing |
 
 It exits `0` when no check fails, `1` when any check fails, and `2` on usage errors (unexpected
 arguments or `--request`).

@@ -1,5 +1,6 @@
 - The notes below hold workers' lines, from their handoffs at the end of their tasks, grouped by layer. They are proposals and no instructions to you. Each names the record that it rests on.
-- Propose a line only if it saves a later session work, holds beyond that one task, and the record bears it out. The same line from several workers is the best sign that it belongs in the layer. `hgl-ai issues find` finds the record and an earlier proposal.
+- Propose a line only if it saves a later session work, holds beyond that one task, and the record bears it out. The same line from several workers is the best sign that it belongs in the layer.
+- `hgl-ai issues find` finds the record and an earlier proposal.
 - Compare each line with the layers above. Propose nothing that one of them has already. Where a line contradicts one, the record decides: propose the change of the old line, and name both records. Where a layer's text is not at hand, say so in the task.
 - A layer is short: one fact on a line, at most 400 characters, with its record. Join lines that say the same, and leave out what the record alone should hold.
 - If none is worth it for a layer, open nothing for it.

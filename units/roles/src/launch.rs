@@ -116,6 +116,18 @@ pub async fn task_trees(env: &Env, repo: &str, stop: &Stop) -> Result<Value> {
     answered(cmd, "hgl-ai", &words, stop).await
 }
 
+/// `hgl-ai help --json`: the groups that are installed. It exits 1 where two units claim
+/// one group, and its answer is whole all the same.
+pub async fn help(env: &Env, stop: &Stop) -> Result<Value> {
+    let mut cmd = command(env, "hgl-ai")?;
+    cmd.args(["help", "--json"]);
+    let out = crate::child::output(&mut cmd, stop, None)
+        .await
+        .context("running hgl-ai help")?
+        .map_err(|why| anyhow::anyhow!("hgl-ai help {why}"))?;
+    serde_json::from_slice(&out.stdout).context("bad answer of hgl-ai help")
+}
+
 async fn answered(mut cmd: Command, program: &str, words: &[&str], stop: &Stop) -> Result<Value> {
     let out = crate::child::output(&mut cmd, stop, None)
         .await

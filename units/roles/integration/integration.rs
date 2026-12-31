@@ -228,6 +228,9 @@ tree)
         exec tree/program "$@"
     fi ;;
 note|ask|act|roles|issue|record) exec roles "$@" ;;
+help)
+    if [ -f help-answer ]; then cat help-answer; exit 1; fi
+    echo '{"groups":[{"group":"build"},{"group":"issues"},{"group":"test"}],"conflicts":[]}' ;;
 cap)
     # Play cap's own failures and kills, including a truncated stream.
     cap/program "$@" </dev/null >cap-record || {

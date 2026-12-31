@@ -490,6 +490,24 @@ fn a_worker_s_run_without_a_bridge_has_no_relay() {
     assert!(!prompt.contains("hgl-ai test log") && !prompt.contains("hgl-ai build log"));
 }
 
+/// hgl-ai#7236: a conflict of two units ends `help` with 1, and its list still counts.
+#[test]
+fn a_prompt_names_only_the_groups_that_the_installed_program_lists() {
+    let f = Fixture::implementor();
+    let help =
+        json!({"groups":[{"group":"build"}],"conflicts":[{"group":"test","units":["a","b"]}]});
+    fs::write(f.root.join("help-answer"), help.to_string()).unwrap();
+    let r = f.while_held(&assign(), |_| {});
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(prompt.contains("hgl-ai build log BUILD"), "{prompt}");
+    assert!(!prompt.contains("hgl-ai test log") && !prompt.contains("hgl-ai issues find"));
+    assert!(
+        prompt.contains("installed here: `hgl-ai test`, `hgl-ai issues`."),
+        "{prompt}"
+    );
+}
+
 #[test]
 fn a_worker_is_told_why_no_issue_came_and_sends_nothing_else() {
     let f = Fixture::implementor();
