@@ -79,7 +79,7 @@
               "repo",
               "issue"
             ],
-            "description": "An issue or a pull request, also of another repository. An issue is over when its change has landed or when it is closed, for whatever reason: nothing more comes of it, and the worker that wakes looks at what became of it. A pull request is over only when it is merged. One that is closed unmerged is not over: the coordinator tells the controller once, and the wait stays until a person assigns the task or the pull request is opened again and merged."
+            "description": "An issue or a pull request, also of another repository. An issue is over when its change has landed, a pull request when it is merged. One that is closed without that is not over: the coordinator tells the controller once, and the wait stays until a person assigns the task, or until it is opened again and its change lands."
           },
           "thread": {
             "type": "string",

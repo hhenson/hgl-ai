@@ -705,9 +705,8 @@ object with one key, its kind. One of each:
   `said` names no event and no worker.
 - `since` is the time at which the hub took the event or that request, as a wait is a
   duration.
-- An issue is over when its change has landed or it is closed. A pull request is over only
-  when it is merged: closed unmerged, it still holds the task, and the coordinator tells
-  the controller once.
+- An issue is over when its change has landed, a pull request when it is merged. Closed
+  without that, it still holds the task, and the coordinator tells the controller once.
 - An event without `waits_for` means what it meant before the field came.
 
 ## Rights follow the names
