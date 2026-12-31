@@ -16,17 +16,7 @@ fn split() -> [Message; 3] {
     old.body["family"] = json!("claude");
     old.body["start_head"] = json!(MAIN);
     old.body["end_head"] = json!(OLD);
-    let mut decision = writer();
-    decision.place.seq = 4;
-    decision.env.id = "writers-override-example".into();
-    decision.env.kind = "evt.coordinator.decision".into();
-    decision.env.sender = "coordinator".into();
-    let about = decision.env.about.as_mut().unwrap();
-    about.pr = Some(target().pr);
-    about.head = Some(HEAD.into());
-    decision.body = json!({"trigger":0,"rule":"override","action":"superseded",
-        "state":"applied","to":null,"candidates":[],"reason":"obsolete branch",
-        "override":{"request":"operator-1"},"detached_writer_head":OLD});
+    let decision = aside(4, "writers-override-example", OLD);
     [old, writer(), decision]
 }
 
