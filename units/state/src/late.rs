@@ -187,6 +187,7 @@ pub(super) async fn refold(
     new.points = old.points;
     new.stored = old.stored;
     new.writer = old.writer;
+    new.epoch = old.epoch;
     new.last_excluded = old.last_excluded;
     // A copy made while a retry was folded has the mark of that delivery.
     new.retry_after = None;

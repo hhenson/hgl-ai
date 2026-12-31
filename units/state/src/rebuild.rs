@@ -557,13 +557,9 @@ async fn attempt_parts(
         }
     };
 
-    let writer = claim_writer(hub, None).await?;
-    // This reads everything, and so does the next event of each fold. If the
-    // pictures cannot be discarded, the request is refused. A journal is only
-    // written after that, so one that is there needs no more than its repair.
-    if journal.is_none() {
-        saved::discard_all(hub).await?;
-    }
+    // From here on no saved picture holds, so the next event of each fold reads
+    // everything too.
+    let writer = claim_writer(hub, None).await?.revision;
     let mut picture = Picture {
         writer: writer.0,
         ..Default::default()
@@ -612,7 +608,8 @@ async fn attempt_parts(
         && after
             .iter()
             .all(|(n, doc)| parts.get(n).is_some_and(|(_, v)| *v == doc.value));
-    if !whole {
+    // One that took over can have saved a picture before this was done.
+    if !whole || !owns(hub, writer.0).await? {
         return Err(moved_on(writer));
     }
     repair.change.after = Some(listed_docs(key, &after));
@@ -623,15 +620,18 @@ async fn attempt_parts(
 
 // Preserve the pending request across the generation change. Merely reading
 // the old target cannot fence a write already in flight on the old owner.
-pub(super) async fn claim_writer(hub: &dyn Hub, fold: Option<&saved::Fold>) -> Result<Revision> {
-    // Without a fold it only prepares.
-    let next = match fold {
-        Some(fold) => json!({"fold":fold.0}),
-        None => json!({"preparing":true}),
+pub(super) async fn claim_writer(hub: &dyn Hub, fold: Option<&saved::Fold>) -> Result<Claim> {
+    let next = |epoch: &str| match fold {
+        Some(fold) => json!({"fold":fold.0,"epoch":epoch}),
+        // Without a fold it only prepares a rebuild.
+        None => json!({"preparing":true,"epoch":epoch}),
     };
     let Some(writer) = hub.doc_get(WRITER).await? else {
-        return Ok(hub.doc_create(WRITER, next).await?);
+        let epoch = utc_stamp(hub.clock().now());
+        let revision = hub.doc_create(WRITER, next(&epoch)).await?;
+        return Ok(Claim { revision, epoch });
     };
+    let known = writer.value["epoch"].as_str();
     // Another build can have written every document by its own fold. Its
     // saved picture stays, and this one's is compared with the documents. That
     // is noted before the claim: a start cut short leaves it to the next.
@@ -643,11 +643,23 @@ pub(super) async fn claim_writer(hub: &dyn Hub, fold: Option<&saved::Fold>) -> R
     // Preparations only read the fold. Share this generation so two
     // redeliveries cannot continually invalidate each other's replay.
     // Installing a target write below still requires an exclusive CAS.
-    if fold.is_none() && writer.value == next {
-        return Ok(writer.revision);
+    // No picture was saved since, so the epoch is still new too.
+    if let Some(epoch) = known.filter(|_| fold.is_none() && writer.value["preparing"] == true) {
+        return Ok(Claim {
+            revision: writer.revision,
+            epoch: epoch.into(),
+        });
     }
+    // Each rebuild begins an epoch, also one that is taken up again. A build that
+    // knows none drops it, and then nobody knows which pictures still hold.
+    let epoch = match known.filter(|_| fold.is_some()) {
+        Some(epoch) => epoch.to_owned(),
+        None => new_epoch(writer.revision),
+    };
+    let next = next(&epoch);
     let Some(id) = writer.value["rebuild"].as_str() else {
-        return Ok(hub.doc_update(WRITER, next, writer.revision).await?);
+        let revision = hub.doc_update(WRITER, next, writer.revision).await?;
+        return Ok(Claim { revision, epoch });
     };
     let name = journal(id);
     let reject = writer.value["reject"] == true;
@@ -685,7 +697,37 @@ pub(super) async fn claim_writer(hub: &dyn Hub, fold: Option<&saved::Fold>) -> R
     let result = repair.finish(hub, &name, at, reject).await?;
     // The writer's copy goes with the next line.
     put_copy(hub, &name, &result).await?;
-    Ok(hub.doc_update(WRITER, next, claimed).await?)
+    let revision = hub.doc_update(WRITER, next, claimed).await?;
+    Ok(Claim { revision, epoch })
+}
+
+/// What [`claim_writer`] gives.
+pub(super) struct Claim {
+    pub revision: Revision,
+    /// A saved picture holds only in the epoch in which it was saved. So one write
+    /// of the writer's document ends the pictures of every fold, also one that a
+    /// writer from before still saves.
+    pub epoch: String,
+}
+
+// A revision of the writer's document is replaced once.
+fn new_epoch(replaced: Revision) -> String {
+    replaced.0.to_string()
+}
+
+/// Begin an epoch as the writer of `picture`: what earlier events mean changes in
+/// each fold.
+pub(super) async fn begin_epoch(
+    hub: &dyn Hub,
+    fold: &saved::Fold,
+    picture: &mut Picture,
+) -> Result<()> {
+    let writer = Revision(picture.writer);
+    let epoch = new_epoch(writer);
+    let next = json!({"fold":fold.0,"epoch":epoch});
+    picture.writer = hub.doc_update(WRITER, next, writer).await?.0;
+    picture.epoch = epoch;
+    Ok(())
 }
 
 pub(super) async fn run(hub: &dyn Hub, req: &Message, ov: &Override) -> Result<Changed> {
@@ -756,13 +798,10 @@ async fn attempt(
         _ => {}
     }
 
-    let writer = claim_writer(hub, None).await?;
-    // As in `attempt_parts`. The claim can have finished the journal, or put it
-    // back.
-    let fresh = matches!(read_journal(hub, name, key).await?, Journal::Missing);
-    if fresh {
-        saved::discard_all(hub).await?;
-    }
+    let Claim {
+        revision: writer,
+        epoch,
+    } = claim_writer(hub, None).await?;
     let mut picture = Picture::default();
     // The kit answers no health while a request of it runs, so only the log
     // tells of this one.
@@ -774,7 +813,6 @@ async fn attempt(
     let (repair, at) = match read_journal(hub, name, key).await? {
         Journal::Known(repair, at) => (*repair, at),
         Journal::Unreadable(at) => return spend(hub, name, key, at).await,
-        Journal::Missing if !fresh => return Err(moved_on(writer)),
         Journal::Missing => {
             let candidate = Repair::prepare(hub, req, ov, key, &picture)
                 .await
@@ -804,8 +842,8 @@ async fn attempt(
     };
     // With the change itself, in case the journal is lost. It is about as
     // long as the record, which was checked to fit an event, below a document's limit.
-    let decision =
-        json!({"rebuild": req.env.id, "reject": reject, "repair": sealed(name, &repair)?});
+    let decision = json!({"rebuild": req.env.id, "reject": reject, "repair": sealed(name, &repair)?,
+            "epoch": epoch});
     hub.doc_update(WRITER, decision, writer).await?;
     repair.finish(hub, name, at, reject).await
 }

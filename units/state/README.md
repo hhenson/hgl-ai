@@ -285,8 +285,9 @@ alone. A save keeps that one and, of the others, the one that reaches furthest, 
 removes the rest. So a way back to the build before resumes that build's picture and
 folds what came since. A fold that has no picture reads everything. A part that both
 pictures name stays until neither does. A `skip`, an `unskip`, an event given again by
-one, and a `rebuild` discard the pictures of every fold. A `rebuild` that cannot do so is
-refused. One that was cut short once it had done so is still finished.
+one, and a `rebuild` end the pictures of every fold: each begins an `epoch` in the
+writer's document, `doc.state.event.writer`, and a picture holds only in the epoch in
+which it was saved. A build that knows no epoch drops it, which ends them too.
 
 Two folds can write a document otherwise. So the picture also has a digest of each
 document as its fold left it. Where another build wrote last, a start compares every

@@ -42,6 +42,8 @@ impl Default for Every {
 
 #[derive(Serialize, Deserialize)]
 struct Head {
+    /// Of the writer's document when it was saved: `rebuild::Claim`.
+    epoch: String,
     through: u64,
     entries: u64,
     /// Another fold can have written documents since: `compare_next`.
@@ -78,6 +80,10 @@ pub(super) async fn resume(
     let Ok(head) = serde_json::from_value::<Head>(doc.value) else {
         return no("the saved picture was set aside");
     };
+    let writer = hub.doc_get(WRITER).await?;
+    if writer.is_none_or(|writer| writer.value["epoch"] != head.epoch.as_str()) {
+        return no("a skip, an unskip or a rebuild came after the saved picture");
+    }
     let is_covered = |seq: Option<u64>| seq.is_some_and(|seq| seq <= head.through);
     if is_covered(delivering) || is_covered(before) {
         return no("the event comes before the end of the saved picture");
@@ -237,6 +243,7 @@ pub(super) async fn save(hub: &dyn Hub, picture: &Picture, reading: &Reading) ->
         sections.push(Section { name, parts });
     }
     let head = serde_json::to_value(Head {
+        epoch: picture.epoch.clone(),
         through: picture.through,
         entries: picture.entries,
         compare: false,
@@ -247,7 +254,7 @@ pub(super) async fn save(hub: &dyn Hub, picture: &Picture, reading: &Reading) ->
     if !owns(hub, picture.writer).await? {
         return discard(hub, &reading.fold).await;
     }
-    match reclaim(hub, picture.writer, heads, there, used).await {
+    match reclaim(hub, picture, heads, there, used).await {
         // Another writer took over and uses it. The next save removes the rest.
         Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => Ok(()),
         done => done,
@@ -274,7 +281,7 @@ async fn put_part(hub: &dyn Hub, key: &str, piece: &str) -> Result<()> {
 /// later and uses a part has changed its revision, and the removal fails.
 async fn reclaim(
     hub: &dyn Hub,
-    writer: u64,
+    picture: &Picture,
     heads: BTreeSet<String>,
     there: BTreeSet<String>,
     mut used: BTreeSet<String>,
@@ -282,8 +289,10 @@ async fn reclaim(
     let mut others = Vec::new();
     for key in heads {
         if let Some(doc) = hub.doc_get(&key).await? {
-            // One that was discarded has no parts.
-            let head = serde_json::from_value::<Head>(doc.value).ok();
+            // None: it was discarded, or no longer holds.
+            let head = serde_json::from_value::<Head>(doc.value)
+                .ok()
+                .filter(|head| head.epoch == picture.epoch);
             let through = head.as_ref().map(|head| head.through);
             others.push((through, doc.revision, key, head));
         }
@@ -302,7 +311,7 @@ async fn reclaim(
             gone.push((key.clone(), doc.revision));
         }
     }
-    if !owns(hub, writer).await? {
+    if !owns(hub, picture.writer).await? {
         return Ok(());
     }
     for (key, revision) in gone {
@@ -315,16 +324,6 @@ async fn reclaim(
 /// its parts.
 pub(super) async fn discard(hub: &dyn Hub, fold: &Fold) -> Result<()> {
     rewrite(hub, &fold.head(), discarded).await
-}
-
-/// [`discard`] for every fold: what earlier events mean has changed, or an
-/// operator asked for a full read. After a claim of the writer no save that was
-/// under way brings one back.
-pub(super) async fn discard_all(hub: &dyn Hub) -> Result<()> {
-    for key in hub.doc_keys(HEADS).await? {
-        rewrite(hub, &key, discarded).await?;
-    }
-    Ok(())
 }
 
 fn discarded(head: &mut Value) {

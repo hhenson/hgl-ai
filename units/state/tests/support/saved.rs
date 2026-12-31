@@ -593,10 +593,20 @@ async fn overwrite(c: &Ctx, key: &str, value: Value) {
     c.hub.doc_update(&key, value, old.revision).await.unwrap();
 }
 
+/// As if a build with `fold` was the last writer, or one that names none.
+async fn written_by(c: &Ctx, fold: Option<&str>) {
+    let mut writer = json!({});
+    if let Some(fold) = fold {
+        writer = get(c, "event.writer").await;
+        writer["fold"] = json!(fold);
+    }
+    overwrite(c, "event.writer", writer).await;
+}
+
 #[tokio::test]
 async fn a_row_of_another_build_in_between_makes_the_next_start_read_everything() {
     // A build from before the saved picture claims with an empty value.
-    for writer in [json!({}), json!({"fold":"another"})] {
+    for writer in [None, Some("another")] {
         let (_, c) = context();
         let p = Projector::saving_every(1);
         for seq in 1..=4 {
@@ -606,19 +616,22 @@ async fn a_row_of_another_build_in_between_makes_the_next_start_read_everything(
         let task = "doc.state.task.demo.101";
         let mut row = good[task].clone();
         row["priority"] = json!("of another fold");
-        overwrite(&c, "event.writer", writer).await;
+        written_by(&c, writer).await;
         overwrite(&c, "task.demo.101", row).await;
 
-        // The first try claims the writer and is then cut short.
+        // The first try claims the writer and is then cut short. Without an epoch
+        // no picture holds, so there is nothing to compare.
         let counted = rejection::RejectOnce::new(c.hub.clone());
         let c = Ctx {
             unit: "state".into(),
             hub: counted.clone(),
         };
-        counted.arm("doc.state.task.");
         let next = issue(105);
-        let cut = Projector::default().handle(&c, &msg(next.clone(), 5)).await;
-        assert!(counted.fired() && matches!(cut, Handled::Stuck(_)));
+        if writer.is_some() {
+            counted.arm("doc.state.task.");
+            let cut = Projector::default().handle(&c, &msg(next.clone(), 5)).await;
+            assert!(counted.fired() && matches!(cut, Handled::Stuck(_)));
+        }
         entries(&counted);
         apply(&Projector::default(), &c, next, 5).await;
         let read = entries(&counted);
@@ -640,7 +653,7 @@ async fn a_usual_row_of_another_build_is_mended_without_a_full_read() {
     let mut other = good.clone();
     other["rows"] = json!([]);
     overwrite(&c, "usual.demo", other).await;
-    overwrite(&c, "event.writer", json!({"fold":"another"})).await;
+    written_by(&c, Some("another")).await;
     let counted = rejection::RejectOnce::new(c.hub.clone());
     let c = Ctx {
         unit: "state".into(),
@@ -679,7 +692,7 @@ async fn saved_folds(c: &Ctx) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn a_skip_a_retry_and_a_rebuild_discard_the_pictures_of_both_folds() {
+async fn a_skip_a_retry_and_a_rebuild_end_the_pictures_of_both_folds() {
     let mut skip = example("override-record.v1", "skip-done");
     skip["env"]["kind"] = json!("evt.state.override");
     skip["body"]["item"]["id"] = json!("event-1");
@@ -731,9 +744,7 @@ async fn a_skip_a_retry_and_a_rebuild_discard_the_pictures_of_both_folds() {
                 4
             }
         };
-        // A save of `b` after it removes the discarded one.
-        let head = c.hub.doc_get("doc.state.picture.head.a").await.unwrap();
-        assert!(head.is_none_or(|head| head.value == json!({"discarded":true})));
+        assert!(!usable(&c, "a").await, "{case}");
         entries(&counted);
         both("a", issue(105), last + 1).await;
         let read: BTreeSet<_> = entries(&counted).into_iter().collect();
@@ -762,67 +773,59 @@ async fn rebuild_key(p: &Projector, c: &Ctx, key: &str, seq: u64) -> hgl_ai_kit:
 async fn usable(c: &Ctx, fold: &str) -> bool {
     let key = format!("doc.state.picture.head.{fold}");
     let head = c.hub.doc_get(&key).await.unwrap();
-    head.is_some_and(|head| head.value["through"].is_u64())
+    let epoch = get(c, "event.writer").await["epoch"].clone();
+    head.is_some_and(|head| head.value["through"].is_u64() && head.value["epoch"] == epoch)
 }
 
 #[tokio::test]
-async fn a_rebuild_that_cannot_discard_a_picture_is_refused() {
-    for point in ["doc.state.picture.head.", "doc.state.picture.head.a"] {
-        let (_, c) = context();
-        let counted = rejection::RejectOnce::new(c.hub.clone());
-        let c = Ctx {
-            unit: "state".into(),
-            hub: counted.clone(),
-        };
-        apply(&Projector::saving_as("a", 1), &c, issue(101), 1).await;
-        let b = Projector::saving_as("b", 1);
-        apply(&b, &c, issue(102), 2).await;
-        counted.refuse(Some(point));
-        let refused = rebuild(&b, &c, 3).await;
-        counted.refuse(None);
-        assert!(
-            matches!(refused, hgl_ai_kit::WayOutcome::Refused(_)),
-            "{point}: {refused:?}"
-        );
-        let done = rebuild(&b, &c, 4).await;
-        assert!(matches!(done, hgl_ai_kit::WayOutcome::Done(_)), "{done:?}");
-        assert!(!usable(&c, "a").await && !usable(&c, "b").await);
-    }
-}
-
-#[tokio::test]
-async fn a_rebuild_cut_short_is_finished_though_no_picture_can_be_discarded() {
+async fn a_rebuild_ends_every_picture_from_before_it_is_done() {
     for key in ["task.demo.101", "thread.demo.101"] {
-        for point in ["doc.state.picture.head.", "doc.state.picture.head.a"] {
+        // `epoch` is false where a build that knows none began the rebuild.
+        for epoch in [true, false] {
             let (bus, c) = context();
             let counted = rejection::RejectOnce::new(c.hub.clone());
-            let c = Ctx {
+            let held = Ctx {
                 unit: "state".into(),
                 hub: counted.clone(),
             };
-            let a = Projector::saving_as("a", 1);
-            apply(&a, &c, issue(101), 1).await;
+            let of = |fold: &str| Projector::saving_as(fold, 1);
+            apply(&of("a"), &c, issue(101), 1).await;
+            apply(&of("b"), &c, issue(102), 2).await;
             let good = get(&c, key).await;
             overwrite(&c, key, json!({"damaged":true})).await;
+            // No write of a saved picture works, and none is needed.
+            counted.refuse(Some("doc.state.picture.head.a"));
             let name = format!("doc.state.{key}");
             let write = bus.gate(&format!("put:{name}"));
+            let first = of("a");
             tokio::select! {
-                _ = rebuild_key(&a, &c, &name, 2) => panic!("{key} was not written"),
+                _ = rebuild_key(&first, &held, &name, 9) => panic!("{key} was not written"),
                 () = write.reached() => {}
             }
-            assert!(!usable(&c, "a").await, "{key}");
-            counted.refuse(Some(point));
-            let done = rebuild_key(&Projector::saving_as("a", 1), &c, &name, 2).await;
+            assert!(!usable(&c, "a").await && !usable(&c, "b").await, "{key}");
+            if !epoch {
+                let mut writer = get(&c, "event.writer").await;
+                writer.as_object_mut().unwrap().remove("epoch");
+                overwrite(&c, "event.writer", writer).await;
+            }
+            // Another fold takes over in between, and saves its own.
+            apply(&of("b"), &c, issue(103), 3).await;
+            assert!(usable(&c, "b").await, "{key}");
+            let done = rebuild_key(&of("a"), &held, &name, 9).await;
             assert!(matches!(done, hgl_ai_kit::WayOutcome::Done(_)), "{done:?}");
-            assert_eq!(get(&c, key).await, good);
+            assert_eq!(get(&c, key).await, good, "{key}");
+            // The one of a task was finished as the other fold took over, before
+            // that read everything. Its picture is from after the rebuild.
+            assert_eq!(usable(&c, "b").await, key == "task.demo.101", "{key}");
+            assert!(!usable(&c, "a").await, "{key}");
         }
     }
 }
 
-// Another writer has a picture from before the commit, and it cannot be discarded
-// after that. The delivery is not done until it is.
+// Another writer has a picture from before the commit, and no epoch can begin after
+// that. The delivery is not done until one does.
 #[tokio::test]
-async fn a_picture_from_before_the_commit_is_discarded_on_redelivery() {
+async fn a_picture_from_before_the_commit_is_ended_on_redelivery() {
     let mut skip = example("override-record.v1", "skip-done");
     skip["env"]["kind"] = json!("evt.state.override");
     skip["body"]["item"]["id"] = json!("event-1");
@@ -844,7 +847,7 @@ async fn a_picture_from_before_the_commit_is_discarded_on_redelivery() {
         apply(&a, &c, issue(101), 1).await;
         apply(&a, &c, second, 2).await;
         apply(&Projector::saving_as("b", 1), &c, issue(103), 3).await;
-        let before = get(&c, "picture.head.b").await;
+        let mut before = get(&c, "picture.head.b").await;
         assert!(before["through"].is_u64());
 
         let commit = bus.gate(&format!("put:doc.state.event.{seq:020}"));
@@ -855,9 +858,10 @@ async fn a_picture_from_before_the_commit_is_discarded_on_redelivery() {
             apply(&Projector::saving_as("b", 1), &c, issue(105), 5).await;
             // It saves none itself where it sees the entry that is not committed.
             if !usable(&c, "b").await {
+                before["epoch"] = get(&c, "event.writer").await["epoch"].clone();
                 overwrite(&c, "picture.head.b", before).await;
             }
-            counted.refuse(Some("doc.state.picture.head.b"));
+            counted.refuse(Some("doc.state.event.writer"));
             commit.open();
         });
         assert!(matches!(cut, Handled::Stuck(_)), "{case}: {cut:?}");
@@ -873,7 +877,7 @@ async fn a_picture_from_before_the_commit_is_discarded_on_redelivery() {
 }
 
 #[tokio::test]
-async fn a_picture_saved_as_a_rebuild_begins_is_discarded() {
+async fn a_picture_saved_as_a_rebuild_begins_is_ended() {
     let (bus, c) = context();
     let a = Projector::saving_as("a", 1);
     apply(&a, &c, issue(101), 1).await;

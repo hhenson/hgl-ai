@@ -666,6 +666,9 @@ struct Picture {
     pending_tail: Option<(u64, String)>,
     #[serde(skip)]
     writer: u64,
+    // Since when saved pictures hold: `rebuild::Claim`.
+    #[serde(skip)]
+    epoch: String,
     #[serde(skip)]
     retry_after: Option<u64>,
     #[serde(skip)]
@@ -1214,11 +1217,13 @@ async fn restore(
     cause: Option<&Message>,
     reading: &Reading,
 ) -> Result<Picture> {
-    let writer = rebuild::claim_writer(hub, Some(&reading.fold)).await?.0;
+    let claim = rebuild::claim_writer(hub, Some(&reading.fold)).await?;
+    let (writer, epoch) = (claim.revision.0, claim.epoch);
     let starting = cause.is_none();
     let why = match saved::resume(hub, delivering, None, starting, reading).await? {
         Ok(mut picture) => {
             picture.writer = writer;
+            picture.epoch = epoch.clone();
             if picture.pending_tail.is_some()
                 && repair_partial(hub, &mut picture, &BTreeMap::new(), reading).await?
             {
@@ -1239,6 +1244,7 @@ async fn restore(
     saved::discard(hub, &reading.fold).await?;
     let mut picture = Picture {
         writer,
+        epoch,
         ..Default::default()
     };
     replay(hub, &mut picture, delivering, None, starting, reading).await?;
@@ -1480,6 +1486,7 @@ async fn replay(
         }
         *picture = Picture {
             writer: picture.writer,
+            epoch: std::mem::take(&mut picture.epoch),
             retry_after: picture.retry_after,
             whole: true,
             ..Default::default()
@@ -1980,8 +1987,7 @@ impl Projector {
         // Before the commit, and also where an earlier delivery made that and was
         // then cut short: no delivery is done without it.
         if unfit {
-            check_writer(hub, picture.writer).await?;
-            saved::discard_all(hub).await?;
+            rebuild::begin_epoch(hub, &reading.fold, &mut picture).await?;
         }
         if saved.value["pending"] == true || retry.is_some() {
             check_writer(hub, picture.writer).await?;
@@ -2001,7 +2007,7 @@ impl Projector {
             picture.retry_after = None;
             // The successor can have saved a picture from before the commit.
             if unfit {
-                saved::discard_all(hub).await?;
+                rebuild::begin_epoch(hub, &reading.fold, &mut picture).await?;
             }
             publish(hub, &mut picture, reading).await?;
             check_writer(hub, picture.writer).await?;
