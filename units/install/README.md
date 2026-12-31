@@ -2157,11 +2157,12 @@ DIR/units/install/bin/hgl-ai-install install stage < deploy.toml
 - Deploy itself is left out the first time. Run `install pair deploy`, then both commands again,
   and restart the agent. After each `install pair` of a further unit do the same.
 - Once deploy's service is staged, neither `--repo` nor the release is needed: the manifest is
-  the staged one. If `install` is staged here, its installer does then:
+  the staged one. If `install` is staged here, its installer does then,
+  from the login's home:
 
   ```sh
-  ~/.local/bin/v3/units/install/bin/hgl-ai-install install deploy-setup > deploy.toml
-  ~/.local/bin/v3/units/install/bin/hgl-ai-install install stage < deploy.toml
+  .local/bin/v3/units/install/bin/hgl-ai-install install deploy-setup > deploy.toml
+  .local/bin/v3/units/install/bin/hgl-ai-install install stage < deploy.toml
   ```
 
   Before that, also with the agent alone staged, the manifest comes from a release: run the
