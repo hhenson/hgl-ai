@@ -2427,3 +2427,73 @@ async fn a_checkout_is_kept_when_the_ended_build_cannot_be_published() {
         assert_eq!(kept(&next), taking);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn priority_and_age_survive_rejoining_the_queue() {
+    let (memory, clock) = MemoryHub::scripted();
+    let (memory, h) = on(memory);
+    let root = tempfile::tempdir().unwrap();
+    let state = memory.connect("state");
+    state
+        .doc_create(
+            "doc.state.task.demo.2",
+            json!({"repo":"demo","issue":2,"priority":true}),
+        )
+        .await
+        .unwrap();
+    let start = h.clock().now();
+    for (id, issue, purpose) in [
+        (FIRST, 1, "ready"),
+        (SECOND, 2, "ready"),
+        (THIRD, 3, "gate"),
+    ] {
+        let mut r = record(id, "queued");
+        r["purpose"] = purpose.into();
+        r["asked"] = json!({"request":{"env":{"about":{"issue":issue}}}});
+        r["started_at"] = utc_stamp(h.clock().now()).into();
+        h.doc_create(&key(id), r).await.unwrap();
+        clock.advance(chrono::Duration::minutes(1));
+    }
+    let end = Cancel::default();
+    for restart in [false, true] {
+        let worker = worker(root.path()).await;
+        let busy = worker.slots.acquire().await.unwrap();
+        let mut docs = Vec::new();
+        for id in [FIRST, SECOND, THIRD] {
+            docs.push(get(h.as_ref(), id).await.unwrap());
+        }
+        let mut claims: Vec<_> = docs
+            .iter_mut()
+            .map(|d| Box::pin(worker.claim(h.as_ref(), d, &end)))
+            .collect();
+        for claim in &mut claims {
+            assert!(claim.as_mut().now_or_never().is_none());
+        }
+        let check = async |id: &str, pos: u64, rule: &str| {
+            let row = get(h.as_ref(), id).await.unwrap().value;
+            assert_eq!(row["queue_position"], pos, "{row}");
+            assert!(crate::render::status(&row).contains(rule), "{row}");
+            assert!(crate::render::list(&[row]).contains(rule));
+        };
+        if !restart {
+            for claim in &mut claims {
+                assert!(claim.as_mut().now_or_never().is_none());
+            }
+            check(FIRST, 3, "queue order: ready)").await;
+            check(SECOND, 2, "queue order: ready, priority").await;
+            check(THIRD, 1, "queue order: gate").await;
+            clock.advance(start + chrono::Duration::minutes(59) - h.clock().now());
+            continue;
+        }
+        assert!(claims[0].as_mut().now_or_never().is_none());
+        check(FIRST, 3, "queue order: ready)").await;
+        clock.advance(chrono::Duration::minutes(1));
+        assert!(claims[0].as_mut().now_or_never().is_none());
+        check(FIRST, 1, "waited 60 min").await;
+        drop(busy);
+        assert!(claims[2].as_mut().now_or_never().is_none());
+        drop(claims[0].as_mut().await.unwrap());
+        drop(claims[2].as_mut().await.unwrap());
+        drop(claims[1].as_mut().await.unwrap());
+    }
+}

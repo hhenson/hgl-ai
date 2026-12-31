@@ -856,7 +856,8 @@ async fn a_record_follows_its_build_from_the_queue_to_the_end() {
         let row = rows.next().await.unwrap().unwrap().value;
         if row["status"] == "queued" && !row["queue_position"].is_null() {
             assert_eq!(row["queue_position"], 1);
-            let why = "waits for its turn on host-a, which runs one build at a time";
+            let why =
+                "waits for its turn on host-a, which runs one build at a time (queue order: ready)";
             assert_eq!(row["reason"], why);
             drop(slot.take().expect("one place in the queue"));
         }
