@@ -542,56 +542,63 @@ fn stage_offers(
             .flatten()
             .any(|e| e == "authors" || e == "contributors");
     let mut offers = Offers::default();
-    for row in mix
-        .iter()
-        .filter(|row| row["role"] == role && task.class.is_none_or(|c| row["class"] == c))
-    {
-        for offer in row["models"].as_array().into_iter().flatten() {
-            let model = offer["model"].as_str();
-            let family = model.and_then(|m| rules["models"][m]["family"].as_str());
-            if excludes_author && family == Some(task.author_family) {
-                continue;
-            }
-            for account in offer["accounts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                let account = &rules["accounts"][account];
-                let Some(runtime) = account["runtime"].as_str() else {
+    // Routing judges an offer as a prospective Bridge receipt with unknown runtime.
+    let bridge_proof = stage.and_then(|s| s.get("proof")).is_none_or(|kinds| {
+        kinds
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bridge"))
+    });
+    if bridge_proof && selector.is_none_or(|who| who.get("runtime").is_none()) {
+        for row in mix
+            .iter()
+            .filter(|row| row["role"] == role && task.class.is_none_or(|c| row["class"] == c))
+        {
+            for offer in row["models"].as_array().into_iter().flatten() {
+                let model = offer["model"].as_str();
+                let family = model.and_then(|m| rules["models"][m]["family"].as_str());
+                if excludes_author && family == Some(task.author_family) {
                     continue;
-                };
-                if let Some(selector) = selector {
-                    let fields = [
-                        ("seat", Some(seat.as_str())),
-                        ("family", family),
-                        ("model", model),
-                        ("effort", offer["effort"].as_str()),
-                        ("runtime", Some(runtime)),
-                    ];
-                    if !fields.into_iter().all(|(key, value)| {
-                        selector
-                            .get(key)
-                            .is_none_or(|patterns| value.is_some_and(|v| matches_any(patterns, v)))
-                    }) {
-                        continue;
-                    }
                 }
-                let limit = if account["host"] == host {
-                    prompt_limit(env, runtime)
-                } else {
-                    Ok(PromptLimit::default_for(runtime))
-                };
-                match limit {
-                    Ok(limit) => {
-                        offers.limits.insert(limit);
-                        offers
-                            .families
-                            .insert((family.unwrap_or_default().into(), limit));
+                for account in offer["accounts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    let account = &rules["accounts"][account];
+                    let Some(runtime) = account["runtime"].as_str() else {
+                        continue;
+                    };
+                    if let Some(selector) = selector {
+                        let fields = [
+                            ("seat", Some(seat.as_str())),
+                            ("family", family),
+                            ("model", model),
+                            ("effort", offer["effort"].as_str()),
+                        ];
+                        if !fields.into_iter().all(|(key, value)| {
+                            selector.get(key).is_none_or(|patterns| {
+                                value.is_some_and(|v| matches_any(patterns, v))
+                            })
+                        }) {
+                            continue;
+                        }
                     }
-                    Err(e) => {
-                        offers.invalid.insert(e.to_string());
+                    let limit = if account["host"] == host {
+                        prompt_limit(env, runtime)
+                    } else {
+                        Ok(PromptLimit::default_for(runtime))
+                    };
+                    match limit {
+                        Ok(limit) => {
+                            offers.limits.insert(limit);
+                            offers
+                                .families
+                                .insert((family.unwrap_or_default().into(), limit));
+                        }
+                        Err(e) => {
+                            offers.invalid.insert(e.to_string());
+                        }
                     }
                 }
             }
@@ -610,33 +617,76 @@ fn stage_offers(
     })
 }
 
-fn distinct_families<'a>(
-    path: &'a [StageOffers],
-    size: PromptSize,
-    selected: &mut Vec<(&'a str, &'a str)>,
-) -> bool {
-    let Some((stage, rest)) = path.split_first() else {
-        return true;
+struct FamilyChoices<'a> {
+    stage: &'a StageOffers,
+    families: BTreeSet<&'a str>,
+}
+
+fn families_fit(
+    path: &[StageOffers],
+    size: Option<PromptSize>,
+    budget: &mut usize,
+) -> Result<bool> {
+    // Independent stages already passed their own size checks. Only families
+    // participating in an exclusion can affect the rest of the assignment.
+    let mut choices = path
+        .iter()
+        .filter(|stage| {
+            !stage.excludes_stages.is_empty()
+                || path
+                    .iter()
+                    .any(|other| other.excludes_stages.contains(&stage.id))
+        })
+        .map(|stage| FamilyChoices {
+            stage,
+            families: stage
+                .offers
+                .families
+                .iter()
+                .filter(|(_, limit)| size.is_none_or(|size| limit.accepts(size)))
+                .map(|(family, _)| family.as_str())
+                .collect(),
+        })
+        .collect::<Vec<_>>();
+    choices.sort_by_key(|choice| choice.families.len());
+    assign_families(&choices, &mut Vec::new(), budget)
+}
+
+fn assign_families<'a>(
+    choices: &[FamilyChoices<'a>],
+    selected: &mut Vec<(&'a StageOffers, &'a str)>,
+    budget: &mut usize,
+) -> Result<bool> {
+    let Some((choice, rest)) = choices.split_first() else {
+        return Ok(true);
     };
-    for (family, limit) in &stage.offers.families {
-        if !limit.accepts(size)
-            || selected.iter().any(|(id, prior)| {
-                !family.is_empty()
-                    && *prior == family
-                    && stage.excludes_stages.iter().any(|exclude| exclude == id)
+    for &family in &choice.families {
+        ensure!(
+            *budget > 0,
+            "Ready could not verify the review path within the family assignment search limit."
+        );
+        *budget -= 1;
+        let stage = choice.stage;
+        if !family.is_empty()
+            && selected.iter().any(|(prior, prior_family)| {
+                *prior_family == family
+                    && (stage.excludes_stages.contains(&prior.id)
+                        || prior.excludes_stages.contains(&stage.id))
             })
         {
             continue;
         }
-        selected.push((&stage.id, family));
-        let fits = distinct_families(rest, size, selected);
+        selected.push((stage, family));
+        let fits = assign_families(rest, selected, budget)?;
         selected.pop();
         if fits {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
+
+const REVIEW_FAMILY_CONFLICT: &str = "The configured review offers cannot meet the path's family exclusions at any diff size. Adjust the review offers or policy.";
 
 impl ReviewLimits {
     fn check(
@@ -645,11 +695,26 @@ impl ReviewLimits {
         description: &impl std::fmt::Display,
     ) -> Result<()> {
         let mut failures = BTreeSet::new();
+        // Match the coordinator's default search budget and share it across paths.
+        let mut budget = 100_000;
         for path in &self.paths {
             if let Some(stage) = path.iter().find(|stage| {
                 !actual
                     .is_some_and(|size| stage.offers.limits.iter().any(|limit| limit.accepts(size)))
             }) {
+                if path.iter().all(|stage| !stage.offers.limits.is_empty()) {
+                    match families_fit(path, None, &mut budget) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            failures.insert(REVIEW_FAMILY_CONFLICT.into());
+                            continue;
+                        }
+                        Err(why) => {
+                            failures.insert(why.to_string());
+                            continue;
+                        }
+                    }
+                }
                 let StageOffers { role, offers, .. } = stage;
                 let mut why = if offers.limits.is_empty() {
                     format!("No usable review seat is offered for {role} in the task class.")
@@ -660,10 +725,23 @@ impl ReviewLimits {
                     why.push_str(&format!(" Local seat configuration: {error}"));
                 }
                 failures.insert(why);
-            } else if actual.is_some_and(|size| distinct_families(path, size, &mut Vec::new())) {
-                return Ok(());
             } else {
-                failures.insert(format!("The review diff is {description}. No combination of review seats that fits these limits meets the path's family exclusions. Split the change before Ready."));
+                match families_fit(path, actual, &mut budget) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {
+                        let why = match families_fit(path, None, &mut budget) {
+                            Ok(true) => format!(
+                                "The review diff is {description}. The seats that fit cannot meet the path's family exclusions. Split the change before Ready."
+                            ),
+                            Ok(false) => REVIEW_FAMILY_CONFLICT.into(),
+                            Err(why) => why.to_string(),
+                        };
+                        failures.insert(why);
+                    }
+                    Err(why) => {
+                        failures.insert(why.to_string());
+                    }
+                }
             }
         }
         ensure!(
@@ -1454,6 +1532,72 @@ mod tests {
         );
         rules["mix"][1]["models"][0]["accounts"] = json!(["large"]);
         assert!(check(&rules).is_ok());
+    }
+
+    #[test]
+    fn ready_only_counts_offers_the_coordinator_can_route() {
+        let host = crate::limits::HostFile::new();
+        let mut rules = json!({
+            "accounts":{"large":{"runtime":"codex","host":"away"}},
+            "models":{"gpt":{"family":"gpt"}},
+            "mix":[{"role":"review","class":"standard","models":[{"model":"gpt","accounts":["large"]}]}],
+            "review":{"rule":[{"path":[{"stage":[{"id":"first","proof":["bridge"]}]}]}]}
+        });
+        let check = |rules: &Value| {
+            let size = PromptSize::of("diff");
+            ready_limits(&host.env, rules, "here", &test_review_task(None))
+                .unwrap()
+                .check(Some(size), &size)
+        };
+        assert!(check(&rules).is_ok());
+        let stage = &mut rules["review"]["rule"][0]["path"][0]["stage"][0];
+        stage["reviewer"] = json!({"runtime":["codex"]});
+        assert!(check(&rules).is_err());
+        let stage = &mut rules["review"]["rule"][0]["path"][0]["stage"][0];
+        stage.as_object_mut().unwrap().remove("reviewer");
+        stage["proof"] = json!(["sender", "key"]);
+        assert!(check(&rules).is_err());
+    }
+
+    #[test]
+    fn family_search_skips_independent_stages_and_reports_policy_conflicts() {
+        let limit = PromptLimit {
+            bytes: 20,
+            chars: None,
+        };
+        let stages = (0..8)
+            .map(|index| {
+                let id = index.to_string();
+                let mut offers = Offers::default();
+                offers.limits.insert(limit);
+                offers.families.insert(("same".into(), limit));
+                if (1..7).contains(&index) {
+                    offers
+                        .families
+                        .extend((0..10).map(|family| (family.to_string(), limit)));
+                }
+                StageOffers {
+                    role: format!("review-{id}"),
+                    id,
+                    excludes_stages: if index == 7 { vec!["0".into()] } else { vec![] },
+                    offers,
+                }
+            })
+            .collect::<Vec<_>>();
+        let size = PromptSize::of("");
+        let mut budget = 2;
+        assert!(!families_fit(&stages, Some(size), &mut budget).unwrap());
+        assert_eq!(budget, 0);
+        let limits = ReviewLimits {
+            paths: vec![stages],
+        };
+        for size in [size, PromptSize::of(&"x".repeat(21))] {
+            let why = limits.check(Some(size), &size).unwrap_err().to_string();
+            assert!(
+                why.contains("Adjust the review offers or policy") && !why.contains("Split"),
+                "{why}"
+            );
+        }
     }
 
     #[test]
