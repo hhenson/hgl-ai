@@ -96,6 +96,18 @@ Set `HGL_AI_FAILURE_LOG_BYTES` in the tester service environment to change
 the total excerpt budget. The default is 24 KiB, and 0 omits excerpts. The
 message size limit can reduce the available budget.
 
+On a coordinator retry of a partly completed run, the tester saves the
+remaining names in `retry_steps` when it binds `req.tester.again`. The
+request identifies the original run. Its frozen selectors stay unchanged.
+The tester checks the source record, build, head, platform, packed recipe
+revision and plan before counting earlier passes. A blocked dependent
+waits again. A failure ends automatic retries.
+
+The verdict covers the whole plan in recipe order. Follow `retry_of` for
+the original passes and logs, including across successive retries. Landing
+and release still require their usual complete proof from that verdict.
+A kept gate still permits only one run. Manual `again` repeats the plan.
+
 The result event of an `again` names the run that it retries in `retry_of`. If
 that run came from `fresh`, or retries one that did, `replaces` names the
 verdict that `fresh` put out of force. `note.test` has no `retry_of`, and has

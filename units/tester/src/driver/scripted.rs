@@ -2356,3 +2356,19 @@ fn diagnostic_requires_the_requested_report_and_the_final_program_start() {
         [StepStatus::Pass, StepStatus::NotRun, StepStatus::NotRun]
     );
 }
+
+pub(crate) fn ready_retry(prior: crate::plan::resume::Resume) -> Summary {
+    let mut build = Build::new(&[
+        ("unit", &[]),
+        ("contract", &[]),
+        ("integration", &["unit", "contract"]),
+    ]);
+    build.opts.ready = true;
+    build.opts.release = true;
+    build.opts.resume = Some(prior);
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        assert_eq!(step.name, "integration");
+        pass()
+    });
+    build.run::<1>(&exec, &Cancel::default(), |_| {}).summary
+}

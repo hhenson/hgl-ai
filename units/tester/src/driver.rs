@@ -110,6 +110,7 @@ impl std::fmt::Debug for FailureSource {
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    pub(crate) resume: Option<crate::plan::resume::Resume>,
     /// A finding runs each selected step once. Map internal step names
     /// to requested binaries or to identifiers in an opted-in runner.
     pub(crate) program_ids: Option<BTreeMap<String, Vec<String>>>,
@@ -370,6 +371,15 @@ pub(crate) fn plan<'a>(
     if none || opts.only.as_ref().is_some_and(|o| o.len() != planned.len()) {
         return Err("no matching test plan for this platform".into());
     }
+    if let Some(prior) = &opts.resume
+        && (prior.rows.len() != planned.len()
+            || planned.iter().any(|(step, how)| {
+                !prior.rows.contains_key(&step.name)
+                    || (how.is_skipped() && prior.passed(&step.name))
+            }))
+    {
+        return Err("retry steps differ from the original plan".into());
+    }
     Ok(Plan {
         rows: planned,
         absent,
@@ -444,7 +454,13 @@ fn drive_at_width<const WIDTH: usize>(
     let indices: Vec<_> = planned
         .iter()
         .enumerate()
-        .filter(|(_, (_, p))| !p.is_skipped())
+        .filter(|(_, (step, p))| {
+            !p.is_skipped()
+                && !opts
+                    .resume
+                    .as_ref()
+                    .is_some_and(|prior| prior.passed(&step.name))
+        })
         .map(|(i, _)| i)
         .collect();
     let scratch_root = if indices.is_empty() || cancel.is_cancelled() {
@@ -479,7 +495,7 @@ fn drive_at_width<const WIDTH: usize>(
     schedule::run(&context, planned, absent, s, cancel, progress, WIDTH)
 }
 #[cfg(test)]
-mod scripted;
+pub(crate) mod scripted;
 
 #[cfg(test)]
 fn compiler_recipe() -> Recipe {

@@ -1900,3 +1900,88 @@ async fn a_full_nightly_plan_can_move_twice_without_losing_selection_or_history(
 }
 
 mod programs;
+
+#[tokio::test(start_paused = true)]
+async fn ready_retry_runs_only_the_missing_step_and_proves_the_whole_plan() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-b", linux(), &[]);
+    two.row(OLD, "test-b", &linux(), |r| {
+        r["status"] = "not-run".into();
+        r["steps"][2] = json!({"name":"integration","status":"not-run"});
+    })
+    .await;
+    let mut again = two.example("req.tester.again.v1", "coordinator.json");
+    again["body"]["id"] = OLD.into();
+    let reply = tester.request(&ctx(&h), &message(&again)).await;
+    assert_eq!(reply.state, State::Accepted, "{reply:?}");
+    let id = field(reply.value.as_ref().unwrap(), "id").unwrap();
+    let r = get(h.as_ref(), id).await.unwrap().value;
+    assert_eq!(r["retry_steps"], json!(["integration"]));
+    assert!(plan::resume::load(h.as_ref(), &r, 8).await.is_err());
+    for key in ["head", "platform", "arch", "build", "unit", "asked"] {
+        let mut changed = r.clone();
+        changed[key] = "different".into();
+        assert!(
+            plan::resume::load(h.as_ref(), &changed, 7).await.is_err(),
+            "{key}"
+        );
+    }
+    let prior = plan::resume::load(h.as_ref(), &r, 7)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut result = crate::driver::scripted::ready_retry(prior);
+    result.recipe_rev = Some(7);
+    tester
+        .jobs
+        .finish(h.as_ref(), id, &Ok(result))
+        .await
+        .unwrap();
+    let events: Vec<_> = two
+        .p
+        .hub
+        .stored()
+        .iter()
+        .filter_map(|s| s.decode().ok())
+        .collect();
+    let verdict = events
+        .iter()
+        .find(|e| e.env.kind == "evt.tester.verdict")
+        .unwrap();
+    assert_eq!(verdict.body["id"], id);
+    assert_eq!(verdict.body["retry_of"], OLD);
+    assert_eq!(verdict.body["word"], "pass");
+    assert_eq!(verdict.body["purpose"], "ready");
+    assert_eq!(verdict.body["tests"]["passed"], 496);
+    assert_eq!(verdict.body["steps"].as_array().unwrap().len(), 3);
+    assert!(
+        verdict.body["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["status"] == "pass")
+    );
+    let note = events.iter().find(|e| e.env.kind == "note.test").unwrap();
+    assert_eq!(note.body["status"], "pass");
+    assert_eq!(
+        note.env.about.as_ref().unwrap().ask.as_deref(),
+        r["asked"]["event"]["ask"].as_str()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_step_prevents_automatic_retry_even_if_the_run_says_not_run() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-b", linux(), &[]);
+    two.row(OLD, "test-b", &linux(), |r| {
+        r["status"] = "not-run".into();
+        r["steps"][1]["status"] = "fail".into();
+        r["steps"][2]["status"] = "not-run".into();
+    })
+    .await;
+    let mut again = two.example("req.tester.again.v1", "coordinator.json");
+    again["body"]["id"] = OLD.into();
+    let reply = tester.request(&ctx(&h), &message(&again)).await;
+    assert_eq!(reply, Reply::refused("a test step failed"));
+    assert_eq!(records(h.as_ref()).await.unwrap().len(), 1);
+}

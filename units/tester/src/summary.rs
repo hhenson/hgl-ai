@@ -23,6 +23,13 @@ pub struct Collect {
 }
 
 impl Collect {
+    pub(crate) fn carried(tests: &crate::build::Tests) -> Self {
+        Self {
+            passed: tests.passed,
+            skipped: tests.skipped,
+            ..Default::default()
+        }
+    }
     /// Add one step's findings; returns its distinct error and warning counts.
     pub fn add(&mut self, step: &str, p: Parsed) -> (u64, u64) {
         let counts = (p.errors.len() as u64, p.warnings.len() as u64);

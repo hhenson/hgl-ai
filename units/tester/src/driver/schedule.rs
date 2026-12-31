@@ -290,7 +290,7 @@ impl<'a> Schedule<'a> {
                 && slot.missing.is_none()
                 && slot.deps.iter().all(|&dep| due[dep]);
             due.push(starts);
-            if !starts {
+            if !starts || slot.summary.is_some() {
                 continue;
             }
             let step = slot.step;
@@ -657,6 +657,20 @@ pub(super) fn run(
 ) -> Driven {
     assert!(width > 0);
     let mut state = Schedule::new(plan, absent, summary, ctx.started);
+    if let Some(prior) = &ctx.opts.resume {
+        // Keep prerequisite edges and recipe positions. Logs and resource
+        // measurements belong to the predecessor named by retry_of.
+        for (index, slot) in state.slots.iter_mut().enumerate() {
+            if prior.passed(&slot.step.name) {
+                let mut row = StepSummary::new(&slot.step.name, StepStatus::Pass);
+                row.index = u32::try_from(index + 1).ok();
+                row.selection = slot.plan.selection;
+                slot.summary = Some(row);
+            }
+        }
+        state.findings.push(Collect::carried(&prior.tests));
+        Collect::fill_ordered(&state.findings, &mut state.summary);
+    }
     let child = Cancel::default();
     let forward = child.clone();
     let _hook = external.hook(move || forward.cancel());
