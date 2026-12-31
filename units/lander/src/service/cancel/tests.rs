@@ -415,16 +415,27 @@ async fn an_unclaimed_gate_survives_restart_until_its_automatic_test_ends() -> R
         "body":{"repo":"demo","purpose":"gate","id":"old"}
     }}});
     builder.doc_create("doc.builder.build.old", build).await?;
-    assert!(Work::default().gates_running(&lander, "demo").await?);
+    let missing = Work::default().gate_wait(&lander, "demo").await?;
+    assert!(
+        missing
+            .as_deref()
+            .unwrap()
+            .contains("no automatic test claimed for old")
+    );
     let work = Work::default();
-    assert!(work.gates_running(&lander, "demo").await?);
+    assert_eq!(work.gate_wait(&lander, "demo").await?, missing);
     let mut run = json!({"repo":"demo","purpose":"gate","build":"old","kind":"release",
         "asked":{"event":{"kind":"evt.builder.built","build":"old"}},"status":"running"});
     let key = "doc.tester.run.release";
     let rev = tester.doc_create(key, run.clone()).await?;
-    assert!(work.gates_running(&lander, "demo").await?);
+    assert!(
+        work.gate_wait(&lander, "demo")
+            .await?
+            .unwrap()
+            .contains("queued or running for old")
+    );
     run["status"] = json!("pass");
     tester.doc_update(key, run, rev).await?;
-    assert!(!work.gates_running(&lander, "demo").await?);
+    assert_eq!(work.gate_wait(&lander, "demo").await?, None);
     Ok(())
 }

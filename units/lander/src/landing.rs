@@ -126,7 +126,7 @@ impl Remotes {
     pub async fn new(forge: GitEndpoint, mirror: GitEndpoint) -> Result<Self> {
         ensure!(forge.url != mirror.url, "landing requires a second host");
         Ok(Self {
-            ws: GitWorkspace::for_landing().await?,
+            ws: GitWorkspace::for_landing(&forge, &mirror).await?,
             forge,
             mirror,
         })
@@ -550,12 +550,17 @@ impl Remotes {
     /// Delete the staged ref of a change that landed, unless it holds another
     /// merge by now.
     pub async fn unstage(&self, staged: &Staged) -> Result<()> {
-        let name = landing_ref(staged.pr);
+        self.unstage_pair(staged.pr, &staged.merge).await
+    }
+
+    pub(crate) async fn unstage_pair(&self, pr: u64, merge: &str) -> Result<()> {
+        ensure!(pr > 0 && full_head(merge), "invalid staged ref");
+        let name = landing_ref(pr);
         let there = self.ws.remote_ref(&self.mirror, &name).await?;
-        if there.as_ref() != Some(&staged.merge) {
+        if there.as_deref() != Some(merge) {
             return Ok(());
         }
-        self.ws.delete_ref(&self.mirror, &name, &staged.merge).await
+        self.ws.delete_ref(&self.mirror, &name, merge).await
     }
 
     /// What can be checked before the evidence is read for the last time.

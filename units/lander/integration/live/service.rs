@@ -3638,8 +3638,9 @@ async fn a_lost_fence_is_not_judged_by_the_evidence_of_another_evt() -> Result<(
 #[tokio::test]
 async fn an_unreachable_mirror_reports_role_and_exit_without_the_url() -> Result<()> {
     let rig = Rig::new().await?;
-    let mut remote = rig.remote;
-    remote.mirror.url.push_str("-missing");
+    let mut mirror = rig.remote.mirror;
+    mirror.url.push_str("-missing");
+    let remote = Remotes::new(rig.remote.forge, mirror).await?;
     let error = remote
         .ws
         .remote_ref(&remote.mirror, MAIN)

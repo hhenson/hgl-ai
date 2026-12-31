@@ -26,14 +26,11 @@ impl Lander {
             let figures = self.settings.current().figures;
             {
                 let mut history = self.history.lock().await;
-                if history.recovery_pending() {
-                    history.configure(&figures);
-                    if let Err(e) = history.try_recovery().await {
-                        if e.is::<Remade>() {
-                            return Err(e);
-                        }
-                        tracing::warn!(why = %redact(&e.to_string()), "writer decision recovery failed");
+                if let Err(e) = history.maintain(&figures).await {
+                    if e.is::<Remade>() {
+                        return Err(e);
                     }
+                    tracing::warn!(why = %redact(&e.to_string()), "evidence maintenance failed");
                 }
             }
             let again = self.now() + seconds(figures.recheck_seconds);
@@ -102,6 +99,11 @@ impl Lander {
                 Ok((false, why)) => (retry, why),
                 Err(e) => (retry, Some(format!("{e:#}"))),
             };
+            // A normal gate wait must not change the retry or lease refresh interval.
+            let why = match (lane.gate_wait.take(), why) {
+                (Some(wait), Some(other)) => Some(beside(&wait, &other)),
+                (wait, other) => wait.or(other),
+            };
             self.note(&lane.repo, why);
             let next = self.now() + seconds(wait);
             let next = lane.train_recheck_at.map_or(next, |due| next.min(due));
@@ -135,6 +137,7 @@ impl Lander {
     pub(super) async fn round(&self, lane: &mut Lane) -> Result<(bool, Option<String>)> {
         lane.main_wait.clear();
         lane.train_recheck_at = None;
+        lane.gate_wait = None;
         lane.refused_push = false;
         let s = self.settings.current();
         let r = self.repo(&lane.repo);
@@ -475,13 +478,13 @@ impl Lander {
             file?;
             if lane.train_tip.is_none() && !asks.is_empty() {
                 self.flush_pending_gates(lane, &r, &s).await?;
-                if self
+                if let Some(wait) = self
                     .cancellations
-                    .gates_running(self.hub.as_ref(), &lane.repo)
+                    .gate_wait(self.hub.as_ref(), &lane.repo)
                     .await?
                 {
-                    self.hold_train(lane, &asks, "waiting for individual gates to finish")
-                        .await?;
+                    self.hold_train(lane, &asks, &wait).await?;
+                    lane.gate_wait = Some(wait);
                     return Ok(
                         self.finish_round(lane, false, more, trouble, unseen, behind, unrecorded)
                     );

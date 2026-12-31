@@ -109,6 +109,12 @@ impl History {
     /// A readable copy still lets the journal settle an earlier push. Only
     /// startup and maintenance can defer. A landing view needs the marker.
     pub(crate) async fn try_recovery(&mut self) -> Result<()> {
+        if !self.head.archived
+            && let Err(e) = self.archive_controls().await
+        {
+            let why = crate::redact::redact(&e.to_string());
+            tracing::warn!(%why, "control turn migration deferred");
+        }
         match Box::pin(self.recover_decisions()).await {
             Err(e) if e.is::<NotNow>() && e.is::<HubError>() => {
                 let why = crate::redact::redact(&e.to_string());
@@ -240,17 +246,7 @@ impl History {
                 &mut self.recovery.pages,
             )
             .await?;
-            (head.root, old) = match self
-                .index
-                .stage(head.root.as_ref(), changes, &mut created)
-                .await
-            {
-                Ok(update) => update,
-                Err(e) => {
-                    self.index.forget(created).await;
-                    return Err(e);
-                }
-            };
+            old = self.stage_index(&mut head, changes, &mut created).await?;
             head.indexed += found.len() as u64;
             head.facts += found.len() as u64;
         }
@@ -258,13 +254,7 @@ impl History {
             self.recovery.candidates.remove(&seq);
         }
         head.writer_decisions = true;
-        if let Err(e) = self.save_head(head).await {
-            // A lost acknowledgement can mean the new root is already live.
-            if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) {
-                self.index.forget(created).await;
-            }
-            return Err(e);
-        }
+        self.publish_index(head, created).await?;
         self.recovery = Recovery::default();
         self.index.forget(old).await;
         Ok(())

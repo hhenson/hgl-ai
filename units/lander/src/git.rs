@@ -166,6 +166,75 @@ pub struct GitEndpoint {
     pub auth: GitAuth,
 }
 
+fn remote_cause(stderr: &[u8]) -> &'static str {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    for (cause, patterns) in [
+        (
+            "name resolution failed",
+            &[
+                "could not resolve host",
+                "could not resolve hostname",
+                "name or service not known",
+            ][..],
+        ),
+        (
+            "authentication failed",
+            &[
+                "authentication failed",
+                "could not read username",
+                "returned error: 401",
+                "permission denied (publickey)",
+            ],
+        ),
+        (
+            "access denied",
+            &["returned error: 403", "permission denied"],
+        ),
+        (
+            "certificate check failed",
+            &["certificate verify failed", "ssl certificate problem"],
+        ),
+        (
+            "connection failed",
+            &[
+                "connection refused",
+                "failed to connect",
+                "connection timed out",
+            ],
+        ),
+        (
+            "repository unavailable",
+            &[
+                "repository not found",
+                "does not appear to be a git repository",
+            ],
+        ),
+    ] {
+        if patterns.iter().any(|&pattern| text.contains(pattern)) {
+            return cause;
+        }
+    }
+    "unknown remote failure"
+}
+
+#[cfg(test)]
+#[test]
+fn only_known_git_causes_leave_the_process() {
+    for (stderr, cause) in [
+        (
+            "fatal: Authentication failed for 'private'",
+            "authentication failed",
+        ),
+        (
+            "fatal: Could not resolve host: private",
+            "name resolution failed",
+        ),
+        ("remote: private", "unknown remote failure"),
+    ] {
+        assert_eq!(remote_cause(stderr.as_bytes()), cause);
+    }
+}
+
 impl GitEndpoint {
     pub fn unauthenticated(url: impl Into<String>) -> Self {
         Self {
@@ -178,7 +247,7 @@ impl GitEndpoint {
 /// Isolated bare Git workspace used for forge landings and release-back Git operations.
 pub struct GitWorkspace {
     dir: tempfile::TempDir,
-    disable_authenticated_redirects: bool,
+    landing_urls: Option<(String, String)>,
     timeout: Duration,
     /// See [Self::was_cut].
     cut: AtomicBool,
@@ -191,7 +260,7 @@ impl GitWorkspace {
             tempfile::tempdir().map_err(|_| invalid("cannot create temporary Git workspace"))?;
         let ws = Self {
             dir,
-            disable_authenticated_redirects: false,
+            landing_urls: None,
             timeout: GIT_TIMEOUT,
             cut: AtomicBool::new(false),
         };
@@ -202,10 +271,28 @@ impl GitWorkspace {
 
     /// The primary must stay at the checked repository, even on the same origin.
     /// The unauthenticated staging mirror retains normal Git transport behavior.
-    pub(super) async fn for_landing() -> Result<Self> {
+    pub(super) async fn for_landing(forge: &GitEndpoint, mirror: &GitEndpoint) -> Result<Self> {
         let mut ws = Self::new().await?;
-        ws.disable_authenticated_redirects = true;
+        ws.landing_urls = Some((forge.url.clone(), mirror.url.clone()));
         Ok(ws)
+    }
+
+    fn failure(&self, endpoint: &GitEndpoint, command: &str, out: &Output) -> anyhow::Error {
+        let role = match &self.landing_urls {
+            Some((forge, _)) if *forge == endpoint.url => "forge",
+            Some((_, mirror)) if *mirror == endpoint.url => "mirror",
+            _ => "remote",
+        };
+        let verb = match command {
+            "ls-remote" | "push" | "fetch" => command,
+            _ => "command",
+        };
+        invalid(format!(
+            "git {verb} failed on {} ({}, {})",
+            role,
+            out.status,
+            remote_cause(&out.stderr)
+        ))
     }
 
     /// How long each command has from now on.
@@ -482,7 +569,7 @@ impl GitWorkspace {
         } else if out.status.code() == Some(1) && rejected(&out.stdout, &refspec) {
             Ok(PushStatus::Rejected)
         } else {
-            Err(invalid("git push failed"))
+            Err(self.failure(endpoint, "push", &out))
         }
     }
 
@@ -824,10 +911,11 @@ impl GitWorkspace {
     ) -> Result<String> {
         let out = self.run_raw(args, endpoint, stdin).await?;
         if !out.status.success() {
-            return Err(invalid(format!(
-                "git {} failed",
-                args.first().copied().unwrap_or("command")
-            )));
+            let command = args.first().copied().unwrap_or("command");
+            if let Some(remote) = endpoint {
+                return Err(self.failure(remote, command, &out));
+            }
+            return Err(invalid(format!("git {command} failed")));
         }
         String::from_utf8(out.stdout).map_err(|_| invalid("git produced non-UTF-8 output"))
     }
@@ -839,6 +927,9 @@ impl GitWorkspace {
         stdin: Option<&[u8]>,
     ) -> Result<Output> {
         let mut cmd = self.base_command(endpoint)?;
+        if endpoint.is_some() {
+            cmd.env("LC_ALL", "C");
+        }
         cmd.args(args);
         let name = args.first().copied().unwrap_or("command");
         self.exec(cmd, stdin, name).await
@@ -916,7 +1007,7 @@ impl GitWorkspace {
             && let GitAuth::HttpAuthHeader(header) = &ep.auth
             && let Some(origin) = http_origin(&ep.url)?
         {
-            if self.disable_authenticated_redirects {
+            if self.landing_urls.is_some() {
                 cmd.args(["-c", "http.followRedirects=false"]);
             }
             cmd.env("GIT_CONFIG_COUNT", "1")

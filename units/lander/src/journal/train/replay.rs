@@ -150,8 +150,11 @@ async fn takeover_replays_the_original_units_suffix_and_receipt_after_each_event
                 }
             }
         }
-        let raw = kept.value()?;
         let count = if single { 1 } else { 2 };
+        let staged = kept.attempt.clone().unwrap();
+        kept.remember_refs(&staged);
+        assert_eq!(kept.unstage.len(), count);
+        let raw = kept.value()?;
         for cut in 0..=count {
             let restored = Journal::restore("demo", &raw)?;
             assert_eq!(restored.value()?, raw);

@@ -189,6 +189,7 @@ impl Journal {
         let mut kept = self.kept.clone();
         let ask = self.to_dispatch(&staged)?;
         let active = kept.queue.begin(&ask)?;
+        let owners = gate::Owners::default();
         let (decision, _) = gate
             .check(
                 self.hub.as_ref(),
@@ -198,6 +199,7 @@ impl Journal {
                 &mark,
                 proof,
                 None,
+                &owners,
                 &current_evt,
             )
             .await?;
@@ -227,6 +229,7 @@ impl Journal {
         kept.attempt = Some(record.clone());
         self.save(kept).await?;
         self.refresh().await?;
+        let owners = owners.next();
         let (current, facts) = gate
             .check(
                 self.hub.as_ref(),
@@ -236,6 +239,7 @@ impl Journal {
                 &record.mark,
                 proof,
                 None,
+                &owners,
                 &current_evt,
             )
             .await?;
@@ -244,14 +248,14 @@ impl Journal {
         (gate.held)().await?;
         let hub = self.hub.clone();
         let rules = current
-            .before_acceptance(hub.as_ref(), &facts, gate.settings)
+            .before_acceptance(hub.as_ref(), &facts, gate.settings, &owners.next())
             .await?;
         self.refresh().await?;
         crate::tier::require_current(gate.events, gate.passed, current_evt().await?)?;
         // The documents are read last, so a write during the tail read or
         // any earlier read changes a revision here. The receiver compares
         // each place again under its locks.
-        current.unchanged(hub.as_ref()).await?;
+        current.unchanged(hub.as_ref(), &owners.next()).await?;
         let land = Land {
             repo: None,
             issue: None,
@@ -269,7 +273,7 @@ impl Journal {
             record.scoped = Some(Box::new(mark.clone()));
             self.save_mark(&record).await?;
             // The save took time after the last read of the documents.
-            current.unchanged(hub.as_ref()).await?;
+            current.unchanged(hub.as_ref(), &owners.next()).await?;
             mark
         } else {
             Attempt::new(&record.primary, &record.nonce, Some(land))
@@ -632,18 +636,41 @@ impl Journal {
             }
         }
         kept.fences.retain(|f| !record.asks().any(|a| a.pr == f.pr));
+        kept.remember_refs(&record);
         record.state = State::Finished;
         kept.attempt = Some(record);
         self.save(kept).await
     }
 
-    /// After [Self::finish], also where only the public view is still owed. The ref
-    /// just takes room on the second host, and a host that hangs can outlast the lease.
-    pub async fn unstage(&self, remote: &Remotes) {
-        if let Some(Record { staged, .. }) = self.record().filter(|r| r.state == State::Finished)
-            && let Err(e) = remote.unstage(staged).await
-        {
-            tracing::warn!(pr = staged.pr, why = %e, "staged ref not deleted");
+    /// Retry across restarts. A lost reply leaves the pair for another conditional delete.
+    pub async fn unstage(&mut self, remote: &Remotes) -> Result<()> {
+        if self.kept.unstage.is_empty() {
+            return Ok(());
+        }
+        let mut kept = self.kept.clone();
+        for pair @ (pr, merge) in &self.kept.unstage {
+            match remote.unstage_pair(*pr, merge).await {
+                Ok(()) => {
+                    kept.unstage.remove(pair);
+                }
+                Err(e) => {
+                    tracing::warn!(pr, why = %e, "staged ref not deleted");
+                    break;
+                }
+            }
+        }
+        if kept.unstage != self.kept.unstage {
+            self.save(kept).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Kept {
+    pub(super) fn remember_refs(&mut self, record: &Record) {
+        let prefix = record.prefix().map(|member| &member.staged);
+        for staged in prefix.chain([&record.staged]) {
+            self.unstage.insert((staged.pr, staged.merge.clone()));
         }
     }
 }

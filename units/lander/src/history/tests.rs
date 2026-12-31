@@ -227,8 +227,10 @@ async fn rotating_index(current: bool) -> Result<()> {
     };
     let ((), (mut standby, deferred)) =
         tokio::try_join!(biased; writer, History::checked(own, &figures))?;
-    assert!(deferred);
+    assert!(deferred && standby.verify_index);
     assert_eq!(standby.recovery_pending(), !current);
+    standby.maintain(&figures).await?;
+    assert!(!standby.verify_index);
     assert!(standby.mended().is_none());
     assert_eq!(standby.through(), 6);
     assert_eq!(seen(&mut standby, 1).await.0, [1, 2, 3, 4, 5, 6]);
@@ -2158,6 +2160,31 @@ async fn a_control_turn_stays_archived_without_a_page_read_for_a_judgement() -> 
     assert_eq!(h.head.indexed, 1);
     assert_eq!(seen(&mut h, 1).await.0, [2]);
     assert_eq!(h.read.len(), 0);
+
+    // Reopen with the former wildcard mapping, then with its migration saved.
+    let mut legacy = h.head.clone();
+    legacy.archived = false;
+    let archive = fact_key("archive", 1);
+    let page = h.index.get(legacy.root.as_ref(), &archive).await?.unwrap();
+    let changes = Changes::from([
+        (archive.clone(), None),
+        (fact_key("*#*", 1), Some(page.clone())),
+    ]);
+    let (root, old) = h.index.update(legacy.root.as_ref(), changes).await?;
+    legacy.root = root;
+    h.save_head(legacy).await?;
+    h.index.forget(old).await;
+    assert!(load(&hub).await.head.archived);
+    let mut reopened = load(&hub).await;
+    assert_eq!(
+        reopened
+            .index
+            .get(reopened.head.root.as_ref(), &archive)
+            .await?,
+        Some(page)
+    );
+    assert_eq!(seen(&mut reopened, 1).await.0, [2]);
+    assert_eq!(reopened.read.len(), 0);
     Ok(())
 }
 

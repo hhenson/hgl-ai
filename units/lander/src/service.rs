@@ -214,6 +214,7 @@ struct Lane {
     /// Why the last formation that tried an ask left it out of the gate.
     passed_over: BTreeMap<String, String>,
     train_recheck_at: Option<Time>,
+    gate_wait: Option<String>,
     refused_push: bool,
     /// Synthetic gate heads must never be treated as old PR heads.
     train_tip: Option<String>,
@@ -262,6 +263,7 @@ impl Lane {
             main_wait: BTreeMap::new(),
             passed_over: BTreeMap::new(),
             train_recheck_at: None,
+            gate_wait: None,
             refused_push: false,
             train_tip: None,
             kept: None,
@@ -762,10 +764,9 @@ impl Lander {
             }
             let finished = journal.finish(remotes).await;
             show(journal);
-            journal.unstage(remotes).await;
             finished?;
         }
-        Ok(())
+        journal.unstage(remotes).await
     }
 
     pub async fn open(hub: Arc<dyn Hub>, site: Box<dyn Site>, settings: Live) -> Result<Arc<Self>> {
