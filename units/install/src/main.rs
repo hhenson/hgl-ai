@@ -786,7 +786,9 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
             report!("install programs [--root DIR] [--contracts] [--replace] [ROLE...]");
-            report!("install deploy-setup [--repo NAME] [--root DIR] [--units DIR]");
+            report!(
+                "install deploy-setup [--units A,B|none] [--observe C,D|none] [--repo NAME] [--root DIR] [--places DIR]"
+            );
             report!(
                 "install deploy-setup [--repo NAME] [--key KEY] [--build FILE] [--root DIR] (in the seat home of a Mac)"
             );
