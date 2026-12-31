@@ -86,10 +86,22 @@ impl Process {
         self.handle.signal(sig)
     }
 
+    /// Check that a read by PID still refers to this process.
+    pub fn verify(&self) -> io::Result<()> {
+        self.handle.still(self.pid)
+    }
+
+    /// The Darwin unique ID used by recorded commands.
+    #[cfg(target_os = "macos")]
+    pub fn start_token(&self) -> io::Result<u64> {
+        self.verify()?;
+        Ok(self.handle.unique_id())
+    }
+
     /// Check the identity after looking up the session by numeric PID.
     pub fn session(&self) -> io::Result<u32> {
         let sid = session_id(self.pid)?;
-        self.handle.still(self.pid)?;
+        self.verify()?;
         Ok(sid)
     }
 }
@@ -113,7 +125,9 @@ impl Session {
     /// The leader must have called setsid. Supply the budget for KILL and
     /// verification. A handle from before PID reuse cannot pin a new session.
     pub fn pin(leader: Process, wait: Duration) -> io::Result<Self> {
-        if leader.session()? != leader.pid || session_id(0)? == leader.pid {
+        let sid = session_id(leader.pid)?;
+        leader.handle.held(leader.pid)?;
+        if sid != leader.pid || session_id(0)? == leader.pid {
             return Err(io::Error::other("expected a separate session leader"));
         }
         Ok(Self {
@@ -124,17 +138,23 @@ impl Session {
 
     /// TERM once per process, then repeatedly KILL after grace. Two complete
     /// empty scans verify exit. The budgets exclude a final verification.
-    pub fn cleanup(mut self, grace: Duration) -> io::Result<()> {
+    pub fn cleanup(self, grace: Duration) -> io::Result<()> {
+        self.cleanup_with_kill_status(grace).map(|_| ())
+    }
+
+    /// Drain the session and report whether KILL was delivered.
+    pub fn cleanup_with_kill_status(mut self, grace: Duration) -> io::Result<bool> {
         self.finish(grace)
     }
 
-    fn finish(&mut self, grace: Duration) -> io::Result<()> {
+    fn finish(&mut self, grace: Duration) -> io::Result<bool> {
         let Some(leader) = self.leader.take() else {
-            return Ok(());
+            return Ok(false);
         };
         let start = Instant::now();
         let mut known = HashSet::new();
         let mut sent = HashMap::new();
+        let mut killed = false;
         drain(
             grace,
             self.wait,
@@ -152,6 +172,7 @@ impl Session {
                     |p| {
                         if let Some(s) = sig {
                             p.signal(s)?;
+                            killed |= s == libc::SIGKILL;
                             if s == libc::SIGTERM {
                                 delivered.push((p.pid, p));
                             }
@@ -165,7 +186,8 @@ impl Session {
             },
             || start.elapsed(),
             std::thread::sleep,
-        )
+        )?;
+        Ok(killed)
     }
 }
 

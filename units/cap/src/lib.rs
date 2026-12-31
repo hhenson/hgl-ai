@@ -1125,6 +1125,10 @@ impl CapCommand {
                 return Err(e);
             }
         };
+        let session_leader = self
+            .drain_session
+            .then(|| hgl_ai_kit::session::Process::open(child.id()).ok())
+            .flatten();
         let started = Instant::now();
         let hard_deadline = self.spec.time.map(|time| HardDeadline {
             elapsed: time,
@@ -1148,6 +1152,7 @@ impl CapCommand {
             author: None,
             pgid,
             session: self.drain_session,
+            session_leader,
             #[cfg(target_os = "linux")]
             refusal: step.map(|step| step.started()),
             #[cfg(target_os = "macos")]
@@ -1236,6 +1241,7 @@ pub struct CapChild {
     /// It leads a session that is a recorded command's container: what is left in it is
     /// signalled when it exits, before it is reaped.
     session: bool,
+    session_leader: Option<hgl_ai_kit::session::Process>,
     /// Says why a sandboxed command was not started.
     #[cfg(target_os = "linux")]
     refusal: Option<sandbox::Refusal>,
@@ -1834,15 +1840,26 @@ impl CapChild {
                     let refused = !procs::readable();
                     #[cfg(not(target_os = "macos"))]
                     let refused = false;
-                    let drained = if refused {
+                    let members = membership(self.author.as_ref());
+                    // The shared drain covers a private session. A subreaper or scope
+                    // can also own processes that left it.
+                    let pinned = if !refused
+                        && !members.subreaper
+                        && members.helper.is_none()
+                        && scope_cg.is_none()
+                    {
+                        self.session_leader.take().and_then(|leader| {
+                            hgl_ai_kit::session::Session::pin(leader, REPORT_GRACE).ok()
+                        })
+                    } else {
+                        None
+                    };
+                    let drained = if let Some(session) = pinned {
+                        session.cleanup_with_kill_status(remaining)
+                    } else if refused {
                         drain_group(&mut self.child, remaining)
                     } else {
-                        drain_session(
-                            me,
-                            remaining,
-                            membership(self.author.as_ref()),
-                            scope_cg.as_deref(),
-                        )
+                        drain_session(me, remaining, members, scope_cg.as_deref())
                     };
                     if matches!(drained, Ok(true)) {
                         phase = Phase::Kill(Instant::now());
