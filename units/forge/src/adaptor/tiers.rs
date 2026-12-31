@@ -6,7 +6,7 @@ use super::{
     ForgejoForge, Ingress,
     due::{Due, Job, Trouble},
     figures::Source,
-    missed::Missed,
+    missed::{Missed, Which},
     ready,
 };
 use crate::{
@@ -124,6 +124,11 @@ impl Tiers {
         }
     }
 
+    /// How far the read of EVT is, while one runs.
+    pub fn reading(&self) -> Option<String> {
+        self.missed.reading()
+    }
+
     pub fn check(&self) -> Check {
         let (Figures { retry_s }, wrong) = self.figures.now();
         let figures = format!("retry_s {retry_s}");
@@ -179,17 +184,24 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, wanted: &Wanted) -> Result<(), H
 // newer one, changes nothing.
 async fn save(hub: &dyn Hub, wanted: &Wanted) -> Result<bool, HubError> {
     let key = wanted.key();
-    match hub.doc_get(&key).await? {
-        None => hub.doc_create(&key, json!(wanted)).await?,
-        Some(doc) => {
-            let saved = serde_json::from_value::<Wanted>(doc.value).ok();
-            if let Some(saved) = saved.filter(|saved| saved.at >= wanted.at) {
-                return Ok(!saved.settled);
+    loop {
+        let written = match hub.doc_get(&key).await? {
+            None => hub.doc_create(&key, json!(wanted)).await,
+            Some(doc) => {
+                let saved = serde_json::from_value::<Wanted>(doc.value).ok();
+                if let Some(saved) = saved.filter(|saved| saved.at >= wanted.at) {
+                    return Ok(!saved.settled);
+                }
+                hub.doc_update(&key, json!(wanted), doc.revision).await
             }
-            hub.doc_update(&key, json!(wanted), doc.revision).await?
+        };
+        match written {
+            Ok(_) => return Ok(true),
+            // Another adaptor that starts, or the worker, wrote it meanwhile: look again.
+            Err(HubError::Conflict { .. }) => (),
+            Err(error) => return Err(error),
         }
-    };
-    Ok(true)
+    }
 }
 
 /// Before the first event: what a stop left, and each decision in EVT since the last
@@ -204,8 +216,17 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
             ingress.tiers.due.add(key, hub.clock().now());
         }
     }
-    let missed = &ingress.tiers.missed;
-    let mut scan = missed.scan(hub).await.map_err(unread)?;
+    catch_up(ingress, Which::All).await
+}
+
+/// Save each tier decision in EVT since the last one that was saved.
+pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<()> {
+    let hub = ingress.hub.as_ref();
+    let unread = |_| crate::invalid("could not read the tier decisions");
+    let scan = ingress.tiers.missed.scan(hub, which).await;
+    let Some(mut scan) = scan.map_err(unread)? else {
+        return Ok(());
+    };
     while let Some(msg) = scan.next().await.map_err(unread)? {
         // One that is not valid is refused when it is delivered.
         if let Ok(Some(wanted)) = wanted(&msg) {

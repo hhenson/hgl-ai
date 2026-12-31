@@ -1,0 +1,7 @@
+{
+  "args": ["--tests", "drain", "--custom", "--json"],
+  "exit": 1,
+  "result": {
+    "error": "--custom compiles tests against a build that passed, and the build of this ask failed: leave it out"
+  }
+}

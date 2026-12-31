@@ -456,6 +456,23 @@ that no build started, and the path count, order and uniqueness.
 `reader-bad` examples exercise these reader checks, which the schema
 vocabulary cannot fully express.
 
+## An author's own build that did not run
+
+`note.build.v2` and `note.test.v2` tell an implementor that its own `iterate` build, or the tests planned with it, did not run, and why (hgl-ai#7373).
+A pass or a failure stays v1 of either note.
+Each v2 note ends the wait of its ask, so the author can put the cause right or ask for the same build again.
+For Ready, a gate, a run asked for directly and every other role, a build or a run that did not run still gives no note.
+
+Deploy the readers first: the bridge, which ends the wait, roles, which shows the reason, and state, which drops the wait that it shows.
+A bridge or roles from before v2 refuses the notes, and the wait would stay.
+Then the builder and the tester send the notes.
+They write `note_owed` in the record of the build or the run with its end, so that the bridge lets no assignment end the wait before the note does.
+A record without it, from before they send, leaves that rule as it was.
+Last, the coordinator stops asking for such a build or run again.
+If it stopped before the notes are sent, the author would get neither a new try nor a note.
+Until it stops, it asks nothing once the bridge no longer lists the ask.
+If it asks again before the note is admitted, the bridge refuses that note, since a later attempt is in force, and the new attempt sends its own.
+
 ## Flow at join and landing
 
 The examples for issue 691 in `demo` follow one head. The task waits for
