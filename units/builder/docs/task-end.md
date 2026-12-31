@@ -73,6 +73,36 @@ from starting again, but none that was asked for in an EVT made since its last w
 
 A place that only a turn had is the bridge's to clear.
 
+<a id="left-places"></a>
+### Left places
+
+The builder looks for the places of finished tasks that no end removes any more, after each change and every `waits.left_look` (hgl-ai#7349).
+It writes them to `doc.builder.left.<host>`, each with its reason, its size, whether it is in use and since when its task is over.
+`hgl-ai build status` alone shows a line for each host: how many, how large, the oldest and the reasons.
+`hgl-ai build left [HOST]` lists the places.
+The `left places` check of `health` warns while there is one.
+
+A place is on the list if State does not have its task open, and one of these holds:
+
+- the task's record has `left` or `waiting_for_salvage`;
+- the record says `done`, and the place still stands;
+- a build of the task had the place here, no end of the task is on record for this host, and State has the task closed.
+  So it is with a place from before builders removed places by their opening (#6654), and where the end never came here.
+
+A place whose removal is still owed is not on it, nor one with a build that has not ended.
+This list proves no end, and the builder removes nothing by it.
+
+The size is the length of the files, a file with several names once.
+Where files are compressed or share blocks as clones, as on APFS, a removal frees less.
+A place is measured once, when it is found.
+With a remote executor no size is known.
+
+`hgl-ai build override tree-remove --left HOST --reason TEXT` asks for each place on the list as `override tree-remove PLACE` does, one after the other, and tells what came of each.
+Each has its own request and record, and tree saves what is not on the forge and refuses a place in use.
+Right before each request the command reads State again: the place of a task that is open by then stays.
+A task that is opened again between that read and tree's removal can lose its idle place, as with the override for one place; its work is saved.
+After a request without an answer the command asks for no more. Run it again for the rest.
+
 If tree reports `not-on-forge`, the builder acknowledges the event and saves the pending
 cleanup. The task's logs and artifacts remain available across restarts,
 as they do for a place that is left.

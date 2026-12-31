@@ -101,6 +101,10 @@ pub struct Waits {
     /// How long such a claim may wait for its build before the log and `health` warn of it.
     #[serde(with = "text")]
     pub claim_late: Duration,
+    /// Between two looks for the places of finished tasks that nothing removes any more,
+    /// beside the look after each change.
+    #[serde(with = "text")]
+    pub left_look: Duration,
     /// How long the copy of an artifact is tried again after a fault of the host. 0: once.
     #[serde(with = "text")]
     pub artifact_copy: Duration,
@@ -151,6 +155,7 @@ impl Default for Waits {
             claim_look: Duration::from_secs(120),
             // A release waits for the builds of its packages first.
             claim_late: Duration::from_secs(3600),
+            left_look: Duration::from_secs(600),
             artifact_copy: Duration::from_secs(60),
             artifact_retry: Duration::from_secs(5),
             fault_known: Duration::from_secs(7 * 86400),
@@ -220,6 +225,7 @@ impl Waits {
                 "look_retry" => &mut waits.look_retry,
                 "claim_look" => &mut waits.claim_look,
                 "claim_late" => &mut waits.claim_late,
+                "left_look" => &mut waits.left_look,
                 "artifact_copy" => &mut waits.artifact_copy,
                 "artifact_retry" => &mut waits.artifact_retry,
                 "fault_known" => &mut waits.fault_known,
@@ -283,6 +289,7 @@ impl Waits {
         within("transfer_idle", self.transfer_idle, 1, 86400)?;
         within("claim_look", self.claim_look, 1, 3600)?;
         within("claim_late", self.claim_late, 60, 7 * 86400)?;
+        within("left_look", self.left_look, 60, 86400)?;
         within("artifact_copy", self.artifact_copy, 0, 600)?;
         within("artifact_retry", self.artifact_retry, 1, 60)?;
         within("fault_known", self.fault_known, 3600, 90 * 86400)?;

@@ -266,6 +266,7 @@ impl Worker {
             bail!("{reason}");
         }
         let result = plan.get("answer").with_context(missing)?;
+        self.left_changed();
         if let Some(issue) = issue {
             let handled = self
                 .finish_salvage(h, repo, issue, &plan["target"], id)

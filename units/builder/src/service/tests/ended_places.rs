@@ -1483,3 +1483,155 @@ async fn an_end_whose_landing_left_evt_with_no_artifacts_on_record_is_left() {
         assert!(row["left"].is_string() && row["done"].is_null(), "{row}");
     }
 }
+
+/// State's document of the task, closed or open.
+async fn state_says(site: &Ended, issue: u64, closed: bool) {
+    let mut task = json!({"repo":"demo","issue":issue,"folded":{"place":1,"id":"e"}});
+    if closed {
+        task["closed_at"] = "2026-12-28T10:00:00Z".into();
+    }
+    let name = format!("doc.state.task.demo.{issue}");
+    let state = site.memory.connect("state");
+    owner::replace(&state, &name, task).await.unwrap();
+}
+
+/// Tree's row of a place of 1 MiB below `root`.
+fn standing(root: &std::path::Path, issue: u64) -> Value {
+    let dir = root.join(format!("demo-{issue}"));
+    std::fs::create_dir_all(dir.join("build")).unwrap();
+    std::fs::write(dir.join("build/out"), vec![1; 1 << 20]).unwrap();
+    json!({"key":format!("host-a=demo={issue}"),"kind":"task","host":"host-a","path":dir,
+        "task":{"repo":"demo","issue":issue},"created_at":"20261228T090000Z","life":0})
+}
+
+async fn left_doc(site: &Ended) -> Value {
+    site.worker.look_at_left(site.h.as_ref()).await.unwrap();
+    let name = format!("{}host-a", left::LEFT);
+    site.h.doc_get(&name).await.unwrap().unwrap().value
+}
+
+/// hgl-ai#7349: a left place is told with its size and reason until the operator's override
+/// removes it. That one saves what is not on the forge.
+#[tokio::test(start_paused = true)]
+async fn a_left_place_is_told_with_its_reason_and_size_until_it_is_removed() {
+    let site = Ended::again().await;
+    let places = tempfile::tempdir().unwrap();
+    let row = standing(places.path(), 12);
+    site.script.tree.lock().unwrap().list = Some(json!([row]));
+    assert!(site.worker.left_check().is_none());
+    site.build(FIRST, "pass", None, None).await;
+    let end = site.end("closed", 50).await;
+    site.handle(&end).await;
+
+    let told = left_doc(&site).await;
+    assert_eq!(
+        (&told["count"], &told["unmeasured"]),
+        (&json!(1), &json!(0))
+    );
+    let place = &told["places"][0];
+    assert_eq!(place["place"], TASK);
+    assert_eq!(place["reason"], site.row().await["left"]);
+    assert!(place["size_bytes"].as_u64().unwrap() >= 1 << 20, "{place}");
+    assert_eq!(told["size_bytes"], place["size_bytes"]);
+    assert_eq!(told["oldest"], place["since"]);
+    let check = site.worker.left_check().unwrap();
+    assert_eq!(check.level, hgl_ai_kit::Level::Warn);
+    assert!(check.fix.unwrap().contains("tree-remove --left host-a"));
+
+    // A place that is known is not measured again.
+    std::fs::remove_dir_all(places.path().join("demo-12")).unwrap();
+    assert_eq!(left_doc(&site).await["size_bytes"], told["size_bytes"]);
+    // The task is open again: its place is not left.
+    state_says(&site, 12, false).await;
+    assert_eq!(left_doc(&site).await["count"], 0);
+    state_says(&site, 12, true).await;
+    assert_eq!(left_doc(&site).await["count"], 1);
+
+    let (ask, ov) = salvage_request(&site);
+    let unpushed = |set: Option<bool>| {
+        let mut tree = site.script.tree.lock().unwrap();
+        let place = tree.place.as_mut().unwrap();
+        place.unpushed = set.unwrap_or(place.unpushed);
+        place.unpushed
+    };
+    unpushed(Some(true));
+    site.worker.way(site.h.clone(), &ask, &ov).await.unwrap();
+    let removed = site.script.tree.lock().unwrap().removed.clone();
+    assert_eq!(removed, [format!("{TASK} --salvage --id ask --life 7")]);
+    assert!(!unpushed(None));
+    site.script.tree.lock().unwrap().list = Some(json!([]));
+    assert_eq!(left_doc(&site).await["count"], 0);
+    assert_eq!(
+        site.worker.left_check().unwrap().level,
+        hgl_ai_kit::Level::Ok
+    );
+}
+
+/// The places from before the ends were proven by an opening have no `left` on record. State
+/// tells that their tasks are closed, which removes nothing by itself.
+#[tokio::test(start_paused = true)]
+async fn a_finished_place_that_no_end_is_on_record_for_is_told_too() {
+    let site = Ended::new().await;
+    let places = tempfile::tempdir().unwrap();
+    // 12: no end. 13: done, and it stands. 14: open. 15: a removal is owed. 16: no build here.
+    // 17: a build that has not ended. 18: State has no such task. 19: unpushed work.
+    let issues = 12..=19;
+    let mut rows: Vec<_> = issues.map(|n| standing(places.path(), n)).collect();
+    rows[0]["user"] = json!({"kind":"build","build":SECOND});
+    let mut gate = standing(places.path(), 12);
+    gate["key"] = "host-a=demo=12=gate".into();
+    gate["path"] = places.path().join("none").to_str().unwrap().into();
+    rows.push(gate);
+    let pool = crate::lane::FIRST_POOL_TREE;
+    rows.push(standing(places.path(), pool));
+    rows.push(json!({"key":"host-a=demo","kind":"main","host":"host-a","repo":"demo"}));
+    site.script.tree.lock().unwrap().list = Some(rows.into());
+    for n in [12, 13, 14, 15, 17, 18, 19, pool] {
+        let id = format!("20261218-163500-{:06x}", n % 1000);
+        let status = if n == 17 { "running" } else { "pass" };
+        site.build(&id, status, None, None).await;
+        site.change(&id, |r| r["issue"] = n.into()).await;
+    }
+    for n in 12..=19 {
+        if n != 18 {
+            state_says(&site, n, n != 14).await;
+        }
+    }
+    for (n, fields) in [
+        (13, json!({"done":true})),
+        (15, json!({})),
+        (19, json!({"waiting_for_salvage":true})),
+    ] {
+        let mut row = ended_with(site.h.as_ref(), 50, json!([])).await;
+        row["repo"] = "demo".into();
+        row["issue"] = n.into();
+        for (k, v) in fields.as_object().unwrap() {
+            row[k] = v.clone();
+        }
+        let name = landing::landing(site.h.as_ref(), "demo", n);
+        site.h.doc_create(&name, row).await.unwrap();
+    }
+    let told = left_doc(&site).await;
+    let mut found: Vec<_> = told["places"].as_array().unwrap().iter().collect();
+    found.sort_by_key(|p| p["issue"].as_u64());
+    let shown: Vec<_> = found
+        .iter()
+        .map(|p| (p["issue"].as_u64().unwrap(), p["in_use"] == true))
+        .collect();
+    assert_eq!(shown, [(12, true), (13, false), (19, false)]);
+    assert!(found[0]["reason"].as_str().unwrap().contains("no end"));
+    assert_eq!(found[0]["since"], "20261228T100000Z");
+    assert!(
+        found[1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("still stands")
+    );
+    assert!(
+        found[2]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not on the forge")
+    );
+    assert!(site.script.tree.lock().unwrap().removed.is_empty());
+}

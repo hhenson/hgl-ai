@@ -528,6 +528,95 @@ pub fn resources(rows: &[Value]) -> String {
     format_table(&RESOURCE_COLUMNS, &cells)
 }
 
+const LEFT_COLUMNS: [(&str, bool); 5] = [
+    ("HOST", false),
+    ("PLACES", true),
+    ("SIZE", true),
+    ("OLDEST", false),
+    ("REASON", false),
+];
+
+const PLACE_COLUMNS: [(&str, bool); 5] = [
+    ("PLACE", false),
+    ("SIZE", true),
+    ("SINCE", false),
+    ("IN USE", false),
+    ("REASON", false),
+];
+
+/// The size of all left places of a host, and how many of them have none yet.
+pub(crate) fn left_size(host: &Value) -> String {
+    let known = size(host["size_bytes"].as_u64().unwrap_or(0));
+    match host["unmeasured"].as_u64().unwrap_or(0) {
+        0 => known,
+        n => format!("{known} and {n} not measured"),
+    }
+}
+
+/// `build status` alone: the places that each builder has left, one line a host.
+pub fn left_hosts(rows: &[Value]) -> String {
+    if rows.is_empty() {
+        return "no builder has told of left places\n".into();
+    }
+    let cells: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let reasons = row["reasons"].as_object().into_iter().flatten();
+            let reasons: Vec<_> = reasons
+                .map(|(why, n)| format!("{n}: {}", clean(why, 120)))
+                .collect();
+            [
+                clean(row["host"].as_str().unwrap_or("-"), 80),
+                row["count"].as_u64().unwrap_or(0).to_string(),
+                left_size(row),
+                row["oldest"].as_str().unwrap_or("-").to_owned(),
+                match reasons.is_empty() {
+                    true => "-".into(),
+                    false => reasons.join("; "),
+                },
+            ]
+        })
+        .collect();
+    let mut out = String::from("places of finished tasks that no end removes\n");
+    out.push_str(&format_table(&LEFT_COLUMNS, &cells));
+    out.push_str(&left_ways(rows));
+    out
+}
+
+/// `build left`: each left place, the oldest of a host first.
+pub fn left(rows: &[Value]) -> String {
+    let places = rows.iter().flat_map(|row| row["places"].as_array());
+    let cells: Vec<_> = places
+        .flatten()
+        .map(|place| {
+            let text = |k: &str| place[k].as_str().unwrap_or("-").to_owned();
+            [
+                clean(&text("place"), 160),
+                place["size_bytes"].as_u64().map_or("-".into(), size),
+                text("since"),
+                if place["in_use"] == true { "yes" } else { "no" }.into(),
+                clean(&text("reason"), 160),
+            ]
+        })
+        .collect();
+    if cells.is_empty() {
+        return "no left places\n".into();
+    }
+    format_table(&PLACE_COLUMNS, &cells) + &left_ways(rows)
+}
+
+fn left_ways(rows: &[Value]) -> String {
+    let left = rows.iter().filter(|row| row["count"].as_u64() > Some(0));
+    left.filter_map(|row| row["host"].as_str())
+        .map(|host| {
+            format!(
+                "remove those of {host}: {}\n",
+                crate::service::left::way_out(host)
+            )
+        })
+        .collect()
+}
+
 fn resource_status(row: &Value, has_in_force: bool) -> String {
     let mut notes = Vec::new();
     if let Some(refused) = row["refused"].as_object() {
@@ -1984,6 +2073,7 @@ keep_limit         1d
 keep_sweep         1m
 kept_bytes         68719476736
 kept_retry         30s
+left_look          10m
 look_retry         30s
 owner_retry        30s
 ready_ask          30s

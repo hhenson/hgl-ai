@@ -319,7 +319,7 @@ fn salvage_of(row: &Value) -> Value {
 }
 
 /// Whether the cleanup by `row` is over, or waits for the operator.
-fn settled(row: &Value) -> bool {
+pub(super) fn settled(row: &Value) -> bool {
     row["done"] == true || row["waiting_for_salvage"] == true || row["left"].is_string()
 }
 
@@ -1326,7 +1326,12 @@ impl Worker {
                 None => h.doc_create(&name, row).await,
             };
             match wrote {
-                Ok(_) => return Ok(name),
+                Ok(_) => {
+                    if part["left"].is_string() {
+                        self.left_changed();
+                    }
+                    return Ok(name);
+                }
                 Err(HubError::Conflict { .. }) => continue,
                 Err(e) => return Err(e.into()),
             }
@@ -1746,6 +1751,7 @@ impl Worker {
         warn_left(&format!("{}={repo}={issue}", self.lane.cfg.host), why);
         row.value["left"] = why.into();
         h.doc_update(&row.name, row.value, row.revision).await?;
+        self.left_changed();
         Ok(Cleanup::Settled)
     }
 
@@ -1860,6 +1866,7 @@ impl Worker {
                         `hgl-ai build override tree-remove {place} --reason TEXT`, which saves the work");
                     row.value["waiting_for_salvage"] = true.into();
                     h.doc_update(name, row.value, row.revision).await?;
+                    self.left_changed();
                     return Ok(Cleanup::Settled);
                 }
                 Err(e) => return Err(e),
