@@ -2056,7 +2056,9 @@ impl Hub for MemoryClient {
         Ok(state.writes[start..]
             .iter()
             .rev()
-            .find(|w| w.name == name && w.revision == revision)
+            .filter(|w| w.name == name)
+            .take(super::nats::HISTORY as usize)
+            .find(|w| w.revision == revision)
             .map(doc_of))
     }
 
