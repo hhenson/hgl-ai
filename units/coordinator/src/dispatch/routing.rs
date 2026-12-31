@@ -1334,7 +1334,7 @@ impl Handling<'_> {
         if !j.row.followed {
             return Ok(());
         }
-        let row = &mut j.row;
+        let row = &mut *j.row;
         if !row.work.ended && row.closing.replay.is_none() && row.review.active() {
             let scope = Some(format!("served-{}", crate::review::scope(&row.task)));
             // A cut one can be out already, under the same ID.
@@ -1403,9 +1403,7 @@ impl Handling<'_> {
         Ok(j.row.held)
     }
 
-    /// [`Self::routed`] on the heap. A debug build makes a future on the stack before
-    /// it moves it there. In a call of its own that room is free again before the
-    /// future runs, which it is not where an async function boxes it.
+    /// [`Self::routed`] on the heap, as [`boxed`] does it.
     fn boxed_routed<'b>(
         &'b self,
         hub: &'b dyn Hub,
@@ -1435,14 +1433,14 @@ impl Handling<'_> {
                 hub.publish(decision).await?;
             }
             aside.published = true;
-            Self::publish_review(hub, &j.row).await?;
+            boxed(|| Self::publish_review(hub, &j.row)).await?;
             rev = j.save(hub, Some(rev)).await?;
         }
         j.row.forge_conflicts = tuning.forge_conflicts == 1;
-        self.judge_kept(hub, &mut j, &mut rev).await?;
+        boxed(|| self.judge_kept(hub, &mut j, &mut rev)).await?;
         // A repeated request takes its place before anything is judged by it.
-        rev = Box::pin(self.finish_review(hub, &mut j, rev, trigger)).await?;
-        self.see_held(hub, &mut j, &mut rev, trigger).await?;
+        rev = boxed(|| self.finish_review(hub, &mut j, rev, trigger)).await?;
+        boxed(|| self.see_held(hub, &mut j, &mut rev, trigger)).await?;
         // The NOTE write can have succeeded just before a lost reply or
         // failed pool save. Recover its request even when today's policy
         // would choose a different reviewer, or the PR has moved on.
@@ -1479,20 +1477,20 @@ impl Handling<'_> {
         }
         // The recovered request bounds the history its answer needs. Read it
         // before parking, since EVT can expire those places before the wake.
-        if self.prove(hub, task, &mut j).await? {
+        if boxed(|| self.prove(hub, task, &mut j)).await? {
             rev = j.save(hub, Some(rev)).await?;
         }
-        let pin_check = j.row.recheck_pin(hub, &tuning).await?;
+        let pin_check = boxed(|| j.row.recheck_pin(hub, &tuning)).await?;
         if matches!(pin_check, pin::Recheck::Removed) {
             rev = j.save(hub, Some(rev)).await?;
         }
-        self.settle(hub, &mut j, &mut rev).await?;
-        Box::pin(self.settle_read(hub, &mut j, &mut rev)).await?;
-        self.hand_back(hub, &mut j, &mut rev, trigger).await?;
-        Box::pin(self.run_again(hub, &mut j, &mut rev, trigger)).await?;
-        Box::pin(self.fail_over(hub, &mut j, &mut rev, trigger)).await?;
-        Box::pin(self.tell_unbuilt(hub, &mut j, &mut rev, trigger)).await?;
-        self.tell_controller(hub, &mut j, &mut rev).await?;
+        boxed(|| self.settle(hub, &mut j, &mut rev)).await?;
+        boxed(|| self.settle_read(hub, &mut j, &mut rev)).await?;
+        boxed(|| self.hand_back(hub, &mut j, &mut rev, trigger)).await?;
+        boxed(|| self.run_again(hub, &mut j, &mut rev, trigger)).await?;
+        boxed(|| self.fail_over(hub, &mut j, &mut rev, trigger)).await?;
+        boxed(|| self.tell_unbuilt(hub, &mut j, &mut rev, trigger)).await?;
+        boxed(|| self.tell_controller(hub, &mut j, &mut rev)).await?;
         if self.landing.followed(&task.repo) {
             // What went out is settled above. Nothing new does, and nothing
             // wakes the task for it.
@@ -1505,7 +1503,7 @@ impl Handling<'_> {
             allowance::set(hub, task, None).await?;
             return Ok(ControlFlow::Break(None));
         }
-        self.resume_served(hub, &mut j, &mut rev, trigger).await?;
+        boxed(|| self.resume_served(hub, &mut j, &mut rev, trigger)).await?;
         // A Ready that can dispute the send-back is kept until its change is
         // judged below. Any other waits for a new head. Say so once for each,
         // so that none vanishes.
@@ -1528,7 +1526,7 @@ impl Handling<'_> {
             }
             rev = j.save(hub, Some(rev)).await?;
         }
-        self.show_drop(hub, &j.row).await?;
+        boxed(|| self.show_drop(hub, &j.row)).await?;
         // Persist what the row waits for before this delivery is done.
         let wait = (j.row.review.step.is_some() && !j.row.work.ended)
             .then(|| j.row.review.writers.waiting_for())
@@ -1537,7 +1535,7 @@ impl Handling<'_> {
         crate::wake::set(hub, task, On::Task, j.row.awaits).await?;
         allowance::set(hub, task, j.row.waits_for_usage()).await?;
         // Nothing else goes out for the task while a landed change is read.
-        if Box::pin(self.landed_step(hub, &mut j, &mut rev, trigger)).await? {
+        if boxed(|| self.landed_step(hub, &mut j, &mut rev, trigger)).await? {
             return Ok(ControlFlow::Break(None));
         }
         // A parked row makes no new order until the wake.
@@ -1593,7 +1591,7 @@ impl Handling<'_> {
         let mut signoff = None;
         let mut review = None;
         let mut keep_review = false;
-        let mut sendback = self.standing(hub, &j.row).await?;
+        let mut sendback = boxed(|| self.standing(hub, &j.row)).await?;
         // The head merges after all, so the change goes on as it is.
         sendback = sendback.filter(|back| !j.row.withdrawn(back));
         // The author said that the gate failed for another fault.
@@ -1624,26 +1622,26 @@ impl Handling<'_> {
         if let Some(now) = &visit {
             let listed = landing::listed(hub, task, now.pr, &now.head).await?;
             newer = landing::in_force(listed.as_ref(), &j.row, now);
-            if self.follow(hub, &mut j.row, now, listed).await? {
+            if boxed(|| self.follow(hub, &mut j.row, now, listed)).await? {
                 rev = j.save(hub, Some(rev)).await?;
             }
         }
         if let Some(saved) = pending
-            && Box::pin(train::defers(hub, &saved.value, &j.row, newer.as_deref())).await?
+            && boxed(|| train::defers(hub, &saved.value, &j.row, newer.as_deref())).await?
         {
             return Ok(ControlFlow::Break(None));
         }
         let newer = newer.as_deref();
         if sendback.is_some()
             && ready_at.is_some()
-            && Box::pin(j.row.conflicts_anew(hub, known)).await?
+            && boxed(|| j.row.conflicts_anew(hub, known)).await?
         {
             sendback = None;
         }
         if sendback.is_none() && (blocked.is_some() || stuck.is_some()) {
             let by = (&rules, rules_doc.revision);
             let back =
-                Box::pin(self.unstick(hub, &mut j, stuck.as_ref(), by, (known, newer))).await?;
+                boxed(|| self.unstick(hub, &mut j, stuck.as_ref(), by, (known, newer))).await?;
             (sendback, snapshot, spent) = back;
         }
         if let Some(c) = &mut candidate {
@@ -1653,7 +1651,7 @@ impl Handling<'_> {
             // Failed work goes back, so nobody is asked to read it.
             let at = (sendback.is_none() && !held).then_some(trigger);
             let by = (&rules, rules_doc.revision);
-            let read = Box::pin(self.contract_read(hub, &mut j, &mut rev, c, by, at)).await?;
+            let read = boxed(|| self.contract_read(hub, &mut j, &mut rev, c, by, at)).await?;
             let ControlFlow::Break(read) = read else {
                 return Ok(ControlFlow::Continue(()));
             };
@@ -1676,15 +1674,16 @@ impl Handling<'_> {
             work.writers.extend(c.writers.iter().cloned());
             work.risk = Some(c.class.risk);
             snapshot.tasks.insert(task.clone(), work);
-            self.reading
-                .restore(
+            boxed(|| {
+                self.reading.restore(
                     hub,
                     task,
                     &mut snapshot,
                     &rules,
                     Some((&self.landing, tuning)),
                 )
-                .await?;
+            })
+            .await?;
             let usage = self.reading.usage(hub).await?;
             let (signed_out, waiting) = allowance::state(hub).await?;
             snapshot.waiting_offers = waiting;
@@ -1780,7 +1779,7 @@ impl Handling<'_> {
                     && sendback::starts(&j.row, c, &pool, raised, (known, newer))
                 {
                     let order = order.clone();
-                    self.supplant(hub, &mut j, &order).await?;
+                    boxed(|| self.supplant(hub, &mut j, &order)).await?;
                     j.row.routing.review = None;
                     j.row.routing.waiting = None;
                     j.row.routing.blocked = None;
@@ -1788,15 +1787,17 @@ impl Handling<'_> {
                     return Ok(ControlFlow::Continue(()));
                 }
                 let entry = (known, newer);
-                sendback = sendback::correct(
-                    (hub, &self.reading),
-                    &j.row,
-                    c,
-                    &pool,
-                    raised,
-                    entry,
-                    &tuning,
-                )
+                sendback = boxed(|| {
+                    sendback::correct(
+                        (hub, &self.reading),
+                        &j.row,
+                        c,
+                        &pool,
+                        raised,
+                        entry,
+                        &tuning,
+                    )
+                })
                 .await?;
                 // An objection that the author cannot answer, sent alone, would
                 // keep the reviewer from the answer to a dispute. It waits.
@@ -2180,7 +2181,7 @@ impl Handling<'_> {
                 if let Some(previous) = &old
                     && !previous.sent
                 {
-                    let evidence = self.supplant(hub, &mut j, previous).await?;
+                    let evidence = boxed(|| self.supplant(hub, &mut j, previous)).await?;
                     // The implementor started after all. The next delivery
                     // finds that bind and finishes its send-back.
                     ensure!(
@@ -2295,7 +2296,7 @@ impl Handling<'_> {
             rev = j.save(hub, Some(rev)).await?;
             let revision = rules_doc.revision;
             let done =
-                Box::pin(self.deliver(hub, &mut j, &order, &mut rev, revision, same)).await?;
+                boxed(|| self.deliver(hub, &mut j, &order, &mut rev, revision, same)).await?;
             match done {
                 Delivery::Sent => {
                     j.row.routing.slot(slot).unwrap().sent = true;
@@ -2345,7 +2346,7 @@ impl Handling<'_> {
         }
         if let Some(ask) = ask.as_ref().filter(|ask| !held || lands || !ask.join.hold) {
             // A request that the lander refuses at once has no later event.
-            return match Box::pin(self.land(hub, &mut j, rev, trigger, ask)).await? {
+            return match boxed(|| self.land(hub, &mut j, rev, trigger, ask)).await? {
                 Asked::Changed => Ok(ControlFlow::Continue(())),
                 Asked::Settled => Ok(ControlFlow::Break(None)),
                 Asked::Later(later) => Ok(ControlFlow::Break(Some(later))),
