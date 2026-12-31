@@ -1795,7 +1795,10 @@ impl MemoryClient {
                         // A purge rolls up even the revisions a slow watch has yet to read.
                         let kept = |at: usize| {
                             let purged = state.purged.get(&state.writes[at].name);
-                            purged.is_none_or(|purged| at >= *purged)
+                            purged.is_none_or(|purged| {
+                                at > *purged
+                                    || (at == *purged && state.writes[at].revision == Revision(0))
+                            })
                         };
                         let mut found = None;
                         while found.is_none()
@@ -2388,6 +2391,30 @@ impl Hub for MemoryClient {
 
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
         self.write(name, DocWrite::Delete(revision)).map(drop)
+    }
+
+    async fn doc_purge_before(&self, name: &str, keep: Revision, created: Time) -> Result<()> {
+        let (unit, _) = check_doc(name)?;
+        let stream = format!("KV_{}", bucket(unit));
+        let mut state = self.hub.lock();
+        if state.unit(&self.identity).as_deref() != Some(unit) {
+            return Err(State::denied(&self.identity, name));
+        }
+        if state.remade.get(&stream).copied().unwrap_or(self.hub.since) != created {
+            return Err(bucket_made_again(name));
+        }
+        let start = state.purged.get(name).map_or(0, |i| i + 1);
+        if keep != Revision(0)
+            && let Some(at) = state.writes[start..]
+                .iter()
+                .position(|w| w.name == name && w.revision == keep)
+            && let Some(last) = state.writes[start..start + at]
+                .iter()
+                .rposition(|w| w.name == name)
+        {
+            state.purged.insert(name.to_owned(), start + last);
+        }
+        Ok(())
     }
 
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {

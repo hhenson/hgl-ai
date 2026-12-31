@@ -1471,6 +1471,15 @@ pub trait Hub: Send + Sync {
         Err(HubError::Invalid("document deletion is unsupported".into()))
     }
 
+    /// Discard only revisions of this key strictly before a known live revision.
+    /// Match the bucket's creation time and boundary atomically with the purge.
+    /// Adapters must forward the generation too. Refuse if this cannot be guaranteed.
+    async fn doc_purge_before(&self, _name: &str, _keep: Revision, _created: Time) -> Result<()> {
+        Err(HubError::Invalid(
+            "document history purge is unsupported".into(),
+        ))
+    }
+
     /// The current value, if any, then subsequent writes and deletions. A deletion
     /// gives [Doc::is_deleted] (revision zero, value null) and the watch stays open.
     /// A purge may discard unread revisions. A bucket that is deleted and made again
