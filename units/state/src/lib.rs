@@ -1025,6 +1025,17 @@ impl Picture {
                 self.ended_builds.insert(text(&e.b["work"]["id"]).into());
             }
         }
+        // A build of a pull request without an issue has its number as the task.
+        // The forge states its end for the pull request alone.
+        if let Some((repo, number)) = &pr {
+            let own = Task {
+                repo: repo.clone(),
+                issue: *number,
+            };
+            if self.work.contains_key(&own) {
+                refresh.insert(own);
+            }
+        }
         if e.kind == "evt.builder.progress" {
             e.over = self.ended_builds.contains(text(&e.b["work"]["id"]));
         }
@@ -1472,7 +1483,7 @@ async fn replay(
         history.push((at, msg, applied, retried));
         reading.step("events read", history.len(), total).await;
     }
-    let total = history.len();
+    let mut total = history.len();
     picture.whole = true;
     // Resolve skips before discovering links. An unskip puts the original
     // event at its place, even if its first attempt never committed.
@@ -1516,6 +1527,7 @@ async fn replay(
     // If it rejects a discovered link, discard the provisional picture and
     // discover again. Each such pass removes at least one event permanently
     // from this replay. No rows are published until the links agree.
+    let mut looked = before.is_some() || picture.writer == 0;
     loop {
         let mut heads = pipeline::Heads::default();
         let mut ids = BTreeSet::new();
@@ -1549,7 +1561,26 @@ async fn replay(
             }
         }
         if !rediscover {
-            break;
+            // Only the writer adds to the index, and once in a read.
+            if std::mem::replace(&mut looked, true) {
+                break;
+            }
+            let last = history.last().map_or(0, |(_, msg, ..)| msg.place.seq);
+            let mut added = false;
+            for (at, msg) in missed_results(hub, picture, last).await? {
+                let seq = msg.place.seq;
+                if !decisions.contains_key(&msg.env.id)
+                    && let Err(n) = history.binary_search_by_key(&seq, |(_, m, ..)| m.place.seq)
+                    && index_missed(hub, &at, &msg).await?
+                {
+                    history.insert(n, (at, msg, true, None));
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+            total = history.len();
         }
         *picture = Picture {
             writer: picture.writer,
@@ -1571,6 +1602,56 @@ async fn replay(
         repair_partial(hub, picture, &excluded, reading).await?;
     }
     Ok(())
+}
+
+// The results in EVT of builds that still run by the index. A build of state that
+// refused a result left it out of the index, so nothing there ends the build
+// (hgl-ai#7432). The builder names a result by its build. A later one than `last`
+// can still be delivered.
+async fn missed_results(
+    hub: &dyn Hub,
+    picture: &Picture,
+    last: u64,
+) -> Result<Vec<(String, Message)>> {
+    let mut missed = Vec::new();
+    for (unit, id) in picture.running.keys() {
+        if unit != "builder" || picture.ended_builds.contains(id) {
+            continue;
+        }
+        let msg = match hub.fetch(&format!("result-{id}")).await {
+            Ok(Some(msg)) => msg,
+            Ok(None) => continue,
+            Err(e @ HubError::Unreachable { .. }) => return Err(e.into()),
+            // The rows stay as they were, which is no reason not to start.
+            Err(error) => {
+                tracing::warn!(%id, %error, "cannot look for the result of a build");
+                continue;
+            }
+        };
+        let at = utc_stamp(msg.accepted_at().unwrap_or(msg.env.time));
+        let event = Event::new(&msg, at.clone());
+        if event.unit == "builder"
+            && pipeline::is_result(event.kind)
+            && event.b["id"] == id.as_str()
+            && event.valid()
+            && msg.place.seq < last
+        {
+            missed.push((at, msg));
+        }
+    }
+    Ok(missed)
+}
+// False: the index has another entry at that place.
+async fn index_missed(hub: &dyn Hub, at: &str, msg: &Message) -> Result<bool> {
+    let entry = json!({"message":msg.to_json(),"at":at});
+    match hub.doc_create(&entry_key(msg.place.seq), entry).await {
+        Ok(_) => {
+            tracing::warn!(event = %late::named(msg), "takes a result that was refused before");
+            Ok(true)
+        }
+        Err(HubError::Conflict { .. }) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 // Replay already replaces keys that still have contributors. A failed

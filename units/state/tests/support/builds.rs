@@ -1,5 +1,6 @@
 //! Builder progress ends with its result, of any version, or with its PR.
 use super::*;
+use hgl_ai_kit::Hub;
 
 const TASK: &str = "doc.state.task.hgl-ai.2448";
 const LIVE: &str = "20261219-151200-a1b2c3";
@@ -189,4 +190,185 @@ async fn only_a_contract_that_declares_the_proof_can_say_compiled() {
         let summary = states[0][&key]["rows"][0]["summary"].as_str().unwrap();
         assert!(summary.starts_with("fail"), "{version}: {summary}");
     }
+}
+
+/// The progress and the end of a build that the operator asked for, with no seat:
+/// one that passed, one that failed and one that was not run.
+fn operators_builds() -> Vec<[Value; 2]> {
+    let passed = example("evt.builder.built.v1", "iterate-manual-ran");
+    let mut failed = passed.clone();
+    failed["body"]["status"] = json!("fail");
+    failed["body"]["steps"][0]["status"] = json!("fail");
+    failed["body"]["steps"][0]["exit"] = json!(1);
+    let not_run = example("evt.builder.not_run.v1", "invalid-request");
+    let with_progress = |mut end: Value| {
+        end["body"].as_object_mut().unwrap().remove("notify");
+        end["env"]["about"] = json!({"repo":"hgl-ai","issue":2448,"ask":"operator-ask"});
+        let id = end["body"]["id"].as_str().unwrap().to_owned();
+        let start = progress(&id, json!({"repo":"hgl-ai","issue":2448}));
+        [start, end]
+    };
+    [passed, failed, not_run].map(with_progress).into()
+}
+
+fn issue(kind: &str) -> Value {
+    let mut v = example("evt.forge.issue.v1", "closed");
+    v["body"] = json!({"kind":kind,"number":2448});
+    if kind == "issue-closed" {
+        v["body"]["closed_at"] = json!("2026-12-19T10:00:00Z");
+    }
+    v
+}
+
+fn names(states: &[BTreeMap<String, Value>]) -> Vec<&str> {
+    let states = states.iter();
+    states
+        .map(|state| state[TASK]["state"]["name"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_operators_build_leaves_no_building_on_an_open_or_a_closed_issue() {
+    for [start, end] in operators_builds() {
+        let case = end["env"]["kind"].clone();
+        let (open, close) = (issue("issue-opened"), issue("issue-closed"));
+
+        let events = [open.clone(), start.clone(), end.clone()];
+        let states = replay_steps(&events).await;
+        assert_eq!(names(&states), ["QUEUED", "BUILDING", "QUEUED"], "{case}");
+        assert!(shown(&states[2][TASK]).is_empty(), "{case}");
+        assert!(states[2][TASK].get("waits").is_none(), "{case}");
+
+        // The issue closes after the build's end, before it, and before its start.
+        let events = [start.clone(), end.clone(), close.clone()];
+        let states = replay_steps(&events).await;
+        assert_eq!(names(&states), ["BUILDING", "QUEUED", "DONE"], "{case}");
+        let events = [start.clone(), close.clone(), end.clone()];
+        let states = replay_steps(&events).await;
+        assert_eq!(names(&states), ["BUILDING", "DONE", "DONE"], "{case}");
+        assert!(shown(&states[2][TASK]).is_empty(), "{case}");
+        let states = replay_steps(&[close, start, end]).await;
+        assert_eq!(names(&states), ["DONE"; 3], "{case}");
+    }
+}
+
+/// The operator builds a pull request that has no issue under its own number.
+#[tokio::test]
+async fn a_closed_pull_request_ends_the_task_of_its_own_number() {
+    let mut open = close(2448);
+    open["body"] = json!({"kind":"pull-request-opened"});
+    let mut merged = example("evt.forge.pr.v1", "merged");
+    merged["env"]["about"] = open["env"]["about"].clone();
+    for [start, end] in operators_builds() {
+        let case = end["env"]["kind"].clone();
+        for close in [close(2448), merged.clone()] {
+            let events = [start.clone(), open.clone(), end.clone(), close.clone()];
+            let states = replay_steps(&events).await;
+            let want = ["BUILDING", "BUILDING", "QUEUED", "DONE"];
+            assert_eq!(names(&states), want, "{case}");
+            let timeline = &states[3][&TASK.replace(".task.", ".timeline.")];
+            assert!(timeline["done_at"].is_string(), "{case}");
+
+            let events = [start.clone(), close.clone(), end.clone()];
+            let states = replay_steps(&events).await;
+            assert_eq!(names(&states), ["BUILDING", "DONE", "DONE"], "{case}");
+            assert!(shown(&states[2][TASK]).is_empty(), "{case}");
+
+            // Progress can come after the end of the pull request.
+            let states = replay_steps(&[start.clone(), end.clone()]).await;
+            assert_eq!(names(&states), ["BUILDING", "QUEUED"], "{case}");
+            let events = [open.clone(), close, start.clone()];
+            let last = replay_steps(&events).await.pop().unwrap();
+            assert_eq!(last[TASK]["state"]["name"], "DONE", "{case}");
+        }
+        let events = [start.clone(), close(2448), open.clone(), end];
+        let states = replay_steps(&events).await;
+        let want = ["BUILDING", "DONE", "BUILDING", "QUEUED"];
+        assert_eq!(names(&states), want, "{case}");
+
+        // The close of another pull request ends nothing here.
+        let states = replay_steps(&[start, close(2449)]).await;
+        assert_eq!(names(&states), ["BUILDING"; 2], "{case}");
+    }
+}
+
+/// Handle what EVT has at `place`, as its consumer gives it.
+async fn deliver(p: &Projector, c: &Ctx, bus: &MemoryHub, place: &Place) {
+    let msg = bus.connect("state").read_at(place).await.unwrap().unwrap();
+    assert_eq!(p.handle(c, &msg).await, Handled::Done);
+}
+
+#[tokio::test]
+async fn a_full_read_takes_the_result_that_an_older_build_refused() {
+    for [start, mut end] in operators_builds() {
+        let case = end["env"]["kind"].clone();
+        let id = end["body"]["id"].as_str().unwrap();
+        end["env"]["id"] = json!(format!("result-{id}"));
+        let mut hubs = Vec::new();
+        for refused in [true, false] {
+            let (bus, c) = context();
+            let mut places = Vec::new();
+            let mut other = issue("issue-opened");
+            other["body"]["number"] = json!(2449);
+            for (n, v) in [&start, &end, &other, &other, &other]
+                .into_iter()
+                .enumerate()
+            {
+                let mut v = v.clone();
+                if n != 1 {
+                    v["env"]["id"] = json!(format!("given-{n}"));
+                }
+                let kind = v["env"]["kind"].as_str().unwrap().to_owned();
+                places.push(bus.inject(&kind, serde_json::to_vec(&v).unwrap()));
+            }
+            // The older build passes the result by: its index has no trace of it.
+            let old = Projector::saving_as("older", 1);
+            deliver(&old, &c, &bus, &places[0]).await;
+            if !refused {
+                deliver(&old, &c, &bus, &places[1]).await;
+            }
+            deliver(&old, &c, &bus, &places[2]).await;
+            let want = if refused { "BUILDING" } else { "QUEUED" };
+            let key = "task.hgl-ai.2448";
+            assert_eq!(get(&c, key).await["state"]["name"], want, "{case}");
+
+            let new = Projector::saving_every(1);
+            deliver(&new, &c, &bus, &places[3]).await;
+            let task = get(&c, key).await;
+            assert_eq!(task["state"]["name"], "QUEUED", "{case}");
+            assert!(task.get("progress").is_none(), "{case}");
+            // The saved picture has it, so the next start reads no more than that.
+            let counted = rejection::RejectOnce::new(c.hub.clone());
+            let again = Ctx {
+                unit: "state".into(),
+                hub: counted.clone(),
+            };
+            deliver(&Projector::default(), &again, &bus, &places[4]).await;
+            assert!(!saved::entries(&counted).contains(&places[0].seq), "{case}");
+            hubs.push(picture(&c).await);
+        }
+        assert_eq!(hubs[0], hubs[1], "{case}");
+    }
+}
+
+/// The result is in EVT and was not delivered yet, so a full read leaves it to that.
+#[tokio::test]
+async fn a_full_read_leaves_a_result_that_is_still_to_come() {
+    let [start, mut end] = operators_builds().remove(0);
+    let id = end["body"]["id"].as_str().unwrap();
+    end["env"]["id"] = json!(format!("result-{id}"));
+    let (bus, c) = context();
+    let give = |v: &Value| {
+        let kind = v["env"]["kind"].as_str().unwrap();
+        bus.inject(kind, serde_json::to_vec(v).unwrap())
+    };
+    let (first, second) = (give(&start), give(&issue("issue-opened")));
+    let last = give(&end);
+    deliver(&Projector::default(), &c, &bus, &first).await;
+    let p = Projector::saving_as("another", 1);
+    deliver(&p, &c, &bus, &second).await;
+    let key = "task.hgl-ai.2448";
+    assert_eq!(get(&c, key).await["state"]["name"], "BUILDING");
+    deliver(&p, &c, &bus, &last).await;
+    assert_eq!(get(&c, key).await["state"]["name"], "QUEUED");
 }

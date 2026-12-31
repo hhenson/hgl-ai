@@ -327,6 +327,8 @@ pub(super) struct Work {
     landing: Option<String>,
     fixing: bool,
     done: bool,
+    // The task's number is a pull request's, and that is closed.
+    pull_closed: bool,
     // The queue entry that the last label event allows, kept while the
     // issue is closed: a reopen with the same labels has no label event.
     #[serde(with = "saved::one")]
@@ -1629,7 +1631,23 @@ impl Work {
         }
         self.row["open_waits"] = json!(open);
     }
+    // Whether the task's number is that of a pull request which closed or opened
+    // again since. No issue event tells of either.
+    fn follow_own_pull(&mut self, t: &Task, table: &Table) -> bool {
+        let closed = table.closed(&(t.repo.clone(), t.issue));
+        if closed == self.pull_closed {
+            return false;
+        }
+        self.pull_closed = closed;
+        if closed {
+            self.finish();
+        } else {
+            self.done = self.row.get("closed_at").is_some();
+        }
+        true
+    }
     fn update_pr(&mut self, t: &Task, e: &Event, table: &Table) -> bool {
+        let own = self.follow_own_pull(t, table);
         let current = table.task_pr(t);
         if !self.had_pr {
             self.had_pr = current.is_some() || table.closed_for(t, e);
@@ -1649,7 +1667,7 @@ impl Work {
             }
             _ => true,
         });
-        let retired = self.waiting.len() != prior_count || self.progress.len() != shown;
+        let retired = own || self.waiting.len() != prior_count || self.progress.len() != shown;
         // The PR fold already handles replacement, held bases and fresh
         // attempts with new IDs. Follow its active platform even on the
         // same PR and head, independently of non-gate work waits.
