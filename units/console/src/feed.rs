@@ -1,6 +1,6 @@
 //! What the page shows: the documents as the hub has them, followed live. The feed holds
-//! each document as its unit wrote it, less secrets, and derives nothing but which test run
-//! was the first of a task ([`crate::first`]).
+//! each document as its unit wrote it, with secrets masked and malformed usual-duration rows
+//! skipped. It derives which test run was the first of a task ([`crate::first`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -234,7 +234,7 @@ impl Source {
     }
 
     /// The document as the page has it. `Ok(None)`: it is no longer there.
-    fn read(&self, value: Value) -> Result<Option<Value>, String> {
+    fn read(&self, mut value: Value) -> Result<Option<Value>, String> {
         if value.is_null() || value["withdrawn"] == true {
             return Ok(None);
         }
@@ -243,7 +243,7 @@ impl Source {
         if self.until_ended && value["status"].as_str().is_some_and(|s| !live.contains(&s)) {
             return Ok(None);
         }
-        if !accepts(self.contract, &value) {
+        if !validate(self.contract, &mut value) {
             return Err(format!("not {}", self.contract));
         }
         let mut value = match self.fields {
@@ -259,45 +259,33 @@ impl Source {
 /// How far back the page counts the first tests: a day, and the seven before it.
 const FIRST_DAYS: i64 = 8;
 
-const USUAL_MOST_RECENT: usize = 50;
-
-/// Schema check plus contract reader checks that JSON Schema does not express.
-fn accepts(contract: &str, value: &Value) -> bool {
-    if !schema::accepts(contract, value) {
-        return false;
-    }
-    contract != "doc.state.usual.v1" || usual_ok(value)
-}
-
-/// Reader checks stated in `doc.state.usual.v1`: no duplicate `(state, for, unit)`
-/// keys, and at most `USUAL_MOST_RECENT` durations in `recent_s`.
-fn usual_ok(value: &Value) -> bool {
-    let Some(rows) = value["rows"].as_array() else {
-        return false;
-    };
-    let mut seen = BTreeSet::new();
-    for row in rows {
-        let key = (
-            row["state"].as_str(),
-            row.get("for").and_then(Value::as_str),
-            row.get("unit").and_then(Value::as_str),
-        );
-        if !seen.insert(key) {
-            return false;
-        }
-        let Some(recent) = row["recent_s"].as_array() else {
-            return false;
-        };
-        if recent.len() > USUAL_MOST_RECENT {
+fn validate(contract: &str, value: &mut Value) -> bool {
+    if contract == "doc.state.usual.v1"
+        && let Some(rows) = value.get_mut("rows").and_then(Value::as_array_mut)
+    {
+        rows.retain(|row| {
+            schema::accepts_at(contract, "#/properties/rows/items", row)
+                && row["recent_s"].as_array().is_some_and(|recent| {
+                    !recent.is_empty() && row["count"].as_u64() == Some(recent.len() as u64)
+                })
+        });
+        let mut seen = BTreeSet::new();
+        if !rows.iter().all(|row| {
+            seen.insert((
+                row["state"].as_str(),
+                row["for"].as_str(),
+                row["unit"].as_str(),
+            ))
+        }) {
             return false;
         }
     }
-    true
+    schema::accepts(contract, value)
 }
 
 /// `value` as its contract has it, with known secrets masked.
 pub fn read(contract: &str, mut value: Value) -> Result<Value, String> {
-    if !accepts(contract, &value) {
+    if !validate(contract, &mut value) {
         return Err(format!("not {contract}"));
     }
     mask_doc(contract, &mut value);
@@ -576,7 +564,7 @@ impl Feed {
 
     fn put(&self, source: &Source, doc: Doc) {
         // Also of one that is over, which `read` leaves unlooked at.
-        let accepted = |value: &Value| accepts(source.contract, value);
+        let accepted = |value: &Value| schema::accepts(source.contract, value);
         let fact = first::read(&doc.name, &doc.value, accepted);
         let read = source.read(doc.value);
         self.change(|state, at| {
