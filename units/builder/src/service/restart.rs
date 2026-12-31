@@ -208,7 +208,7 @@ impl Worker {
         old: &str,
         expected: Value,
     ) -> Result<Reply> {
-        self.finish_submission(h.as_ref(), old, async || {
+        self.finish_submission(h.as_ref(), old, || async {
             loop {
                 // A lost reply or a concurrent recovery on the next owner
                 // can advance the link. Always follow the winning revision.

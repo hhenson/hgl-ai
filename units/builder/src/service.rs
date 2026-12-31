@@ -486,30 +486,38 @@ impl Worker {
     /// The successor may already have scanned the queue before a create,
     /// replacement mark or renumber commits. Finish the submission even
     /// across a fence. Only start_queued decides which owner runs it.
-    async fn finish_submission<T>(
+    async fn finish_submission<T, F: Future<Output = Result<T>>>(
         &self,
         h: &dyn Hub,
         id: &str,
-        mut step: impl AsyncFnMut() -> Result<T>,
+        step: impl Fn() -> F,
     ) -> Result<T> {
         loop {
             match step().await {
                 Err(error) if is_away(&error) => {
-                    tracing::warn!(%id, %error, "retrying build submission");
-                    self.result_pause(h).await;
+                    self.pause_submission(h, id, &error).await;
                 }
                 result => return result,
             }
         }
     }
 
+    async fn pause_submission(&self, h: &dyn Hub, id: &str, error: &anyhow::Error) {
+        tracing::warn!(%id, %error, "retrying build submission");
+        self.result_pause(h).await;
+    }
+
     async fn submit(&self, h: Bus, mut r: Value) -> Result<Reply> {
         let id = field(&r, "id")?.to_owned();
         let mut creation = Creation::New;
-        self.finish_submission(h.as_ref(), &id, async || {
-            self.submit_once(&h, &mut r, &mut creation).await
-        })
-        .await
+        loop {
+            match self.submit_once(&h, &mut r, &mut creation).await {
+                Err(error) if is_away(&error) => {
+                    self.pause_submission(h.as_ref(), &id, &error).await;
+                }
+                result => return result,
+            }
+        }
     }
 
     async fn submit_once(&self, h: &Bus, r: &mut Value, creation: &mut Creation) -> Result<Reply> {
