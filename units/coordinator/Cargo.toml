@@ -24,6 +24,14 @@ regex = "1"
 toml = "0.8"
 tokio = { version = "1", features = ["rt", "macros", "sync"] }
 
+# The tests spend their time in the dependencies. The unit's own code and the kit stay
+# unoptimised, or the tests could hide a stack overflow (hgl-ai#3833).
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.hgl-ai-kit]
+opt-level = 0
+
 [[test]]
 name = "integration"
 path = "integration/integration.rs"

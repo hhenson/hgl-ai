@@ -510,8 +510,8 @@ sequenceDiagram
   by an override, it is recorded with that check among what did not hold, and
   `evt.lander.landed` names every unit that it touches. Each of them is then built and
   proven at the landed commit. That build does not run the check again: it is a check of
-  a change, and an artifact is built of a unit on `main`. They are rehearsed as one set
-  and rolled one at a time (workflow 6).
+  a change, and an artifact is built of a unit on `main`. They are rolled
+  one at a time (workflow 6).
 - What landed by an override is proven before it is installed. Every landed unit is built
   and tested for its artifact at the landed commit, and deploy rolls only a version that
   passed (workflow 6). Only deploy's own way out sets that aside, as a second step with a
@@ -587,8 +587,6 @@ sequenceDiagram
     Bu->>Te: evt.builder.built (the same, with the release tests to follow)
     Te-->>D: evt.tester.verdict (the artifact, at the landed commit)
     opt unit is rolled by deploy (not install or integration)
-        D->>Te: req.tester.run (rehearsal, the release set with the new version, each unit by its build, the build of deploy that carries the recipe)
-        Te-->>D: evt.tester.verdict (the rehearsal)
         D->>I: runs install rights (the files of each version in use)
         I-->>D: the hub has the rights that this version needs
         D->>H: req.deploy.roll (unit, version)
@@ -615,13 +613,13 @@ sequenceDiagram
   commit. After a landing by the rules, the builder and the tester state that from the
   gate's work, in seconds. After an override it is the first proof, and a version that
   fails it is not rolled: `hgl-ai deploy status` says why, and the coordinator passes the
-  failure to the controller seat. Before it asks for a rehearsal and before it rolls,
+  failure to the controller seat. Before it rolls,
   deploy reads the record of the work under each proof. Work that a fresh attempt
   replaced is no proof, also where the fresh result was a gate's: deploy asks again and
   is answered from the fresh work. The landing names each unit that it touched and the
   platforms of that unit's gate, and each artifact is built on each of them. By the rules
-  a landing touches one unit. One by an override can touch more: each is proven so, they
-  are rehearsed together, and they are rolled one at a time.
+  a landing touches one unit. One by an override can touch more: each is proven so, and
+  they are rolled one at a time.
 - Deploy rolls what runs: services and commands, but for **install** and **integration**,
   which a person renews as root (`install integration FILE` for **integration**,
   [install's card](3-contracts.md#install)). A change to **contracts** or the **kit**
@@ -631,19 +629,13 @@ sequenceDiagram
 - A version that stops providing a contract is rolled only when no installed version of
   another unit, and none kept for roll-back, still consumes it. So a pin or a kept version
   holds a retirement back.
-- The rehearsal is the one place where units run together (V11). It is release testing
-  of the whole, so the tester runs it, from the artifacts that the builder keeps. A
-  failure there means a contract lacks an example. The fix adds the example, then fixes
-  the unit.
-- Every rehearsal is run: the one before a roll and the one of each night. The tester
-  uses its earlier work only for a unit's release tests on the same artifacts, never for
-  a rehearsal.
-- The rehearsal's recipe travels as every test does, in an artifact: deploy's. The request
-  names each unit of the set by the builds that made its artifact, one for each platform,
-  and the build of deploy to take the recipe from, which is the version of deploy in the
-  set. The verdict names
-  both. So a test host needs nothing but the request, and a roll of deploy itself is
-  rehearsed under its own new recipe.
+- A roll has release tests and an automatic way back (V11).
+  No test of the units together comes before it.
+- The way back acts only when a new version fails its health check.
+  It does not catch two units that misunderstand each other while both look healthy.
+  That shows in live work, and a person rolls back with one command, `hgl-ai deploy rollback UNIT`.
+  The fix is in the unit that is wrong.
+  Where the contract's examples did not cover the case, the missing example is added first.
 - A change to the rules document is not a deploy.
 
 ### Rights before the version that needs them
