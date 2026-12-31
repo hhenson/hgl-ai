@@ -11,7 +11,17 @@ fn other_head() -> String {
     "b".repeat(40)
 }
 
+/// The hub has [`OLD`], [`OTHER`] and [`NEW`] in this order.
 fn ask(id: &str, head: &str, set: impl FnOnce(&mut Value)) -> Message {
+    let seq = match id {
+        OLD => 1,
+        OTHER => 2,
+        _ => 3,
+    };
+    ask_at(seq, id, head, set)
+}
+
+fn ask_at(seq: u64, id: &str, head: &str, set: impl FnOnce(&mut Value)) -> Message {
     let mut m = json!({
         "env":{"id":format!("ask-{id}"),"kind":"req.builder.run","v":2,
             "time":"20261218T163500Z","sender":"bridge.host-a","role":"implementor",
@@ -20,7 +30,7 @@ fn ask(id: &str, head: &str, set: impl FnOnce(&mut Value)) -> Message {
         "body":{"id":id,"repo":"hgl-ai","issue":12,"unit":"demo","head":head,
             "purpose":"iterate","steps":["lint"],"worktree_trigger":"manual"}});
     set(&mut m);
-    let place = hgl_ai_kit::Place::new("REQ", 1);
+    let place = hgl_ai_kit::Place::new("REQ", seq);
     Message::decode(m.to_string().as_bytes(), place).unwrap()
 }
 
@@ -46,6 +56,15 @@ impl Site {
     fn test_slots(&self, n: u32) {
         let tests = BTreeMap::from([("hgl-ai".to_owned(), n)]);
         self.worker.slots.resize(2, tests);
+    }
+
+    /// The record of a build that `m` asks for, which nobody has taken up.
+    async fn row(&self, m: &Message) -> Value {
+        let (h, id) = (self.h.as_ref(), m.body["id"].as_str().unwrap());
+        let mut r = self.worker.initial(h, id, json!({"request":m.to_json()}));
+        self.worker.stamp(h, &mut r).await.unwrap();
+        self.worker.note_order(h, m, &mut r).await.unwrap();
+        r
     }
 
     async fn take(&self, m: &Message) -> Reply {
@@ -138,8 +157,7 @@ async fn a_restart_ends_the_older_build() {
     for status in ["queued", "running"] {
         let site = Site::of_authors(0).await;
         for (id, head, status) in [(OLD, other_head(), status), (NEW, HEAD.into(), "queued")] {
-            let asked = json!({"request":ask(id, &head, |_| {}).to_json()});
-            let mut row = site.worker.initial(site.h.as_ref(), id, asked);
+            let mut row = site.row(&ask(id, &head, |_| {})).await;
             row["status"] = status.into();
             site.h.doc_create(&key(id), row).await.unwrap();
         }
@@ -220,4 +238,98 @@ async fn only_an_authors_ask_at_another_head_ends_a_build() {
         site.worker.quiesce();
         site.worker.drained().await;
     }
+}
+
+/// The ID is the asker's choice, and its clock can stand still or go back.
+#[tokio::test(start_paused = true)]
+async fn the_hubs_order_of_the_first_asks_decides_whatever_their_ids_say() {
+    for (old, new) in [
+        ("20261218-163500-ffffff", "20261218-163500-000000"),
+        ("20261218-163500-000000", "20261218-163500-ffffff"),
+        ("20261218-170000-4c2a19", "20261218-163500-4c2a20"),
+    ] {
+        let site = Site::of_authors(0).await;
+        let h = site.h.as_ref();
+        site.take(&ask_at(1, old, &other_head(), |_| {})).await;
+        site.take(&ask_at(2, new, HEAD, |_| {})).await;
+        let row = site.ended(old).await;
+        assert_eq!(row["reason"], superseded::reason(new), "{row}");
+        // Sent again after the hub had forgotten it, the older ask has a later place.
+        for id in [old, new, old] {
+            let head = if id == old { other_head() } else { HEAD.into() };
+            assert!(site.take(&ask_at(9, id, &head, |_| {})).await.repeated);
+        }
+        let again = again(old, "operator");
+        let refused = site.worker.request(site.h.clone(), &again).await;
+        assert_eq!(refused.unwrap_err().to_string(), superseded::reason(new));
+        let row = site.saved(new).await;
+        assert_eq!(row["status"], "queued", "{row}");
+        assert_eq!(site.worker.superseded(h, &row).await.unwrap(), None);
+        site.test_slots(1);
+        assert_eq!(site.ended(new).await["status"], "pass");
+        site.worker.drained().await;
+    }
+}
+
+/// A retry keeps the order of its ask, and ends for a newer one as the first build would.
+#[tokio::test(start_paused = true)]
+async fn a_retry_is_as_old_as_its_ask() {
+    let site = Site::of_authors(0).await;
+    let h = site.h.as_ref();
+    let mut old = site.row(&ask(OLD, &other_head(), |_| {})).await;
+    old["status"] = "not-run".into();
+    old["published"] = true.into();
+    h.doc_create(&key(OLD), old.clone()).await.unwrap();
+    let reply = site.take(&again(OLD, "coordinator")).await;
+    let retry = reply.value.unwrap()["id"].as_str().unwrap().to_owned();
+    assert_eq!(site.saved(&retry).await["asked_order"], old["asked_order"]);
+    site.take(&ask(NEW, HEAD, |_| {})).await;
+    site.replaced(&retry).await;
+    assert_eq!(site.saved(NEW).await["status"], "queued");
+    site.worker.quiesce();
+    site.worker.drained().await;
+}
+
+/// The peer that passed the older ask on had it before the newer one was asked.
+#[tokio::test(start_paused = true)]
+async fn a_passed_copy_has_the_place_of_its_original() {
+    let site = Site::of_authors(0).await;
+    let route = json!({"host":"host-a","passed":true,"from":{"stream":"REQ","seq":1}});
+    let name = format!("doc.builder.request-host.req.builder.run.ask-{OLD}");
+    site.h.doc_create(&name, route).await.unwrap();
+    site.take(&ask(NEW, HEAD, |_| {})).await;
+    site.take(&ask_at(7, OLD, &other_head(), |_| {})).await;
+    site.replaced(OLD).await;
+    assert_eq!(site.saved(NEW).await["status"], "queued");
+    site.worker.quiesce();
+    site.worker.drained().await;
+}
+
+/// The newer ask is refused, as another build holds its ID. Its record is there for a moment.
+#[tokio::test(start_paused = true)]
+async fn an_ask_that_does_not_get_its_id_ends_nothing() {
+    let site = Site::of_authors(0).await;
+    let h = site.h.as_ref();
+    site.take(&ask(OLD, &other_head(), |_| {})).await;
+    let other = json!({"replaces":null,"again_of":null,"ask":"another"});
+    assert!(ids::hold(h, NEW, &other).await.unwrap());
+    site.worker.slots.asked().await;
+    // The submission looks at who holds the ID once its record is there.
+    let wrote = site.memory.gate(&format!("get:doc.builder.reserved.{NEW}"));
+    let new = ask(NEW, HEAD, |_| {});
+    let refused = site.worker.request(site.h.clone(), &new);
+    let look = async {
+        wrote.reached().await;
+        assert_eq!(site.saved(NEW).await["status"], "queued");
+        site.worker.stop_superseded(h).await.unwrap();
+        let old = site.saved(OLD).await;
+        assert_eq!(site.worker.superseded(h, &old).await.unwrap(), None);
+        wrote.open();
+    };
+    let (refused, ()) = tokio::join!(refused, look);
+    assert!(refused.unwrap_err().is::<IdTaken>());
+    assert!(!site.worker.active.lock().unwrap()[OLD].is_cancelled());
+    assert_eq!(site.saved(OLD).await["status"], "queued");
+    site.worker.quiesce();
+    site.worker.drained().await;
 }

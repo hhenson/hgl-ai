@@ -193,6 +193,7 @@ pub(super) async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<
         "landing",
         "landing_seq",
         "superseded_by",
+        "asked_order",
         "starting_unit",
         "fingerprint",
         "replaced",

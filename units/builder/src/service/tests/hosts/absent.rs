@@ -11,7 +11,7 @@ use crate::waits::Waits;
 use hgl_ai_kit::Clock as _;
 
 /// How long a builder can be away after its last sign.
-fn patience() -> chrono::Duration {
+pub(super) fn patience() -> chrono::Duration {
     holds() + chrono::Duration::from_std(Waits::default().absent_for).unwrap()
 }
 
@@ -41,7 +41,7 @@ fn placed(site: &Site) -> std::path::PathBuf {
 
 /// A worker of `site` on Linux that takes over builds, and never starts one of them: its
 /// only place is taken. A pause of the places would hold up its cleanup too.
-async fn rescuer(site: &Site) -> (Worker, queue::Hold) {
+pub(super) async fn rescuer(site: &Site) -> (Worker, queue::Hold) {
     let recipe = placed(site);
     fs::create_dir_all(recipe.parent().unwrap()).unwrap();
     fs::write(recipe, RECIPE).unwrap();
@@ -53,12 +53,12 @@ async fn rescuer(site: &Site) -> (Worker, queue::Hold) {
 }
 
 /// Time goes on, and the builder of `site` alone gives a sign.
-async fn later(clock: &ScriptedClock, site: &Site, by: chrono::Duration) {
+pub(super) async fn later(clock: &ScriptedClock, site: &Site, by: chrono::Duration) {
     clock.advance(by);
     sign(site.h.as_ref(), site.h.host().unwrap()).await;
 }
 
-async fn look(worker: &Worker, h: &Bus) {
+pub(super) async fn look(worker: &Worker, h: &Bus) {
     worker
         .look_absent(h, &mut Default::default())
         .await

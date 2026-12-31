@@ -219,6 +219,9 @@ impl Worker {
             });
         }
         let mut r = self.initial(h.as_ref(), &id, old["asked"].clone());
+        if !old["asked_order"].is_null() {
+            r["asked_order"] = old["asked_order"].clone();
+        }
         if r["compile_only"]["keep"].is_object() {
             r["reservation_parent"] = old["id"].clone();
         }

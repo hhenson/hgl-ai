@@ -16,10 +16,13 @@ fn asked_id(r: &Value) -> Option<&str> {
     asked_body(&r["asked"])["id"].as_str()
 }
 
-/// The second of the ask. A later delivery of it, or a retry, does not make it newer. Never
-/// break a tie by the random part of the ID.
-fn asked_at(r: &Value) -> Option<&str> {
-    asked_id(r)?.get(..15)
+/// The place of the first ask among the requests, in the hub's order: neither the asker's clock
+/// nor the ID says it. A place counts within its hub, which the making of EVT dates. `None`:
+/// the record is from before builders kept this, so each ask that has an order is newer.
+fn order(r: &Value) -> Option<(hgl_ai_kit::Time, u64)> {
+    let order = &r["asked_order"];
+    let evt = serde_json::from_value(order["evt"].clone()).ok()?;
+    Some((evt, order["seq"].as_u64()?))
 }
 
 /// Whether the ask of `next` takes the place of the ask of `r`.
@@ -36,20 +39,7 @@ fn replaces(next: &Value, r: &Value) -> bool {
         && next["repo"] == r["repo"]
         && life(next) == life(r)
         && next["head"] != r["head"]
-        && asked_at(next) > asked_at(r)
-}
-
-/// The build in `rows` that takes the place of `r`: the one that `r` ended for, else the newest.
-fn newer<'a>(r: &'a Value, rows: impl Iterator<Item = &'a Value>) -> Option<&'a str> {
-    if !by_author(r) {
-        return None;
-    }
-    if let Some(by) = r["superseded_by"].as_str() {
-        return Some(by);
-    }
-    rows.filter(|next| replaces(next, r))
-        .max_by_key(|next| asked_at(next))
-        .and_then(asked_id)
+        && order(next) > order(r)
 }
 
 pub(super) fn reason(by: &str) -> String {
@@ -57,23 +47,48 @@ pub(super) fn reason(by: &str) -> String {
 }
 
 impl Worker {
-    /// The ID of the build that takes the place of `r`, if there is one.
+    /// Note in `r`, a build that `m` asks for and that is new here, where the ask stands among
+    /// the others. A copy that a peer passed on has a place of its own, and so has the same
+    /// request sent again. The kit keeps that of the first one (`kit/README.md`).
+    pub(super) async fn note_order(&self, h: &dyn Hub, m: &Message, r: &mut Value) -> Result<()> {
+        if !by_author(r) {
+            return Ok(());
+        }
+        let route = format!("doc.builder.request-host.{}.{}", m.env.kind, m.env.id);
+        let route = h.doc_get(&route).await?;
+        let first = route.and_then(|d| d.value["from"]["seq"].as_u64());
+        r["asked_order"] = json!({"evt":r["admitted"]["evt"],"seq":first.unwrap_or(m.place.seq)});
+        Ok(())
+    }
+
+    /// The ID of the build that takes the place of `r`: the one that `r` ended for, else the
+    /// newest. A row whose ID is another build's is about to go, and replaces nothing.
     pub(super) async fn superseded(&self, h: &dyn Hub, r: &Value) -> Result<Option<String>> {
         if !by_author(r) {
             return Ok(None);
         }
+        if let Some(by) = r["superseded_by"].as_str() {
+            return Ok(Some(by.to_owned()));
+        }
         let history = self.history(h).await?;
         let rows = history.values().map(|doc| &doc.value);
-        Ok(newer(r, rows).map(str::to_owned))
+        let mut newer: Vec<_> = rows.filter(|next| replaces(next, r)).collect();
+        newer.sort_by_key(|next| std::cmp::Reverse(order(next)));
+        for next in newer {
+            if ids::is_own(h, next).await? {
+                return Ok(asked_id(next).map(str::to_owned));
+            }
+        }
+        Ok(None)
     }
 
     /// Stop the builds of this host that a newer one replaces. Each job writes its own end. A
     /// queued build without a job ends as that begins.
     pub(super) async fn stop_superseded(&self, h: &dyn Hub) -> Result<()> {
         let history = self.history(h).await?;
-        let rows = || history.values().map(|doc| &doc.value);
-        for r in rows().filter(|r| pending(r) && r["host"] == self.lane.cfg.host) {
-            let Some(by) = newer(r, rows()) else {
+        let rows = history.values().map(|doc| &doc.value);
+        for r in rows.filter(|r| pending(r) && r["host"] == self.lane.cfg.host) {
+            let Some(by) = self.superseded(h, r).await? else {
                 continue;
             };
             let id = field(r, "id")?;
@@ -97,6 +112,10 @@ impl Worker {
         let ended = async {
             self.stop_superseded(h).await?;
             let history = self.history(h).await?;
+            // Asked again, only the record has the place of the first ask.
+            let Some(r) = history.get(&key(field(r, "id")?)).map(|doc| &doc.value) else {
+                return Ok(());
+            };
             let older = history.values().map(|doc| &doc.value);
             let hosts: BTreeSet<_> = older
                 .filter(|old| pending(old) && replaces(r, old))
