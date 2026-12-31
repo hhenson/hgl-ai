@@ -248,7 +248,16 @@ async fn a_run_counts_only_while_its_build_and_what_it_reuses_stand() {
 #[tokio::test]
 async fn the_record_is_of_the_run_that_the_ready_names() {
     const LATER: &str = "20261220-030200-cd0002";
-    for case in ["named", "not named", "override", "only later"] {
+    const CASES: [&str; 7] = [
+        "named",
+        "waits by a rule",
+        "not named",
+        "override",
+        "pushed",
+        "pushed, other need",
+        "only later",
+    ];
+    for case in CASES {
         let (p, unit, ctx) = setup_unopened(14, true, Some(MAIN), {
             let mut w = writer(3);
             w.body["family"] = json!("gpt");
@@ -262,11 +271,19 @@ async fn the_record_is_of_the_run_that_the_ready_names() {
         }
         let ready = match case {
             "named" => passed(&p, "ready-1", RUN),
-            "override" => {
+            // The author's own text can quote the result of a real earlier pass.
+            "waits by a rule" | "override" | "pushed" | "pushed, other need" => {
                 let mut m = ready(0, HEAD, Some(40));
                 m.env.id = "ready-1".into();
                 m.body = passed(&p, "unsent", RUN).body;
-                m.body["override"] = json!("request-1");
+                let rule = |needs: Value| json!({"id":"compiler","rev":812,"needs":needs});
+                match case {
+                    "waits by a rule" => m.body["rule"] = rule(json!(["tested-alone"])),
+                    "override" => m.body["override"] = json!("request-1"),
+                    "pushed" => m.body["rule"] = rule(json!([])),
+                    "pushed, other need" => m.body["rule"] = rule(json!(["other"])),
+                    _ => unreachable!(),
+                }
                 inject(&p, &mut m);
                 m
             }
@@ -286,8 +303,9 @@ async fn the_record_is_of_the_run_that_the_ready_names() {
         assert_eq!(notes.len(), 1, "{case}");
         let shown = text(&notes[0]);
         assert!(!shown.contains(LATER), "{case}");
-        assert_eq!(shown.contains(RECORD), case == "named", "{case}");
-        let earlier = matches!(case, "not named" | "override");
+        let named = matches!(case, "named" | "waits by a rule");
+        assert_eq!(shown.contains(RECORD), named, "{case}");
+        let earlier = !named && case != "only later";
         assert_eq!(shown.contains(EARLIER), earlier, "{case}");
         assert_eq!(shown.contains(NONE), case == "only later", "{case}");
     }

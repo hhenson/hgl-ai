@@ -37,8 +37,17 @@ pub(in crate::dispatch) fn keep(runs: &mut Vec<Tested>, run: Tested) -> bool {
 /// The run that the bridge wrote under the author's text, where a pass made the
 /// Ready (`stamp_ready` in units/roles/src/note_send.rs). It is a pointer alone:
 /// what counts is the tester's own verdict on it.
+///
+/// Where the bridge may have added none, the text can be the author's to its
+/// end, and what looks like the bridge's part may be a quote: a Ready by
+/// override, by a rule that does not wait for `tested-alone`, or of another role.
 fn named(ready: &Message) -> Option<&str> {
-    if ready.body.get("override").is_some() {
+    let waits = ready.body.get("rule").is_none_or(|rule| {
+        let needs = rule["needs"].as_array();
+        needs.is_some_and(|needs| needs.iter().any(|need| need == "tested-alone"))
+    });
+    let by_pass = waits && ready.body.get("override").is_none();
+    if !by_pass || ready.env.role.as_deref() != Some("implementor") {
         return None;
     }
     let text = ready.body["text"].as_str()?;
@@ -62,6 +71,13 @@ pub(super) fn words<'a>(
     })
 }
 
+fn lost_run(run: &str) -> String {
+    let run = single_line(run, 64);
+    format!(
+        "\nThe Ready names the test run {run}. The coordinator has no result of it that counts.\n"
+    )
+}
+
 /// The record of the run that this Ready names, else of the newest one that
 /// passed at its head before it, which then is said.
 async fn record(hub: &dyn Hub, runs: &[Tested], ready: At, head: &str) -> Result<String> {
@@ -77,17 +93,14 @@ async fn record(hub: &dyn Hub, runs: &[Tested], ready: At, head: &str) -> Result
     if let Some(run) = named {
         for own in own {
             if let Some((run, build)) = Box::pin(in_force(hub, own)).await? {
-                return Ok(render(&run, build.as_ref(), true));
+                return Ok(render("", &run, build.as_ref(), true));
             }
         }
-        lost = format!(
-            "\nThe Ready names the test run {}. The coordinator has no result of it that counts.\n",
-            single_line(run, 64)
-        );
+        lost = lost_run(run);
     }
     for other in others {
         if let Some((run, build)) = Box::pin(in_force(hub, other)).await? {
-            return Ok(lost + &render(&run, build.as_ref(), false));
+            return Ok(render(&lost, &run, build.as_ref(), false));
         }
     }
     Ok(lost + "\nThe coordinator has no result of a passing Ready run at this head.\n")
@@ -230,7 +243,7 @@ fn lines(what: &str, all: &[Value]) -> Vec<(String, usize)> {
 }
 
 /// `named`: the Ready names this run.
-fn render(run: &Value, build: Option<&Value>, named: bool) -> String {
+fn render(before: &str, run: &Value, build: Option<&Value>, named: bool) -> String {
     let which = if named {
         "The record of the passing Ready run that the Ready names."
     } else {
@@ -238,7 +251,7 @@ fn render(run: &Value, build: Option<&Value>, named: bool) -> String {
          nothing shows that it rests on this one."
     };
     let mut out = format!(
-        "\n{which} The coordinator read it from the results of the tester and the builder, and the \
+        "{before}\n{which} The coordinator read it from the results of the tester and the builder, and the \
          author wrote none of it. Do not ask the author for it. Whether it is enough evidence is \
          for you and the repository's rules to say.\n",
     );
@@ -354,7 +367,7 @@ mod tests {
             {"name":"docs","status":"skipped","selection":"unrelated"},
             {"name":"clippy","status":"pass","wall_ms":900},
         ]});
-        let text = render(&run, Some(&build), true);
+        let text = render("", &run, Some(&build), true);
         for line in [
             "- head 4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
             "- tree 2222222222222222222222222222222222222222",
@@ -383,17 +396,52 @@ mod tests {
         };
         let ran = (0..200).map(|n| step("pass", n));
         run["steps"] = ran.chain((200..300).map(|n| step("skipped", n))).collect();
-        let text = render(&run, None, false);
-        assert!(encoded(&text) <= RECORD, "{}", encoded(&text));
-        let shown = text.matches(": pass, 1 ms\n").count();
-        assert!(shown > 10);
-        assert!(text.contains(" and 88 more\n"));
-        let rest = format!("- and {} more steps", 200 - shown);
-        assert!(text.contains(&rest), "{text}");
-        assert!(text.contains("its record is gone"));
+        let lost = lost_run(&"9".repeat(64));
+        for before in ["", &lost] {
+            let text = render(before, &run, None, false);
+            assert!(text.starts_with(before), "{text}");
+            assert!(encoded(&text) <= RECORD, "{}", encoded(&text));
+            let shown = text.matches(": pass, 1 ms\n").count();
+            assert!(shown > 10);
+            assert!(text.contains(" and 88 more\n"));
+            let rest = format!("- and {} more steps", 200 - shown);
+            assert!(text.contains(&rest), "{text}");
+            assert!(text.contains("its record is gone"));
+        }
         run.as_object_mut().unwrap().remove("tests");
-        let text = render(&run, None, false);
+        let text = render("", &run, None, false);
         assert!(text.contains("passed not stated, failed not stated, skipped not stated"));
+    }
+
+    #[test]
+    fn only_a_ready_that_a_pass_made_names_its_run() {
+        const RUN: &str = "20261220-020200-ab0001";
+        let text = include_str!(
+            "../../../../../contracts/roles/evt.roles.ready.v1.examples/ok/first-issue-branch.json"
+        );
+        let mut ready = Message::decode(text.as_bytes(), Place::new("EVT", 1)).unwrap();
+        assert_eq!(named(&ready), None);
+        let added = "The bridge added this result after the author's text above.";
+        let text = format!("Ready\n\n{added}\n\nTest run {RUN} (pass) on linux/x86_64.");
+        ready.body["text"] = json!(text);
+        assert_eq!(named(&ready), Some(RUN));
+        let role = ready.env.role.take();
+        assert_eq!(named(&ready), None);
+        for other in ["designer", "pin-updater"] {
+            ready.env.role = Some(other.into());
+            assert_eq!(named(&ready), None, "{other}");
+        }
+        ready.env.role = role;
+        for (needs, by_pass) in [
+            (json!([]), false),
+            (json!(["other"]), false),
+            (json!(["other", "tested-alone"]), true),
+        ] {
+            ready.body["rule"] = json!({"id":"compiler","rev":812,"needs":needs});
+            assert_eq!(named(&ready).is_some(), by_pass, "{needs}");
+        }
+        ready.body["override"] = json!("request-1");
+        assert_eq!(named(&ready), None);
     }
 
     #[test]
