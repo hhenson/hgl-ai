@@ -2530,12 +2530,21 @@ mod tests {
     }
 
     struct LostReplyHub {
+        reads: std::sync::Mutex<Vec<u64>>,
+        interrupt_reads: bool,
+        history: std::sync::Mutex<Vec<String>>,
         inner: std::sync::Arc<dyn Hub>,
         drop_create: std::sync::Mutex<Option<String>>,
         drop_update: std::sync::Mutex<Option<String>>,
     }
 
     impl LostReplyHub {
+        fn interrupt(&self, seq: u64) -> bool {
+            let mut reads = self.reads.lock().unwrap();
+            reads.push(seq);
+            self.interrupt_reads && reads.len() == 2
+        }
+
         fn new(
             inner: std::sync::Arc<dyn Hub>,
             drop_create: Option<&str>,
@@ -2543,6 +2552,9 @@ mod tests {
         ) -> Self {
             Self {
                 inner,
+                reads: Default::default(),
+                interrupt_reads: false,
+                history: Default::default(),
                 drop_create: std::sync::Mutex::new(drop_create.map(str::to_owned)),
                 drop_update: std::sync::Mutex::new(drop_update.map(str::to_owned)),
             }
@@ -2653,6 +2665,9 @@ mod tests {
             after: &Place,
             through: &Place,
         ) -> hub::Result<EventStep> {
+            if self.interrupt(after.seq) {
+                return Err(HubError::Invalid("interrupted read".into()));
+            }
             self.inner.event_next(filters, after, through).await
         }
 
@@ -2661,6 +2676,9 @@ mod tests {
         }
 
         async fn doc_get(&self, name: &str) -> hub::Result<Option<hgl_ai_kit::Doc>> {
+            if name.starts_with("doc.builder.build.") {
+                self.history.lock().unwrap().push(name.into());
+            }
             self.inner.doc_get(name).await
         }
 
@@ -2720,8 +2738,47 @@ mod tests {
         }
 
         async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
+            if matches!(prefix, "doc.builder.build." | "doc.tester.run.") {
+                self.history.lock().unwrap().push(prefix.into());
+            }
             self.inner.doc_keys(prefix).await
         }
+    }
+
+    #[tokio::test]
+    async fn history_reads_while_waiting_for_a_release() {
+        use crate::build_speed::{Windows, read};
+        use hgl_ai_kit::hub::memory::MemoryHub;
+        use serde_json::json;
+
+        let (bus, _) = MemoryHub::scripted();
+        let hub = LostReplyHub::new(std::sync::Arc::new(bus.connect("notifier")), None, None);
+        let end = parse_stamp("20261218T100000Z").unwrap();
+        let repos = ["demo".to_owned()];
+        for (id, status) in [
+            ("20261218-090000-000001", "pass"),
+            ("20261218-090000-000002", "fail"),
+        ] {
+            bus.connect("builder")
+                .doc_create(
+                    &format!("doc.builder.build.{id}"),
+                    json!({"id":id,"repo":"demo","platform":"linux","host":"a","status":status,
+                "purpose":"gate","ended_at":"20261218T093000Z","wall_ms":100}),
+                )
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            assert!(
+                read(&hub, Windows::hour(end), end, &repos)
+                    .await
+                    .unwrap()
+                    .awaiting()
+            );
+        }
+        let history = hub.history.lock().unwrap();
+        assert_eq!(history.len(), 8);
+        assert_eq!(history[..4], history[4..]);
     }
 
     #[tokio::test]
@@ -2760,6 +2817,24 @@ mod tests {
             last_seq = bridge.publish(draft).await.unwrap().place.seq;
         }
         let now = clock.now();
+        let mut probe = LostReplyHub::new(hub.clone(), None, None);
+        probe.interrupt_reads = true;
+        let attempt = || assemble_item(&probe, 0, last_seq, now, 200, SUMMARY_BYTES);
+        assert!(attempt().await.is_err());
+        assert_eq!(load(&probe).await.unwrap().0.through, 0);
+        assert_eq!(attempt().await.unwrap().meta.summary.questions.len(), 3);
+        assert_eq!(probe.reads.lock().unwrap()[..3], [0, 1, 0]);
+        probe.reads.lock().unwrap().clear();
+
+        let asked = Asked {
+            ask: "q-00000001".into(),
+            seat: "seat-a".into(),
+        };
+        let check = || crate::item::question_resolved(&probe, &asked, Some(1));
+        assert!(check().await.is_err());
+        assert!(!check().await.unwrap());
+        assert_eq!(probe.reads.lock().unwrap()[..3], [1, 2, 1]);
+
         let prepared = assemble_item(hub.as_ref(), 0, last_seq, now, 200, 180)
             .await
             .unwrap();

@@ -406,6 +406,7 @@ async fn a_stale_digest_tick_does_not_lose_events() {
     fleet.schedule_tick("tick-stale", "digest", 1, -1).await;
     assert_eq!(handled(&mut up, "tick-stale").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(fleet.check("digest").await.0, Level::Ok);
     assert_eq!(fleet.cursor().await, None);
 
     fleet.schedule_tick("tick-fresh", "digest", 2, 300).await;
