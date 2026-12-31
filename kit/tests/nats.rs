@@ -470,8 +470,7 @@ async fn line(
     (format!("nats://{address}"), lost)
 }
 
-/// A fetch whose read lost a message fails, and does not say that the message is not
-/// there. The next one reads on from the lost message (hgl-ai#4308).
+/// A fetch resumes from the lost message before answering (hgl-ai#4308).
 #[tokio::test]
 async fn a_fetch_after_a_broken_read_goes_on_from_the_lost_message() {
     let f = Nats::start().await;
@@ -485,12 +484,9 @@ async fn a_fetch_after_a_broken_read_goes_on_from_the_lost_message() {
     let clock: Arc<dyn Clock> = Arc::new(f.clock.clone());
     let key = f.hub.credential("fetch");
     let hub = NatsHub::connect_with(&url, key, clock).await.unwrap();
-    let broken = hub.fetch("c").await;
+    let recovered = hub.fetch("c").await.unwrap().unwrap();
     assert!(lost.load(Ordering::SeqCst));
-    assert!(
-        matches!(broken, Err(HubError::Unreachable { .. })),
-        "{broken:?}"
-    );
+    assert_eq!(recovered.place.seq, seqs[2]);
     for (id, seq) in ["b", "c", "a"].into_iter().zip([seqs[1], seqs[2], seqs[0]]) {
         let found = hub.fetch(id).await.unwrap();
         assert_eq!(found.map(|m| m.place.seq), Some(seq), "{id}");
@@ -1293,11 +1289,7 @@ async fn a_lost_revision_is_not_read_as_gone() {
         .unwrap();
     let read = reader.doc_get_at(name, second).await;
     assert!(lost.load(Ordering::SeqCst));
-    assert!(
-        matches!(read, Err(HubError::Unreachable { .. })),
-        "{read:?}"
-    );
-    let read = reader.doc_get_at(name, second).await.unwrap().unwrap();
+    let read = read.unwrap().unwrap();
     assert_eq!((read.revision, read.value), (second, value));
 }
 

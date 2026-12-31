@@ -348,11 +348,57 @@ ready_every = "5s"   # the default; from 1s to 60s
   `service::tell_ready` beside its work, once it does that work. It asks no health. A notice
   that cannot be sent is logged and tried again every `ready_every`.
 
+## Missing NATS answers
+
+Each NATS connection reads these host settings when it opens. Defaults follow.
+
+```toml
+[kit]
+hub_retry = "1s"
+hub_retry_max = "8s"
+hub_away = "60s"
+serial_ack_wait = "300s"
+serial_progress = "5s"
+```
+
+An unanswered operation logs its subject or action, elapsed time and next pause.
+The pause doubles up to the maximum. Each pause setting accepts 1–60 s and
+the maximum is capped at half the outage limit (1–3600 s). Once the limit
+is spent the call returns `Unreachable` (exit 10 if propagated). Other traffic
+cannot reset its budget. Permission, validation and revision errors return
+immediately. Initial connection failure still goes to the caller.
+
+- Events and notes reuse the encoded message and ID. Requests reuse kind
+  and ID, passes also keep the move number. Each reply or replacement
+  retains its own ID across attempts. The layout remembers IDs for a day.
+  Tail conditions and first-reply conditions stay on the publish.
+- Document creates compare against zero or the original deletion marker.
+  Updates and purges compare against the supplied live revision. Losing
+  confirmation of a committed write can therefore yield a conflict.
+- Consumer creation repeats the same name and settings. A broken batch
+  resumes on a fresh reader from verified state.
+- ACK and TERM settle the same delivery. Progress renews its wait. A NAK
+  may already have returned it, so on a missing confirmation the kit checks
+  hub reachability instead of sending another NAK. Expiry covers a lost NAK.
+
+Serial event and note readers send progress while holding a delivery, even
+during retry. The interval (1–100 s) is capped at a third of the wait (1–300 s).
+A crash stops progress. JetStream can then redeliver after one wait from the
+last extension. This requires a running executor and a connection able to
+carry extensions while work continues.
+
+**Rollout** Keep the 300 s default through an exchange with a version that
+does not extend deliveries. Once all such readers and pulls have drained,
+set `serial_ack_wait = "15s"` consistently and reopen the readers. An opener
+preserves a longer wait if it sees a pending delivery or pull. Reopen idle
+to finish the change. Restore 300 s before rolling back. Request readers
+and seat and control inboxes remain uncapped with their existing 300 s wait.
+
 ## What a reader gives back as it stops
 
 A reader of requests, events or notes that stops does not end its last pull. It hears it
 to its end and gives back what came, so that the next process of the unit has it at once
-and not after `ACK_WAIT` (300 s). A service says that it has stopped once that is done, so
+without waiting for redelivery. A service says that it has stopped once that is done, so
 a stop takes up to `pull_for` longer.
 
 ```toml

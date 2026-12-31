@@ -100,14 +100,31 @@ struct Following<B> {
 /// A held set of the documents of `unit` whose keys begin with `under`.
 pub(super) fn source(conn: Arc<Conn>, unit: &str, under: &str) -> impl Source + 'static {
     let bucket = bucket(unit);
-    Following::new(Kept {
+    Recovering(Following::new(Kept {
         conn,
         of: format!("doc.{unit}."),
         stream: format!("KV_{bucket}"),
         stem: format!("$KV.{bucket}."),
         filter: format!("$KV.{bucket}.{under}>"),
         reader: None,
-    })
+    }))
+}
+
+// Resume from the verified anchor on a fresh consumer. Repeating a fetch
+// on the same ephemeral consumer could skip a batch whose answer was lost.
+struct Recovering(Following<Kept>);
+
+#[async_trait]
+impl Source for Recovering {
+    async fn catch_up(&mut self, copy: &mut HeldCopy) -> Result<()> {
+        let mut backoff = self.0.bucket.conn.recovery.begin();
+        loop {
+            match self.0.catch_up(copy).await {
+                Ok(()) => return Ok(()),
+                Err(e) => backoff.wait("reading held documents", e).await?,
+            }
+        }
+    }
 }
 
 impl<B: Bucket> Following<B> {
@@ -395,7 +412,7 @@ impl Bucket for Kept {
         let (conn, filter) = (&self.conn, &self.filter);
         let subject = format!("{API_PREFIX}.DIRECT.GET.{}.{filter}", self.stream);
         let stream = conn.stream(&self.stream).await?;
-        conn.guarded(&subject, async {
+        conn.retry(&subject, || async {
             match stream.direct_get_last_for_subject(filter).await {
                 Ok(m) => Ok(Some((m.sequence, m.time))),
                 Err(e) if e.kind() == jetstream::stream::DirectGetErrorKind::NotFound => Ok(None),
