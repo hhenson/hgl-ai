@@ -255,6 +255,7 @@ async fn an_agent_without_the_unit_leaves_the_outcome_to_the_service_first() {
     opts.agent = Some(hgl_ai_deploy::local::Config {
         platform: "linux-x86_64".into(),
         units: Default::default(),
+        observed: Default::default(),
         reboot: "disabled".into(),
         lock: f.dir.path().join("agent.lock"),
     });

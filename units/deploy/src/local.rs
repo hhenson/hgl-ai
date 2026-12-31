@@ -18,6 +18,9 @@ pub(crate) const PROVED: &str = "proved";
 pub struct Config {
     pub platform: String,
     pub units: Map<String, Local>,
+    /// Units that this agent does not roll. It only reports their version.
+    #[serde(default)]
+    pub observed: Map<String, Watched>,
     pub reboot: PathBuf,
     pub lock: PathBuf,
 }
@@ -33,6 +36,23 @@ pub struct Local {
     /// Those in force, which the agent reads again at each pass.
     #[serde(skip)]
     pub(crate) live: Live,
+}
+/// The program of a unit that the agent only observes.
+#[derive(Deserialize)]
+pub struct Watched {
+    pub binary: PathBuf,
+    #[serde(skip)]
+    pub(crate) host_file: PathBuf,
+}
+impl Watched {
+    /// The answer of its health command. With a failed check that command ends in an
+    /// error, and its answer still says which program gave it.
+    pub(crate) async fn health(&self) -> Result<Value> {
+        ensure!(self.binary.is_absolute(), "`binary` must be absolute");
+        let out = ask_health(&self.binary, &self.host_file).await?;
+        ensure!(out.stdout.len() < LIMIT as usize, "too long an answer");
+        serde_json::from_slice(&out.stdout).context("no health answer")
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
@@ -538,27 +558,32 @@ impl Helper for Local {
         })
     }
     async fn command_health(&self) -> Result<Value> {
-        let out = tokio::time::timeout(
-            self.live.get().command_health(),
-            Command::new(&self.binary)
-                .args(["--json", "health"])
-                .env_clear()
-                .env(hgl_ai_kit::settings::HOST_FILE_ENV, &self.host_file)
-                .envs(
-                    ["HOME", "XDG_CONFIG_HOME", "PATH"]
-                        .into_iter()
-                        .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
-                )
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await??;
+        let most = self.live.get().command_health();
+        let answer = ask_health(&self.binary, &self.host_file);
+        let out = tokio::time::timeout(most, answer).await??;
         ensure!(
             out.status.success() && out.stdout.len() < LIMIT as usize,
             "command health failed"
         );
         Ok(serde_json::from_slice(&out.stdout)?)
     }
+}
+
+/// `PROGRAM --json health`, with this host file and only the lookup variables. It is
+/// ended once nobody waits for it.
+async fn ask_health(program: &Path, host_file: &Path) -> std::io::Result<std::process::Output> {
+    Command::new(program)
+        .args(["--json", "health"])
+        .env_clear()
+        .env(hgl_ai_kit::settings::HOST_FILE_ENV, host_file)
+        .envs(
+            ["HOME", "XDG_CONFIG_HOME", "PATH"]
+                .into_iter()
+                .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
+        )
+        .kill_on_drop(true)
+        .output()
+        .await
 }
 
 pub async fn reboot(path: &Path, limits: &Limits) -> Result<()> {

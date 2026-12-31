@@ -462,6 +462,14 @@ fn check_agent_paths(agent: &local::Config, checked: &mut usize, failures: &mut 
         check_dir(&stage, &local.stage, true, true, failures);
         check_binary(&binary, &local.binary, local.service, failures);
     }
+    for (unit, program) in &agent.observed {
+        *checked += 1;
+        let binary = format!("agent.observed.{unit}.binary");
+        check_program(&binary, &program.binary, true, true, failures);
+        if agent.units.contains_key(unit) {
+            failures.push(format!("agent.observed.{unit} is in agent.units too"));
+        }
+    }
 }
 
 fn check_paths(options: &Options, explicit_taken: bool, explicit_installer: bool) -> Check {
@@ -1007,6 +1015,11 @@ mod tests {
                             "artifact": "hgl-ai-deploy",
                             "service": true,
                         }
+                    },
+                    "observed": {
+                        "deploy": {"binary": reboot},
+                        "roles": {"binary": "relative/roles"},
+                        "tree": {"binary": missing_helper},
                     }
                 }
             }
@@ -1024,6 +1037,10 @@ mod tests {
         assert!(detail.contains("agent.units.deploy.helper"), "{detail}");
         assert!(detail.contains("agent.units.deploy.stage"), "{detail}");
         assert!(detail.contains("agent.units.deploy.binary"), "{detail}");
+        let twice = "agent.observed.deploy is in agent.units too";
+        assert!(detail.contains(twice), "{detail}");
+        assert!(detail.contains("agent.observed.roles.binary"), "{detail}");
+        assert!(detail.contains("agent.observed.tree.binary"), "{detail}");
         // Read-only check must not create any missing directories.
         assert!(!nested_taken.exists());
         assert!(!missing_stage.exists());
