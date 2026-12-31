@@ -8,7 +8,12 @@ const RECORD: &str = "The record of the passing Ready run that the Ready names."
 const EARLIER: &str = "The record of an earlier passing Ready run at this head.";
 
 /// The tester's verdict on a Ready build of the task's implementor.
-fn verdict(p: &Player, id: &str, head: &str, edit: impl FnOnce(&mut Message)) -> Message {
+pub(in crate::review::routing) fn verdict(
+    p: &Player,
+    id: &str,
+    head: &str,
+    edit: impl FnOnce(&mut Message),
+) -> Message {
     let mut m = event("tester/evt.tester.verdict.v2.examples/ok/ready-merged", 0);
     m.env.id = format!("run-{id}-v");
     let a = m.env.about.as_mut().unwrap();
@@ -22,13 +27,13 @@ fn verdict(p: &Player, id: &str, head: &str, edit: impl FnOnce(&mut Message)) ->
     m
 }
 
-const RUN: &str = "20261220-020200-cd0001";
+pub(in crate::review::routing) const RUN: &str = "20261220-020200-cd0001";
 
-const BUILD: &str = "20261220-020100-ab0001";
+pub(in crate::review::routing) const BUILD: &str = "20261220-020100-ab0001";
 const MAKER: &str = "20261220-010000-ab0009";
 
 /// The build of that verdict, with its very head, base and tree.
-async fn build(p: &Player, id: &str, edit: impl FnOnce(&mut Value)) {
+pub(in crate::review::routing) async fn build(p: &Player, id: &str, edit: impl FnOnce(&mut Value)) {
     let run = example("tester/evt.tester.verdict.v2.examples/ok/ready-merged.json");
     let mut doc = example("builder/doc.builder.build.v2.examples/ok/ready-worker.json");
     doc["id"] = json!(id);
@@ -44,7 +49,11 @@ async fn build(p: &Player, id: &str, edit: impl FnOnce(&mut Value)) {
     hub.doc_create(&key, doc).await.unwrap();
 }
 
-async fn run_doc(p: &Player, id: &str, edit: impl FnOnce(&mut Value)) {
+pub(in crate::review::routing) async fn run_doc(
+    p: &Player,
+    id: &str,
+    edit: impl FnOnce(&mut Value),
+) {
     let mut doc = example("tester/doc.tester.run.v2.examples/ok/ready-worker.json");
     doc["id"] = json!(id);
     doc["head"] = json!(HEAD);
@@ -97,6 +106,29 @@ async fn a_review_request_has_the_record_of_the_run_at_its_head() {
     assert!(shown.contains(&format!("- test run {RUN} on test-a")));
     assert!(!shown.contains("cd0002") && !shown.contains(NONE));
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// The work of other tasks costs a review request nothing.
+#[tokio::test]
+async fn a_review_request_lists_no_runs_and_no_builds() {
+    let (p, unit, ctx, _) = setup_route(14, true, false).await;
+    upgrade(&p, 20);
+    let _a = p.answer_requests(&unit).await;
+    build(&p, BUILD, |_| ()).await;
+    give(&ctx, &verdict(&p, RUN, HEAD, |_| ())).await;
+    let (counting, calls) = altered::counted(&ctx);
+    give(&counting, &passed(&p, "ready-1", RUN)).await;
+    assert!(text(&asks(&p)[0]).contains(RECORD));
+    let calls = calls.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("doc_get doc.builder.build."))
+    );
+    for prefix in ["doc.tester.run.", "doc.builder.build."] {
+        let list = format!("doc_keys {prefix}");
+        assert!(!calls.contains(&list), "{calls:?}");
+    }
 }
 
 /// The tester's first version of the verdict is of the head alone.
