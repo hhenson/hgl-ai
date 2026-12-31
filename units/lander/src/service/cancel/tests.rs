@@ -403,3 +403,28 @@ fn a_build_is_foreign_only_if_its_record_says_whose_it_is() -> Result<()> {
     assert!(!foreign(&json!({"id":id, "asked":event}), later, &jobs));
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_unclaimed_gate_survives_restart_until_its_automatic_test_ends() -> Result<()> {
+    let bus = fleet();
+    let lander = bus.connect("lander");
+    let builder = bus.connect("builder.build-a");
+    let tester = bus.connect("tester.test-a");
+    let build = json!({"id":"old","status":"pass","test":{},"asked":{"request":{
+        "env":{"kind":"req.builder.run","sender":"lander"},
+        "body":{"repo":"demo","purpose":"gate","id":"old"}
+    }}});
+    builder.doc_create("doc.builder.build.old", build).await?;
+    assert!(Work::default().gates_running(&lander, "demo").await?);
+    let work = Work::default();
+    assert!(work.gates_running(&lander, "demo").await?);
+    let mut run = json!({"repo":"demo","purpose":"gate","build":"old","kind":"release",
+        "asked":{"event":{"kind":"evt.builder.built","build":"old"}},"status":"running"});
+    let key = "doc.tester.run.release";
+    let rev = tester.doc_create(key, run.clone()).await?;
+    assert!(work.gates_running(&lander, "demo").await?);
+    run["status"] = json!("pass");
+    tester.doc_update(key, run, rev).await?;
+    assert!(!work.gates_running(&lander, "demo").await?);
+    Ok(())
+}

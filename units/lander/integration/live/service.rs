@@ -1415,6 +1415,14 @@ async fn a_landing_is_stated_while_the_second_host_is_down() -> Result<()> {
     assert_eq!(stated(&hub, LANDED).len(), 1);
     let main = fleet.on(MAIN).await?;
     assert_eq!(fleet.rig._mirror.resolve_commit(MAIN).await?, main);
+    let remote = &fleet.rig.remote;
+    assert_eq!(
+        remote
+            .ws
+            .remote_ref(&remote.mirror, "refs/landing/34")
+            .await?,
+        None
+    );
     running.stop().await?;
     Ok(())
 }
@@ -3624,5 +3632,24 @@ async fn a_lost_fence_is_not_judged_by_the_evidence_of_another_evt() -> Result<(
     not_now(&reply, "not known to be of this EVT");
     assert_eq!(fleet.asks().await?[0]["request"], "owner-2");
     running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreachable_mirror_reports_role_and_exit_without_the_url() -> Result<()> {
+    let rig = Rig::new().await?;
+    let mut remote = rig.remote;
+    remote.mirror.url.push_str("-missing");
+    let error = remote
+        .ws
+        .remote_ref(&remote.mirror, MAIN)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("mirror") && error.contains("exit status"),
+        "{error}"
+    );
+    assert!(!error.contains(&remote.mirror.url));
     Ok(())
 }

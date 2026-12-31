@@ -1415,7 +1415,11 @@ mod tests {
         for state in ["answered", "withdrawn", "closed"] {
             thread["state"] = json!(state);
             rev = owner.doc_update(key, thread.clone(), rev).await?;
-            check().await?;
+            let read = hub.gate(&format!("get:{key}"));
+            tokio::select! {
+                result = check() => { result?; },
+                () = read.reached() => panic!("reread a closed owner thread"),
+            }
         }
         thread["kind"] = json!("conversation");
         thread["state"] = json!("open");

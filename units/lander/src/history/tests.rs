@@ -186,6 +186,15 @@ async fn standby_reads_each_place_once_across_conflicts_and_deferred_views() -> 
 
 #[tokio::test(start_paused = true)]
 async fn index_rotation_during_each_traversal_defers_the_upgrade() -> Result<()> {
+    rotating_index(false).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_current_head_also_bounds_index_verification() -> Result<()> {
+    rotating_index(true).await
+}
+
+async fn rotating_index(current: bool) -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let mut active = load(&hub).await;
     let own = Arc::new(hub.connect("lander"));
@@ -201,7 +210,7 @@ async fn index_rotation_during_each_traversal_defers_the_upgrade() -> Result<()>
         active.take(&m, &figures).await?;
     }
     let mut legacy = active.head.clone();
-    legacy.writer_decisions = false;
+    legacy.writer_decisions = current;
     active.save_head(legacy).await?;
     let writer = async {
         for _ in 0..figures.decision_recovery_tries {
@@ -216,8 +225,10 @@ async fn index_rotation_during_each_traversal_defers_the_upgrade() -> Result<()>
         }
         Ok::<_, anyhow::Error>(())
     };
-    let ((), mut standby) = tokio::try_join!(biased; writer, History::open(own, &figures))?;
-    assert!(standby.recovery_pending());
+    let ((), (mut standby, deferred)) =
+        tokio::try_join!(biased; writer, History::checked(own, &figures))?;
+    assert!(deferred);
+    assert_eq!(standby.recovery_pending(), !current);
     assert!(standby.mended().is_none());
     assert_eq!(standby.through(), 6);
     assert_eq!(seen(&mut standby, 1).await.0, [1, 2, 3, 4, 5, 6]);
@@ -2123,4 +2134,56 @@ async fn whole_through_stops_before_a_missing_range_and_is_none_after_a_remake()
     h.take(&second, &page(BIG)).await.unwrap();
     assert_eq!(h.missing(), [(1, 1)]);
     assert_eq!(h.whole_through(), Some((made, 0)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_control_turn_stays_archived_without_a_page_read_for_a_judgement() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let figures = Figures {
+        page_bytes: 1,
+        evidence_head_pages: 1,
+        ..Figures::default()
+    };
+    let mut h = History::open(Arc::new(hub.connect("lander")), &figures).await?;
+    let bridge = hub.connect("bridge");
+    let body = json!({"seat":{"kind":"control","name":"controller"}});
+    let place = bridge
+        .publish(Draft::new("evt.bridge.turn", body))
+        .await?
+        .place;
+    let control = bridge.read_at(&place).await?.unwrap();
+    assert!(h.take(&control, &figures).await?);
+    h.take(&event(&hub, "evt.forge.comment", 1).await, &figures)
+        .await?;
+    assert_eq!(h.head.indexed, 1);
+    assert_eq!(seen(&mut h, 1).await.0, [2]);
+    assert_eq!(h.read.len(), 0);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_losing_rollover_leaves_only_the_winners_index() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let own = Arc::new(hub.connect("lander"));
+    let figures = Figures {
+        page_bytes: 1,
+        evidence_head_pages: 1,
+        ..Figures::default()
+    };
+    let mut winner = History::open(own.clone(), &figures).await?;
+    winner
+        .take(&event(&hub, "evt.forge.comment", 1).await, &figures)
+        .await?;
+    let mut loser = History::load(own.clone(), &figures).await?;
+    let next = event(&hub, "evt.forge.comment", 1).await;
+    winner.take(&next, &figures).await?;
+    let nodes = own.doc_keys(index::NODES).await?;
+    let err = loser.take(&next, &figures).await.unwrap_err();
+    assert!(matches!(
+        err.downcast_ref(),
+        Some(HubError::Conflict { .. })
+    ));
+    assert_eq!(own.doc_keys(index::NODES).await?, nodes);
+    assert_eq!(seen(&mut load(&hub).await, 1).await.0, [1, 2]);
+    Ok(())
 }

@@ -257,3 +257,21 @@ async fn a_seat_document_with_a_refused_end_is_read_as_any_other() {
     let silent = ended(json!({"kind":"refused"}));
     assert_eq!(writing(&silent, "worker.impl.demo.12"), None);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_second_judgement_after_a_gap_lists_both_seat_kinds_again() {
+    let hub = hub();
+    let loss = lost(&hub, &[(1, 1)]).await;
+    assert!(read(&hub, &loss).await.unwrap().is_empty());
+    let workers = hub.gate("keys:doc.bridge.seat.worker.");
+    let topics = hub.gate("keys:doc.bridge.seat.topic.");
+    let second = read(&hub, &loss);
+    tokio::pin!(second);
+    for gate in [workers, topics] {
+        tokio::select! {
+            () = gate.reached() => gate.open(),
+            result = &mut second => panic!("finished without listing both kinds: {result:?}"),
+        }
+    }
+    assert!(second.await.unwrap().is_empty());
+}
