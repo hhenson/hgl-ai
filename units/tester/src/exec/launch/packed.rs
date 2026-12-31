@@ -180,11 +180,7 @@ pub(crate) fn command_in(
 /// The unpacked workspace. A path can be relative and free of `..` and still
 /// lead out through a link, so the boundary holds for what a path resolves to. Its
 /// device and inode tell it under another name.
-struct Boundary(PathBuf, (u64, u64));
-
-fn identity(meta: rustix::fs::Stat) -> (u64, u64) {
-    (meta.st_dev as u64, meta.st_ino as u64)
-}
+struct Boundary(PathBuf, rustix::fs::Stat);
 
 const DIRECTORY_FLAGS: rustix::fs::OFlags = rustix::fs::OFlags::DIRECTORY
     .union(rustix::fs::OFlags::NOFOLLOW)
@@ -212,8 +208,12 @@ struct Prefix {
 impl Boundary {
     fn new(root: &Path) -> io::Result<Self> {
         let root = root.canonicalize()?;
-        let id = identity(rustix::fs::lstat(&root)?);
-        Ok(Self(root, id))
+        let meta = rustix::fs::lstat(&root)?;
+        Ok(Self(root, meta))
+    }
+
+    fn is_workspace(&self, meta: &rustix::fs::Stat) -> bool {
+        meta.st_dev == self.1.st_dev && meta.st_ino == self.1.st_ino
     }
 
     /// A path that `run` names, from its directory `cwd`. A missing one is named as
@@ -381,7 +381,7 @@ impl Boundary {
 
         let root = open("/", search_flags(), Mode::empty())?;
         let root = Rc::new(Prefix {
-            inside: identity(fstat(&root)?) == self.1,
+            inside: self.is_workspace(&fstat(&root)?),
             parent: None,
             dir: Some(root),
         });
@@ -458,7 +458,7 @@ impl Boundary {
             };
             let inside = prefix.inside
                 || match &dir {
-                    Some(fd) => identity(fstat(fd)?) == self.1,
+                    Some(fd) => self.is_workspace(&fstat(fd)?),
                     None => false,
                 };
             prefix = Rc::new(Prefix {
