@@ -161,19 +161,14 @@ impl Request<'_> {
 /// The designer's word on that request.
 struct Word<'a> {
     m: &'a Message,
-    seat: Seat,
     objects: bool,
 }
 
-fn word<'a>(m: &'a Message, t: Target<'_>, asked: &Request<'_>) -> Option<Word<'a>> {
+fn word<'a>(m: &'a Message, t: Target<'_>, asked: &Request<'_>, seat: &Seat) -> Option<Word<'a>> {
     let done = bridge(m, "evt.roles.done", 2).is_some() && accepts("evt.roles.done.v2", &m.body);
     let objects =
         bridge(m, "evt.roles.blocked", 1).is_some() && accepts("evt.roles.blocked.v1", &m.body);
     let about = m.env.about.as_ref()?;
-    let seat = m.env.from_seat()?;
-    let Seat::Topic { name, repo, issue } = &seat else {
-        return None;
-    };
     // The note is the ask that a done has to answer. A debugger's or a test
     // writer's completion names one of its own.
     let answers = || {
@@ -183,10 +178,8 @@ fn word<'a>(m: &'a Message, t: Target<'_>, asked: &Request<'_>) -> Option<Word<'
     };
     let ours = (objects || (done && answers()))
         && m.env.role.as_deref() == Some("designer")
-        && name == asked.to
+        && m.env.from_seat().as_ref() == Some(seat)
         && about.step.as_ref() == Some(&asked.m.env.id)
-        && repo == t.repo
-        && *issue == t.issue
         && about.repo.as_deref() == Some(t.repo)
         && about.issue == Some(t.issue)
         && about.pr == Some(t.pr)
@@ -195,7 +188,7 @@ fn word<'a>(m: &'a Message, t: Target<'_>, asked: &Request<'_>) -> Option<Word<'
             .note
             .as_ref()
             .is_none_or(|n| asked.m.body["note"]["id"] == **n);
-    ours.then_some(Word { m, seat, objects })
+    ours.then_some(Word { m, objects })
 }
 
 /// `originals` in the order of their places. `designer`: the only one that the
@@ -270,20 +263,50 @@ pub(crate) fn check(
         !revoked(sender, m.place.seq) && !revoked(sender, asked.trigger)
     };
     let counted: Vec<&Message> = present().filter(|m| counts(m)).collect();
+    let seat = Seat::Topic {
+        name: asked.to.into(),
+        repo: t.repo.into(),
+        issue: t.issue,
+    };
     // An objection stands whoever sent it.
     let word = present()
-        .filter_map(|m| word(m, t, &asked))
+        .filter_map(|m| word(m, t, &asked, &seat))
         .rfind(|word| word.objects || counts(word.m));
-    let word =
-        word.with_context(|| format!("missing: the designer's read of the {what} at this head"))?;
+    // A blocked word can be lifted by a done until this turn ends. A
+    // failed turn can end without sending either word.
+    let ends = || {
+        counted.iter().copied().filter(|m| {
+            let Some(phase @ ("ended" | "failed")) = m.body["phase"].as_str() else {
+                return false;
+            };
+            m.body.get("role").is_none_or(|role| role == "designer")
+                && turn(m, phase, &seat).is_some()
+                && took(m, |note| asked.is_note(note))
+        })
+    };
+    let word = match word {
+        Some(word) if !word.objects => word,
+        other => {
+            let why = match other {
+                Some(word) => format!(
+                    "the designer does not pass this {what}: EVT {}",
+                    word.m.place.seq
+                ),
+                None => format!("missing: the designer's read of the {what} at this head"),
+            };
+            if let Some(end) = ends().next() {
+                return Err(anyhow::Error::msg(Rejected(format!(
+                    "{why}. The turn ended without a passing read at EVT {}",
+                    end.place.seq
+                ))));
+            }
+            anyhow::bail!(why);
+        }
+    };
     let done = word.m.place.seq;
-    ensure!(
-        !word.objects,
-        "the designer does not pass this {what}: EVT {done}"
-    );
     let wrote = |m: &&Message| {
         let of = serde_json::from_value::<Seat>(m.body["seat"].clone()).ok();
-        told(m).is_some() && m.body["can_write"] == true && of.as_ref() == Some(&word.seat)
+        told(m).is_some() && m.body["can_write"] == true && of.as_ref() == Some(&seat)
     };
     ensure!(
         !originals.iter().any(wrote),
@@ -292,15 +315,10 @@ pub(crate) fn check(
             if contract { "contract change" } else { what }
         ))
     );
-    let ended = counted.iter().find(|m| {
-        m.place.seq > done
-            && m.env.sender == word.m.env.sender
-            && turn(m, "ended", &word.seat).is_some()
-            && took(m, |note| asked.is_note(note))
-    });
+    let ended = ends().find(|m| m.place.seq > done && m.env.sender == word.m.env.sender);
     let ended = ended.context("missing: the end of the designer's turn that took the read in")?;
     ensure!(
-        ended.body["outcome"] == "clean",
+        ended.body["phase"] == "ended" && ended.body["outcome"] == "clean",
         Rejected(format!(
             "the designer's turn did not end clean: EVT {}",
             ended.place.seq
@@ -310,7 +328,7 @@ pub(crate) fn check(
     let read_only = counted.iter().any(|m| {
         m.place.seq < done
             && m.env.sender == word.m.env.sender
-            && turn(m, "started", &word.seat).is_some()
+            && turn(m, "started", &seat).is_some()
             && m.body["id"] == ended.body["id"]
             && m.body["can_write"] == false
             && took(m, |note| asked.is_note(note))
@@ -770,6 +788,29 @@ mod tests {
         events.remove(0);
         assert!(!rejected(&events));
         assert!(judged(&read(&head), 7).unwrap_err().is::<Rejected>());
+    }
+
+    #[test]
+    fn a_finished_turn_without_a_passing_word_needs_intervention() {
+        let head = "a".repeat(40);
+        let rejected = |events: &[Message]| judged(events, 5).unwrap_err().is::<Rejected>();
+        for (phase, outcome) in [
+            ("ended", "stopped"),
+            ("failed", "failed"),
+            ("ended", "clean"),
+        ] {
+            let mut events = read(&head);
+            events.remove(0); // No done. Keep the end and the start.
+            events[0].body["phase"] = json!(phase);
+            events[0].body["outcome"] = json!(outcome);
+            assert!(rejected(&events));
+            events.push(said(10, "evt.roles.blocked", 1, &head));
+            assert!(rejected(&events));
+            events[0].body["notes"][0]["id"] = json!("note-other");
+            assert!(!rejected(&events));
+            events.remove(0);
+            assert!(!rejected(&events));
+        }
     }
 
     #[test]

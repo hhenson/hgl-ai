@@ -44,9 +44,10 @@ holds, line 1 is `missing` and no gate is asked for. Each check asks all of this
 - That bridge is not revoked, or only through a place before the `trigger`.
 
 After `figures.not_ready_seconds`, `landing` names each PR still blocked by
-the same rejected read or stale review. A designer who wrote the change or
-whose turn ended uncleanly needs attention. Waiting for a turn to finish or a
-replacement build to pass starts no timer. Following another lander clears
+the same rejected read, stale review or stale sign-off, even when needed only
+to join a train. A designer who wrote the change or whose turn ended without
+a passing read needs attention. Waiting for a turn to finish or a replacement
+build to pass starts no timer. Following another lander clears
 the local warnings and timers.
 
 A later `evt.roles.blocked` or a turn of the designer that could write undoes it.
