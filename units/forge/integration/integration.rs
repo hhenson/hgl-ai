@@ -5,6 +5,8 @@ mod http;
 mod ready;
 #[path = "live/receiver.rs"]
 mod receiver;
+#[path = "live/standby.rs"]
+mod standby;
 #[path = "live/turn.rs"]
 mod turn;
 

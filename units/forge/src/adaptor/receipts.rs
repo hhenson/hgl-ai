@@ -7,7 +7,7 @@ use super::{
     due::{Due, Job, Trouble},
     figures::Source,
     landings,
-    missed::Missed,
+    missed::{Missed, Which},
     ready,
 };
 use crate::{MAX_JSON, fact::digest};
@@ -300,6 +300,11 @@ impl Receipts {
         self.missed.iter().find(|cursor| cursor.kind() == kind)
     }
 
+    /// How far the read of EVT is, while one runs.
+    pub fn reading(&self) -> Option<String> {
+        self.missed.iter().find_map(Missed::reading)
+    }
+
     pub fn check(&self) -> Check {
         let (Figures { retry_s }, wrong) = self.figures.now();
         let figures = format!("retry_s {retry_s}");
@@ -383,8 +388,17 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
             ingress.receipts.due.add(key, hub.clock().now());
         }
     }
+    catch_up(ingress, Which::All).await
+}
+
+/// Save each event in EVT since the last one of its kind that was saved.
+pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<()> {
+    let hub = ingress.hub.as_ref();
+    let unread = |_| crate::invalid("could not recover pull request comments");
     for missed in &ingress.receipts.missed {
-        let mut scan = missed.scan(hub).await.map_err(unread)?;
+        let Some(mut scan) = missed.scan(hub, which).await.map_err(unread)? else {
+            continue;
+        };
         while let Some(msg) = scan.next().await.map_err(unread)? {
             if let Ok(Some(comment)) = comment(&msg) {
                 take(ingress, hub, &comment).await.map_err(unread)?;

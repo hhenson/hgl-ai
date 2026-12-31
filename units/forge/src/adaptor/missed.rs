@@ -18,6 +18,17 @@ pub(super) struct Missed {
     /// The last event that the first start left out.
     left_out: AtomicU64,
     gone: Mutex<Option<Gone>>,
+    /// The last event that was read, and the last one to read, while a scan runs.
+    at: Mutex<Option<(u64, u64)>>,
+}
+
+/// Which kinds a scan reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Which {
+    All,
+    /// Those that no start has read. A standby may read these: the adaptor that works has
+    /// no saved place of them, so the two never write the same one.
+    New,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -47,6 +58,7 @@ impl Missed {
             from_now: false,
             left_out: AtomicU64::new(0),
             gone: Mutex::default(),
+            at: Mutex::default(),
         }
     }
 
@@ -95,6 +107,12 @@ impl Missed {
         ))
     }
 
+    /// How far a scan is, while one runs.
+    pub fn reading(&self) -> Option<String> {
+        let (at, last) = (*self.at.lock().unwrap())?;
+        Some(format!("reads EVT for {}, at {at} of {last}", self.kind))
+    }
+
     /// The consumer gives the events in order, so all up to this one are saved. If this
     /// is not written, the next start only reads more.
     pub async fn passed(&self, hub: &dyn Hub, place: &Place) {
@@ -116,10 +134,18 @@ impl Missed {
     }
 
     /// Read on from the last one that was saved, up to the last event that there is now.
-    pub async fn scan<'a>(&'a self, hub: &'a dyn Hub) -> Result<Scan<'a>, HubError> {
+    /// None: the kind is not one of `which`.
+    pub async fn scan<'a>(
+        &'a self,
+        hub: &'a dyn Hub,
+        which: Which,
+    ) -> Result<Option<Scan<'a>>, HubError> {
         let state = hub.stream_state(self.kind).await?;
         let stream = state.created.to_rfc3339();
         let saved = hub.doc_get(self.through).await?;
+        if which == Which::New && saved.is_some() {
+            return Ok(None);
+        }
         let revision = saved.as_ref().map(|doc| doc.revision);
         let (from, left_out) = match saved {
             None if self.from_now => (state.last, state.last),
@@ -128,7 +154,8 @@ impl Missed {
                 .filter(|through| through.stream == stream)
                 .map_or((0, 0), |through| (through.seq, through.left_out)),
         };
-        Ok(Scan {
+        *self.at.lock().unwrap() = Some((from, state.last));
+        Ok(Some(Scan {
             missed: self,
             hub,
             kinds: [self.kind.to_owned()],
@@ -137,7 +164,7 @@ impl Missed {
             left_out,
             at: Place::new(EVENTS, from),
             tail: Place::new(EVENTS, state.last),
-        })
+        }))
     }
 }
 
@@ -164,6 +191,7 @@ impl Scan<'_> {
                 return Ok(None);
             };
             self.at = place.clone();
+            *self.missed.at.lock().unwrap() = Some((self.at.seq, self.tail.seq));
             match step {
                 EventStep::Event(msg) => return Ok(Some(*msg)),
                 EventStep::Gap { first, last } => self.missed.lost(first.seq, last.seq),
@@ -188,6 +216,7 @@ impl Scan<'_> {
             None => self.hub.doc_create(name, through).await?,
         };
         self.missed.left_out.store(self.left_out, Ordering::Relaxed);
+        *self.missed.at.lock().unwrap() = None;
         Ok(())
     }
 }
