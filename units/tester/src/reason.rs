@@ -10,6 +10,7 @@ use hgl_ai_kit::failure_log::CheckoutPaths;
 use regex::Regex;
 
 use crate::config::Failed;
+use crate::log::Span;
 use crate::parse::{self, CARGO_ECHO, HGL_PROGRESS};
 use crate::redact::cut;
 use crate::report_text::{self, Said, Scanner};
@@ -282,9 +283,10 @@ impl Part {
             let Some((next, ended)) = read_line(&mut input, at, read, &mut raw)? else {
                 break;
             };
+            // Also a line whose end was found can be longer than what is kept of it.
+            let whole = next - at == raw.len() as u64;
             raw.truncate((part.end - at).min(raw.len() as u64) as usize);
             let end = if ended { next } else { next.min(part.end) };
-            let whole = ended || next - at <= raw.len() as u64;
             let length = raw.len() - usize::from(raw.ends_with(b"\n"));
             let raw = &mut raw[..length];
             let line = Line {
@@ -296,7 +298,7 @@ impl Part {
             out.lines += 1;
             let from = std::mem::replace(&mut at, next);
             let text = parse::line_text(raw);
-            if text.trim().is_empty() {
+            if text.trim().is_empty() && (whole || !report) {
                 out.blank(line);
                 continue;
             }
@@ -330,6 +332,8 @@ impl Part {
             });
             if !whole {
                 scanner.lost();
+                tag.clear();
+                out.open = None;
             }
         }
         Ok(out)
@@ -511,10 +515,17 @@ pub(crate) fn show(
         }
     }
     parts.sort_by_key(|(range, _, place, _)| (range.start, range.end, *place));
-    let ranges: Vec<_> = parts.iter().map(|p| (p.0.clone(), p.1)).collect();
+    let spans: Vec<_> = parts
+        .iter()
+        .map(|(range, most, _, xml)| Span {
+            range: range.clone(),
+            most: *most,
+            xml: *xml,
+        })
+        .collect();
     let mut shown = vec![Vec::new(); known.len()];
     let mut lefts: HashMap<usize, String> = HashMap::new();
-    crate::log::redacted_lines(input, &ranges, checkout, |n, masked| {
+    crate::log::redacted_lines(input, &spans, checkout, |n, masked| {
         let (_, most, place, xml) = parts[n];
         let masked = String::from_utf8_lossy(&masked);
         if most != usize::MAX {

@@ -167,7 +167,7 @@ impl<R: Fn(&str) -> bool, T: FnMut(Said)> Row<'_, R, T> {
 impl Scanner {
     /// A line was too long to be read whole: what it left open is not known.
     pub(crate) fn lost(&mut self) {
-        self.state = State::Text;
+        *self = Self::default();
     }
 
     /// Read the next line, without its line break. `reason` says whether a text is one.

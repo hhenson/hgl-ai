@@ -364,7 +364,11 @@ fn read_in(
         let mut data = Vec::new();
         read_redacted_ranges(
             input,
-            &[(range, MAX as usize)],
+            &[Span {
+                range,
+                most: MAX as usize,
+                xml: false,
+            }],
             checkout,
             keep,
             |_, part| {
@@ -467,11 +471,20 @@ enum Keep {
     Lines,
 }
 
-/// Several parts of one input, in one pass. They are sorted by their starts, each with the
-/// most masked bytes to keep of one of its lines. `done` takes each as soon as it is read.
+/// A part of an input to mask.
+pub(crate) struct Span {
+    pub range: Range<u64>,
+    /// The most masked bytes to keep of it, or of each of its lines.
+    pub most: usize,
+    /// Whether the reader decodes its entities. Otherwise they are text.
+    pub xml: bool,
+}
+
+/// Several parts of one input, in one pass, sorted by their starts. `done` takes each as
+/// soon as it is read.
 pub(crate) fn redacted_lines(
     input: impl Read,
-    parts: &[(Range<u64>, usize)],
+    parts: &[Span],
     checkout: Option<&CheckoutPaths<'_>>,
     done: impl FnMut(usize, Vec<u8>),
 ) -> io::Result<()> {
@@ -495,7 +508,7 @@ pub(crate) fn utf8(line: &mut [u8]) -> &str {
 // A line too large to inspect safely is masked, even across buffers.
 fn read_redacted_ranges(
     input: impl Read,
-    parts: &[(Range<u64>, usize)],
+    parts: &[Span],
     checkout: Option<&CheckoutPaths<'_>>,
     keep: Keep,
     mut done: impl FnMut(usize, Vec<u8>),
@@ -537,7 +550,7 @@ fn read_redacted_ranges(
                 private = false;
             }
         }
-        for (i, (range, most)) in parts.iter().enumerate().skip(next) {
+        for (i, Span { range, most, xml }) in parts.iter().enumerate().skip(next) {
             if range.start >= end {
                 break;
             }
@@ -571,19 +584,16 @@ fn read_redacted_ranges(
             }) {
                 // Both original views must pass credential masking before changing offsets.
                 let clean = credentials(text) == text && credentials(&decoded) == decoded.as_ref();
-                if clean && start == 0 && stop == n {
+                if let Some(paths) = checkout.filter(|_| clean && keep == Keep::Lines) {
+                    // A line, or one text of a report's line: it cuts no path.
+                    let part = text[start..stop].trim_end_matches('\n');
+                    let part = relative_part(paths, part, *xml);
+                    output.extend(redacted_excerpt(&part, 0..part.len()));
+                    if line_end {
+                        output.push(b'\n');
+                    }
+                } else if clean && start == 0 && stop == n {
                     output.extend(redacted_excerpt(&relative, 0..relative.len()));
-                } else if clean && keep == Keep::Lines {
-                    // One text of a report's line: it cuts no path.
-                    let part = &text[start..stop];
-                    let relative = checkout.and_then(|paths| {
-                        let relative = paths.repository_line(&xml::unescape(part));
-                        relative.or_else(|| paths.repository_line(part))
-                    });
-                    output.extend(match relative {
-                        Some(part) => redacted_excerpt(&part, 0..part.len()),
-                        None => redacted_excerpt(text, start..stop),
-                    });
                 } else {
                     output.extend_from_slice(b"[redacted]");
                     if line_end {
@@ -612,10 +622,28 @@ fn read_redacted_ranges(
     }
     for (i, output) in outputs.into_iter().enumerate() {
         if let Some(output) = output {
-            done(i, kept(output, parts[i].1, keep));
+            done(i, kept(output, parts[i].most, keep));
         }
     }
     Ok(())
+}
+
+/// A text with the paths of the checkout made relative, and its entities still as entities
+/// if it is XML. One that is not keeps its text, and is masked if only decoding shows a path.
+fn relative_part(paths: &CheckoutPaths<'_>, part: &str, xml: bool) -> String {
+    let decoded = xml::unescape(part);
+    if xml && let Some(relative) = paths.repository_line(&decoded) {
+        return relative
+            .replace('&', "&amp;")
+            .replace('\n', "&#10;")
+            .replace('\r', "&#13;");
+    }
+    let relative = paths.repository_line(part);
+    let relative = relative.unwrap_or_else(|| part.to_owned());
+    match paths.repository_line(&xml::unescape(&relative)) {
+        Some(_) => "[redacted]".into(),
+        None => relative,
+    }
 }
 
 fn kept(mut output: Vec<u8>, most: usize, keep: Keep) -> Vec<u8> {
@@ -989,17 +1017,31 @@ mod tests {
         let paths = CheckoutPaths::new(&checkout).unwrap();
         let text = format!("{checkout}/a.cpp:3: no x");
         let line = format!("<failure file=\"{checkout}/b.cpp\" message=\"{text}\"/>\n");
-        let of = |line: &str, text: &str| {
+        let read = |line: &str, text: &str, xml| {
             let start = line.find(text).unwrap() as u64;
-            let part = (start..start + text.len() as u64, 300);
-            let mut masked = Vec::new();
-            redacted_lines(line.as_bytes(), &[part], Some(&paths), |_, m| masked = m).unwrap();
-            String::from_utf8(masked).unwrap()
+            let range = start..start + text.len() as u64;
+            let wanted = [reason::Wanted::Lines { range, xml }];
+            let shown = reason::show(line.as_bytes(), &wanted, Some(&paths), 300).unwrap();
+            shown.concat().join("|")
         };
+        let of = |line: &str, text: &str| read(line, text, true);
         assert_eq!(of(&line, &text), "a.cpp:3: no x");
         let secret = line.replace("no x", "password=hunter2");
         let text = text.replace("no x", "password=hunter2");
         assert_eq!(of(&secret, &text), "[redacted]");
+        // Entities are decoded once in XML, and are text in a `CDATA` section and in a log.
+        let text = format!("{checkout}/a.cpp:3: &lt; &amp;lt;&#10;b");
+        let line = format!("<failure><![CDATA[{text}]]></failure>\n");
+        assert_eq!(read(&line, &text, true), "a.cpp:3: < &lt; b");
+        let raw = "a.cpp:3: &lt; &amp;lt;&#10;b";
+        assert_eq!(read(&line, &text, false), raw);
+        let whole = format!("{text}\n");
+        assert_eq!(read(&whole, &whole, false), raw);
+        // A path that only decoding shows.
+        let hidden = text.replace('/', "&#47;");
+        let line = line.replace(&text, &hidden);
+        assert_eq!(read(&line, &hidden, true), "a.cpp:3: < &lt; b");
+        assert_eq!(read(&line, &hidden, false), "[redacted]");
     }
 
     /// hgl-ai#7234: so that what takes it holds no more than it needs.
@@ -1015,13 +1057,18 @@ mod tests {
         }
         let line = format!("{}\n", "x".repeat(100 << 10));
         let log = line.repeat(5);
+        let part = |range, most| Span {
+            range,
+            most,
+            xml: false,
+        };
         let of = |n: usize| {
             let start = (n * line.len()) as u64;
-            (start..start + line.len() as u64, usize::MAX)
+            part(start..start + line.len() as u64, usize::MAX)
         };
         // The second part starts in the first one and goes on after it.
         let all = 0..2 * line.len() as u64;
-        let parts = [of(0), (all, 10), of(3)];
+        let parts = [of(0), part(all, 10), of(3)];
         let read = std::cell::Cell::new(0);
         let mut seen = Vec::new();
         redacted_lines(Counted(log.as_bytes(), &read), &parts, None, |n, masked| {

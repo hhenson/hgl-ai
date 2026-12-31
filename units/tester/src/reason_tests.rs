@@ -419,6 +419,26 @@ fn a_report_shows_its_texts_without_their_tags() {
     }
 }
 
+/// What ends in the part that is not kept leaves nothing open.
+#[test]
+fn a_report_goes_on_after_a_line_that_is_too_long() {
+    let limits = Failed::default();
+    let long = |c: &str| c.repeat(READ_REPORT as usize);
+    for (cut, held) in [
+        (format!("<failure><![CDATA[{}]]></failure>", long("x")), 1),
+        (format!("<failure type=\"{}\"/>", long("x")), 0),
+        (format!("<failure>{}error: e</failure>", long(" ")), 0),
+        (format!("{}<failure>", long(" ")), 0),
+    ] {
+        let log = format!("{cut}\nplain\n<failure>it is so</failure>\n");
+        let part = Part::read(log.as_bytes(), 0..log.len() as u64, true, &limits).unwrap();
+        assert_eq!(part.found, held + 1);
+        let last = part.blocks.last().unwrap();
+        let text = |l: &Line| log[l.range.start as usize..l.range.end as usize].to_owned();
+        assert_eq!(last.iter().map(text).collect::<Vec<_>>(), ["it is so"]);
+    }
+}
+
 #[test]
 fn the_sides_of_a_reports_comparison_have_no_tags() {
     let same = "s".repeat(70 << 10);
