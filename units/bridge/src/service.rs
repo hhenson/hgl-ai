@@ -93,6 +93,7 @@ impl Unit for Inbox {
         }
         checks.extend(self.accounts.checks());
         checks.extend(self.flow.warning());
+        checks.extend(self.bus.link.as_ref().and_then(outage::Link::room_check));
         checks.extend(self.rebuilt.as_ref().map(|what| {
             let fix = "nothing for the record itself: it can be read again";
             Check::warn("drains", what, fix)
