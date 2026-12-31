@@ -418,8 +418,9 @@ stop_for = "60s"   # the default; from 1s to 3600s
   `stop_in_time` at the signal: the same stop, with `stop_for` (hgl-ai#5062). `stop` has no
   limit, and `stop_unless` has the program's own. To begin a stop without a limit and
   start `stop_for` if SIGTERM arrives during it, pass the signal future to
-  `stop_in_time_on`. Only `join` installs a listener. One that only
-  awaits `Running::wait` is ended by the signal at once.
+  `stop_in_time_on`. To drain with `stop_for` and still end at once where a lease
+  is lost, pass the loss to `stop_in_time_unless`: `None` says that it ended so. Only `join`
+  installs a listener. One that only awaits `Running::wait` is ended by the signal at once.
 - Where a former process still holds a message, as where it was killed, or the hub gave one
   to its last pull after its end, the check `messages` of health warns: `waits for a message
   that the former process holds, until TIME`. That is for what the service consumes, once a
