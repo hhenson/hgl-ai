@@ -19,6 +19,12 @@ fn main() -> anyhow::Result<()> {
         "builder requires Windows x64 MSVC"
     );
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [command, action] = args.as_slice()
+        && command == "builder"
+        && action == "prepare-rollback"
+    {
+        return prepared::hub::prepare_rollback();
+    }
     if let [command, action, options @ ..] = args.as_slice()
         && command == "builder"
         && action == "serve"
@@ -85,7 +91,7 @@ fn main() -> anyhow::Result<()> {
             None,
         );
     }
-    let usage = "usage: hgl-ai-builder build-one TREE STEP | builder serve [--service] | builder serve --prepared ROOT TREE | builder serve --fetch ROOT SOURCE";
+    let usage = "usage: hgl-ai-builder build-one TREE STEP | builder prepare-rollback | builder serve [--service] | builder serve --prepared ROOT TREE | builder serve --fetch ROOT SOURCE";
     if let [command, tree, name, jobs] = args.as_slice()
         && command == "__prepared-step"
     {

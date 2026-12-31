@@ -990,21 +990,40 @@ impl SpeedFilter {
         }
         Ok(filter)
     }
-    fn apply(&self, rows: &mut Vec<Value>) {
-        rows.retain(|r| {
-            r["status"] == "pass"
-                && r["reused"].is_null()
-                && r["replaced"].is_null()
-                && r["without"].is_null()
-                && self.unit.as_deref().is_none_or(|unit| r["unit"] == unit)
-                && self.repo.as_deref().is_none_or(|repo| r["repo"] == repo)
-                && self.platform.is_none_or(|platform| platform.matches(r))
-        });
-        if let Some(limit) = self.limit {
-            // An ID starts with the time it was made.
-            rows.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
-            rows.truncate(limit);
+    fn eligible(&self, r: &Value) -> bool {
+        r["status"] == "pass"
+            && r["reused"].is_null()
+            && r["replaced"].is_null()
+            && r["without"].is_null()
+            && self.unit.as_deref().is_none_or(|unit| r["unit"] == unit)
+            && self.repo.as_deref().is_none_or(|repo| r["repo"] == repo)
+            && self.platform.is_none_or(|platform| platform.matches(r))
+    }
+
+    async fn rows(&self, h: &dyn Hub) -> Result<Vec<Value>> {
+        let Some(limit) = self.limit else {
+            let mut rows = records(h).await?;
+            rows.retain(|r| self.eligible(r));
+            return Ok(rows);
+        };
+        // Build IDs begin with their timestamp. Keep reads in that order.
+        let mut keys = h.doc_keys(PREFIX).await?;
+        keys.sort_unstable();
+        let mut reads = stream::iter(keys.into_iter().rev())
+            .map(|key| async move { h.doc_get(&key).await })
+            .buffered(limit.min(LOOKUPS));
+        let mut rows = Vec::new();
+        while let Some(doc) = reads.next().await {
+            if let Some(doc) = doc?
+                && self.eligible(&doc.value)
+            {
+                rows.push(doc.value);
+                if rows.len() == limit {
+                    break;
+                }
+            }
         }
+        Ok(rows)
     }
 }
 /// Whether the result in `row` counts no more: its work, maybe another build's, is replaced.
@@ -1404,8 +1423,7 @@ pub(crate) async fn client(
         }
         "speed" => {
             let filter = SpeedFilter::parse(args)?;
-            let mut rows = records(h).await?;
-            filter.apply(&mut rows);
+            let rows = filter.rows(h).await?;
             let mut groups: BTreeMap<String, Vec<Summary>> = BTreeMap::new();
             for r in &rows {
                 let key = format!(

@@ -50,6 +50,7 @@
 | `figures.page_bytes` | 131072 | size of an evidence page (live or rebuilt) and of a `queue-renew` plan page, up to the hub's limit for a document |
 | `figures.decision_recovery_tries` | 3 | attempts per writer decision upgrade, including the first, at least 1 |
 | `figures.evidence_head_pages` | 16 | pages named inline in `doc.lander.evidence` before they move into the index, at least 1 |
+| `figures.evidence_batch` | 1 | maximum consecutive EVT places saved per delivery, at least 1. Larger values read ahead up to the next page boundary. Each delivery still gets its own acknowledgement after publication. |
 | `figures.evidence_page_cache` | 32 | read evidence pages kept in memory |
 | `figures.evidence_index_rows` | 256 | rows or child references per `doc.lander.evidence.index.<id>` document, 2 to 2048 |
 | `figures.evidence_index_cache` | 64 | read evidence index documents kept in memory |
