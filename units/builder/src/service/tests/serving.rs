@@ -1731,6 +1731,22 @@ async fn a_new_recipe_keeps_the_units_longer_limit_until_its_first_pass() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_peer_can_hold_the_ledger_gate_past_the_build_limit() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let (gate, contended) = site.worker.lane.pool().unwrap().hold_gate();
+    site.submit(FIRST).await;
+    tokio::select! {
+        () = contended.notified() => {},
+        row = site.ended(FIRST) => panic!("no gate wait: {row}"),
+    }
+    site.clock.advance(chrono::Duration::hours(1));
+    drop(gate);
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_build_can_wait_for_memory_longer_than_its_overall_limit() {
     let site = Site::with("[[step]]\nname='lint'\nrun='true'\n", |r| {
         r.step_pool_gib = Some(32);

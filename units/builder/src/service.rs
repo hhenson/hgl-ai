@@ -63,7 +63,7 @@ mod cancel;
 mod deadline;
 pub(crate) use accepted::is_unplaced;
 pub(crate) use alive::stand_in;
-pub(crate) use deadline::suspend as suspend_budget;
+pub(crate) use deadline::{running_steps, suspend as suspend_budget};
 mod fault;
 mod gone;
 mod handover;

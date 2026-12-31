@@ -32,6 +32,22 @@ impl Budget {
 struct Job {
     budget: watch::Sender<Option<Budget>>,
     clock: Arc<dyn hgl_ai_kit::Clock>,
+    // The blocking coordinator owns its own copy of the job.
+    running: std::cell::Cell<usize>,
+}
+
+impl Job {
+    fn new(budget: watch::Sender<Option<Budget>>, h: &dyn Hub) -> Self {
+        Self {
+            budget,
+            clock: h.clock(),
+            running: Default::default(),
+        }
+    }
+}
+
+pub(crate) fn running_steps(count: usize) {
+    let _ = BUDGET.try_with(|job| job.running.set(count));
 }
 
 tokio::task_local! {
@@ -58,6 +74,9 @@ pub(crate) struct Suspended(Job, Time, Budget);
 
 pub(crate) fn suspend() -> Option<Suspended> {
     let job = BUDGET.try_with(Clone::clone).ok()?;
+    if job.running.get() != 0 {
+        return None;
+    }
     let at = job.clock.now();
     let budget = job.budget.send_replace(None)?;
     Some(Suspended(job, at, budget))
@@ -238,10 +257,7 @@ impl Worker {
             anyhow::Ok(())
         };
         let run = Box::pin(BUDGET.scope(
-            Job {
-                budget,
-                clock: h.clock(),
-            },
+            Job::new(budget, h.as_ref()),
             crate::exec::BUILD_STOP.scope(stop.clone(), run),
         ));
         let reason = tokio::select! {
@@ -356,67 +372,75 @@ fn the_default_covers_ten_usual_runs_and_at_least_fifteen_minutes() {
 }
 
 #[cfg(test)]
-#[tokio::test(start_paused = true)]
-async fn follower_wait_preserves_the_budget_and_the_cross_recipe_history() {
-    use hgl_ai_kit::{Clock as _, hub::memory::MemoryHub};
+async fn with_budget(
+    check: impl AsyncFnOnce(hgl_ai_kit::ScriptedClock, watch::Receiver<Option<Budget>>),
+) {
+    use hgl_ai_kit::hub::memory::MemoryHub;
     let (hub, clock) = MemoryHub::scripted();
     let h = hub.connect("builder");
     let (budget, state) = watch::channel(None);
     BUDGET
-        .scope(
-            Job {
-                budget,
-                clock: h.clock(),
-            },
-            async {
-                start(&h);
-                usual(Some(180_000));
-                clock.advance(chrono::Duration::minutes(5));
-                let held = suspend();
-                assert!(state.borrow().is_none());
-                clock.advance(chrono::Duration::hours(1));
-                drop(held);
-                usual(None);
-                let b = state.borrow().unwrap();
-                assert_eq!(clock.now() - b.start, chrono::Duration::minutes(5));
-                assert_eq!(b.limit(Duration::ZERO).as_secs(), 1800);
-            },
-        )
+        .scope(Job::new(budget, &h), async {
+            start(&h);
+            check(clock, state).await;
+        })
         .await;
 }
 
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
+async fn follower_wait_preserves_the_budget_and_the_cross_recipe_history() {
+    use hgl_ai_kit::Clock as _;
+    with_budget(async |clock, state| {
+        usual(Some(180_000));
+        clock.advance(chrono::Duration::minutes(5));
+        let held = suspend();
+        assert!(state.borrow().is_none());
+        clock.advance(chrono::Duration::hours(1));
+        drop(held);
+        usual(None);
+        let b = state.borrow().unwrap();
+        assert_eq!(clock.now() - b.start, chrono::Duration::minutes(5));
+        assert_eq!(b.limit(Duration::ZERO).as_secs(), 1800);
+    })
+    .await;
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
 async fn waiting_for_a_lock_keeps_the_time_already_used() {
-    use hgl_ai_kit::{Clock as _, hub::memory::MemoryHub};
-    let (hub, clock) = MemoryHub::scripted();
-    let h = hub.connect("builder");
-    let (budget, state) = watch::channel(None);
-    BUDGET
-        .scope(
-            Job {
-                budget,
-                clock: h.clock(),
-            },
-            async {
-                start(&h);
-                let lock = tokio::sync::Mutex::new(());
-                let owner = lock.lock().await;
-                clock.advance(chrono::Duration::minutes(4));
-                let mut take = std::pin::pin!(waiting(lock.lock()));
-                assert!(take.as_mut().now_or_never().is_none());
-                assert!(state.borrow().is_none());
-                clock.advance(chrono::Duration::hours(1));
-                drop(owner);
-                let _held = take.await;
-                clock.advance(chrono::Duration::minutes(2));
-                assert_eq!(
-                    clock.now() - state.borrow().unwrap().start,
-                    chrono::Duration::minutes(6)
-                );
-            },
-        )
-        .await;
+    use hgl_ai_kit::Clock as _;
+    with_budget(async |clock, state| {
+        let lock = tokio::sync::Mutex::new(());
+        let owner = lock.lock().await;
+        clock.advance(chrono::Duration::minutes(4));
+        let mut take = std::pin::pin!(waiting(lock.lock()));
+        assert!(take.as_mut().now_or_never().is_none());
+        assert!(state.borrow().is_none());
+        clock.advance(chrono::Duration::hours(1));
+        drop(owner);
+        let _held = take.await;
+        clock.advance(chrono::Duration::minutes(2));
+        assert_eq!(
+            clock.now() - state.borrow().unwrap().start,
+            chrono::Duration::minutes(6)
+        );
+    })
+    .await;
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn a_running_sibling_keeps_the_budget_armed_during_admission() {
+    with_budget(async |_, state| {
+        running_steps(1);
+        assert!(suspend().is_none());
+        assert!(state.borrow().is_some());
+        running_steps(0);
+        let _idle = suspend();
+        assert!(state.borrow().is_none());
+    })
+    .await;
 }
 
 #[cfg(test)]
