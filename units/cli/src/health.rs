@@ -7,7 +7,7 @@ use hgl_ai_kit::way::{self, Check};
 use serde_json::json;
 
 use crate::Reply;
-use crate::installed::Installed;
+use crate::installed::{Installed, built_in};
 
 const UNIT: &str = "cli";
 
@@ -25,13 +25,25 @@ fn groups(installed: io::Result<Installed>) -> Check {
             );
         }
     };
-    let conflicts = installed.conflicts();
-    if !conflicts.is_empty() {
-        return Check::warn(
-            name,
-            format!("more than one unit names {}", conflicts.join(", ")),
-            "`hgl-ai help` lists the units; remove all but one",
-        );
+    // No removal of other units frees a name of the front itself.
+    let (own, shared): (Vec<_>, Vec<_>) = installed
+        .conflicts()
+        .into_iter()
+        .partition(|group| built_in(group));
+    let (mut details, mut fixes) = (Vec::new(), Vec::new());
+    if !own.is_empty() {
+        let own = own.join(", ");
+        details.push(format!("installed units name the front's own {own}"));
+        fixes.push(format!("rename or remove {own} in each installed unit"));
+    }
+    if !shared.is_empty() {
+        let shared = shared.join(", ");
+        details.push(format!("more than one unit names {shared}"));
+        fixes.push(format!("leave {shared} to one unit each"));
+    }
+    if !details.is_empty() {
+        let fix = format!("{}; `hgl-ai help` lists the units", fixes.join("; "));
+        return Check::warn(name, details.join("; "), fix);
     }
     match installed.count() {
         0 => Check::ok(name, "no command group is installed here"),

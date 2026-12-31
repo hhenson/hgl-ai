@@ -272,13 +272,28 @@ fn health_names_a_contested_group_and_fails_on_an_unreadable_tree() {
     install(root, "owner", &["health", "thread"]);
     let (code, check) = health(root, &["--json", "health"]);
     assert_eq!((code, &check["level"]), (0, &json!("warn")));
-    assert!(check["detail"].as_str().unwrap().contains("health"));
+    assert_eq!(
+        check["detail"],
+        "installed units name the front's own health"
+    );
+    let fix = check["fix"].as_str().unwrap();
+    assert!(fix.starts_with("rename or remove health in each installed unit;"));
     let mut contracts = Contracts::open(&examples(root)).unwrap();
     let help = record(&mut contracts, root, HELP, &["help", "--json"], None);
     assert_eq!(
         help["result"]["conflicts"],
         json!([{"group":"health","units":["cli","owner"]}])
     );
+
+    install(root, "console", &["thread"]);
+    let (code, check) = health(root, &["--json", "health"]);
+    assert_eq!((code, &check["level"]), (0, &json!("warn")));
+    assert_eq!(
+        check["detail"],
+        "installed units name the front's own health; more than one unit names thread"
+    );
+    let fix = check["fix"].as_str().unwrap();
+    assert!(fix.contains("leave thread to one unit each"));
 
     std::fs::write(root.join("units/owner/unit.toml"), "name = [").unwrap();
     let (code, check) = health(root, &["--json", "health"]);

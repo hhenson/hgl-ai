@@ -166,7 +166,7 @@ impl Installed {
     }
 }
 
-fn built_in(group: &str) -> bool {
+pub(crate) fn built_in(group: &str) -> bool {
     super::BUILT_IN.contains(&group)
 }
 
