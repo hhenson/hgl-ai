@@ -153,7 +153,7 @@ impl Snapshots {
     }
 }
 
-async fn next_change(
+pub(super) async fn next_change(
     queued: &mut watch::Receiver<Changes>,
     last: Option<Instant>,
     rate: &mut watch::Receiver<u32>,

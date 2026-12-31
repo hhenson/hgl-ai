@@ -649,9 +649,13 @@ mod tests {
         }
 
         fn whole_file(&self, resources: &str) {
+            self.write_file("", resources);
+        }
+
+        fn write_file(&self, figures: &str, resources: &str) {
             let dir = self.dir.path();
             let text = format!(
-                "[tester]\nhost='test-a'\nroot={dir:?}\nrules_retry_seconds=60\n\
+                "[tester]\nhost='test-a'\nroot={dir:?}\nrules_retry_seconds=60\n{figures}\n\
                  [tester.resources]\nconcurrency=1\n{resources}\n"
             );
             std::fs::write(dir.join("host.toml"), text).unwrap();
@@ -2035,6 +2039,42 @@ mod tests {
         w.lane.figures_check();
         woken.notified().await;
         assert_eq!(pool.poll(), std::time::Duration::from_millis(100));
+        w.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_host_edit_releases_pending_progress_while_the_driver_is_quiet() {
+        use crate::service::progress::{Change, Changes, enqueue, next_change};
+        use std::time::Duration;
+        use tokio::time::{Instant, advance};
+
+        let site = Site::new();
+        let w = site.start();
+        w.follow_figures(site.h.clone()).await;
+        let mut rate = w.lane.progress_rate();
+        assert_eq!(*rate.borrow(), 4);
+        let (send, mut queued) = tokio::sync::watch::channel(Changes::default());
+        let last = Instant::now();
+        enqueue(
+            &send,
+            Change {
+                passed: 3,
+                failed: 1,
+                left: 2,
+                suite: None,
+            },
+            false,
+        );
+        let pending = next_change(&mut queued, Some(last), &mut rate);
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        advance(Duration::from_secs(5)).await;
+        assert!(futures::poll!(&mut pending).is_pending());
+
+        site.write_file("progress_per_minute=12", "step_reserve_gib=0");
+        let change = pending.await.unwrap();
+        assert_eq!((change.passed, change.failed, change.left), (3, 1, 2));
+        assert!(last.elapsed() < Duration::from_secs(15));
         w.shutdown().await;
     }
 
