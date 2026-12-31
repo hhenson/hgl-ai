@@ -91,15 +91,15 @@ pub enum Step {
     Start(Slot),
     /// Wait until it is healthy. This fails once health is `Bad`.
     Healthy(Slot),
-    /// The same for a slot that the journal is switching to. Once health is `Bad`, the journal
+    /// The same for a slot that the other one can still stand in for. Once health is `Bad`, the journal
     /// says `Failed` for it before this fails, so that the failure outlasts a restart.
     Confirm(Slot),
     /// Tell it to stop, and do not wait for its end.
     Stop(Slot),
     /// Wait until it has ended by itself.
     Ended(Slot),
-    /// End it now, with its work. It is told to stop first, or Windows takes its end for a
-    /// crash and starts it again.
+    /// End it now, with its work, if it has a process. Windows can take that for a crash, so
+    /// the slot does not start at boot then.
     End(Slot),
 }
 
@@ -346,15 +346,19 @@ fn settle(seen: &Seen, slot: Slot) -> Result<Vec<Step>, Refused> {
             false => Ok(steps),
         };
     }
+    if replaced {
+        return Ok(replace(seen, slot));
+    }
+    let other = seen.at(slot.other());
+    let can_serve = other.release.is_some() && other.mark == Mark::Proved;
+    if can_serve && (other.boots || other.service == Service::Runs) {
+        return Ok(relieve(seen, slot));
+    }
     let mut steps = vec![];
     if !found.boots {
         steps.push(Step::Boots(slot, true));
     }
     steps.extend(retire(seen, slot.other()));
-    if replaced {
-        steps.extend(replace(seen, slot));
-        return Ok(steps);
-    }
     let unproved = found.mark != Mark::Proved;
     if found.service != Service::Runs || (unproved && found.health != Health::Bad) {
         steps.extend(up(found, slot, Step::Healthy(slot)));
@@ -365,18 +369,56 @@ fn settle(seen: &Seen, slot: Slot) -> Result<Vec<Step>, Refused> {
     Ok(steps)
 }
 
-/// The slot in charge goes on with the program of the other one.
+/// The other slot serves, or would after a boot, as in a `replace` that was cut off. It does so
+/// until the slot in charge is proved, and is in charge itself if that one fails.
+fn relieve(seen: &Seen, slot: Slot) -> Vec<Step> {
+    let (found, other) = (seen.at(slot), slot.other());
+    let mut steps = up(found, slot, Step::Confirm(slot));
+    let boots = seen.at(other).boots;
+    // Once the check has failed, a boot has to start the other slot.
+    if !boots && !steps.is_empty() {
+        steps.insert(0, Step::Boots(other, true));
+    }
+    let boots = boots || !steps.is_empty();
+    if !found.boots {
+        steps.push(Step::Boots(slot, true));
+    }
+    if boots {
+        steps.push(Step::Boots(other, false));
+    }
+    if seen.at(other).service == Service::Runs {
+        steps.push(Step::Stop(other));
+    }
+    if found.mark != Mark::Proved {
+        steps.push(Step::Mark(slot, Mark::Proved));
+    }
+    steps
+}
+
+/// The slot in charge goes on with the program of the other one. Until it has that, nothing
+/// may start it, neither a boot nor Windows after a crash. So a boot starts the other slot,
+/// which has the right program already, until this one is proved.
 fn replace(seen: &Seen, slot: Slot) -> Vec<Step> {
-    let mut steps = vec![];
-    if seen.at(slot).service != Service::Stopped {
-        steps.push(Step::End(slot));
+    let (other, mut steps) = (slot.other(), vec![]);
+    if !seen.at(other).boots {
+        steps.push(Step::Boots(other, true));
+    }
+    if seen.at(slot).boots {
+        steps.push(Step::Boots(slot, false));
     }
     steps.extend([
+        // Also if it was found stopped: Windows can have started it again until now.
+        Step::End(slot),
         Step::Copy(slot),
         Step::Start(slot),
-        Step::Healthy(slot),
-        Step::Mark(slot, Mark::Proved),
+        Step::Confirm(slot),
+        Step::Boots(slot, true),
+        Step::Boots(other, false),
     ]);
+    if seen.at(other).service == Service::Runs {
+        steps.push(Step::Stop(other));
+    }
+    steps.push(Step::Mark(slot, Mark::Proved));
     steps
 }
 
@@ -406,5 +448,7 @@ fn up(found: &Found, slot: Slot, check: Step) -> Vec<Step> {
     steps
 }
 
+// By its path, as the program of Windows takes this file by its own.
 #[cfg(test)]
+#[path = "pair/tests.rs"]
 mod tests;
