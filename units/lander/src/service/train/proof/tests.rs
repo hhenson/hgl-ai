@@ -471,8 +471,8 @@ async fn an_unanswered_pair_reads_its_build_once() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_collision_drains_the_owning_job_and_its_release_run() -> Result<()> {
+/// The gate of two members without units, and its request on Linux.
+fn repository_gate() -> Result<(TrainGate, Draft)> {
     let gate = whole(2)?;
     let (mut ask, _) = crate::plan::tests::staged_ask()?;
     ask.request = gate.request()?;
@@ -487,6 +487,12 @@ async fn a_collision_drains_the_owning_job_and_its_release_run() -> Result<()> {
         "",
         true,
     )?;
+    Ok((gate, draft))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_collision_drains_the_owning_job_and_its_release_run() -> Result<()> {
+    let (gate, draft) = repository_gate()?;
     let owner = draft.id.as_ref().unwrap();
     let last = if owner.ends_with('0') { '1' } else { '0' };
     let loser = format!("{}{last}", &owner[..owner.len() - 1]);
@@ -1525,5 +1531,45 @@ fn a_probe_without_units_proves_the_failed_platform_and_what_was_asked_for() -> 
         repository_pairs(&gate, &jobs, Some(1))?,
         [of("linux-x86_64"), of("macos-arm64")]
     );
+    Ok(())
+}
+
+/// #7313: nobody waits for a search that is given up. Its stop is there also for a build that
+/// the builder is still admitting, and where the builder never answers.
+#[tokio::test(start_paused = true)]
+async fn work_that_is_given_up_has_its_stop_without_an_answer() -> Result<()> {
+    for recorded in [false, true] {
+        let (gate, draft) = repository_gate()?;
+        let mut saved = job(&draft);
+        saved.unit = None;
+        let build = saved.build.clone();
+        let jobs = TrainJobs::from([(draft.id.clone().unwrap(), saved)]);
+        // Its clock stands still, so a wait for the answer would never end.
+        let (hub, _) = MemoryHub::scripted();
+        let rights = include_str!("../../../../../../contracts/builder/hub.toml");
+        hub.rights(&toml::from_str(rights)?);
+        let builder = hub.connect("builder.build-a");
+        let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+        if recorded {
+            let mut record = Pair::of(&gate.tip().tree, 7, &draft).build;
+            record["host"] = json!("build-a");
+            record["status"] = json!("running");
+            let key = format!("doc.builder.build.{build}");
+            builder.doc_create(&key, record).await?;
+        }
+        let work = cancel::Work::default();
+        let reason = format!("ended: replaced by {}", "e".repeat(40));
+        work.give_up(&lander, "demo", &gate, &jobs, (&reason, seconds(30)))
+            .await?;
+        let mark = format!("doc.lander.cancel.{build}");
+        let found = lander.doc_get(&mark).await?.unwrap();
+        assert_eq!(found.value["reason"], reason);
+        if recorded {
+            let mut requests = builder.requests("builder").await?;
+            let asked = requests.next().await.unwrap()?.message.clone().unwrap();
+            assert_eq!(asked.env.kind, "req.builder.cancel");
+            assert_eq!(asked.body, json!({"id":build,"reason":reason}));
+        }
+    }
     Ok(())
 }
