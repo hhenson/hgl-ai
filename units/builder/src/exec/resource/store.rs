@@ -14,6 +14,28 @@ pub(super) fn digest(path: &Path) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
+#[test]
+fn publication_and_live_reduction_sweep_only_abandoned_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for shard in ["aa", "bb", "cc"] {
+        let path = root.join(format!("pending-{shard}"));
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("payload"), b"tar").unwrap();
+    }
+    let held = FileLock::try_lock(&root.join("cc")).unwrap().unwrap();
+    trim(root, Some(&"bb".repeat(32)), 0).unwrap();
+    assert!(!root.join("pending-aa").exists());
+    assert!(root.join("pending-bb/payload").exists());
+    assert!(root.join("pending-cc/payload").exists());
+    reduce(root, 0).unwrap();
+    assert!(!root.join("pending-bb").exists());
+    assert!(root.join("pending-cc/payload").exists());
+    drop(held);
+    reduce(root, 0).unwrap();
+    assert!(!root.join("pending-cc").exists());
+}
+
 pub(crate) fn reduce(root: &Path, limit: u64) -> Result<()> {
     if !root.try_exists()? {
         return Ok(());
@@ -30,6 +52,16 @@ fn trim(root: &Path, key: Option<&str>, limit: u64) -> Result<()> {
     for item in fs::read_dir(root)? {
         let item = item?;
         let name = item.file_name();
+        // The caller may still be publishing its own pending copy.
+        if let Some(other) = name.to_str().and_then(|s| s.strip_prefix("pending-"))
+            && other.len() == 2
+            && other.bytes().all(|b| b.is_ascii_hexdigit())
+            && Some(other) != key.map(shard)
+            && let Some(_held) = FileLock::try_lock(&root.join(other))?
+            && item.path().is_dir()
+        {
+            fs::remove_dir_all(item.path())?;
+        }
         let Some(id) = name
             .to_str()
             .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))

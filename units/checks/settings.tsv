@@ -225,6 +225,7 @@ builder	cli.LOOKUPS	16	constant	no	move: operating limit #7614	builder/cli:LOOKU
 builder	client/summary.HUB_MESSAGE	300	constant	no	rights: input or resource ceiling	builder/client/summary:HUB_MESSAGE
 builder	config/lan.MAX_ENDPOINTS	8	constant	no	rights: input or resource ceiling	builder/config/lan:MAX_ENDPOINTS
 builder	config/lan.MAX_PEERS	64	constant	no	move: operating limit #7614	builder/config/lan:MAX_PEERS
+builder	cxx_history_rows	1024	service	no	move: first-parent commits per C++ cache seed lookup page #7614	builder/lane:Settings
 builder	driver.MAX_LOCAL_ORIGIN_HOPS	8	constant	no	rights: input or resource ceiling	builder/driver:MAX_LOCAL_ORIGIN_HOPS
 builder	driver.PARSE_LIMIT	256 << 20	constant	no	move: operating limit #7614	builder/driver:PARSE_LIMIT
 builder	driver.SDK_BUILD	std::time::Duration::from_secs(3600)	constant	no	move: operating limit #7614	builder/driver:SDK_BUILD
@@ -419,6 +420,7 @@ builder	selection.CHANGED_MAX_BYTES	64 * 1024	constant	no	rights: input or resou
 builder	service/fault.KNOWN	(MAX_DOC_BYTES - LISTED - (16 << 10)) / 40	constant	no	move: operating limit #7614	builder/service/fault:KNOWN
 builder	service/fault.LISTED	MAX_MESSAGE_BYTES / 4	constant	no	move: operating limit #7614	builder/service/fault:LISTED
 builder	source	required	service	no	rights: trusted code or destination	builder/windows/prepared/hub:Settings
+builder	source_cache_bytes	8 << 30	service	no	move: retained source archive and tree budget, zero keeps only active trees #7614	builder/lane:Settings
 builder	step_jobs	8	service	file	move: service policy #7614	builder/windows/prepared/hub:StepWidth
 builder	store.RECEIPT_LIMIT	512 << 10	constant	no	move: operating limit #7614	builder/store:RECEIPT_LIMIT
 builder	summary.KEEP	200	constant	no	move: operating limit #7614	builder/summary:KEEP
@@ -1390,6 +1392,7 @@ lander	figures.attempts_reason_chars	200	service	file	move: service policy #7621
 lander	figures.batch	16	service	file	rules: fallback for lander.batch	lander/settings:Figures
 lander	figures.decision_recovery_tries	3	service	file	move: service policy #7621	lander/settings:Figures
 lander	figures.dispatch_compact_batch	32	service	file	move: service policy #7621	lander/settings:Figures
+lander	figures.evidence_batch	1	service	file	move: consecutive event positions saved together including the delivery #7621	lander/settings:Figures
 lander	figures.evidence_head_pages	16	service	file	move: service policy #7621	lander/settings:Figures
 lander	figures.evidence_index_cache	64	service	file	move: service policy #7621	lander/settings:Figures
 lander	figures.evidence_index_rows	256	service	file	move: service policy #7621	lander/settings:Figures
