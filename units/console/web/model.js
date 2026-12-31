@@ -104,12 +104,11 @@ export function step(name, reason) {
   return STEPS[name] ?? name ?? "";
 }
 
-/**
- * Whether all that state says is that a seat reported a block: not why, and not whether other
- * work or a person ends it. The coordinator's words replace this one where it could escalate.
- */
-const reported = ({ state }) => state?.name === "WAITING" && state.for === "owner" && state.detail === "blocked";
 const labelledBlocked = (t) => t.labels?.some((l) => l.toLowerCase() === "blocked");
+
+/** While nothing runs, a reported block has the word "blocked" or, with the label, the note itself. */
+const reported = (t) => t.state?.name === "WAITING" && t.state.for === "owner"
+  && (t.state.detail === "blocked" || labelledBlocked(t));
 
 /**
  * The task's state, with a reported block by a word of its own. `asked`: a question about the
@@ -339,7 +338,7 @@ export function row(key, t, status, title = "", asked = false, locale = [], docs
       : step(stateName, state?.for),
     part: part(state),
     waits: stateName === "WAITING",
-    detail: blocked ? "" : detail(state),
+    detail: blocked && state.detail === "blocked" ? "" : detail(state),
     blocked,
     person: person(t, asked),
     act: person(t, asked) ? act(state, asked) : "",

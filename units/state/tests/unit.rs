@@ -10910,3 +10910,210 @@ async fn replay_steps(events: &[Value]) -> Vec<BTreeMap<String, Value>> {
     snapshots
 }
 include!("../../../ci/v3-unit.rs");
+
+#[tokio::test]
+async fn regression_copy_failure_defers_the_same_rebuild() {
+    recover_deferred_rebuild(false).await;
+}
+
+#[tokio::test]
+async fn terminal_writer_result_supersedes_a_restored_pending_journal() {
+    recover_deferred_rebuild(true).await;
+}
+
+async fn recover_deferred_rebuild(restore_pending: bool) {
+    let (bus, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, example("evt.forge.pr.v1", "read"), 1).await;
+    let key = "doc.state.pr.hgl-ai.2410";
+    saved::overwrite(&c, "pr.hgl-ai.2410", json!({"damaged":true})).await;
+    let req = msg(example("override.state.v1", "rebuild"), 2);
+    let ov = serde_json::from_value(req.body.clone()).unwrap();
+    // Existing unreadable copy forces an update, even for the first result.
+    let copy = "doc.state.rebuild-copy.event-2";
+    c.hub.doc_create(copy, json!({})).await.unwrap();
+    for _ in 0..9 {
+        bus.cut(copy, 0);
+    }
+    let result = p.way_or_later(&c, &req, &ov).await;
+    assert!(result.is_none(), "{result:?}");
+    let written = c.hub.doc_get(key).await.unwrap().unwrap();
+    assert_eq!(
+        get(&c, "rebuild.event-2").await["change"]["revision"],
+        written.revision.0
+    );
+    // The next projection also encounters the rejection while taking over.
+    apply(&p, &c, saved::issue(18), 3).await;
+    assert_eq!(
+        get(&c, "event.writer").await["repair"]["change"]["revision"],
+        written.revision.0
+    );
+    let journal = "doc.state.rebuild.event-2";
+    let at = c.hub.doc_get(journal).await.unwrap().unwrap().revision;
+    let mut latest = written.revision;
+    if restore_pending {
+        let mut later = example("evt.forge.pr.v1", "read");
+        later["body"]["draft"] = json!(true);
+        apply(&p, &c, later, 4).await;
+        latest = c.hub.doc_get(key).await.unwrap().unwrap().revision;
+        assert!(latest > written.revision);
+        let pending = bus
+            .writes()
+            .into_iter()
+            .find(|w| w.name == journal)
+            .unwrap()
+            .value;
+        assert!(pending["change"]["revision"].is_null());
+        c.hub.doc_update(journal, pending, at).await.unwrap();
+        // A new projection takes over before the request returns.
+        apply(&Projector::default(), &c, saved::issue(19), 5).await;
+    } else {
+        c.hub.doc_delete(journal, at).await.unwrap();
+        // Recovery already knows the answer even when replay would fail.
+        c.hub
+            .doc_create(&format!("doc.state.event.{:020}", 4), json!({}))
+            .await
+            .unwrap();
+    }
+    let result = p.way_or_later(&c, &req, &ov).await;
+    let Some(hgl_ai_kit::WayOutcome::Done(change)) = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(change.revision, Some(written.revision.0));
+    for name in [journal, copy] {
+        let doc = c.hub.doc_get(name).await.unwrap().unwrap();
+        assert_eq!(doc.value["change"]["revision"], written.revision.0);
+    }
+    assert_eq!(c.hub.doc_get(key).await.unwrap().unwrap().revision, latest);
+}
+
+#[tokio::test]
+async fn regression_request_error_keeps_the_sent_id() {
+    let (bus, clock) = MemoryHub::scripted();
+    bus.only("req.*.override", &["operator"]);
+    let hub = rejection::RejectOnce::new(Arc::new(bus.connect("operator")));
+    for explicit in [false, true] {
+        let mut line = args(&[
+            "state",
+            "override",
+            "rebuild",
+            "pr.hgl-ai.2410",
+            "--reason",
+            "repair",
+        ]);
+        if explicit {
+            line.extend(args(&["--id", "chosen"]));
+        }
+        hub.arm("reply reader");
+        let before = bus.stored().len();
+        let (result, ()) = tokio::join!(command::run(hub.as_ref(), &line), async {
+            bus.until(|h| h.stored().len() > before).await;
+            clock.advance(chrono::Duration::minutes(5));
+        });
+        let err = result.unwrap_err();
+        let sent = bus.stored()[before].decode().unwrap().env.id;
+        assert!(hgl_ai_kit::hub::is_id(&sent));
+        if explicit {
+            assert_eq!(sent, "chosen");
+        }
+        let value = &err
+            .downcast_ref::<hgl_ai_kit::command::WithValue>()
+            .unwrap()
+            .value;
+        assert_eq!(value["id"], sent);
+        assert_eq!(value["outcome"], "unknown");
+        assert!(value["cause"].as_str().unwrap().contains("reply reader"));
+        let text = err.to_string();
+        assert!(
+            text.contains("unknown")
+                && text.contains("reply reader")
+                && text.contains(&format!("--id {sent}"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn regression_index_error_names_the_entry() {
+    for missing in [false, true] {
+        let (bus, c) = context();
+        let key = format!("doc.state.event.{:020}", 42);
+        let rev = c
+            .hub
+            .doc_create(&key, json!({"env":{},"body":{"private":"secret"}}))
+            .await
+            .unwrap();
+        let gate = bus.gate("keys:doc.state.event.");
+        let (result, ()) = tokio::join!(hgl_ai_state::start(c.hub.clone()), async {
+            gate.reached().await;
+            if missing {
+                c.hub.doc_delete(&key, rev).await.unwrap();
+            }
+            gate.open();
+        });
+        let why = result.err().unwrap().to_string();
+        assert!(why.contains(&key) && why.contains("EVT 42"), "{why}");
+        assert!(
+            why.contains(if missing {
+                "missing event"
+            } else {
+                "missing field"
+            }),
+            "{why}"
+        );
+        assert!(!why.contains("secret"));
+    }
+}
+
+#[tokio::test]
+async fn no_answer_reports_the_id_assigned_by_the_hub() {
+    let (bus, clock) = MemoryHub::scripted();
+    bus.only("req.*.override", &["operator"]);
+    let hub = rejection::RejectOnce::new(Arc::new(bus.connect("operator")));
+    hub.arm("assign request id");
+    let line = args(&[
+        "state",
+        "override",
+        "rebuild",
+        "pr.hgl-ai.2410",
+        "--id",
+        "local",
+        "--reason",
+        "repair",
+    ]);
+    let (result, ()) = tokio::join!(command::run(hub.as_ref(), &line), async {
+        bus.until(|h| !h.stored().is_empty()).await;
+        clock.advance(chrono::Duration::minutes(5));
+    });
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("--id assigned"), "{err}");
+    assert_eq!(
+        err.downcast_ref::<hgl_ai_kit::command::WithValue>()
+            .unwrap()
+            .value["id"],
+        "assigned"
+    );
+}
+
+#[tokio::test]
+async fn an_override_refused_at_publication_has_no_retry_id() {
+    let (bus, _) = MemoryHub::scripted();
+    let operator = bus.connect("operator");
+    let line = args(&[
+        "state",
+        "override",
+        "rebuild",
+        "pr.hgl-ai.2410",
+        "--reason",
+        "repair",
+    ]);
+    for why in ["no right", "no responder"] {
+        let err = command::run(&operator, &line).await.unwrap_err();
+        assert!(
+            err.is::<hgl_ai_kit::HubError>() && err.to_string().contains(why),
+            "{err}"
+        );
+        assert!(bus.stored().is_empty());
+        bus.only("req.*.override", &["operator"]);
+        bus.answered_by(&[]);
+    }
+}
