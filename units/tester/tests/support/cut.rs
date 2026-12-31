@@ -23,6 +23,7 @@ pub(crate) struct Cut {
     pub setup_pending: Notify,
     full_list: Mutex<Option<String>>,
     pub holds: AtomicUsize,
+    pub document_calls: AtomicUsize,
     delayed: Mutex<Option<(String, oneshot::Sender<Value>)>>,
     readback: Mutex<Option<String>>,
     lose_update: Mutex<Option<String>>,
@@ -58,6 +59,7 @@ impl Cut {
             setup_pending: Notify::new(),
             full_list: Mutex::default(),
             holds: AtomicUsize::new(0),
+            document_calls: AtomicUsize::new(0),
             delayed: Mutex::default(),
             readback: Mutex::default(),
             lose_update: Mutex::default(),
@@ -181,6 +183,7 @@ fn lost() -> HubError {
 #[async_trait]
 impl Hub for Cut {
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
+        self.document_calls.fetch_add(1, Ordering::SeqCst);
         let rival = self.competing.lock().unwrap().take_if(|(key, skip, _)| {
             let due = key == name && *skip == 0;
             if key == name && !due {
@@ -207,6 +210,7 @@ impl Hub for Cut {
     }
 
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        self.document_calls.fetch_add(1, Ordering::SeqCst);
         if self
             .unreadable
             .lock()
@@ -292,6 +296,7 @@ impl Hub for Cut {
         self.hub.settled(identity, durable, place).await
     }
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
+        self.document_calls.fetch_add(1, Ordering::SeqCst);
         let writer = self.writer.lock().unwrap().clone();
         if let Some((by, other)) = writer {
             match by.doc_get(&other).await? {
@@ -309,6 +314,7 @@ impl Hub for Cut {
         self.hub.stream_state(of).await
     }
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
+        self.document_calls.fetch_add(1, Ordering::SeqCst);
         if let Some((_, tx)) = self.delayed.lock().unwrap().take_if(|(k, _)| k == name) {
             *self.readback.lock().unwrap() = Some(name.into());
             tx.send(value).unwrap();
@@ -334,6 +340,7 @@ impl Hub for Cut {
         Ok(revision)
     }
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
+        self.document_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(given) = self.given_watch.lock().unwrap().take() {
             return Ok(given);
         }
@@ -365,6 +372,7 @@ impl Hub for Cut {
         Ok(rows)
     }
     async fn doc_hold(&self, prefix: &str) -> Result<Held> {
+        self.document_calls.fetch_add(1, Ordering::SeqCst);
         self.holds.fetch_add(1, Ordering::SeqCst);
         let held = self.hub.doc_hold(prefix).await?;
         if let Some((_, stop)) = self
@@ -378,6 +386,7 @@ impl Hub for Cut {
         Ok(held)
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        self.document_calls.fetch_add(1, Ordering::SeqCst);
         if self
             .full_list
             .lock()

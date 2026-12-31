@@ -232,7 +232,9 @@ show only its end. A run that ends without a result keeps its last rows, and a
 step that ran is then `stopped`.
 
 `usual_ms` says how long such a run usually takes. It is the median `wall_ms`
-of the passes in the hub's records that ran the same tests on this host, by the
+of the latest matching passes in run ID order. The live `[tester]` setting
+`usual_passes` sets the sample size (positive, default 11). Matching passes
+ran the same tests on this host, by the
 same `tests.toml`, as often and with the same steps left out. A role's own tests
 are compared within one build only. Without such a pass the field is absent. It
 is worked out beside the program, so a run that ends at once can lack it.

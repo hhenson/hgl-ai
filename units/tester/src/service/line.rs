@@ -403,12 +403,16 @@ impl Worker {
     /// any such pass, the builder is not asked for that recipe.
     async fn usual(&self, h: &dyn Hub, id: &str, r: &Value, b: &Value) -> Result<Option<u64>> {
         let runs = retry_unreachable(h, id, || self.history(h)).await?;
-        let passes = progress::passes(r, runs.values().map(|d| &d.value));
-        if passes.is_empty() {
+        let mut passes = progress::passes(r, runs.values().map(|d| &d.value)).peekable();
+        if passes.peek().is_none() {
             return Ok(None);
         }
         let recipe = self.lane.recipe_rev(h, b).await?;
-        Ok(progress::median_ms(&passes, Some(recipe)))
+        Ok(progress::median_ms(
+            passes,
+            Some(recipe),
+            self.lane.figures().usual_passes,
+        ))
     }
 
     async fn keep_stated(&self, h: &dyn Hub, id: &str) {

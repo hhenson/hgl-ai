@@ -175,7 +175,10 @@ async fn keep_rows(
 }
 
 /// The passes that this host has of the tests of `r`, by whichever recipe.
-pub(super) fn passes<'a>(r: &Value, runs: impl Iterator<Item = &'a Value>) -> Vec<&'a Value> {
+pub(super) fn passes<'a>(
+    r: &'a Value,
+    runs: impl DoubleEndedIterator<Item = &'a Value>,
+) -> impl Iterator<Item = &'a Value> {
     // What runs. A record that cannot tell is like no other.
     let scope = |v: &Value| {
         let named = plan::selectors(v).ok()?.map(BTreeSet::from_iter);
@@ -186,10 +189,8 @@ pub(super) fn passes<'a>(r: &Value, runs: impl Iterator<Item = &'a Value>) -> Ve
         let left_out = v["test_plan"].clone();
         Some((named, plan::times(&v["times"]).ok()?, trigger, left_out))
     };
-    let Some(own) = scope(r) else {
-        return Vec::new();
-    };
-    let like = |v: &&Value| {
+    let own = scope(r);
+    let like = move |v: &&Value| {
         let same = ["host", "repo", "unit", "platform", "arch", "kind"];
         v["status"] == "pass"
             && v["reused"].is_null()
@@ -197,44 +198,45 @@ pub(super) fn passes<'a>(r: &Value, runs: impl Iterator<Item = &'a Value>) -> Ve
             && same.iter().all(|k| v[k] == r[k])
             // A role's own tests can have one name and differ in each build.
             && (r["purpose"] != "custom" || v["build"] == r["build"])
-            && scope(v).as_ref() == Some(&own)
+            && own.is_some() && scope(v) == own
     };
-    runs.filter(like).collect()
+    // Run keys sort by ID. Stop once the recipe has enough samples.
+    runs.rev().filter(like)
 }
 
 /// The median time of those of `passes` that followed `recipe`.
-pub(super) fn median_ms(passes: &[&Value], recipe: Option<u64>) -> Option<u64> {
+pub(super) fn median_ms<'a>(
+    passes: impl Iterator<Item = &'a Value>,
+    recipe: Option<u64>,
+    limit: usize,
+) -> Option<u64> {
     let mut times: Vec<_> = passes
-        .iter()
         .filter(|v| v["recipe_rev"].as_u64() == recipe)
         .filter_map(|v| v["wall_ms"].as_u64())
+        .take(limit)
         .collect();
     times.sort_unstable();
     times.get(times.len() / 2).copied()
 }
 
-/// How long a run like `r` usually takes: the median of the passes that this
-/// host has of the same tests, by the recipe that `r` is about to follow.
-fn usual_ms(r: &Value, recipe: Option<u64>, runs: &[Value]) -> Option<u64> {
-    median_ms(&passes(r, runs.iter()), recipe)
-}
-
-/// State the usual length once. It is for readers alone, so nothing waits for
-/// it: a run that ends first goes without.
-async fn state_usual(h: &dyn Hub, r: &Value, recipe: Option<u64>) {
-    let id = r["id"].as_str().unwrap_or_default();
-    let state = || async {
-        if let Some(ms) = usual_ms(r, recipe, &records(h).await?) {
-            advance(h, id, rescue::claim(r), |r| r["usual_ms"] = ms.into()).await?;
-        }
-        Ok(())
-    };
-    if let Err(e) = retry_unreachable(h, id, state).await {
-        tracing::warn!(%id, %e, "usual length not stated");
-    }
-}
-
 impl Worker {
+    /// State the usual length once. It is for readers alone, so nothing waits for
+    /// it: a run that ends first goes without.
+    pub(super) async fn state_usual(&self, h: &dyn Hub, r: &Value, recipe: Option<u64>) {
+        let id = r["id"].as_str().unwrap_or_default();
+        let state = || async {
+            let runs = self.history(h).await?;
+            let matching = passes(r, runs.values().map(|d| &d.value));
+            if let Some(ms) = median_ms(matching, recipe, self.lane.figures().usual_passes) {
+                advance(h, id, rescue::claim(r), |r| r["usual_ms"] = ms.into()).await?;
+            }
+            Ok(())
+        };
+        if let Err(e) = retry_unreachable(h, id, state).await {
+            tracing::warn!(%id, %e, "usual length not stated");
+        }
+    }
+
     pub(super) async fn execute(
         &self,
         h: Bus,
@@ -334,7 +336,7 @@ impl Worker {
         // The result has every row, so its write need not wait for these.
         let stating = async {
             let rows = keep_rows(record.as_ref(), id, rescue::claim(r), stated);
-            tokio::join!(rows, state_usual(record.as_ref(), r, recipe));
+            tokio::join!(rows, self.state_usual(record.as_ref(), r, recipe));
         };
         let result = line::beside(running, stating).await;
         // No progress may follow the run's end, nor hold it back for long.
@@ -421,7 +423,7 @@ fn the_usual_length_is_the_median_of_the_passes_of_the_same_tests() {
         change(&mut v);
         v
     };
-    let of = |r: &Value, runs: &[Value]| usual_ms(r, Some(7), runs);
+    let of = |r: &Value, runs: &[Value]| median_ms(passes(r, runs.iter()), Some(7), 11);
     assert_eq!(of(&run, &[]), None);
     // The purpose and the build do not change what a whole recipe runs.
     let mut runs = vec![
@@ -448,6 +450,9 @@ fn the_usual_length_is_the_median_of_the_passes_of_the_same_tests() {
         runs.push(other);
     }
     assert_eq!(of(&run, &runs), Some(300));
+    assert_eq!(median_ms(passes(&run, runs.iter()), Some(7), 1), Some(300));
+    runs.push(pass(50, &|_| {}));
+    assert_eq!(median_ms(passes(&run, runs.iter()), Some(7), 3), Some(100));
     // The names of a role's own tests say nothing beyond their build.
     let custom = |v: &mut Value| {
         v["kind"] = "custom".into();

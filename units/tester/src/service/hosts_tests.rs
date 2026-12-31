@@ -90,6 +90,38 @@ fn ctx(h: &Bus) -> Ctx {
 }
 
 #[tokio::test(start_paused = true)]
+async fn stating_the_usual_length_at_start_costs_the_same_with_five_or_five_thousand_runs() {
+    use std::sync::atomic::Ordering;
+    async fn calls(count: usize) -> usize {
+        let mut two = Two::new();
+        let (h, tester) = two.tester("test-a", linux(), &[]);
+        let w = &tester.jobs;
+        for i in 0..count {
+            let id = format!("20261217-120000-{i:06}");
+            let row = json!({"id":id,"host":"test-a","status":"pass","recipe_rev":7,"wall_ms":42});
+            h.doc_create(&key(&id), row).await.unwrap();
+        }
+        let cut = crate::cut::Cut::new(h.clone());
+        w.history(cut.as_ref()).await.unwrap();
+        let run = json!({"id":OLD,"host":"test-a","status":"running"});
+        h.doc_create(&key(OLD), run.clone()).await.unwrap();
+
+        // Held::newest goes directly to the memory hub. Fail its second call.
+        two.p.hub.cut(&format!("newest:{PREFIX}"), 1);
+        cut.document_calls.store(0, Ordering::SeqCst);
+        w.state_usual(cut.as_ref(), &run, Some(7)).await;
+        let calls = cut.document_calls.load(Ordering::SeqCst);
+        assert_eq!(get(h.as_ref(), OLD).await.unwrap().value["usual_ms"], 42);
+        assert_eq!(cut.holds.load(Ordering::SeqCst), 1);
+        assert!(w.history(h.as_ref()).await.is_err());
+        calls + 1
+    }
+    let small = calls(5).await;
+    assert_eq!(small, 3); // refresh, read and update the running record
+    assert_eq!(calls(5000).await, small);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_new_run_goes_to_a_host_of_its_os_and_processor_and_routing_writes_nothing() {
     let mut two = Two::new();
     let arm = Peer {
@@ -136,12 +168,9 @@ async fn a_new_run_goes_to_a_host_of_its_os_and_processor_and_routing_writes_not
         assert_eq!(two.p.hub.writes().len(), writes);
     }
     // Only the comparison of their load fails: the first that can has it.
-    let cut = crate::cut::Cut::new(h.clone());
-    cut.exhaust_next_listing(PREFIX);
+    two.p.hub.cut(&format!("newest:{PREFIX}"), 0);
     request["body"]["build"] = "20261219-120000-000001".into();
-    let host = tester
-        .request_host(&ctx(&(cut as Bus)), &message(&request))
-        .await;
+    let host = tester.request_host(&ctx(&h), &message(&request)).await;
     assert_eq!(host.unwrap().as_deref(), Some("test-b"));
     // After a failed read the request is still nobody's.
     let mut again = two.example("req.tester.again.v1", "coordinator.json");
