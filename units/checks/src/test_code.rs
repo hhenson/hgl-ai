@@ -1096,11 +1096,11 @@ fn modules(path: &str, text: &str, raw: &str, is_root: bool) -> Vec<(String, usi
 
 /// Each external module and the possible and certain production targets
 /// of its declaration, including enclosing inline modules and file attributes.
-pub(crate) fn module_targets(path: &str, raw: &str) -> Vec<(String, u64, u64)> {
+pub(crate) fn module_targets(path: &str, raw: &str, is_root: bool) -> Vec<(String, u64, u64)> {
     if !raw.contains("mod") && !raw.contains("include!") {
         return Vec::new();
     }
-    let children = modules(path, raw, raw, false);
+    let children = modules(path, raw, raw, is_root);
     if children.is_empty() {
         return Vec::new();
     }
@@ -1229,10 +1229,20 @@ fn is_auto_entry(path: &str, dir_prefix: &str) -> bool {
         .is_some_and(|dir| !dir.is_empty() && !dir.contains('/'))
 }
 
+/// Service readers can live in targets omitted from default unit tests.
+pub(crate) fn service_roots(
+    target: &str,
+    manifest: Option<&str>,
+    files: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    target_config(target, manifest, files, false).prod_roots
+}
+
 fn target_config(
     target: &str,
     manifest: Option<&str>,
     files: &BTreeMap<String, String>,
+    unit_tests: bool,
 ) -> TargetConfig {
     let mut defaults = BTreeSet::new();
     let mut autotests = true;
@@ -1278,8 +1288,9 @@ fn target_config(
             .flatten()
             .filter_map(toml::Value::as_table)
         {
-            let enabled = required_features_met(bin, &defaults)
-                && bin.get("test").and_then(toml::Value::as_bool) != Some(false);
+            let enabled = !unit_tests
+                || (required_features_met(bin, &defaults)
+                    && bin.get("test").and_then(toml::Value::as_bool) != Some(false));
             let paths = if let Some(path) = bin.get("path").and_then(toml::Value::as_str) {
                 vec![normalize_join(target, path)]
             } else if let Some(name) = bin.get("name").and_then(toml::Value::as_str) {
@@ -1336,7 +1347,7 @@ fn target_config(
     }
 
     let mut prod_roots = BTreeSet::new();
-    if lib_test {
+    if !unit_tests || lib_test {
         let lib = lib_path.unwrap_or_else(|| format!("{target}/src/lib.rs"));
         if files.contains_key(&lib) {
             prod_roots.insert(lib);
@@ -1355,7 +1366,7 @@ fn target_config(
             }
         }
     }
-    if autotests {
+    if unit_tests && autotests {
         let tests_prefix = format!("{target}/tests/");
         for path in files.keys() {
             if is_auto_entry(path, &tests_prefix) && !disabled_tests.contains(path) {
@@ -1363,7 +1374,7 @@ fn target_config(
             }
         }
     }
-    if manifest.is_none() && prod_roots.is_empty() {
+    if unit_tests && manifest.is_none() && prod_roots.is_empty() {
         let src_prefix = format!("{target}/src/");
         for path in files.keys() {
             if path.starts_with(&src_prefix) {
@@ -1503,7 +1514,7 @@ fn unit_test_code_for_target(
     files: &BTreeMap<String, String>,
     manifest: Option<&str>,
 ) -> Vec<Vec<UnitTestView>> {
-    let cfg = target_config(target, manifest, files);
+    let cfg = target_config(target, manifest, files, true);
     let defaults: Vec<&str> = cfg.default_features.iter().map(String::as_str).collect();
     let mut found = Vec::new();
     for &(os, arch) in TARGETS {
@@ -1543,6 +1554,40 @@ pub(crate) fn unit_test_code<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_roots_include_targets_outside_default_unit_tests() {
+        let manifest = Some(
+            r#"
+            [package]
+            name = "demo"
+            autobins = false
+            [lib]
+            path = "src/root.rs"
+            test = false
+            [[bin]]
+            name = "worker"
+            path = "src/worker.rs"
+            required-features = ["worker"]
+        "#,
+        );
+        let files = ["root", "worker", "lib", "main"]
+            .into_iter()
+            .map(|name| (format!("units/demo/src/{name}.rs"), String::new()))
+            .collect();
+        assert_eq!(
+            service_roots("units/demo", manifest, &files),
+            BTreeSet::from([
+                "units/demo/src/root.rs".into(),
+                "units/demo/src/worker.rs".into()
+            ])
+        );
+        assert!(
+            target_config("units/demo", manifest, &files, true)
+                .prod_roots
+                .is_empty()
+        );
+    }
 
     #[test]
     fn test_gated_checks_all_supported_os_and_arch_targets() {

@@ -161,12 +161,17 @@ impl Targets {
     // A file may have multiple parents, including both library and binary
     // roots. Propagate their union before indexing any reader. Also scan
     // standalone files, as the source set need not contain a crate root.
-    pub fn files(files: &BTreeMap<String, String>) -> BTreeMap<String, Self> {
+    pub fn files(
+        files: &BTreeMap<String, String>,
+        roots: &BTreeSet<String>,
+    ) -> BTreeMap<String, Self> {
         let mut edges = BTreeMap::new();
         let mut reach = BTreeMap::new();
         for (path, text) in files {
             let mut children = Vec::new();
-            for (child, possible, certain) in crate::test_code::module_targets(path, text) {
+            for (child, possible, certain) in
+                crate::test_code::module_targets(path, text, roots.contains(path))
+            {
                 if files.contains_key(&child) {
                     reach.insert(child.clone(), Self::default());
                     children.push((child, Self { possible, certain }));
@@ -180,10 +185,7 @@ impl Targets {
                 reach.insert(path.clone(), Self::default());
                 continue;
             }
-            if !reach.contains_key(path)
-                || path.ends_with("/src/lib.rs")
-                || path.ends_with("/src/main.rs")
-            {
+            if !reach.contains_key(path) || roots.contains(path) {
                 reach.insert(path.clone(), Self::ALL);
                 pending.push(path);
             }

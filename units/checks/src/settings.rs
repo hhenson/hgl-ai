@@ -94,7 +94,20 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
             files.insert(path.clone(), text);
         }
     }
-    let targets = records::Targets::files(&files);
+    let crates: BTreeSet<_> = files
+        .keys()
+        .filter_map(|path| crate::test_code::rust_target(path))
+        .collect();
+    let mut crate_roots = BTreeSet::new();
+    for target in crates {
+        let manifest = head.read(&format!("{target}/Cargo.toml"))?;
+        crate_roots.extend(crate::test_code::service_roots(
+            target,
+            manifest.as_deref(),
+            &files,
+        ));
+    }
+    let targets = records::Targets::files(&files, &crate_roots);
     let mut calls = Calls {
         targets: records::Targets::ALL,
         matched: &mut matched,
@@ -1051,6 +1064,54 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn manifest_root_limits_both_sibling_modules_and_included_library() {
+        let head = Mem::new([
+            ("units/demo/Cargo.toml", "[lib]\npath = 'src/root.rs'\n"),
+            (
+                "units/demo/src/root.rs",
+                r#"
+                #[cfg(windows)] pub mod windows;
+                #[cfg(unix)] include!("lib.rs");
+            "#,
+            ),
+            ("units/demo/src/windows.rs", "pub mod prepared;"),
+            (
+                "units/demo/src/windows/prepared.rs",
+                r#"
+                const KEY: &str = "wrong_unix";
+                fn read() {
+                    #[cfg(windows)] const KEY: &str = "prepared";
+                    Every::new(file, KEY, 1, 5);
+                }
+            "#,
+            ),
+            (
+                "units/demo/src/lib.rs",
+                r#"
+                const KEY: &str = "wrong_windows";
+                fn read() {
+                    #[cfg(unix)] const KEY: &str = "library";
+                    Count::new(file, KEY, 1, 5);
+                }
+            "#,
+            ),
+        ]);
+        let mut out = Report::new("units");
+        check(&head, &head.paths().unwrap(), &mut out).unwrap();
+        let findings = out.findings();
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        for expected in [
+            "windows/prepared:Every field prepared ",
+            "lib:Count field library ",
+        ] {
+            assert!(
+                findings.iter().any(|f| f.message.contains(expected)),
+                "{expected}"
+            );
         }
     }
 
