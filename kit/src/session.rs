@@ -12,6 +12,9 @@ use std::{
 #[cfg_attr(target_os = "macos", path = "session/macos.rs")]
 mod imp;
 
+#[cfg(any(test, target_os = "macos"))]
+mod darwin;
+
 /// Process IDs visible to this caller. Bind a fresh handle before signalling.
 pub use imp::pids;
 #[cfg(target_os = "macos")]
@@ -178,6 +181,7 @@ impl Drop for Session {
 struct Entry {
     pid: u32,
     identity: Option<u128>,
+    zombie: bool,
 }
 
 enum Seen<P> {
@@ -235,6 +239,9 @@ fn member(
     verifying: bool,
 ) -> io::Result<Seen<Process>> {
     let pid = entry.pid;
+    if entry.zombie {
+        return Ok(Seen::NewlyDead);
+    }
     match session_id(pid) {
         Ok(id) if id == sid => {}
         Ok(id) => return Ok(outside(pid, id, || verifying && imp::unchanged(entry))),
@@ -289,9 +296,10 @@ fn census<P>(
         ids.extend(known.drain().map(|pid| Entry {
             pid,
             identity: None,
+            zombie: false,
         }));
         for (index, entry) in ids.into_iter().enumerate() {
-            let Entry { pid, identity } = entry;
+            let Entry { pid, identity, .. } = entry;
             if verifying && identity.is_some() && settled.get(&pid) == identity.as_ref() {
                 continue;
             }
@@ -311,7 +319,11 @@ fn census<P>(
                 }
                 Ok(Seen::Inherited) => {}
                 Ok(Seen::Outside) => {
-                    gap = Some(io::Error::other("cannot verify session at enumeration"));
+                    gap = Some(io::Error::other(if identity.is_none() {
+                        "outside process identity unavailable during verification"
+                    } else {
+                        "outside process appeared or changed during verification"
+                    }));
                 }
                 Ok(Seen::Missing) if index >= listed => {}
                 Ok(Seen::Missing | Seen::NewlyDead) => {
@@ -437,6 +449,7 @@ mod tests {
             .map(|&pid| Entry {
                 pid,
                 identity: Some(pid.into()),
+                zombie: false,
             })
             .collect()
     }

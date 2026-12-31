@@ -20,6 +20,7 @@ pub(super) fn list() -> io::Result<Vec<Entry>> {
             entries.push(Entry {
                 pid,
                 identity: (ino > 1).then_some(u128::from(ino)),
+                zombie: false,
             });
         }
     }

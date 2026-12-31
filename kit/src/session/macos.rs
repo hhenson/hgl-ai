@@ -1,4 +1,4 @@
-use super::Entry;
+use super::{Entry, darwin};
 use std::{ffi::c_int, io};
 
 // new-copy: exception: cap #7669 will use the kit's libproc listing.
@@ -149,21 +149,58 @@ impl Handle {
 // proc_listallpids brackets that enumeration. A zombie may no longer have
 // a task, so use its BSD birth record in a separate namespace.
 pub(super) fn list() -> io::Result<Vec<Entry>> {
-    Ok(pids()?
+    let mut entries: Vec<_> = pids()?
         .into_iter()
         .map(|pid| {
             let identity = generation(pid)
                 .ok()
+                .filter(|(_, id)| *id != 0)
                 .map(|(_, id)| u128::from(id))
                 .or_else(|| {
                     let b = bsd(pid).ok()?;
-                    (b.pbi_start_tvsec != 0).then_some(
-                        (u128::from(b.pbi_start_tvsec) << 64) | u128::from(b.pbi_start_tvusec),
-                    )
+                    darwin::birth(b.pbi_start_tvsec, b.pbi_start_tvusec)
                 });
-            Entry { pid, identity }
+            Entry {
+                pid,
+                identity,
+                zombie: false,
+            }
         })
-        .collect())
+        .collect();
+    if entries.iter().any(|e| e.identity.is_none()) {
+        supplement(&mut entries);
+    }
+    Ok(entries)
+}
+
+// Seatbelt permits listpids and sysctl-read but can restrict pidinfo to
+// the same sandbox. Keep the original PID list even on failure: still
+// signal verified members and leave any missing evidence inconclusive.
+fn supplement(entries: &mut [Entry]) {
+    let me = std::process::id();
+    let Ok(info) = bsd(me) else { return };
+    let Some(own) = darwin::birth(info.pbi_start_tvsec, info.pbi_start_tvusec) else {
+        return;
+    };
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL, 0];
+    let mut table = vec![0u8; (entries.len() + 64) * darwin::RECORD];
+    let mut size = table.len();
+    // SAFETY: mib names a read-only query. The output buffer holds size bytes.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as _,
+            table.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0
+        && let Some(bytes) = table.get(..size)
+    {
+        darwin::supplement(entries, bytes, (me, own));
+    }
 }
 
 pub fn zombie(pid: u32) -> bool {
