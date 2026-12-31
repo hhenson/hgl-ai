@@ -11,10 +11,12 @@ use std::{
 };
 
 use hgl_ai_kit::{
-    Check,
+    Check, Hub,
     hub::{About, is_repo},
     settings,
 };
+use serde::Serialize;
+use serde_json::Value as Json;
 use toml::{Table, Value};
 
 use crate::{
@@ -28,7 +30,7 @@ const FIX: &str = "correct [notifier] in the host file, no restart is needed";
 pub const MAX_STALL_REPEAT_SECS: u64 = 604_800;
 
 /// `[notifier.tuning]`, each figure with a default and a range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Tuning {
     /// Seconds for one channel's attempt, the secret read included.
     pub attempt_seconds: u32,
@@ -53,6 +55,20 @@ pub struct Tuning {
     /// Bytes of a row as JSON that the record of wakes keeps as it is. A longer one is kept as
     /// its event and a digest.
     pub wake_row_bytes: u32,
+    // The local tuning representation covers host-file keys. The rules-only values
+    // are included separately in running service health.
+    #[serde(skip)]
+    pub wake_gather_minutes: u32,
+    #[serde(skip)]
+    pub gate_speed_hours: u32,
+    #[serde(skip)]
+    pub target_ms: u32,
+    #[serde(skip)]
+    pub digest_questions: u32,
+    #[serde(skip)]
+    pub digest_listed: u32,
+    #[serde(skip)]
+    pub release_listed: u32,
 }
 
 impl Default for Tuning {
@@ -69,6 +85,12 @@ impl Default for Tuning {
             stall_repeat_max_seconds: 28_800,
             wake_most_minutes: 1440,
             wake_row_bytes: 1024,
+            wake_gather_minutes: 5,
+            gate_speed_hours: 24,
+            target_ms: 900_000,
+            digest_questions: crate::digest::QUESTIONS as u32,
+            digest_listed: 10,
+            release_listed: 10,
         }
     }
 }
@@ -200,12 +222,15 @@ impl Tuning {
         Duration::from_secs(self.attempt_seconds.into())
     }
 
-    fn shown(mut self) -> String {
-        let mut default = Self::default();
+    fn shown(self) -> String {
+        let values = serde_json::to_value(self).expect("tuning is JSON");
+        let defaults = serde_json::to_value(Self::default()).expect("tuning defaults are JSON");
         KEYS.iter()
             .map(|k| {
-                let (now, default) = (*(k.slot)(&mut self), *(k.slot)(&mut default));
-                format!("{} {now} (default {default})", k.name)
+                format!(
+                    "{} {} (default {})",
+                    k.name, values[k.name], defaults[k.name]
+                )
             })
             .collect::<Vec<_>>()
             .join(", ")
@@ -305,6 +330,79 @@ impl Settings {
         bad
     }
 
+    fn apply_rules(&mut self, rules: &Json) -> Result<(), String> {
+        let Some(section) = rules.get("notifier") else {
+            return Ok(());
+        };
+        if !section.is_object() {
+            return Err("notifier must be an object".into());
+        }
+        let t = &mut self.tuning;
+        for Key { name, range, slot } in &KEYS {
+            rule_integer(section, name, range.clone(), slot(t))?;
+        }
+        for (min, max, lower, upper) in [
+            (
+                "retry_min_seconds",
+                "retry_max_seconds",
+                t.retry_min_seconds,
+                t.retry_max_seconds,
+            ),
+            (
+                "stall_repeat_min_seconds",
+                "stall_repeat_max_seconds",
+                t.stall_repeat_min_seconds,
+                t.stall_repeat_max_seconds,
+            ),
+        ] {
+            if (section.get(min).is_some() || section.get(max).is_some()) && lower > upper {
+                return Err(format!("effective {min} exceeds {max}"));
+            }
+        }
+        rule_integer(
+            section,
+            "wake_gather_minutes",
+            0..=u32::MAX,
+            &mut t.wake_gather_minutes,
+        )?;
+        rule_integer(
+            section,
+            "gate_speed_hours",
+            1..=8760,
+            &mut t.gate_speed_hours,
+        )?;
+        rule_integer(section, "target_ms", 1..=u32::MAX, &mut t.target_ms)?;
+        for (group, key, slot) in [
+            ("digest", "questions", &mut t.digest_questions),
+            ("digest", "listed", &mut t.digest_listed),
+            ("release", "listed", &mut t.release_listed),
+        ] {
+            if let Some(section) = section.get(group) {
+                if !section.is_object() {
+                    return Err(format!("notifier.{group} must be an object"));
+                }
+                rule_integer(section, key, 1..=u32::MAX, slot)
+                    .map_err(|why| format!("notifier.{group}.{why}"))?;
+            }
+        }
+        if let Some(repos) = section.get("gate_speed") {
+            self.gate_speed = repos
+                .as_array()
+                .and_then(|repos| {
+                    repos
+                        .iter()
+                        .map(|repo| {
+                            repo.as_str()
+                                .filter(|repo| is_repo(repo))
+                                .map(str::to_owned)
+                        })
+                        .collect()
+                })
+                .ok_or("gate_speed must be a list of repositories")?;
+        }
+        Ok(())
+    }
+
     /// Where the owner reads of it: the thread on the console, or else the issue or pull
     /// request, or else the console's front page (v2's `thread_link` and `on_status_from`).
     pub fn link(&self, about: Option<&About>) -> String {
@@ -351,11 +449,79 @@ impl Settings {
     }
 }
 
+fn rule_integer(
+    section: &Json,
+    name: &str,
+    range: RangeInclusive<u32>,
+    slot: &mut u32,
+) -> Result<(), String> {
+    if let Some(value) = section.get(name) {
+        *slot = value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| range.contains(n))
+            .ok_or_else(|| {
+                format!(
+                    "{name} must be an integer from {} to {}",
+                    range.start(),
+                    range.end()
+                )
+            })?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Operating {
+    last: Option<(Tuning, Vec<String>)>,
+    bad: Option<String>,
+}
+
+impl Operating {
+    fn effective(&mut self, mut local: Settings, rules: Result<&Json, String>) -> Settings {
+        let mut proposed = local.clone();
+        self.bad = rules.and_then(|rules| proposed.apply_rules(rules)).err();
+        if self.bad.is_none() {
+            self.last = Some((proposed.tuning, proposed.gate_speed.clone()));
+            return proposed;
+        }
+        if let Some((tuning, repos)) = &self.last {
+            local.tuning = *tuning;
+            local.gate_speed.clone_from(repos);
+        }
+        local
+    }
+
+    fn check(&self, settings: &Settings) -> Check {
+        let t = settings.tuning;
+        let shown = format!(
+            "gate_speed {:?}, {}, wake_gather_minutes {}, gate_speed_hours {}, target_ms {}, digest.questions {}, digest.listed {}, release.listed {}",
+            settings.gate_speed,
+            t.shown(),
+            t.wake_gather_minutes,
+            t.gate_speed_hours,
+            t.target_ms,
+            t.digest_questions,
+            t.digest_listed,
+            t.release_listed
+        );
+        match &self.bad {
+            Some(why) => Check::warn(
+                "operating settings",
+                format!("{why}; in force: {shown}"),
+                "see hgl-ai rules show",
+            ),
+            None => Check::ok("operating settings", shown),
+        }
+    }
+}
+
 /// The settings in force, kept with the file that they come from.
 #[derive(Default)]
 pub struct Live {
     path: Option<PathBuf>,
     state: Mutex<InForce>,
+    operating: tokio::sync::Mutex<Operating>,
 }
 
 #[derive(Default)]
@@ -383,6 +549,7 @@ impl Live {
         Self {
             path: None,
             state: Mutex::new(state),
+            ..Self::default()
         }
     }
 
@@ -407,6 +574,29 @@ impl Live {
             }
         }
         state.settings.clone()
+    }
+
+    pub(crate) async fn effective(&self, hub: &dyn Hub) -> Settings {
+        let mut operating = self.operating.lock().await;
+        self.read_operating(hub, &mut operating).await
+    }
+
+    pub(crate) async fn operating_check(&self, hub: &dyn Hub) -> (Settings, Check) {
+        let mut operating = self.operating.lock().await;
+        let settings = self.read_operating(hub, &mut operating).await;
+        let check = operating.check(&settings);
+        (settings, check)
+    }
+
+    async fn read_operating(&self, hub: &dyn Hub, operating: &mut Operating) -> Settings {
+        let rules = hub.doc_get(crate::service::RULES).await;
+        operating.effective(
+            self.refresh(),
+            rules
+                .as_ref()
+                .map(|doc| doc.as_ref().map_or(&Json::Null, |doc| &doc.value))
+                .map_err(|_| "could not read the rules record".into()),
+        )
     }
 
     /// The values in force, and what the file asks for in vain.
@@ -435,6 +625,23 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_validate_the_effective_retry_pair_against_the_file() {
+        let mut local = Settings::default();
+        local.tuning.retry_min_seconds = 45;
+        let mut operating = Operating::default();
+        let valid = serde_json::json!({ "notifier": { "retry_max_seconds": 60 } });
+        let active = operating.effective(local.clone(), Ok(&valid));
+        assert_eq!(active.tuning.retry_max_seconds, 60);
+        let invalid = serde_json::json!({ "notifier": { "retry_max_seconds": 40 } });
+        assert_eq!(operating.effective(local.clone(), Ok(&invalid)), active);
+        assert_eq!(
+            operating.bad.as_deref(),
+            Some("effective retry_min_seconds exceeds retry_max_seconds")
+        );
+        assert_eq!(operating.effective(local.clone(), Ok(&Json::Null)), local);
+    }
 
     fn table(text: &str) -> Table {
         toml::from_str(text).unwrap()

@@ -97,7 +97,7 @@ pub async fn start(
     channels: Channels,
 ) -> hub::Result<(Running, Sender)> {
     let queue = Arc::new(Queue::default());
-    let settings = live.refresh();
+    let settings = live.effective(hub.as_ref()).await;
     let from = begun(hub.as_ref(), &settings.tuning).await?;
     report::begin(hub.as_ref()).await?;
     let waker = Arc::new(Waker {
@@ -325,7 +325,7 @@ impl Notify {
         hold: Option<Hold>,
     ) -> hub::Result<()> {
         let now = hub.clock().now();
-        let settings = self.live.refresh();
+        let settings = self.live.effective(hub).await;
         let item = if msg.env.kind == STALL {
             let (key, repeat, state_backed) = stall_push.unwrap_or(("", false, false));
             let snap = if repeat {
@@ -545,7 +545,7 @@ impl Notify {
             Err(why) => return Handled::Stuck(why),
         };
         let at = msg.accepted_at().unwrap_or(now);
-        let settings = self.live.refresh();
+        let settings = self.live.effective(hub).await;
         let mut due: Vec<(String, stall::ActiveStall, Option<String>)> = Vec::new();
         let mut resolved: BTreeSet<String> = BTreeSet::new();
         for (k, entry) in &ledger.active {
@@ -625,7 +625,7 @@ impl Notify {
     /// Only writes down the hour that a tick asks for: its gates can still run, and no
     /// urgent event waits for them.
     async fn tick_gate_speed(&self, hub: &dyn Hub, body: &Value) -> Handled {
-        if self.live.refresh().gate_speed.is_empty() {
+        if self.live.effective(hub).await.gate_speed.is_empty() {
             return Handled::Done;
         }
         let due = body["due"].as_str().unwrap_or_default();
@@ -734,7 +734,7 @@ impl Notify {
             Ok(doc) => doc.map(|d| d.value),
             Err(e) => return Handled::Stuck(e.to_string()),
         };
-        let s = self.live.refresh();
+        let s = self.live.effective(hub).await;
         let (q, w) = (&self.queue, self.waker.as_ref());
         let plan = match digest::prepare_tick(hub, msg, self.from, &s, q, w).await {
             Ok(plan) => plan,
@@ -818,7 +818,9 @@ impl Unit for Notify {
         checks.push(self.waker.check(reads).await);
         checks.push(digest::check(ctx.hub.as_ref()).await);
         checks.push(stall::check(ctx.hub.as_ref()).await);
-        checks.extend(gate_speed::check(ctx.hub.as_ref(), &self.live.refresh()).await);
+        let (settings, check) = self.live.operating_check(ctx.hub.as_ref()).await;
+        checks.push(check);
+        checks.extend(gate_speed::check(ctx.hub.as_ref(), &settings).await);
         checks
     }
 
@@ -852,7 +854,11 @@ impl Unit for Notify {
             if let Err(e) = self.drop_questions(hub, |asked| asked == &by).await {
                 return Handled::Stuck(e.to_string());
             }
-            let (s, q, w) = (self.live.refresh(), &self.queue, self.waker.as_ref());
+            let (s, q, w) = (
+                self.live.effective(hub).await,
+                &self.queue,
+                self.waker.as_ref(),
+            );
             if let Err(e) = digest::prune_pending(hub, self.from, &s, q, w).await {
                 return Handled::Stuck(e.to_string());
             }
@@ -863,7 +869,11 @@ impl Unit for Notify {
             if let Err(e) = self.drop_questions(hub, |asked| asked.ask == thread).await {
                 return Handled::Stuck(e.to_string());
             }
-            let (s, q, w) = (self.live.refresh(), &self.queue, self.waker.as_ref());
+            let (s, q, w) = (
+                self.live.effective(hub).await,
+                &self.queue,
+                self.waker.as_ref(),
+            );
             if let Err(e) = digest::prune_pending(hub, self.from, &s, q, w).await {
                 return Handled::Stuck(e.to_string());
             }
@@ -938,7 +948,7 @@ impl Unit for Notify {
                     Reconcile::DropKey(superseded),
                     &rules,
                     &rows,
-                    &self.live.refresh(),
+                    &self.live.effective(hub).await,
                 )
                 .await
         {
@@ -979,7 +989,7 @@ impl Unit for Notify {
         if let Some((at, observation)) = stall_record {
             let key = &observation.key;
             let pushed = item;
-            let settings = self.live.refresh();
+            let settings = self.live.effective(hub).await;
             // Reconcile pending reminders BEFORE committing `seen_events` / ledger removal
             // so a failed reminder update retries cleanly instead of being skipped as Duplicate.
             if !urgent {
