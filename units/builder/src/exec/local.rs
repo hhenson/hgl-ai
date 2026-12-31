@@ -1061,14 +1061,13 @@ impl Local {
                 ..StepRun::default()
             },
         };
-        let mut staged = Vec::new();
         let mut holds = Vec::new();
-        for source in sources {
+        let staged = super::source::per_digest(sources, |source| {
             // This build's own directory, beside any other build sharing the build
-            // directory. One for each source, so that its path does not depend on what
+            // directory. One for each digest, so that its path does not depend on what
             // else the build stages.
             let claim = super::source::claim(&base, &source.sha256)?;
-            staged.extend(super::source::stage(
+            let staged = super::source::stage(
                 std::slice::from_ref(source),
                 &super::source::Store::PerBuild {
                     archives: &archives,
@@ -1079,9 +1078,10 @@ impl Local {
                 log_dir,
                 cancel,
                 &mut runner,
-            )?);
+            )?;
             holds.push((ws.build.clone(), claim.hold));
-        }
+            Ok(staged)
+        })?;
         self.source_holds
             .lock()
             .unwrap_or_else(|e| e.into_inner())

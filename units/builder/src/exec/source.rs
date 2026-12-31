@@ -750,6 +750,26 @@ pub(crate) fn stage(
     Ok(out)
 }
 
+/// Each source's variable and directory, from `stage_one` for the first of each digest.
+/// Sources that pin one archive share its tree.
+pub(crate) fn per_digest(
+    sources: &[Source],
+    mut stage_one: impl FnMut(&Source) -> Result<Vec<(String, String)>, String>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut trees = std::collections::BTreeMap::new();
+    let mut out = Vec::new();
+    for s in sources {
+        if let Some(tree) = trees.get(&s.sha256) {
+            out.push((source_var(&s.name), String::clone(tree)));
+            continue;
+        }
+        let staged = stage_one(s)?;
+        trees.extend(staged.first().map(|(_, tree)| (&s.sha256, tree.clone())));
+        out.extend(staged);
+    }
+    Ok(out)
+}
+
 /// The cached archive of `s`, copied into `ex` and checked; `None` (and the cached copy
 /// removed) when it is absent or does not match.
 fn cached_archive(
@@ -1333,6 +1353,46 @@ mod tests {
         assert_eq!(names("another-task/build", [&two, &one]), first);
         // The next build in the same place.
         assert_eq!(names("task-1/build", [&two, &one]), first);
+    }
+
+    /// Two names of one archive have one tree, whichever of them a build selects, and in
+    /// whatever order.
+    #[test]
+    fn names_that_pin_one_archive_share_its_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = |name: &str, digit: &str| Source {
+            name: name.into(),
+            sha256: digit.repeat(64),
+            ..date()
+        };
+        let (date, alias, other) = (named("date", "1"), named("alias", "1"), named("other", "2"));
+        let stage = |build: &str, sources: &[Source]| {
+            let base = dir.path().join(build);
+            let mut claims = Vec::new();
+            let staged = per_digest(sources, |s| {
+                let c = claim(&base, &s.sha256)?;
+                let tree = c.dir.strip_prefix(&base).unwrap().display().to_string();
+                claims.push(c);
+                Ok(vec![(source_var(&s.name), tree)])
+            })
+            .unwrap();
+            assert!(claims.len() <= 2);
+            staged
+        };
+        let both = stage("a", &[date.clone(), other.clone(), alias.clone()]);
+        let names: Vec<_> = both.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "HGL_AI_SOURCE_DATE",
+                "HGL_AI_SOURCE_OTHER",
+                "HGL_AI_SOURCE_ALIAS"
+            ]
+        );
+        assert_eq!(both[0].1, both[2].1);
+        assert_ne!(both[0].1, both[1].1);
+        assert_eq!(stage("b", &[alias.clone(), date])[1], both[0]);
+        assert_eq!(stage("c", &[alias])[0], both[2]);
     }
 
     /// hgl-ai#863 review 5914: the prune of a builder without the lock on the base runs

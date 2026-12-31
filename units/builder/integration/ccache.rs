@@ -817,6 +817,29 @@ fn stats_logs_share_the_cutoff_and_reject_links() {
     assert_eq!(stats(&ws, path), None);
 }
 
+/// Run `script` in `dir` as a step with a cache: after the check of the tool and, on macOS,
+/// of the compiler.
+fn launch(dir: &Path, env: Vec<(String, String)>, script: &str) {
+    let apple = if cfg!(target_os = "macos") {
+        APPLE_COMPILER
+    } else {
+        ""
+    };
+    let out = replay_shell()
+        .current_dir(dir)
+        .envs(env)
+        .arg("-ec")
+        .arg(format!("{CHECK_TOOL}{apple}{script}"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 // Two successive first-parent commits have the same tree. Give the third
 // build only the second cache, which contains no locally compiled results.
 fn three_builds(local: &Local, root: &Path, source: &Source, config: &CxxCache, cxx: &str) {
@@ -849,32 +872,17 @@ fn three_builds(local: &Local, root: &Path, source: &Source, config: &CxxCache, 
             &path,
             &mut env,
         );
-        let apple = if cfg!(target_os = "macos") {
-            APPLE_COMPILER
-        } else {
-            ""
-        };
-        let out = replay_shell()
-            .current_dir(&job)
-            .envs(env)
-            .arg("-ec")
-            .arg(format!(
-                "{CHECK_TOOL}{apple}{}",
-                r#"
+        launch(
+            &job,
+            env,
+            r#"
                 for n in 1 2 3; do
                     echo "int f$n(){ return $n; }" > "$n.cpp"
                     "$CXX" -g -MD -MF "$n.d" -c "$n.cpp" -o "$n.o"
                     test -s "$n.o"
                     test -s "$n.d"
                 done
-            "#
-            ))
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
+            "#,
         );
         let counts = stats(&ws, &path).unwrap();
         assert_eq!(counts.breakdown, Some(CxxUncacheable::default()));
@@ -968,27 +976,16 @@ fn renamed_jobs(local: &Local, root: &Path, tool: &Source, config: &CxxCache, cx
         let mut env = vec![("CXX".into(), cxx.into())];
         let seed = store.seed.as_ref();
         configure(config, Some(&tools), seed, &ws, "demo", &ws.tmp, &mut env);
-        let apple = if cfg!(target_os = "macos") {
-            APPLE_COMPILER
-        } else {
-            ""
-        };
-        let out = replay_shell()
-            .current_dir(build.join("cpp"))
-            .envs(env)
-            .env("SRC", src)
-            .env("DEP", &staged[0].1)
-            .arg("-ec")
-            .arg(format!(
-                "{CHECK_TOOL}{apple}{}",
-                r#"
+        env.push(("SRC".into(), ws.src.clone()));
+        env.push(("DEP".into(), staged[0].1.clone()));
+        launch(
+            &build.join("cpp"),
+            env,
+            r#"
                 "$CXX" -g -I"$SRC/include" -isystem "$DEP/dep-1" -MD -MF unit.d \
                     -c "$SRC/unit.cpp" -o unit.o
-            "#
-            ))
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{task}: {out:?}");
+            "#,
+        );
         let counts = stats(&ws, &ws.tmp).unwrap();
         assert_eq!(
             (counts.hits, counts.misses, counts.uncacheable),

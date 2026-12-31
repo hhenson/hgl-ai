@@ -37,14 +37,25 @@ still runs the preprocessor. The key holds:
 - the repository and the step's mode, on Linux the SDK's tag and commit and the installed
   SDK directories, and on macOS the content of Apple's `clang++`.
 
-No path in the key names the task (#7522). `CCACHE_BASEDIR` is the job's folder, which
-holds the checkout and the build folder, so ccache turns a path below it into one relative
-to the working directory, such as `../../src/a.cpp`. The object, its `__FILE__` and the
-dependency file have the relative path too. An unpacked source lies at
-`hgl-ai-sources/b-<digest prefix>-0/<digest>` below the build folder in each build, or on a
-profiled macOS builder at one place outside the job. With private mounts the paths are the
-same without the base folder, which then matches none. ccache does not change the value of a
-`-D`: a call that defines a path of the job as a macro still misses in each new job.
+The job's folder carries the task's name, so the key has the paths below it in another form
+(#7522). `CCACHE_BASEDIR` is that folder, which holds the checkout and the build folder.
+ccache makes the source file, the include directories and the files that they lead to
+relative to the working directory, such as `../../src/a.cpp`. It does not change the value of
+a `-D`: a call that defines a path of the job as a macro has the task's name in its key, and
+misses in each new job. With private mounts the base folder matches no path, and the paths
+are the same in each job without it.
+
+ccache compiles with the relative paths too, on a hit and on a miss. So `__FILE__`, the debug
+information and the dependency file of a cached call have them. A call that bypasses the
+cache, and a build without it, keeps the paths that the build system gave. A program must
+therefore not open a file next to `__FILE__`, unless it runs in the directory where it was
+compiled. Give it the path in a `-D` or in its environment.
+
+An unpacked source lies below the build folder at
+`hgl-ai-sources/b-<digest prefix>-<n>/<digest>`. `n` is 0 where no live claim in that folder
+has the name, as in a job, which has its build folder to itself. Another live build in the
+same folder gets the next number, and its calls miss. A profiled macOS builder has the
+sources at one place outside the job.
 
 A build never waits for a lock of the store of seeds: while
 another build has it, this one goes on without a seed, or keeps no candidate. A passing
