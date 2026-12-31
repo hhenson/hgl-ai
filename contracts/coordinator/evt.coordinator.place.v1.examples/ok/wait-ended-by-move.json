@@ -1,0 +1,28 @@
+{
+  "env": {
+    "id": "place-moved-designer-4",
+    "kind": "evt.coordinator.place",
+    "v": 1,
+    "time": "20261231T160000Z",
+    "sender": "coordinator"
+  },
+  "body": {
+    "seat": "designer",
+    "role": "designer",
+    "state": "moved",
+    "number": 4,
+    "from": {
+      "account": "codex-b",
+      "model": "model-b",
+      "host": "host-b"
+    },
+    "to": {
+      "account": "claude-b",
+      "model": "model-a",
+      "effort": "high",
+      "host": "host-a"
+    },
+    "cause": "spent",
+    "reason": "codex-b is spent; claude-b has room again"
+  }
+}

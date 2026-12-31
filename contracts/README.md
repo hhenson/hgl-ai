@@ -631,7 +631,9 @@ handover.
 controller's asks do not move it, but it follows the account to another host. It ends by
 `release-seat`, or when the row loses the place, and then the rule chooses again. Where the
 role is there already, the pin sets the cause `pin` with its reason and `request`, with the
-same `number` and no event. A release changes none of the three unless the role then moves.
+same `number` and no event. A release names the document's revision, so a late one cannot
+end a newer pin. It changes none of the three unless the role then moves. The document
+keeps its id in `released`, so it is answered done when asked again.
 
 **No place has room.** The role waits and says so once, with the place that has room first
 and its time where one is known. Once a place gets room it goes there. If that is where
@@ -652,13 +654,19 @@ note, then marks the document `told`. Both are made from the document, and nothi
 written there before the mark. A write with something new to tell (a move, a wait, the end
 of a wait) leaves the mark out. Any other keeps it. After a restart the coordinator looks
 the two up by their ids and publishes what is missing, only where the mark is absent. So a
-move that the hub no longer keeps is not told again.
+move that the hub no longer keeps is not told again. One write holds one thing to tell: a
+move to a place with no room is written and told, and the wait only then. Without the
+mark, the wait is what may not be out if `waits` is there, else the end of a wait if
+`waited` is there, else the move.
+
+**Cause.** Where several hold, the first counts: `pin`, `asked`, `rules`, `spent`, `stop`,
+`closed`, `margin`, `back`. That holds for a move that ends a wait too.
 
 The examples follow one architect with three places: `standing-second-provider` in
-`doc.rules.v2`, then `moved-same-provider`, `moved-second-provider`, `all-full` and `back`
-in the document and the event. `room-again` is the other end of `all-full`. `pinned`,
-`asked` and `host-changed` start from its first place. In `least-left` only that one has
-room, with less than the margin.
+`doc.rules.v2`, then `moved-same-provider`, `moved-second-provider`, `all-full`,
+`room-again` and `back` in the document and the event. `pinned`, `asked` and
+`host-changed` start from its first place. In `least-left` only that one has room, with
+less than the margin. In `wait-ended-by-move` a designer's wait ends by a move.
 
 **Rollout.** A reader that knows neither `then` nor the document stays at the row's own
 account. Before a row gets a `then`, the rules unit must check it, the bridges must read

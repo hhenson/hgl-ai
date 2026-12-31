@@ -17,6 +17,7 @@
     "effort": "high",
     "host": "host-a"
   },
+  "wait": 1,
   "waited": {
     "since": "20261231T120000Z",
     "ended": "20261231T130000Z"

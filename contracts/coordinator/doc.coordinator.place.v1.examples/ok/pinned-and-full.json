@@ -26,6 +26,7 @@
     "at": "20261231T093000Z",
     "reason": "compare the second provider for a day"
   },
+  "wait": 1,
   "waits": {
     "since": "20261231T120000Z",
     "reason": "codex-b is spent; the role is pinned to it",

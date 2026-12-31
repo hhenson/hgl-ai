@@ -11,7 +11,8 @@
   "body": {
     "way": "release-seat",
     "item": {
-      "id": "architect"
+      "id": "architect",
+      "at": 17
     },
     "reason": "the comparison is done"
   }

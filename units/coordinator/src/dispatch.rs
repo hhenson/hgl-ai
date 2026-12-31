@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    pin::Pin,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -54,6 +55,13 @@ pub use triage::watch_retries;
 
 pub(crate) const KEY: &str = "doc.coordinator.pool";
 pub(crate) const RULES: &str = "doc.rules.rules";
+
+/// The future of this step on the heap. A debug build makes a future on the stack
+/// before it moves it there. In a call of its own that room is free again before the
+/// future runs, which it is not where an async function calls `Box::pin` itself.
+fn boxed<F: Future>(step: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(step())
+}
 
 fn token(part: &str) -> Result<String> {
     hgl_ai_kit::key_token(part).map_err(anyhow::Error::msg)
@@ -226,7 +234,8 @@ struct Journal {
     // can turn this reservation into an open ask or release it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reserved_asks: Vec<ReservedAsk>,
-    row: Row,
+    // On the heap: a debug build copies it in the frame of each step that takes it.
+    row: Box<Row>,
     /// What the message that loaded it has read.
     #[serde(skip)]
     reading: Reading,
@@ -256,8 +265,7 @@ struct Row {
     #[serde(default)]
     proofs: crate::proof::Proofs,
     #[serde(default)]
-    // On the heap: its orders are large, and a debug build copies the row in
-    // the frame of each step that takes it.
+    // On the heap, as the row itself: its orders are large.
     routing: Box<routing::Routing>,
     #[serde(default)]
     refusals: crate::refusal::Refusals,
@@ -456,7 +464,7 @@ impl Waiting {
 #[derive(Deserialize)]
 struct Archive {
     revision: Revision,
-    row: Row,
+    row: Box<Row>,
 }
 
 impl Row {
@@ -737,35 +745,41 @@ impl Row {
         format!("doc.coordinator.task.{}", task.key())
     }
 
-    async fn read(hub: &dyn Hub, task: &Task) -> Result<Self> {
-        let key = Self::key(task);
-        let found = crate::evidence::recover_dated::<Archive>(hub, &key).await?;
-        Ok(match found {
-            Some((archive, _, saved)) => archive.row.saved(saved),
-            None => Self::new(task),
+    fn read<'b>(hub: &'b dyn Hub, task: &'b Task) -> BoxFuture<'b, Result<Box<Self>>> {
+        Box::pin(async move {
+            let key = Self::key(task);
+            let found = crate::evidence::recover_dated::<Archive>(hub, &key).await?;
+            Ok(match found {
+                Some((archive, _, saved)) => archive.row.saved(saved),
+                None => Box::new(Self::new(task)),
+            })
         })
     }
 
     /// It was read from a record that was saved then.
-    fn saved(mut self, at: Time) -> Self {
+    fn saved(mut self: Box<Self>, at: Time) -> Box<Self> {
         self.saved = Some(at);
         self
     }
 
     /// The task's row outside the pool. This only reads: the parts that a cut
     /// left are collected where the row is loaded for a change.
-    async fn look(hub: &dyn Hub, task: &Task) -> Result<Self> {
-        let saved = beside::<Archive>(hub, &Self::key(task)).await?;
-        Ok(saved.map_or_else(|| Self::new(task), |saved| saved.row))
+    fn look<'b>(hub: &'b dyn Hub, task: &'b Task) -> BoxFuture<'b, Result<Box<Self>>> {
+        Box::pin(async move {
+            let saved = beside::<Archive>(hub, &Self::key(task)).await?;
+            Ok(saved.map_or_else(|| Box::new(Self::new(task)), |saved| saved.row))
+        })
     }
 
     /// The task's newest saved row, which the pool can still hold. This only
     /// reads too.
-    async fn newest(hub: &dyn Hub, task: &Task) -> Result<Self> {
-        match beside::<Journal>(hub, KEY).await? {
-            Some(journal) if journal.row.task == *task => Ok(journal.row),
-            _ => Self::look(hub, task).await,
-        }
+    fn newest<'b>(hub: &'b dyn Hub, task: &'b Task) -> BoxFuture<'b, Result<Box<Self>>> {
+        Box::pin(async move {
+            match beside::<Journal>(hub, KEY).await? {
+                Some(journal) if journal.row.task == *task => Ok(journal.row),
+                _ => Self::look(hub, task).await,
+            }
+        })
     }
 
     // The shared CAS commits just one task's change with the reservations.
@@ -804,7 +818,7 @@ impl Journal {
             let (mut journal, revision) = match found {
                 Some((mut journal, revision, at)) => {
                     journal.row = journal.row.saved(at);
-                    loaded = reading.loaded(hub, Some((revision, &journal.row))).await?;
+                    loaded = reading.loaded(hub, Some((revision, &*journal.row))).await?;
                     if journal.row.task != *task {
                         // Its copy is saved now, which tells less than the pool's time.
                         journal.row.date(hub).await?;
@@ -846,24 +860,33 @@ impl Journal {
         })
     }
 
-    async fn save(&self, hub: &dyn Hub, rev: Option<Revision>) -> Result<Revision> {
-        let value = serde_json::to_value(self)?;
-        let mut row = Row::deserialize(&value["row"])?;
-        // What is still undated in it is no newer than it was.
-        row.saved = self.row.saved;
-        let saved = crate::evidence::save(hub, KEY, rev, value).await?;
-        self.reading.saved(rev, saved, row);
-        Ok(saved)
+    /// On the heap by itself, as [`boxed`] does it: many steps save more than once.
+    fn save<'b>(
+        &'b self,
+        hub: &'b dyn Hub,
+        rev: Option<Revision>,
+    ) -> BoxFuture<'b, Result<Revision>> {
+        Box::pin(async move {
+            let value = serde_json::to_value(self)?;
+            let mut row = Box::<Row>::deserialize(&value["row"])?;
+            // What is still undated in it is no newer than it was.
+            row.saved = self.row.saved;
+            let saved = crate::evidence::save(hub, KEY, rev, value).await?;
+            self.reading.saved(rev, saved, row);
+            Ok(saved)
+        })
     }
 
     /// The snapshot for a step of the row's task. There is none while a seat
     /// document of that task cannot be read.
-    async fn snapshot(&mut self, hub: &dyn Hub) -> Result<Snapshot> {
-        let s = self.taken(hub).await?;
-        match self.unread(&s) {
-            Some(unread) => Err(unread.into()),
-            None => Ok(s),
-        }
+    fn snapshot<'b>(&'b mut self, hub: &'b dyn Hub) -> BoxFuture<'b, Result<Snapshot>> {
+        Box::pin(async move {
+            let s = self.taken(hub).await?;
+            match self.unread(&s) {
+                Some(unread) => Err(unread.into()),
+                None => Ok(s),
+            }
+        })
     }
 
     /// Whether what this step goes by was read after its journal. Only then can
@@ -1324,7 +1347,7 @@ async fn left_free(hub: &dyn Hub, reading: &Reading, m: &Message) -> Result<Left
         return Ok(Left::Nothing);
     };
     let mut s = reading.seats(hub, &[&task]).await?;
-    let row = Box::pin(Row::newest(hub, &task)).await?;
+    let row = Row::newest(hub, &task).await?;
     if !row.asks_owner(hub, reading).await?.is_empty() {
         s.asked.insert(task.clone());
     }
@@ -1673,8 +1696,7 @@ impl Handling<'_> {
     /// The task waits for no bridge now, unless a bind of it is still open. Its
     /// entry is due at once: `bind_again` takes it off and offers the room.
     async fn bind_over(&self, hub: &dyn Hub, task: &Task) -> Result<()> {
-        if again::lists(&BIND, hub, task).await? && !Box::pin(Row::newest(hub, task)).await?.binds()
-        {
+        if again::lists(&BIND, hub, task).await? && !Row::newest(hub, task).await?.binds() {
             again::over(hub, task).await?;
         }
         Ok(())
@@ -1717,7 +1739,7 @@ impl Handling<'_> {
         if !again::held(&BIND, hub).await?.contains(task) {
             // One that the route could not come to is tried again. Its host is
             // not known to be silent any more.
-            let row = Box::pin(Row::newest(hub, task)).await?;
+            let row = Row::newest(hub, task).await?;
             let mut seats = self.reading.seats(hub, &[task]).await?;
             let unread = seats.unread.remove(task);
             if let Some(why) = unread.filter(|_| !row.work.ended) {
@@ -2646,7 +2668,7 @@ impl Handling<'_> {
         loop {
             let mut snapshot = journal.taken(hub).await?;
             let unread = journal.unread(&snapshot);
-            let row = &mut journal.row;
+            let row = &mut *journal.row;
             row.deferred = None;
             row.wants_room = false;
             row.awaits = None;
@@ -2666,7 +2688,7 @@ impl Handling<'_> {
                     self.reading.end();
                     continue;
                 }
-                let row = &mut journal.row;
+                let row = &mut *journal.row;
                 row.pending = step;
                 row.wants_room |= row.pending.as_ref().is_some_and(|s| s.choice.is_err());
                 if let Some(step) = &row.pending
@@ -2905,8 +2927,8 @@ impl Handling<'_> {
     async fn handle_fact(&self, hub: &dyn Hub, m: &Message, fact: Fact) -> Result<Handled> {
         // Before anything picks an account by a reading from before this turn.
         if m.env.kind == "evt.bridge.turn" {
-            allowance::ran_out(hub, &m.body).await?;
-            Box::pin(self.seat_failures(hub, m)).await?;
+            boxed(|| allowance::ran_out(hub, &m.body)).await?;
+            boxed(|| self.seat_failures(hub, m)).await?;
         }
         if m.env.kind == "evt.coordinator.decision"
             && m.env.sender == hub.identity()
@@ -2914,46 +2936,46 @@ impl Handling<'_> {
             && ((m.body["rule"] == expected::RECHECK && m.body["action"] == "again")
                 || (m.body["rule"] == "queue-bind-refused" && m.body["action"] == "park"))
         {
-            Box::pin(self.offer_room(hub, m.place.seq, true, Some(m))).await?;
+            boxed(|| self.offer_room(hub, m.place.seq, true, Some(m))).await?;
             return Ok(Handled::Done);
         }
         if let Fact::Limited(worker) = &fact {
-            Box::pin(self.move_worker(hub, worker, m.place.seq)).await?;
+            boxed(|| self.move_worker(hub, worker, m.place.seq)).await?;
             return Ok(Handled::Done);
         }
         if m.env.kind == "evt.scheduler.tick" {
-            expected::observe(hub, m).await?;
-            Box::pin(self.remind_controller(hub)).await?;
+            boxed(|| expected::observe(hub, m)).await?;
+            boxed(|| self.remind_controller(hub)).await?;
         }
-        Box::pin(self.triage(hub, m)).await?;
-        Box::pin(self.refill(hub, m)).await?;
+        boxed(|| self.triage(hub, m)).await?;
+        boxed(|| self.refill(hub, m)).await?;
         if let Fact::StepAgain(task) = &fact {
-            Box::pin(self.step_again(hub, task, m.place.seq)).await?;
+            boxed(|| self.step_again(hub, task, m.place.seq)).await?;
             return Ok(Handled::Done);
         }
         if let Fact::BindAgain(task) = &fact {
             // Another bind can have found the host silent since this wake. The
             // task then has a later one.
             if !again::held(&BIND, hub).await?.contains(task) {
-                Box::pin(self.bind_again(hub, task, m.place.seq)).await?;
+                boxed(|| self.bind_again(hub, task, m.place.seq)).await?;
             }
             return Ok(Handled::Done);
         }
         if let Fact::Answered(task) = &fact {
             // Work in hand goes on, and a task that has yet to start takes its
             // turn among those that wait.
-            Box::pin(self.route(hub, task, m.place.seq)).await?;
-            Box::pin(self.fill_room(hub, m.place.seq, true)).await?;
+            boxed(|| self.route(hub, task, m.place.seq)).await?;
+            boxed(|| self.fill_room(hub, m.place.seq, true)).await?;
             return Ok(Handled::Done);
         }
         if let Fact::Asked(task) = &fact {
             // The hold goes on record. If the task gives up its place, `handle`
             // offers the room.
-            Box::pin(self.route(hub, task, m.place.seq)).await?;
+            boxed(|| self.route(hub, task, m.place.seq)).await?;
             return Ok(Handled::Done);
         }
         if let Fact::HelperAsked(ask) = &fact {
-            Box::pin(self.helper_asked(hub, m.place.seq, ask)).await?;
+            boxed(|| self.helper_asked(hub, m.place.seq, ask)).await?;
             return Ok(Handled::Done);
         }
         // A review that waits for the login alone is not listed, so the sign-in
@@ -2969,9 +2991,8 @@ impl Handling<'_> {
         };
         if back {
             // A review of work in hand goes before a new task.
-            self.route_reviews(hub, m.place.seq, None, None, None)
-                .await?;
-            Box::pin(self.fill_room(hub, m.place.seq, true)).await?;
+            boxed(|| self.route_reviews(hub, m.place.seq, None, None, None)).await?;
+            boxed(|| self.fill_room(hub, m.place.seq, true)).await?;
             return Ok(Handled::Done);
         }
         let landed = m.env.kind == "evt.lander.landed";
@@ -2982,14 +3003,14 @@ impl Handling<'_> {
                 _ => false,
             };
         let mut main = if names_main {
-            let Some(write) = Box::pin(routing::MainWrite::prepare(hub, m, &fact)).await? else {
+            let Some(write) = boxed(|| routing::MainWrite::prepare(hub, m, &fact)).await? else {
                 return Ok(Handled::Refused("contradictory train landing".into()));
             };
             Some(write)
         } else {
             None
         };
-        let Found { fact, task, staged } = match self.locate(hub, m, fact).await? {
+        let Found { fact, task, staged } = match boxed(|| self.locate(hub, m, fact)).await? {
             Ok(found) => found,
             Err(why) => return Ok(Handled::Refused(why.into())),
         };
@@ -3003,9 +3024,11 @@ impl Handling<'_> {
             // Release the landed task's reservations first so waiting
             // candidates see the newly available account on this event.
             if let Some(task) = &task {
-                result = Box::pin(self.fold(hub, m, fact, task.clone(), None)).await?;
+                result = boxed(|| self.fold(hub, m, fact, task.clone(), None)).await?;
                 // One that is refused can have finished the reading as well.
-                began = self.ended_or_began(hub, task, m.place.seq).await?.1;
+                began = boxed(|| self.ended_or_began(hub, task, m.place.seq))
+                    .await?
+                    .1;
                 if !began && !matches!(result, Handled::Done) {
                     return Ok(result);
                 }
@@ -3030,17 +3053,16 @@ impl Handling<'_> {
             if let Some(task) = &task
                 && (landed || began)
             {
-                Box::pin(self.route(hub, task, m.place.seq)).await?;
+                boxed(|| self.route(hub, task, m.place.seq)).await?;
             }
             // One that landed or began was routed above.
             let own = task.as_ref().filter(|_| !landed && !began);
             let closing = task.as_ref().filter(|_| landed);
             let repo = repo.as_deref().filter(|_| closing.is_none());
-            self.route_reviews(hub, m.place.seq, repo, closing, own)
-                .await?;
+            boxed(|| self.route_reviews(hub, m.place.seq, repo, closing, own)).await?;
             // An end makes room, and so can other rules.
             if rules || landed || began {
-                Box::pin(self.offer_room(hub, m.place.seq, rules, rules.then_some(m))).await?;
+                boxed(|| self.offer_room(hub, m.place.seq, rules, rules.then_some(m))).await?;
             }
             return Ok(result);
         }
@@ -3056,9 +3078,9 @@ impl Handling<'_> {
         let answered = matches!(fact, Fact::Done(..));
         let receipt = matches!(fact, Fact::Receipt(..));
         let tested = matches!(fact, Fact::Tested(..));
-        let result = Box::pin(self.fold(hub, m, fact, task.clone(), staged)).await?;
+        let result = boxed(|| self.fold(hub, m, fact, task.clone(), staged)).await?;
         // Any event of the task can finish the reading of a new lifetime.
-        let (ended, began) = self.ended_or_began(hub, &task, m.place.seq).await?;
+        let (ended, began) = boxed(|| self.ended_or_began(hub, &task, m.place.seq)).await?;
         // It is only kept: the Ready that follows is what moves the task.
         if tested && !ended && !began {
             return Ok(result);
@@ -3067,9 +3089,9 @@ impl Handling<'_> {
         if let Some(seat) = &seat
             && !began
             && again::lists(&BIND, hub, &task).await?
-            && Box::pin(Row::newest(hub, &task)).await?.binds_seat(seat)
+            && Row::newest(hub, &task).await?.binds_seat(seat)
         {
-            Box::pin(self.bind_again(hub, &task, m.place.seq)).await?;
+            boxed(|| self.bind_again(hub, &task, m.place.seq)).await?;
             return Ok(result);
         }
         if !began && (bound || !matches!(result, Handled::Done)) {
@@ -3081,22 +3103,21 @@ impl Handling<'_> {
             }
             return Ok(result);
         }
-        Box::pin(self.route(hub, &task, m.place.seq)).await?;
+        boxed(|| self.route(hub, &task, m.place.seq)).await?;
         // An end without a landing frees the same accounts as one with it. The
         // row of a new lifetime no longer has the end of the one before. A
         // helper's finished ask frees its place on an account.
         if ended || began || answered {
-            self.route_reviews(hub, m.place.seq, None, None, None)
-                .await?;
+            boxed(|| self.route_reviews(hub, m.place.seq, None, None, None)).await?;
         }
         // The review of a landed change held back the task's own author.
         let freed = receipt && {
-            let row = Box::pin(Row::newest(hub, &task)).await?;
+            let row = Row::newest(hub, &task).await?;
             row.wants_room && !row.work.ended && row.routing.landed.is_none()
         };
         // A label of the new lifetime can have come before it began.
         if ended || opened || began || answered || freed {
-            Box::pin(self.fill_room(hub, m.place.seq, false)).await?;
+            boxed(|| self.fill_room(hub, m.place.seq, false)).await?;
         }
         Ok(result)
     }
@@ -3104,7 +3125,7 @@ impl Handling<'_> {
     /// Whether the task ended at this event, and whether this delivery read
     /// its new lifetime through. The row says so again to a redelivery.
     async fn ended_or_began(&self, hub: &dyn Hub, task: &Task, at: u64) -> Result<(bool, bool)> {
-        let closing = Box::pin(Row::newest(hub, task)).await?.closing;
+        let closing = Row::newest(hub, task).await?.closing;
         Ok((closing.ended_at(at), closing.replayed == at))
     }
 
@@ -3325,7 +3346,7 @@ impl Handling<'_> {
         if journal.row.closing.stale(at, &fact) {
             return Ok(Handled::Done);
         }
-        let row = &mut journal.row;
+        let row = &mut *journal.row;
         let previous_class = row.work.class;
         let shared = matches!(fact, Fact::WriterConflict(_));
         // Replays finish publication above. Never mint a second outcome
@@ -3405,7 +3426,7 @@ impl Handling<'_> {
                     Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,
                 };
-                let row = &mut journal.row;
+                let row = &mut *journal.row;
                 if !row.work.ended && row.review.over() {
                     row.reconcile_pulls(hub).await?;
                 }
@@ -3596,7 +3617,7 @@ impl Handling<'_> {
                 .await?
                 .is_some();
         }
-        let row = &mut journal.row;
+        let row = &mut *journal.row;
         if (changed || attempt) && !replay && !row.work.ended && row.review.active() {
             let scope = shared.then(|| crate::review::scope(&task));
             row.review

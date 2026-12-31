@@ -17,6 +17,7 @@
     "effort": "high",
     "host": "host-a"
   },
+  "wait": 1,
   "waits": {
     "since": "20261231T120000Z",
     "reason": "claude-a is at its stop, claude-b and codex-b are spent"

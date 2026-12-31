@@ -15,9 +15,7 @@
     },
     "effort": {
       "type": "string",
-      "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
-      "maxLength": 128,
-      "description": "The effort. Absent: the runtime's default."
+      "description": "The effort, copied as the row has it: doc.rules bounds neither its length nor its text on a row's own place, so an empty one is kept too. Absent: the row has none, and the runtime's default holds."
     },
     "host": {
       "type": "string",

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.coordinator.place: a standing role moved, waits, or serves again where it was (hgl-ai#7215). Not from v2. Level: the task's. It belongs to the role, whatever model serves. doc.coordinator.place.<seat> has the state and is written first. The monitor, the notifier and the messages to a person read this. The role is no task's: env.about is absent. Ids, so that a replay is the same event: `place-<seat>-<number>` for `moved`, and with `-waits-<since>` or `-room-<since>` for the others, where `<since>` is the wait's. A wait is said once, however long it lasts and whatever becomes of `first`. A pin or a release that moves nothing is in evt.coordinator.override alone.",
+  "description": "evt.coordinator.place: a standing role moved, waits, or serves again where it was (hgl-ai#7215). Not from v2. Level: the task's. It belongs to the role, whatever model serves. doc.coordinator.place.<seat> has the state and is written first. The monitor, the notifier and the messages to a person read this. The role is no task's: env.about is absent. Ids, so that a replay is the same event and no id names two: `place-moved-<seat>-<number>`, `place-waits-<seat>-<wait>` and `place-room-<seat>-<wait>`. A wait is said once, however long it lasts and whatever becomes of `first`. A pin or a release that moves nothing is in evt.coordinator.override alone.",
   "type": "object",
   "properties": {
     "seat": {
@@ -26,6 +26,11 @@
       "type": "integer",
       "minimum": 1,
       "description": "As in doc.coordinator.place: for `moved` the new one."
+    },
+    "wait": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "waits, room: which wait of the role, as `wait` of doc.coordinator.place."
     },
     "from": {
       "$ref": "./standing-place.v1.schema.json",
@@ -90,6 +95,10 @@
         "first": {
           "enum": [],
           "description": "Absent: no value passes an empty enum."
+        },
+        "wait": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
         }
       },
       "required": [
@@ -99,10 +108,13 @@
       ]
     },
     {
-      "description": "It waits: where it is, since when, and which place has room first.",
+      "description": "It did not move: where it is, which wait and since when.",
       "properties": {
         "state": {
-          "const": "waits"
+          "enum": [
+            "waits",
+            "room"
+          ]
         },
         "from": {
           "enum": [],
@@ -123,40 +135,33 @@
       },
       "required": [
         "at_place",
-        "since",
-        "first"
-      ]
-    },
-    {
-      "description": "It serves again, at the same place.",
-      "properties": {
-        "state": {
-          "const": "room"
-        },
-        "from": {
-          "enum": [],
-          "description": "Absent: no value passes an empty enum."
-        },
-        "to": {
-          "enum": [],
-          "description": "Absent: no value passes an empty enum."
-        },
-        "cause": {
-          "enum": [],
-          "description": "Absent: no value passes an empty enum."
-        },
-        "request": {
-          "enum": [],
-          "description": "Absent: no value passes an empty enum."
-        },
-        "first": {
-          "enum": [],
-          "description": "Absent: no value passes an empty enum."
-        }
-      },
-      "required": [
-        "at_place",
+        "wait",
         "since"
+      ],
+      "oneOf": [
+        {
+          "description": "It waits: which place has room first.",
+          "properties": {
+            "state": {
+              "const": "waits"
+            }
+          },
+          "required": [
+            "first"
+          ]
+        },
+        {
+          "description": "It serves again, at the same place.",
+          "properties": {
+            "state": {
+              "const": "room"
+            },
+            "first": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            }
+          }
+        }
       ]
     }
   ]

@@ -1,12 +1,12 @@
 {
   "env": {
-    "id": "ov-20261219-001",
+    "id": "ov-20261231-120",
     "kind": "req.coordinator.override",
     "v": 3,
     "time": "20261218T170000Z",
     "sender": "operator",
     "until": "20261218T170500Z",
-    "reply": "_INBOX.operator.ov-20261219-001"
+    "reply": "_INBOX.operator.ov-20261231-120"
   },
   "body": {
     "way": "step",

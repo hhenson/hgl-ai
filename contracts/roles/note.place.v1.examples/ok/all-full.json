@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "note-place-architect-3-waits-20261231T120000Z",
+    "id": "note-place-waits-architect-1",
     "kind": "note.place",
     "v": 1,
     "time": "20261231T120000Z",
@@ -9,7 +9,7 @@
   },
   "body": {
     "text": "architect waits: no place has room. First: claude-b (model-a) at 20261231T160000Z.",
-    "event": "place-architect-3-waits-20261231T120000Z",
+    "event": "place-waits-architect-1",
     "seat": "architect"
   }
 }

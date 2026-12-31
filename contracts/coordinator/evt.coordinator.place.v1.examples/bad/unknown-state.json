@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "place-architect-3-waits-20261231T120000Z",
+    "id": "place-waits-architect-1",
     "kind": "evt.coordinator.place",
     "v": 1,
     "time": "20261231T120000Z",
@@ -11,6 +11,7 @@
     "role": "architect",
     "state": "paused",
     "number": 3,
+    "wait": 1,
     "at_place": {
       "account": "codex-b",
       "model": "model-b",
