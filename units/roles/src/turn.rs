@@ -542,6 +542,26 @@ impl Checkout {
         ReadyAtHead::plan(j, remarks, || choice.at(&self.trees, head)).map_err(|e| e.to_string())
     }
 
+    /// The build that the author asked for in this turn, at the pushed `head`, once the
+    /// journal has it. None: that very build has no answer yet.
+    fn trial(
+        &self,
+        j: &Job,
+        head: &str,
+        wanted: &crate::run_build::Wanted,
+    ) -> Result<Option<Value>> {
+        let kept = work::read_work(&self.dir)?.build;
+        let id = note_send::new_build_id();
+        let target =
+            |choice: &Choice, tests: &[String]| choice.trial_at(&self.trees, head, j.repo(), tests);
+        let made = crate::run_build::request(j, kept.as_ref(), wanted, head, id, target)?;
+        let Some((message, asked)) = made else {
+            return Ok(None);
+        };
+        self.journal(|rec| rec.build = Some(asked))?;
+        Ok(Some(message))
+    }
+
     fn send_ready(
         &self,
         j: &Job,
@@ -1295,6 +1315,7 @@ async fn run_held(
     }
     let kept = ck.journal(|rec| {
         rec.pr = j.pr().or(rec.pr);
+        crate::run_build::hear(j, &mut rec.build);
         rec.clone()
     })?;
     if result.get("owed_end").is_none_or(|e| e["pushed"] == true)
@@ -1455,11 +1476,7 @@ async fn run_held(
             record::reset_audit(&ck.dir);
             ck.forget_given(j)?;
             let main = work::read_work(&ck.dir)?.main;
-            let ready = if j.ready_on_push() {
-                Ask::Plain
-            } else {
-                Ask::of(&ck.trees, main.as_deref())?
-            };
+            let ready = Ask::of(&ck.trees, main.as_deref())?;
             let task = prompt::build(prompt::Context {
                 job: j,
                 file: &ck.meta,
@@ -1469,6 +1486,7 @@ async fn run_held(
                 format_errors: kept.format_errors(&start),
                 passed: kept.passed(&start),
                 elsewhere: &elsewhere,
+                build: kept.build.as_ref(),
                 merge: merge.as_ref(),
                 ready: &ready,
                 given: kept.given.get(&j.session_name()),
@@ -1544,7 +1562,7 @@ async fn run_held(
     // Another git held up the commit. The round end that pays it later can send nothing, so
     // only a worker that said something else, and asked for no Ready, is not left standing.
     let stands = matches!(unmade, Some(Unmade::Busy))
-        && (events.ready.is_some() || events.messages.is_empty());
+        && (events.ready.is_some() || events.build.is_some() || events.messages.is_empty());
     if let Some(proof) = run.proof.take() {
         result["run"] = proof;
     }
@@ -1577,6 +1595,12 @@ async fn run_held(
         }
         _ => None,
     };
+    // As a Ready does, and it is none: no Ready follows from its result.
+    let well = run.error.is_none() && !run.quota && control.ended().is_none();
+    let trial = events
+        .build
+        .filter(|_| well && end["refusal"].is_null())
+        .map(|wanted| ck.trial(j, head, &wanted));
     if let Some((why, ending)) = control.ended() {
         fail(j, &mut result, &why, Some(ending));
     } else if let Some(why) = &run.error {
@@ -1595,6 +1619,13 @@ async fn run_held(
             Some(Err(why)) => refuse_ready(j, &mut result, head, &why),
             Some(Ok(message)) => events.messages.push(message),
             None => {}
+        }
+        match trial.transpose() {
+            Err(why) => {
+                let why = format!("the work is pushed, and no build was asked for: {why}");
+                fail(j, &mut result, &why, None);
+            }
+            Ok(message) => events.messages.extend(message.flatten()),
         }
     }
     let mut handoff = ck.handoff(j, &end, json!(j.waits()));

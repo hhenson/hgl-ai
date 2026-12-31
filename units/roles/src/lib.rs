@@ -41,6 +41,7 @@ mod record;
 mod relay;
 mod replies;
 mod review;
+mod run_build;
 mod run_lock;
 mod said;
 #[cfg(test)]
@@ -398,7 +399,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
         } else if let Some(at) = args.iter().take(2).position(|word| word == "run-build")
             && args[..at].iter().all(|word| word == "roles")
         {
-            rt.block_on(debug::build_in_turn(env, &args[at + 1..]))
+            rt.block_on(run_build::send_in_turn(env, &args[at + 1..]))
         } else if let Some(at) = args.iter().take(2).position(|word| word == "text")
             && args[..at].iter().all(|word| word == "roles")
         {
