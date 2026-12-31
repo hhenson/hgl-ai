@@ -1001,7 +1001,12 @@ while line 2 reports the standalone review.
 
 For a single repository target the gate keeps the tip under
 `refs/landing/ahead/`. It checks that the comparison from published main
-covers every member path, then asks once per platform. Members that need
+covers every path that a member's merge changes, then asks once per
+platform. A path of the branch may be absent where its merge leaves it as
+it was, because main or an earlier member holds the same edit. A member
+whose merge changes nothing at all waits. When a gate goes without a ready
+member, line 5 says why, and repeats it while that member waits behind the
+gate. A restart forgets it until the next formation. Members that need
 different triggers (pull request or nightly) use separate gates. A change
 to the root `recipe.toml` or `tests.toml` lands alone. The builder selects
 steps and triggers from the tip. An edit can change which checks cover

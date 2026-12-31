@@ -17,6 +17,9 @@ pub struct Change {
     train_tag: Option<String>,
     /// It touches `recipe.toml` or `tests.toml`.
     recipes: bool,
+    /// Only the branch of a member touches one. The builder's comparison does not show
+    /// it, so the request has to say that no path may leave out a step.
+    hidden_recipe: bool,
     /// The recipe can select the nightly trigger for a release cut.
     has_release: bool,
     /// The steps that `[release]` asks for, where the change is a release cut.
@@ -81,57 +84,62 @@ impl Change {
         next: &crate::tier::MemberPaths,
         compared: &BTreeSet<String>,
     ) -> Result<Self> {
+        let sides = || {
+            let members = earlier.iter().chain([next]);
+            members.flat_map(|m| [&m.branch, &m.merged])
+        };
+        // The builder selects one trigger for both recipes at the tip.
+        // A nightly plan can skip PR-only steps even with every path
+        // visible. A recipe edit can change those steps or their selectors.
+        let recipes = sides().any(changes_recipe);
+        if !earlier.is_empty() && recipes {
+            return Err(crate::standing::on(5, "a recipe change needs its own gate"));
+        }
         let tests = Tests::parse(tests)?;
         let cut = |paths| tests.release.as_ref().is_some_and(|r| r.cut(paths));
         let nightly = cut(compared);
-        for member in earlier.iter().chain([next]) {
-            for paths in [&member.branch, &member.merged] {
-                if !earlier.is_empty() && changes_recipe(paths) {
-                    return Err(crate::standing::on(5, "a recipe change needs its own gate"));
-                }
-                if cut(paths) != nightly {
-                    return Err(crate::standing::on(
-                        5,
-                        "release and pull-request triggers need separate gates",
-                    ));
-                }
-            }
+        if sides().any(|paths| cut(paths) != nightly) {
+            return Err(crate::standing::on(
+                5,
+                "release and pull-request triggers need separate gates",
+            ));
         }
-        Self::from_tests(tests, compared)
+        let mut change = Self::from_tests(tests, compared)?;
+        // Forge reads the branch too.
+        change.hidden_recipe = recipes && !change.recipes;
+        change.recipes |= recipes;
+        Ok(change)
     }
 
-    /// A single comparison can cover a union only while all its paths
-    /// remain visible. Park the member that would hide one from the builder.
+    /// A single comparison can cover a union only while every path that a
+    /// merge changes remains visible. Park the member that would hide one
+    /// from the builder. A path of the branch that its merge leaves as it
+    /// was is not hidden: main or an earlier member already holds the edit.
     pub(crate) fn union(
         tests: &str,
-        earlier: &[BTreeSet<String>],
-        next: &BTreeSet<String>,
+        earlier: &[crate::tier::MemberPaths],
+        next: &crate::tier::MemberPaths,
         compared: &BTreeSet<String>,
     ) -> Result<Self> {
-        let members = || earlier.iter().chain([next]);
-        if let Some(path) = members().flatten().find(|path| !compared.contains(*path)) {
+        // Forge refuses such a member at the push.
+        if next.merged.is_empty() {
+            return Err(crate::standing::on(
+                5,
+                "its merge changes nothing: all its edits are already there",
+            ));
+        }
+        let mut merged = earlier.iter().chain([next]).flat_map(|m| &m.merged);
+        if let Some(path) = merged.find(|path| !compared.contains(*path)) {
             return Err(crate::standing::on(
                 5,
                 format!("the train's comparison with published main omits {path}"),
             ));
         }
-        // The builder selects one trigger for both recipes at the tip.
-        // A nightly plan can skip PR-only steps even with every path
-        // visible. A recipe edit can change those steps or their selectors.
-        if !earlier.is_empty() && changes_recipe(compared) {
-            return Err(crate::standing::on(5, "a recipe change needs its own gate"));
-        }
-        let tests = Tests::parse(tests)?;
-        if let Some(release) = &tests.release {
-            let nightly = release.cut(compared);
-            if members().any(|paths| release.cut(paths) != nightly) {
-                return Err(crate::standing::on(
-                    5,
-                    "release and pull-request triggers need separate gates",
-                ));
-            }
-        }
-        Self::from_tests(tests, compared)
+        Self::unit_train(tests, earlier, next, compared)
+    }
+
+    pub(crate) fn hides_recipe(&self) -> bool {
+        self.hidden_recipe
     }
 
     pub(crate) fn is_train(&self) -> bool {
@@ -183,6 +191,7 @@ impl Change {
         Ok(Self {
             train_tag: None,
             recipes: changes_recipe(paths),
+            hidden_recipe: false,
             has_release,
             release,
         })

@@ -72,6 +72,8 @@ pub(super) struct Train {
     live: Option<Batch>,
     pub(super) compiling: bool,
     notes: BTreeMap<u64, String>,
+    /// Why an earlier formation left out a member of the next train.
+    passed_over: BTreeMap<u64, String>,
     failed_compile: Option<(usize, plan::TrainFailure)>,
     members: Vec<Staged>,
     paths: Vec<BTreeSet<String>>,
@@ -132,13 +134,14 @@ impl Train {
             .filter(|(_, other)| !other.is_disjoint(&paths))
             .map(|(m, _)| m.pr)
             .collect();
-        let targets = match judged.member_paths.take() {
-            Some(member) => {
-                self.member_paths.push(member);
-                judged.targets.clone()
+        let mut targets = Vec::new();
+        if let Some(member) = judged.member_paths.take() {
+            self.member_paths.push(member);
+            // Without units the gate itself names the platforms.
+            if !plan::whole(&judged.rows) {
+                targets.clone_from(&judged.targets);
             }
-            None => Vec::new(),
-        };
+        }
         self.paths.push(paths);
         self.members.push(staged.clone());
         Ok(Admission {
@@ -335,6 +338,9 @@ impl Train {
             };
             let refused = self.refused.iter().filter(|_| index < self.active);
             let why = refused.fold(why.to_owned(), |why, refused| format!("{why}: {refused}"));
+            let over = self.passed_over.get(&pr).into_iter();
+            let over = over.filter(|_| index >= self.active);
+            let why = over.fold(why, |why, over| format!("{why}. Passed over: {over}"));
             standing.replace(5, on(5, why));
         }
         let mut line = format!("{name} member {} of {}", index + 1 - start, end - start);
@@ -1038,6 +1044,7 @@ impl Lander {
                         };
                     match plan {
                         Ok(next) => {
+                            lane.passed_over.remove(&ask.request);
                             let candidate =
                                 Candidate::new(ask, answered, view, &judged, alone, flow);
                             let member = train.admit(ask, visit, &mut judged)?;
@@ -1068,7 +1075,11 @@ impl Lander {
                         Err(e) if units && e.is::<Unmet>() && !plans.is_empty() => {
                             ready.push(train.admit(ask, visit, &mut judged)?);
                         }
-                        Err(e) if e.is::<Unmet>() => judged.standing.replace(5, e),
+                        Err(e) if e.is::<Unmet>() => {
+                            // The next look finds it behind the gate of the others.
+                            lane.passed_over.insert(ask.request.clone(), e.to_string());
+                            judged.standing.replace(5, e);
+                        }
                         Err(e) => return Err(e),
                     }
                 } else {
@@ -1641,6 +1652,12 @@ impl Lander {
                 }
             } else {
                 train.proofs = work.passes;
+            }
+        }
+        let train = lane.train.as_mut().expect("preview");
+        for (ask, _) in asks {
+            if let Some(why) = lane.passed_over.get(&ask.request) {
+                train.passed_over.insert(ask.pr, why.clone());
             }
         }
         let train = lane.train.as_ref().expect("preview");

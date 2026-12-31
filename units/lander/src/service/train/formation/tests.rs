@@ -406,6 +406,31 @@ async fn the_plans_of_many_units_are_read_in_groups_that_fit() -> Result<()> {
     Ok(())
 }
 
+/// hgl-ai#7195
+#[test]
+fn a_member_that_was_passed_over_says_why_behind_the_next_gate() -> Result<()> {
+    let (mut train, _, _) = gated(&["bravo", "alpha"])?;
+    train.active = 1;
+    let line = |train: &Train, pr| -> Result<String> {
+        let (_, mut judged) = member(pr, "bravo");
+        train.describe(pr, &mut judged);
+        let unmet = judged.standing.unmet();
+        let row = unmet.iter().find(|row| row["item"] == 5);
+        let record = row.and_then(|row| row["record"].as_str());
+        Ok(record.context("no line 5")?.to_owned())
+    };
+    let waits = "waiting for the preceding train to land";
+    assert_eq!(line(&train, 2)?, waits);
+    train.passed_over = BTreeMap::from([(1, "stale".into()), (2, "omits src/x".into())]);
+    assert_eq!(
+        line(&train, 2)?,
+        format!("{waits}. Passed over: omits src/x")
+    );
+    // This one is in the gate now.
+    assert_eq!(line(&train, 1)?, "waiting for the train gate");
+    Ok(())
+}
+
 #[test]
 fn root_triggers_are_checked_on_both_sides_and_at_the_tip() -> Result<()> {
     let tests = "[[step]]\nname='cut'\n[release]\npaths=['release']\nsteps=['cut']";

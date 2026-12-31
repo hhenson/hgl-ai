@@ -108,18 +108,13 @@ impl Train {
                 .pop()
                 .flatten()
                 .context("missing tests.toml at train tip")?;
+            let next = judged
+                .member_paths
+                .as_ref()
+                .context("missing train paths")?;
             let change = if plan::whole(&judged.rows) {
-                let paths = &judged
-                    .change
-                    .as_ref()
-                    .context("missing member paths")?
-                    .paths;
-                Change::union(&tests, &self.paths, paths, &compared)?
+                Change::union(&tests, &self.member_paths, next, &compared)?
             } else {
-                let next = judged
-                    .member_paths
-                    .as_ref()
-                    .context("missing train paths")?;
                 Change::unit_train(&tests, &self.member_paths, next, &compared)?
             };
             tip.root = Some((change, plan::recipe_rev(tests.as_bytes())));

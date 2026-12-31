@@ -1196,6 +1196,54 @@ mod train {
         Ok(())
     }
 
+    /// hgl-ai#7195: main holds the edit of x by the time that the second is judged.
+    #[tokio::test]
+    async fn a_change_joins_the_next_train_after_one_of_its_edits_landed() -> Result<()> {
+        let (run, later) = repository_sharing(
+            TESTS,
+            &["src/a", "src/b"],
+            1,
+            Work::Slow("repository"),
+            Some("src/x"),
+        )
+        .await?;
+        let (first, _) = run.lander.preview_train_gate("demo").await?;
+        assert_eq!(first.len(), 1);
+        pass_tip(&run, &first[0]).await?;
+        assert!(run.lander.exercise_train("demo").await?);
+        assert_eq!(landings(&run.hub), [34]);
+        dispatch_later(&run, later, 35).await?;
+        assert_eq!(landings(&run.hub), [34, 35]);
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    /// All that #35 changes is in #34. The gate goes on without it, and it says so.
+    #[tokio::test]
+    async fn a_member_that_is_passed_over_keeps_its_reason_behind_the_gate() -> Result<()> {
+        let (run, _) = repository_sharing(
+            TESTS,
+            &["src/a", "src/x", "src/c"],
+            3,
+            Work::Slow("repository"),
+            Some("src/x"),
+        )
+        .await?;
+        live::enable(&run, 16, 4)?;
+        run.until(|hub| {
+            told(hub, 35).last().is_some_and(|m| {
+                let why = row(m, 5).1;
+                why.contains("waiting for the preceding train to land")
+                    && why.contains("its merge changes nothing")
+            })
+        })
+        .await?;
+        assert_eq!(live::saved_tip(&run).await?.pr, 36);
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        run.running.stop().await?;
+        Ok(())
+    }
+
     async fn dispatch_later(run: &Run, later: Vec<Draft>, pr: u64) -> Result<()> {
         for ask in later {
             assert_eq!(
