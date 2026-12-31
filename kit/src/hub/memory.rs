@@ -81,8 +81,9 @@ pub struct Stored {
     pub bytes: Vec<u8>,
     /// The identity that published it; `None`, given by [`MemoryHub::inject`].
     pub by: Option<String>,
-    /// Arrival across the streams, for a consumer of more than one.
+    /// Original REQ sequence of a passed request.
     origin: Option<u64>,
+    /// Arrival across the streams, for a consumer of more than one.
     order: u64,
 }
 
@@ -292,6 +293,19 @@ impl State {
     fn known(&self, key: &(&'static str, String), now: Time) -> Option<(Place, u64)> {
         let (place, order, at) = self.once.get(key)?;
         (now < *at + DUPLICATE_WINDOW).then(|| (place.clone(), *order))
+    }
+
+    /// REPLY ages from the write of the reply, independently of REQ.
+    fn live_reply(&mut self, subject: &str, now: Time) -> Option<&(u64, Message)> {
+        if self
+            .replies
+            .get(subject)
+            .and_then(|(_, reply)| reply.accepted_at())
+            .is_some_and(|at| now >= at + DUPLICATE_WINDOW)
+        {
+            self.replies.remove(subject);
+        }
+        self.replies.get(subject)
     }
 
     fn keep_id(&mut self, key: (&'static str, String), stored: &Stored) {
@@ -937,14 +951,15 @@ impl MemoryHub {
 
     /// The reply on `subject`, taken: what an asker that went away would have had.
     pub fn take_reply(&self, subject: &str) -> Option<Message> {
-        self.lock().replies.remove(subject).map(|(_, reply)| reply)
+        let mut state = self.lock();
+        state.live_reply(subject, self.clock.now())?;
+        state.replies.remove(subject).map(|(_, reply)| reply)
     }
 
     /// The reply on `subject`, left for other askers.
     fn reply_on(&self, subject: &str, request_seq: u64) -> Option<Message> {
         self.lock()
-            .replies
-            .get(subject)
+            .live_reply(subject, self.clock.now())
             .filter(|(seq, _)| *seq == request_seq)
             .map(|(_, reply)| reply.clone())
     }
@@ -1306,10 +1321,7 @@ impl MemoryClient {
             let mut state = self.hub.lock();
             state.sent_calls.push((subject.to_owned(), id.clone()));
             let key = match stream {
-                REQUESTS if msg.env.passed => {
-                    let (kind, moves) = (&msg.env.kind, msg.env.moves);
-                    (stream, format!("pass\0{kind}\0{id}\0{moves}"))
-                }
+                REQUESTS if msg.env.passed => (stream, msg.pass_id()),
                 REQUESTS => (stream, format!("{}\0{id}", msg.env.kind)),
                 _ => (stream, id.clone()),
             };
@@ -1318,7 +1330,8 @@ impl MemoryClient {
             // The player can ask again after settlement. Per-host requests
             // keep their place while a pass can still be taken.
             let live = known.clone().filter(|(_, order)| {
-                stream != REQUESTS
+                !self.playing
+                    || stream != REQUESTS
                     || state
                         .units
                         .iter()
@@ -1546,7 +1559,8 @@ impl MemoryClient {
         {
             let mut state = self.hub.lock();
             // Decided where it is stored, as the stream decides it.
-            if let Some((seq, _)) = state.replies.get(subject)
+            let now = self.hub.clock.now();
+            if let Some((seq, _)) = state.live_reply(subject, now)
                 && match write {
                     ReplyWrite::Replace => false,
                     ReplyWrite::IfEmpty => true,
@@ -1556,8 +1570,7 @@ impl MemoryClient {
                 return Ok(());
             }
             state.reply_seq += 1;
-            reply.place =
-                Place::new("REPLY", state.reply_seq).with_accepted_at(self.hub.clock.now());
+            reply.place = Place::new("REPLY", state.reply_seq).with_accepted_at(now);
             state.answered.push((subject.clone(), reply.clone()));
             state
                 .replies
@@ -2161,6 +2174,49 @@ mod tests {
     #[tokio::test]
     async fn the_hub_suite() {
         hub_suite::run(&hub_suite::Memory::default()).await;
+    }
+
+    #[tokio::test]
+    async fn a_reply_expires_a_window_after_its_own_write() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.only("req.a.x", &["op"]);
+        let asker = hub.connect("op");
+        let unit = hub.connect("a");
+        let mut requests = unit.requests("a").await.unwrap();
+        for id in ["conditional", "late"] {
+            let ask = || Draft::new("req.a.x", json!({})).id(id);
+            let start = clock.now();
+            let _ = asker.request(ask(), start).await.unwrap();
+            let first = requests.next().await.unwrap().unwrap();
+            let m = first.message.as_ref().unwrap();
+            let subject = m.env.reply.as_deref().unwrap();
+            clock.advance(chrono::Duration::seconds(1));
+            let old = crate::Reply::done().body(id);
+            unit.answer(m, old.clone()).await.unwrap();
+            first.ack().await.unwrap();
+            clock.set(start + DUPLICATE_WINDOW);
+            assert_eq!(hub.reply_on(subject, m.place.seq).unwrap().body, old);
+
+            let _ = asker.request(ask(), clock.now()).await.unwrap();
+            let second = requests.next().await.unwrap().unwrap();
+            let request = second.message.as_ref().unwrap();
+            assert_eq!(request.env.reply, m.env.reply);
+            assert_ne!(request.place, m.place);
+            clock.advance(chrono::Duration::seconds(1));
+            let body = if id == "late" {
+                let late = crate::Reply::refused(crate::way::LATE).body(id);
+                unit.answer(request, late.clone()).await.unwrap();
+                late
+            } else {
+                let new = crate::Reply::value(json!("new")).body(id);
+                unit.answer_if_empty(request, new.clone()).await.unwrap();
+                new
+            };
+            assert_eq!(hub.reply_on(subject, request.place.seq).unwrap().body, body);
+            second.ack().await.unwrap();
+            clock.set(clock.now() + DUPLICATE_WINDOW);
+            assert!(hub.take_reply(subject).is_none());
+        }
     }
 
     #[tokio::test]

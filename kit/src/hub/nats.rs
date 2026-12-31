@@ -405,6 +405,19 @@ impl Conn {
         stream.map_err(|e| self.failed(&format!("opening stream {name}"), e))
     }
 
+    async fn last_for_subject(&self, stream: &str, filter: &str) -> Result<Option<StreamMessage>> {
+        let subject = format!("{API_PREFIX}.DIRECT.GET.{stream}.{filter}");
+        let stream = self.stream(stream).await?;
+        self.guarded(&subject, async {
+            match stream.direct_get_last_for_subject(filter).await {
+                Ok(m) => Ok(Some(m)),
+                Err(e) if e.kind() == jetstream::stream::DirectGetErrorKind::NotFound => Ok(None),
+                Err(e) => Err(self.failed(&format!("reading the last of {filter}"), e)),
+            }
+        })
+        .await
+    }
+
     /// What the hub says of stream `name` now: a request at each call.
     async fn stream_info(&self, name: &str) -> Result<jetstream::stream::Info> {
         let subject = format!("{API_PREFIX}.STREAM.INFO.{name}");
@@ -877,7 +890,7 @@ impl NatsHub {
             let expected = match write {
                 ReplyWrite::Replace => None,
                 ReplyWrite::IfEmpty => Some(0),
-                ReplyWrite::Once => match self.last_reply(subject).await? {
+                ReplyWrite::Once => match self.conn.last_for_subject(REPLIES, subject).await? {
                     None => Some(0),
                     Some(last) if request_seq(&last.headers).is_some_and(|n| n >= seq) => {
                         return Ok(());
@@ -900,20 +913,6 @@ impl NatsHub {
             }
             // Another writer won. Compare its request before trying again.
         }
-    }
-
-    async fn last_reply(&self, subject: &str) -> Result<Option<StreamMessage>> {
-        let conn = &self.conn;
-        let stream = conn.stream(REPLIES).await?;
-        let api = format!("{API_PREFIX}.DIRECT.GET.{REPLIES}.{subject}");
-        conn.guarded(&api, async {
-            match stream.direct_get_last_for_subject(subject).await {
-                Ok(m) => Ok(Some(m)),
-                Err(e) if e.kind() == jetstream::stream::DirectGetErrorKind::NotFound => Ok(None),
-                Err(e) => Err(conn.failed("reading the current reply", e)),
-            }
-        })
-        .await
     }
 
     /// The store of `bucket`, opened once.
@@ -2121,11 +2120,7 @@ impl Hub for NatsHub {
 
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
         let msg = request.to_host(host)?;
-        // The first pass has the key that an earlier kit gives it.
-        let key = match msg.env.moves {
-            0 => format!("pass:{}:{}", msg.env.kind, msg.env.id),
-            n => format!("pass-{n}:{}:{}", msg.env.kind, msg.env.id),
-        };
+        let key = request.pass_id();
         let mut headers = async_nats::HeaderMap::new();
         headers.insert(REQUEST_SEQ, request.place.seq.to_string().as_str());
         self.put_with(&msg.env.request_subject(), &key, &msg, Some(headers))

@@ -37,8 +37,9 @@ pub trait Fixture: Send + Sync {
     async fn remove(&self, place: &Place);
     /// Delete `stream` with all that it holds, and make it again as it was made.
     async fn remake(&self, stream: &str);
-    /// Forget REQ duplicate ids, keeping its sequence and the REPLY stream.
-    async fn expire_requests(&self);
+    /// End the duplicate window of a request stored at the given fixture
+    /// time, keeping sequence order and later replies.
+    async fn expire_requests(&self, stored: crate::Time);
     /// How long an id is admitted once in `stream`.
     async fn window(&self, stream: &str) -> Duration;
     /// Check the first delivery against the hub before advancing the clock.
@@ -95,9 +96,8 @@ impl Fixture for Memory {
         self.hub.remake_stream(stream);
     }
 
-    async fn expire_requests(&self) {
-        self.clock
-            .advance(chrono::Duration::from_std(DUPLICATE_WINDOW).unwrap());
+    async fn expire_requests(&self, stored: crate::Time) {
+        self.clock.set(stored + DUPLICATE_WINDOW);
     }
 
     /// Of every stream: the hub in memory shows it by its clock (`hub/memory.rs`).
@@ -162,6 +162,7 @@ pub async fn run(f: &dyn Fixture) {
     Box::pin(crate::lease::suite::run(f)).await;
     // Last, since this resets the request stream on JetStream.
     Box::pin(answers_once_per_record(f)).await;
+    Box::pin(forwards_each_request_record(f)).await;
 }
 
 async fn next(d: &mut Deliveries) -> Delivery {
@@ -1317,7 +1318,8 @@ pub async fn answers_once_per_record(f: &dyn Fixture) {
         let ask = || Draft::new("req.answerer.add", json!({"a": 7})).id(id);
         let value = |v: &str| Reply::value(json!(v)).body(id);
         let mut requests = unit.requests("answerer").await.unwrap();
-        let expired = asker.request(ask(), f.clock().now()).await.unwrap();
+        let stored = f.clock().now();
+        let expired = asker.request(ask(), stored).await.unwrap();
         assert_eq!(expired, Answer::NoAnswer { id: id.into() });
         let delivery = next(&mut requests).await;
         let first = delivery.message.as_ref().unwrap().clone();
@@ -1330,7 +1332,7 @@ pub async fn answers_once_per_record(f: &dyn Fixture) {
         }
         delivery.ack().await.unwrap();
         drop(requests);
-        f.expire_requests().await;
+        f.expire_requests(stored).await;
 
         let mut requests = unit.requests("answerer").await.unwrap();
         let serve = async {
@@ -1355,6 +1357,14 @@ pub async fn answers_once_per_record(f: &dyn Fixture) {
             reply(asker.request(ask(), until()).await).body,
             value("second")
         );
+        delivery.ack().await.unwrap();
+        // An acknowledgement removes the work, but the duplicate receipt
+        // still points at the same reply. No reader handles this retry.
+        drop(requests);
+        assert_eq!(
+            reply(asker.request(ask(), until()).await).body,
+            value("second")
+        );
         let second = delivery.message.as_ref().unwrap();
         unit.replace_reply(&second.reply_target().unwrap(), value("replacement"))
             .await
@@ -1364,8 +1374,69 @@ pub async fn answers_once_per_record(f: &dyn Fixture) {
             reply(asker.request(ask(), until()).await).body,
             value("replacement")
         );
-        delivery.ack().await.unwrap();
     }
+}
+
+/// A pass of the first record delayed until the original id expires
+/// must not consume the pass of the second record under the same id.
+async fn forwards_each_request_record(f: &dyn Fixture) {
+    let asker = f.connect("asker").await;
+    let router = f.connect("per-host.host-a").await;
+    let host = f.connect("per-host.host-b").await;
+    let id = "delayed-pass";
+    let ask = || Draft::new("req.per-host.work.item", json!({})).id(id);
+    let stored = f.clock().now();
+    let mut shared = router.requests("per-host").await.unwrap();
+    assert!(matches!(
+        asker.request(ask(), stored).await.unwrap(),
+        Answer::NoAnswer { .. }
+    ));
+    let delivery = next(&mut shared).await;
+    let first = delivery.message.as_ref().unwrap().clone();
+    delivery.ack().await.unwrap();
+    drop(shared);
+    f.expire_requests(stored).await;
+
+    let mut copies = host.addressed_requests("per-host").await.unwrap();
+    let delayed = router.pass(&first, "host-b").await.unwrap();
+    let copy = next(&mut copies).await;
+    assert_eq!(copy.place(), &delayed.place);
+    host.answer_once(
+        copy.message.as_ref().unwrap(),
+        Reply::value(json!("first")).body(id),
+    )
+    .await
+    .unwrap();
+    copy.ack().await.unwrap();
+
+    let mut shared = router.requests("per-host").await.unwrap();
+    let until = f.clock().now() + chrono::Duration::minutes(1);
+    let serve = async {
+        let original = next(&mut shared).await;
+        let second = original.message.as_ref().unwrap();
+        assert!(second.place.seq > first.place.seq);
+        let sent = router.pass(second, "host-b").await.unwrap();
+        assert!(!sent.duplicate);
+        assert_ne!(sent.place, delayed.place);
+        let retry = router.pass(second, "host-b").await.unwrap();
+        assert!(retry.duplicate);
+        assert_eq!(retry.place, sent.place);
+        original.ack().await.unwrap();
+        let copy = next(&mut copies).await;
+        assert_eq!(copy.place(), &sent.place);
+        let passed = copy.message.as_ref().unwrap();
+        assert_eq!(passed.env.origin, Some(second.place.seq));
+        host.answer_once(passed, Reply::value(json!("second")).body(id))
+            .await
+            .unwrap();
+        copy.ack().await.unwrap();
+    };
+    let (answer, ()) = tokio::join!(asker.request(ask(), until), serve);
+    assert_eq!(reply(answer).body["value"], "second");
+    assert_eq!(
+        reply(asker.request(ask(), until).await).body["value"],
+        "second"
+    );
 }
 
 pub async fn rejects_malformed_binding_without_replacing_reply(f: &dyn Fixture) {

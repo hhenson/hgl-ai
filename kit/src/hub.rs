@@ -734,6 +734,15 @@ impl Message {
         Ok(m)
     }
 
+    /// A delayed pass can still be in the duplicate window when another
+    /// request under this id arrives. Include the original REQ sequence.
+    fn pass_id(&self) -> String {
+        format!(
+            "pass-{}-{}:{}:{}",
+            self.place.seq, self.env.moves, self.env.kind, self.env.id
+        )
+    }
+
     /// Only an unaddressed request of the unit itself can be passed.
     fn to_host(&self, host: &str) -> Result<Self> {
         check_name("req", &self.env.kind)?;
@@ -1206,7 +1215,7 @@ pub trait Hub: Send + Sync {
     }
 
     /// Give an unaddressed request to one instance of this same unit, once for
-    /// its kind and id, and again where the kit moved it from an instance that is away.
+    /// each original request record and again for each move from an absent instance.
     /// The caller settles the original after this succeeds.
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt>;
 

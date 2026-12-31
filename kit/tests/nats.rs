@@ -178,7 +178,7 @@ impl Fixture for Nats {
         js.create_stream(config).await.unwrap();
     }
 
-    async fn expire_requests(&self) {
+    async fn expire_requests(&self, _: hgl_ai_kit::Time) {
         // Recreate REQ after stopping its readers. Keep sequence order
         // and the replies, but forget duplicate ids without waiting a day.
         let js = self.hub.admin();
@@ -1707,7 +1707,7 @@ async fn an_override_of_any_size_is_recorded_and_answered_again() {
             if want.repeated {
                 // Let the second ask store its own record. Injecting a copy
                 // would leave the asker joined to the first REQ sequence.
-                f.expire_requests().await;
+                f.expire_requests(f.clock.now()).await;
             }
             let unit = Rewrites(values.clone(), ran.clone());
             let mut service = hgl_ai_kit::Service::new("aside", "v1", hub.clone())
