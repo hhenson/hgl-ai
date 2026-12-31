@@ -428,7 +428,6 @@ pub(crate) fn prune(env: &Env, dir: &Path) {
 
 async fn plan(bridge: &Bridge, j: &Job) -> Result<Plan> {
     let rules = document(bridge, RULES).await?;
-    crate::limits::live::received(&bridge.env, &rules);
     let Some(place) = place(&rules, &j.role) else {
         return Ok(Plan::End(nothing(&format!(
             "the rules name no place for the layer of the role {}",

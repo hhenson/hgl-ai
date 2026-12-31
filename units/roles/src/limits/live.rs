@@ -3,7 +3,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, future::Future};
 
-const FILE: &str = "rules-settings.json";
+const FILE: &str = "rules-settings-by-host.json";
 
 // A turn and its child operations share one snapshot. Other invocations, including health
 // probes and follow, have no turn's rules document.
@@ -18,7 +18,7 @@ struct Live {
 
 #[derive(Default, Deserialize, Serialize)]
 struct Saved {
-    host: String,
+    revision: u64,
     set: Set,
     refused: Option<String>,
 }
@@ -35,10 +35,15 @@ pub(crate) async fn scope<T>(host: &str, turn: impl Future<Output = T>) -> T {
 }
 
 pub(super) fn apply(limits: &mut Limits) {
-    let _ = LIVE.try_with(|live| limits.set.extend(live.borrow().set.clone()));
+    let _ = LIVE.try_with(|live| {
+        let live = live.borrow();
+        if bundle_fits(limits, &live.set).is_ok() {
+            limits.set.extend(live.set.clone());
+        }
+    });
 }
 
-pub(crate) fn received(env: &Env, rules: &Value) {
+pub(crate) fn received(env: &Env, revision: u64, rules: &Value) {
     if rules.is_null() {
         return;
     }
@@ -50,30 +55,32 @@ pub(crate) fn received(env: &Env, rules: &Value) {
             .and_then(Kept::open)
             .inspect_err(|why| tracing::warn!("cannot lock operating rules settings: {why}"))
             .ok();
-        let (set, refused) = match select(&local, rules.get("roles"), &live.host) {
-            Ok(set) => (set, None),
-            Err(why) => {
-                tracing::warn!("roles operating rules refused: {why}");
-                let set = kept
-                    .as_ref()
-                    .and_then(|kept| saved(&kept.dir))
-                    .filter(|saved| saved.host == live.host)
-                    .and_then(|saved| validate_saved(&local, saved.set))
-                    .unwrap_or_default();
-                (set, Some(why))
+        let mut hosts = kept
+            .as_ref()
+            .and_then(|kept| saved(&kept.dir))
+            .unwrap_or_default();
+        let state = hosts.entry(live.host.clone()).or_default();
+        if revision >= state.revision {
+            state.revision = revision;
+            match select(rules.get("roles"), &live.host)
+                .and_then(|set| bundle_fits(&local, &set).map(|()| set))
+            {
+                Ok(set) => {
+                    state.set = set;
+                    state.refused = None;
+                }
+                Err(why) => {
+                    tracing::warn!("roles operating rules refused: {why}");
+                    state.refused = Some(why);
+                }
             }
-        };
-        if let Some(kept) = kept {
-            let state = Saved {
-                host: live.host.clone(),
-                set: set.clone(),
-                refused,
-            };
-            if let Err(why) = persist(&kept.dir, &state) {
+            if let Some(kept) = kept
+                && let Err(why) = persist(&kept.dir, &hosts)
+            {
                 tracing::warn!("cannot keep operating rules settings: {why}");
             }
         }
-        live.set = set;
+        live.set = validate_saved(&hosts[&live.host].set).unwrap_or_default();
     });
 }
 
@@ -85,6 +92,7 @@ fn counts() -> impl Iterator<Item = &'static Count> {
 
 fn bounds() -> impl Iterator<Item = (&'static str, std::ops::RangeInclusive<u64>)> {
     ALL.into_iter()
+        .filter(|wait| wait.name != HELP_ANSWER.name)
         .map(|wait| (wait.name, wait.least..=wait.most))
         .chain(counts().map(|count| (count.name, count.least..=count.most)))
         .map(|(name, range)| {
@@ -96,7 +104,7 @@ fn bounds() -> impl Iterator<Item = (&'static str, std::ops::RangeInclusive<u64>
         })
 }
 
-fn select(local: &Limits, roles: Option<&Value>, host: &str) -> Result<Set, String> {
+fn select(roles: Option<&Value>, host: &str) -> Result<Set, String> {
     let Some(roles) = roles else {
         return Ok(Set::new());
     };
@@ -127,31 +135,37 @@ fn select(local: &Limits, roles: Option<&Value>, host: &str) -> Result<Set, Stri
         }
         set.insert(MERGE_MAIN.name.to_owned(), value.clone());
     }
-    // Keep an overridden pair together, including any inherited value needed to validate it.
-    if BUNDLES.iter().any(|count| set.contains_key(count.name)) {
-        for count in BUNDLES {
-            set.entry(count.name.to_owned())
-                .or_insert_with(|| local.count(count).into());
-        }
-        sizes(&set)?;
-    }
     Ok(set)
 }
 
-fn validate_saved(local: &Limits, set: Set) -> Option<Set> {
-    let roles = Value::Object(
-        set.into_iter()
-            .map(|(name, value)| (name, serde_json::json!({ "saved": value })))
-            .collect(),
-    );
-    select(local, Some(&roles), "saved").ok()
+fn bundle_fits(local: &Limits, set: &Set) -> Result<(), String> {
+    let value = |count: &Count| {
+        set.get(count.name)
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| local.count(count))
+    };
+    if value(&BUNDLE_LEAST) > value(&BUNDLE_MOST) {
+        return Err("bundle_least is more than bundle_most".into());
+    }
+    Ok(())
 }
 
-fn saved(dir: &Path) -> Option<Saved> {
+fn validate_saved(set: &Set) -> Option<Set> {
+    let roles = Value::Object(
+        set.iter()
+            .map(|(name, value)| (name.clone(), serde_json::json!({ "saved": value })))
+            .collect(),
+    );
+    select(Some(&roles), "saved").ok()
+}
+
+type Hosts = BTreeMap<String, Saved>;
+
+fn saved(dir: &Path) -> Option<Hosts> {
     serde_json::from_str(&read_file(&dir.join(FILE)).ok()?).ok()
 }
 
-fn persist(dir: &Path, state: &Saved) -> io::Result<()> {
+fn persist(dir: &Path, state: &Hosts) -> io::Result<()> {
     let bytes = serde_json::to_vec(state)?;
     let path = dir.join(FILE);
     if read_file(&path).is_ok_and(|text| text.as_bytes() == bytes) {
@@ -163,19 +177,23 @@ fn persist(dir: &Path, state: &Saved) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn health(dir: &Path) -> Option<(String, Option<String>)> {
-    let state = saved(dir)?;
-    let values = validate_saved(&Limits::default(), state.set)?
+pub(crate) fn health(dir: &Path) -> impl Iterator<Item = (String, Option<String>)> {
+    saved(dir)
         .into_iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let detail = if values.is_empty() {
-        "no operating overrides in the last rules read".to_owned()
-    } else {
-        format!("last usable rules settings: {values}")
-    };
-    Some((detail, state.refused))
+        .flatten()
+        .filter_map(|(host, state)| {
+            let values = validate_saved(&state.set)?
+                .into_iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let detail = if values.is_empty() {
+                "no operating overrides in the last rules read".to_owned()
+            } else {
+                format!("last usable rules settings: {values}")
+            };
+            Some((format!("{host}: {detail}"), state.refused))
+        })
 }
 
 #[cfg(test)]
@@ -202,7 +220,7 @@ mod tests {
             rules["roles"]["turn_gib"]["build-a"] = json!(32);
             rules["roles"]["record_repos"] = json!({"build-a": ["other"]});
             rules["roles"]["clone_url"] = json!({"build-a": "https://other.invalid/{repo}"});
-            received(&host.env, &rules);
+            received(&host.env, 2, &rules);
             let limits = Limits::read(&host.env);
             assert_eq!(limits.get(&FORGE_ANSWER).as_secs(), 900);
             assert_eq!(limits.count(&BUNDLE_LEAST), 5);
@@ -220,6 +238,7 @@ mod tests {
         scope("build-a", async {
             received(
                 &host.env,
+                2,
                 &json!({"roles": {"forge_answer": {"build-a": 120, "build-b": 20}}}),
             );
             assert_eq!(Limits::read(&host.env).get(&FORGE_ANSWER).as_secs(), 120);
@@ -228,6 +247,7 @@ mod tests {
         scope("build-a", async {
             received(
                 &host.env,
+                2,
                 &json!({"roles": {"forge_answer": {"build-b": 20}}}),
             );
             let limits = Limits::read(&host.env);
@@ -247,6 +267,7 @@ mod tests {
         scope("build-a", async {
             received(
                 &host.env,
+                2,
                 &json!({"roles": {"bundle_least": {"build-a": 5}, "skill_bytes": {"build-a": 0}}}),
             );
         })
@@ -271,16 +292,77 @@ mod tests {
             scope("build-a", async {
                 let mut rules = json!({"roles": {"skill_bytes": {"build-a": 1024}}});
                 rules["roles"][field] = json!({"build-a": value});
-                received(&host.env, &rules);
+                received(&host.env, 2, &rules);
                 let limits = Limits::read(&host.env);
                 assert_eq!(limits.count(&BUNDLE_LEAST), 5);
                 assert_eq!(limits.count(&SKILL_BYTES), 0);
-                let (detail, refusal) =
-                    health(&crate::turn::state_path(&host.env).unwrap()).unwrap();
+                let (detail, refusal) = health(&crate::turn::state_path(&host.env).unwrap())
+                    .next()
+                    .unwrap();
                 assert_eq!(refusal.as_deref(), Some(why));
                 assert!(detail.contains("skill_bytes=0"), "{detail}");
             })
             .await;
         }
+    }
+
+    #[tokio::test]
+    async fn saved_overrides_follow_revision_order_independently_per_host() {
+        let host = HostFile::new();
+        host.roles("bundle_most = 6");
+        scope("build-a", async {
+            received(
+                &host.env,
+                5,
+                &json!({"roles": {"bundle_least": {"build-a": 5}}}),
+            );
+        })
+        .await;
+        scope("build-b", async {
+            received(
+                &host.env,
+                8,
+                &json!({"roles": {"bundle_least": {"build-b": 2}}}),
+            );
+        })
+        .await;
+        host.roles("bundle_most = 8");
+        scope("build-a", async {
+            received(
+                &host.env,
+                4,
+                &json!({"roles": {"bundle_least": {"build-a": 2}}}),
+            );
+            received(
+                &host.env,
+                6,
+                &json!({"roles": {"bundle_least": {"build-a": 9}}}),
+            );
+            let limits = Limits::read(&host.env);
+            assert_eq!(limits.count(&BUNDLE_LEAST), 5);
+            assert_eq!(limits.count(&BUNDLE_MOST), 8);
+        })
+        .await;
+        host.roles("bundle_least = 3\nbundle_most = 4");
+        scope("build-a", async {
+            received(
+                &host.env,
+                6,
+                &json!({"roles": {"bundle_least": {"build-a": 9}}}),
+            );
+            let limits = Limits::read(&host.env);
+            assert_eq!(limits.count(&BUNDLE_LEAST), 3);
+            assert_eq!(limits.count(&BUNDLE_MOST), 4);
+        })
+        .await;
+        scope("build-b", async {
+            received(
+                &host.env,
+                9,
+                &json!({"roles": {"bundle_least": {"build-b": 9}}}),
+            );
+            assert_eq!(Limits::read(&host.env).count(&BUNDLE_LEAST), 2);
+        })
+        .await;
     }
 }

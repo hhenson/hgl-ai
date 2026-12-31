@@ -348,19 +348,26 @@ pub async fn rules(control: &mut Control<'_>) -> Result<Value> {
     let bridge = bridge.context("this turn has no bridge")?;
     let asked = json!({"doc":"doc.rules"});
     let read = relay::own(&bridge, "read", &asked);
-    let rules = document(control.step(read).await.map_err(anyhow::Error::msg)?)?;
-    crate::limits::live::received(&control.stop.env, &rules);
+    let mut answer = document_reply(control.step(read).await.map_err(anyhow::Error::msg)?)?;
+    let rules = answer["value"].take();
+    if let Some(revision) = answer["revision"].as_u64().filter(|revision| *revision > 0) {
+        crate::limits::live::received(&control.stop.env, revision, &rules);
+    }
     Ok(rules)
 }
 
 /// The rules in the bridge's answer to a read.
 pub fn document(line: Option<Vec<u8>>) -> Result<Value> {
+    Ok(document_reply(line)?["value"].take())
+}
+
+fn document_reply(line: Option<Vec<u8>>) -> Result<Value> {
     let line = line.context("the bridge gave no rules")?;
-    let reply: Value = serde_json::from_slice(&line).context("bad rules")?;
+    let mut reply: Value = serde_json::from_slice(&line).context("bad rules")?;
     if let Some(why) = reply["error"].as_str() {
         anyhow::bail!("the rules were not read: {why}");
     }
-    Ok(reply["ok"]["value"].clone())
+    Ok(reply["ok"].take())
 }
 
 /// The place that a row of the rules' `context` names.

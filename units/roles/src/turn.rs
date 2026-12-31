@@ -1033,8 +1033,12 @@ pub async fn turn(
     let mut control = Control::new(j, replies);
     control.bridge = bridge;
     control.stop = crate::child::Stop::new(env);
-    let result =
-        crate::limits::live::scope(&j.binding.host, execute(env, j, out, &mut control)).await;
+    let turn = execute(env, j, out, &mut control);
+    let result = if j.role == "implementor" {
+        crate::limits::live::scope(&j.binding.host, turn).await
+    } else {
+        turn.await
+    };
     match result {
         Ok(v) => v,
         Err(e) if e.to_string() == "in-use" => {

@@ -24,8 +24,6 @@ roles	roles.format_answer	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#role
 roles	roles.format_answer.*	10	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles.format_answer.*
 roles	roles.git_busy_tries	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles.git_busy_tries
 roles	roles.git_busy_tries.*	200	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles.git_busy_tries.*
-roles	roles.help_answer	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles.help_answer
-roles	roles.help_answer.*	10	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles.help_answer.*
 roles	roles.merge_lost_lines	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles.merge_lost_lines
 roles	roles.merge_lost_lines.*	20	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles.merge_lost_lines.*
 roles	roles.merge_main	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles.merge_main

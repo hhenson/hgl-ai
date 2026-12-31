@@ -75,18 +75,26 @@ the message of what a wait ended names the value. All are durations but
 `git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `cargo_build_jobs`, `rust_test_threads`,
 `clone_url`, `record_repos`, `record_bytes`, `skill_bytes`, `ask_words` and `merge_lost_lines`.
 
-A turn applies `doc.rules` overrides at its existing rules read. Set
+An implementor turn applies `doc.rules` overrides at its existing rules read. Set
 `roles.SETTING.HOST` using the binding's host. Rules waits are whole seconds.
 The table gives host-file fallbacks and ranges. Removing an override restores
 the file value or the default at the next rules read. If a value is invalid,
 including when an inherited bundle limit makes the range inconsistent, roles
-keeps the last usable operating overrides for that host. The values in force
+keeps the last usable operating overrides for that host. If those overrides
+conflict with the current local bundle limits, the turn uses its local values.
+The values in force
 for a wait or bundle appear in its diagnostic or prompt. `roles health` shows
 the local settings and the last usable operating overrides, with any refusal.
 
-Operations before the rules read use the host file. These include initial
-checkout preparation, the first relay request and recovery of an earlier run.
-Standalone recovery and turns without a rules read use local settings too.
+The first relay request uses the file's `relay_answer`. Initial
+`tree make` uses the file's `prepare_answer`, and the later seat `where` probe
+can use the rules override. Initial help and group discovery precede the rules
+read, so `help_answer` stays local. Initial checkout Git commands use the local
+`forge_answer`, `child_grace`, `child_kill_wait` and `git_busy_tries` where those
+limits apply. Bootstrap error output uses the local `diagnostic_bytes`. Initial
+and standalone run recovery use local `run_grace`,
+`run_kill_wait` and `run_poll_ms`. Other roles, including triage and distil,
+use local settings. The hard and soft turn deadlines have no rules keys.
 `record_repos` and `clone_url` are local-only. They control which repositories
 the turn can read and where authenticated Git credentials may be sent.
 

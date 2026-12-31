@@ -154,9 +154,9 @@ pub fn checks(env: &Env, host_file: Option<&Path>) -> Vec<Check> {
             state_env.insert(key.into(), value);
         }
     }
-    if let Some((detail, refusal)) = crate::turn::state_path(&state_env)
-        .ok()
-        .and_then(|dir| limits::live::health(&dir))
+    for (detail, refusal) in crate::turn::state_path(&state_env)
+        .iter()
+        .flat_map(|dir| limits::live::health(dir))
     {
         let check = match refusal {
             Some(why) => Check::warn(
