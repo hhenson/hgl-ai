@@ -36,6 +36,8 @@ it, and why its table was refused, or the full JSON document with
 | `look_retry` | `30s` | 1 s to 1 h | before the landings, the queue and the left checkouts are looked at again after a look that failed |
 | `claim_look` | `2m` | 1 s to 1 h | between two looks through the landed artifacts that another builder claimed for this one, so that a lost wake costs no more than this |
 | `claim_late` | `1h` | 1 min to 7 days | how long such a claim may wait for its build, counted from when it was made or moved to this builder, before the log and the `artifact claims` check of `health`, which the doctor asks of every host, warn of it |
+| `left_look` | `10m` | 1 min to 1 day | between two looks for the places of finished tasks that no end removes any more ([Left places](task-end.md#left-places)), beside the look after each change |
+| `left_measure` | `6h` | 1 min to 30 days | how long the size of such a place counts while nothing uses it; one in use is measured at each look |
 | `artifact_copy` | `1m` | 0 s to 10 min | how long the copy of an artifact is tried again after a fault of the host, from its first fault; 0: one try |
 | `artifact_retry` | `5s` | 1 s to 60 s | between two of those tries |
 | `fault_known` | `7d` | 1 h to 90 days | how long a fault of main is known after the last build that met it; one that comes back later is told again |

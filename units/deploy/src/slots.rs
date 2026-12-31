@@ -58,6 +58,18 @@ impl Selection {
         Slot::parse(text).map(Self::Active)
     }
 
+    /// What `parse` reads. `Legacy` is no text: without a journal the first slot is selected.
+    pub fn text(self) -> Option<String> {
+        let (word, slot) = match self {
+            Self::Legacy => return None,
+            Self::Active(slot) => ("", slot),
+            Self::Starting(slot) => ("start ", slot),
+            Self::Switching(slot) => ("switch ", slot),
+            Self::Failed(slot) => ("fail ", slot),
+        };
+        Some(format!("{word}{}", slot.letter()))
+    }
+
     pub fn slot(self) -> Slot {
         match self {
             Self::Legacy => Slot::A,
@@ -79,6 +91,16 @@ pub fn retired(slot: Slot, text: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_selection_reads_back_as_it_was_written() {
+        for text in ["a", "b", "start a", "switch b", "fail a"] {
+            let read = Selection::parse(text).unwrap();
+            assert_eq!(read.text().as_deref(), Some(text));
+        }
+        assert_eq!(Selection::Legacy.text(), None);
+    }
+
     #[test]
     fn a_restarted_daemon_is_retired_only_when_the_other_is_selected() {
         for (text, a, b) in [

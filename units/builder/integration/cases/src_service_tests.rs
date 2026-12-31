@@ -165,3 +165,109 @@ async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellat
         assert!(why.starts_with("already built"), "{why}");
     }
 }
+
+/// hgl-ai#7349: the one command for all left places of a host, over a real checkout with a
+/// commit that is on no remote. This tree keeps what is not on the forge as a Git bundle.
+#[cfg(feature = "integration")]
+#[tokio::test]
+async fn the_command_for_all_left_places_saves_a_commit_that_was_not_pushed() {
+    use std::{fs, os::unix::fs::PermissionsExt as _, path::Path, process::Command};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let run = Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{args:?}: {run:?}");
+        String::from_utf8(run.stdout).unwrap().trim().to_owned()
+    };
+    git(&root, &["init", "--bare", "forge"]);
+    git(&root, &["clone", "forge", "demo-12"]);
+    let place = root.join("demo-12");
+    git(&place, &["commit", "--allow-empty", "-m", "pushed"]);
+    git(&place, &["push", "origin", "HEAD:refs/heads/main"]);
+    fs::write(place.join("work"), "of a turn").unwrap();
+    git(&place, &["add", "work"]);
+    git(&place, &["commit", "-m", "not pushed"]);
+    let commit = git(&place, &["rev-parse", "HEAD"]);
+
+    let row = json!({"key":"host-a=demo=12","kind":"task","host":"host-a","path":place,
+        "task":{"repo":"demo","issue":12},"created_at":"20261228T090000Z","life":0});
+    fs::write(root.join("row.json"), row.to_string()).unwrap();
+    let tree = root.join("tree");
+    fs::write(
+        &tree,
+        r#"#!/bin/sh
+set -eu
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+root=${0%/*}
+case "$1" in
+  list) if [ -d "$root/demo-12" ]; then printf '[%s]\n' "$(cat "$root/row.json")"; else echo '[]'; fi ;;
+  remove)
+    [ "$2 $3 $4 $6 $7 $8" = "host-a=demo=12 --salvage --id --life 0 --json" ] || exit 2
+    git -C "$root/demo-12" bundle create "$root/$5.bundle" HEAD --not --remotes=origin >&2
+    rm -r "$root/demo-12"
+    printf '{"key":"%s","marked":true,"salvage":"%s"}\n' "$2" "$root/$5.bundle" ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&tree, fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = serde_json::from_value(json!({"host":"host-a","root":root,"tree":tree,
+        "checks":"unused","toolchain":"example"}))
+    .unwrap();
+    let worker = Worker::new(Lane::new(cfg).await.unwrap());
+    let (memory, _) = MemoryHub::scripted();
+    memory.rights(&crate::rights(true));
+    memory.only("req.builder.override", &["operator"]);
+    let h: Bus = Arc::new(memory.connect("builder.host-a"));
+    let mut build = record(FIRST, "pass");
+    build["issue"] = 12.into();
+    h.doc_create(&key(FIRST), build).await.unwrap();
+    let task = json!({"repo":"demo","issue":12,"closed_at":"2026-12-28T10:00:00Z",
+        "folded":{"place":1,"id":"e"}});
+    let state = memory.connect("state");
+    state
+        .doc_create("doc.state.task.demo.12", task)
+        .await
+        .unwrap();
+    worker.look_at_left(h.as_ref()).await.unwrap();
+
+    let op = memory.connect("operator");
+    let args = ["tree-remove", "--left", "host-a", "--reason", "full"].map(String::from);
+    let mut requests = h.requests("builder").await.unwrap();
+    let serve = async {
+        let ask = requests.next().await.unwrap().unwrap();
+        let m = ask.message.clone().unwrap();
+        let ov = serde_json::from_value(m.body.clone()).unwrap();
+        worker.way(h.clone(), &m, &ov).await.unwrap();
+        let reply = hgl_ai_kit::Reply::done().body(&m.env.id);
+        h.answer(&m, reply).await.unwrap();
+        ask.ack().await.unwrap();
+        std::future::pending::<()>().await
+    };
+    let done = tokio::select! {
+        done = crate::cli::client(&op, "override", &args, None) => match done {
+            Ok(done) => done.value,
+            Err(error) => {
+                let told = error.downcast_ref::<hgl_ai_kit::command::WithValue>();
+                panic!("{error}: {:?}", told.map(|told| &told.value));
+            }
+        },
+        () = serve => unreachable!(),
+    };
+    assert_eq!(done[0]["state"], "removed");
+    assert!(!place.exists());
+    let saved = done[0]["why"].as_str().unwrap();
+    let bundle = saved.strip_prefix("work saved in ").unwrap();
+    let forge = root.join("forge");
+    git(&forge, &["fetch", bundle, "HEAD:refs/heads/saved"]);
+    assert_eq!(git(&forge, &["rev-parse", "saved"]), commit);
+    assert_eq!(git(&forge, &["show", "saved:work"]), "of a turn");
+}

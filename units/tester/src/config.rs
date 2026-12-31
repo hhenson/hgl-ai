@@ -67,9 +67,10 @@ impl std::fmt::Display for Peer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Failed {
-    /// How many failed tests of a step have the end of their output beside their name.
+    /// How many failed tests of a step have their reason and last lines beside their name.
     pub failed_tests: u32,
-    /// How many of its last lines each one has, and a step whose failed tests are not known.
+    /// How many lines each one has, and a step whose failed tests are not known. A quarter
+    /// are its last ones, or all where no reason is found.
     pub failed_lines: u32,
     /// How much of each line.
     pub failed_line_bytes: u32,
