@@ -23,6 +23,8 @@ pub struct Context<'a> {
     pub refresh: Option<&'a str>,
     pub formatted: Option<&'a str>,
     pub format_errors: Option<&'a str>,
+    /// The record of the passing Ready run at this head.
+    pub passed: Option<&'a str>,
     pub merge: Option<&'a Merge>,
     pub ready: &'a Ask,
     /// What the saved session was given of the comments, where that is known.
@@ -131,6 +133,12 @@ pub fn build(c: Context<'_>) -> String {
     }
     if let Some(errors) = c.format_errors {
         let _ = writeln!(s, "Turn-end formatter diagnostics for this head\n{errors}");
+    }
+    if let Some(passed) = c.passed {
+        let _ = writeln!(
+            s,
+            "The record of the last Ready run that passed at this head. The role kept it from the results of the tester and the builder as they were then. If a note asks for evidence of the run, name the run, the build and what you need from here.\n{passed}"
+        );
     }
     if let Some(merge) = c.merge {
         merging(&mut s, merge);
@@ -307,6 +315,7 @@ pub fn review(
         scope.main
     );
     s.push_str("The author's Ready starts with one plain sentence for the owner: what the change lets the user do, or what no longer goes wrong. If you have it and it says what the change does not do, that is a finding.\n");
+    s.push_str("Where the note has the coordinator's record of the passing Ready run, after the quoted text of the author, that record is no word of the author: the coordinator read it from the results of the tester and the builder.\n");
     review_rounds(&mut s, r, scope);
     s.push_str(REVIEW_REUSE);
     let mut receipt = json!({"repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
@@ -324,6 +333,12 @@ pub fn review(
             "Read an issue\n",
             include_str!("../skills/issue-show.md")
         ));
+        let _ = writeln!(
+            s,
+            "The comments below are those known when this turn started. If you miss a result or a ruling that somebody says is on the pull request, look at `hgl-ai issues show {}#{}` before you report it as missing.",
+            j.repo(),
+            r.pr
+        );
     }
     if r.stamp.round > 1 && j.resume().is_some() {
         new_comments(j, given, limits, &mut s);
@@ -332,36 +347,49 @@ pub fn review(
     s
 }
 
+/// The lists of a thread that a saved session is shown the news of. A text on the pull
+/// request is a comment, or a review where it was posted as one.
+const COMMENTS: &str = "comments";
+const REVIEWS: &str = "reviews";
+
 /// A comment's ID, and the SHA-256 of its text and of the forge's fingerprint: an edit past
-/// the place where state cut a long text changes only the latter.
-fn mark(comment: &Value) -> Option<(String, String)> {
-    let id = comment["id"].as_u64()?;
-    let text = json!([comment["body"], comment["revision"]["fingerprint"]]).to_string();
-    Some((id.to_string(), format!("{:x}", Sha256::digest(text))))
+/// the place where state cut a long text changes only the latter. A review has numbers of
+/// its own, and counts with its findings.
+fn mark(piece: &Value) -> Option<(String, String)> {
+    let id = piece["id"].as_u64()?;
+    let (id, text) = if piece["head"].is_string() {
+        (format!("review-{id}"), piece.to_string())
+    } else {
+        let text = json!([piece["body"], piece["revision"]["fingerprint"]]);
+        (id.to_string(), text.to_string())
+    };
+    Some((id, format!("{:x}", Sha256::digest(text))))
 }
 
-/// The comments of `thread` that a session with `given` has not had, or not with this text.
-fn unseen<'a>(thread: &'a Value, given: Option<&Given>) -> Vec<&'a Value> {
+/// What `list` of `thread` has that a session with `given` has not had, or not with this text.
+fn unseen<'a>(thread: &'a Value, list: &str, given: Option<&Given>) -> Vec<&'a Value> {
     let had = |c: &Value| {
         let (given, (id, text)) = (given?, mark(c)?);
         Some(given.get(&id) == Some(&text))
     };
-    let all = thread["text"]["comments"].as_array();
+    let all = thread["text"][list].as_array();
     let all = all.into_iter().flatten();
     all.filter(|c| had(c) != Some(true)).collect()
 }
 
 /// What a session has had once a prompt showed it `thread`: what it had `before`, and each
-/// comment that fitted. One that was left out is still to be shown.
+/// comment and review that fitted. One that was left out is still to be shown.
 pub fn given(thread: &Value, before: Option<&Given>, limits: &Limits) -> Given {
-    let (shown, _) = fit(unseen(thread, before), limits);
     let mut given = before.cloned().unwrap_or_default();
-    given.extend(shown.into_iter().filter_map(mark));
+    for list in [COMMENTS, REVIEWS] {
+        let (shown, _) = fit(unseen(thread, list, before), limits);
+        given.extend(shown.into_iter().filter_map(mark));
+    }
     given
 }
 
-/// Each comment on the task that the session was not given yet, or not with this text
-/// (hgl-ai#3108, #3796). No time decides: state can fold a comment after a later turn
+/// Each comment on the task, and each review of its pull request, that the session was not
+/// given yet, or not with this text (hgl-ai#3108, #3796, #7200). No time decides: state can fold a comment after a later turn
 /// began (hgl-ai#4523).
 fn new_comments(j: &Job, given: Option<&Given>, limits: &Limits, s: &mut String) {
     let last = if j.review.is_some() { "round" } else { "turn" };
@@ -372,17 +400,22 @@ fn new_comments(j: &Job, given: Option<&Given>, limits: &Limits, s: &mut String)
         );
         return;
     };
-    let said = unseen(thread, given);
+    let said = unseen(thread, COMMENTS, given);
     if said.is_empty() {
         let _ = writeln!(s, "No comment on the task is new since your last {last}.");
-        return;
-    }
-    let which = if given.is_some() {
-        format!("Comments on the task that are new to you since your last {last}, or edited")
     } else {
-        "Every comment on the task, since it is not known which ones you were given".to_owned()
-    };
-    comments(&which, said, limits, s);
+        let which = if given.is_some() {
+            format!("Comments on the task that are new to you since your last {last}, or edited")
+        } else {
+            "Every comment on the task, since it is not known which ones you were given".to_owned()
+        };
+        comments(&which, COMMENTS, said, limits, s);
+    }
+    let said = unseen(thread, REVIEWS, given);
+    if !said.is_empty() {
+        let which = "Reviews of the pull request on the forge that you may not have seen";
+        comments(which, REVIEWS, said, limits, s);
+    }
 }
 
 /// The newest comments that fit in the limit, and those that do not with their size, both
@@ -406,10 +439,14 @@ fn fit<'a>(mut said: Vec<&'a Value>, limits: &Limits) -> (Vec<&'a Value>, Vec<(&
 
 /// Each comment as the forge has it, with its author and time, the oldest first. Over the
 /// limit the newest that fit are kept, and the text names what is left out (hgl-ai#4107).
-fn comments(which: &str, said: Vec<&Value>, limits: &Limits, s: &mut String) {
+/// State does not say which comment is on the pull request, so the text says that some are.
+fn comments(which: &str, list: &str, said: Vec<&Value>, limits: &Limits, s: &mut String) {
     let all = said.len();
     let (shown, left_out) = fit(said, limits);
     let _ = writeln!(s, "{which}. {OTHERS}");
+    if list == COMMENTS {
+        s.push_str("Those on its pull request are among them and are not marked.\n");
+    }
     for line in shown.iter().rev() {
         let _ = writeln!(s, "{line}");
     }
@@ -426,7 +463,7 @@ fn comments(which: &str, said: Vec<&Value>, limits: &Limits, s: &mut String) {
     }
     let _ = writeln!(
         s,
-        "{} of {} comments are left out, as they do not fit ({}): {named}.",
+        "{} of {} {list} are left out, as they do not fit ({}): {named}.",
         left_out.len(),
         all,
         limits.shown_counts(&[&COMMENT_BYTES])
@@ -1240,7 +1277,8 @@ fn context(j: &Job, limits: &Limits, s: &mut String) {
         if let Some(said) = said.as_ref().and_then(Value::as_array)
             && !said.is_empty()
         {
-            comments("Comments on the task", said.iter().collect(), limits, s);
+            let said = said.iter().collect();
+            comments("Comments on the task", COMMENTS, said, limits, s);
         }
         // A saved session has read both.
         for note in j.history.iter().flatten() {
@@ -1352,6 +1390,7 @@ mod tests {
                 refresh: Some("branch topic has diverged. Files in the way: src/lib.rs"),
                 formatted: None,
                 format_errors: None,
+                passed: None,
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,
@@ -1419,6 +1458,7 @@ mod tests {
             refresh: None,
             formatted: None,
             format_errors: None,
+            passed: None,
             merge: None,
             ready: &Ask::Plain,
             given,
@@ -1560,6 +1600,66 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_session_gets_each_review_once_and_is_told_where_comments_are_from() {
+        let limits = Limits::default();
+        let mut v = commented(&["on the issue"]);
+        v["binding"]["session"] = json!("continued");
+        let before = given(&v["thread"], None, &limits);
+        // A review has the number of a comment that the session was given.
+        v["thread"]["text"]["reviews"] = json!([{"id":1,"pr":40,"head":"a".repeat(40),
+            "author":"alex","verdict":"commented","body":"the result of the run"}]);
+        let s = told_after(&v, Some(&before), &limits);
+        assert!(s.contains("No comment on the task is new"), "{s}");
+        assert!(s.contains("Reviews of the pull request"), "{s}");
+        assert!(
+            s.contains("the result of the run") && s.contains(r#""pr":40"#),
+            "{s}"
+        );
+
+        let after = given(&v["thread"], Some(&before), &limits);
+        let s = told_after(&v, Some(&after), &limits);
+        assert!(!s.contains("Reviews of the pull request"), "{s}");
+        // A finding that came later shows the review again.
+        v["thread"]["text"]["reviews"][0]["findings"] = json!([{"id":9,"body":"one more"}]);
+        let s = told_after(&v, Some(&after), &limits);
+        assert!(s.contains("one more"), "{s}");
+        let s = told(&v, &limits);
+        assert!(
+            s.contains("Those on its pull request are among them"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn the_author_is_shown_the_run_that_passed() {
+        let v = example("assign");
+        let job = Job::parse(&v).unwrap();
+        let show = |passed| {
+            build(Context {
+                job: &job,
+                file: &json!({}),
+                held: None,
+                refresh: None,
+                formatted: None,
+                format_errors: None,
+                passed,
+                merge: None,
+                ready: &Ask::Plain,
+                given: None,
+                limits: &Limits::default(),
+                relay: false,
+            })
+        };
+        let head = "The record of the last Ready run that passed at this head.";
+        let s = show(Some("Test run run-1 (pass)"));
+        assert!(
+            s.contains(head) && s.contains("\nTest run run-1 (pass)\n"),
+            "{s}"
+        );
+        assert!(!show(None).contains(head));
+    }
+
+    #[test]
     fn every_conflicted_file_is_named() {
         let conflict = |n| Conflict {
             path: format!("file-{n}"),
@@ -1584,6 +1684,7 @@ mod tests {
                 refresh: None,
                 formatted: None,
                 format_errors: None,
+                passed: None,
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,
@@ -1624,6 +1725,7 @@ mod tests {
                 refresh: None,
                 formatted: None,
                 format_errors: None,
+                passed: None,
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,

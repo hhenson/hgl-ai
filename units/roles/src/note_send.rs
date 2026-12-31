@@ -4,7 +4,7 @@ use crate::{
     Trees,
     endpoint::{self, ENDPOINT_ENV, TOKEN_ENV},
     job::{Item, Job, build_id},
-    redact::{redact, single_line},
+    redact::{cut, redact, single_line},
     review::Kind,
     target::Choice,
     utc_now_stamp,
@@ -627,6 +627,16 @@ fn stated(value: &Value) -> &str {
         .unwrap_or("unknown")
 }
 
+/// A wall time as it follows a result. Empty where none is stated.
+fn wall(work: &Value) -> String {
+    match work["wall_ms"].as_u64() {
+        None => String::new(),
+        Some(ms) if ms < 1000 => format!(", {ms} ms"),
+        Some(ms) if ms < 60_000 => format!(", {}.{} s", ms / 1000, ms % 1000 / 100),
+        Some(ms) => format!(", {} min {} s", ms / 60_000, ms % 60_000 / 1000),
+    }
+}
+
 fn result_line(text: &mut String, label: &str, reply: &Value, record: &Value) {
     let field = |key: &str| {
         reply[key]
@@ -641,11 +651,16 @@ fn result_line(text: &mut String, label: &str, reply: &Value, record: &Value) {
         .map_or_else(String::new, |arch| format!("/{}", single_line(arch, 64)));
     let _ = writeln!(
         text,
-        "{label} {} ({}) on {}{arch}, host {}.",
+        "{label} {} ({}) on {}{arch}, host {}{}.",
         single_line(field("id"), 160),
         single_line(field("status"), 64),
         single_line(field("platform"), 64),
         single_line(field("host"), 64),
+        wall(if reply["wall_ms"].is_u64() {
+            reply
+        } else {
+            record
+        }),
     );
     let steps = reply["steps"]
         .as_array()
@@ -673,7 +688,12 @@ fn result_line(text: &mut String, label: &str, reply: &Value, record: &Value) {
                 } else {
                     format!(" ({})", single_line(detail, 240))
                 };
-                let _ = writeln!(text, "- {name} {status}{detail}");
+                let time = if status == "skipped" {
+                    String::new()
+                } else {
+                    wall(step)
+                };
+                let _ = writeln!(text, "- {name} {status}{detail}{time}");
             }
         }
         Some(_) => text.push_str("No steps recorded.\n"),
@@ -708,6 +728,21 @@ pub(crate) fn work_result(item: &Item) -> String {
         "{subject} {status} at this head ({}).\n\n",
         single_line(head, 64)
     );
+    // A test run states the tree and the base of the build that it tested.
+    let of = |key: &str| {
+        let mut stated = [body, work, &result["build"]].into_iter();
+        stated.find_map(|v| v[key].as_str())
+    };
+    if let Some(tree) = of("tree") {
+        let base = of("base_sha").map_or_else(
+            || "of the head alone".to_owned(),
+            |base| format!("the head merged onto base {}", single_line(base, 64)),
+        );
+        let _ = writeln!(text, "Tree {}, {base}.\n", single_line(tree, 64));
+    } else if let Some(base) = of("base_sha") {
+        let base = single_line(base, 64);
+        let _ = writeln!(text, "The head merged onto base {base}, tree not stated.\n");
+    }
     if test {
         let build_reply = json!({"id":body["build"]});
         result_line(&mut text, "Build", &build_reply, &result["build"]);
@@ -718,6 +753,66 @@ pub(crate) fn work_result(item: &Item) -> String {
     }
     text.truncate(text.trim_end().len());
     text
+}
+
+/// The bytes that the journal keeps of one passing run.
+const PASSED: usize = 16 << 10;
+
+/// The record of a passing run for the author's later turns (hgl-ai#7200). `build` is the
+/// builder's document, null where it was not read. The bridge's match has no time of a
+/// step, so the times come from there, if it is the build that was tested.
+pub(crate) fn passed(pass: &Item, build: &Value) -> String {
+    let run = &pass.note["body"];
+    let same = |key: &str| run[key] == build[key];
+    let tested = build["id"].is_string()
+        && build["id"] == run["build"]
+        && ["repo", "head", "base_sha"].into_iter().all(same)
+        && (run["tree"].is_null() || same("tree"));
+    let mut matched = pass.matched.clone().unwrap_or_else(|| json!({}));
+    if tested {
+        let own = &mut matched["result"]["build"];
+        // The bridge passes on the reasons that hold no private text, so they stay its own.
+        let known = own["steps"].take();
+        let reason = |name: &Value| {
+            let mut rows = known.as_array().into_iter().flatten();
+            rows.find(|row| row["name"] == *name)
+                .and_then(|row| row.get("reason"))
+        };
+        let picked = |from: &Value, keys: &[&str]| {
+            let stated = keys
+                .iter()
+                .filter_map(|k| Some(((*k).to_owned(), from.get(*k)?.clone())));
+            Value::Object(stated.collect())
+        };
+        let steps = build["steps"].as_array().into_iter().flatten().map(|step| {
+            let keys = [
+                "name",
+                "status",
+                "wall_ms",
+                "selection",
+                "trigger_skip",
+                "left_for",
+            ];
+            let mut row = picked(step, &keys);
+            if let Some(reason) = reason(&step["name"]) {
+                row["reason"] = reason.clone();
+            }
+            row
+        });
+        let steps: Vec<_> = steps.collect();
+        let keys = [
+            "id", "platform", "arch", "host", "status", "wall_ms", "tree", "base_sha",
+        ];
+        *own = picked(build, &keys);
+        own["steps"] = json!(steps);
+    }
+    let whole = Item {
+        seq: pass.seq,
+        delivery: pass.delivery,
+        note: pass.note.clone(),
+        matched: Some(matched),
+    };
+    cut(work_result(&whole), PASSED)
 }
 
 /// `branch` is the remote branch that has `head`. A first Ready has no pull request. The
@@ -860,6 +955,53 @@ mod tests {
         assert!(result.contains("Build build-1 (fail) on macos, host builder-a."));
         assert!(result.contains("- compile fail"));
         assert!(!result.contains("Test run"));
+    }
+
+    #[test]
+    fn the_record_of_a_pass_has_the_times_of_the_build_that_was_tested() {
+        let (head, tree, base) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let pass = Item {
+            seq: 1,
+            delivery: 1,
+            note: json!({"env":{"kind":"note.test"},"body":{
+                "id":"run-1","build":"build-1","repo":"demo","head":head,"tree":tree,
+                "base_sha":base,"kind":"release","status":"pass","platform":"linux",
+                "host":"tester-a","wall_ms":192_400,"steps":[
+                    {"name":"unit","status":"pass","wall_ms":12_340},
+                    {"name":"slow","status":"skipped","left_for":"train","wall_ms":0}]
+            }}),
+            matched: Some(json!({"id":"ask-1","kind":"build","result":{"build":{
+                "id":"build-1","status":"pass","platform":"linux","host":"builder-a","steps":[
+                    {"name":"compile","status":"pass"},
+                    {"name":"docs","status":"skipped","reason":"stopped before it started"}]}}})),
+        };
+        let build = json!({"id":"build-1","repo":"demo","head":head,"tree":tree,"base_sha":base,
+            "status":"pass","platform":"linux","host":"builder-a","wall_ms":61_000,"steps":[
+                {"name":"compile","status":"pass","wall_ms":900,"reason":"a private text"},
+                {"name":"docs","status":"skipped","reason":"a private text"}]});
+        let text = passed(&pass, &build);
+        for part in [
+            format!("Release tests passed at this head ({head})."),
+            format!("Tree {tree}, the head merged onto base {base}."),
+            "Build build-1 (pass) on linux, host builder-a, 1 min 1 s.".into(),
+            "- compile pass, 900 ms\n".into(),
+            "- docs skipped (stopped before it started)\n".into(),
+            "Test run run-1 (pass) on linux, host tester-a, 3 min 12 s.".into(),
+            "- unit pass, 12.3 s\n".into(),
+            "- slow skipped (left to the landing group)".into(),
+        ] {
+            assert!(text.contains(&part), "{part}: {text}");
+        }
+        assert!(!text.contains("private"), "{text}");
+
+        // Of another build nothing is taken, and without a record the bridge's match stands.
+        let mut other = build.clone();
+        other["tree"] = json!("d".repeat(40));
+        for build in [other, Value::Null] {
+            let text = passed(&pass, &build);
+            assert!(text.contains("host builder-a.\n- compile pass\n"), "{text}");
+            assert!(text.contains("- unit pass, 12.3 s"), "{text}");
+        }
     }
 
     #[test]

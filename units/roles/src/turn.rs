@@ -2,7 +2,8 @@
 use crate::pin::Want;
 use crate::{
     Env, Git, TaskFile, TreeError, Trees, ask, base, check_head,
-    job::Job,
+    distil::document,
+    job::{Item, Job},
     launch::{self, Run},
     limits::{Limits, MERGE_MAIN},
     note_checks::check_pass,
@@ -411,6 +412,24 @@ impl Checkout {
         });
         if let Err(e) = kept {
             tracing::warn!("the next turn shows the task's comments again: {e}");
+        }
+    }
+    /// Keep the record of the pass for the author, whose session never sees this turn.
+    /// Without the build's own record its steps have no time.
+    async fn keep_pass(&self, pass: &Item, head: &str, control: &mut Control<'_>) {
+        let mut build = Value::Null;
+        if let (Some(bridge), Some(id)) =
+            (control.bridge.clone(), pass.note["body"]["build"].as_str())
+        {
+            let name = format!("doc.builder.build.{id}");
+            match control.step(document(&bridge, &name)).await {
+                Ok(record) => build = record,
+                Err(e) => tracing::warn!("the build's times are not kept for the author: {e}"),
+            }
+        }
+        let text = note_send::passed(pass, &build);
+        if let Err(e) = self.journal(|rec| rec.passed = Some((head.to_owned(), text))) {
+            tracing::warn!("the author is not shown the passing run: {e}");
         }
     }
     fn clear_active(&self) -> Result<()> {
@@ -1312,6 +1331,9 @@ async fn run_held(
                 Err(anyhow::anyhow!(why))
             }
         };
+        if let (Ok(()), Cause::Pass(pass)) = (&fits, &cause) {
+            ck.keep_pass(pass, &start, control).await;
+        }
         match (fits, &ck.file.branch) {
             (Err(e), _) => fail(j, &mut result, &e.to_string(), None),
             // The answer starts a turn of the model, which can change the work or ask again.
@@ -1408,6 +1430,7 @@ async fn run_held(
                 refresh: refresh.as_deref(),
                 formatted: kept.formatted.as_deref(),
                 format_errors: kept.format_errors(&start),
+                passed: kept.passed(&start),
                 merge: merge.as_ref(),
                 ready: &ready,
                 given: kept.given.get(&j.session_name()),
