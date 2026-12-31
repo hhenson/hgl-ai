@@ -3,7 +3,7 @@
     "id": "watch-12",
     "kind": "evt.watcher.stall",
     "v": 5,
-    "time": "20261219T150000Z",
+    "time": "20261219T113000Z",
     "sender": "watcher",
     "about": {
       "repo": "hgl-ai",
@@ -13,14 +13,14 @@
   "body": {
     "kind": "bound_after_task",
     "worker": "impl-hgl-ai#2448",
-    "done_at": "20261220T101500Z",
+    "done_at": "20261219T101500Z",
     "pending": [
       {
         "number": 1,
         "host": "host-b"
       }
     ],
-    "since": "20261220T101500Z",
+    "since": "20261219T101500Z",
     "limit": {
       "name": "bound_after_task",
       "seconds": 3600

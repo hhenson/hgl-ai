@@ -2221,7 +2221,7 @@
         "version_drift": {
           "type": "string",
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
-          "description": "Added (hgl-ai#7243): how long present hosts may run different versions of one unit, such as the bridge. Absent: not checked. No v2 value."
+          "description": "Added (hgl-ai#7243): how long present hosts may run different versions of one unit, such as the bridge. Absent or zero, such as `0s`: not checked. No v2 value."
         },
         "not_run_wait": {
           "type": "string",

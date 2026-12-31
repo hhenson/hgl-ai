@@ -713,17 +713,22 @@ object with one key, its kind. One of each:
 
 `evt.watcher.stall.v5` (hgl-ai#7244) adds two kinds and more evidence for a third. All
 else is as in v4, save that a `not_run_wait` of a build or a run now refuses a top-level
-`repo`: `task.repo` and `parts.repo` name its repository.
+`repo`: `task.repo` and `parts.repo` name its repository. The kinds of v4 stand in v5 by
+reference, so v4's schema stays as long as v5 does.
 
 | Kind | Evidence from | Limit |
 | --- | --- | --- |
 | `version_drift` | `units` of each `doc.state.host.v2` | `stall_limits.version_drift` in `doc.rules.v2` |
-| `test_queue_idle` | `doc.tester.resources.v1` of the host | `queue_stall_seconds` of that row, where 0 is never |
+| `test_queue_idle` | `doc.tester.resources.v1` of the host | `queue_stall_seconds` of that row |
 | `disk`: `largest`, `over_budget` | `trees` of the `doc.state.host.v2` | `stall_limits.target_budget_gb`, held against `build_bytes` alone |
 
 The schema cannot say these, so the reader checks them: a drift names each host once, at
 least two hosts and at least two versions, and a tree in `over_budget` has more
 `build_bytes` than the budget. The `reader-bad` examples show each.
+
+Zero turns each of the three limits off, so no event has it. A version counts for drift
+only where the unit's entry has the same `boot` as its host's row. An entry of an earlier
+boot, or one without that evidence, is no running version.
 
 **Rollout.** In order:
 

@@ -1,15 +1,15 @@
 {
   "env": {
-    "id": "stall-nightly-hgl-compiler-1766016000",
+    "id": "stall-nightly-hgl-compiler-1797559200",
     "kind": "evt.watcher.stall",
     "v": 5,
-    "time": "20261218T170000Z",
+    "time": "20261219T030000Z",
     "sender": "watcher"
   },
   "body": {
     "kind": "nightly",
     "repo": "hgl-compiler",
-    "due": 1766016000,
+    "due": 1797559200,
     "platform": "solaris",
     "head": null,
     "build_id": null,

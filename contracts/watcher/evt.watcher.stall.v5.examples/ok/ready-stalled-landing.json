@@ -3,7 +3,7 @@
     "id": "coord-ready-stalled-5d1c0a97",
     "kind": "evt.watcher.stall",
     "v": 5,
-    "time": "20261218T205000Z",
+    "time": "20261218T205001Z",
     "sender": "watcher",
     "about": {
       "repo": "hgl-ai",
