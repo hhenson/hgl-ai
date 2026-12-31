@@ -1113,3 +1113,35 @@ async fn a_fence_or_a_result_from_before_a_closure_keeps_its_place_from_a_stale_
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn fresh_queues_the_successor_when_the_write_lands_after_readback() {
+    let mut two = Two::new();
+    let (h, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+    let id = queued(&two, &owner, &h, true).await;
+    passes(&owner, &h, &id).await;
+    let (m, way) = overriding(&two, "fresh", &id);
+    let cut = crate::cut::Cut::new(h.clone());
+    *cut.late_update.lock().unwrap() = Some(key(&id));
+    let bus: Bus = cut;
+    let context = ctx(&bus);
+    let answer = owner.way(&context, &m, &way);
+    tokio::pin!(answer);
+    let done = match futures::poll!(&mut answer) {
+        std::task::Poll::Ready(done) => done,
+        std::task::Poll::Pending => {
+            two.p.clock.advance(chrono::Duration::seconds(1));
+            answer.await
+        }
+    };
+    let next = next_id(&m, "fresh");
+    assert_eq!(
+        get(h.as_ref(), &id).await.unwrap().value["replaced"]["by"],
+        next
+    );
+    assert!(matches!(done, WayOutcome::Done(_)), "{done:?}");
+    assert_eq!(
+        get(h.as_ref(), &next).await.unwrap().value["status"],
+        "queued"
+    );
+}

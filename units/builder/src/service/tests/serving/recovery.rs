@@ -274,6 +274,8 @@ async fn release_checks_do_not_rescan_history_for_each_unmarked_build() {
 
 #[tokio::test(start_paused = true)]
 async fn recovery_removes_abandoned_staging_but_spares_a_live_pack() {
+    use std::os::unix::fs::PermissionsExt;
+
     let site = Site::new("").await;
     let root = site.worker.lane.cfg.root.join("artifacts");
     let published = root.join(FIRST);
@@ -282,9 +284,12 @@ async fn recovery_removes_abandoned_staging_but_spares_a_live_pack() {
     fs::create_dir(&unrelated).unwrap();
     let (dir, writer) = crate::pack::stage(&root, FIRST).unwrap();
     let stage = dir.keep();
-    fs::write(stage.join("partial"), b"incomplete").unwrap();
+    let producer = stage.join("producer");
+    fs::create_dir(&producer).unwrap();
+    fs::write(producer.join("partial"), b"incomplete").unwrap();
+    fs::set_permissions(&producer, fs::Permissions::from_mode(0o555)).unwrap();
     site.worker.settle_runs(site.h.clone()).await.unwrap();
-    assert!(stage.join("partial").exists());
+    assert!(producer.join("partial").exists());
     drop(writer);
     site.worker.settle_runs(site.h.clone()).await.unwrap();
     assert!(!stage.exists());

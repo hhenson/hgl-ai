@@ -187,17 +187,23 @@ pub(crate) fn reclaim_stages(root: &Path) -> io::Result<()> {
             continue;
         }
         let path = entry.path();
+        // A stopped resource producer may have left read-only directories.
         if let Some(_guard) = lock_stage(&path)?
-            && let Err(error) = fs::remove_dir_all(&path)
-            && error.kind() != io::ErrorKind::NotFound
+            && let Err(error) = crate::exec::local::remove_dir(&path)
         {
-            tracing::warn!(%id, %error, "cannot remove abandoned pack");
+            tracing::warn!(%id, ?error, "cannot remove abandoned pack");
         }
     }
     Ok(())
 }
 
-pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Result<()> {
+pub(crate) fn pack(
+    lane: &Lane,
+    job: &Prepared,
+    s: &mut Summary,
+    cancel: &Cancel,
+    staged: Option<crate::exec::resource::Staged>,
+) -> Result<()> {
     let check = || {
         ensure!(!cancel.is_cancelled(), "packing ended");
         Ok::<_, anyhow::Error>(())
@@ -502,7 +508,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
             archived,
         )?;
     }
-    let resources = crate::exec::resource::prepare(lane, job, tmp.path(), cancel);
+    let resources = crate::exec::resource::finish(lane, job, tmp.path(), cancel, staged)?;
     if !resources.is_empty() {
         s.wall_ms = s
             .wall_ms

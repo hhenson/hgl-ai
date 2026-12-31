@@ -354,6 +354,7 @@ impl<'a> Event<'a> {
             "evt.bridge.seat" => {
                 b["binding"]["host"].is_null() || b["binding"]["host"] == b["host"]
             }
+            "evt.watcher.stall" if self.msg.env.v == 6 => valid_stall(b),
             _ => true,
         }
     }
@@ -382,6 +383,36 @@ fn valid_tree(host: &str, tree: &Value) -> bool {
         write!(expected, "={kind}").unwrap();
     }
     key == expected
+}
+// The reader checks of evt.watcher.stall.v6. The schema cannot make them.
+fn valid_stall(b: &Value) -> bool {
+    match text(&b["kind"]) {
+        "version_drift" => {
+            let hosts = rows(&b["hosts"]);
+            let distinct = |field: &str| {
+                hosts
+                    .iter()
+                    .map(|h| text(&h[field]))
+                    .collect::<BTreeSet<_>>()
+            };
+            distinct("host").len() == hosts.len() && distinct("version").len() >= 2
+        }
+        "disk" => {
+            let budget = u128::from(b["target_budget_gb"].as_u64().unwrap_or(0)) * 1_000_000_000;
+            rows(&b["over_budget"])
+                .iter()
+                .all(|tree| tree["build_bytes"].as_u64().map(u128::from) > Some(budget))
+        }
+        "turns_at_limit" => {
+            let tasks = rows(&b["tasks"]);
+            let distinct: BTreeSet<_> = tasks
+                .iter()
+                .map(|task| (text(&task["repo"]), task["issue"].as_u64()))
+                .collect();
+            b["turns"].as_u64() >= b["limit"]["turns"].as_u64() && distinct.len() == tasks.len()
+        }
+        _ => true,
+    }
 }
 fn valid_turn(b: &Value) -> bool {
     let notes = rows(&b["notes"]);
@@ -692,6 +723,9 @@ struct Picture {
     // or found right.
     #[serde(skip)]
     stored: BTreeMap<String, String>,
+    // The saved pictures in the hub, once this writer has saved.
+    #[serde(skip)]
+    listed: Option<saved::Listed>,
     // Another fold can have written documents since the picture was saved.
     #[serde(skip)]
     compare: bool,
