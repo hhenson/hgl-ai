@@ -133,7 +133,7 @@ pub fn checks(env: &Env, host_file: Option<&Path>) -> Vec<Check> {
     } else {
         Some(env.get(OsStr::new("PATH")).cloned().unwrap_or_default())
     };
-    checks_with(
+    let mut checks = checks_with(
         host_file,
         |key| env_var(env, key),
         |_| {
@@ -147,7 +147,28 @@ pub fn checks(env: &Env, host_file: Option<&Path>) -> Vec<Check> {
             };
             probe_git(path_override.as_deref(), &limits)
         },
-    )
+    );
+    let mut state_env = Env::new();
+    for key in ["XDG_STATE_HOME", "HOME"] {
+        if let Some(value) = env_var(env, key) {
+            state_env.insert(key.into(), value);
+        }
+    }
+    if let Some((detail, refusal)) = crate::turn::state_path(&state_env)
+        .ok()
+        .and_then(|dir| limits::live::health(&dir))
+    {
+        let check = match refusal {
+            Some(why) => Check::warn(
+                "rules-settings",
+                format!("{why}. {detail}"),
+                "correct the roles overrides in the rules document",
+            ),
+            None => Check::ok("rules-settings", detail),
+        };
+        checks.push(sanitize_check(check));
+    }
+    checks
 }
 
 pub(crate) fn checks_with(

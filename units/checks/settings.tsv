@@ -1803,21 +1803,21 @@ roles	ask.ENVELOPE	4 << 10	constant	no	rights: input or resource ceiling	roles/a
 roles	ask.OPTIONS_MAX	4	constant	no	move: operating limit #7625	roles/ask:OPTIONS_MAX
 roles	ask.OPTIONS_MIN	2	constant	no	move: operating limit #7625	roles/ask:OPTIONS_MIN
 roles	ask.TITLE_MAX	200	constant	no	move: operating limit #7625	roles/ask:TITLE_MAX
-roles	ask_words	150	service	file	move: service policy #7625	roles/limits:@ASK_WORDS
+roles	ask_words	150	service	file	rules: fallback for roles.ask_words	roles/limits:@ASK_WORDS
 roles	author_cargo	empty	service	file	rules: fallback for roles.author_cargo	roles/limits:@AUTHOR_CARGO
 roles	base.MAX_BYTES	1 << 20	constant	no	rights: input or resource ceiling	roles/base:MAX_BYTES
 roles	base/skills.HEADER_BYTES	16384	constant	no	move: operating limit #7625	roles/base/skills:HEADER_BYTES
-roles	bridge_answer	60	service	file	move: service policy #7625	roles/limits:@BRIDGE_ANSWER
-roles	bundle_least	4	service	file	move: service policy #7625	roles/limits:@BUNDLE_LEAST
-roles	bundle_most	8	service	file	move: service policy #7625	roles/limits:@BUNDLE_MOST
+roles	bridge_answer	60	service	file	rules: fallback for roles.bridge_answer	roles/limits:@BRIDGE_ANSWER
+roles	bundle_least	4	service	file	rules: fallback for roles.bundle_least	roles/limits:@BUNDLE_LEAST
+roles	bundle_most	8	service	file	rules: fallback for roles.bundle_most	roles/limits:@BUNDLE_MOST
 roles	cargo_build_jobs	4	service	file	rules: fallback for roles.cargo_build_jobs	roles/limits:@CARGO_BUILD_JOBS
-roles	checkout_git	300	service	file	move: service policy #7625	roles/limits:@CHECKOUT_GIT
-roles	checkout_git_retry	2	service	file	move: service policy #7625	roles/limits:@CHECKOUT_GIT_RETRY
+roles	checkout_git	300	service	file	rules: fallback for roles.checkout_git	roles/limits:@CHECKOUT_GIT
+roles	checkout_git_retry	2	service	file	rules: fallback for roles.checkout_git_retry	roles/limits:@CHECKOUT_GIT_RETRY
 roles	child.MAX_STDERR	64 * 1024	constant	no	move: operating limit #7625	roles/child:MAX_STDERR
-roles	child_grace	5	service	file	move: service policy #7625	roles/limits:@CHILD_GRACE
-roles	child_kill_wait	5	service	file	move: service policy #7625	roles/limits:@CHILD_KILL_WAIT
+roles	child_grace	5	service	file	rules: fallback for roles.child_grace	roles/limits:@CHILD_GRACE
+roles	child_kill_wait	5	service	file	rules: fallback for roles.child_kill_wait	roles/limits:@CHILD_KILL_WAIT
 roles	clone_url	tree.clone_url	service	file	rights: destination for authenticated Git	roles/limits:@CLONE_URL
-roles	comment_bytes	64 << 10	service	file	move: service policy #7625	roles/limits:@COMMENT_BYTES
+roles	comment_bytes	64 << 10	service	file	rules: fallback for roles.comment_bytes	roles/limits:@COMMENT_BYTES
 roles	context	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#context
 roles	context.core	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#context.core
 roles	context.core.path	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#context.core.path
@@ -1827,7 +1827,7 @@ roles	context.layers	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#context.l
 roles	context.layers.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#context.layers.*
 roles	context.layers.*.path	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#context.layers.*.path
 roles	context.layers.*.repo	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#context.layers.*.repo
-roles	diagnostic_bytes	300	service	file	move: service policy #7625	roles/limits:@DIAGNOSTIC_BYTES
+roles	diagnostic_bytes	300	service	file	rules: fallback for roles.diagnostic_bytes	roles/limits:@DIAGNOSTIC_BYTES
 roles	distil.KEPT_FOR	Duration::from_secs(30 * 24 * 3600)	constant	no	move: operating limit #7625	roles/distil:KEPT_FOR
 roles	distil.MAX_LINE	400	constant	no	rights: input or resource ceiling	roles/distil:MAX_LINE
 roles	distil.MAX_LINES	10	constant	no	rights: input or resource ceiling	roles/distil:MAX_LINES
@@ -1840,31 +1840,31 @@ roles	endpoint.MAX_REPLY	MAX_NOTE_BYTES * 7 + 128 * 1024	constant	no	rights: inp
 roles	endpoint.MAX_REQUEST	MAX_NOTE_BYTES * 7 + 64 * 1024	constant	no	rights: input or resource ceiling	roles/endpoint:MAX_REQUEST
 roles	endpoint.RECORD_TIMEOUT	Duration::from_secs(780)	constant	no	move: operating limit #7625	roles/endpoint:RECORD_TIMEOUT
 roles	escalate.MAX_TEXT	8192	constant	no	rights: input or resource ceiling	roles/escalate:MAX_TEXT
-roles	forge_answer	600	service	file	move: service policy #7625	roles/limits:@FORGE_ANSWER
-roles	format_answer	10	service	file	move: service policy #7625	roles/limits:@FORMAT_ANSWER
-roles	git_busy_tries	200	service	file	move: service policy #7625	roles/limits:@GIT_BUSY_TRIES
+roles	forge_answer	600	service	file	rules: fallback for roles.forge_answer	roles/limits:@FORGE_ANSWER
+roles	format_answer	10	service	file	rules: fallback for roles.format_answer	roles/limits:@FORMAT_ANSWER
+roles	git_busy_tries	200	service	file	rules: fallback for roles.git_busy_tries	roles/limits:@GIT_BUSY_TRIES
 roles	health.DETAIL_MAX_BYTES	1024	constant	no	rights: input or resource ceiling	roles/health:DETAIL_MAX_BYTES
 roles	health.GIT_OUTPUT_LIMIT	4096	constant	no	move: operating limit #7625	roles/health:GIT_OUTPUT_LIMIT
 roles	health.MAX_MANIFEST_BYTES	1 << 20	constant	no	rights: input or resource ceiling	roles/health:MAX_MANIFEST_BYTES
-roles	help_answer	10	service	file	move: service policy #7625	roles/limits:@HELP_ANSWER
+roles	help_answer	10	service	file	rules: fallback for roles.help_answer	roles/limits:@HELP_ANSWER
 roles	limits.RECORD_REPOS_MAX_BYTES	160	constant	no	rights: input or resource ceiling	roles/limits:RECORD_REPOS_MAX_BYTES
 roles	lines.MAX_NOTES	50	constant	no	move: operating limit #7625	roles/lines:MAX_NOTES
 roles	links.REFUSAL	960	constant	no	move: operating limit #7625	roles/links:REFUSAL
-roles	merge_lost_lines	20	service	file	move: service policy #7625	roles/limits:@MERGE_LOST_LINES
-roles	merge_main	true	service	file	move: service policy #7625	roles/limits:@MERGE_MAIN
+roles	merge_lost_lines	20	service	file	rules: fallback for roles.merge_lost_lines	roles/limits:@MERGE_LOST_LINES
+roles	merge_main	true	service	file	rules: fallback for roles.merge_main	roles/limits:@MERGE_MAIN
 roles	note_send.MAX_HEADLINE	160	constant	no	move: operating limit #7625	roles/note_send:MAX_HEADLINE
 roles	note_send.MAX_LOG	64 << 10	constant	no	move: operating limit #7625	roles/note_send:MAX_LOG
 roles	open.MOST_READ	16 << 20	constant	no	move: operating limit #7625	roles/open:MOST_READ
-roles	prepare_answer	600	service	file	move: preparation helper timeout #7625	roles/limits:@PREPARE_ANSWER
+roles	prepare_answer	600	service	file	rules: fallback for roles.prepare_answer	roles/limits:@PREPARE_ANSWER
 roles	prepared.MAX_REPLY	64 * 1024	constant	no	rights: input or resource ceiling	roles/prepared:MAX_REPLY
 roles	record.ACTION_MAX	128	constant	no	move: operating limit #7625	roles/record:ACTION_MAX
 roles	record.AUDIT_LINE_MAX	4096	constant	no	move: operating limit #7625	roles/record:AUDIT_LINE_MAX
 roles	record.AUDIT_MAX_BYTES	256 << 10	constant	no	rights: input or resource ceiling	roles/record:AUDIT_MAX_BYTES
-roles	record_answer	60	service	file	move: service policy #7625	roles/limits:@RECORD_ANSWER
-roles	record_bytes	24 << 10	service	file	move: service policy #7625	roles/limits:@RECORD_BYTES
+roles	record_answer	60	service	file	rules: fallback for roles.record_answer	roles/limits:@RECORD_ANSWER
+roles	record_bytes	24 << 10	service	file	rules: fallback for roles.record_bytes	roles/limits:@RECORD_BYTES
 roles	record_repos	empty	service	file	rights: allowlist for reading repository records	roles/limits:@RECORD_REPOS
 roles	relay.MAX_REPLY	MAX_REQUEST_BYTES as u64 * 7 + 128 * 1024	constant	no	rights: input or resource ceiling	roles/relay:MAX_REPLY
-roles	relay_answer	75	service	file	move: service policy #7625	roles/limits:@RELAY_ANSWER
+roles	relay_answer	75	service	file	rules: fallback for roles.relay_answer	roles/limits:@RELAY_ANSWER
 roles	roles	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles
 roles	roles.author_cargo	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles.author_cargo
 roles	roles.author_cargo.*	empty	rules	yes	rules: by host	doc.rules.v2#roles.author_cargo.*
@@ -1873,18 +1873,18 @@ roles	roles.cargo_build_jobs	4	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles.
 roles	roles.cargo_build_jobs.*	4	rules	yes	rules: by host	doc.rules.v2#roles.cargo_build_jobs.*
 roles	roles.rust_test_threads	4	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles.rust_test_threads
 roles	roles.rust_test_threads.*	4	rules	yes	rules: by host	doc.rules.v2#roles.rust_test_threads.*
-roles	run_grace	15	service	file	move: service policy #7625	roles/limits:@RUN_GRACE
-roles	run_kill_wait	5	service	file	move: service policy #7625	roles/limits:@RUN_KILL_WAIT
-roles	run_poll_ms	50	service	file	move: service policy #7625	roles/limits:@RUN_POLL_MS
+roles	run_grace	15	service	file	rules: fallback for roles.run_grace	roles/limits:@RUN_GRACE
+roles	run_kill_wait	5	service	file	rules: fallback for roles.run_kill_wait	roles/limits:@RUN_KILL_WAIT
+roles	run_poll_ms	50	service	file	rules: fallback for roles.run_poll_ms	roles/limits:@RUN_POLL_MS
 roles	rust_test_threads	4	service	file	rules: fallback for roles.rust_test_threads	roles/limits:@RUST_TEST_THREADS
-roles	since_bytes	32 << 10	service	file	move: service policy #7625	roles/limits:@SINCE_BYTES
-roles	skill_bytes	4096	service	file	move: service policy #7625	roles/limits:@SKILL_BYTES
+roles	since_bytes	32 << 10	service	file	rules: fallback for roles.since_bytes	roles/limits:@SINCE_BYTES
+roles	skill_bytes	4096	service	file	rules: fallback for roles.skill_bytes	roles/limits:@SKILL_BYTES
 roles	soft_limit.HARD_SECS	7200	constant	no	move: operating limit #7625	roles/soft_limit:HARD_SECS
 roles	soft_limit.SOFT_MINS	90	constant	no	move: operating limit #7625	roles/soft_limit:SOFT_MINS
-roles	state_sweep	86400	service	file	move: interval between state sweeps #7625	roles/limits:@STATE_SWEEP
+roles	state_sweep	86400	service	file	rules: fallback for roles.state_sweep	roles/limits:@STATE_SWEEP
 roles	target.MAX	1 << 16	constant	no	move: operating limit #7625	roles/target:MAX
 roles	tree.clone_url	none	service	file	rights: fallback for authenticated Git destination	roles/limits:remove
-roles	turn_gib	16	service	file	move: service policy #7625	roles/limits:@TURN_GIB
+roles	turn_gib	16	service	file	rules: fallback for roles.turn_gib	roles/limits:@TURN_GIB
 roles	way.MOST	512	constant	no	move: operating limit #7625	roles/way:MOST
 roles	way.WAY	MOST - 60	constant	no	move: operating limit #7625	roles/way:WAY
 roles	work.LOCK_WAIT	Duration::from_secs(300)	constant	no	move: operating limit #7625	roles/work:LOCK_WAIT

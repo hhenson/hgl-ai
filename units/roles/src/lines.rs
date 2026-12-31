@@ -348,7 +348,9 @@ pub async fn rules(control: &mut Control<'_>) -> Result<Value> {
     let bridge = bridge.context("this turn has no bridge")?;
     let asked = json!({"doc":"doc.rules"});
     let read = relay::own(&bridge, "read", &asked);
-    document(control.step(read).await.map_err(anyhow::Error::msg)?)
+    let rules = document(control.step(read).await.map_err(anyhow::Error::msg)?)?;
+    crate::limits::live::received(&control.stop.env, &rules);
+    Ok(rules)
 }
 
 /// The rules in the bridge's answer to a read.

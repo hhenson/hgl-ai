@@ -47,6 +47,12 @@ pub(crate) fn claim_lock(env: &Env, key: &str) -> Result<File> {
 }
 
 pub(crate) fn state_dir(env: &Env) -> Result<PathBuf> {
+    let dir = state_path(env)?;
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+pub(crate) fn state_path(env: &Env) -> Result<PathBuf> {
     let absolute = |name: &str| {
         env.get(std::ffi::OsStr::new(name))
             .map(PathBuf::from)
@@ -56,7 +62,6 @@ pub(crate) fn state_dir(env: &Env) -> Result<PathBuf> {
         .or_else(|| absolute("HOME").map(|p| p.join(".local/state")))
         .context("missing roles state directory")?
         .join("hgl-ai/roles");
-    std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
 
@@ -1028,7 +1033,9 @@ pub async fn turn(
     let mut control = Control::new(j, replies);
     control.bridge = bridge;
     control.stop = crate::child::Stop::new(env);
-    match execute(env, j, out, &mut control).await {
+    let result =
+        crate::limits::live::scope(&j.binding.host, execute(env, j, out, &mut control)).await;
+    match result {
         Ok(v) => v,
         Err(e) if e.to_string() == "in-use" => {
             json!({"messages":[],"outcome":"busy","why":single_line(&format!("{e:#}"),512)})
