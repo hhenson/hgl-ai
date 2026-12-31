@@ -586,6 +586,13 @@ own checks. For rollback, remove those
 land steps through the rules first, then disable v5 writes. Retain v5
 readers while saved attempts or reachable marks can still name v5.
 
+## Requesting a designer's read
+
+For the [designer's read workflow](../units/coordinator/docs/contract-read.md#the-designers-read-of-a-contract),
+[`override.coordinator.v4`](coordinator/override.coordinator.v4.schema.json)
+defines the operator's `step read` request for a specific pull request and full
+head (#7722). Coordinator support is tracked in #7703.
+
 ## The places of a standing role
 
 A standing role has an ordered list of places, each an account with a model and an
@@ -601,7 +608,6 @@ no row: its menu in `deputy` has its accounts in order already.
 | `note.place.v1` | The same to the controller, for every role but its own |
 | `req.coordinator.move.v1` | The controller asks for a move |
 | `override.coordinator.v3` | The operator's `pin-seat` and `release-seat`, recorded with a reason |
-| `override.coordinator.v4` | The operator’s `step read` for a designer’s read at a named pull request and head (#7722) |
 
 **Who decides.** The coordinator, by rule and with no model, as for workers. It does not
 need the controller's account, so it moves the controller too. A move never writes
