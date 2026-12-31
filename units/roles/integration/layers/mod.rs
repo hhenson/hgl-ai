@@ -285,6 +285,27 @@ fn an_author_s_next_turn_takes_the_rules_figures_of_its_host() {
     }
 }
 
+#[test]
+fn an_author_s_next_turn_goes_by_the_rule_on_its_compiler() {
+    let f = Fixture::implementor();
+    let mut req = assign();
+    for (turn, on) in [(2, false), (3, true)] {
+        req["turn_id"] = json!(format!(
+            "20261219T1{turn}0000Z-host-a-impl-demo-12-1-{turn}"
+        ));
+        let (_, prompt) = f.run_told(&req, &ARGS, |bridge| {
+            let taken = Taken::next(bridge);
+            assert_eq!(taken.1["read"], json!({"doc":"doc.rules"}));
+            let figures = json!({"author_cargo":{"host-a":{"demo":on},"host-b":{"demo":!on}}});
+            let value = json!({"context":{},"roles":figures});
+            taken.answer(&json!({"ok":{"revision":turn,"value":value}}).to_string());
+            assert!(serve(bridge, accept).is_some());
+        });
+        assert_eq!(f.text("run-env").contains("CARGO_HOME="), on, "{turn}");
+        assert_eq!(prompt.contains("Run Cargo here"), on, "{prompt}");
+    }
+}
+
 /// The next turn of the session whose last result is `r`.
 fn goes_on(mut req: Value, r: &Value, turn: usize) -> Value {
     req["turn_id"] = json!(format!(
