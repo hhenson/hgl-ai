@@ -760,7 +760,8 @@ impl Handling<'_> {
             }
             // The end supersedes the row's review decision, which a stop can
             // have kept off the record.
-            Self::publish_review(hub, &j.row).await?;
+            let mut at = Some(rev);
+            self.publish_owed(hub, &mut j, &mut at).await?;
             let tail = hub.events_tail().await?.seq;
             let word = Word {
                 by: asked.clone(),
@@ -777,7 +778,7 @@ impl Handling<'_> {
             if let Some(step) = &mut j.row.review.step {
                 step.scope = Some(format!("closed-{}", crate::review::scope(task)));
             }
-            rev = j.save(hub, Some(rev)).await?;
+            rev = j.save(hub, at).await?;
         }
         // What the end owes goes out for any request, also after a cut.
         Self::publish_review(hub, &j.row).await?;

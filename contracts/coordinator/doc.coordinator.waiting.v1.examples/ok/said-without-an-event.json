@@ -1,0 +1,18 @@
+{
+  "task": {
+    "repo": "demo",
+    "issue": 12
+  },
+  "waits_for": [
+    {
+      "issue": {
+        "repo": "demo",
+        "issue": 41
+      }
+    }
+  ],
+  "since": "20261231T083400Z",
+  "said": {
+    "sender": "operator"
+  }
+}
