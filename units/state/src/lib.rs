@@ -693,9 +693,10 @@ struct Picture {
     compare: bool,
     // The last event that a full read left out.
     last_excluded: Option<Value>,
-    // By ID, the events that a skip keeps out: the place of each, and that of its
-    // skip. The retry of an unskip can commit without a new epoch: `given_again`.
-    skipped: BTreeMap<String, (u64, u64)>,
+    // By place, the entries that a skip keeps out: the ID of each, and the place of its
+    // skip. The index can have one ID at several places, and an unskip gives one of them
+    // again. That can commit without a new epoch: `given_again`.
+    skipped: BTreeMap<u64, (String, u64)>,
     // Pictures from before events missing a PR owner or build source, by place.
     #[serde(skip)]
     points: Vec<late::Point>,
@@ -922,7 +923,10 @@ impl Picture {
                 .filter(|s| hgl_ai_kit::hub::is_id(s))
         {
             if let Some(&seq) = self.ids.get(id)
-                && let Some(doc) = entry_doc(hub, seq, reading).await?
+                && let Some(doc) = {
+                    reading.turn(hub.clock().as_ref()).await;
+                    hub.doc_get(&entry_key(seq)).await?
+                }
             {
                 self.fleet.skip(e, seq, wire(&doc.value).clone());
             } else if let Some(doc) = hub.doc_get(&format!("doc.state.aside.{id}")).await? {
@@ -1206,9 +1210,9 @@ async fn retry_applied(hub: &dyn Hub, id: &str, matches_skip: bool) -> Result<bo
 // given again since. Its retry begins an epoch before it commits, and the next one
 // comes with the record of the unskip. A picture read in between holds in the first.
 async fn given_again(hub: &dyn Hub, picture: &Picture, reading: &Reading) -> Result<Option<u64>> {
-    for (id, &(seq, skip)) in &picture.skipped {
+    for (&seq, (id, skip)) in &picture.skipped {
         let retried = Entry::read(hub, seq, reading).await?.retried;
-        if retried.is_some() && retry_applied(hub, id, retried == Some(skip)).await? {
+        if retried.is_some() && retry_applied(hub, id, retried == Some(*skip)).await? {
             return Ok(Some(seq));
         }
     }
@@ -1285,7 +1289,13 @@ impl Entry {
     }
 
     async fn read(hub: &dyn Hub, seq: u64, reading: &Reading) -> Result<Self> {
-        let doc = entry_doc(hub, seq, reading).await?;
+        reading.turn(hub.clock().as_ref()).await;
+        Self::admitted(hub, seq).await
+    }
+
+    // One whose turn has come.
+    async fn admitted(hub: &dyn Hub, seq: u64) -> Result<Self> {
+        let doc = hub.doc_get(&entry_key(seq)).await?;
         let doc = doc.context("missing event")?;
         let msg = Message::decode(
             &serde_json::to_vec(wire(&doc.value))?,
@@ -1300,15 +1310,6 @@ impl Entry {
             retried: doc.value["retried_after"].as_u64(),
         })
     }
-}
-// Beside the writer each read of the index waits for its turn.
-async fn entry_doc(
-    hub: &dyn Hub,
-    seq: u64,
-    reading: &Reading,
-) -> hgl_ai_kit::hub::Result<Option<Doc>> {
-    reading.turn(hub.clock().as_ref()).await;
-    hub.doc_get(&entry_key(seq)).await
 }
 const INDEX_READS: usize = 64;
 
@@ -1331,13 +1332,15 @@ fn index_reads<'a>(
 ) -> futures::stream::BoxStream<'a, Result<Entry>> {
     use futures::{StreamExt, stream};
 
-    stream::iter(
-        places
-            .iter()
-            .map(move |&seq| Entry::read(hub, seq, reading)),
-    )
-    .buffered(INDEX_READS)
-    .boxed()
+    // One turn after the other: only a read whose turn has come joins the others.
+    stream::iter(places)
+        .then(move |&seq| async move {
+            reading.turn(hub.clock().as_ref()).await;
+            seq
+        })
+        .map(move |seq| Entry::admitted(hub, seq))
+        .buffered(INDEX_READS)
+        .boxed()
 }
 
 async fn read_entries(
@@ -1459,7 +1462,7 @@ async fn replay(
             }
             if !*applied {
                 excluded.insert(msg.env.id.clone(), json!({"id":id,"place":skip}));
-                skipped.insert(msg.env.id.clone(), (msg.place.seq, *skip));
+                skipped.insert(msg.place.seq, (msg.env.id.clone(), *skip));
             }
             if *applied && !take {
                 provisional = provisional.or(Some(msg.place.seq));

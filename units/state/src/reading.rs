@@ -96,22 +96,26 @@ impl Reading {
         self.now().beside = true;
         Beside(self)
     }
-    /// Wait until the next entry of the index may be read.
+    /// Wait until the next entry of the index may be read. The turn is taken only as it
+    /// comes, so a wait that is dropped, or that ends late, leaves none behind.
     pub async fn turn(&self, clock: &dyn Clock) {
         let Some(reads) = self.beside_reads else {
             return;
         };
-        let at = {
-            let mut now = self.now();
-            if !now.beside {
-                return;
-            }
-            let time = clock.now();
-            let at = now.turn.map_or(time, |next| next.max(time - LAG));
-            now.turn = Some(at + reads.gap());
-            at
-        };
-        if at > clock.now() {
+        loop {
+            let at = {
+                let mut now = self.now();
+                if !now.beside {
+                    return;
+                }
+                let time = clock.now();
+                let at = now.turn.map_or(time, |next| next.max(time - LAG));
+                if at <= time {
+                    now.turn = Some(at + reads.gap());
+                    return;
+                }
+                at
+            };
             clock.until(at).await;
         }
     }

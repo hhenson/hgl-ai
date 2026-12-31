@@ -186,35 +186,42 @@ async fn a_retry_that_commits_after_its_epoch_began_is_not_missed() {
     let mut unskip = skip.clone();
     unskip["body"]["way"] = json!("unskip");
     unskip["body"]["request"] = json!("give-again");
-    let (bus, old, new, _) = pair();
-    let (_, whole) = context();
-    let (first, one) = (of("old"), Projector::default());
-    let both = async |event: Value, seq: u64| {
-        apply(&first, &old, event.clone(), seq).await;
-        apply(&one, &whole, event, seq).await;
-    };
-    both(issue(101), 1).await;
-    both(skip, 2).await;
-    both(issue(103), 3).await;
-    let second = of("new");
-    let commit = bus.gate("put:doc.state.event.00000000000000000001");
-    let ((), ()) = tokio::join!(both(issue(101), 1), async {
-        commit.reached().await;
-        assert_eq!(round(&second, &new).await, read(3, 3));
-        commit.open();
-    });
-    // The saved picture is of the epoch that still holds, and without the event.
-    assert!(usable(&old, "new").await);
-    assert_eq!(round(&second, &new).await.waits, Some(1));
-    // Also for one that begins at that picture.
-    let restarted = of("new");
-    let found = round(&restarted, &new).await;
-    assert_eq!((found.added, found.waits), (3, Some(1)));
-    both(unskip, 4).await;
-    assert_eq!(round(&second, &new).await, read(4, 4));
-    apply(&of("new"), &new, issue(105), 5).await;
-    apply(&one, &whole, issue(105), 5).await;
-    assert_eq!(picture(&old).await, picture(&whole).await);
+    let mut again = issue(101);
+    again["env"]["id"] = json!("event-1");
+    let again = serde_json::to_vec(&again).unwrap();
+    // The index can have the same ID at a second place, which is not given again.
+    let again = Message::decode(&again, Place::new("EVT", 2)).unwrap();
+    for second_place in [msg(issue(102), 2), again] {
+        let (bus, old, new, _) = pair();
+        let (_, whole) = context();
+        let (first, one) = (of("old"), Projector::default());
+        let both = async |m: Message| {
+            assert_eq!(first.handle(&old, &m).await, Handled::Done);
+            assert_eq!(one.handle(&whole, &m).await, Handled::Done);
+        };
+        both(msg(issue(101), 1)).await;
+        both(second_place).await;
+        both(msg(skip.clone(), 3)).await;
+        both(msg(issue(103), 4)).await;
+        let second = of("new");
+        let commit = bus.gate("put:doc.state.event.00000000000000000001");
+        let ((), ()) = tokio::join!(both(msg(issue(101), 1)), async {
+            commit.reached().await;
+            assert_eq!(round(&second, &new).await, read(4, 4));
+            commit.open();
+        });
+        // The saved picture is of the epoch that still holds, and without the event.
+        assert!(usable(&old, "new").await);
+        assert_eq!(round(&second, &new).await.waits, Some(1));
+        // Also for one that begins at that picture.
+        let found = round(&of("new"), &new).await;
+        assert_eq!((found.added, found.waits), (4, Some(1)));
+        both(msg(unskip.clone(), 5)).await;
+        assert_eq!(round(&second, &new).await, read(5, 5));
+        apply(&of("new"), &new, issue(105), 6).await;
+        apply(&one, &whole, issue(105), 6).await;
+        assert_eq!(picture(&old).await, picture(&whole).await);
+    }
 }
 
 #[tokio::test]
@@ -428,6 +435,43 @@ async fn the_setting_limits_the_reads_of_the_index() {
         assert_eq!(futures::poll!(&mut reading).is_ready(), seq == 4);
         assert_eq!(entries(&counted), [seq]);
     }
+}
+
+#[tokio::test]
+async fn a_late_wake_lets_one_read_go_and_not_all_that_were_due() {
+    let events = (1..=4).map(|n| issue(100 + n)).collect();
+    let (clock, c, counted, _, second) = limited(events, 1).await;
+    let mut reading = Box::pin(round(&second, &c));
+    assert!(futures::poll!(&mut reading).is_pending());
+    assert_eq!(entries(&counted), [1]);
+    clock.advance(chrono::Duration::seconds(3));
+    assert!(futures::poll!(&mut reading).is_pending());
+    assert_eq!(entries(&counted), [2]);
+    // It catches up on a tenth of a second at most.
+    for (seq, wait) in [(3, 900), (4, 1_000)] {
+        clock.advance(chrono::Duration::milliseconds(wait - 1));
+        assert!(futures::poll!(&mut reading).is_pending());
+        assert!(entries(&counted).is_empty(), "{seq}");
+        clock.advance(chrono::Duration::milliseconds(1));
+        assert_eq!(futures::poll!(&mut reading).is_ready(), seq == 4);
+        assert_eq!(entries(&counted), [seq]);
+    }
+}
+
+#[tokio::test]
+async fn a_round_that_is_dropped_leaves_no_turns_taken() {
+    let events = (1..=4).map(|n| issue(100 + n)).collect();
+    let (clock, c, counted, _, second) = limited(events, 1).await;
+    let mut dropped = Box::pin(round(&second, &c));
+    assert!(futures::poll!(&mut dropped).is_pending());
+    drop(dropped);
+    assert_eq!(entries(&counted), [1]);
+    let mut reading = Box::pin(round(&second, &c));
+    assert!(futures::poll!(&mut reading).is_pending());
+    assert!(entries(&counted).is_empty());
+    clock.advance(chrono::Duration::seconds(1));
+    assert!(futures::poll!(&mut reading).is_pending());
+    assert_eq!(entries(&counted), [1]);
 }
 
 #[tokio::test]
