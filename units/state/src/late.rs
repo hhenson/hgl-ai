@@ -16,7 +16,7 @@ pub(super) enum Link {
 }
 
 /// The picture before the first event needing `link`, at `place`. It is
-/// without the IDs, which the later picture has too. The tasks and documents
+/// without the IDs and `stored`, which the later picture has too. The tasks and documents
 /// are shared until they change.
 #[derive(Clone)]
 pub(super) struct Point {
@@ -70,6 +70,7 @@ impl Picture {
     fn keep_link(&mut self, e: &Event, link: Link) {
         let ids = std::mem::take(&mut self.ids);
         let dirty = std::mem::take(&mut self.dirty);
+        let stored = std::mem::take(&mut self.stored);
         let mut points = std::mem::take(&mut self.points);
         if points.len() == POINTS {
             points.remove(0);
@@ -81,6 +82,7 @@ impl Picture {
         });
         self.ids = ids;
         self.dirty = dirty;
+        self.stored = stored;
         self.points = points;
     }
 
@@ -183,6 +185,7 @@ pub(super) async fn refold(
     new.ids = old.ids;
     new.ids.retain(|_, seq| *seq < from);
     new.points = old.points;
+    new.stored = old.stored;
     new.writer = old.writer;
     new.last_excluded = old.last_excluded;
     // A copy made while a retry was folded has the mark of that delivery.

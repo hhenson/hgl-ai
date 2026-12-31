@@ -678,6 +678,13 @@ struct Picture {
     whole: bool,
     #[serde(skip)]
     dirty: BTreeSet<String>,
+    // What this fold left in the hub: the mark of each document that it wrote
+    // or found right.
+    #[serde(skip)]
+    stored: BTreeMap<String, String>,
+    // Another fold can have written documents since the picture was saved.
+    #[serde(skip)]
+    compare: bool,
     // The last event that a full read left out.
     last_excluded: Option<Value>,
     // Pictures from before events missing a PR owner or build source, by place.
@@ -1207,24 +1214,29 @@ async fn restore(
     cause: Option<&Message>,
     reading: &Reading,
 ) -> Result<Picture> {
-    let writer = rebuild::claim_writer(hub, false).await?.0;
+    let writer = rebuild::claim_writer(hub, Some(&reading.fold)).await?.0;
     let starting = cause.is_none();
     let why = match saved::resume(hub, delivering, None, starting, reading).await? {
         Ok(mut picture) => {
             picture.writer = writer;
-            if picture.pending_tail.is_none()
-                || !repair_partial(hub, &mut picture, &BTreeMap::new(), reading).await?
+            if picture.pending_tail.is_some()
+                && repair_partial(hub, &mut picture, &BTreeMap::new(), reading).await?
             {
+                "an interrupted last event wrote outside the saved picture".into()
+            } else if picture.compare
+                && let Some(key) = mend_other(hub, &mut picture, reading).await?
+            {
+                format!("another build wrote {key} otherwise")
+            } else {
                 return Ok(picture);
             }
-            "an interrupted last event wrote outside the saved picture".into()
         }
         Err(why) => why,
     };
     reading.whole(&why, cause);
     // What made the saved picture unfit can be this delivery, which is not
     // committed yet. Once it is, nothing else would tell.
-    saved::discard(hub).await?;
+    saved::discard(hub, &reading.fold).await?;
     let mut picture = Picture {
         writer,
         ..Default::default()
@@ -1499,9 +1511,7 @@ async fn repair_partial(
 ) -> Result<bool> {
     use futures::{StreamExt, stream};
 
-    for kind in [
-        "thread", "timeline", "task", "pr", "seat", "host", "unit", "usual", "day",
-    ] {
+    for kind in KINDS {
         if picture.pending_tail.is_none() && !picture.retires(kind) {
             continue;
         }
@@ -1546,13 +1556,8 @@ async fn repair_partial(
                 // existed before the interrupted write.
                 return Ok(true);
             }
-            let covered = picture.whole
-                && picture.retires(kind)
-                && picture
-                    .ids
-                    .get(id)
-                    .is_some_and(|seq| previous["place"] == *seq);
-            if !withdrawn && (pending || covered) {
+            let covered = picture.whole && picture.would_withdraw(kind, &old.value);
+            if covered || pending && !withdrawn {
                 picture.withdraw(key, kind, &old.value, excluded.get(id));
             }
         }
@@ -1560,7 +1565,65 @@ async fn repair_partial(
     Ok(false)
 }
 
+const KINDS: [&str; 9] = [
+    "thread", "timeline", "task", "pr", "seat", "host", "unit", "usual", "day",
+];
+
+// After another fold wrote: have the next `publish` write each document that is
+// not as this one left it. Some: one whose value only a full read finds.
+async fn mend_other(
+    hub: &dyn Hub,
+    picture: &mut Picture,
+    reading: &Reading,
+) -> Result<Option<String>> {
+    use futures::{StreamExt, stream};
+
+    let mut usual: BTreeMap<_, _> = picture.usual.all(reading.shown).into_iter().collect();
+    for kind in KINDS {
+        let mut keys = hub.doc_keys(&format!("doc.state.{kind}.")).await?;
+        // The later events give the dirty ones.
+        keys.retain(|key| !picture.dirty.contains(key) && !days::past(key, hub.clock().now()));
+        let (what, total) = (format!("{kind} documents compared"), keys.len());
+        let requests = keys
+            .into_iter()
+            .enumerate()
+            .map(|(n, key)| read_named_doc(hub, key, n));
+        let mut reads = stream::iter(requests).buffered(INDEX_READS).boxed();
+        while let Some(row) = reads.next().await {
+            let (n, key, found) = row?;
+            reading.step(&what, n, total).await;
+            let Some(found) = found else { continue };
+            let known = picture.stored.get(&key);
+            if known.is_some_and(|known| *known == saved::mark(&found.value)) {
+                continue;
+            }
+            if let Some(doc) = usual.remove(&key) {
+                picture.docs.insert(key.clone(), Arc::new(doc));
+            }
+            if picture.docs.contains_key(&key) {
+                picture.dirty.insert(key);
+            } else if known.is_some() || picture.would_withdraw(kind, &found.value) {
+                return Ok(Some(key));
+            }
+        }
+    }
+    picture.compare = false;
+    // The next start need not compare again.
+    picture.resave = true;
+    Ok(None)
+}
+
 impl Picture {
+    // Whether a full read that does not give this document withdraws it.
+    fn would_withdraw(&self, kind: &str, old: &Value) -> bool {
+        let folded = &old["folded"];
+        old["withdrawn"] != true
+            && self.retires(kind)
+            && self
+                .ids
+                .get(text(&folded["id"]))
+                .is_some_and(|seq| folded["place"] == *seq)
+    }
     fn is_pending_fold(&self, folded: &Value) -> bool {
         self.pending_tail
             .as_ref()
@@ -1649,16 +1712,17 @@ async fn publish(hub: &dyn Hub, picture: &mut Picture, reading: &Reading) -> Res
     for (n, k) in keys.into_iter().enumerate() {
         reading.step("documents compared", n, total).await;
         let new = &picture.docs[k];
+        let mut mark = saved::mark(new);
         let old = hub.doc_get(k).await?;
         check_writer(hub, picture.writer).await?;
         match old {
-            Some(old) if old.value == **new => continue,
+            Some(old) if old.value == **new => {}
             // Its events can be gone. Only one that is new to it changes it.
             Some(old)
                 if days::past(k, hub.clock().now())
                     && old.value["folded"]["place"].as_u64() >= new["folded"]["place"].as_u64() =>
             {
-                continue;
+                mark = saved::mark(&old.value);
             }
             Some(old) => {
                 ensure!(
@@ -1672,6 +1736,7 @@ async fn publish(hub: &dyn Hub, picture: &mut Picture, reading: &Reading) -> Res
                 hub.doc_create(k, Value::clone(new)).await?;
             }
         }
+        picture.stored.insert(k.clone(), mark);
     }
     picture.dirty.clear();
     Ok(())
@@ -1694,6 +1759,15 @@ impl Projector {
     pub fn saving_every(events: u64) -> Self {
         Self(Arc::new(Inner {
             every: saved::Every(events),
+            ..Default::default()
+        }))
+    }
+
+    /// As [`Projector::saving_every`], for a build whose fold is named `fold`.
+    pub fn saving_as(fold: &str, events: u64) -> Self {
+        Self(Arc::new(Inner {
+            every: saved::Every(events),
+            reading: Reading::of(saved::Fold(fold.into())),
             ..Default::default()
         }))
     }
@@ -1929,7 +2003,7 @@ impl Projector {
         *guard = None;
         // A rebuild folds everything again, and so does the event after it.
         // A failure here is no refusal of the request.
-        let _ = saved::discard(hub).await;
+        let _ = saved::discard(hub, &self.0.reading.fold).await;
         rebuild::run(hub, req, ov).await
     }
 }

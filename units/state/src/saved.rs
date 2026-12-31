@@ -1,15 +1,17 @@
 //! The picture as it was after some event, so that a restart folds only what
-//! came later. It is a copy: where it does not fit the index or this fold,
-//! the whole index is read again.
+//! came later. It is a copy: where it does not fit the index, the whole index
+//! is read again.
 //!
-//! `doc.state.picture.head` names the parts of one picture in order. A part
-//! is named by its digest, so one that did not change is not written again,
-//! and the head always names whole parts of one save.
+//! Each fold has its own, so that a way back to an earlier build finds the
+//! picture of that build. `doc.state.picture.head.<fold>` names the parts of
+//! one picture in order. A part is named by its digest, so one that did not
+//! change is not written again, also where two folds share it, and the head
+//! always names whole parts of one save.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-const HEAD: &str = "doc.state.picture.head";
+const HEADS: &str = "doc.state.picture.head.";
 const PARTS: &str = "doc.state.picture.";
 // As a string in JSON a part can take twice its size, below the hub's limit.
 const PART_BYTES: usize = 500 * 1024;
@@ -18,7 +20,17 @@ const PART_BYTES: usize = 500 * 1024;
 const GROUP: u64 = 50;
 /// The sources and schemas that decide what a fold gives (build.rs). A build
 /// that folds differently must fold the stored events again.
-pub(super) const FOLD: &str = env!("HGL_STATE_FOLD");
+pub(super) struct Fold(pub String);
+impl Default for Fold {
+    fn default() -> Self {
+        Self(env!("HGL_STATE_FOLD").into())
+    }
+}
+impl Fold {
+    fn head(&self) -> String {
+        format!("{HEADS}{}", self.0)
+    }
+}
 
 /// The events between two saves, and so about the most that a start reads.
 pub(super) struct Every(pub u64);
@@ -30,9 +42,11 @@ impl Default for Every {
 
 #[derive(Serialize, Deserialize)]
 struct Head {
-    fold: String,
     through: u64,
     entries: u64,
+    /// Another fold can have written documents since: `compare_next`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    compare: bool,
     sections: Vec<Section>,
 }
 #[derive(Serialize, Deserialize)]
@@ -51,16 +65,13 @@ pub(super) async fn resume(
     reading: &Reading,
 ) -> Result<Result<Picture, String>> {
     let no = |why: &str| Ok(Err(why.to_owned()));
-    let Some(doc) = hub.doc_get(HEAD).await? else {
-        return no("no picture is saved");
+    let Some(doc) = hub.doc_get(&reading.fold.head()).await? else {
+        return no("no picture of this fold is saved");
     };
     let Ok(head) = serde_json::from_value::<Head>(doc.value) else {
         return no("the saved picture was set aside");
     };
     let is_covered = |seq: Option<u64>| seq.is_some_and(|seq| seq <= head.through);
-    if head.fold != FOLD {
-        return no("the saved picture is of a build that folds otherwise");
-    }
     if is_covered(delivering) || is_covered(before) {
         return no("the event comes before the end of the saved picture");
     }
@@ -105,6 +116,7 @@ pub(super) async fn resume(
             && !relinked.table.moved
         {
             relinked.pending_tail = pending_tail;
+            relinked.compare = head.compare;
             return Ok(Ok(relinked));
         }
         reading.began(String::new());
@@ -119,6 +131,7 @@ pub(super) async fn resume(
         why = Some("a later link moves an event from one task to another".into());
     }
     picture.pending_tail = pending_tail;
+    picture.compare = head.compare;
     Ok(match why {
         Some(why) => {
             reading.began(String::new());
@@ -172,14 +185,20 @@ async fn load(hub: &dyn Hub, head: &Head, reading: &Reading) -> Result<Option<Pi
     Ok(picture)
 }
 
-/// Write `picture`, whose documents and index entries are all written.
+/// Write `picture`, whose documents and index entries are all written. Of the
+/// other folds' pictures, the one that reaches furthest stays.
 pub(super) async fn save(hub: &dyn Hub, picture: &Picture, reading: &Reading) -> Result<()> {
     // Read before the check of the writer. A writer that takes over later and
     // discards the head makes the write below fail.
-    let old = hub.doc_get(HEAD).await?;
+    let own = reading.fold.head();
+    let old = hub.doc_get(&own).await?;
     check_writer(hub, picture.writer).await?;
-    let mut there: BTreeSet<String> = hub.doc_keys(PARTS).await?.into_iter().collect();
-    there.remove(HEAD);
+    let (mut heads, there): (BTreeSet<String>, BTreeSet<_>) = hub
+        .doc_keys(PARTS)
+        .await?
+        .into_iter()
+        .partition(|key| key.starts_with(HEADS));
+    heads.remove(&own);
     let mut used = BTreeSet::new();
     let mut sections = Vec::new();
     let texts = split(picture)?;
@@ -204,18 +223,37 @@ pub(super) async fn save(hub: &dyn Hub, picture: &Picture, reading: &Reading) ->
         sections.push(Section { name, parts });
     }
     let head = serde_json::to_value(Head {
-        fold: FOLD.into(),
         through: picture.through,
         entries: picture.entries,
+        compare: false,
         sections,
     })?;
     match old {
-        Some(old) => hub.doc_update(HEAD, head, old.revision).await?,
-        None => hub.doc_create(HEAD, head).await?,
+        Some(old) => hub.doc_update(&own, head, old.revision).await?,
+        None => hub.doc_create(&own, head).await?,
     };
     // With no head before, a writer that took over had none to discard.
     if !owns(hub, picture.writer).await? {
-        return discard(hub).await;
+        return discard(hub, &reading.fold).await;
+    }
+    let mut others = Vec::new();
+    for key in heads {
+        if let Some(doc) = hub.doc_get(&key).await? {
+            // One that was discarded has no parts.
+            let head = serde_json::from_value::<Head>(doc.value).ok();
+            let through = head.as_ref().map(|head| head.through);
+            others.push((through, doc.revision, key, head));
+        }
+    }
+    others.sort_by_key(|(through, revision, ..)| (*through, revision.0));
+    if let Some((.., head)) = others.pop_if(|(through, ..)| through.is_some()) {
+        let sections = head.into_iter().flat_map(|head| head.sections);
+        let parts = sections.flat_map(|section| section.parts);
+        used.extend(parts.map(|part| format!("{PARTS}{part}")));
+    }
+    // A head goes before its parts, so that none is left without them.
+    for (_, revision, key, _) in others {
+        hub.doc_delete(&key, revision).await?;
     }
     for key in there.difference(&used) {
         if let Some(doc) = hub.doc_get(key).await? {
@@ -225,14 +263,24 @@ pub(super) async fn save(hub: &dyn Hub, picture: &Picture, reading: &Reading) ->
     Ok(())
 }
 
-/// No start uses the saved picture after this. The next save removes its parts.
-pub(super) async fn discard(hub: &dyn Hub) -> Result<()> {
-    while let Some(doc) = hub.doc_get(HEAD).await? {
-        // Written also over one discarded before: a save under way must fail.
-        match hub
-            .doc_update(HEAD, json!({"discarded":true}), doc.revision)
-            .await
-        {
+/// No start uses the saved picture of `fold` after this. The next save removes
+/// its parts.
+pub(super) async fn discard(hub: &dyn Hub, fold: &Fold) -> Result<()> {
+    rewrite(hub, fold, |head| *head = json!({"discarded":true})).await
+}
+
+/// Another build wrote documents after the saved picture of `fold`. Until the
+/// next save, each start from it compares them all.
+pub(super) async fn compare_next(hub: &dyn Hub, fold: &Fold) -> Result<()> {
+    rewrite(hub, fold, |head| head["compare"] = json!(true)).await
+}
+
+async fn rewrite(hub: &dyn Hub, fold: &Fold, change: fn(&mut Value)) -> Result<()> {
+    let key = fold.head();
+    while let Some(mut doc) = hub.doc_get(&key).await? {
+        change(&mut doc.value);
+        // Written also where nothing changes: a save under way must fail.
+        match hub.doc_update(&key, doc.value, doc.revision).await {
             Err(HubError::Conflict { .. }) => {}
             written => return Ok(written.map(drop)?),
         }
@@ -242,6 +290,12 @@ pub(super) async fn discard(hub: &dyn Hub) -> Result<()> {
 
 fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text))
+}
+/// Of a document in the hub. Half a digest tells two of them apart.
+pub(super) fn mark(doc: &Value) -> String {
+    let mut mark = digest(&doc.to_string());
+    mark.truncate(32);
+    mark
 }
 
 fn pieces(mut text: &str) -> Vec<&str> {
@@ -265,6 +319,8 @@ fn split(picture: &Picture) -> Result<SectionTexts> {
     let mut work = BTreeMap::new();
     let mut threads = BTreeMap::new();
     let mut out = split_picture(picture, &mut work, &mut threads)?;
+    let stored = serde_json::to_string(&picture.stored)?;
+    out.push(("stored".into(), stored.into()));
     // Unchanged documents stay in the hub. For a rewind, retain the values
     // on both sides of each point for keys that changed across any point.
     let mut changed = BTreeSet::new();
@@ -441,6 +497,7 @@ fn join_picture<'a>(
                 let ids: Vec<(u64, String)> = serde_json::from_str(&section_text(parts, texts))?;
                 picture.ids = ids.into_iter().map(|(seq, id)| (id, seq)).collect();
             }
+            "stored" => picture.stored = serde_json::from_str(&section_text(parts, texts))?,
             "days" => picture.days = serde_json::from_str(&section_text(parts, texts))?,
             "work" => shared_rows(parts, texts, &mut groups.work, &mut picture.work)?,
             "threads" => shared_rows(parts, texts, &mut groups.threads, &mut picture.threads)?,

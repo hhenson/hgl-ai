@@ -557,7 +557,7 @@ async fn attempt_parts(
         }
     };
 
-    let writer = claim_writer(hub, true).await?;
+    let writer = claim_writer(hub, None).await?;
     let mut picture = Picture {
         writer: writer.0,
         ..Default::default()
@@ -617,24 +617,27 @@ async fn attempt_parts(
 
 // Preserve the pending request across the generation change. Merely reading
 // the old target cannot fence a write already in flight on the old owner.
-pub(super) async fn claim_writer(hub: &dyn Hub, preparing: bool) -> Result<Revision> {
-    let next = if preparing {
-        json!({"preparing":true})
-    } else {
-        json!({"fold":saved::FOLD})
+pub(super) async fn claim_writer(hub: &dyn Hub, fold: Option<&saved::Fold>) -> Result<Revision> {
+    // Without a fold it only prepares.
+    let next = match fold {
+        Some(fold) => json!({"fold":fold.0}),
+        None => json!({"preparing":true}),
     };
     let Some(writer) = hub.doc_get(WRITER).await? else {
         return Ok(hub.doc_create(WRITER, next).await?);
     };
-    // A build that knows no saved picture claims without a fold, and can have
-    // written every document by its own. Only a full read mends those.
-    if !preparing && writer.value["fold"] != saved::FOLD {
-        saved::discard(hub).await?;
+    // Another build can have written every document by its own fold. Its
+    // saved picture stays, and this one's is compared with the documents. That
+    // is noted before the claim: a start cut short leaves it to the next.
+    if let Some(fold) = fold
+        && writer.value["fold"] != fold.0.as_str()
+    {
+        saved::compare_next(hub, fold).await?;
     }
     // Preparations only read the fold. Share this generation so two
     // redeliveries cannot continually invalidate each other's replay.
     // Installing a target write below still requires an exclusive CAS.
-    if preparing && writer.value == next {
+    if fold.is_none() && writer.value == next {
         return Ok(writer.revision);
     }
     let Some(id) = writer.value["rebuild"].as_str() else {
@@ -747,7 +750,7 @@ async fn attempt(
         _ => {}
     }
 
-    let writer = claim_writer(hub, true).await?;
+    let writer = claim_writer(hub, None).await?;
     let mut picture = Picture::default();
     // The kit answers no health while a request of it runs, so only the log
     // tells of this one.
