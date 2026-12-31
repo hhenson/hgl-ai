@@ -161,6 +161,11 @@ impl Resume {
         let mut consumers = vec![Vec::new(); steps.len()];
         let mut pending = Vec::new();
         for (i, (step, how)) in steps.iter().enumerate() {
+            // Only the frozen plan excludes a node. A runnable step that
+            // was blocked in the previous attempt still needs its inputs.
+            if how.is_skipped() {
+                continue;
+            }
             indices.insert(step.name.as_str(), i);
             for need in step.needs() {
                 if let crate::recipe::Need::Step(name) = need
@@ -170,7 +175,7 @@ impl Resume {
                     consumers[dep].push(i);
                 }
             }
-            if !how.is_skipped() && !self.passed(&step.name) {
+            if !self.passed(&step.name) {
                 pending.push((i, true));
             }
         }

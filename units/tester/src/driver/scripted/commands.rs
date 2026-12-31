@@ -30,6 +30,43 @@ fn run<const WIDTH: usize>(build: &Build, cancel: &Cancel) -> (Summary, Vec<Stri
 }
 
 #[test]
+fn a_skipped_consumer_cannot_pull_an_independent_pass_into_a_ready_retry() {
+    use crate::plan::resume::Resume;
+    use StepStatus::{Pass, Skipped};
+    use serde_json::json;
+
+    let mut build = Build::new(&[("a", &[]), ("b", &[]), ("c", &["a", "b"])]);
+    build.opts.release = true;
+    build.opts.ready = true;
+    build.recipe.steps[2].on = Some(vec![crate::recipe::StepTrigger::Nightly]);
+    let mut source = json!({"id":"first","steps":[
+        {"name":"a","status":"not-run"},
+        {"name":"b","status":"pass","unchanged":false},
+        {"name":"c","status":"skipped","trigger_skip":"trigger-mismatch"}
+    ]});
+    let mut plan =
+        json!([{"name":"a"},{"name":"b"},{"name":"c","trigger_skip":"trigger-mismatch"}]);
+    build.opts.plan = Some(serde_json::from_value(plan.clone()).unwrap());
+    build.opts.resume = Some(Resume::from_run(&source).unwrap());
+    let (result, ran) = run::<1>(&build, &Cancel::default());
+    assert_eq!(ran, ["a"]);
+    assert_eq!(result.status, BuildStatus::Pass);
+    assert_eq!(statuses(&result), [Pass, Pass, Skipped]);
+    assert_eq!(result.steps[1].carried_from.as_deref(), Some("first"));
+
+    // If C was merely blocked by A, it needs B's files on the retry.
+    build.recipe.steps[2].on = None;
+    plan[2] = json!({"name":"c"});
+    source["steps"][2] =
+        json!({"name":"c","status":"skipped","reason":"needs step a, which did not pass"});
+    build.opts.plan = Some(serde_json::from_value(plan).unwrap());
+    build.opts.resume = Some(Resume::from_run(&source).unwrap());
+    let (result, ran) = run::<1>(&build, &Cancel::default());
+    assert_eq!(ran, ["a", "b", "c"]);
+    assert_eq!(statuses(&result), [Pass, Pass, Pass]);
+}
+
+#[test]
 fn a_command_that_cannot_start_fails_the_run_before_any_step_starts() {
     use StepStatus::{Fail, NotRun};
     let build = build(
