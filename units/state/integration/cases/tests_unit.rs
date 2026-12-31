@@ -74,6 +74,17 @@ async fn a_command_in_a_turn_reads_by_its_relay_and_sends_no_override() {
     let (code, out, err) = program(&turn, &rebuild).await;
     assert_eq!((code, &*out), (EXIT_FAIL, ""));
     assert!(err.contains("may not send req.state.override"), "{err}");
+    assert!(!err.contains("unknown") && !err.contains("--id"), "{err}");
+    let (code, out, _) = program(&turn, &[rebuild.as_slice(), &["--json"]].concat()).await;
+    assert_eq!(code, EXIT_FAIL);
+    let error: Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("may not send req.state.override")
+    );
+    assert!(error.get("value").is_none(), "{error}");
     assert!(bus.stored().is_empty());
 
     // Without a relay the host file names the hub, and for the service always.

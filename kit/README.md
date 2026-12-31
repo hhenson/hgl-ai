@@ -21,7 +21,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
 | `tuning` | `[bridge.tuning]` of the host file, for the bridge and install: the defaults, the rules and their constants. `Tuning::from_table` reads and checks it; an error names the key and no value. |
 | `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM. |
-| `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. |
+| `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. In a stamped build its JSON health states `running_commit`, as a service's does. |
 | `command_path` | Lexical slash paths for comparing command words with tracked or packed files. |
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
@@ -60,6 +60,8 @@ test `MemoryHub::remake_stream` does that, and `cut("stream:<stream>", n)` fails
 again, or put back from an older copy, its revisions start again, so the watch ends with
 an error and never goes on in the new one: open another and read the document again. Only
 its consumer lost, a watch goes on after the last revision that it gave.
+On reconnect the watch ends with an error because restored files can reuse both
+the creation time and revision. A fetch rebuilds its index on the new connection.
 `Hub::doc_watch_all("doc.state.task.")` does the same for every document under a prefix,
 with one reader on the hub: the current value of each, then each write and deletion.
 
@@ -199,6 +201,10 @@ relay (`cmd.bridge.relay.v2`), with the token of `HGL_AI_NOTE_TOKEN`: `settings`
 called and no credential is read. Without it `settings` gives the hub, as in every turn of
 v2. A relay that is named and cannot be used is an error. A service connects by itself and
 never calls this.
+
+Each relay document read or list has 30 seconds to connect and get an answer.
+Set `HGL_AI_RELAY_READ_WAIT_S` to a positive whole number of seconds to change
+that limit. Expiry gives `Unreachable`. Requests keep their own deadlines.
 
 | Through the relay | |
 | --- | --- |
@@ -404,8 +410,9 @@ stop_for = "60s"   # the default; from 1s to 3600s
   `stop_in_time` at the signal: the same stop, with `stop_for` (hgl-ai#5062). `stop` has no
   limit, and `stop_unless` has the program's own. To begin a stop without a limit and
   start `stop_for` if SIGTERM arrives during it, pass the signal future to
-  `stop_in_time_on`. Only `join` installs a listener. One that only
-  awaits `Running::wait` is ended by the signal at once.
+  `stop_in_time_on`. To drain with `stop_for` and still end at once where a lease
+  is lost, pass the loss to `stop_in_time_unless`: `None` says that it ended so. Only `join`
+  installs a listener. One that only awaits `Running::wait` is ended by the signal at once.
 - Where a former process still holds a message, as where it was killed, or the hub gave one
   to its last pull after its end, the check `messages` of health warns: `waits for a message
   that the former process holds, until TIME`. That is for what the service consumes, once a
