@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use hgl_ai_kit::{
     Answer, Clock, Deliveries, Doc, Draft, Held, Hub, Message, Place, Revision, Revisions, Seat,
-    SendReceipt, Time, hub::Result,
+    SendReceipt, StreamState, Time, hub::Result,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -107,6 +107,9 @@ impl Hub for Standby {
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.hub.settled(identity, durable, place).await
     }
+    async fn stream_state(&self, of: &str) -> Result<StreamState> {
+        self.hub.stream_state(of).await
+    }
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
         self.hub.doc_get(name).await
     }
@@ -122,6 +125,9 @@ impl Hub for Standby {
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
         self.hub.doc_delete(name, revision).await
     }
+    async fn doc_purge_before(&self, name: &str, keep: Revision, created: Time) -> Result<()> {
+        self.hub.doc_purge_before(name, keep, created).await
+    }
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
         self.hub.doc_watch(name).await
     }
@@ -133,5 +139,77 @@ impl Hub for Standby {
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::{Ctx, Handled, Service, Unit, hub::memory::MemoryHub};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Recovers(AtomicBool);
+
+    #[async_trait]
+    impl Unit for Recovers {
+        async fn handle(&self, _: &Ctx, _: &Message) -> Handled {
+            if self.0.swap(false, Ordering::Relaxed) {
+                Handled::Stuck("waiting to recover".into())
+            } else {
+                Handled::Done
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn standby_trims_recovered_history_after_ack() {
+        let (memory, clock) = MemoryHub::scripted();
+        memory.unit("tester", "tester", false);
+        let hub = Arc::new(memory.connect("tester"));
+        let root = tempfile::tempdir().unwrap();
+        let settings = json!({"host":"test-a","root":root.path()});
+        let worker = Worker::new(Lane::new(serde_json::from_value(settings).unwrap()).unwrap());
+        let (standby, open) = worker.standby(hub.clone()).unwrap();
+        open.send(true).unwrap();
+
+        let subject = "evt.tester.recovery";
+        let sent = hub.publish(Draft::new(subject, json!({}))).await.unwrap();
+        let name = format!("doc.tester.stuck.{}", sent.id);
+        let ack = memory.gate(&format!("ack:{}", sent.place));
+        let mut service = Service::new("tester", "v1", standby)
+            .boot(clock.now(), None)
+            .started(clock.now())
+            .consume(&[subject])
+            .start(Recovers(true.into()))
+            .await
+            .unwrap();
+
+        service.wait(|s| s.stuck.is_some()).await;
+        let stuck = hub.doc_get(&name).await.unwrap().unwrap();
+        clock.advance(chrono::Duration::seconds(30));
+        ack.reached().await;
+
+        let past = hub.doc_get(&name).await.unwrap().unwrap();
+        assert_eq!(past.value["hold"], "past");
+        assert_eq!(
+            hub.doc_get_at(&name, stuck.revision).await.unwrap(),
+            Some(stuck.clone())
+        );
+        let mut value = past.value.clone();
+        value["newer"] = json!({"message": "keep the whole document"});
+        let revision = hub.doc_update(&name, value, past.revision).await.unwrap();
+        let newer = hub.doc_get(&name).await.unwrap().unwrap();
+        assert_eq!(newer.revision, revision);
+
+        ack.open();
+        service.wait(|s| !s.handled.is_empty()).await;
+
+        assert_eq!(hub.doc_get_at(&name, stuck.revision).await.unwrap(), None);
+        assert_eq!(
+            hub.doc_get_at(&name, past.revision).await.unwrap(),
+            Some(past)
+        );
+        assert_eq!(hub.doc_get(&name).await.unwrap(), Some(newer));
     }
 }
