@@ -29,11 +29,19 @@ impl Manifest {
         self.parts.iter().chain(&self.comparisons)
     }
 
-    async fn read<T: DeserializeOwned>(self, hub: &dyn Hub) -> Result<T> {
-        let mut record = match self.inline {
-            Some(record) => record,
-            None => read_parts(hub, &self.parts).await?,
-        };
+    async fn metadata(&mut self, hub: &dyn Hub) -> Result<Value> {
+        match self.inline.take() {
+            Some(record) => Ok(record),
+            None => read_parts(hub, &self.parts).await,
+        }
+    }
+
+    async fn read<T: DeserializeOwned>(mut self, hub: &dyn Hub) -> Result<T> {
+        let record = self.metadata(hub).await?;
+        self.complete(hub, record).await
+    }
+
+    async fn complete<T: DeserializeOwned>(self, hub: &dyn Hub, mut record: Value) -> Result<T> {
         if !self.comparisons.is_empty() {
             *comparisons(&mut record).context("missing comparison slot")? =
                 read_parts(hub, &self.comparisons).await?;
@@ -128,6 +136,31 @@ async fn read_parts(hub: &dyn Hub, names: &[String]) -> Result<Value> {
         text.push_str(part);
     }
     Ok(serde_json::from_str(&text)?)
+}
+
+/// The owning record without its separately stored file comparison.
+/// Backfilling ownership must not require another task's comparison.
+pub(crate) async fn metadata(hub: &dyn Hub, value: Value) -> Result<Value> {
+    Manifest::load(value)?.metadata(hub).await
+}
+
+/// A lost stage CAS can leave a candidate for a different task. Check
+/// ownership before collecting parts or loading the comparison.
+pub(crate) async fn recover_if<T: DeserializeOwned>(
+    hub: &dyn Hub,
+    key: &str,
+    belongs: impl FnOnce(&Value) -> bool,
+) -> Result<Option<T>> {
+    let Some(doc) = hub.doc_get(key).await? else {
+        return Ok(None);
+    };
+    let mut live = Manifest::load(doc.value)?;
+    let record = live.metadata(hub).await?;
+    if !belongs(&record) {
+        return Ok(None);
+    }
+    collect(hub, key, doc.revision, &live).await?;
+    live.complete(hub, record).await.map(Some)
 }
 
 pub(crate) async fn decode<T: DeserializeOwned>(hub: &dyn Hub, value: Value) -> Result<T> {
@@ -244,6 +277,36 @@ pub(crate) async fn save(
     };
     collect(hub, key, revision, &live).await?;
     Ok(revision)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn only_the_matching_task_resumes_collection_on_a_frozen_stage() {
+    let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let hub = memory.connect("coordinator");
+    let key = "doc.coordinator.pull.demo.40";
+    let large = json!({"pull":{"number":40,"files":["x".repeat(MAX_DOC_BYTES / 2)]}});
+    let first = save(&hub, key, None, large).await.unwrap();
+    let parts = prefix(key);
+    let old = hub.doc_keys(&parts).await.unwrap();
+    memory.cut(&old[0], 0);
+    let bound = json!({"issue":12,"pull":{"number":40,"files":[]}});
+    assert!(save(&hub, key, Some(first), bound.clone()).await.is_err());
+
+    // A stale candidate must leave the owner's interrupted cleanup alone.
+    let other = recover_if::<Value>(&hub, key, |s| s["issue"] == 13)
+        .await
+        .unwrap();
+    assert!(other.is_none());
+    assert!(hub.doc_get(&old[0]).await.unwrap().is_some());
+    assert!(hub.doc_get(&mark(key)).await.unwrap().is_some());
+
+    let found = recover_if::<Value>(&hub, key, |s| s["issue"] == 12)
+        .await
+        .unwrap();
+    assert_eq!(found, Some(bound));
+    assert!(hub.doc_keys(&parts).await.unwrap().is_empty());
+    assert!(hub.doc_get(&mark(key)).await.unwrap().is_none());
 }
 
 /// Most records never have a part, and each is read and saved many times for one event.

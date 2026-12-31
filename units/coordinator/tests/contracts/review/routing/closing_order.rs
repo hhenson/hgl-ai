@@ -365,6 +365,13 @@ async fn a_pr_proved_in_a_delivery_that_was_cut_keeps_its_task() {
         let opened = second(pr(19, "opened-with-files", NEXT, Some(12)));
         let cut = service().handle(&ctx, &opened).await;
         assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+        assert!(
+            ctx.hub
+                .doc_get("doc.coordinator.pull-owner.demo.12.41")
+                .await
+                .unwrap()
+                .is_some()
+        );
         let mut ends = [
             pull(20, 40, "pull-request-closed"),
             issue(21, "issue-closed"),
@@ -687,4 +694,31 @@ async fn a_refused_landing_that_finishes_a_new_lifetime_gives_its_room() {
         assert!(answering.findings().is_empty());
     }
     assert!(given >= 1, "no refused landing finished the reading");
+}
+
+#[tokio::test]
+async fn closing_without_a_pr_does_not_need_another_tasks_comparison() {
+    let (p, _, ctx) = coding().await;
+    // A pre-index stage with the owner inline and a lost comparison part.
+    revise(&p, "coordinator", "doc.coordinator.pull.demo.40", |stage| {
+        stage["issue"] = json!(13);
+        stage["pull"]["files"] = Value::Null;
+        *stage = json!({"inline":stage,"parts":[],
+            "comparisons":["doc.coordinator.evidence.missing.0.part"]});
+    })
+    .await;
+    // A losing claim by #12 left a candidate before #13 won the CAS.
+    ctx.hub
+        .doc_create("doc.coordinator.pull-owner.demo.12.40", json!(true))
+        .await
+        .unwrap();
+    play(&ctx, &issue(21, "issue-closed")).await;
+    assert!(ended(&ctx).await);
+    assert!(
+        ctx.hub
+            .doc_get("doc.coordinator.pull-owner.demo.13.40")
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
