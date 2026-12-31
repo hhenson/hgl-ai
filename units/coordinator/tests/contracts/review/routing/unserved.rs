@@ -37,6 +37,25 @@ fn refusal(ready: &Message, to: &str) -> Message {
     m
 }
 
+/// The start of a turn of the implementor, not yet on the hub.
+fn turn_start(event_id: &str, turn: &str) -> Message {
+    let mut m = event("bridge/evt.bridge.turn.v2.examples/ok/started", 0);
+    m.env.id = event_id.into();
+    m.env.about.as_mut().unwrap().issue = Some(12);
+    m.body["id"] = json!(turn);
+    m.body["seat"] = writer(3).body["seat"].clone();
+    m.body["task"] = json!({"repo":"demo","issue":12});
+    m.body["family"] = json!("gpt");
+    m.body["model"] = json!("model-a");
+    m.body["start_head"] = json!(HEAD);
+    m
+}
+
+async fn begins(p: &Player, ctx: &Ctx, started: &mut Message) {
+    inject(p, started);
+    play(ctx, started).await;
+}
+
 fn handed(p: &Player) -> Vec<Message> {
     let mut all = all(p, "evt.coordinator.decision");
     all.retain(|m| m.body["rule"] == "ready-refused");
@@ -320,16 +339,8 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
         if case == "fast-bridge-clock" {
             // An earlier turn whose bridge clock is ahead of the forge's still
             // precedes the refusal in EVT order.
-            let mut early = event("bridge/evt.bridge.turn.v2.examples/ok/started", 0);
-            early.env.id = "started-early-1".into();
-            early.env.about.as_mut().unwrap().issue = Some(12);
-            early.body["id"] = json!("20991225T120000Z-host-a-early");
+            let mut early = turn_start("started-early-1", "20991225T120000Z-host-a-early");
             early.body["started_at"] = json!("20991225T120000Z");
-            early.body["seat"] = writer(3).body["seat"].clone();
-            early.body["task"] = json!({"repo":"demo","issue":12});
-            early.body["family"] = json!("gpt");
-            early.body["model"] = json!("model-a");
-            early.body["start_head"] = json!(HEAD);
             inject(&p, &mut early);
             assert_eq!(pre_upgrade().handle(&ctx, &early).await, Handled::Done);
             revise(&p, "bridge.host-a", IMPL, |d| {
@@ -357,15 +368,7 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
         let mut closed = event("forge/evt.forge.issue.v1.examples/ok/closed", 0);
         closed.env.about.as_mut().unwrap().repo = Some("demo".into());
         closed.body["number"] = json!(12);
-        let mut started = event("bridge/evt.bridge.turn.v2.examples/ok/started", 0);
-        started.env.id = "started-1".into();
-        started.env.about.as_mut().unwrap().issue = Some(12);
-        started.body["id"] = json!("20261220T100000Z-host-a-started-1");
-        started.body["seat"] = writer(3).body["seat"].clone();
-        started.body["task"] = json!({"repo":"demo","issue":12});
-        started.body["family"] = json!("gpt");
-        started.body["model"] = json!("model-a");
-        started.body["start_head"] = json!(HEAD);
+        let mut started = turn_start("started-1", "20261220T100000Z-host-a-started-1");
         match case {
             "stands" | "same-turn-ended" | "withdrawn-reservation" | "fast-bridge-clock" => {
                 if case == "same-turn-ended" {
@@ -455,8 +458,7 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
                 );
             }
             "started-after" => {
-                inject(&p, &mut started);
-                play(&ctx, &started).await;
+                begins(&p, &ctx, &mut started).await;
                 play(&ctx, &m).await;
                 assert!(all(&p, "note.escalate").is_empty());
             }
@@ -655,25 +657,100 @@ async fn unkept(p: &Player) {
     .await;
 }
 
-/// The earlier version told the controller, and the worker's event comes after the
-/// upgrade or waited in the row.
+/// The earlier version told the controller, and the other event comes after the
+/// upgrade or waited in the row. Either of the two can have been the first.
 #[tokio::test]
 async fn a_note_from_before_the_upgrade_is_not_sent_again() {
-    for waited in [false, true] {
+    for (waited, swapped) in [(false, false), (true, false), (false, true), (true, true)] {
         let (p, _, ctx) = coding().await;
         bound(&p, false).await;
         let ready = sent(&p, &ctx, "ready-1").await;
-        let [operator, worker] = both(&p, &ready);
-        play(&ctx, &operator).await;
+        let mut events = both(&p, &ready);
+        if swapped {
+            events.reverse();
+        }
+        let [first, second] = events;
+        play(&ctx, &first).await;
         if waited {
-            assert_eq!(follows().handle(&ctx, &worker).await, Handled::Done);
+            assert_eq!(follows().handle(&ctx, &second).await, Handled::Done);
         }
         unkept(&p).await;
         for _ in 0..2 {
-            play(&ctx, &worker).await;
+            play(&ctx, &second).await;
         }
-        assert_eq!((told(&p), handed(&p).len()), ((0, 1), 1), "{waited}");
+        let at = format!("waited {waited}, swapped {swapped}");
+        assert_eq!((told(&p), handed(&p).len()), ((0, 1), 1), "{at}");
     }
+}
+
+/// The forge was cut between the two, and much else happened meanwhile. What the
+/// recovery reads does not grow with that.
+#[tokio::test]
+async fn a_note_from_before_the_upgrade_is_found_by_the_timeline_however_far_it_is() {
+    const FAR: u64 = 400;
+    for (folded, notes) in [(true, 1), (false, 2)] {
+        let (p, _, ctx) = coding().await;
+        bound(&p, false).await;
+        let ready = sent(&p, &ctx, "ready-1").await;
+        let mut operator = refusal(&ready, "operator");
+        operator.body["cause"] = json!("outside");
+        inject(&p, &mut operator);
+        play(&ctx, &operator).await;
+        unkept(&p).await;
+        if folded {
+            let said = handed(&p).remove(0);
+            let row = json!({"place":said.place.seq,"id":said.env.id,"kind":said.env.kind});
+            let doc = json!({"repo":"demo","issue":12,"rows":[row],
+                "folded":{"place":said.place.seq,"id":said.env.id}});
+            let state = p.connect("state");
+            let key = "doc.state.timeline.demo.12";
+            state.doc_create(key, doc).await.unwrap();
+        }
+        upgrade(&p, operator.place.seq + FAR);
+        let worker = refused(&p, &ready, "worker");
+        upgrade(&p, worker.place.seq + FAR);
+        let (counting, calls) = super::altered::counted(&ctx);
+        play(&counting, &worker).await;
+        assert_eq!(told(&p), (0, notes), "folded {folded}");
+        let calls = calls.lock().unwrap();
+        let reads = calls.iter().filter(|c| c.starts_with("event_next")).count();
+        assert!((1..200).contains(&reads), "folded {folded}: {reads}");
+    }
+}
+
+/// An earlier version gave its notes no mark, so one of an EVT that has gone can
+/// have the ID of a refusal at the same place today.
+#[tokio::test]
+async fn an_unmarked_note_of_an_earlier_evt_is_not_of_todays_refusal() {
+    use super::landing::restored::remake;
+    let (p, _, ctx) = coding().await;
+    bound(&p, false).await;
+    upgrade(&p, 60);
+    let first = sent(&p, &ctx, "ready-1").await;
+    play(&ctx, &refused(&p, &first, "operator")).await;
+    let old = all(&p, "note.escalate").remove(0);
+    // Where the second refusal of the new EVT will be.
+    const PLACE: u64 = 25;
+    let scope = old.env.id.splitn(5, '-').nth(4).unwrap();
+    let id = format!("note-unserved-{PLACE}-{scope}");
+    let copy = Draft::new("note.escalate", old.body.clone()).id(id);
+    let copy = copy.about(old.env.about.clone().unwrap());
+    let coordinator = p.connect("coordinator");
+    let to = old.env.recipient().unwrap();
+    coordinator.send_note_to(&to, copy).await.unwrap();
+    let before = told(&p).1;
+
+    remake(&p);
+    upgrade(&p, 20);
+    let second = sent(&p, &ctx, "ready-2").await;
+    let events = both(&p, &second);
+    assert_eq!(events[1].place.seq, PLACE);
+    assert_eq!(follows().handle(&ctx, &events[0]).await, Handled::Done);
+    unkept(&p).await;
+    for m in &events {
+        play(&ctx, m).await;
+    }
+    assert_eq!(told(&p), (0, before + 1));
 }
 
 /// Two causes of one Ready that an earlier version kept are two matters.
@@ -703,17 +780,8 @@ async fn a_turn_start_after_a_lost_answer_does_not_forget_the_note() {
     let [operator, worker] = both(&p, &ready);
     let lost = played(true).handle(&ctx, &operator).await;
     assert!(matches!(lost, Handled::Stuck(_)), "{lost:?}");
-    let mut started = event("bridge/evt.bridge.turn.v2.examples/ok/started", 0);
-    started.env.id = "started-1".into();
-    started.env.about.as_mut().unwrap().issue = Some(12);
-    started.body["id"] = json!("20261220T100000Z-host-a-started-1");
-    started.body["seat"] = writer(3).body["seat"].clone();
-    started.body["task"] = json!({"repo":"demo","issue":12});
-    started.body["family"] = json!("gpt");
-    started.body["model"] = json!("model-a");
-    started.body["start_head"] = json!(HEAD);
-    inject(&p, &mut started);
-    play(&ctx, &started).await;
+    let mut started = turn_start("started-1", "20261220T100000Z-host-a-started-1");
+    begins(&p, &ctx, &mut started).await;
     bound(&p, false).await;
     for m in [&worker, &operator] {
         play(&ctx, m).await;
