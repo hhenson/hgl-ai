@@ -1,5 +1,6 @@
 //! Assemble the #404 Seatbelt fragments in memory. Profile text never comes
 //! from the checkout. All variable paths are sandbox-exec parameters.
+pub mod compiler;
 pub mod probe;
 
 use std::ffi::{OsStr, OsString};

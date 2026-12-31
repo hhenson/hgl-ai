@@ -293,10 +293,11 @@ impl Rules {
                     }
                 }
                 let direct = direct_git.zip(view.direct_shim);
+                let current = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
                 let path = view
                     .bin_dir
                     .as_deref()
-                    .map(super::git::prepend_path)
+                    .map(|dir| super::git::prepend_path(dir, &current))
                     .transpose()?;
                 rules.git_view = Some(GitView {
                     _dir: view_tmp,

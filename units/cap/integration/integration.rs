@@ -1100,10 +1100,11 @@ fn in_every_profile(
         "fetch",
         "source",
     ];
-    in_profiles(&profiles, home, work, &[], script, params);
+    in_profiles(&profiles, home, work, &[], script, params, &[]);
 }
 
-/// As [`in_every_profile`], under `profiles` alone and with the directories `readable`.
+/// As [`in_every_profile`], under `profiles` alone, with the directories `readable` and with
+/// `env` set for cap.
 #[cfg(target_os = "macos")]
 fn in_profiles(
     profiles: &[&str],
@@ -1112,6 +1113,7 @@ fn in_profiles(
     readable: &[&std::path::Path],
     script: &str,
     params: &[&std::path::Path],
+    env: &[(&str, &str)],
 ) {
     let script = format!("WORK=$1; shift\n{script}\necho ok > \"$WORK/out\"");
     let work_arg = work.to_str().unwrap();
@@ -1124,6 +1126,7 @@ fn in_profiles(
         args.extend(params.iter().map(|p| p.to_str().unwrap()));
         let out = cap(&args)
             .env("HOME", home)
+            .envs(env.iter().copied())
             .current_dir(work)
             .output()
             .unwrap();
@@ -1246,8 +1249,48 @@ done"#;
     for home in [&multi, &single] {
         let profiles = ["build", "test", "implementor"];
         let params = [&*clang, &*sdk, &*object_path];
-        in_profiles(&profiles, home, &work, &[&developer], script, &params);
+        in_profiles(&profiles, home, &work, &[&developer], script, &params, &[]);
         assert!(!object_path.exists());
+    }
+}
+
+// A dependency's build script starts `cc` by its name. Preprocessed assembly, as in `psm`,
+// needs a file between the two steps, and `/usr/bin/cc` would put that into the account's
+// Darwin temporary directory (hgl-ai#7300). It needs an unconfined Mac.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_seat_compiles_c_and_assembly_with_the_cc_on_its_path() {
+    if hgl_ai_cap::seatbelt::probe::is_confined().unwrap() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let single = single_user_home(&root);
+    let (multi, work) = (root.join("multi"), root.join("work"));
+    for dir in [&multi, &work] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let main = "#include <stdio.h>\nint nothing(void);\nint main(void) { nothing(); return 0; }\n";
+    std::fs::write(work.join("main.c"), main).unwrap();
+    let assembly = "#define NAME _nothing\n.globl NAME\nNAME:\n    ret\n";
+    std::fs::write(work.join("nothing.s"), assembly).unwrap();
+    let script = r#"test "$(command -v cc)" != /usr/bin/cc || exit 11
+test -d "$SDKROOT" || exit 12
+cc -c main.c -o main.o 2>log || { cat log >&2; exit 13; }
+cc -xassembler-with-cpp -c nothing.s -o nothing.o 2>log || { cat log >&2; exit 14; }
+cc main.o nothing.o -o program 2>log || { cat log >&2; exit 15; }
+./program || exit 16
+rm main.o nothing.o program"#;
+    // The step that runs this test may have the real tools already. cap alone gives them
+    // here: it takes an empty variable for one that is not set.
+    let env = [
+        ("PATH", "/usr/bin:/bin"),
+        ("SDKROOT", ""),
+        ("DEVELOPER_DIR", ""),
+    ];
+    for home in [&multi, &single] {
+        let profiles = ["seat", "implementor"];
+        in_profiles(&profiles, home, &work, &[], script, &[], &env);
     }
 }
 

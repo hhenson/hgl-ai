@@ -1,0 +1,22 @@
+{
+  "running_version": "2026.12.5",
+  "updated_at": "20261218T031000Z",
+  "units": {
+    "roles": {
+      "installed": null,
+      "last_round": "20261218T030000Z",
+      "state": "idle",
+      "failed": {
+        "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3": "health: hub check failed"
+      },
+      "seconds": {},
+      "since_us": 0
+    }
+  },
+  "observed": {
+    "roles": {
+      "version": "c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7",
+      "where": "installed commands"
+    }
+  }
+}
