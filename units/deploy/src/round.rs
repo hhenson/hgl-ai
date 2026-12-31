@@ -679,7 +679,7 @@ impl Deployer<'_, '_> {
                     return Ok(());
                 }
                 self.record.state = State::Installing;
-                return self.reconcile(None).await;
+                return self.reconcile(false).await;
             }
             return self.mend().await;
         }
@@ -695,7 +695,7 @@ impl Deployer<'_, '_> {
                 self.record.order.is_some() || taken == Some(op),
                 "different active order"
             );
-            return self.reconcile(None).await;
+            return self.reconcile(false).await;
         }
         if self.ended {
             return self.cancel(ENDED, false).await;
@@ -775,11 +775,12 @@ impl Deployer<'_, '_> {
         self.record.withdrawn = false;
         self.record.work = Some(main.version.clone());
         self.record.reason = None;
+        self.record.install_failure = None;
         self.enter(State::Checking).await?;
         if interrupted {
             // The privileged journal survived a lost report. Only repair
             // the exact signed pair, never issue a new install over it.
-            return self.reconcile(None).await;
+            return self.reconcile(false).await;
         }
         let (build, staged) = match self.verify().await {
             Ok(v) => v,
@@ -813,9 +814,10 @@ impl Deployer<'_, '_> {
                 .cancel(&format!("cannot note the roll: {e}"), false)
                 .await;
         }
-        let result = self.local.install().await;
-        let reason = local::switch_reason("install", "install did not commit", result);
-        self.reconcile(Some(&reason)).await
+        if let Err(error) = self.local.install().await {
+            self.record.install_failure = local::switch_cause("install", &error);
+        }
+        self.reconcile(true).await
     }
 
     /// Why this unit does not begin the order now. A later one was taken since: the set was
@@ -1044,11 +1046,13 @@ impl Deployer<'_, '_> {
         Ok(found.await)
     }
 
-    async fn reconcile(&mut self, install_failure: Option<&str>) -> Result<()> {
-        let just_invoked = install_failure.is_some();
+    async fn reconcile(&mut self, just_invoked: bool) -> Result<()> {
         let (main, base) = self.change();
         if self.record.state == State::Installing && self.local.install_in_flight()? {
             if self.in_stage() < self.install_limit() {
+                if just_invoked && self.record.install_failure.is_some() {
+                    return self.save().await;
+                }
                 return Ok(());
             }
             // Broken, the operator can end the order once the helper is done or gone.
@@ -1063,6 +1067,7 @@ impl Deployer<'_, '_> {
             }
             return self.halt("install status unavailable").await;
         };
+        let install_failure = self.record.install_failure.take();
         match status {
             Inspection::Incomplete { candidate, prior } if candidate == main && prior == base => {
                 self.record.installed = None;
@@ -1181,12 +1186,12 @@ impl Deployer<'_, '_> {
                 } else {
                     self.note_images(installed, previous);
                 }
-                return self
-                    .cancel(
-                        install_failure.unwrap_or("interrupted ticket"),
-                        !just_invoked,
-                    )
-                    .await;
+                let reason = match install_failure {
+                    Some(cause) => format!("install did not commit: {cause}"),
+                    None if just_invoked => "install did not commit".into(),
+                    None => "interrupted ticket".into(),
+                };
+                return self.cancel(&reason, !just_invoked).await;
             }
             _ => {
                 self.record.installed = None;

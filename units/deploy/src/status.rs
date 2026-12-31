@@ -2564,12 +2564,15 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
             true
         });
     }
-    if let Some(reported) = set
-        .get_mut("fences")
-        .and_then(|fences| fences.get_mut("reported"))
-        .and_then(Value::as_array_mut)
-    {
-        reported.retain(|host| host.as_str().is_some_and(host_in_scope));
+    if let Some(fences) = set.get_mut("fences") {
+        for key in ["reported", "restarting"] {
+            if let Some(names) = fences.get_mut(key).and_then(Value::as_array_mut) {
+                names.retain(|host| host.as_str().is_some_and(host_in_scope));
+            }
+        }
+        if let Some(retired) = fences.get_mut("retired_up").and_then(Value::as_object_mut) {
+            retired.retain(|host, _| host_in_scope(host));
+        }
     }
     if let Some(drains) = set.get_mut("drains").and_then(Value::as_object_mut) {
         drains.retain(|host, _| host_in_scope(host));

@@ -427,7 +427,11 @@ its default.
 Nothing is dropped while a host report is unreadable, as its versions are
 unknown. To retire a host, stop its agent, let its order finish and delete its
 `doc.deploy.host.HOST`. If its order cannot finish, delete the report and end
-the flight. Its versions and health conditions then go too.
+the flight. Its versions and health conditions then go too. Finish any restart
+before retirement. A stopped bridge can still require one after its hold clears.
+The set keeps service start evidence until outstanding orders and restarts
+settle. It then keeps a sequence boundary for that host so replay cannot
+restore the discarded evidence.
 
 ## Host boundary
 

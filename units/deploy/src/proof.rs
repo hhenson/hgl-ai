@@ -1030,11 +1030,14 @@ impl Plan {
                 if self.late_drain(host, hold) {
                     return;
                 }
-                self.drains
-                    .entry(host.into())
-                    .or_default()
-                    .entry(hold)
-                    .or_insert_with(|| b.clone());
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    self.drains.entry(host.into()).or_default().entry(hold)
+                {
+                    entry.insert(b.clone());
+                    if b["outcome"] == "stopped" {
+                        self.note_stopped(host);
+                    }
+                }
             }
             "evt.scheduler.tick" => {
                 if places.tick < at {
@@ -1044,6 +1047,9 @@ impl Plan {
             }
             k if k.ends_with(".up") => {
                 if let Some(host) = b["host"].as_str() {
+                    if self.late_up(host, at) {
+                        return;
+                    }
                     let unit = k.split('.').nth(1).unwrap();
                     let ups = self.up.entry(host.into()).or_default();
                     if ups

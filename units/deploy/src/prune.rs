@@ -29,6 +29,13 @@ pub struct Fences {
     // A missing report retires only a host that has reported before.
     #[serde(skip_serializing_if = "Set::is_empty")]
     reported: Set<String>,
+    // Last report still awaiting a reboot or its services, or a stopped
+    // bridge answer received since that report. Clearing a hold is not completion.
+    #[serde(skip_serializing_if = "Set::is_empty")]
+    restarting: Set<String>,
+    // Through this place, a retired host's up events belong to its old report.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    retired_up: Map<String, u64>,
     // Unit to the newest build ID dropped with no known landing.
     unlanded: Map<String, String>,
     #[serde(skip_serializing_if = "Map::is_empty")]
@@ -404,6 +411,21 @@ impl Plan {
         };
         tracing::warn!(run = %id, %fence, %build, "ignored a run no newer than a dropped one");
         true
+    }
+
+    pub(crate) fn late_up(&self, host: &str, at: u64) -> bool {
+        self.fences
+            .as_ref()
+            .and_then(|f| f.retired_up.get(host))
+            .is_some_and(|end| at <= *end)
+    }
+
+    pub(crate) fn note_stopped(&mut self, host: &str) {
+        if let Some(fences) = &mut self.fences
+            && fences.reported.contains(host)
+        {
+            fences.restarting.insert(host.into());
+        }
     }
 
     /// An unknown answer to a hold no newer than one dropped for its host.
@@ -896,6 +918,9 @@ impl Plan {
         let all = self.fences.get_or_insert_default();
         let fences = &mut all.drains;
         for (name, answers) in &mut self.drains {
+            if !hosts.contains_key(name) && all.restarting.contains(name) {
+                continue;
+            }
             let extra = answers.len().saturating_sub(self.limits.values.restarts);
             let old: Vec<_> = answers.keys().take(extra).copied().collect();
             for id in old {
@@ -1021,9 +1046,10 @@ impl Proof<'_> {
         self.walk(p, &mut walk).await?;
         let mut holds = Map::new();
         if let Some(rules) = self.hub.doc_get(RULES).await? {
+            let reported = p.fences.iter().flat_map(|f| &f.reported);
             for host in hosts
                 .keys()
-                .chain(p.up.keys().filter(|h| !hosts.contains_key(*h)))
+                .chain(reported.filter(|h| !hosts.contains_key(*h)))
             {
                 holds.insert(host.clone(), restart::holds(&rules.value, host)?);
             }
@@ -1040,14 +1066,32 @@ impl Proof<'_> {
             .chain(p.flight.iter().map(|f| &f.op().host))
             .chain(p.ended.keys())
             .collect();
+        for (name, host) in hosts {
+            let pending = host.restarts.values().any(|r| !r.finished())
+                || host.services.contains("bridge")
+                    && p.drains.get(name).is_some_and(|answers| {
+                        answers.iter().any(|(id, answer)| {
+                            answer["outcome"] == "stopped"
+                                && !host.restarts.get(id).is_some_and(Restart::finished)
+                        })
+                    });
+            if pending {
+                fences.restarting.insert(name.clone());
+            } else {
+                fences.restarting.remove(name);
+            }
+        }
         fences.reported.retain(|host| {
-            if hosts.contains_key(host) {
+            if hosts.contains_key(host)
+                || fences.restarting.contains(host)
+                || ordered.contains(host)
+                || holds.get(host).is_some_and(|ids| !ids.is_empty())
+            {
                 return true;
             }
-            if ordered.contains(host) || holds.get(host).is_some_and(|ids| !ids.is_empty()) {
-                return true;
+            if p.up.remove(host).is_some() {
+                fences.retired_up.insert(host.clone(), p.seq);
             }
-            p.up.remove(host);
             false
         });
         fences.reported.extend(hosts.keys().cloned());
@@ -1948,6 +1992,120 @@ mod tests {
         assert!(error.contains(SET), "{error}");
     }
 
+    fn proof<'a>(hub: &'a dyn Hub, schemas: &'a Schemas) -> Proof<'a> {
+        Proof {
+            hub,
+            schemas,
+            repo: "hgl-ai",
+            files: files::Files {
+                archive: None,
+                taken: None,
+                keep: false,
+            },
+        }
+    }
+
+    fn up(host: &str, at: u64) -> Message {
+        let mut event = landing(at, "a", 1);
+        event.env.kind = "evt.bridge.up".into();
+        event.body = json!({"host":host,"boot":"20261218T010000Z"});
+        event
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retirement_rejects_replay_but_allows_a_first_report_and_a_new_boot() {
+        let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = memory.connect("deploy");
+        let schemas = Schemas::built().unwrap();
+        let proof = proof(&hub, &schemas);
+        let mut p = plan();
+        let old = up("gone", 3);
+        p.ingest(&old, proof.repo);
+        let hosts = Map::from([("gone".into(), Host::default())]);
+        proof.prune(&mut p, &hosts).await.unwrap();
+        proof.prune(&mut p, &Map::new()).await.unwrap();
+        let mut p: Plan = serde_json::from_value(json!(p)).unwrap();
+        p.ingest(&old, proof.repo);
+        p.ingest(&up("first", 2), proof.repo);
+        proof.prune(&mut p, &Map::new()).await.unwrap();
+        assert!(!p.up.contains_key("gone"));
+        assert_eq!(p.up["first"]["bridge"]["seq"], 2);
+        p.ingest(&up("gone", 4), proof.repo);
+        let hosts = Map::from([
+            ("first".into(), Host::default()),
+            ("gone".into(), Host::default()),
+        ]);
+        proof.prune(&mut p, &hosts).await.unwrap();
+        assert_eq!(p.up["first"]["bridge"]["seq"], 2);
+        assert_eq!(p.up["gone"]["bridge"]["seq"], 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answered_clear_needs_up_until_the_returning_agent_finishes() {
+        let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = memory.connect("deploy");
+        let schemas = Schemas::built().unwrap();
+        let proof = proof(&hub, &schemas);
+        let rules = memory.connect("rules");
+        let rev = rules
+            .doc_create(
+                RULES,
+                json!({"dispatch_hold":{"holds":[
+                    {"host":"demo","restart":true,"id":7}
+                ]}}),
+            )
+            .await
+            .unwrap();
+        let mut p = plan();
+        let mut host = Host::default();
+        host.services.insert("bridge".into());
+        let mut hosts = Map::from([("demo".into(), host)]);
+        proof.prune(&mut p, &hosts).await.unwrap();
+        // The report can disappear before either the answer or the new boot.
+        proof.prune(&mut p, &Map::new()).await.unwrap();
+        let mut answer = landing(2, "a", 1);
+        answer.env.kind = "evt.bridge.drain".into();
+        answer.body = json!({"host":"demo","hold":7,"outcome":"stopped","boot":"20261218T000000Z"});
+        p.ingest(&answer, proof.repo);
+        rules.doc_update(RULES, json!({}), rev).await.unwrap();
+        p.ingest(&up("demo", 3), proof.repo);
+        let mut p: Plan = serde_json::from_value(json!(p)).unwrap();
+        proof.prune(&mut p, &Map::new()).await.unwrap();
+        assert!(p.fences.as_ref().unwrap().reported.contains("demo"));
+        let host = hosts.get_mut("demo").unwrap();
+        host.boot = "20261218T010000Z".into();
+        let options: Options = serde_json::from_value(json!({
+            "repo":proof.repo, "host":"demo", "hub":"unused", "credential":"unused"
+        }))
+        .unwrap();
+        assert!(
+            restart::step(&hub, host, &p, &options)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(host.restarts[&7], Restart::Done);
+        // The report itself can also name unfinished work after a clear,
+        // even when no bridge answer names that restart.
+        host.restarts
+            .insert(8, Restart::Waiting("20261218T000000Z".to_owned().into()));
+        proof.prune(&mut p, &hosts).await.unwrap();
+        proof.prune(&mut p, &Map::new()).await.unwrap();
+        assert!(p.up.contains_key("demo"));
+        let host = hosts.get_mut("demo").unwrap();
+        assert!(
+            restart::step(&hub, host, &p, &options)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(host.restarts[&8], Restart::Done);
+        proof.prune(&mut p, &hosts).await.unwrap();
+        p.ingest(&answer, proof.repo);
+        proof.prune(&mut p, &Map::new()).await.unwrap();
+        assert!(!p.up.contains_key("demo"));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn only_retired_hosts_without_restart_holds_lose_up_evidence() {
         let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
@@ -1963,16 +2121,7 @@ mod tests {
             .await
             .unwrap();
         let schemas = Schemas::built().unwrap();
-        let proof = Proof {
-            hub: &hub,
-            schemas: &schemas,
-            repo: "hgl-ai",
-            files: files::Files {
-                archive: None,
-                taken: None,
-                keep: false,
-            },
-        };
+        let proof = proof(&hub, &schemas);
         let mut p = plan();
         for name in ["early", "gone", "held", "ordered"] {
             p.up.insert(
@@ -2015,16 +2164,7 @@ mod tests {
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
         let hub = hub.connect("deploy");
         let schemas = Schemas::built().unwrap();
-        let proof = Proof {
-            hub: &hub,
-            schemas: &schemas,
-            repo: "hgl-ai",
-            files: files::Files {
-                archive: None,
-                taken: None,
-                keep: false,
-            },
-        };
+        let proof = proof(&hub, &schemas);
         let version = "2".repeat(40);
         let id = |n: u64| format!("20261218-{n:06}-abcdef");
         let mut p = plan();

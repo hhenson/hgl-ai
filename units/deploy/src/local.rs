@@ -317,24 +317,28 @@ fn supervised(verb: &str, out: sys::Output) -> Result<String> {
     Ok(out.stdout)
 }
 
-/// Only add a cause whose text we control, and only if the journal
-/// confirms failure. An error can follow a successful switch.
-pub(crate) fn switch_reason(verb: &str, summary: &str, result: Result<()>) -> String {
-    let Err(error) = result else {
-        return summary.into();
-    };
+/// The command can fail after the switch. Keep only a path-free diagnostic
+/// until the journal establishes what happened.
+pub(crate) fn switch_cause(verb: &str, error: &anyhow::Error) -> Option<String> {
     if let Some(cause) = error.downcast_ref::<CommandFailure>() {
-        return format!("{summary}: {cause}");
+        return Some(cause.to_string());
     }
     if let Some(io) = error.downcast_ref::<std::io::Error>() {
         tracing::warn!(%verb, kind = ?io.kind(), "deploy command error");
         if io.kind() == std::io::ErrorKind::TimedOut {
-            return format!("{summary}: {verb} timed out");
+            return Some(format!("{verb} timed out"));
         }
-        return format!("{summary}: {verb} I/O error ({:?})", io.kind());
+        return Some(format!("{verb} I/O error ({:?})", io.kind()));
     }
     tracing::warn!(%verb, "deploy command failed, diagnostic redacted");
-    summary.into()
+    None
+}
+
+pub(crate) fn switch_reason(verb: &str, summary: &str, result: Result<()>) -> String {
+    match result.err().and_then(|error| switch_cause(verb, &error)) {
+        Some(cause) => format!("{summary}: {cause}"),
+        None => summary.into(),
+    }
 }
 
 /// The host that keeps the artifacts of a verified build: that of the work it states, where
