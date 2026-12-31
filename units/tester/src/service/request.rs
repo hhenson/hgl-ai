@@ -11,22 +11,36 @@ pub(super) const MAX_READS: usize = 16;
 
 // The binding key and its precondition must be discoverable even if the
 // writer dies before an in-flight create (or renewal update) lands.
-fn binding_keys(names: Vec<String>, host: &str) -> BTreeMap<String, Option<Revision>> {
-    let mut keys = BTreeMap::new();
+fn binding_keys(names: Vec<String>, host: &str) -> BTreeMap<String, Vec<Revision>> {
+    let mut keys = BTreeMap::<_, Vec<_>>::new();
     for name in names {
         if let Some((binding, suffix)) = name.rsplit_once(".intent.") {
             if let Some((revision, owner)) = suffix.split_once('.')
                 && owner == host
                 && let Ok(rev) = revision.parse()
             {
-                let entry = keys.entry(binding.to_owned()).or_insert(None);
-                *entry = (*entry).max(Some(Revision(rev)));
+                keys.entry(binding.to_owned())
+                    .or_default()
+                    .push(Revision(rev));
             }
         } else {
-            keys.entry(name).or_insert(None);
+            keys.entry(name).or_default();
         }
     }
     keys
+}
+
+struct Intent {
+    expected: Revision,
+    index: Option<Revision>,
+    created: hgl_ai_kit::Time,
+}
+
+async fn retire(h: &dyn Hub, name: &str, rev: Revision) {
+    match h.doc_delete(name, rev).await {
+        Ok(()) | Err(HubError::Conflict { .. }) => {}
+        Err(e) => tracing::warn!(%name,%e,"could not retire request intent"),
+    }
 }
 
 /// The deadline passed before this delivery had saved the request.
@@ -226,25 +240,168 @@ impl Worker {
         };
         // Bound outstanding hub calls independently of test execution
         // slots. One slow binding cannot monopolize the scan.
+        let unresolved = Mutex::new(BTreeMap::new());
+        let pending = &unresolved;
         futures::stream::iter(binding_keys(names, &self.lane.cfg.host))
             .take_until(async {
                 let _ = stop.wait_for(|s| *s).await;
             })
-            .for_each_concurrent(MAX_READS, |(name, intent)| async move {
-                let snapshot = match self.restore_binding(h.as_ref(), &name, known, intent).await {
-                    Ok(Some(())) => return,
-                    // A later submission can use the normal queue collision
-                    // checks. Don't pin all startup rows for an abandoned key.
-                    Ok(None) => Arc::default(),
+            .for_each_concurrent(MAX_READS, |(name, revisions)| async move {
+                let expected = revisions.iter().max().copied();
+                let waiting = match self
+                    .restore_binding(h.as_ref(), &name, known, expected)
+                    .await
+                {
+                    Ok(done) => done.is_none(),
                     Err(e) => {
                         tracing::warn!(%name, %e, "request binding needs recovery");
-                        known.clone()
+                        if expected.is_none() {
+                            self.retry(h.clone(), name, Recovery::Binding(known.clone()));
+                            return;
+                        }
+                        true
                     }
                 };
-                self.retry(h.clone(), name, Recovery::Binding(snapshot, intent));
+                for rev in revisions {
+                    let index = format!("{name}.intent.{rev}.{}", self.lane.cfg.host);
+                    let mut stop = self.stop.subscribe();
+                    let info = tokio::select! {
+                        biased;
+                        _ = stop.wait_for(|s| *s) => return,
+                        doc = h.doc_get(&index) => doc,
+                    };
+                    // Even a missing index cannot disprove a delayed commit.
+                    if waiting && Some(rev) == expected {
+                        let info = info.ok().flatten();
+                        let created = info.as_ref().map_or_else(|| h.clock().now(), |d| d.created);
+                        pending.lock().unwrap().insert(
+                            name.clone(),
+                            Intent {
+                                expected: rev,
+                                index: info.map(|d| d.revision),
+                                created,
+                            },
+                        );
+                    } else if let Ok(Some(d)) = info {
+                        // A later renewal itself requires a newer expiry marker.
+                        retire(h.as_ref(), &index, d.revision).await;
+                    }
+                }
             })
             .await;
+        let pending = unresolved.into_inner().unwrap();
+        if !pending.is_empty() && !*self.stop.borrow() {
+            let worker = self.clone();
+            let h = h.clone();
+            let start = h.clock().now();
+            let prefix = prefix.to_owned();
+            self.retries.lock().unwrap().spawn(async move {
+                worker.follow_intents(&h, &prefix, pending, start).await;
+            });
+        }
         Ok(())
+    }
+
+    // The first batch on each new watch covers both the discovery gap
+    // and writes missed while the previous reader was disconnected.
+    async fn follow_intents(
+        &self,
+        h: &Bus,
+        prefix: &str,
+        mut pending: BTreeMap<String, Intent>,
+        start: hgl_ai_kit::Time,
+    ) {
+        let mut stop = self.stop.subscribe();
+        let clock = h.clock();
+        let mut delays = retry_delays();
+        let mut delay = delays.next().unwrap();
+        let mut next = start + delay;
+        while let Some(oldest) = pending.values().map(|i| i.created).min() {
+            let oldest_s = (clock.now() - oldest).num_seconds().max(0);
+            tracing::warn!(%prefix,count=pending.len(),oldest_s,"unresolved request intents");
+            let open = tokio::select! {
+                biased;
+                _ = stop.wait_for(|s| *s) => return,
+                open = h.doc_watch_all(prefix) => open,
+            };
+            match open {
+                Ok(mut watch) => {
+                    while !pending.is_empty() {
+                        let event = tokio::select! {
+                            biased;
+                            _ = stop.wait_for(|s| *s) => return,
+                            event = watch.next() => event,
+                        };
+                        match event {
+                            Some(Ok(doc)) => self.resolve_intent(h, &mut pending, doc).await,
+                            Some(Err(e)) => {
+                                tracing::warn!(%prefix,%e,"request watch lost");
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
+                    if pending.is_empty() {
+                        return;
+                    }
+                    next = clock.now() + delay;
+                }
+                Err(e) => tracing::warn!(%prefix,%e,"request watch unavailable"),
+            }
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|s| *s) => return,
+                _ = clock.until(next) => {}
+            }
+            delay = delays.next().unwrap();
+            next = clock.now() + delay;
+            // A full consumer pool still allows direct reads. Only read
+            // while disconnected, and never let a held read prevent reopen.
+            let names = pending.keys().cloned().collect::<Vec<_>>();
+            let reads = futures::stream::iter(names)
+                .map(|name| async move {
+                    let _permit = self.binding_reads.acquire().await.ok()?;
+                    h.doc_get(&name).await.ok().flatten()
+                })
+                .buffer_unordered(MAX_READS);
+            tokio::pin!(reads);
+            loop {
+                let read = tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|s| *s) => return,
+                    _ = clock.until(next) => break,
+                    read = reads.next() => read,
+                };
+                match read {
+                    None => break,
+                    Some(Some(doc)) => self.resolve_intent(h, &mut pending, doc).await,
+                    Some(None) => {}
+                }
+            }
+        }
+    }
+
+    async fn resolve_intent(&self, h: &Bus, pending: &mut BTreeMap<String, Intent>, doc: Doc) {
+        if pending
+            .get(&doc.name)
+            .is_none_or(|i| doc.revision <= i.expected)
+        {
+            return;
+        }
+        let (name, intent) = pending.remove_entry(&doc.name).unwrap();
+        let index = format!("{name}.intent.{}.{}", intent.expected, self.lane.cfg.host);
+        if let Err(e) = self
+            .queue_saved(h.as_ref(), &name, doc, &BTreeSet::new())
+            .await
+        {
+            tracing::warn!(%name,%e,"late binding needs recovery");
+            if unreachable(&e) {
+                self.retry(h.clone(), name, Recovery::Binding(Arc::default()));
+            }
+        }
+        if let Some(rev) = intent.index {
+            retire(h.as_ref(), &index, rev).await;
+        }
     }
 
     pub(super) async fn restore_binding(
@@ -254,8 +411,6 @@ impl Worker {
         known: &BTreeSet<String>,
         intent: Option<Revision>,
     ) -> Result<Option<()>> {
-        // An index may be all that was sent. Recheck on the recovery
-        // clock without dedicating a pull consumer to an absent write.
         // Share the read limit across both scans and all later attempts.
         let mut stop = self.stop.subscribe();
         let read = async {
@@ -264,14 +419,15 @@ impl Worker {
         };
         let doc = tokio::select! {
             biased;
-            _ = stop.wait_for(|s| *s) => return Ok(Some(())),
+            _ = stop.wait_for(|s| *s) => return Ok(None),
             result = read => match result {
                 Ok(doc) => doc,
+                Err(e) if intent.is_some() => return Err(e),
                 Err(e) => return binding_error(name, e).map(Some),
             },
         };
         let current = doc.as_ref().map_or(Revision(0), |d| d.revision);
-        if intent == Some(current) {
+        if intent.is_some_and(|expected| current <= expected) {
             return Ok(None);
         }
         // Once a binding lands, let its queue write finish even on stop.
@@ -335,12 +491,13 @@ async fn save_binding(h: &dyn Hub, m: &Message, name: &str, binding: Value) -> R
         // This index carries no executable work. A lost reply here is
         // safe to abandon at expiry. Replays share one key per revision.
         let intent = format!("{name}.intent.{}.{host}", expected.unwrap_or(Revision(0)));
-        before_deadline(
+        let index = before_deadline(
             h,
             m,
             retry_unreachable(h, &m.env.id, || async {
                 match h.doc_create(&intent, Value::Bool(true)).await {
-                    Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+                    Ok(rev) => Ok(Some(rev)),
+                    Err(HubError::Conflict { .. }) => Ok(None),
                     Err(e) => Err(e.into()),
                 }
             }),
@@ -370,7 +527,12 @@ async fn save_binding(h: &dyn Hub, m: &Message, name: &str, binding: Value) -> R
             }
         };
         let saved = match write(binding.clone()).await {
-            Ok(_) => return Ok(binding),
+            Ok(_) => {
+                if let Some(rev) = index {
+                    retire(h, &intent, rev).await;
+                }
+                return Ok(binding);
+            }
             Err(HubError::Conflict { .. }) => {
                 before_deadline(h, m, retry_unreachable(h, &m.env.id, winner)).await?
             }
@@ -380,6 +542,9 @@ async fn save_binding(h: &dyn Hub, m: &Message, name: &str, binding: Value) -> R
                     Ok(Some(doc)) if Some(doc.revision) != expected => doc,
                     Ok(_) | Err(HubError::Unreachable { .. }) => {
                         let Some(doc) = retry_failed(h, &m.env.id, start, resolve).await? else {
+                            if let Some(rev) = index {
+                                retire(h, &intent, rev).await;
+                            }
                             return Ok(binding);
                         };
                         doc
@@ -389,6 +554,9 @@ async fn save_binding(h: &dyn Hub, m: &Message, name: &str, binding: Value) -> R
             }
             Err(e) => return Err(e.into()),
         };
+        if let Some(rev) = index {
+            retire(h, &intent, rev).await;
+        }
         if saved.value["expired"] != true {
             return Ok(saved.value);
         }

@@ -896,9 +896,9 @@ impl Lane {
     }
     /// The steps of later runs reserve what these records show that theirs used, and judge
     /// short steps after a failure by their usual duration here.
-    pub(crate) fn learn(&self, runs: &[Value]) {
+    pub(crate) fn learn<'a>(&self, runs: impl IntoIterator<Item = &'a Value> + Clone) {
         if let Some(pool) = &self.admission {
-            pool.learn(peaks::Peaks::of(runs, &self.here));
+            pool.learn(peaks::Peaks::of(runs.clone(), &self.here));
         }
         self.step_times
             .lock()
@@ -1636,16 +1636,68 @@ impl Lane {
 const KEPT: usize = 100;
 /// In a run's directory: its result is sent, so its output can age out.
 const PUBLISHED: &str = "published";
+const DIAGNOSTIC: &str = "not-run-published";
 
 /// Whether a run outside a task has output here that cannot age out yet.
 pub(crate) fn unmarked(root: &Path, id: &str) -> bool {
     let dir = root.join("logs").join(id);
-    check_build_id(id).is_ok() && dir.is_dir() && !dir.join(PUBLISHED).is_file()
+    check_build_id(id).is_ok()
+        && dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && !dir.join(PUBLISHED).is_file()
+        && !dir.join(DIAGNOSTIC).is_file()
+}
+
+/// Takeover reconciles only local directories, however many runs the hub keeps.
+pub(crate) fn unmarked_runs(root: &Path) -> BTreeSet<String> {
+    let logs = root.join("logs");
+    let entries = match fs::read_dir(logs) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%e,"could not list local test output");
+            }
+            return BTreeSet::new();
+        }
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|id| unmarked(root, id))
+        .collect()
 }
 
 /// Let the output of a published pass outside a task age out.
 pub(crate) fn age_out(root: &Path, id: &str) -> std::io::Result<()> {
-    fs::write(root.join("logs").join(id).join(PUBLISHED), b"")?;
+    fs::File::create_new(root.join("logs").join(id).join(PUBLISHED))?;
+    prune_logs(root, KEPT);
+    Ok(())
+}
+
+/// Only for a drained shared run with no verdict. Keep its summaries,
+/// step logs and output, including those of previous attempts.
+pub(crate) fn retire_copy(root: &Path, id: &str) -> Result<()> {
+    check_build_id(id)?;
+    let dir = root.join("logs").join(id);
+    let clear = |base: &Path| -> Result<()> {
+        for name in ["work", "scratch"] {
+            cleanup::task(&base.join(name))?;
+        }
+        Ok(())
+    };
+    clear(&dir)?;
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.strip_prefix("claim-"))
+                .is_some_and(|s| s.parse::<usize>().is_ok())
+        {
+            clear(&entry.path())?;
+        }
+    }
+    fs::File::create_new(dir.join(DIAGNOSTIC))?;
     prune_logs(root, KEPT);
     Ok(())
 }
@@ -1653,7 +1705,7 @@ pub(crate) fn age_out(root: &Path, id: &str) -> std::io::Result<()> {
 /// Ends the name of a run's directory that is being removed.
 const PRUNED: &str = ".pruned";
 
-/// Only published, successful runs outside a task can age out. The marker
+/// Published passes and diagnostics age out separately. The marker
 /// follows the last send so interrupted runs keep their evidence on restart.
 /// A stop can come between any two steps: the next prune goes on from there.
 pub fn prune_logs(root: &Path, keep: usize) {
@@ -1663,6 +1715,7 @@ pub fn prune_logs(root: &Path, keep: usize) {
     };
     let is_run = |id: &str| check_build_id(id).is_ok();
     let mut dirs = Vec::new();
+    let mut diagnostics = Vec::new();
     for e in rd.flatten() {
         let (name, path) = (e.file_name(), e.path());
         let Some(name) = name.to_str() else { continue };
@@ -1671,33 +1724,37 @@ pub fn prune_logs(root: &Path, keep: usize) {
         }
         if is_run(name) && path.join(PUBLISHED).is_file() {
             dirs.push(path);
+        } else if is_run(name) && path.join(DIAGNOSTIC).is_file() {
+            diagnostics.push(path);
         } else if name.strip_suffix(PRUNED).is_some_and(is_run) {
             remove_pruned(&path);
         }
     }
-    dirs.sort();
-    let n = dirs.len().saturating_sub(keep);
     let live = Live::new(&logs);
-    for dir in &dirs[..n] {
-        let Some(id) = dir.file_name().and_then(|id| id.to_str()) else {
-            continue;
-        };
-        let Ok(Some(_idle)) = live.try_idle(id) else {
-            continue;
-        };
-        let gone = |r: std::io::Result<()>| match r {
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-            Ok(()) => true,
-        };
-        // The next prune finds a run by its directory with the marker, so the directory
-        // goes last, and under another name first: a removal cut short can take the marker
-        // before the rest. Taking the lock made its file anew.
-        let pruned = logs.join(format!("{id}{PRUNED}"));
-        if gone(fs::remove_file(live.dir().join(id)))
-            && gone(fs::remove_file(root.join("index").join(id)))
-            && fs::rename(dir, &pruned).is_ok()
-        {
-            remove_pruned(&pruned);
+    for mut group in [dirs, diagnostics] {
+        group.sort();
+        let n = group.len().saturating_sub(keep);
+        for dir in &group[..n] {
+            let Some(id) = dir.file_name().and_then(|id| id.to_str()) else {
+                continue;
+            };
+            let Ok(Some(_idle)) = live.try_idle(id) else {
+                continue;
+            };
+            let gone = |r: std::io::Result<()>| match r {
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                Ok(()) => true,
+            };
+            // The next prune finds a run by its directory with the marker, so the directory
+            // goes last, and under another name first: a removal cut short can take the marker
+            // before the rest. Taking the lock made its file anew.
+            let pruned = logs.join(format!("{id}{PRUNED}"));
+            if gone(fs::remove_file(live.dir().join(id)))
+                && gone(fs::remove_file(root.join("index").join(id)))
+                && fs::rename(dir, &pruned).is_ok()
+            {
+                remove_pruned(&pruned);
+            }
         }
     }
 }
@@ -2671,4 +2728,26 @@ mod piece_tests {
             check_asks(&asked, 2);
         }
     }
+}
+
+#[test]
+fn diagnostics_age_out_independently_of_passes_and_failures() {
+    let root = tempfile::tempdir().unwrap();
+    let logs = root.path().join("logs");
+    let dir = |n| logs.join(format!("20261218-17223{n}-9c04ee"));
+    for n in 0..4 {
+        std::fs::create_dir_all(dir(n)).unwrap();
+    }
+    age_out(root.path(), "20261218-172230-9c04ee").unwrap();
+    for n in 1..3 {
+        let claim = dir(n).join("claim-1");
+        std::fs::create_dir_all(claim.join("work")).unwrap();
+        std::fs::create_dir_all(claim.join("scratch")).unwrap();
+        std::fs::write(claim.join("summary"), b"diagnostic").unwrap();
+        retire_copy(root.path(), &format!("20261218-17223{n}-9c04ee")).unwrap();
+        assert!(!claim.join("work").exists() && !claim.join("scratch").exists());
+        assert!(claim.join("summary").exists());
+    }
+    prune_logs(root.path(), 1);
+    assert!(dir(0).exists() && !dir(1).exists() && dir(2).exists() && dir(3).exists());
 }

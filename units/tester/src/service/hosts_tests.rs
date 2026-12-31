@@ -1283,7 +1283,7 @@ async fn the_free_peer_claims_the_night_and_keeps_it_on_replay() {
     let first = tester.jobs.plan_night(full.as_ref(), &m);
     tokio::pin!(first);
     assert!(futures::poll!(&mut first).is_pending());
-    let scan = two.p.hub.gate(&format!("get:{artifact}"));
+    let scan = two.p.hub.gate(&format!("newest:{}", lane::BUILDS));
     let preferred = other.jobs.plan_night(peer.as_ref(), &m);
     tokio::pin!(preferred);
     assert!(futures::poll!(&mut preferred).is_pending());
@@ -1291,7 +1291,7 @@ async fn the_free_peer_claims_the_night_and_keeps_it_on_replay() {
     two.p.clock.advance(chrono::Duration::seconds(3));
     first.await.unwrap();
     assert!(
-        full.doc_keys(lane::BUILDS).await.is_err(),
+        full.doc_keys(lane::BUILDS).await.is_err() && full.holds.load(Ordering::SeqCst) == 0,
         "the full peer scanned history"
     );
     scan.open();
@@ -1363,7 +1363,7 @@ async fn startup_resumes_a_nightly_claim_interrupted_before_selection() {
     let m = message(&tick);
     let name = format!("doc.tester.nightly.{}.{}", m.env.id, linux());
     let cut = crate::cut::Cut::new(h.clone());
-    cut.exhaust_next_listing(lane::BUILDS);
+    two.p.hub.cut(&format!("newest:{}", lane::BUILDS), 0);
     assert!(tester.jobs.plan_night(cut.as_ref(), &m).await.is_err());
     let claim = h.doc_get(&name).await.unwrap().unwrap();
     assert_eq!(claim.value["state"], "selecting");
@@ -2043,4 +2043,33 @@ async fn abandoned_intents_share_recovery_and_resolved_indices_retire() {
     tester.jobs.shutdown().await;
     assert!(jobs <= 1, "{jobs} recovery jobs for one prefix");
     assert!(h.doc_get(&index).await.unwrap().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_renewal_wakes_the_shared_watch_without_another_binding_read() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let name = "doc.tester.request.delayed";
+    let rev = h.doc_create(name, json!({"expired":true})).await.unwrap();
+    let index = format!("{name}.intent.{rev}.test-a");
+    h.doc_create(&index, true.into()).await.unwrap();
+    let mut changes = h.doc_watch(&index).await.unwrap();
+    assert!(!changes.next().await.unwrap().unwrap().is_deleted());
+    let cut = crate::cut::Cut::new(h.clone());
+    let bus: Bus = cut.clone();
+    tester.jobs.restore_requests(&bus, Arc::default()).await;
+    let before = cut.reads.load(Ordering::SeqCst);
+    let old = two.example("doc.tester.run.v1", "ready-from-built.json");
+    let run = plan::repeat(h.as_ref(), "test-a", OLD, &old);
+    h.doc_update(name, json!({"id":OLD,"submission":run}), rev)
+        .await
+        .unwrap();
+    assert!(changes.next().await.unwrap().unwrap().is_deleted());
+    tester.jobs.shutdown().await;
+    assert_eq!(
+        get(h.as_ref(), OLD).await.unwrap().value["status"],
+        "queued"
+    );
+    assert!(h.doc_get(name).await.unwrap().is_some());
+    assert_eq!(cut.reads.load(Ordering::SeqCst), before);
 }

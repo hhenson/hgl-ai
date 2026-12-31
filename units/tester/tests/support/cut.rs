@@ -389,6 +389,15 @@ impl Hub for Cut {
         }
         Ok(rows)
     }
+    async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
+        self.hub.doc_delete(name, revision).await
+    }
+    async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
+        if self.denied_watches.lock().unwrap().as_deref() == Some(prefix) {
+            return Err(HubError::Invalid("consumer limit reached".into()));
+        }
+        self.hub.doc_watch_all(prefix).await
+    }
     async fn doc_hold(&self, prefix: &str) -> Result<Held> {
         self.holds.fetch_add(1, Ordering::SeqCst);
         let held = self.hub.doc_hold(prefix).await?;
