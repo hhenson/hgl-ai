@@ -145,6 +145,9 @@ pub struct State<S> {
     pub ends_of: BTreeMap<&'static str, Option<&'static str>>,
     /// Those that were started: the file, the branch and its commit.
     pub started: Vec<(String, String, String)>,
+    /// How long a token lasts, and how long each of the next ones takes to come.
+    pub life: Duration,
+    pub mint_takes: Vec<Duration>,
     /// Each run whose failed jobs were run again.
     pub rerun: Vec<u64>,
     /// What GitHub has recorded of the whole repository, the newest first.
@@ -247,6 +250,8 @@ impl<S: Store> GitHub<S> {
             tag_starts: vec!["hgl-ai-proof.yml"],
             ends_of: BTreeMap::new(),
             started: Vec::new(),
+            life: Duration::hours(1),
+            mint_takes: Vec::new(),
             rerun: Vec::new(),
             activity: Vec::new(),
             pages: BTreeMap::new(),
@@ -373,8 +378,11 @@ impl<S: Store> GitHub<S> {
         }
         // The App's own statement, and not a token.
         assert_eq!(who.split('.').count(), 3);
-        let now = self.clock.now();
         let mut state = self.state();
+        if mint && !state.mint_takes.is_empty() {
+            self.clock.advance(state.mint_takes.remove(0));
+        }
+        let now = self.clock.now();
         let Some(installed) = state.installed.clone() else {
             return Some(refuse(404, "Not Found"));
         };
@@ -397,7 +405,7 @@ impl<S: Store> GitHub<S> {
             return Some(refuse(422, why));
         }
         let token = format!("scripted-installation-token-{}", state.minted.len());
-        let until = now + Duration::hours(1);
+        let until = now + state.life;
         state.minted.push((repo.clone(), rights.clone()));
         let kept = (repo.clone(), rights.clone(), until);
         state.tokens.insert(token.clone(), kept);

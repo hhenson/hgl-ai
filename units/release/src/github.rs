@@ -568,10 +568,21 @@ impl Session<'_> {
 
     async fn send(&self, method: Method, url: &str, body: Option<&Value>) -> Result<Reply> {
         let authorization = self.with_token(app::Secret::bearer).await?;
+        self.send_as(&authorization, method, url, body).await
+    }
+
+    /// Send with this header. Nothing is waited for before the request itself goes out.
+    async fn send_as(
+        &self,
+        authorization: &str,
+        method: Method,
+        url: &str,
+        body: Option<&Value>,
+    ) -> Result<Reply> {
         let request = Request {
             method,
             url,
-            authorization: &authorization,
+            authorization,
             body,
             max: self.figures.max_bytes,
             wait: limit(self.figures.answer_wait),
@@ -918,14 +929,15 @@ impl Session<'_> {
     /// on it is not sent.
     async fn ask(&self, path: &[&str], body: Option<&Value>, until: Option<Time>) -> Result<()> {
         let url = self.url(path, &[])?;
-        // Without a token nothing is sent.
-        self.with_token(|_| ()).await?;
+        // Without a token nothing is sent. A new one can take long, so the limit is looked at after
+        // it, and no other one is asked for.
+        let authorization = self.with_token(app::Secret::bearer).await?;
         ensure!(
             until.is_none_or(|until| self.client.now() < until),
             "the limit is past, so GitHub is not asked"
         );
-        let reply = self.send(Method::POST, &url, body).await;
-        let reply = reply.context(Unanswered)?;
+        let reply = self.send_as(&authorization, Method::POST, &url, body);
+        let reply = reply.await.context(Unanswered)?;
         match reply.status {
             200..300 => Ok(()),
             _ => Err(self.refused(&reply, &path.join("/"))),

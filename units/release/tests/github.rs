@@ -779,7 +779,25 @@ async fn a_release_tags_starts_and_runs_again_with_the_token_of_each_step() {
     assert!(w.client.rerun_failed(REPO, 7, now).await.is_err());
     assert!(w.hub.state().started.is_empty() && w.hub.state().rerun.is_empty());
 
-    let later = now.map(|now| now + Duration::minutes(1));
+    // Each token is near its end when it comes, so the request needs another one, and that one
+    // comes after the limit.
+    let soon = Some(w.clock.now() + Duration::minutes(3));
+    let takes = vec![Duration::zero(), Duration::minutes(5)];
+    w.hub.state().life = Duration::minutes(2);
+    w.hub.state().mint_takes = takes;
+    let given = w.hub.state().minted.len();
+    let e = error(w.client.rerun_failed(REPO, 7, soon).await);
+    assert!(e.to_string().contains("limit is past"), "{e}");
+    assert!(!e.is::<Unanswered>() && w.hub.state().rerun.is_empty());
+    assert_eq!(w.hub.state().minted.len(), given + 2);
+    // In time it goes out with the one that was looked at, and no third is asked for.
+    let soon = Some(w.clock.now() + Duration::minutes(3));
+    w.client.rerun_failed(REPO, 5, soon).await.unwrap();
+    assert_eq!(w.hub.state().minted.len(), given + 4);
+    w.hub.state().rerun.clear();
+    w.hub.state().life = Duration::hours(1);
+
+    let later = Some(w.clock.now() + Duration::minutes(1));
     let start = w.client.start_on_tag(REPO, name, "1.0", later);
     start.await.unwrap();
     let started = (FILE.to_owned(), "1.0".to_owned(), main.clone());
