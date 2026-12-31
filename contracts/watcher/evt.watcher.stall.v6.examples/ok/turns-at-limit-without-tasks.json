@@ -11,7 +11,7 @@
     "host": "host-a",
     "turns": 3,
     "tasks": [],
-    "turn": "20261231T084500Z-host-a-impl-demo-15-1-1",
+    "turn": "20261231T084500Z-host-a-deputy-1-1",
     "since": "20261231T104500Z",
     "limit": {
       "name": "turns_at_limit",
