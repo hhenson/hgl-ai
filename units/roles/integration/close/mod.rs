@@ -308,6 +308,10 @@ fn a_turn_level_end_stops_a_held_removal() {
         "control":{"out":[],"in":[end]}});
     let errors = check("cmd.roles.turn.v3", &record);
     assert!(errors.is_empty(), "{errors:?}");
+    let pid = fs::read_to_string(f.root.join("descendant")).unwrap();
+    assert!(!hgl_ai_kit::adaptor::proc::alive(
+        pid.trim().parse().unwrap()
+    ));
     drop(stdin);
 }
 

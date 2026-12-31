@@ -87,6 +87,8 @@ in the same way.
 | --- | --- | --- | --- |
 | `run_grace` | `15s` | 11 s to 5 min | between TERM and KILL for a run that outlived its role (cap needs up to 10 s) |
 | `run_kill_wait` | `5s` | 1 s to 60 s | for that run to be gone after KILL |
+| `prepare_answer` | `10m` | 1 s to 1 h | for each `tree make` and seat `where`. After an interrupted make the role asks tree to free the possible claim |
+| `state_sweep` | `24h` | 1 min to 168 h | between sweeps of layer records and settled closes older than 30 days. The first sweep moves old records into `expiring`. Locks and follow records stay in place |
 | `forge_answer` | `10m` | 10 s to 1 h | for one Git command that waits on the forge, but for those of `hgl-ai record` |
 | `child_grace` | `5s` | 1 s to 60 s | between TERM and KILL for a command that is ended, so that Git removes its lock files |
 | `child_kill_wait` | `5s` | 1 s to 60 s | for that command's process group to be gone after KILL |
@@ -1460,7 +1462,7 @@ payload:
 
 | Check | What it verifies |
 | --- | --- |
-| `git` | `git --version` runs with bounded stdout/stderr and reports a recognizable Git version |
+| `git` | `git --version` runs within `help_answer` with bounded stdout/stderr and reports a recognizable Git version |
 | `settings` | `[roles]` in the host file (or defaults when no default host file exists) parses cleanly and reports effective tuning values |
 | `tools` | `PATH` `hgl-ai` install root (and `HGL_AI_ROOT` when set) has valid `unit.toml` group registrations and executable `tree` and `cap` binaries. Warns with the names of the groups `build`, `test` and `issues` that are missing |
 

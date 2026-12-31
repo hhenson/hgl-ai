@@ -102,7 +102,7 @@ pub struct Options {
     #[serde(default)]
     pub tuning: Tuning,
     /// After how many seconds a control seat states again what it does, where nothing of
-    /// that changed. Not 0. Without it, [`tuning::SEAT_ALIVE_S`]. Followed as `tuning` is.
+    /// that changed. Not 0. Without it, 600. Followed as `tuning` is.
     #[serde(default)]
     pub seat_alive_s: Option<std::num::NonZeroU32>,
     /// How the program reaches the hub. `Bridge::start` is given its hub.
