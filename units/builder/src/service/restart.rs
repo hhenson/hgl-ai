@@ -266,10 +266,11 @@ impl Worker {
                 }
             }
             // The hub may not have taken the last progress of the build.
-            if let Some(crate::lane::Unsupervised(last)) = error.and_then(|e| e.downcast_ref())
-                && !last.steps.is_empty()
-            {
-                d.value["steps"] = json!(crate::summary::portable(last).steps);
+            if let Some(crate::lane::Unsupervised(last)) = error.and_then(|e| e.downcast_ref()) {
+                progress::save_final_progress(&mut d.value, self.lane.platform(), last)?;
+                if !last.steps.is_empty() {
+                    d.value["steps"] = json!(crate::summary::portable(last).steps);
+                }
             }
             cut_short(&mut d.value);
             // Checkout can be the first time we see the requested steps.
