@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. note.test v2: the tester's word to an implementor that the tests of its own `iterate` build did not run, and why (hgl-ai#7373, hgl-ai#7356 point 2). The build passed, and the named tests that its request planned have no result. A run that passed or failed stays note.test.v1. Neither version takes the other's body, and a reader tells them apart by the envelope's `v`. The body is that of the run's evt.tester.not_run.v1, by `$ref`. The tester sends the note after that event, once for each run, to the asker alone: env.to_parts is the implementor's worker, env.about.ask the envelope id of the original req.builder.run, as in note.test.v1 and never the build or the run, and env.about.head is `head`. It is terminal: the tester sends none where it runs the same tests again itself, and after it no rule asks for that run again. It ends that wait alone and starts the author's turn. It proves nothing about the change and never makes Ready. The author may ask for the same build at the same head again, as a new ask. The result of a later `again` of this run ends no wait. Any other run that did not run gives no note, and its ask stays waiting: one for Ready, a gate or another purpose, one that req.tester.run asked for directly, and one of another role, a topic or a control seat. An event whose status is `stopped` gives none either. Reader checks beyond the schema: the sender is the tester; env.to_parts is the original asker, of role `impl`; the wait is of kind `build` and purpose `iterate`; `build` equals its active ref; `head` and each platform and arch asked for equal the ask's. The bridge also checks the records: the ask planned tests, the build passed, the run is of that build and that plan and ended as `not-run` with this reason, and no later attempt is in force. A mismatch leaves the wait as it is.",
+  "$ref": "../tester/evt.tester.not_run.v1.schema.json",
+  "type": "object",
+  "properties": {
+    "status": {
+      "const": "not-run",
+      "description": "Narrowed: the run has no result."
+    },
+    "kind": {
+      "const": "custom",
+      "description": "Narrowed: an `iterate` build plans named tests."
+    },
+    "purpose": {
+      "const": "iterate",
+      "description": "Narrowed: the purpose of the build tested."
+    },
+    "set": {
+      "enum": [],
+      "description": "Absent: no value passes an empty enum. Only a rehearsal has it."
+    },
+    "failure_logs": {
+      "enum": [],
+      "description": "Absent: no value passes an empty enum. A failed step is note.test.v1's."
+    },
+    "notify": {
+      "enum": [],
+      "description": "Absent: no value passes an empty enum. It names a control seat."
+    },
+    "notify_parts": {
+      "type": "object",
+      "properties": {
+        "kind": {"const": "worker"},
+        "role": {"const": "impl"}
+      },
+      "description": "The asker, where it is stated: an implementor's worker, equal to env.to_parts."
+    }
+  },
+  "required": ["head", "build", "purpose"]
+}

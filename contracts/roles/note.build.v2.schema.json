@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. note.build v2: the builder's word to an implementor that its own `iterate` build did not run, and why (hgl-ai#7373, hgl-ai#7356 point 2). A build that passed or failed stays note.build.v1. Neither version takes the other's body, and a reader tells them apart by the envelope's `v`. The body is that of the build's evt.builder.not_run.v1, by `$ref`. The builder sends the note after that event, once for each build, to the asker alone: env.to_parts is the implementor's worker, env.about.ask the envelope id of the original req.builder.run, also after a retry, and env.about.head is `head`. It is terminal: the builder sends none where it runs the same work again itself, and after it no rule asks for that build again. It answers the ask with or without planned tests, since there is nothing to test. It ends that wait alone and starts the author's turn. It proves nothing about the change and never makes Ready. The author may ask for the same build at the same head again, as a new ask. The result of a later `again` of this build ends no wait. Any other build that did not run gives no note, and its ask stays waiting: one for Ready, a gate or another purpose, and one of another role, a topic or a control seat. An event whose status is `stopped` gives none either. Reader checks beyond the schema: the sender is the builder; env.to_parts is the original asker, of role `impl`; the wait is of kind `build` and purpose `iterate`; `id` equals its active ref; `head` and each platform and arch asked for equal the ask's. The bridge also checks the build's record: it ended as `not-run` with this reason, and no later attempt at the ask is in force. A mismatch leaves the wait as it is.",
+  "$ref": "../builder/evt.builder.not_run.v1.schema.json",
+  "type": "object",
+  "properties": {
+    "status": {
+      "const": "not-run",
+      "description": "Narrowed: the build has no result."
+    },
+    "purpose": {
+      "const": "iterate",
+      "description": "Narrowed: the author's own build before the work is done."
+    },
+    "conflict": {
+      "enum": [],
+      "description": "Absent: no value passes an empty enum. Only a Ready merge has it."
+    },
+    "failure_logs": {
+      "enum": [],
+      "description": "Absent: no value passes an empty enum. A failed step is note.build.v1's."
+    },
+    "notify": {
+      "enum": [],
+      "description": "Absent: no value passes an empty enum. It names a control seat."
+    },
+    "notify_parts": {
+      "type": "object",
+      "properties": {
+        "kind": {"const": "worker"},
+        "role": {"const": "impl"}
+      },
+      "description": "The asker, where it is stated: an implementor's worker, equal to env.to_parts."
+    }
+  },
+  "required": ["head"]
+}

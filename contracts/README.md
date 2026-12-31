@@ -452,6 +452,18 @@ that no build started, and the path count, order and uniqueness.
 `reader-bad` examples exercise these reader checks, which the schema
 vocabulary cannot fully express.
 
+## An author's own build that did not run
+
+`note.build.v2` and `note.test.v2` tell an implementor that its own `iterate` build, or the tests planned with it, did not run, and why (hgl-ai#7373).
+A pass or a failure stays v1 of either note.
+Each v2 note ends the wait of its ask, so the author can put the cause right or ask for the same build again.
+For Ready, a gate, a run asked for directly and every other role, a build or a run that did not run still gives no note.
+
+Deploy the readers first: the bridge, which ends the wait, and roles, which shows the reason.
+Then the coordinator stops asking for such a build again.
+Only then do the builder and the tester send the notes.
+A reader from before v2 refuses them, and the wait would stay.
+
 ## Flow at join and landing
 
 The examples for issue 691 in `demo` follow one head. The task waits for
