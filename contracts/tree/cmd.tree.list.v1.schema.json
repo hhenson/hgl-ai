@@ -123,7 +123,7 @@
               "opening": {
                 "type": "string",
                 "pattern": "^[A-Za-z0-9_-]{1,160}$",
-                "description": "Added (hgl-ai#7391): the present opening of the task's place, as in cmd.tree.make and cmd.tree.copy. Tree gives the same id on every v3 row of that place when it has one on record. Absent for main, v2 and a place from before openings until its next make or copy. An older tree can also leave it out. Only the service carrying out an operator's tree-remove takes --opening from this list, once when it first takes the request. It keeps that id for retries and prefers it to a build's saved opening. At a task's end the caller uses its saved evidence, never this field."
+                "description": "Added (hgl-ai#7391): the present opening of the task's place, as in cmd.tree.make and cmd.tree.copy. Tree gives the same id on every v3 row of that place when it has one on record. Absent for main, v2 and a place from before openings until its next make or copy. An older tree can also leave it out. Only the service carrying out an operator's `tree-remove` takes `--opening` from this list. It keeps the id for retries and prefers it to a build's saved opening. For `--left` the original listing fixes the opening in the request's `ask` prefix. The builder checks that prefix against a fresh listing before removal (cmd.tree.remove). For a direct request the service takes the opening when it first handles the request. At a task's end the caller uses its saved evidence, never this field."
               },
               "families": {
                 "type": "array",
