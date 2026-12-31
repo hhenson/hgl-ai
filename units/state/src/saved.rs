@@ -19,6 +19,9 @@ const PARTS: &str = "doc.state.picture.";
 const MARK: &str = "doc.state.picture.mark";
 // As a string in JSON a part can take twice its size, below the hub's limit.
 const PART_BYTES: usize = 500 * 1024;
+/// How many revisions of the hub are looked at, one by one, for a write that had no
+/// answer. It comes right after another write of this writer.
+const NEAR: u64 = 64;
 /// The issues whose tasks are saved together. Work is mostly on issues with
 /// near numbers, so the parts of old ones stay as they are.
 const GROUP: u64 = 50;
@@ -83,9 +86,12 @@ pub(super) struct Listed {
     /// The parts that are there. Each with the revision up to which every head that can
     /// rest on it is known: `mark`, or that of the writer's own write.
     parts: BTreeMap<String, Revision>,
-    /// Parts whose write may have failed. Each is looked at by its key. Whether the
-    /// revision before that write was known (`knows`).
-    unsure: BTreeMap<String, bool>,
+    /// Parts whose write may have failed. Each is looked at by its key. With `last` as
+    /// it was at that write, or none where the revision before was not known (`knows`).
+    unsure: BTreeMap<String, Option<Revision>>,
+    /// The last write of this writer here that had an answer. A part has it as `after`:
+    /// no two writes without an answer have the same.
+    last: Revision,
 }
 impl Listed {
     fn at(mark: Revision) -> Self {
@@ -95,10 +101,11 @@ impl Listed {
             heads: BTreeSet::new(),
             parts: BTreeMap::new(),
             unsure: BTreeMap::new(),
+            last: mark,
         }
     }
     async fn read(hub: &dyn Hub, own: &str) -> Result<Self> {
-        let mut listed = Self::at(write_again(hub, MARK, |_| json!({})).await?);
+        let mut listed = Self::at(write_mark(hub).await?);
         for key in hub.doc_keys(PARTS).await? {
             if key.starts_with(HEADS) {
                 if key != own {
@@ -114,27 +121,50 @@ impl Listed {
         let mark = hub.doc_get(MARK).await?;
         Ok(!self.again && mark.is_some_and(|doc| doc.revision == self.mark))
     }
-    /// Whether no unknown head can rest on the part `key` as `doc` has it. Each writer
-    /// replaces the whole value, so `list` tells whether the last write is this one's,
-    /// also where that had no answer.
-    fn knows(&self, key: &str, doc: &Doc) -> bool {
-        doc.revision <= self.mark
-            || self.parts.get(key) == Some(&doc.revision)
-            || self.unsure.get(key) == Some(&true) && doc.value["list"] == self.mark.0
+    /// Whether no unknown head can rest on the part `key` as `doc` has it.
+    async fn knows(&self, hub: &dyn Hub, key: &str, doc: &Doc) -> Result<bool> {
+        if doc.revision <= self.mark || self.parts.get(key) == Some(&doc.revision) {
+            return Ok(true);
+        }
+        // Only a write of this writer that had no answer can still be its own.
+        let Some(&Some(after)) = self.unsure.get(key) else {
+            return Ok(false);
+        };
+        let (from, to) = (after.0 + 1, doc.revision.0);
+        if doc.value["after"] != after.0 || to.saturating_sub(from) > NEAR {
+            return Ok(false);
+        }
+        // A build from before can have written the value again as it was. The hub keeps
+        // some revisions of a key, so the one that it replaced is then there.
+        for at in from..to {
+            if hub.doc_get_at(key, Revision(at)).await?.is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     async fn put(&mut self, hub: &dyn Hub, key: &str, piece: &str) -> Result<()> {
-        let mut known = false;
-        let now = write_again(hub, key, |old| {
+        loop {
+            let old = hub.doc_get(key).await?;
             // Written over the use of an unknown head, it still is that head's part.
-            known = old.is_none_or(|doc| self.knows(key, doc));
-            self.unsure.insert(key.to_owned(), known);
-            json!({"text":piece,"list":self.mark})
-        })
-        .await?;
-        let upto = if known { now } else { self.mark };
-        self.parts.insert(key.to_owned(), upto);
-        self.unsure.remove(key);
-        Ok(())
+            let known = match &old {
+                Some(doc) => self.knows(hub, key, doc).await?,
+                None => true,
+            };
+            if let Some(doc) = old.as_ref().filter(|_| known) {
+                self.parts.insert(key.to_owned(), doc.revision);
+            }
+            let after = known.then_some(self.last);
+            self.unsure.insert(key.to_owned(), after);
+            let value = json!({"text":piece,"after":self.last});
+            if let Some(now) = write_over(hub, key, old, value).await? {
+                self.last = now;
+                let upto = if known { now } else { self.mark };
+                self.parts.insert(key.to_owned(), upto);
+                self.unsure.remove(key);
+                return Ok(());
+            }
+        }
     }
     fn gone(&mut self, key: &str) {
         self.heads.remove(key);
@@ -317,16 +347,18 @@ async fn save_listed(
     // takes over later and discards the head makes the write below fail.
     let own = reading.fold.head();
     let (old, revision) = match hub.doc_get(&own).await? {
-        Some(doc) => (serde_json::from_value(doc.value).ok(), doc.revision),
+        Some(doc) => (doc.value, doc.revision),
         None => {
             let mut head = Value::Null;
             discarded(&mut head);
-            (None, hub.doc_create(&own, head).await?)
+            let revision = hub.doc_create(&own, head.clone()).await?;
+            (head, revision)
         }
     };
     // Its parts can be named again as they are. If a writer from before still
     // removes them, it removes this head first: that or the write below fails.
-    let kept: BTreeSet<_> = old.into_iter().flat_map(Head::parts).collect();
+    let head = serde_json::from_value::<Head>(old.clone()).ok();
+    let mut kept: BTreeSet<_> = head.into_iter().flat_map(Head::parts).collect();
     check_writer(hub, picture.writer).await?;
     let holds = match &*listed {
         Some(known) => known.holds(hub).await?,
@@ -336,8 +368,10 @@ async fn save_listed(
         Some(known) if holds => known,
         _ => listed.insert(Listed::read(hub, &own).await?),
     };
-    let mut kept = kept;
     kept.retain(|key| listed.parts.contains_key(key));
+    // As it was: the first part then comes right after a write that had its answer.
+    let revision = hub.doc_update(&own, old, revision).await?;
+    listed.last = revision;
     let (sections, used) = put_parts(hub, picture, &kept, listed, reading).await?;
     let head = serde_json::to_value(Head {
         epoch: picture.epoch.clone(),
@@ -377,7 +411,7 @@ pub(super) async fn save_beside(
         return Ok(false);
     }
     let done = write_beside(hub, picture, reading).await;
-    let marked = write_again(hub, MARK, |_| json!({})).await;
+    let marked = write_mark(hub).await;
     let done = done?;
     marked?;
     Ok(done)
@@ -456,24 +490,29 @@ async fn put_parts(
     Ok((sections, used))
 }
 
-/// Write a part that this fold's head does not name yet, also over an equal one:
-/// a writer from before can be about to remove that, by its revision. `value` gives
-/// the whole new value for the document as it is.
-async fn write_again(
+/// Write `value` in place of `old`, also over an equal one: a writer from before can be
+/// about to remove that, by its revision. None: another write came first.
+async fn write_over(
     hub: &dyn Hub,
     key: &str,
-    mut value: impl FnMut(Option<&Doc>) -> Value + Send,
-) -> Result<Revision> {
+    old: Option<Doc>,
+    value: Value,
+) -> Result<Option<Revision>> {
+    let written = match old {
+        Some(doc) => hub.doc_update(key, value, doc.revision).await,
+        None => hub.doc_create(key, value).await,
+    };
+    match written {
+        Err(HubError::Conflict { .. }) => Ok(None),
+        written => Ok(Some(written?)),
+    }
+}
+
+async fn write_mark(hub: &dyn Hub) -> Result<Revision> {
     loop {
-        let old = hub.doc_get(key).await?;
-        let value = value(old.as_ref());
-        let written = match old {
-            Some(doc) => hub.doc_update(key, value, doc.revision).await,
-            None => hub.doc_create(key, value).await,
-        };
-        match written {
-            Err(HubError::Conflict { .. }) => {}
-            written => return Ok(written?),
+        let old = hub.doc_get(MARK).await?;
+        if let Some(now) = write_over(hub, MARK, old, json!({})).await? {
+            return Ok(now);
         }
     }
 }
@@ -523,7 +562,7 @@ async fn reclaim(
         .collect();
     for key in there.difference(&used) {
         match hub.doc_get(key).await? {
-            Some(doc) if listed.knows(key, &doc) => {
+            Some(doc) if listed.knows(hub, key, &doc).await? => {
                 gone.push((key.clone(), doc.revision));
             }
             // It is gone, or only the next list can tell whose it is.

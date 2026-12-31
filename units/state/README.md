@@ -304,8 +304,9 @@ itself. It claims at a start, and again for a full read while it runs. It also l
 at the first save after it finds that another build tried to save beside it, whether
 that was completed or not: such a save ends with a write of `doc.state.picture.mark`,
 which the writer writes too before each list. A part that another wrote after the list
-stays until the next list. A part has the revision of that mark as `list`, so after a
-write with no answer the writer reads whether the part is its own.
+stays until the next list. After a write with no answer the writer reads whether the
+part is its own: a part has as `after` the revision of the writer's write before it, and
+there must be no other revision of the part since.
 
 Two folds can write a document otherwise. So the picture also has a digest of each
 document as its fold left it. Where another build wrote last, a start compares every

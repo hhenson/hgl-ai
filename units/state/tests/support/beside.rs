@@ -453,9 +453,16 @@ async fn a_part_that_an_unmarked_picture_names_outlives_the_writers_own_use_of_i
     }
 }
 
-// The writer's own write of the part had no answer, so only the part says whose it is.
 #[tokio::test]
 async fn a_part_that_the_writer_lost_the_answer_for_stays_for_an_unmarked_picture() {
+    for copies in [false, true] {
+        a_part_with_a_lost_answer_is_used(copies).await;
+    }
+}
+
+// The writer's own write of the part had no answer, so only the part says whose it is.
+// A build from before `copies` it with all that the writer wrote there.
+async fn a_part_with_a_lost_answer_is_used(copies: bool) {
     let (_, old, new, counted) = pair();
     let failing = rejection::RejectOnce::new(old.hub.clone());
     let held = Ctx {
@@ -474,12 +481,19 @@ async fn a_part_that_the_writer_lost_the_answer_for_stays_for_an_unmarked_pictur
     assert!(failing.part_failed());
     let after = parts().await;
     let lost = after.difference(&before).next().unwrap();
-    let lost = lost.strip_prefix("doc.state.picture.").unwrap();
+    let written = old.hub.doc_get(lost).await.unwrap().unwrap();
 
     counted.refuse(Some(MARK));
+    if copies {
+        counted.copy_parts();
+    }
     round(&of("new"), &new).await;
     let head = get(&old, "picture.head.new").await;
-    assert!(head.to_string().contains(lost));
+    let part = lost.strip_prefix("doc.state.picture.").unwrap();
+    assert!(head.to_string().contains(part));
+    let used = old.hub.doc_get(lost).await.unwrap().unwrap();
+    assert!(used.revision > written.revision);
+    assert_eq!(used.value == written.value, copies);
     for seq in 3..=4 {
         apply(&first, &held, issue(100 + seq), seq).await;
         assert_whole(&old, "new").await;

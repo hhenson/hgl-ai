@@ -740,7 +740,7 @@ async fn the_parts_are_listed_before_the_first_save_and_not_again() {
 #[tokio::test]
 async fn a_save_that_fails_between_two_parts_leaves_the_right_ones_after_the_next() {
     // With `written` the part is there, and only the answer was lost.
-    for written in [false, true] {
+    for (written, n) in [(false, 1), (true, 1), (true, 0)] {
         let (_, c) = context();
         let counted = rejection::RejectOnce::new(c.hub.clone());
         let held = Ctx {
@@ -750,7 +750,13 @@ async fn a_save_that_fails_between_two_parts_leaves_the_right_ones_after_the_nex
         let a = Projector::saving_as("a", 1);
         apply(&a, &held, issue(101), 1).await;
         lists(&counted);
-        counted.fail_part(1, written);
+        // Much is written between two saves.
+        let other = "doc.state.alive.other";
+        let mut at = c.hub.doc_create(other, json!({})).await.unwrap();
+        for _ in 0..100 {
+            at = c.hub.doc_update(other, json!({}), at).await.unwrap();
+        }
+        counted.fail_part(n, written);
         apply(&a, &held, issue(102), 2).await;
         assert!(counted.part_failed());
         let told = a.checks(&held).await;

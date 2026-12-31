@@ -6,7 +6,10 @@ use hgl_ai_kit::{
     Seat, SendReceipt, Time, hub::Result,
 };
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub struct RejectOnce {
     hub: Arc<dyn Hub>,
@@ -15,6 +18,7 @@ pub struct RejectOnce {
     removal: Mutex<Option<(String, Arc<Removal>)>>,
     always: Mutex<Option<String>>,
     part: Mutex<Option<(usize, bool)>>,
+    copies: AtomicBool,
 }
 
 /// A removal that is held until it is let go.
@@ -33,6 +37,7 @@ impl RejectOnce {
             removal: Mutex::default(),
             always: Mutex::default(),
             part: Mutex::default(),
+            copies: AtomicBool::default(),
         })
     }
 
@@ -56,6 +61,12 @@ impl RejectOnce {
     /// `written` only its answer is lost.
     pub fn fail_part(&self, n: usize, written: bool) {
         *self.part.lock().unwrap() = Some((n, written));
+    }
+
+    /// Write a part of a saved picture that is there again as it is, as earlier
+    /// builds did.
+    pub fn copy_parts(&self) {
+        self.copies.store(true, Ordering::Relaxed);
     }
 
     pub fn part_failed(&self) -> bool {
@@ -173,6 +184,13 @@ impl Hub for RejectOnce {
     }
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
         self.check(name)?;
+        let part = name.strip_prefix("doc.state.picture.");
+        let part = part.is_some_and(|part| !part.starts_with("head."));
+        if part && self.copies.load(Ordering::Relaxed) {
+            let old = self.hub.doc_get(name).await?;
+            let value = old.map_or(value, |doc| doc.value);
+            return self.hub.doc_update(name, value, revision).await;
+        }
         self.hub.doc_update(name, value, revision).await
     }
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
