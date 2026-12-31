@@ -281,8 +281,8 @@ time. With systemd that is `KillMode=mixed` and a long `TimeoutStopSec`. By
 default systemd also signals each cap, which ends its step, and kills after 90
 seconds.
 
-One tester works in a `root` at a time, by `tester.lock`. One that starts while
-another has the lock is a standby: it sends its `up` and answers `health`, whose
+One tester takes work in a `root` at a time, by the lock on `tester.work` (on Windows
+`tester.lock`). One that starts while another has the lock is a standby: it sends its `up` and answers `health`, whose
 `standby` check says so, and takes no event and no other request. It gives such a
 request back, for the other tester or for itself later. Once the lock is free the
 standby takes it, ends the commands that a dead tester left, and only then takes
@@ -292,20 +292,23 @@ ending the commands that were left finishes that first, and keeps the lock until
 over, as where a launch record proves nothing, ends with the error.
 
 **In a roll the new tester starts tests while the old one finishes its own**
-(hgl-ai#7288). The old one gives `tester.lock` up once all that it still has are runs
+(hgl-ai#7288). The old one gives `tester.work` up once all that it still has are runs
 past their preparation. It keeps the file of each such run, `logs.live/<run>` below
 `root`, until the result is sent and the scratch is removed. The new tester:
 
 - counts those runs against the places of the host and shows them in `test resources`.
   With one place the next run waits. With two, another one starts. Which kind of place
   such a run has is not known, so it gets an ordinary one as soon as one is free. A run
-  that has its result keeps no place while that is still to be sent. Without a memory pool
+  whose steps have ended keeps no place while its result is still to be sent. The old
+  tester notes that end in the file of the run: a result on the hub can be of another host
+  that took the run over. Without a memory pool
   no run starts beside one of these, whatever the places. The new tester also writes that
   row from then on;
 - leaves each of them alone and serves its log. When the old tester lets one go, also by
   its death, the new one ends the commands that were left, frees the place, and ends the
   run or finishes its sends as after a restart. While it cannot read what was left, no test
-  starts, `health` says so, and it looks again each second;
+  starts, no step that waits for its permit gets it, `health` says so, and it looks again
+  each second;
 - cannot stop them yet (hgl-ai#7289). `override end` of such a run is refused. A stop by
   the lander or the end of its task ends it as not run, but only when its steps have ended,
   and its output is removed after that, by the next start where this tester has ended;
@@ -317,17 +320,15 @@ The old tester keeps the lock to its end, as before, where one of these is so:
 - there is no memory pool (`resources.concurrency` is 0) and more than one run at a time
   is allowed, `short_slots` included. The pool counts the steps of both testers;
 - no standby waits that says that it can do this. An older version does not, nor does one
-  with another scratch, or with a pool where this one has none. The old tester looks again
-  right before it lets go. While an older standby waits too, or did in the last 30 seconds,
-  the lock stays, because it can go to either;
+  with another scratch, or with a pool where this one has none;
 - a request for [named programs](#named-programs-for-stack-diagnosis) still runs;
 - on Windows.
 
-A tester that is told to stop while an earlier one still has a run keeps the lock by the
-same rule: to the end of that run, unless a standby waits that can work beside it. After a
-kill the lock is free. A tester that then starts reads in `logs.live/<run>` whether it can
-work beside each run, and is a standby until those that it cannot have ended. A version
-from before hgl-ai#7288 does not look: start one only when no run is left.
+Whoever takes work next looks for itself. A tester reads in `logs.live/<run>` whether it can
+work beside each run that goes on, and stays a standby until those that it cannot have ended.
+A version from before hgl-ai#7288 does not look. It needs `tester.lock` alone, and each newer
+tester holds that, shared, to its own end. So the older one starts nothing until no newer
+tester is left, also after a kill and in a roll back.
 
 When a fetch stops before its first step, the tester removes partial files
 and marks the run for return in the host index. It allows up to five seconds
@@ -926,7 +927,7 @@ two count for nothing, and all is as before.
 
 - **On a Mac**, with `scratch_memory_gib` above zero, the tester tries to mount an APFS
   disk of that size in memory at `/Volumes/<name>` with mode 0700. It does this after
-  taking `tester.lock`, also when a standby takes over, unless an earlier
+  it has the lock on the work, also when a standby takes over, unless an earlier
   tester still finishes runs. It leaves an existing mount alone.
   Other unmounted paths or a failed setup give a warning and the usual checks still apply.
 - **Together with `step_pool_gib`.** `scratch_memory_gib` is taken off the pool, after

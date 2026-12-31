@@ -201,11 +201,81 @@ pub(crate) fn step_tmp(root: &str, index: usize) -> String {
 pub(crate) fn step_home(scratch: &str) -> String {
     format!("{scratch}.home")
 }
+/// Why no command may start, as one value: a reader never sees the change from one reason
+/// to another as none.
+#[derive(Debug, Clone, Default)]
+pub struct Fence(Arc<Mutex<Up>>);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Up {
+    /// A command may still run, and nothing here can prove that it ended.
+    unproven: bool,
+    /// The last look at what other testers left failed. The next one can lift this.
+    unseen: bool,
+}
+
+impl Fence {
+    fn change(&self, change: impl FnOnce(&mut Up)) {
+        change(&mut self.0.lock().unwrap());
+    }
+    fn state(&self) -> Up {
+        *self.0.lock().unwrap()
+    }
+    pub fn is_up(&self) -> bool {
+        self.state() != Up::default()
+    }
+    pub fn is_unproven(&self) -> bool {
+        self.state().unproven
+    }
+    /// Up for lack of a look alone.
+    pub fn is_unseen(&self) -> bool {
+        let up = self.state();
+        up.unseen && !up.unproven
+    }
+    pub fn raise(&self) {
+        self.change(|up| up.unproven = true);
+    }
+    /// After a look with the root alone: nothing else counts.
+    pub fn reset(&self, unproven: bool) {
+        self.change(|up| {
+            *up = Up {
+                unproven,
+                unseen: false,
+            }
+        });
+    }
+    /// After a look beside live testers: whether it found an `unproven` command, or `None`
+    /// where it failed. It never lifts what is unproven.
+    pub fn look(&self, unproven: Option<bool>) {
+        self.change(|up| {
+            up.unseen = unproven.is_none();
+            up.unproven |= unproven == Some(true);
+        });
+    }
+}
+
+#[test]
+fn a_fence_goes_from_unseen_to_unproven_in_one_step_and_stays() {
+    let fence = Fence::default();
+    fence.look(None);
+    assert!(fence.is_unseen());
+    fence.look(Some(false));
+    assert!(!fence.is_up());
+    fence.look(None);
+    fence.look(Some(true));
+    assert!(fence.is_unproven() && !fence.is_unseen());
+    fence.look(None);
+    fence.look(Some(false));
+    assert!(fence.is_unproven());
+    fence.reset(false);
+    assert!(!fence.is_up());
+}
+
 /// If supervision is lost, cleanup waits for takeover to prove the cap ended.
 #[derive(Debug)]
 pub struct ResourceDir {
     pub(crate) dir: tempfile::TempDir,
-    pub(crate) fenced: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) fenced: Fence,
 }
 
 impl ResourceDir {
@@ -216,7 +286,7 @@ impl ResourceDir {
 
 impl Drop for ResourceDir {
     fn drop(&mut self) {
-        if self.fenced.load(std::sync::atomic::Ordering::Acquire) {
+        if self.fenced.is_up() {
             self.dir.disable_cleanup(true);
         }
     }

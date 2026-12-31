@@ -362,11 +362,7 @@ impl Unit for Tester {
         } else {
             checks.extend(lane.scratch_check());
         }
-        if lane.launcher.fenced() {
-            let why = "a cap ended without its result, and no test starts";
-            let fix = "restart this host with `hgl-ai restart HOST`";
-            checks.push(Check::warn("cap recovery", why, fix));
-        }
+        checks.extend(cap_check(lane));
         checks
     }
     async fn request_host(
@@ -761,7 +757,7 @@ pub struct Worker {
     // Shutdown joins these. A send or write under way must end before the root
     // is released, or the successor repeats it.
     retries: Arc<Mutex<tokio::task::JoinSet<()>>>,
-    // Those of runs whose files this process holds. They outlast `tester.lock`.
+    // Those of runs whose files this process holds. They outlast its hold on the work.
     finishing: Arc<Mutex<tokio::task::JoinSet<()>>>,
     // Set once this tester has no part in `root` but the runs whose files it holds.
     stop: tokio::sync::watch::Sender<bool>,
@@ -780,6 +776,20 @@ pub struct Worker {
     // Only the worker's startup connection may outlive a delivery. The kit
     // fences the hub passed to an unskip handler as soon as it returns.
     serving: Arc<Mutex<Option<Bus>>>,
+}
+/// Why no test starts where a command may be left, and the way past that.
+fn cap_check(lane: &Lane) -> Option<hgl_ai_kit::Check> {
+    #[cfg(unix)]
+    if lane.launcher.fenced.is_unseen() {
+        let why = "the launch records of an earlier tester cannot be read, and no test starts";
+        let fix = "the tester looks again each second: if this stays, read its log";
+        return Some(hgl_ai_kit::Check::warn("cap recovery", why, fix));
+    }
+    lane.launcher.fenced().then(|| {
+        let why = "a cap ended without its result, and no test starts";
+        let fix = "restart this host with `hgl-ai restart HOST`";
+        hgl_ai_kit::Check::warn("cap recovery", why, fix)
+    })
 }
 /// `r` ends with no result. Its rows are the last ones stated, and nothing runs now.
 fn not_run(r: &mut Value, reason: &str, cause: Option<&str>) {
@@ -849,7 +859,7 @@ impl Worker {
         self.check_identity(h.as_ref())?;
         let lane = self.lane.clone();
         let held = self.root_cleanup.clone().lock_owned().await;
-        // `tester.lock` is held, so no earlier tester takes one more.
+        // The work is held, so no earlier tester takes one more.
         let beside = tokio::task::spawn_blocking(move || {
             let _held = held;
             // This also removes the files that nobody holds: what a stop left, also of a
@@ -895,6 +905,7 @@ impl Worker {
         // Reserve promised replacements before recovery can create gate retries.
         let mut missing = Vec::new();
         let mut returns = Vec::new();
+        let mut owed = Vec::new();
         for r in &rows {
             if let Ok(id) = field(r, "id") {
                 self.register(&mut intake, id, r);
@@ -930,14 +941,19 @@ impl Worker {
                 continue;
             }
             let Ok(id) = field(r, "id") else { continue };
-            if r["status"] == "queued" || r["published"] == true {
-                continue;
-            }
             if r["status"] == "running"
                 && crate::build::check_build_id(id).is_ok()
                 && self.return_marker(id).try_exists()?
             {
                 returns.push((id.to_owned(), self.for_run(r)));
+                continue;
+            }
+            // Its recovery and its removal are one piece of work, with one retry.
+            if self.owes_removal(r) {
+                owed.push(id.to_owned());
+                continue;
+            }
+            if r["status"] == "queued" || r["published"] == true {
                 continue;
             }
             if let Err(e) = self.for_run(r).recover(h.as_ref(), id).await {
@@ -950,12 +966,6 @@ impl Worker {
             }
         }
         self.lane.learn(&rows);
-        let owed: Vec<_> = rows
-            .iter()
-            .filter(|r| self.owes_removal(r))
-            .filter_map(|r| r["id"].as_str().map(str::to_owned))
-            .filter(|id| !beside.contains(id))
-            .collect();
         for (next, run) in missing {
             self.submit_replacement(h.clone(), &next, run).await;
         }
@@ -1051,7 +1061,7 @@ impl Worker {
         self.retry_held(h, id, work, None);
     }
 
-    /// With the file of the run in `held` this goes on after `tester.lock` is given up, and
+    /// With the file of the run in `held` this goes on after the work is given up, and
     /// the next tester leaves the run alone until it ends.
     fn retry_held(&self, h: Bus, id: String, work: Recovery, held: beside::Held) {
         let worker = self.clone();
@@ -1637,6 +1647,7 @@ impl Worker {
         result: Result<Summary>,
         held: &mut beside::Held,
     ) -> Result<()> {
+        self.note_ended(held);
         let owed = self.try_finish(h.as_ref(), id, result).await;
         let (lane, run) = (self.lane.clone(), id.to_owned());
         let cleared = tokio::task::spawn_blocking(move || lane.clear_scratch(Some(&run))).await;
@@ -1923,6 +1934,7 @@ impl Worker {
     // A failed write or release is not a new test outcome. Retry the same
     // result until the final record has committed and publication succeeds.
     async fn finish_job(&self, h: Bus, id: &str, result: Result<Summary>, held: beside::Held) {
+        self.note_ended(&held);
         if let Some(result) = self.try_finish(h.as_ref(), id, result).await {
             self.retry_held(h, id.into(), Recovery::Finish(result), held);
         }
@@ -1946,7 +1958,7 @@ impl Worker {
         if let Some(t) = task(r) {
             ensure!(!closing::is_closed(h, &t).await?, "ended");
         }
-        ensure!(!self.lane.launcher.fenced(), RECOVERY);
+        self.lane.launcher.check()?;
         ensure!(!cancel.is_cancelled(), "ended");
         Ok(())
     }
@@ -2104,7 +2116,9 @@ impl Worker {
             return Ok(());
         }
         if r["taking"] == true {
-            ensure!(!self.lane.launcher.fenced(), "retaining claim, {RECOVERY}");
+            if let Err(e) = self.lane.launcher.check() {
+                bail!("retaining claim, {e}");
+            }
             if r["freed"] != true && task(&r).is_some() {
                 publish::mark(h, id, "freed").await?;
             }
@@ -2204,7 +2218,7 @@ impl Worker {
             let id = field(r, "id")?.to_owned();
             self.stop_local(&id).await;
             let held = self.root_cleanup.clone().lock_owned().await;
-            ensure!(!self.lane.launcher.fenced(), RECOVERY);
+            self.lane.launcher.check()?;
             let root = self.lane.cfg.root.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
                 let _held = held;
@@ -2221,7 +2235,7 @@ impl Worker {
 
     async fn remove_local(&self, task: Value, ids: Vec<String>) -> Result<()> {
         let held = self.root_cleanup.clone().lock_owned().await;
-        ensure!(!self.lane.launcher.fenced(), RECOVERY);
+        self.lane.launcher.check()?;
         let lane = self.lane.clone();
         tokio::task::spawn_blocking(move || {
             let _held = held;

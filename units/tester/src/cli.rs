@@ -200,7 +200,7 @@ fn stops() -> Result<impl Stream<Item = ()> + Unpin> {
     }))
 }
 /// Serve until the first of `stops`. Then no test starts, and those that run
-/// finish. The second one ends them. While another tester has `tester.lock`,
+/// finish. The second one ends them. While another tester has the work,
 /// this one is a standby. `program` is what this process runs.
 pub(crate) async fn serve(
     h: Arc<dyn Hub>,
@@ -210,7 +210,7 @@ pub(crate) async fn serve(
 ) -> Result<Done> {
     serve_lane(h, cfg, stops, |cfg| Lane::of_service(cfg, program)).await
 }
-/// `serve`, with the lane that `lane` makes of the settings once `tester.lock` was tried.
+/// `serve`, with the lane that `lane` makes of the settings once the locks were tried.
 pub async fn serve_lane(
     h: Arc<dyn Hub>,
     cfg: Settings,
@@ -222,25 +222,20 @@ pub async fn serve_lane(
     let _root = hgl_ai_kit::windows::Directory::open(&cfg.root, true)?;
     #[cfg(unix)]
     std::fs::create_dir_all(&cfg.root)?;
-    let path = cfg.root.join("tester.lock");
-    let mut lock = FileLock::try_lock(&path)?;
+    let (mut locks, mut lock) = Locks::new(&cfg.root)?;
     let host = cfg.host.clone();
     let worker = Worker::new(lane(cfg)?);
     // One that is free is no use yet beside runs that this tester cannot leave alone.
-    let early = match lock.is_none() || worker.can_begin().context("runs of an earlier tester")? {
-        true => None,
-        false => lock.take(),
-    };
-    let mut standby = lock.is_none();
+    let mut standby = lock.is_none() || !worker.can_begin().context("runs of an earlier tester")?;
     let served: Result<()> = async {
-        let (hub, open) = if lock.is_some() {
+        let (hub, open) = if !standby {
             // A start waits for a cap that an earlier process left.
             if !begin_unless_stopped(&worker, &h, next_stop(&mut stops)).await? {
                 return Ok(());
             }
             (h.clone(), None)
         } else {
-            tracing::info!("standby: another tester has tester.lock or runs that go on");
+            tracing::info!("standby: another tester has the work, or runs that go on");
             let (hub, open) = worker.standby(h.clone())?;
             (hub, Some(open))
         };
@@ -263,19 +258,10 @@ pub async fn serve_lane(
             up = service.start(Tester::new(contracts, worker.clone())) => up?,
         };
         if let Some(open) = open {
-            let clock = h.clock();
-            let grant = async {
-                let lock = match early {
-                    Some(lock) => lock,
-                    None => FileLock::wait(path).await?,
-                };
-                worker.fit(clock.as_ref()).await?;
-                Ok(lock)
-            };
             let begun = tokio::select! {
                 biased;
                 _ = running.wait(|_| false) => return Ok(running.join().await?),
-                begun = take_over(&worker, &h, &mut stops, &mut lock, grant) => begun,
+                begun = take_over(&worker, &h, &mut stops, &mut lock, locks.wait()) => begun,
             };
             match begun {
                 Ok(true) => {
@@ -297,11 +283,11 @@ pub async fn serve_lane(
         Ok(())
     }
     .await;
-    // Where tester.lock was not handed over, keep it until any work dispatched
-    // before the error has ended, including takeover and scratch cleanup from
-    // an interrupted start.
+    // Where the work was not handed over, keep it until any that was dispatched before the
+    // error has ended, including takeover and scratch cleanup from an interrupted start.
     worker.shutdown().await;
     drop(lock);
+    drop(locks);
     if standby {
         use futures::FutureExt;
         // Never wait for a second hub read on exit. An uncleared lease expires.
@@ -315,6 +301,53 @@ pub async fn serve_lane(
     display(json!({"stopped":true}))
 }
 
+/// Who may work in a root. A tester holds `tester.lock` to its end, shared with the others,
+/// and the one that takes work holds `tester.work` too. It gives that up while its last runs
+/// go on (hgl-ai#7288). A tester from before that needs `tester.lock` alone. So it waits
+/// until no other one is left, however those end, and cannot take their runs for dead ones.
+#[cfg(unix)]
+struct Locks {
+    root: std::path::PathBuf,
+    shared: Option<FileLock>,
+}
+
+#[cfg(unix)]
+impl Locks {
+    /// The lock of the work comes too where both are free.
+    fn new(root: &std::path::Path) -> std::io::Result<(Self, Option<FileLock>)> {
+        let shared = FileLock::try_shared(&root.join("tester.lock"))?;
+        let work = match shared {
+            Some(_) => FileLock::try_lock(&root.join("tester.work"))?,
+            None => None,
+        };
+        let root = root.to_owned();
+        Ok((Self { root, shared }, work))
+    }
+    async fn wait(&mut self) -> std::io::Result<FileLock> {
+        if self.shared.is_none() {
+            let path = self.root.join("tester.lock");
+            self.shared = Some(FileLock::wait_shared(path).await?);
+        }
+        FileLock::wait(self.root.join("tester.work")).await
+    }
+}
+
+/// On Windows the work is never given up before the end, so one lock does.
+#[cfg(windows)]
+struct Locks(std::path::PathBuf);
+
+#[cfg(windows)]
+impl Locks {
+    fn new(root: &std::path::Path) -> std::io::Result<(Self, Option<FileLock>)> {
+        let path = root.join("tester.lock");
+        let work = FileLock::try_lock(&path)?;
+        Ok((Self(path), work))
+    }
+    async fn wait(&mut self) -> std::io::Result<FileLock> {
+        FileLock::wait(self.0.clone()).await
+    }
+}
+
 /// A stop can arrive inside the poll that returns the lock or finishes
 /// recovery. Recheck after each, before writing figures or opening dispatch.
 pub(crate) async fn take_over(
@@ -326,10 +359,19 @@ pub(crate) async fn take_over(
 ) -> Result<bool> {
     let stop = next_stop(stops);
     tokio::pin!(stop);
+    // It is held already where only runs of an earlier tester are in the way.
+    if lock.is_none() {
+        tokio::select! {
+            biased;
+            () = &mut stop => return Ok(false),
+            guard = grant => *lock = Some(guard?),
+            () = resources::waiting(h.as_ref(), &worker.lane) => unreachable!(),
+        }
+    }
     tokio::select! {
         biased;
         () = &mut stop => return Ok(false),
-        guard = grant => *lock = Some(guard?),
+        () = worker.fit(h.as_ref()) => {}
         () = resources::waiting(h.as_ref(), &worker.lane) => unreachable!(),
     }
     tokio::select! {
@@ -373,7 +415,7 @@ pub(crate) async fn begin(worker: &Worker, h: &Arc<dyn Hub>) -> Result<()> {
     Ok(())
 }
 
-/// Take work, with `tester.lock` held. The step figures come first, however long the hub
+/// Take work, with its lock held. The step figures come first, however long the hub
 /// takes to give them, so that no queued run starts under those of the host file alone.
 async fn prepare<'a>(worker: &'a Worker, h: &Arc<dyn Hub>) -> Result<impl FnOnce() + 'a> {
     // Before the host's row is written, which may be another host's.
@@ -405,9 +447,8 @@ async fn finish(
     Ok(stopped?)
 }
 
-/// Wait for the runs. `lock` goes to a tester that waits for it as soon as only runs
-/// past their preparation are left, which that one leaves alone. Without such a tester it
-/// stays also for the runs that an earlier tester still has.
+/// Wait for the runs. `lock`, which is of the work, goes to a tester that waits for it as
+/// soon as only runs past their preparation are left, which that one leaves alone.
 async fn drain(
     worker: &Worker,
     h: &dyn Hub,
@@ -415,19 +456,18 @@ async fn drain(
     again: impl Future<Output = ()>,
 ) {
     const FORCED: &str = "stopped again: ending what still runs";
-    let mut left = worker.at_work();
-    left.extend(worker.former_runs());
+    let left = worker.at_work();
     if !left.is_empty() {
         tracing::info!(runs = %left.join(" "), "the exit waits for these");
     }
     tokio::pin!(again);
     tokio::select! {
         biased;
-        () = worker.finished(h) => return,
+        () = worker.drained() => return,
         () = &mut again => return tracing::warn!("{FORCED}"),
         () = worker.can_hand_over(h) => {}
     }
-    // Once begun this is not cut short: the shutdown would not wait for all of it.
+    // Once begun this is not cut short: the lock must not go before it.
     let handing = worker.hand_over();
     tokio::pin!(handing);
     let forced = tokio::select! {
@@ -440,19 +480,11 @@ async fn drain(
             true
         }
     };
-    // With the runs cancelled, the shutdown frees the lock soon.
+    drop(lock.take());
+    tracing::info!("another tester can take work now");
     if forced {
         return;
     }
-    // That took a while, and the tester that waited can be gone.
-    tokio::select! {
-        biased;
-        () = worker.finished(h) => return,
-        () = &mut again => return tracing::warn!("{FORCED}"),
-        () = worker.give_up(h) => {}
-    }
-    drop(lock.take());
-    tracing::info!("tester.lock is free: another tester takes work");
     tokio::select! {
         biased;
         () = worker.drained() => {}

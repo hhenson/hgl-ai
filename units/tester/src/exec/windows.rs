@@ -63,6 +63,12 @@ impl Launcher {
         self.fenced.load(Ordering::Acquire)
     }
 
+    /// An error while no command may start.
+    pub fn check(&self) -> Result<()> {
+        ensure!(!self.fenced(), RECOVERY);
+        Ok(())
+    }
+
     // Windows rolls use side-by-side programs. Pin this one until the
     // last owner finishes, even if the active service changes.
     pub fn keep_program(&mut self, _: &Path, program: File) -> io::Result<()> {

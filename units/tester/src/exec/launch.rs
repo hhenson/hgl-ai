@@ -126,10 +126,7 @@ pub struct Launcher {
     /// Directories outside the workspace where a test's script marks its attempts.
     #[cfg(all(test, feature = "integration"))]
     pub(crate) marks: Vec<PathBuf>,
-    pub(crate) fenced: Arc<std::sync::atomic::AtomicBool>,
-    /// The last look beside live testers failed: a command may be left. The next look
-    /// that succeeds lifts this.
-    unseen: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) fenced: super::Fence,
     recorder: Option<Arc<Recorder>>,
     /// What the packed steps start by.
     own: Option<Arc<super::own::Own>>,
@@ -246,6 +243,18 @@ type ResultProbe = Arc<dyn Fn(&std::fs::File) + Send + Sync>;
 pub(crate) const RECOVERY: &str =
     "cap recovery required: `hgl-ai restart HOST` of this tester's host clears that";
 
+/// Why nothing starts while the tester cannot read what another one left. It looks again.
+pub(crate) const UNSEEN: &str =
+    "the launch records of an earlier tester cannot be read: no test starts until they can";
+
+fn may_start(fence: &super::Fence) -> io::Result<()> {
+    match fence.is_up() {
+        false => Ok(()),
+        true if fence.is_unseen() => Err(io::Error::other(UNSEEN)),
+        true => Err(io::Error::other(RECOVERY)),
+    }
+}
+
 /// The one profile that this unit asks cap for. `tests/cap.rs` asks the real cap for
 /// it (hgl-ai#3006).
 pub const PROFILE: &str = "test";
@@ -272,7 +281,7 @@ pub struct Launch {
     after_permit: Option<GateProbe>,
     pub(super) log_budget: u64,
     pub(super) packed: bool,
-    fenced: Arc<std::sync::atomic::AtomicBool>,
+    fenced: super::Fence,
     recorded: Option<(Held, Method)>,
     roots: Vec<PathBuf>,
     /// Directories that the command may read and not write.
@@ -326,7 +335,6 @@ impl Launcher {
             #[cfg(all(test, feature = "integration"))]
             marks: Vec::new(),
             fenced: Default::default(),
-            unseen: Default::default(),
             recorder: Some(Arc::new(Recorder {
                 records: Records::new(dir),
                 method,
@@ -371,15 +379,17 @@ impl Launcher {
     }
 
     pub fn fenced(&self) -> bool {
-        let set = std::sync::atomic::Ordering::Acquire;
-        self.fenced.load(set) || self.unseen.load(set)
+        self.fenced.is_up()
+    }
+
+    /// An error while no command may start.
+    pub fn check(&self) -> io::Result<()> {
+        may_start(&self.fenced)
     }
 
     /// Record a command that is about to start: `what` it is and everything it may write.
     pub fn start(&self, what: &str, roots: &[&Path]) -> io::Result<Launch> {
-        if self.fenced() {
-            return Err(io::Error::other(RECOVERY));
-        }
+        self.check()?;
         let recorded = if let Some(r) = &self.recorder {
             let held = r.records.create(Record {
                 nonce: new_nonce()?,
@@ -428,10 +438,8 @@ impl Launcher {
     /// records and their tree claims, including legacy outer sessions.
     pub fn take_over(&self) -> io::Result<Survey> {
         let survey = self.survey()?;
-        self.fenced.store(
-            !survey.unproven.is_empty() || survey.live != 0,
-            std::sync::atomic::Ordering::Release,
-        );
+        self.fenced
+            .reset(!survey.unproven.is_empty() || survey.live != 0);
         Ok(survey)
     }
     /// The same while live testers may have commands (hgl-ai#7288): those are left alone.
@@ -439,14 +447,9 @@ impl Launcher {
     /// command starts until a later call succeeds.
     pub fn take_over_beside(&self) -> io::Result<Survey> {
         let survey = self.survey();
-        self.unseen
-            .store(survey.is_err(), std::sync::atomic::Ordering::Release);
-        let survey = survey?;
-        if !survey.unproven.is_empty() {
-            self.fenced
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
-        Ok(survey)
+        self.fenced
+            .look(survey.as_ref().ok().map(|s| !s.unproven.is_empty()));
+        survey
     }
     fn survey(&self) -> io::Result<Survey> {
         let Some(r) = &self.recorder else {
@@ -789,6 +792,7 @@ impl Launch {
             } else {
                 None
             };
+            let denied = r.error.clone();
             // Cancellation or owner loss before the second permit is EOF
             // for the trusted command. Cap still drains and reports normally.
             drop(input);
@@ -860,6 +864,10 @@ impl Launch {
                     None => "test command could not start or report its exit".into(),
                 });
             }
+            // The command only saw its input end. This is why.
+            if denied.is_some() {
+                r.error = denied;
+            }
             if complete && let Some((held, _)) = self.recorded.take() {
                 held.remove()?;
             }
@@ -925,6 +933,8 @@ impl Launch {
         cancel: &Cancel,
     ) -> io::Result<Option<(SignalTarget, super::Hook)>> {
         use std::io::Write;
+        // The fence can be up since this launch was made.
+        may_start(&self.fenced)?;
         cancel.launch(|| {
             let pid = Arc::new(std::sync::Mutex::new(Some(child)));
             let active = pid.clone();
@@ -960,8 +970,7 @@ impl Launch {
             if let Some(temp) = self.temp.take() {
                 let _ = temp.keep();
             }
-            self.fenced
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.fenced.raise();
             return;
         }
         if let Container::Session {

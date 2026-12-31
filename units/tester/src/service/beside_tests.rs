@@ -2,7 +2,7 @@
 //! preparation and the steps of a run.
 use super::*;
 use crate::examples::{Examples, example, message};
-use crate::live;
+use crate::{live, lock::FileLock};
 use futures::channel::mpsc::UnboundedSender;
 use hgl_ai_kit::{Revisions, testing::player::Player};
 use tokio::sync::{Notify, mpsc};
@@ -133,8 +133,8 @@ impl Site {
         kinds.filter(|m| m.env.kind == kind).count()
     }
     fn lock_is_free(&self) -> bool {
-        let path = self.dir.path().join("tester.lock");
-        crate::lock::FileLock::try_lock(&path).unwrap().is_some()
+        let path = self.dir.path().join("tester.work");
+        FileLock::try_lock(&path).unwrap().is_some()
     }
     /// A run of issue 7 that an earlier tester has begun, and its file.
     async fn former(&self, earlier: &Lane) -> live::Run {
@@ -268,36 +268,21 @@ async fn with_one_place_the_next_run_waits_for_the_old_testers() {
     assert_eq!(site.sent("evt.tester.verdict"), 2);
 }
 
-/// The lease of a tester that can have the lock of one like `lane`.
-fn lease(site: &Site, lane: &Lane) -> Value {
-    let end = site.h.clock().now() + chrono::Duration::hours(1);
-    let pid = std::process::id();
-    json!({"standby_pid":pid,"slot_pid":pid,"standby_until":utc_stamp(end),
-        "beside":lane.beside()})
-}
-
-/// An older standby, one with other settings, one that waited for another tester, one that
-/// was killed, one beside an older one, and a host whose places count one tester alone.
+/// An older standby, one with other settings, and a host whose places count one tester alone.
 #[tokio::test(start_paused = true)]
-async fn the_lock_stays_where_the_next_tester_cannot_work_beside_this_one() {
+async fn the_work_stays_where_the_next_tester_cannot_do_it_beside_this_one() {
     let pool = json!({"slots":2,"concurrency":1});
-    let later = "20991231T000000Z";
-    for (resources, change) in [
-        (&pool, json!({"beside":null})),
-        (&pool, json!({"beside":"1 pool=false scratch=none"})),
-        (&pool, json!({"slot_pid":1})),
-        // No system gives such an ID.
-        (&pool, json!({"standby_pid":i32::MAX})),
-        (&pool, json!({"other_until":later})),
-        (&json!({"slots":2}), json!({})),
+    for (resources, beside) in [
+        (pool.clone(), Value::Null),
+        (pool, "1 pool=false scratch=none".into()),
+        (json!({"slots":2}), "1 pool=false scratch=none".into()),
     ] {
-        let mut site = Site::new(resources.clone());
+        let mut site = Site::new(resources);
         let mut old = site.slot();
         site.build(1).await;
         old.begun.recv().await.unwrap();
-        let mut lease = lease(&site, &site.lane());
-        let change = change.as_object().unwrap().clone();
-        lease.as_object_mut().unwrap().extend(change);
+        let end = site.h.clock().now() + chrono::Duration::hours(1);
+        let lease = json!({"standby_pid":1,"standby_until":utc_stamp(end),"beside":beside});
         site.h.doc_create(LEASE, lease).await.unwrap();
         let mut row = site.watch(ROW).await;
         old.stop();
@@ -312,76 +297,35 @@ async fn the_lock_stays_where_the_next_tester_cannot_work_beside_this_one() {
     }
 }
 
-/// The cleanup between the two looks can take long.
+/// A tester from before hgl-ai#7288 waits for `tester.lock` alone, and nothing on the hub
+/// has to tell of it. It gets that once no run is left, also where the tester that took the
+/// work is gone long before.
 #[tokio::test(start_paused = true)]
-async fn a_standby_that_went_during_the_cleanup_does_not_get_the_lock() {
-    let site = Site::new(json!({"slots":2,"concurrency":1}));
-    let h = site.h.as_ref();
-    let w = Worker::new(site.lane());
-    let fit = lease(&site, &w.lane);
-    let first = h.doc_create(LEASE, fit.clone()).await.unwrap();
-    w.quiesce();
-    w.can_hand_over(h).await;
-    w.hand_over().await;
-    let mut older = fit.clone();
-    older["beside"] = Value::Null;
-    let older = h.doc_update(LEASE, older, first).await.unwrap();
-    {
-        let give_up = w.give_up(h);
-        tokio::pin!(give_up);
-        assert!(futures::poll!(&mut give_up).is_pending());
-        assert!(*w.reports.lock().await);
-        h.doc_update(LEASE, fit, older).await.unwrap();
-        give_up.await;
-    }
-    assert!(!*w.reports.lock().await);
-    w.shutdown().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_lease_says_how_long_an_older_standby_may_still_wait() {
-    let site = Site::new(json!({"slots":2,"concurrency":1}));
-    let h = site.h.as_ref();
-    let row = json!({"slot_pid":std::process::id()});
-    h.doc_create(ROW, row).await.unwrap();
-    let end = h.clock().now() + chrono::Duration::seconds(30);
-    let end = utc_stamp(end);
-    let older = json!({"standby_pid":1,"standby_until":end});
-    h.doc_create(LEASE, older).await.unwrap();
-    let lane = site.lane();
-    for _ in 0..2 {
-        // It stays through a refresh of its own.
-        resources::standby(h, &lane, true).await.unwrap();
-        let lease = h.doc_get(LEASE).await.unwrap().unwrap().value;
-        assert_eq!(lease["other_until"], end);
-        assert!(!resources::succeeds(h, &lane).await.unwrap());
-    }
-    site.p.clock.advance(chrono::Duration::seconds(30));
-    resources::standby(h, &lane, true).await.unwrap();
-    assert!(resources::succeeds(h, &lane).await.unwrap());
-}
-
-/// Without that, the next tester could start with other settings beside the first run.
-#[tokio::test(start_paused = true)]
-async fn an_idle_tester_keeps_the_lock_while_an_earlier_one_has_a_run() {
-    let Roll {
-        site, old, new, a, ..
-    } = Roll::begun().await;
-    let mut row = site.watch(ROW).await;
-    new.go.notify_one();
-    until(&mut row, |r| r["used"] == 1).await;
+async fn an_older_tester_that_waits_gets_nothing_while_any_run_goes_on() {
+    let mut site = Site::new(json!({"slots":2,"concurrency":1}));
+    let mut old = site.slot();
+    let a = site.build(1).await;
+    old.begun.recv().await.unwrap();
+    let path = site.dir.path().join("tester.lock");
+    let older = tokio::spawn(FileLock::wait(path.clone()));
+    let mut new = site.standby().await;
+    old.stop();
+    let b = site.build(2).await;
+    assert_eq!(new.begun.recv().await.unwrap(), b);
     new.stop();
-    until(&mut row, |r| r["draining"] == true).await;
-    assert!(!site.lock_is_free() && !new.served.is_finished());
-    assert_eq!(site.run_of(&a).await["status"], "running");
-    old.go.notify_one();
-    old.end().await;
+    new.go.notify_one();
     new.end().await;
     assert!(site.lock_is_free());
+    assert_eq!(site.run_of(&a).await["status"], "running");
+    assert!(!older.is_finished());
+    assert!(FileLock::try_lock(&path).unwrap().is_none());
+    old.go.notify_one();
+    old.end().await;
+    older.await.unwrap().unwrap();
     assert_eq!(site.sent("evt.tester.verdict"), 2);
 }
 
-/// The tester between was killed, so `tester.lock` is free.
+/// The tester between has ended, so the work is free.
 #[tokio::test(start_paused = true)]
 async fn a_tester_with_other_settings_starts_only_after_the_run_of_an_earlier_one() {
     let mut site = Site::new(json!({}));
@@ -513,19 +457,25 @@ async fn a_closed_task_keeps_the_output_of_a_run_that_an_earlier_tester_has() {
     w.shutdown().await;
 }
 
+/// A run whose tester has its result, which the hub does not take yet.
+async fn unsent(site: &Site, earlier: &Worker, held: live::Run) {
+    for _ in 0..2 {
+        site.p.hub.cut("evt.tester.verdict", 0);
+    }
+    let summary = example(&site.p, "doc.tester.run.v2", "ready-worker.json");
+    let summary = serde_json::from_value(summary).unwrap();
+    let send = earlier.finish_job(site.h.clone(), RUN, Ok(summary), Some(held));
+    send.await;
+    assert_eq!(site.sent("evt.tester.verdict"), 0);
+}
+
 /// A result that the hub did not take is still the earlier tester's to send.
 #[tokio::test(start_paused = true)]
 async fn the_file_of_a_run_is_held_until_its_result_is_sent() {
     let site = Site::new(json!({}));
     let earlier = Worker::new(site.lane());
     let held = site.former(&earlier.lane).await;
-    let summary = example(&site.p, "doc.tester.run.v2", "ready-worker.json");
-    let summary = serde_json::from_value(summary).unwrap();
-    for _ in 0..2 {
-        site.p.hub.cut("evt.tester.verdict", 0);
-    }
-    let send = earlier.finish_job(site.h.clone(), RUN, Ok(summary), Some(held));
-    send.await;
+    unsent(&site, &earlier, held).await;
     earlier.quiesce();
     earlier.hand_over().await;
     let next = site.lane().live;
@@ -546,19 +496,42 @@ async fn a_run_with_its_result_keeps_no_place_while_that_is_still_to_be_sent() {
     let w = Worker::new(site.lane());
     w.start(site.h.clone()).await.unwrap();
     assert_eq!(w.line.borrow().running(), [RUN]);
-    for _ in 0..2 {
-        site.p.hub.cut("evt.tester.verdict", 0);
-    }
-    let summary = example(&site.p, "doc.tester.run.v2", "ready-worker.json");
-    let summary = serde_json::from_value(summary).unwrap();
-    let send = earlier.finish_job(site.h.clone(), RUN, Ok(summary), Some(held));
-    send.await;
+    unsent(&site, &earlier, held).await;
     let mut line = w.line.subscribe();
     line.wait_for(|l| l.running().is_empty()).await.unwrap();
     assert!(w.is_beside(RUN));
-    assert_eq!(site.sent("evt.tester.verdict"), 0);
     earlier.shutdown().await;
     w.shutdown().await;
+}
+
+/// While the hub was away another host took the run over and ended it. Its steps go on here.
+#[tokio::test(start_paused = true)]
+async fn a_result_from_elsewhere_does_not_free_the_place_of_a_held_run() {
+    let site = Site::new(json!({}));
+    let h = site.h.as_ref();
+    let held = site.former(&site.lane()).await;
+    let ended = |r: &mut Value| {
+        r["status"] = "pass".into();
+        r["published"] = true.into();
+        Ok(true)
+    };
+    let row = amend(h, RUN, ended).await.unwrap().value;
+    let w = Worker::new(site.lane());
+    w.beside.lock().unwrap().insert(RUN.into());
+    w.count_beside(&[row]);
+    assert_eq!(w.line.borrow().running(), [RUN]);
+    let free = w.free_place(&site.h, RUN);
+    tokio::pin!(free);
+    assert!(futures::poll!(&mut free).is_pending());
+    assert_eq!(w.line.borrow().running(), [RUN]);
+
+    held.note_ended().unwrap();
+    publish::mark(h, RUN, "freed").await.unwrap();
+    let mut line = w.line.subscribe();
+    tokio::select! {
+        () = &mut free => {}
+        freed = line.wait_for(|l| l.running().is_empty()) => drop(freed.unwrap()),
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -581,12 +554,18 @@ async fn no_run_starts_until_the_records_of_a_dead_tester_can_be_read() {
     line.wait_for(|l| l.unseen).await.unwrap();
     assert!(w.lane.launcher.fenced());
     assert_eq!(w.line.borrow().running(), [RUN]);
+    // The tester looks again by itself: nobody has to restart the host.
+    let said = cap_check(&w.lane).unwrap().line();
+    assert!(
+        said.contains("cannot be read") && !said.contains("restart"),
+        "{said}"
+    );
 
     std::fs::remove_file(&records).unwrap();
     let mut rows = site.watch(&key(RUN)).await;
     site.p.clock.advance(chrono::Duration::seconds(1));
     until(&mut rows, |r| r["published"] == true).await;
-    assert!(!w.lane.launcher.fenced());
+    assert!(cap_check(&w.lane).is_none());
     assert!(!w.line.borrow().unseen && w.line.borrow().running().is_empty());
     w.shutdown().await;
 }
@@ -642,5 +621,28 @@ async fn the_next_start_removes_the_output_of_a_run_that_was_closed_while_held()
     w.start(site.h.clone()).await.unwrap();
     until(&mut rows, |r| r["gone"] == true).await;
     assert!(!earlier.lane.has_output(RUN).unwrap());
+    w.shutdown().await;
+}
+
+/// The first try fails before the record says that the run has ended. Recovery and removal
+/// are one piece of work, so the next one does both.
+#[tokio::test(start_paused = true)]
+async fn a_closed_run_that_never_ended_is_recovered_and_removed_by_one_retry() {
+    let site = Site::new(json!({}));
+    let h = site.h.as_ref();
+    let earlier = site.lane();
+    drop(site.former(&earlier).await);
+    publish::mark(h, RUN, "closed").await.unwrap();
+    site.p.hub.cut(&key(RUN), 0);
+    let w = Worker::new(site.lane());
+    w.start(site.h.clone()).await.unwrap();
+    let mut rows = site.watch(&key(RUN)).await;
+    // The next try is due a second after the first began.
+    site.p.clock.advance(chrono::Duration::seconds(1));
+    let gone = until(&mut rows, |r| r["gone"] == true).await;
+    assert_eq!(gone["status"], "not-run");
+    assert_eq!(gone["published"], true);
+    assert!(!earlier.has_output(RUN).unwrap());
+    assert_eq!(site.sent("evt.tester.not_run"), 1);
     w.shutdown().await;
 }

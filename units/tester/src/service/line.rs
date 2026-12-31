@@ -802,23 +802,10 @@ fn no_run_passes_one_whose_usual_time_is_looked_up() {
 /// ends can be long.
 #[test]
 fn a_held_run_moves_to_the_ordinary_place_that_another_one_leaves() {
-    let mut line = Line::with(Limits {
-        slots: 1,
-        short_slots: 1,
-        short_minutes: 5,
-    });
+    let mut line = short_line(1, &[("long", false, None), ("short", false, Some(1))]);
     line.hold("a-short", "", false);
     line.hold("b-long", "", false);
     assert_eq!(line.running_short(), ["b-long"]);
-    for (id, usual) in [("long", Usual::Unknown), ("short", Usual::Known(1))] {
-        line.insert(Entry {
-            id: id.into(),
-            gate: false,
-            repo: String::new(),
-            at: At::Place,
-            usual,
-        });
-    }
     line.leave("a-short");
     assert!(line.running_short().is_empty());
     assert!(!line.take("long") && line.take("short"));

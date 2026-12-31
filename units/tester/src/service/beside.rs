@@ -1,5 +1,5 @@
 //! Two testers of one `root` in a roll (hgl-ai#7288). The one that is told to stop gives
-//! `tester.lock` up once all that it still has are runs past their preparation. It keeps
+//! the work up once all that it still has are runs past their preparation. It keeps
 //! the file of each such run ([`crate::live`]) until the result is sent and the scratch is
 //! gone. The next tester counts those runs, leaves them alone, and looks at each one once
 //! its file is free.
@@ -21,7 +21,7 @@ impl Worker {
         Ok(())
     }
 
-    /// The run `id` goes on to its end here, whoever has `tester.lock`.
+    /// The run `id` goes on to its end here, whoever takes work.
     pub(super) fn executes(&self, id: &str) {
         self.executing
             .send_if_modified(|runs| runs.insert(id.into()));
@@ -52,9 +52,8 @@ impl Worker {
         }
     }
 
-    /// Wait until only runs past their preparation are left here and a tester waits that
-    /// can leave them alone. For ever where only the end of this process can free
-    /// `tester.lock`.
+    /// Wait until only runs past their preparation are left here and a tester waits that can
+    /// leave them alone. For ever where only the end of this process can free the work.
     pub(crate) async fn can_hand_over(&self, h: &dyn Hub) {
         if !cfg!(unix) || !self.counts_both() {
             std::future::pending::<()>().await;
@@ -63,75 +62,64 @@ impl Worker {
         resources::successor(h, &self.lane).await;
     }
 
-    /// Stop all but the runs past their preparation. This can take long, so
-    /// [`Worker::give_up`] looks again whether a tester waits.
+    /// Stop all but the runs past their preparation. Afterwards another tester can have the
+    /// work. That a fitting one waited is no condition of this: the lock on `tester.lock`,
+    /// which stays, keeps out one that does not know of these runs, and any other one looks
+    /// at their files first ([`Worker::fit`]).
     pub(crate) async fn hand_over(&self) {
         self.leave().await;
+        // A write of the row that is under way ends first. The next tester has it then.
+        *self.reports.lock().await = false;
         self.root_free().await;
     }
 
-    /// Wait until `tester.lock` can go at once. The next tester writes the row from then on.
-    pub(crate) async fn give_up(&self, h: &dyn Hub) {
-        loop {
-            resources::successor(h, &self.lane).await;
-            // A write of the row that is under way ends first.
-            let mut reports = self.reports.lock().await;
-            match resources::succeeds(h, &self.lane).await {
-                Ok(true) => return *reports = false,
-                Ok(false) => {}
-                Err(e) => tracing::warn!(%e, "cannot see whether another tester still waits"),
-            }
-            drop(reports);
-            pause(h.clock().as_ref()).await;
-        }
-    }
-
-    /// Wait for the runs here, and for those that an earlier tester still has: until then
-    /// `tester.lock` keeps out a tester that cannot work beside them.
-    pub(crate) async fn finished(&self, h: &dyn Hub) {
-        self.drained().await;
-        for id in self.former_runs() {
-            let path = self.lane.live.dir().join(id);
-            let free = released(h.clock().as_ref(), &path).await;
-            unlink(&path, free);
-        }
-    }
-
-    pub(crate) fn former_runs(&self) -> Vec<String> {
-        self.beside.lock().unwrap().iter().cloned().collect()
-    }
-
-    /// The runs of earlier testers that this one cannot work beside, as their files state.
-    fn unfit(&self) -> std::io::Result<Vec<String>> {
-        let others = self.lane.live.others()?;
-        let fits = |id: &String| {
-            others
-                .beside
-                .get(id)
-                .is_some_and(|b| b == self.lane.beside())
-        };
-        Ok(others.runs.keys().filter(|id| !fits(id)).cloned().collect())
+    /// Whether this tester can work beside a run whose file states `beside`.
+    fn fits(&self, beside: Option<&String>) -> bool {
+        beside.is_some_and(|b| b == self.lane.beside())
     }
 
     pub(crate) fn can_begin(&self) -> std::io::Result<bool> {
-        Ok(self.unfit()?.is_empty())
+        let others = self.lane.live.others()?;
+        let mut runs = others.runs.keys();
+        Ok(runs.all(|id| self.fits(others.beside.get(id))))
     }
 
-    /// With `tester.lock` held: wait for the runs that this tester cannot work beside. Such
-    /// a run is left where the tester between was killed.
-    pub(crate) async fn fit(&self, clock: &dyn hgl_ai_kit::Clock) -> std::io::Result<()> {
+    /// With the work held: wait for the runs that this tester cannot work beside.
+    pub(crate) async fn fit(&self, h: &dyn Hub) {
+        let clock = h.clock();
         loop {
-            let unfit = self.unfit()?;
-            if unfit.is_empty() {
-                return Ok(());
+            let others = match self.lane.live.others() {
+                Ok(others) => others,
+                Err(e) => {
+                    tracing::warn!(%e, "cannot see the runs of an earlier tester");
+                    pause(clock.as_ref()).await;
+                    continue;
+                }
+            };
+            let runs = others.runs.into_keys();
+            let left: Vec<_> = runs
+                .filter(|id| !self.fits(others.beside.get(id)))
+                .collect();
+            if left.is_empty() {
+                return;
             }
-            let runs = unfit.join(" ");
-            tracing::info!(%runs, "no work until these runs of an earlier tester have ended");
-            for id in unfit {
+            tracing::info!(runs = %left.join(" "), "no work until these have ended");
+            for id in left {
                 let path = self.lane.live.dir().join(id);
-                let free = released(clock, &path).await;
+                let free = released(clock.as_ref(), &path).await;
                 unlink(&path, free);
             }
+        }
+    }
+
+    /// Where the steps of the run in `held` have ended for certain, its file says so, before
+    /// its record can: the next tester frees the place by that.
+    pub(super) fn note_ended(&self, held: &Held) {
+        if let Some(run) = held
+            && !self.lane.launcher.fenced()
+            && let Err(e) = run.note_ended()
+        {
+            tracing::warn!(id = run.id(), %e, "the place of this run stays taken until it is sent");
         }
     }
 
@@ -143,7 +131,7 @@ impl Worker {
             for id in beside.iter() {
                 let row = rows.iter().find(|r| r["id"] == **id);
                 // One that only has its result left to send needs no place.
-                if row.is_none_or(pending) {
+                if !self.lane.live.has_ended(id) {
                     let row = row.unwrap_or(&Value::Null);
                     let repo = row["repo"].as_str().unwrap_or_default();
                     line.hold(id, repo, lane::landing(row));
@@ -169,12 +157,8 @@ impl Worker {
                 () = worker.free_place(&h, &id) => unreachable!(),
             };
             let cleared = loop {
-                let cleared = worker.clear_former(&id).await;
-                let unseen = cleared.is_err();
-                worker
-                    .line
-                    .send_if_modified(|line| std::mem::replace(&mut line.unseen, unseen) != unseen);
-                match cleared {
+                let next = clock.now() + chrono::Duration::seconds(1);
+                match worker.clear_former(&id).await {
                     Ok(cleared) => break cleared,
                     Err(e) => tracing::warn!(%id, %e, "no test starts: a former run is unclear"),
                 }
@@ -182,7 +166,7 @@ impl Worker {
                     biased;
                     // The next start looks again.
                     () = worker.quieted() => return,
-                    () = pause(clock.as_ref()) => {}
+                    () = clock.until(next) => {}
                 }
             };
             if !cleared {
@@ -194,18 +178,20 @@ impl Worker {
             // Before the look at its record: a closure from here on ends the run itself.
             worker.beside.lock().unwrap().remove(&id);
             worker.line.send_modify(|line| line.leave(&id));
-            worker.settle_or_retry(&h, &id, stopped).await;
+            worker.settle_or_retry(&h, &id, clock.now(), stopped).await;
         };
         self.retries.lock().unwrap().spawn(work);
     }
 
-    /// A run that has its result keeps no place while that is still to be sent.
-    async fn free_place(&self, h: &Bus, id: &str) {
+    /// A run that has its result keeps no place while that is still to be sent. Its record
+    /// alone proves nothing: another host can have taken the run over and ended it while the
+    /// steps go on here. So each change of the record is only a reason to read the file.
+    pub(super) async fn free_place(&self, h: &Bus, id: &str) {
         let ended = async || -> Result<()> {
             let mut rows = h.doc_watch(&key(id)).await?;
             while let Some(row) = rows.next().await {
-                let row = row?;
-                if !row.is_deleted() && !pending(&row.value) {
+                row?;
+                if self.lane.live.has_ended(id) {
                     return Ok(());
                 }
             }
@@ -220,10 +206,10 @@ impl Worker {
     }
 
     /// Whether the task of `r` is over and the output is still there: the tester that
-    /// noted this ended before the run was let go.
+    /// noted this ended before the run was let go. The run itself can still need recovery.
     pub(super) fn owes_removal(&self, r: &Value) -> bool {
         self.owns(r)
-            && !pending(r)
+            && r["status"] != "queued"
             && r["closed"] == true
             && r["taking"] == true
             && r["gone"] != true
@@ -232,21 +218,27 @@ impl Worker {
 
     pub(super) fn settle_later(&self, h: Bus, id: String) {
         let worker = self.clone();
+        let start = h.clock().now();
         let mut stop = self.stop.subscribe();
         self.retries.lock().unwrap().spawn(async move {
             let stopped = async {
                 let _ = stop.wait_for(|s| *s).await;
             };
-            worker.settle_or_retry(&h, &id, stopped).await;
+            worker.settle_or_retry(&h, &id, start, stopped).await;
         });
     }
 
-    async fn settle_or_retry(&self, h: &Bus, id: &str, stopped: impl Future<Output = ()>) {
+    async fn settle_or_retry(
+        &self,
+        h: &Bus,
+        id: &str,
+        start: hgl_ai_kit::Time,
+        stopped: impl Future<Output = ()>,
+    ) {
+        let clock = h.clock();
         let look = || async { self.settle_former(h, id).await.map(Some) };
         if let Err(e) = look().await {
             tracing::warn!(%id, %e, "a former tester's run needs recovery");
-            let clock = h.clock();
-            let start = clock.now();
             retry_on_clock(clock, start, id, stopped, look).await;
         }
     }
@@ -256,11 +248,19 @@ impl Worker {
     async fn clear_former(&self, id: &str) -> Result<bool> {
         let held = self.root_cleanup.clone().lock_owned().await;
         let (lane, id) = (self.lane.clone(), id.to_owned());
+        #[cfg(unix)]
+        let line = self.line.clone();
         tokio::task::spawn_blocking(move || {
+            // Until the line knows too, so that the last look counts for both.
             let _held = held;
             #[cfg(unix)]
-            if !lane.launcher.take_over_beside()?.unproven.is_empty() {
-                return Ok(false);
+            {
+                let survey = lane.launcher.take_over_beside();
+                let unseen = survey.is_err();
+                line.send_if_modified(|line| std::mem::replace(&mut line.unseen, unseen) != unseen);
+                if !survey?.unproven.is_empty() {
+                    return Ok(false);
+                }
             }
             lane.clear_scratch(Some(&id));
             Ok(true)

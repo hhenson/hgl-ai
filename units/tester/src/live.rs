@@ -26,6 +26,8 @@ pub const RELEASED_FIRST: &str = "# released before ack";
 /// Before what a tester needs to have in common with the one that has the run
 /// (`Lane::beside`). Older readers skip the line.
 const BESIDE: &str = "# beside ";
+/// Nothing of the run executes any more. Only its result may still have to be sent.
+const ENDED: &str = "# ended";
 
 pub struct Live {
     dir: PathBuf,
@@ -262,6 +264,12 @@ impl Live {
         Ok(out)
     }
 
+    /// Whether the process that has the run `id` states that nothing of it executes.
+    pub fn has_ended(&self, id: &str) -> bool {
+        std::fs::read_to_string(self.dir.join(id))
+            .is_ok_and(|text| text.lines().any(|line| line == ENDED))
+    }
+
     /// Hold off a registration while checking or updating the hub record of this run.
     pub fn try_idle(&self, id: &str) -> io::Result<Option<FileLock>> {
         try_run_lock(&self.dir, id)
@@ -278,6 +286,11 @@ pub(crate) fn try_run_lock(dir: &Path, id: &str) -> io::Result<Option<FileLock>>
 }
 
 impl Run {
+    /// State that nothing of this run executes any more.
+    pub fn note_ended(&self) -> io::Result<()> {
+        self.lock.append(format!("{ENDED}\n").as_bytes())
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }

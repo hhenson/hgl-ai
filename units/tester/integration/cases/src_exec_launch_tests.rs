@@ -42,6 +42,35 @@ fn cancellation_after_gate_permit_waits_for_cap_before_releasing_the_lane() {
     assert!(std::fs::read(log).unwrap().is_empty());
 }
 
+/// The look at what another tester left can fail after this launch was made.
+#[cfg(feature = "integration")]
+#[test]
+fn a_fence_that_comes_after_the_launch_was_made_stops_its_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let program = root.join("probe");
+    std::fs::write(&program, b"#!/bin/sh\ntouch ran\n").unwrap();
+    let all = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&program, all).unwrap();
+    let cmd = packed::command(root, "./probe", &Default::default()).unwrap();
+    let launcher = Launcher::recorded(root.join("records"), Method::Rlimit);
+    let log = root.join("log");
+    for seen in [None, Some(false)] {
+        let mut launch = launcher.start("step", &[root]).unwrap();
+        launch.packed = true;
+        let fence = launcher.fenced.clone();
+        launch.before_permit = Some(Box::new(move |_| fence.look(seen)));
+        let result = launch.run_piped(&cmd, CapSpec::new(1 << 30), &log, &Cancel::default());
+        assert_eq!(root.join("ran").exists(), seen.is_some(), "{result:?}");
+        assert_eq!(result.launched.is_some(), seen.is_some());
+        assert_eq!(result.error.as_deref(), seen.is_none().then_some(UNSEEN));
+        // Its cap ended in order, so only the failed look is in the way.
+        assert_eq!(launcher.fenced.is_unseen(), seen.is_none());
+        launcher.fenced.look(Some(false));
+        assert!(launcher.check().is_ok());
+    }
+}
+
 #[cfg(feature = "integration")]
 #[test]
 fn without_a_slice_a_step_runs_at_the_nice_value_of_the_weight() {
