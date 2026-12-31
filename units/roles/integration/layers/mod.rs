@@ -260,24 +260,30 @@ fn a_landing_that_leaves_the_layers_alone_changes_no_byte_of_them() {
     }
 }
 
+/// An implementor's turn, the `turn`th, whose rules have `figures` as `roles`. Gives its prompt
+/// and the environment of its run.
+fn figured(f: &Fixture, turn: usize, figures: &Value) -> (String, String) {
+    let mut req = assign();
+    req["turn_id"] = json!(format!(
+        "20261219T1{turn}0000Z-host-a-impl-demo-12-1-{turn}"
+    ));
+    let (_, prompt) = f.run_told(&req, &ARGS, |bridge| {
+        let taken = Taken::next(bridge);
+        assert_eq!(taken.1["read"], json!({"doc":"doc.rules"}));
+        let value = json!({"context":{},"roles":figures});
+        taken.answer(&json!({"ok":{"revision":turn,"value":value}}).to_string());
+        assert!(serve(bridge, accept).is_some());
+    });
+    (prompt, f.text("run-env"))
+}
+
 #[test]
 fn an_author_s_next_turn_takes_the_rules_figures_of_its_host() {
     let f = Fixture::implementor();
-    let mut req = assign();
     let both = json!({"cargo_build_jobs":{"host-a":1,"host-b":8},"rust_test_threads":{"host-a":3}});
     let one = json!({"cargo_build_jobs":{"host-a":6}});
     for (turn, figures, jobs, threads) in [(2, both, 1, 3), (3, one, 6, 4)] {
-        req["turn_id"] = json!(format!(
-            "20261219T1{turn}0000Z-host-a-impl-demo-12-1-{turn}"
-        ));
-        f.run_told(&req, &ARGS, |bridge| {
-            let taken = Taken::next(bridge);
-            assert_eq!(taken.1["read"], json!({"doc":"doc.rules"}));
-            let value = json!({"context":{},"roles":figures});
-            taken.answer(&json!({"ok":{"revision":turn,"value":value}}).to_string());
-            assert!(serve(bridge, accept).is_some());
-        });
-        let env = f.text("run-env");
+        let (_, env) = figured(&f, turn, &figures);
         for (key, count) in [("CARGO_BUILD_JOBS", jobs), ("RUST_TEST_THREADS", threads)] {
             let line = format!("{key}={count}");
             assert!(env.lines().any(|l| l == line), "{line}: {env}");
@@ -288,20 +294,10 @@ fn an_author_s_next_turn_takes_the_rules_figures_of_its_host() {
 #[test]
 fn an_author_s_next_turn_goes_by_the_rule_on_its_compiler() {
     let f = Fixture::implementor();
-    let mut req = assign();
     for (turn, on) in [(2, false), (3, true)] {
-        req["turn_id"] = json!(format!(
-            "20261219T1{turn}0000Z-host-a-impl-demo-12-1-{turn}"
-        ));
-        let (_, prompt) = f.run_told(&req, &ARGS, |bridge| {
-            let taken = Taken::next(bridge);
-            assert_eq!(taken.1["read"], json!({"doc":"doc.rules"}));
-            let figures = json!({"author_cargo":{"host-a":{"demo":on},"host-b":{"demo":!on}}});
-            let value = json!({"context":{},"roles":figures});
-            taken.answer(&json!({"ok":{"revision":turn,"value":value}}).to_string());
-            assert!(serve(bridge, accept).is_some());
-        });
-        assert_eq!(f.text("run-env").contains("CARGO_HOME="), on, "{turn}");
+        let figures = json!({"author_cargo":{"host-a":{"demo":on},"host-b":{"demo":!on}}});
+        let (prompt, env) = figured(&f, turn, &figures);
+        assert_eq!(env.contains("CARGO_HOME="), on, "{env}");
         assert_eq!(prompt.contains("Run Cargo here"), on, "{prompt}");
     }
 }
