@@ -98,6 +98,44 @@ pub(crate) fn during(ctx: &Ctx, call: Call, event: Event) -> Ctx {
     ctx
 }
 
+/// Replace the rules at the first matching call while handling one message.
+/// Return the original rules so the test can restore them.
+pub(super) async fn change_rules_during(
+    p: &Player,
+    ctx: &Ctx,
+    dispatch: &Dispatch,
+    message: &Message,
+    call: Call,
+    edit: impl FnOnce(&mut Value),
+) -> Value {
+    let key = "doc.rules.rules";
+    let rules = p.connect("rules");
+    let original = rules.doc_get(key).await.unwrap().unwrap();
+    let mut replacement = original.value.clone();
+    edit(&mut replacement);
+    let revision = original.revision;
+    let raced = during(
+        ctx,
+        call,
+        Box::pin(async move {
+            rules.doc_update(key, replacement, revision).await.unwrap();
+        }),
+    );
+    let done = dispatch.handle(&raced, message).await;
+    assert_eq!(
+        done,
+        Handled::Done,
+        "{} {}",
+        message.env.kind,
+        message.place.seq
+    );
+    assert_ne!(
+        ctx.hub.doc_get(key).await.unwrap().unwrap().revision,
+        revision
+    );
+    original.value
+}
+
 /// The same unit, whose next request meets the kept reply to an earlier try.
 pub(super) fn keeping(ctx: &Ctx, reply: Message) -> Ctx {
     let mut ctx = ctx.clone();
