@@ -18,27 +18,19 @@
     "role": "implementor"
   },
   "body": {
-    "text": "The commit was refused: home-path at src/report.rs:84, leftover-file at src/report.rs.orig. Build such a path when the test runs, as in `[\"/\", \"home\"].concat()`.\n",
+    "text": "The commit was refused, and demo#12 waits.\n",
     "commit_refused": {
-      "turn": "20261224T080000Z-host-a-impl-demo-12-1-3",
+      "turn": "turn-1",
       "at": [
         {
-          "rule": "home-path",
-          "path": "src/report.rs",
-          "line": 84
-        },
-        {
-          "rule": "leftover-file",
-          "path": "src/report.rs.orig"
+          "rule": "log-file",
+          "path": "run.log"
         }
       ]
     },
     "waits_for": [
       {
-        "issue": {
-          "repo": "demo",
-          "issue": 41
-        }
+        "thread": "q-0a1b2c3d"
       }
     ]
   }

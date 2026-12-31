@@ -5,22 +5,7 @@
   },
   "waits_for": [
     {
-      "issue": {
-        "repo": "demo",
-        "issue": 41
-      }
-    },
-    {
-      "issue": {
-        "repo": "other",
-        "issue": 7
-      }
-    },
-    {
       "thread": "q-0a1b2c3d"
-    },
-    {
-      "operator": "Sign the build account in on host-b."
     }
   ],
   "since": "20261231T083400Z"
