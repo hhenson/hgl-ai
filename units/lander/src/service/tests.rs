@@ -341,7 +341,7 @@ struct Roll {
     old: Arc<Lander>,
     new: Arc<Lander>,
     figures: Figures,
-    _file: tempfile::NamedTempFile,
+    file: tempfile::NamedTempFile,
 }
 
 const DISPATCH: &str = "doc.lander.dispatch.demo";
@@ -369,12 +369,24 @@ impl Roll {
             old,
             new,
             figures,
-            _file: file,
+            file,
         })
     }
 
     async fn until(&self) -> Result<Option<Time>> {
         Journal::held_until(self.new.hub.as_ref(), "demo").await
+    }
+
+    fn landing(&self, gates: &str) -> Result<tempfile::NamedTempFile> {
+        let landing = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            landing.path(),
+            format!("[landing]\noverriders=['operator']\n{gates}\n"),
+        )?;
+        let host = std::fs::read_to_string(self.file.path())?;
+        let host = host.replace("landing.toml", landing.path().to_str().unwrap());
+        std::fs::write(self.file.path(), host)?;
+        Ok(landing)
     }
 
     fn ask(&self) -> Result<Message> {
@@ -539,12 +551,20 @@ async fn a_release_is_seen_also_after_the_lease_was_refreshed() -> Result<()> {
     let attempt = roll.new.free_slot(&next, "demo", &roll.figures).await;
     assert!(attempt.is_err_and(|e| held_elsewhere(&e)));
 
-    let mut pause = std::pin::pin!(roll.new.wait_lease("demo"));
+    let _landing = roll.landing("[github.gate.demo]")?;
+    let mut news = next.news.subscribe();
+    let mut pause = std::pin::pin!(roll.new.wait_lease_or_news("demo", &mut news));
     assert!(futures::poll!(&mut pause).is_pending());
     roll.old.give_back().await;
+    // Intake acquires the lease before the worker can reread the document.
+    let mut ask = roll.ask()?;
+    ask.place = ask.place.with_accepted_at(first);
+    roll.new.take_ask(&ask).await?;
+    assert!(roll.until().await?.is_some_and(|until| until > first));
     pause.await?;
     let slot = roll.new.free_slot(&next, "demo", &roll.figures).await?;
-    assert!(slot.journal.is_some());
+    let journal = slot.journal.as_ref().context("no journal")?;
+    assert_eq!(journal.queue().asks()[0].request, ask.env.id);
     assert_eq!(roll.clock.now(), first);
     Ok(())
 }
@@ -623,14 +643,7 @@ async fn replacing_evt_joins_every_repository_even_during_a_round() -> Result<()
     }
 
     let mut roll = Roll::begin().await?;
-    let landing = tempfile::NamedTempFile::new()?;
-    std::fs::write(
-        landing.path(),
-        "[landing]\noverriders=['operator']\n[github.gate.one]\n[github.gate.two]\n",
-    )?;
-    let host = std::fs::read_to_string(roll._file.path())?;
-    let host = host.replace("landing.toml", landing.path().to_str().unwrap());
-    std::fs::write(roll._file.path(), host)?;
+    let _landing = roll.landing("[github.gate.one]\n[github.gate.two]")?;
     let (tx, mut started) = mpsc::unbounded_channel();
     Arc::get_mut(&mut roll.new).unwrap().site = Box::new(Held(tx));
     // The EVT check must also run while maintenance waits on the writer.

@@ -919,8 +919,16 @@ impl Lander {
         }
     }
 
-    /// Wait outside round admission. A release before the watch starts
-    /// is visible in its initial document.
+    /// Intake can take the lease before the watch sees a release. Keep
+    /// listening from the start of the failed round so its ask wakes us.
+    async fn wait_lease_or_news(&self, repo: &str, news: &mut watch::Receiver<u64>) -> Result<()> {
+        tokio::select! {
+            changed = news.changed() => changed.context("repository news closed"),
+            result = self.wait_lease(repo) => result,
+        }
+    }
+
+    /// Wait outside round admission for a free lease or its deadline.
     async fn wait_lease(&self, repo: &str) -> Result<()> {
         let hub = self.hub.as_ref();
         if let Some(until) = Journal::held_until(hub, repo).await? {

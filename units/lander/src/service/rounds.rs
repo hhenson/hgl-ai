@@ -114,7 +114,7 @@ impl Lander {
             // A busy lease consumes neither a slot nor a round permit.
             // Re-enter the queue with fresh settings after release or expiry.
             let result = if result.as_ref().is_err_and(held_elsewhere) {
-                match self.wait_lease(&lane.repo).await {
+                match self.wait_lease_or_news(&lane.repo, &mut news).await {
                     Ok(()) => continue,
                     Err(e) => Err(e),
                 }
