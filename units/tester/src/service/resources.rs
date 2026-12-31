@@ -437,7 +437,7 @@ impl Following {
             "draining":line.draining, "step_starts":line.starts,
             "queue_stall_seconds":self.lane.cfg.queue_stall_seconds,
         });
-        if waiting > 0 && (used as u64) < line.limit() {
+        if waiting > 0 && (used as u64) < line.limit() && !line.held_back() {
             row["idle_since"] = self
                 .written
                 .as_ref()
@@ -511,8 +511,8 @@ pub(crate) async fn standby(h: &dyn Hub, lane: &Lane, waiting: bool) -> Result<(
     let Some(d) = h.doc_get(&holder).await? else {
         return Ok(());
     };
-    let mut lease = json!({"standby_pid":pid,"slot_pid":d.value["slot_pid"],
-        "beside":lane.beside()});
+    let beside = lane.beside();
+    let mut lease = json!({"standby_pid":pid,"slot_pid":d.value["slot_pid"],"beside":beside});
     if !lease["slot_pid"].is_number() {
         let live = lane.live.others()?;
         let mut running = Vec::new();
@@ -528,19 +528,58 @@ pub(crate) async fn standby(h: &dyn Hub, lane: &Lane, waiting: bool) -> Result<(
     }
     let until = h.clock().now() + chrono::Duration::seconds(3 * REFRESH);
     lease["standby_until"] = utc_stamp(until).into();
-    replace(h, &name, &lease).await
+    replace_with(h, &name, |before| {
+        // The lock can go to any tester that waits. So this lease says for how long
+        // another one that wrote here, and cannot work beside those runs, may still wait.
+        let other = before["standby_pid"] != pid && before["beside"] != *beside;
+        let ends = [
+            before["other_until"].as_str(),
+            other.then(|| before["standby_until"].as_str()).flatten(),
+        ];
+        let mut lease = lease.clone();
+        let last = ends.into_iter().flatten().max_by_key(|at| stamp(at));
+        if let Some(last) = last.filter(|at| ahead(h, at)) {
+            lease["other_until"] = last.into();
+        }
+        lease
+    })
+    .await
 }
 
-/// Wait until a standby of this host says that it can work beside the runs of `lane`. An
-/// older one never does: it would take the runs that go on here for those of a dead tester.
+/// Whether the tester of `lease` waits for this process, no other one does, and it can work
+/// beside the runs of `lane`. An older one never says so: it would take the runs that go on
+/// here for those of a dead tester.
+fn fits(h: &dyn Hub, lane: &Lane, lease: &Value) -> bool {
+    present(h, lease)
+        && lease["slot_pid"] == std::process::id()
+        && lease["beside"] == *lane.beside()
+        && !lease["other_until"].as_str().is_some_and(|at| ahead(h, at))
+        && lease["standby_pid"].as_u64().is_some_and(is_alive)
+}
+
+/// A lease outlives a standby that was killed.
+fn is_alive(pid: u64) -> bool {
+    #[cfg(unix)]
+    return u32::try_from(pid).is_ok_and(|pid| crate::procs::Process::open(pid).is_ok());
+    #[cfg(windows)]
+    return pid != 0;
+}
+
+/// [`fits`], for the lease as it is now.
+pub(crate) async fn succeeds(h: &dyn Hub, lane: &Lane) -> Result<bool> {
+    let name = format!("doc.tester.standby.{}", lane.cfg.host);
+    let lease = h.doc_get(&name).await?;
+    Ok(lease.is_some_and(|lease| fits(h, lane, &lease.value)))
+}
+
+/// Wait until a standby of this host can have `tester.lock`.
 pub(crate) async fn successor(h: &dyn Hub, lane: &Lane) {
     let name = format!("doc.tester.standby.{}", lane.cfg.host);
-    let beside = lane.beside();
     let follow = async || -> Result<()> {
         let mut leases = h.doc_watch(&name).await?;
         while let Some(lease) = leases.next().await {
             let lease = lease?.value;
-            if present(h, &lease) && lease["beside"] == *beside {
+            if fits(h, lane, &lease) {
                 return Ok(());
             }
         }
@@ -557,11 +596,15 @@ pub(crate) async fn successor(h: &dyn Hub, lane: &Lane) {
 }
 
 fn present(h: &dyn Hub, row: &Value) -> bool {
-    row["standby_pid"].is_number()
-        && row["standby_until"]
-            .as_str()
-            .and_then(hgl_ai_kit::clock::parse_stamp)
-            .is_some_and(|until| until > h.clock().now())
+    row["standby_pid"].is_number() && row["standby_until"].as_str().is_some_and(|at| ahead(h, at))
+}
+
+fn stamp(at: &str) -> Option<hgl_ai_kit::Time> {
+    hgl_ai_kit::clock::parse_stamp(at)
+}
+
+fn ahead(h: &dyn Hub, at: &str) -> bool {
+    stamp(at).is_some_and(|at| at > h.clock().now())
 }
 
 pub(crate) async fn handover(h: &dyn Hub, row: &mut Value) -> Option<String> {
@@ -594,10 +637,15 @@ pub(crate) async fn handover(h: &dyn Hub, row: &mut Value) -> Option<String> {
 }
 
 async fn replace(h: &dyn Hub, name: &str, v: &Value) -> Result<()> {
+    replace_with(h, name, |_| v.clone()).await
+}
+
+/// Write what `make` gives for the value that is there, or for null.
+async fn replace_with(h: &dyn Hub, name: &str, make: impl Fn(&Value) -> Value) -> Result<()> {
     loop {
         let wrote = match h.doc_get(name).await? {
-            Some(d) => h.doc_update(name, v.clone(), d.revision).await,
-            None => h.doc_create(name, v.clone()).await,
+            Some(d) => h.doc_update(name, make(&d.value), d.revision).await,
+            None => h.doc_create(name, make(&Value::Null)).await,
         };
         match wrote {
             Ok(_) => return Ok(()),

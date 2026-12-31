@@ -73,6 +73,12 @@ pub(super) struct Line {
     pub(super) draining: bool,
     pub(super) returned: BTreeSet<String>,
     pub(super) starts: u64,
+    /// Those that an earlier tester still has.
+    held: BTreeSet<String>,
+    /// Nothing counts the memory of two testers: no run starts beside a held one.
+    pub(super) apart: bool,
+    /// What a dead tester left could not be seen: no run starts until it is.
+    pub(super) unseen: bool,
 }
 
 impl Line {
@@ -93,24 +99,39 @@ impl Line {
         self.limits.slots.saturating_add(self.limits.short_slots) <= 1
     }
 
+    /// Whether the runs of an earlier tester keep every place here.
+    pub(super) fn held_back(&self) -> bool {
+        self.apart && !self.held.is_empty()
+    }
+
     /// Count the run `id` that an earlier tester still has. Which kind of place it has is
-    /// not known here: the ordinary ones fill first.
+    /// not known here: the ordinary ones fill first ([`Line::seat_held`]).
     pub(super) fn hold(&mut self, id: &str, repo: &str, gate: bool) {
-        let at = match self.count(At::Runs) < self.limits.slots as usize {
-            true => At::Runs,
-            false => At::Short,
-        };
         self.insert(Entry {
             id: id.to_owned(),
             gate,
             repo: repo.to_owned(),
-            at,
+            at: At::Short,
             usual: Usual::Unknown,
         });
+        self.held.insert(id.to_owned());
+        self.seat_held();
+    }
+
+    /// A held run in an extra place can be a long one. So it gets each ordinary place that
+    /// is free, before any run that waits.
+    fn seat_held(&mut self) {
+        let free = (self.limits.slots as usize).saturating_sub(self.count(At::Runs));
+        let short = |e: &&mut Entry| e.at == At::Short && self.held.contains(&e.id);
+        for entry in self.entries.iter_mut().filter(short).take(free) {
+            entry.at = At::Runs;
+        }
     }
 
     pub(super) fn resize(&mut self, limits: Limits) -> bool {
-        std::mem::replace(&mut self.limits, limits) != limits
+        let changed = std::mem::replace(&mut self.limits, limits) != limits;
+        self.seat_held();
+        changed
     }
 
     fn count(&self, at: At) -> usize {
@@ -169,7 +190,7 @@ impl Line {
     /// Pick the highest-priority eligible run, using line order for ties.
     /// An extra place can only go to a run once its short duration is known.
     fn take(&mut self, id: &str) -> bool {
-        if self.draining {
+        if self.draining || self.unseen || self.held_back() {
             return false;
         }
         let at = if self.count(At::Runs) < self.limits.slots as usize {
@@ -224,6 +245,8 @@ impl Line {
 
     pub(super) fn leave(&mut self, id: &str) {
         self.entries.retain(|e| e.id != id);
+        self.held.remove(id);
+        self.seat_held();
     }
 
     /// The position of a run that waits for an ordinary place, from 1, and why.
@@ -773,4 +796,53 @@ fn no_run_passes_one_whose_usual_time_is_looked_up() {
     line.leave("gate");
     line.leave("long");
     assert!(line.take("last"));
+}
+
+/// Which kind of place such a run has is not known. The one that is left when a short one
+/// ends can be long.
+#[test]
+fn a_held_run_moves_to_the_ordinary_place_that_another_one_leaves() {
+    let mut line = Line::with(Limits {
+        slots: 1,
+        short_slots: 1,
+        short_minutes: 5,
+    });
+    line.hold("a-short", "", false);
+    line.hold("b-long", "", false);
+    assert_eq!(line.running_short(), ["b-long"]);
+    for (id, usual) in [("long", Usual::Unknown), ("short", Usual::Known(1))] {
+        line.insert(Entry {
+            id: id.into(),
+            gate: false,
+            repo: String::new(),
+            at: At::Place,
+            usual,
+        });
+    }
+    line.leave("a-short");
+    assert!(line.running_short().is_empty());
+    assert!(!line.take("long") && line.take("short"));
+    line.leave("b-long");
+    assert!(line.take("long"));
+}
+
+#[test]
+fn without_a_pool_no_run_starts_beside_a_held_one_whatever_the_places() {
+    let mut line = line(1);
+    line.apart = true;
+    line.hold("held", "", false);
+    line.insert(Entry {
+        id: "next".into(),
+        gate: false,
+        repo: String::new(),
+        at: At::Place,
+        usual: Usual::Unknown,
+    });
+    line.resize(Limits {
+        slots: 3,
+        ..Limits::default()
+    });
+    assert!(!line.take("next"));
+    line.leave("held");
+    assert!(line.take("next"));
 }

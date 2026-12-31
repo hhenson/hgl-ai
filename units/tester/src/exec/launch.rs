@@ -127,6 +127,9 @@ pub struct Launcher {
     #[cfg(all(test, feature = "integration"))]
     pub(crate) marks: Vec<PathBuf>,
     pub(crate) fenced: Arc<std::sync::atomic::AtomicBool>,
+    /// The last look beside live testers failed: a command may be left. The next look
+    /// that succeeds lifts this.
+    unseen: Arc<std::sync::atomic::AtomicBool>,
     recorder: Option<Arc<Recorder>>,
     /// What the packed steps start by.
     own: Option<Arc<super::own::Own>>,
@@ -323,6 +326,7 @@ impl Launcher {
             #[cfg(all(test, feature = "integration"))]
             marks: Vec::new(),
             fenced: Default::default(),
+            unseen: Default::default(),
             recorder: Some(Arc::new(Recorder {
                 records: Records::new(dir),
                 method,
@@ -367,7 +371,8 @@ impl Launcher {
     }
 
     pub fn fenced(&self) -> bool {
-        self.fenced.load(std::sync::atomic::Ordering::Acquire)
+        let set = std::sync::atomic::Ordering::Acquire;
+        self.fenced.load(set) || self.unseen.load(set)
     }
 
     /// Record a command that is about to start: `what` it is and everything it may write.
@@ -430,9 +435,13 @@ impl Launcher {
         Ok(survey)
     }
     /// The same while live testers may have commands (hgl-ai#7288): those are left alone.
-    /// It never lifts a fence, which can be of a cap of this process.
+    /// It never lifts a fence, which can be of a cap of this process. After an error no
+    /// command starts until a later call succeeds.
     pub fn take_over_beside(&self) -> io::Result<Survey> {
-        let survey = self.survey()?;
+        let survey = self.survey();
+        self.unseen
+            .store(survey.is_err(), std::sync::atomic::Ordering::Release);
+        let survey = survey?;
         if !survey.unproven.is_empty() {
             self.fenced
                 .store(true, std::sync::atomic::Ordering::Release);

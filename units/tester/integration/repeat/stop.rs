@@ -608,6 +608,21 @@ async fn serve_ends_with_its_run_or_at_the_second_signal() {
     }
 }
 
+/// Give the build of an artifact after `built`, and wait until there are `verdicts`.
+async fn tested_next(p: &mut Player, built: &Value, verdicts: usize) -> Value {
+    let next = another(p, built, "20261219-090503-ab12cd", |b| {
+        b["purpose"] = "artifact".into();
+        b["base_sha"] = b["head"].clone();
+        b["version"] = b["head"].clone();
+    })
+    .await;
+    p.give_raw("evt.builder.built.v1", &next).unwrap();
+    p.hub
+        .until(|_| events(p, "evt.tester.verdict").len() >= verdicts)
+        .await;
+    next
+}
+
 /// A service stop must wait even for publication. The standby shares the
 /// root and consumer, so recovery must not issue the old verdict again.
 #[tokio::test]
@@ -654,16 +669,7 @@ async fn service_roll_publishes_once_then_the_standby_runs_the_next_build() {
     old.await.unwrap();
     assert_eq!(events(&p, "evt.tester.verdict")[0].body["id"], GATE_RUN);
 
-    let next = another(&p, &built, "20261219-090503-ab12cd", |b| {
-        b["purpose"] = "artifact".into();
-        b["base_sha"] = b["head"].clone();
-        b["version"] = b["head"].clone();
-    })
-    .await;
-    p.give_raw("evt.builder.built.v1", &next).unwrap();
-    p.hub
-        .until(|_| events(&p, "evt.tester.verdict").len() >= 2)
-        .await;
+    let next = tested_next(&mut p, &built, 2).await;
     end.notify_one();
     new.await.unwrap().unwrap();
     let verdicts = events(&p, "evt.tester.verdict");
@@ -727,16 +733,7 @@ async fn a_program_of_the_old_tester_outlasts_the_start_of_the_next() {
         .await;
     stop.unbounded_send(()).unwrap();
 
-    let next = another(&p, &built, "20261219-090503-ab12cd", |b| {
-        b["purpose"] = "artifact".into();
-        b["base_sha"] = b["head"].clone();
-        b["version"] = b["head"].clone();
-    })
-    .await;
-    p.give_raw("evt.builder.built.v1", &next).unwrap();
-    p.hub
-        .until(|_| !events(&p, "evt.tester.verdict").is_empty())
-        .await;
+    let next = tested_next(&mut p, &built, 1).await;
     let verdict = &events(&p, "evt.tester.verdict")[0];
     assert_eq!(verdict.body["build"], next["body"]["id"]);
     assert_eq!(verdict.body["status"], "pass");

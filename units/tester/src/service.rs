@@ -950,6 +950,12 @@ impl Worker {
             }
         }
         self.lane.learn(&rows);
+        let owed: Vec<_> = rows
+            .iter()
+            .filter(|r| self.owes_removal(r))
+            .filter_map(|r| r["id"].as_str().map(str::to_owned))
+            .filter(|id| !beside.contains(id))
+            .collect();
         for (next, run) in missing {
             self.submit_replacement(h.clone(), &next, run).await;
         }
@@ -960,6 +966,9 @@ impl Worker {
             drop(intake);
             for id in beside {
                 self.follow_former(h.clone(), id);
+            }
+            for id in owed {
+                self.settle_later(h.clone(), id);
             }
             self.resume(h, queued, known, returns);
         })

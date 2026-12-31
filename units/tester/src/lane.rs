@@ -757,8 +757,17 @@ impl Lane {
             let figures = followed.clone();
             launcher.following_weight(move || figures.read().figures.cpu_weight)
         };
+        let shared = cfg.scratch.as_deref().map(|dir| {
+            let dir = digest(dir.as_os_str().as_encoded_bytes());
+            format!("{dir:016x}/{}", cfg.scratch_memory_gib)
+        });
+        let beside = format!(
+            "1 pool={} scratch={}",
+            admission.is_some(),
+            shared.as_deref().unwrap_or("none")
+        );
         Ok(Self {
-            live: Live::new(&logs),
+            live: Live::stating(&logs, beside),
             here: Peer::here(),
             launcher,
             task_dirs: Mutex::default(),
@@ -782,17 +791,10 @@ impl Lane {
     }
     /// What two testers must have in common to work side by side in a roll: how they mark
     /// their runs, whether a pool counts the steps, and the scratch. A change of any of
-    /// them waits until the earlier tester has ended.
-    pub(crate) fn beside(&self) -> String {
-        let scratch = self.cfg.scratch.as_deref().map(|dir| {
-            let dir = digest(dir.as_os_str().as_encoded_bytes());
-            format!("{dir:016x}/{}", self.cfg.scratch_memory_gib)
-        });
-        format!(
-            "1 pool={} scratch={}",
-            self.admission.is_some(),
-            scratch.as_deref().unwrap_or("none")
-        )
+    /// them waits until the earlier tester has ended. Without a pool the number of places
+    /// does not matter: no run starts beside one that is held (`Line::held_back`).
+    pub(crate) fn beside(&self) -> &str {
+        self.live.stated()
     }
     /// Only after takeover. Even the write probe makes a temporary file.
     pub(crate) fn prepare_scratch(&self) {

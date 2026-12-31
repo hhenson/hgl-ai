@@ -297,14 +297,18 @@ past their preparation. It keeps the file of each such run, `logs.live/<run>` be
 `root`, until the result is sent and the scratch is removed. The new tester:
 
 - counts those runs against the places of the host and shows them in `test resources`.
-  With one place the next run waits. With two, another one starts. It also writes that
+  With one place the next run waits. With two, another one starts. Which kind of place
+  such a run has is not known, so it gets an ordinary one as soon as one is free. A run
+  that has its result keeps no place while that is still to be sent. Without a memory pool
+  no run starts beside one of these, whatever the places. The new tester also writes that
   row from then on;
 - leaves each of them alone and serves its log. When the old tester lets one go, also by
   its death, the new one ends the commands that were left, frees the place, and ends the
-  run or finishes its sends as after a restart;
+  run or finishes its sends as after a restart. While it cannot read what was left, no test
+  starts, `health` says so, and it looks again each second;
 - cannot stop them yet (hgl-ai#7289). `override end` of such a run is refused. A stop by
   the lander or the end of its task ends it as not run, but only when its steps have ended,
-  and its output is removed after that;
+  and its output is removed after that, by the next start where this tester has ended;
 - removes no scratch but that of the runs that it takes over, and mounts none. The next
   start that finds no such run does both.
 
@@ -313,9 +317,17 @@ The old tester keeps the lock to its end, as before, where one of these is so:
 - there is no memory pool (`resources.concurrency` is 0) and more than one run at a time
   is allowed, `short_slots` included. The pool counts the steps of both testers;
 - no standby waits that says that it can do this. An older version does not, nor does one
-  with another scratch, or with a pool where this one has none;
+  with another scratch, or with a pool where this one has none. The old tester looks again
+  right before it lets go. While an older standby waits too, or did in the last 30 seconds,
+  the lock stays, because it can go to either;
 - a request for [named programs](#named-programs-for-stack-diagnosis) still runs;
 - on Windows.
+
+A tester that is told to stop while an earlier one still has a run keeps the lock by the
+same rule: to the end of that run, unless a standby waits that can work beside it. After a
+kill the lock is free. A tester that then starts reads in `logs.live/<run>` whether it can
+work beside each run, and is a standby until those that it cannot have ended. A version
+from before hgl-ai#7288 does not look: start one only when no run is left.
 
 When a fetch stops before its first step, the tester removes partial files
 and marks the run for return in the host index. It allows up to five seconds
