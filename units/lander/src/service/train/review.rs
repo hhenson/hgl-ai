@@ -133,7 +133,7 @@ impl ReviewWait {
         });
     }
 
-    pub(super) fn hold_risk(&mut self, request: &str, why: String) {
+    pub(in crate::service) fn hold_risk(&mut self, request: &str, why: String) {
         self.hold_before_gate(request);
         self.risk.insert(request.to_owned(), why);
     }
@@ -145,7 +145,7 @@ impl ReviewWait {
             .find_map(|id| self.risk.get(id).map(String::as_str))
     }
 
-    pub(super) fn reconsider(&mut self, request: &str, complete: bool, eligible: bool) {
+    pub(in crate::service) fn reconsider(&mut self, request: &str, complete: bool, eligible: bool) {
         if complete {
             self.risk.remove(request);
         }

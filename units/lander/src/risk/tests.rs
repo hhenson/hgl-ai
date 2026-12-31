@@ -45,6 +45,20 @@ fn all_issues() -> Issues {
         .into()
 }
 
+pub(crate) fn opened_read() -> Read<'static> {
+    static ISSUES: LazyLock<Issues> = LazyLock::new(all_issues);
+    static SEEN: Seen = Seen {
+        high: Issues::new(),
+        stay: Stay::Opened,
+        after: 0,
+    };
+    Read {
+        events: &[],
+        issues: &ISSUES,
+        seen: &SEEN,
+    }
+}
+
 fn judged(doc: &Value, stay: Stay, high: &[(&str, u64)], events: &[Message]) -> Result<Labels> {
     let high = high.iter().map(|(repo, n)| (short(repo), *n)).collect();
     let seen = Seen {
@@ -446,16 +460,7 @@ fn the_pull_request_is_never_its_own_task() {
     assert_eq!(why, "the task is the pull request itself");
     doc["read"]["task"] = Value::Null;
     doc["read"]["complete"] = json!(false);
-    let seen = Seen {
-        high: Issues::new(),
-        stay: Stay::Opened,
-        after: 0,
-    };
-    let now = Read {
-        events: &[],
-        issues: &all_issues(),
-        seen: &seen,
-    };
+    let now = opened_read();
     let t = Target {
         issue: 40,
         ..target()
@@ -623,17 +628,7 @@ async fn a_document_of_another_refresh_or_revision_is_no_proof() -> Result<()> {
     let lander = hub.connect("lander");
     let doc = example("asked-for-a-landing");
     let name = "doc.forge.risk.demo.40";
-    let seen = Seen {
-        high: Issues::new(),
-        stay: Stay::Opened,
-        after: 0,
-    };
-    let issues = all_issues();
-    let read = Read {
-        events: &[],
-        issues: &issues,
-        seen: &seen,
-    };
+    let read = opened_read();
     let find =
         async |proof: Option<&Proof>| labels(&lander, target(), "acme/demo", &read, proof).await;
     assert!(find(None).await.is_err());
@@ -662,7 +657,7 @@ async fn a_document_of_another_refresh_or_revision_is_no_proof() -> Result<()> {
 
 #[tokio::test(start_paused = true)]
 async fn only_matching_requested_gaps_hold_a_train_member() -> Result<()> {
-    for outcome in ["same", "changed", "recovered", "refused"] {
+    for outcome in ["same", "changed", "label", "recovered", "refused"] {
         let clock = ScriptedClock::at_epoch();
         let hub = MemoryHub::new(Arc::new(Patient(clock.clone())));
         hub.rights(&toml::from_str(include_str!(
@@ -670,16 +665,7 @@ async fn only_matching_requested_gaps_hold_a_train_member() -> Result<()> {
         ))?);
         let forge = hub.connect("forge");
         let lander = hub.connect("lander");
-        let seen = Seen {
-            high: Issues::new(),
-            stay: Stay::Opened,
-            after: 0,
-        };
-        let read = Read {
-            events: &[],
-            issues: &all_issues(),
-            seen: &seen,
-        };
+        let read = opened_read();
         let answer = async {
             let mut requests = forge.requests("forge").await?;
             let mut revision = None;
@@ -687,6 +673,7 @@ async fn only_matching_requested_gaps_hold_a_train_member() -> Result<()> {
                 let delivery = requests.next().await.unwrap()?;
                 let m = delivery.message.clone().unwrap();
                 delivery.ack().await?;
+                clock.advance(chrono::Duration::seconds(35));
                 if n == 2 && outcome == "refused" {
                     forge
                         .answer(&m, Reply::refused("unavailable").body(&m.env.id))
@@ -703,8 +690,13 @@ async fn only_matching_requested_gaps_hold_a_train_member() -> Result<()> {
                     };
                     doc["read"]["subjects"][0]["transitions"] =
                         json!({"state":"unknown","reason":reason});
+                    let label = if n == 2 && outcome == "label" {
+                        "tier-3"
+                    } else {
+                        "tier-2"
+                    };
                     doc["seen"] = json!({"whole":true,"labels":[
-                        {"full_repo":"acme/demo","number":40,"label":"tier-2","from":243260}
+                        {"full_repo":"acme/demo","number":40,"label":label}
                     ]});
                 }
                 let id = format!("rf-002{n}");
@@ -721,8 +713,15 @@ async fn only_matching_requested_gaps_hold_a_train_member() -> Result<()> {
             }
             std::future::pending::<Result<_>>().await
         };
-        let until = clock.now() + chrono::Duration::seconds(30);
-        let proof = train_proof(&lander, target(), "acme/demo", &read, until);
+        let lease = clock.now() + chrono::Duration::seconds(120);
+        let proof = train_proof(
+            &lander,
+            target(),
+            "acme/demo",
+            &read,
+            lease,
+            chrono::Duration::seconds(60),
+        );
         let result = tokio::select! { found = proof => found, never = answer => never? };
         if outcome == "recovered" {
             assert_eq!(result?.refresh, "rf-0022");
@@ -732,7 +731,7 @@ async fn only_matching_requested_gaps_hold_a_train_member() -> Result<()> {
             if outcome == "same" {
                 assert!(error.to_string().contains("PR #40"));
                 assert!(error.to_string().contains("tier-2"));
-            } else if outcome == "changed" {
+            } else if matches!(outcome, "changed" | "label") {
                 assert!(error.to_string().contains("still changing"));
             } else {
                 assert!(error.to_string().contains("unavailable"));

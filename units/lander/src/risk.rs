@@ -82,6 +82,25 @@ pub(crate) async fn ask(hub: &dyn Hub, t: Target<'_>, stay: Stay, until: Time) -
     proof(&m, id)
 }
 
+/// Give a quiet held PR another read. This request supplies no dispatch
+/// proof. Formation judges the new document against its own event history.
+pub(crate) async fn recheck(hub: &dyn Hub, t: Target<'_>, until: Time) -> Result<bool> {
+    let Some(doc) = hub.doc_get(&key(t.repo, t.pr)?).await? else {
+        return Ok(false);
+    };
+    let read = &doc.value["read"];
+    if doc.value["state"] != "read" || read["head"] != t.head || read["complete"] != false {
+        return Ok(false);
+    }
+    let stay = match read["visit"]["by"].as_str() {
+        Some("opened") => Stay::Opened,
+        Some("push") => Stay::Push(read["visit"]["push"].as_u64().context("missing push")?),
+        _ => return Ok(false),
+    };
+    ask(hub, t, stay, until).await?;
+    Ok(true)
+}
+
 fn proof(m: &Message, id: String) -> Result<Proof> {
     let (_, reply) = Reply::of(&m.body)
         .filter(|(of, _)| *of == id && m.env.sender == "forge")
@@ -263,7 +282,7 @@ fn gap(doc: &Value) -> Option<Gap> {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter(|r| r["from"].is_u64() && identity(r).as_ref().ok() == Some(&id))
+                .filter(|r| identity(r).as_ref().ok() == Some(&id))
                 .filter_map(|r| r["label"].as_str().map(str::to_owned))
                 .collect();
             gaps.insert(id, (reason.to_owned(), labels));
@@ -290,9 +309,11 @@ pub(crate) async fn train_proof(
     t: Target<'_>,
     full: &str,
     read: &Read<'_>,
-    until: Time,
+    lease: Time,
+    wait: chrono::Duration,
 ) -> Result<Proof> {
     let refresh = async || {
+        let until = lease.min(hub.clock().now() + wait);
         let proof = ask(hub, t, read.seen.stay, until).await?;
         let (at, _) = labels(hub, t, full, read, Some(&proof)).await?;
         anyhow::Ok((proof, at.gap))
@@ -554,4 +575,4 @@ fn subject(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

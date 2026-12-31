@@ -463,15 +463,16 @@ impl Gate<'_> {
             }
         }
         let (seen, _) = crate::tier::bound(target, &originals)?;
-        let until = lease.min(hub.clock().now() + self.risk_wait);
         if train {
             let read = risk::Read {
                 events: self.events,
                 issues: self.issues,
                 seen: &seen,
             };
-            return risk::train_proof(hub, target, self.full_repo, &read, until).await;
+            return risk::train_proof(hub, target, self.full_repo, &read, lease, self.risk_wait)
+                .await;
         }
+        let until = lease.min(hub.clock().now() + self.risk_wait);
         let proof = risk::ask(hub, target, seen.stay, until).await;
         proof.map_err(|e| on(1, format!("{e:#}")))
     }

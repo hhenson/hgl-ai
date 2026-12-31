@@ -83,6 +83,63 @@ impl Lander {
     }
 
     pub(super) async fn keep(&self, name: String) {
+        let repo = self.repo(&name);
+        tokio::select! {
+            () = self.rounds(name) => {}
+            () = self.recheck_risk(&repo) => {}
+        }
+    }
+
+    /// One held root per retry interval, in rotation. Neither the slot
+    /// nor the landing loop waits for Forge. A restart reads the journal.
+    pub(super) async fn recheck_risk(&self, repo: &Repo) {
+        let mut last = String::new();
+        loop {
+            let figures = self.settings.current().figures;
+            self.hub
+                .clock()
+                .until(self.now() + seconds(figures.retry_seconds))
+                .await;
+            let (ask, until) = {
+                let slot = repo.slot.lock().await;
+                let Some(journal) = slot.journal.as_ref() else {
+                    continue;
+                };
+                let held = &journal.review_wait().risk;
+                let roots = journal
+                    .queue()
+                    .asks()
+                    .iter()
+                    .filter(|a| held.contains_key(&a.request));
+                let Some(ask) = roots.min_by_key(|a| (a.request <= last, &a.request)) else {
+                    continue;
+                };
+                (
+                    ask.clone(),
+                    journal
+                        .until()
+                        .min(self.now() + seconds(figures.risk_seconds)),
+                )
+            };
+            last = ask.request.clone();
+            let target = Target {
+                repo: &ask.repo,
+                pr: ask.pr,
+                head: &ask.head,
+                issue: ask.task(),
+                main: "",
+            };
+            match risk::recheck(self.hub.as_ref(), target, until).await {
+                Ok(true) => repo.news.send_modify(|n| *n += 1),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::debug!(pr = ask.pr, why = %redact(&e.to_string()), "held risk refresh deferred")
+                }
+            }
+        }
+    }
+
+    async fn rounds(&self, name: String) {
         let mut news = self.repo(&name).news.subscribe();
         let mut lane = Lane::new(name);
         loop {

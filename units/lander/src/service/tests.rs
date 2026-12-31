@@ -595,3 +595,77 @@ async fn a_failure_is_told_also_where_the_release_is_ready_with_it() -> Result<(
     assert_eq!(roll.until().await?, None);
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn quiet_risk_recovery_wakes_formation_without_holding_the_slot() -> Result<()> {
+    let roll = Roll::begin().await?;
+    roll.memory.only("req.forge.refresh-risk", &["lander"]);
+    let forge = roll.memory.connect("forge");
+    let repo = roll.old.repo("demo");
+    let mut news = repo.news.subscribe();
+    let mut doc = fixture!("forge/doc.forge.risk.v1.examples/ok/closes-nothing");
+    let mut ask = roll.ask()?;
+    let about = ask.env.about.as_mut().unwrap();
+    about.pr = Some(40);
+    about.issue = Some(12);
+    about.head = Some(doc["read"]["head"].as_str().unwrap().into());
+    let id = &ask.env.id;
+    {
+        let mut slot = repo.slot.lock().await;
+        let j = slot.journal.as_mut().unwrap();
+        j.enqueue(&ask, roll.clock.now()).await?;
+        let mut wait = j.review_wait().clone();
+        wait.hold_risk(id, "timeline unavailable".into());
+        j.save_train(vec![], None, wait).await?;
+    }
+    let name = "doc.forge.risk.demo.40";
+    let mut incomplete = doc.clone();
+    incomplete["read"]["complete"] = json!(false);
+    incomplete["read"]["subjects"][0]["transitions"] =
+        json!({"state":"unknown","reason":"timeline unavailable"});
+    let rev = forge.doc_create(name, incomplete).await?;
+    let mut requests = forge.requests("forge").await?;
+    let mut retry = std::pin::pin!(roll.old.recheck_risk(&repo));
+    assert!(futures::poll!(&mut retry).is_pending());
+    roll.clock.advance(seconds(roll.figures.retry_seconds));
+    let recovered = async {
+        let delivery = requests.next().await.unwrap()?;
+        let m = delivery.message.clone().unwrap();
+        assert_eq!(m.env.about, ask.env.about);
+        assert_eq!(m.body["visit"], doc["read"]["visit"]);
+        assert!(repo.slot.slot.try_lock().is_ok());
+        delivery.ack().await?;
+        doc["read"]["refresh"] =
+            json!({"id":"rf-0008","through":412,"causes":["asked"],"asks":[m.env.id]});
+        let rev = forge.doc_update(name, doc, rev).await?;
+        let reply = Reply::value(json!({"revision":rev.0,"refresh":"rf-0008"}));
+        forge.answer(&m, reply.body(&m.env.id)).await?;
+        news.changed().await?;
+        let slot = repo.slot.lock().await;
+        let j = slot.journal.as_ref().unwrap();
+        let queued = &j.queue().asks()[0];
+        let t = Target {
+            repo: &queued.repo,
+            pr: queued.pr,
+            issue: queued.task(),
+            head: &queued.head,
+            main: "",
+        };
+        let (at, _) = risk::labels(
+            roll.old.hub.as_ref(),
+            t,
+            "acme/demo",
+            &risk::tests::opened_read(),
+            None,
+        )
+        .await?;
+        let mut wait = j.review_wait().clone();
+        wait.reconsider(id, at.complete(), true);
+        assert!(wait.excluded.is_empty());
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        () = &mut retry => panic!("risk recheck ended"),
+        result = recovered => result,
+    }
+}
