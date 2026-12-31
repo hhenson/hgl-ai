@@ -8,13 +8,14 @@ use hgl_ai_kit::{
     About, Check, Hub, HubError, Message, Place, Revision, Time,
     adaptor::stamp::sha256_hex,
     clock::{compact, parse_stamp, utc_stamp},
+    command::Done,
     hub::{self, EVENTS, key_token, nats::MAX_MESSAGE_BYTES},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, to_value};
 
 use crate::{
-    item::{Row, StallRef, canonical_token, short, shown},
+    item::{Row, SAID_BYTES, StallRef, canonical_token, short, shown},
     release::MOST_BYTES as MOST_TEXT_BYTES,
     settings::Tuning,
     wake::Hold,
@@ -27,8 +28,11 @@ pub const WATCH_SCHEDULE: &str = "watch";
 pub const RECORD: &str = "doc.notifier.stalls";
 /// Content-addressed exact row-tag sets for stalls whose matching rows exceed `MAX_FIELDS_BYTES`.
 pub const ROWS_PREFIX: &str = "doc.notifier.stall-rows.";
-/// One for each stall that is told once, `{ "key", "at" }`, by the digest of its key.
+/// One for each stall that is told once, `{ "key", "at", "tasks" }`, by the digest of its key.
+/// `at` is when an event last named it.
 pub const TOLD_PREFIX: &str = "doc.notifier.stall-told.";
+/// Days for which the hub holds an event.
+const HUB_DAYS: i64 = 14;
 
 const KEPT: usize = 256;
 const MOST_BYTES: usize = MAX_MESSAGE_BYTES;
@@ -477,13 +481,41 @@ fn is_told_once(b: &Value) -> bool {
     text(b, "kind") == "turns_at_limit"
 }
 
-fn told_name(key: &str) -> String {
-    format!("{TOLD_PREFIX}{}", sha256_hex(key.as_bytes()))
+fn told_id(key: &str) -> String {
+    sha256_hex(key.as_bytes())[..16].to_owned()
 }
 
-/// Delete the records of what was told before `old`. As an item does, one outlasts the
-/// events that the hub holds (`keep_days`), so no event that comes again is told anew.
+/// Whether the stall `key` was told. Each event that finds its record renews it before it is
+/// acknowledged, so the record outlasts that event too.
+async fn was_told(hub: &dyn Hub, key: &str) -> hub::Result<bool> {
+    let name = format!("{TOLD_PREFIX}{}", told_id(key));
+    loop {
+        let Some(mut doc) = hub.doc_get(&name).await? else {
+            return Ok(false);
+        };
+        doc.value["at"] = json!(utc_stamp(hub.clock().now()));
+        match hub.doc_update(&name, doc.value, doc.revision).await {
+            Ok(_) => return Ok(true),
+            Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+async fn record_told(hub: &dyn Hub, key: &str, body: &Value) -> hub::Result<()> {
+    let name = format!("{TOLD_PREFIX}{}", told_id(key));
+    let at = utc_stamp(hub.clock().now());
+    let value = json!({ "key": key, "at": at, "tasks": body["tasks"] });
+    match hub.doc_create(&name, value).await {
+        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Delete the records that no event named since `old`, less the days for which the hub holds
+/// an event: one that came before `old` and is not read yet still finds its record.
 pub(crate) async fn prune_told(hub: &dyn Hub, old: Time) -> hub::Result<()> {
+    let old = old - chrono::Duration::days(HUB_DAYS);
     for name in hub.doc_keys(TOLD_PREFIX).await? {
         let Some(doc) = hub.doc_get(&name).await? else {
             continue;
@@ -496,6 +528,25 @@ pub(crate) async fn prune_told(hub: &dyn Hub, old: Time) -> hub::Result<()> {
         }
     }
     Ok(())
+}
+
+/// `hgl-ai notifier tasks ID`: all tasks of a message that counts some of them. `None` where
+/// there is no such record.
+pub async fn show_tasks(hub: &dyn Hub, id: &str) -> hub::Result<Option<Done>> {
+    let Some(doc) = hub.doc_get(&format!("{TOLD_PREFIX}{id}")).await? else {
+        return Ok(None);
+    };
+    let tasks = doc.value["tasks"].as_array().cloned().unwrap_or_default();
+    let lines: Vec<_> = tasks
+        .iter()
+        .map(|task| shown(&task_display(task), usize::MAX))
+        .collect();
+    Ok(Some(Done::new(json!({ "tasks": tasks }), lines.join("\n"))))
+}
+
+/// The ID in `hgl-ai notifier tasks ID`.
+pub fn is_told_id(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn has_new_gate_id(b: &Value, named_ids: &[String]) -> bool {
@@ -512,10 +563,10 @@ pub(crate) async fn decide(
 ) -> hub::Result<(Decision, Observation)> {
     let (ledger, _) = load(hub).await?;
     let observation = ledger.observation(msg, urgent);
-    if ledger.seen_events.contains(&msg.env.id) {
+    if is_told_once(&msg.body) && was_told(hub, &observation.key).await? {
         return Ok((Decision::Duplicate, observation));
     }
-    if is_told_once(&msg.body) && hub.doc_get(&told_name(&observation.key)).await?.is_some() {
+    if ledger.seen_events.contains(&msg.env.id) {
         return Ok((Decision::Duplicate, observation));
     }
     if !urgent {
@@ -635,11 +686,7 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     let k = input.key;
     if is_told_once(&msg.body) {
         if input.pushed {
-            let value = json!({ "key": k, "at": utc_stamp(hub.clock().now()) });
-            match hub.doc_create(&told_name(k), value).await {
-                Ok(_) | Err(HubError::Conflict { .. }) => {}
-                Err(e) => return Err(e),
-            }
+            record_told(hub, k, &msg.body).await?;
         }
         let seen = change(hub, None, |ledger| {
             if ledger.seen_events.contains(&msg.env.id) {
@@ -1657,7 +1704,8 @@ pub fn title(on: &str, b: &Value, repeat: bool) -> String {
 
 /// What a channel delivers of a stall: its title within `max` characters. Where the tasks of
 /// `turns_at_limit` do not fit there, they follow whole on a line of their own, as many as a
-/// channel takes above `link`, and the rest is counted.
+/// channel takes with `link` and the longest message of the deputy. The rest is counted, with
+/// the command that shows all.
 pub(crate) fn message(on: &str, b: &Value, repeat: bool, max: usize, link: &str) -> String {
     let line = title(on, b, repeat);
     let tasks = b["tasks"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -1670,13 +1718,14 @@ pub(crate) fn message(on: &str, b: &Value, repeat: bool, max: usize, link: &str)
     let mut bare = b.clone();
     bare["tasks"] = json!([]);
     let mut out = shown(&title(on, &bare, repeat), max) + "\nTasks: ";
-    // Room for the count of the rest.
-    let most = MOST_TEXT_BYTES.saturating_sub(link.len() + 40);
+    let all = format!("more, see hgl-ai notifier tasks {}", told_id(&key(b)));
+    // With the blank line under the deputy's message, and "and N " before `all`.
+    let most = MOST_TEXT_BYTES.saturating_sub(link.len() + SAID_BYTES + 2 + all.len() + 30);
     for (n, task) in tasks.iter().enumerate() {
         let task = shown(&task_display(task), usize::MAX);
         let comma = if n == 0 { "" } else { ", " };
         if out.len() + comma.len() + task.len() > most {
-            out += &format!("{comma}and {} more", tasks.len() - n);
+            out += &format!("{comma}and {} {all}", tasks.len() - n);
             break;
         }
         out += &format!("{comma}{task}");

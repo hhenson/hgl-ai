@@ -17,7 +17,8 @@ report ("The report") and times the gates ("Gate speed").
   `evt.<unit>.override` (`override-record.v1`), `doc.rules.v2`, `doc.owner.thread.v1`,
   `doc.state.{unit.v1,pr.v1,seat.v2,host.v1,task.v1,day.v1}`, `doc.builder.build.v2`
   and `doc.tester.run.v2`.
-- Commands: `hgl-ai notifier serve`, `health [--json]`, `wakes`, `override skip|unskip MESSAGE --reason ...`;
+- Commands: `hgl-ai notifier serve`, `health [--json]`, `wakes`, `tasks ID`,
+  `override skip|unskip MESSAGE --reason ...`;
   `hgl-ai report post`, `report list`, `report show`.
 
 ## What is sent
@@ -60,9 +61,11 @@ bounded so oversized unknown fields on an event cannot evict active deduplicatio
 - **Turns at the time limit.** `turns_at_limit` (v6) is one message for a host, with the count,
   the period and the tasks. Its key is the host and `turn`, the turn that reached the number. It
   is told once for that key and has no reminder. `doc.notifier.stall-told.<digest>`, private to
-  this unit, records the key for `keep_days`, which is longer than the hub holds an event. A later
-  crossing has another `turn`, and is told. Tasks that do not fit in `title_chars` go whole on a
-  second line, and only those past what a channel takes (4000 bytes) are counted.
+  this unit, records the key and the tasks. Each event of the crossing renews the record, and a
+  start deletes it `keep_days` and the hub's 14 days after the last one, so an event that waits
+  over a stop still finds it. A later crossing has another `turn`, and is told. Tasks that do not
+  fit in `title_chars` go whole on a second line, which leaves room for the deputy's message. The
+  rest is counted, and `hgl-ai notifier tasks ID`, named there, shows all.
 - **Reader checks.** What the v6 schema cannot say is checked here, and an event that breaks it
   is refused ([contracts](../../contracts/README.md)).
 - **Re-notification on ticks.** On each fresh `evt.scheduler.tick.v1` of schedule `watch` (not

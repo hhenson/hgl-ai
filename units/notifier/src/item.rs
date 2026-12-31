@@ -26,7 +26,7 @@ pub(crate) const QUESTION: &str = "evt.roles.question";
 pub(crate) const ANSWER: &str = "evt.owner.answer";
 pub(crate) const THREAD_PREFIX: &str = "doc.owner.thread.";
 /// The most bytes of the deputy's message that go out. All of it is in its thread.
-const SAID_BYTES: usize = 1500;
+pub(crate) const SAID_BYTES: usize = 1500;
 /// A message is not cut to fewer bytes than this: it is left out.
 const SAID_LEAST: usize = 100;
 

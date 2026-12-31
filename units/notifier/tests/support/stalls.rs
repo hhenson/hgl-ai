@@ -97,7 +97,7 @@ fn task_doc(issue: u64, landed: bool) -> Value {
 }
 
 impl Fleet {
-    fn inject_stall(&self, event: &Value) -> hgl_ai_kit::Place {
+    pub fn inject_stall(&self, event: &Value) -> hgl_ai_kit::Place {
         let bytes = serde_json::to_vec(event).unwrap();
         self.bus.inject(stall::KIND, bytes)
     }
@@ -2672,7 +2672,8 @@ async fn a_crossing_stays_told_after_many_others_until_its_record_is_old() {
     up.stop().await;
 
     let hub = fleet.notifier();
-    for (days, kept) in [(29, 300), (2, 0)] {
+    // `keep_days`, and the 14 days for which the hub holds an event.
+    for (days, kept) in [(43, 300), (2, 0)] {
         fleet.after(days * 86_400);
         fleet.start().await.stop().await;
         let told = hub.doc_keys(stall::TOLD_PREFIX).await.unwrap();
@@ -2680,21 +2681,66 @@ async fn a_crossing_stays_told_after_many_others_until_its_record_is_old() {
     }
 }
 
-/// Tasks that do not fit in the title follow it whole. Past what a channel takes they are
-/// counted.
+/// A replay on a late day renews the record, so it still finds it when it is delivered again
+/// after a stop. So does one that came late and was not read before the stop.
+#[tokio::test]
+async fn a_replay_that_is_read_again_after_a_stop_is_not_told() {
+    let mut tuned = settings();
+    tuned.tuning.keep_days = 15;
+    let mut fleet = Fleet::new(&[]).await;
+    fleet.live = Arc::new(Live::fixed(tuned));
+    let mut up = fleet.start().await;
+    let mut event = v6_example("turns-at-limit");
+    fleet.inject_stall(&event);
+    assert!(fleet.attempts.recv().await.is_some());
+    let first = event["env"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(handled(&mut up, &first).await, Handled::Done);
+
+    let hub = fleet.notifier();
+    let name = hub.doc_keys(stall::TOLD_PREFIX).await.unwrap().remove(0);
+    fleet.after(14 * 86_400);
+    event["env"]["id"] = json!("late-replay");
+    fleet.inject_stall(&event);
+    assert_eq!(handled(&mut up, "late-replay").await, Handled::Done);
+    let record = hub.doc_get(&name).await.unwrap().unwrap().value;
+    assert_eq!(record["at"], "20270101T000000Z");
+    up.stop().await;
+
+    // Not read before the stop, and past `keep_days` of the record at the start.
+    fleet.after(14 * 86_400);
+    event["env"]["id"] = json!("unread-replay");
+    fleet.inject_stall(&event);
+    fleet.after(13 * 86_400);
+    let mut up = fleet.start().await;
+    assert_eq!(handled(&mut up, "unread-replay").await, Handled::Done);
+    for id in ["late-replay", "unread-replay"] {
+        assert_eq!(fleet.item(id).await, None);
+    }
+    assert!(fleet.attempts.try_recv().is_err());
+}
+
+/// `turns-at-limit` with `count` tasks of the longest repository names, and how each is shown.
+pub fn with_long_tasks(count: usize) -> (Value, Vec<String>) {
+    let repo = |n: usize| format!("{n:03}{}", "r".repeat(97));
+    let mut event = v6_example("turns-at-limit");
+    event["env"]["id"] = json!(format!("tasks-{count}"));
+    event["body"]["turn"] = json!(format!("20261231T084500Z-tasks-{count}"));
+    let task = |n| json!({ "repo": repo(n), "issue": 7 });
+    event["body"]["tasks"] = (0..count).map(task).collect();
+    (
+        event,
+        (0..count).map(|n| format!("{}#7", repo(n))).collect(),
+    )
+}
+
+/// Tasks that do not fit in the title follow it whole. Where they are too many for a channel,
+/// the message names the command that shows all.
 #[tokio::test]
 async fn the_tasks_of_turns_at_the_limit_are_not_cut() {
     let mut fleet = Fleet::new(&[]).await;
-    let _up = fleet.start().await;
-    let mut event = v6_example("turns-at-limit");
-    for (count, listed) in [(2, 2), (60, 36)] {
-        let repo = |n: usize| format!("{n:03}{}", "r".repeat(97));
-        let tasks: Vec<_> = (0..count)
-            .map(|n| json!({ "repo": repo(n), "issue": 7 }))
-            .collect();
-        event["env"]["id"] = json!(format!("tasks-{count}"));
-        event["body"]["turn"] = json!(format!("20261231T084500Z-tasks-{count}"));
-        event["body"]["tasks"] = json!(tasks);
+    let mut up = fleet.start().await;
+    for (count, listed) in [(2, 2), (60, 22)] {
+        let (event, tasks) = with_long_tasks(count);
         fleet.inject_stall(&event);
         let sent = fleet.attempts.recv().await.unwrap();
         assert_eq!(
@@ -2702,12 +2748,25 @@ async fn the_tasks_of_turns_at_the_limit_are_not_cut() {
             "stall: 3 turn(s) on host-a ended at the time limit within 4h \
              (number reached 20261231T104500Z)"
         );
-        let mut want: Vec<_> = (0..listed).map(|n| format!("{}#7", repo(n))).collect();
-        if count > listed {
-            want.push(format!("and {} more", count - listed));
-        }
         let line = sent.title.lines().nth(1).unwrap();
-        assert_eq!(line, format!("Tasks: {}", want.join(", ")));
-        assert!(sent.title.len() + sent.link.len() <= 4000);
+        let shown = format!("Tasks: {}", tasks[..listed].join(", "));
+        let rest = line.strip_prefix(&shown).unwrap();
+        if count == listed {
+            assert_eq!(rest, "");
+            continue;
+        }
+        let more = format!(", and {} more, see hgl-ai notifier tasks ", count - listed);
+        let id = rest.strip_prefix(&more).unwrap();
+        assert!(stall::is_told_id(id));
+        assert_eq!(
+            handled(&mut up, &format!("tasks-{count}")).await,
+            Handled::Done
+        );
+        let all = stall::show_tasks(&fleet.notifier(), id).await.unwrap();
+        let all = all.unwrap();
+        assert_eq!(all.text, tasks.join("\n"));
+        assert_eq!(all.value["tasks"], event["body"]["tasks"]);
     }
+    let none = stall::show_tasks(&fleet.notifier(), "0123456789abcdef").await;
+    assert!(none.unwrap().is_none());
 }
