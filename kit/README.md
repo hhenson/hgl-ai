@@ -131,7 +131,8 @@ is read too. Everything else is as for `note_inbox`.
 a durable that nothing pulls from. Each open sets it in place, and an open without one
 takes it away. `note_readers()` lists the identity's own durables on NOTE with their
 filters. `retire_note_reader(durable, after, empty_only)` sets the time to a short one, so
-the hub removes the durable a little later; an open before then keeps it. With `empty_only`
+the hub removes the durable a little later; an open before then keeps it. A delivery with no
+answer puts that off by up to twice the hub's acknowledgement wait. With `empty_only`
 one that has a note waiting or unanswered is left alone, and the answer is `false`. The
 caller holds the seat's lock, since two bridges of one host are one identity. A durable made
 again gives each note that the stream still has, also one settled before: its reader has to know

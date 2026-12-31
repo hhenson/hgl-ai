@@ -151,6 +151,7 @@ impl Desk {
             live: live.clone(),
             auth,
             past: Default::default(),
+            turns: Default::default(),
         }));
         let owner = hub.connect("owner");
         Self {

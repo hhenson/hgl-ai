@@ -2452,7 +2452,8 @@ impl<U: Unit> Runner<U> {
 
 /// The hub that a unit given a message by `unskip` has: its effects (publish, note,
 /// request, answer, write) are refused once the attempt's lease is over or the attempt
-/// has ended, by its return or by being dropped; its reads go through.
+/// has ended, by its return or by being dropped; its reads go through. The open of a note
+/// reader is an effect too: it sets or takes away the reader's inactivity limit.
 ///
 /// The fence is checked when a call starts, not where the hub applies it: the hub's
 /// compare-and-set covers one document, so a unit's write cannot be tied to the
@@ -2556,14 +2557,19 @@ impl Hub for Fence {
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
+        if filters.iter().any(|f| f.starts_with("note.")) {
+            self.open(durable)?;
+        }
         self.hub.consume(durable, filters).await
     }
 
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<crate::NoteInbox> {
+        self.open(durable)?;
         self.hub.note_inbox(durable, seat).await
     }
 
     async fn control_inbox(&self, durable: &str, name: &str) -> Result<crate::NoteInbox> {
+        self.open(durable)?;
         self.hub.control_inbox(durable, name).await
     }
 
@@ -2573,6 +2579,7 @@ impl Hub for Fence {
         seat: &Seat,
         idle: std::time::Duration,
     ) -> Result<crate::NoteInbox> {
+        self.open(durable)?;
         self.hub.expiring_note_inbox(durable, seat, idle).await
     }
 
@@ -2582,6 +2589,7 @@ impl Hub for Fence {
         name: &str,
         idle: std::time::Duration,
     ) -> Result<crate::NoteInbox> {
+        self.open(durable)?;
         self.hub.expiring_control_inbox(durable, name, idle).await
     }
 
@@ -3087,6 +3095,41 @@ mod tests {
         // A read, so also once the fence is closed.
         fence.close();
         assert_eq!(fence.stream_state("doc.worker.>").await.unwrap().last, 1);
+    }
+
+    /// Each open of a note reader changes its limit, so a newer owner's retirement could be
+    /// undone by an attempt that is over.
+    #[tokio::test]
+    async fn a_closed_fence_opens_and_retires_no_note_reader() {
+        let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
+        let hub: Arc<dyn Hub> = Arc::new(hub.connect("worker"));
+        let fence = Fence {
+            hub: hub.clone(),
+            until: std::sync::Mutex::new(Some(clock.now() + chrono::Duration::seconds(1))),
+        };
+        let seat = Seat::from_key("control.desk").unwrap();
+        let (notes, events) = (seat.note_filters().unwrap(), ["evt.>".to_owned()]);
+        let idle = std::time::Duration::from_secs(60);
+        let calls = async || {
+            [
+                fence.note_inbox("a", &seat).await.map(drop),
+                fence.control_inbox("b", "desk").await.map(drop),
+                fence.expiring_note_inbox("c", &seat, idle).await.map(drop),
+                (fence.expiring_control_inbox("d", "desk", idle).await).map(drop),
+                fence.consume("e", &notes).await.map(drop),
+                fence.retire_note_reader("a", idle, false).await.map(drop),
+            ]
+        };
+        assert_eq!(calls().await, [const { Ok(()) }; 6]);
+        let before = hub.note_readers().await.unwrap();
+        assert_eq!(before.len(), 5);
+        fence.close();
+        for refused in calls().await {
+            assert!(matches!(refused, Err(HubError::Invalid(why)) if why.contains("unskip")));
+        }
+        // Reads go on.
+        assert_eq!(fence.note_readers().await.unwrap(), before);
+        fence.consume("events", &events).await.map(drop).unwrap();
     }
 
     /// A request that is refused as late, the refusal held at the hub while it is asked

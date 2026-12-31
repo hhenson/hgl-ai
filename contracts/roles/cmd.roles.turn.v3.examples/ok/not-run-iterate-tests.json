@@ -1,0 +1,130 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261221T092002Z-host-a-impl-demo-7-1-22",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 7
+    },
+    "role": "implementor",
+    "binding": {
+      "runtime": "claude",
+      "family": "claude",
+      "model": "vendor/model-1",
+      "number": 1,
+      "host": "host-a",
+      "account": "worker-a",
+      "session": "vendor/model-1-[impl-demo#7]"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 7
+    },
+    "notes": [
+      {
+        "seq": 120702,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "test-20261221-091000-cd7301",
+            "kind": "note.test",
+            "v": 2,
+            "time": "20261221T091002Z",
+            "sender": "tester",
+            "about": {
+              "repo": "demo",
+              "issue": 7,
+              "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+              "ask": "ask-iterate-no-tester"
+            },
+            "to_parts": {
+              "kind": "worker",
+              "role": "impl",
+              "repo": "demo",
+              "issue": 7
+            }
+          },
+          "body": {
+            "v": 1,
+            "id": "20261221-091000-cd7301",
+            "repo": "demo",
+            "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+            "host": "test-a",
+            "platform": "linux",
+            "arch": "x86_64",
+            "executor": "local",
+            "started_at": "20261221T091000Z",
+            "ended_at": "20261221T091001Z",
+            "log_dir": "",
+            "status": "not-run",
+            "steps": [],
+            "build": "20261221-090900-ab7305",
+            "kind": "custom",
+            "purpose": "iterate",
+            "unit": "demo",
+            "notify_parts": {
+              "kind": "worker",
+              "role": "impl",
+              "repo": "demo",
+              "issue": 7
+            },
+            "not_run_cause": "no-tester",
+            "reason": "no tester on linux x86_64 has nats-server"
+          }
+        },
+        "matched": {
+          "id": "ask-iterate-no-tester",
+          "kind": "build",
+          "ref": "20261221-090900-ab7305",
+          "turn": "20261221T085500Z-host-a-impl-demo-7-1-21",
+          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+          "purpose": "iterate",
+          "platform": "linux",
+          "arch": "x86_64"
+        }
+      }
+    ],
+    "handoff": {
+      "revision": 6,
+      "record": {
+        "role": {
+          "turn": "20261221T085500Z-host-a-impl-demo-7-1-21",
+          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+          "asked": [
+            "ask-iterate-no-tester"
+          ]
+        }
+      }
+    }
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": [],
+    "handoff": {
+      "role": {
+        "turn": "20261221T092002Z-host-a-impl-demo-7-1-22",
+        "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+        "commits": [],
+        "asked": []
+      }
+    },
+    "round_end": {
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "branch": "task",
+      "pushed": true,
+      "commits": []
+    },
+    "run": {
+      "session": "vendor/model-1-[impl-demo#7]",
+      "result_ok": true
+    }
+  }
+}

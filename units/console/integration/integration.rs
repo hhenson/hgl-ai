@@ -14,6 +14,7 @@ use std::{
 
 use hgl_ai_kit::{
     Hub, UtcClock,
+    hub::Draft,
     testing::{
         hub_process::OwnedDir,
         layout::{LaidOut, Layout},
@@ -203,6 +204,21 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
     let (_, timeline) = examples("doc.state.timeline.v1")
         .find(|(n, _)| n == "assigned-and-coding")
         .unwrap();
+    // Its turn's event, which the page's count reads at its place.
+    let mut timeline = timeline;
+    let (_, mut turn) = examples("evt.bridge.turn.v3")
+        .find(|(n, _)| n == "failed")
+        .unwrap();
+    turn["body"]["ending"] = json!({ "kind": "limit", "limit": "time" });
+    let event = Draft::new("evt.bridge.turn", turn["body"].take()).v(3);
+    let hub = live.connect(&bridge, Arc::new(UtcClock)).await.unwrap();
+    let sent = hub.publish(event).await.unwrap();
+    let rows = timeline["rows"].as_array_mut().unwrap();
+    let row = (rows.iter_mut())
+        .find(|r| r["kind"] == "evt.bridge.turn")
+        .unwrap();
+    row["id"] = json!(sent.id);
+    row["place"] = json!(sent.place.seq);
     let name = "doc.state.timeline.demo.v3-building";
     state.doc_create(name, timeline.clone()).await.unwrap();
 
@@ -372,6 +388,11 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
     let rows: Value = serde_json::from_str(&text).unwrap();
     assert_eq!((status, &rows["rows"]), (200, &timeline["rows"]));
     assert_eq!(rows["no_reviews"], Value::Null);
+    let (status, text) = body(&address, "/api/turns/demo.v3-building");
+    let turns: Value = serde_json::from_str(&text).unwrap();
+    let one = json!({ "ended": 1, "limited": 1, "unread": 0 });
+    assert_eq!((status, turns), (200, one));
+    assert_eq!(body(&address, "/api/turns/demo.none").0, 404);
     assert_eq!(body(&address, "/api/timeline/demo.none").0, 404);
     for (path, holds) in [
         ("/", "app.js"),

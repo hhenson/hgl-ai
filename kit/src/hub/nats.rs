@@ -46,7 +46,8 @@ use async_nats::jetstream::{
     kv,
     message::StreamMessage,
     stream::{
-        ConsumerCreateStrictErrorKind, ConsumerError, ConsumerErrorKind, ConsumerUpdateErrorKind,
+        ConsumerCreateStrictErrorKind, ConsumerError, ConsumerErrorKind, ConsumerUpdateError,
+        ConsumerUpdateErrorKind,
     },
 };
 use async_trait::async_trait;
@@ -62,9 +63,9 @@ use crate::hub::{
     Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
     Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
     check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_limit,
-    check_message_stream, check_name, control_inbox_filters, covers, event_step, first_after,
-    gap_before, is_host, is_sender, is_token, matches, needs_host, reply_kind, returns,
-    stream_and_subject, unit_of,
+    check_message_stream, check_name, control_inbox_filters, covers, event_step,
+    expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host, is_sender,
+    is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
 use crate::way::is_late;
@@ -505,6 +506,26 @@ impl Conn {
             .await
     }
 
+    /// Give the note durable of `info` the limit `after`. False: it is gone.
+    async fn retire(&self, info: jetstream::consumer::Info, after: Duration) -> Result<bool> {
+        let what = format!("retiring {NOTES}/{}", info.name);
+        let mut config = pull::Config::try_from_consumer_config(info.config)
+            .map_err(|e| self.failed(&what, e))?;
+        config.inactive_threshold = after;
+        let stream = self.stream(NOTES).await?;
+        let updated = stream.update_consumer(config.clone()).await;
+        if let Ok(c) = &updated
+            && c.cached_info().created != info.created
+        {
+            // An update has no condition on the generation. This one is not the
+            // caller's to end. What limit it had is not told: none loses nothing.
+            config.inactive_threshold = Duration::ZERO;
+            let undone = stream.update_consumer(config).await;
+            undone.map_err(|e| self.failed(&format!("{what}: undoing it"), e))?;
+        }
+        Ok(self.updated(updated, info.created, &what)?.is_some())
+    }
+
     /// Update the note durable made at `created` in place. `config` is its own
     /// but for what changes: its subjects and other settings are preserved.
     /// JetStream updates by name, so another generation is an error. None
@@ -516,7 +537,16 @@ impl Conn {
         created: time::OffsetDateTime,
         what: &str,
     ) -> Result<Option<PullConsumer>> {
-        match stream.update_consumer(config).await {
+        self.updated(stream.update_consumer(config).await, created, what)
+    }
+
+    fn updated(
+        &self,
+        updated: std::result::Result<PullConsumer, ConsumerUpdateError>,
+        created: time::OffsetDateTime,
+        what: &str,
+    ) -> Result<Option<PullConsumer>> {
+        match updated {
             Ok(c) if c.cached_info().created == created => Ok(Some(c)),
             Ok(_) => Err(HubError::Invalid(format!("{what}: replaced during update"))),
             Err(e) if e.kind() == ConsumerUpdateErrorKind::DoesNotExist => Ok(None),
@@ -2148,9 +2178,8 @@ impl Hub for NatsHub {
         seat: &Seat,
         idle: Duration,
     ) -> Result<NoteInbox> {
-        check_limit("the idle time", idle)?;
-        let filters = seat.note_filters().map_err(HubError::Invalid)?;
-        self.inbox(durable, filters, idle).await
+        self.inbox(durable, expiring_note_filters(seat, idle)?, idle)
+            .await
     }
 
     async fn expiring_control_inbox(
@@ -2159,8 +2188,7 @@ impl Hub for NatsHub {
         name: &str,
         idle: Duration,
     ) -> Result<NoteInbox> {
-        check_limit("the idle time", idle)?;
-        self.inbox(durable, control_inbox_filters(name)?, idle)
+        self.inbox(durable, expiring_control_filters(name, idle)?, idle)
             .await
     }
 
@@ -2199,23 +2227,14 @@ impl Hub for NatsHub {
         check_limit("the time to its end", after)?;
         let conn = &self.conn;
         let name = consumer_name(&conn.identity, durable);
-        let what = format!("retiring {NOTES}/{name}");
         let Some(info) = conn.consumer_info(NOTES, &name).await? else {
             return Ok(false);
         };
         if empty_only && (info.num_pending != 0 || info.num_ack_pending != 0) {
             return Ok(false);
         }
-        let mut config = pull::Config::try_from_consumer_config(info.config)
-            .map_err(|e| conn.failed(&what, e))?;
-        config.inactive_threshold = after;
-        let stream = conn.stream(NOTES).await?;
         let subject = format!("{API_PREFIX}.CONSUMER.CREATE.{NOTES}.{name}");
-        let updated = conn.guarded(
-            &subject,
-            conn.update_inbox(&stream, config, info.created, &what),
-        );
-        Ok(updated.await?.is_some())
+        conn.guarded(&subject, conn.retire(info, after)).await
     }
 
     /// An identity that reads no note is not told of one. Where it writes notes, the id may
@@ -2939,6 +2958,17 @@ mod tests {
         assert_eq!(limit(&other).await, theirs);
         let own = [("seat".to_owned(), seat.note_filters().unwrap())];
         assert_eq!(hub.note_readers().await.unwrap(), own);
+
+        // One that took its place since it was looked at is not ended.
+        let name = consumer_name(hub.identity(), "seat");
+        let stale = stream.consumer_info(&name).await.unwrap();
+        stream.delete_consumer(&name).await.unwrap();
+        assert!(!hub.conn.retire(stale.clone(), short).await.unwrap());
+        drop(hub.expiring_note_inbox("seat", &seat, long).await.unwrap());
+        let (replacement, _) = limit(&hub).await;
+        let refused = hub.conn.retire(stale, short).await;
+        assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
+        assert_eq!(limit(&hub).await, (replacement, Duration::ZERO));
     }
 
     #[cfg(feature = "integration")]

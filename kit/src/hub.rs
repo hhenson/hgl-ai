@@ -76,6 +76,18 @@ fn check_limit(what: &str, limit: std::time::Duration) -> Result<()> {
     Ok(())
 }
 
+/// The filters of an inbox of `seat` that ends after `idle`.
+fn expiring_note_filters(seat: &Seat, idle: std::time::Duration) -> Result<Vec<String>> {
+    check_limit("the idle time", idle)?;
+    seat.note_filters().map_err(HubError::Invalid)
+}
+
+/// The filters of an inbox of the control seat `name` that ends after `idle`.
+fn expiring_control_filters(name: &str, idle: std::time::Duration) -> Result<Vec<String>> {
+    check_limit("the idle time", idle)?;
+    control_inbox_filters(name)
+}
+
 fn check_inbox_filters(durable: &str, existing: &[String], wanted: &[String]) -> Result<()> {
     // An inbox has at most three subjects, each distinct.
     if existing.len() != wanted.len() || !wanted.iter().all(|f| existing.contains(f)) {
@@ -1276,13 +1288,17 @@ pub trait Hub: Send + Sync {
 
     /// Have the hub remove this identity's note durable `durable` once nothing has pulled
     /// from it for `after`: not at once, and not by a deletion, which would need a right on
-    /// the readers of every unit. `false`: there is none, or with `empty_only` it has a note
+    /// the readers of every unit. A pull and an acknowledgement of any kind begin that time
+    /// again, and a delivery with no answer puts it off by up to twice the hub's wait for an
+    /// acknowledgement. `false`: there is none, or with `empty_only` it has a note
     /// that waits or is unanswered, and stays as it was. The notes themselves stay: one that
     /// the hub does not count yet, or that comes meanwhile, is given by the durable made again.
     ///
     /// Two bridges of one host share an identity, and the hub cannot tell them apart. The
     /// caller holds the lock of the seat that the durable is of, so that no other one opens
-    /// it meanwhile.
+    /// it meanwhile: the hub updates a durable by its name and has no condition on which one
+    /// it is. Where one made without that lock took its place, this is an error, and that one
+    /// is left with no limit until its next open.
     async fn retire_note_reader(
         &self,
         _durable: &str,

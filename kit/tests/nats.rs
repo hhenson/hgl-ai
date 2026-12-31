@@ -200,16 +200,25 @@ impl Fixture for Nats {
         assert_eq!(i128::from(nanos), raw.time.unix_timestamp_nanos());
     }
 
-    async fn end_note_reader(&self, reader: &dyn Hub, durable: &str, after: Duration) {
-        // The hub says that it removed the consumer.
-        let name = consumer_name(reader.identity(), durable);
+    /// By the hub's advisory of each. The hub sends it under the consumer's lock, in which it
+    /// also closes the consumer, and tells a closed one as not found (nats-server 2.15.3,
+    /// `stopWithFlags`, `infoWithSnapAndReply`): no later look finds it.
+    async fn end_note_readers(&self, reader: &dyn Hub, durables: &[&str], after: Duration) {
         let client = self.hub.admin_client();
-        let ended = format!("$JS.EVENT.ADVISORY.CONSUMER.DELETED.NOTE.{name}");
-        let mut ended = client.subscribe(ended).await.unwrap();
+        let mut ends = Vec::new();
+        for durable in durables {
+            let name = consumer_name(reader.identity(), durable);
+            let ended = format!("$JS.EVENT.ADVISORY.CONSUMER.DELETED.NOTE.{name}");
+            ends.push(client.subscribe(ended).await.unwrap());
+        }
         client.flush().await.unwrap();
-        let retired = reader.retire_note_reader(durable, after, false).await;
-        assert!(retired.unwrap());
-        ended.next().await.expect("the end of the consumer");
+        for durable in durables {
+            let retired = reader.retire_note_reader(durable, after, false).await;
+            assert!(retired.unwrap(), "{durable}");
+        }
+        for mut ended in ends {
+            ended.next().await.expect("the end of the consumer");
+        }
     }
 
     fn clock(&self) -> &ScriptedClock {

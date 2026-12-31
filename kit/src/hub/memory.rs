@@ -21,7 +21,7 @@
 //! it names of its own: the player does that for the unit under test, and records each
 //! read refused ([`MemoryHub::refused_reads`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -34,14 +34,15 @@ use tokio::sync::watch;
 
 use crate::clock::{Clock, ScriptedClock, Time, whole_second_up};
 use crate::hub::held::{HeldCopy, Source};
-use crate::hub::nats::{bucket, check_doc, check_under};
+use crate::hub::nats::{ACK_WAIT, bucket, check_doc, check_under};
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
     Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
     Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
     check_durable, check_event_filters, check_inbox_filters, check_limit, check_message_stream,
-    check_name, control_inbox_filters, covers, event_step, first_after, gap_before, is_host,
-    is_token, matches, needs_host, reply_kind, stream_and_subject, unit_of,
+    check_name, control_inbox_filters, covers, event_step, expiring_control_filters,
+    expiring_note_filters, first_after, gap_before, is_host, is_token, matches, needs_host,
+    reply_kind, stream_and_subject, unit_of,
 };
 use crate::testing::layout::DUPLICATE_WINDOW;
 use crate::way::is_late;
@@ -125,11 +126,33 @@ struct Reader {
     initial_floor: u64,
     /// Last sequence delivered, preserved through filter changes and redelivery.
     through: u64,
-    /// Of a reader of notes: it is removed once no stream of it was open for so long,
-    /// counted from `active`. An open stream is one that pulls. Zero is no limit.
+    /// Of a reader of notes: it is removed once so long has passed since `active`, with no
+    /// pull, and since each delivery held it off ([`Pending::holds_off`]). Zero is no limit.
     idle: Duration,
-    /// When it was opened, its limit was set, or its last stream was dropped.
+    /// When it was opened, its limit was set, a pull of it ended or a delivery was answered.
     active: Time,
+}
+
+/// A NOTE delivery with no final answer, as the hub on NATS times it.
+struct Pending {
+    /// When it was given, or its wait for an answer began again.
+    since: Time,
+    /// It waits to be given again.
+    queued: bool,
+}
+
+impl Pending {
+    /// Once its wait is over it is queued, and its time begins again, once.
+    fn lapse(&mut self, now: Time) {
+        if !self.queued && now >= self.since + ACK_WAIT {
+            (self.since, self.queued) = (self.since + ACK_WAIT, true);
+        }
+    }
+
+    /// The inactivity limit of its reader counts from here at the earliest.
+    fn holds_off(&self) -> Time {
+        self.since + ACK_WAIT * if self.queued { 1 } else { 2 }
+    }
 }
 
 struct RecordedEvent {
@@ -148,7 +171,11 @@ struct Consumer {
     open_notes: Vec<Vec<String>>,
     // All outstanding NOTE orders, including returns and deliveries from
     // previous filters. Events on the same durable have a separate floor.
-    pending_notes: BTreeSet<u64>,
+    pending_notes: BTreeMap<u64, Pending>,
+    /// The pulls of notes under way: the streams that somebody waits on. One that is open
+    /// and that nobody asks for its next note pulls nothing. A wait that was begun and is
+    /// neither over nor dropped counts as one that goes on.
+    pulls: usize,
     acked: HashSet<u64>,
     taken: HashSet<u64>,
     delivered: HashMap<u64, u64>,
@@ -388,8 +415,11 @@ impl State {
     fn expire(&mut self, clock: &dyn Clock) {
         let limited = |c: &Consumer| {
             let reader = c.readers.get(NOTES)?;
-            (c.open_notes.is_empty() && !reader.idle.is_zero())
-                .then_some((reader.active, reader.idle))
+            (c.pulls == 0 && !reader.idle.is_zero()).then(|| {
+                let held = c.pending_notes.values().map(Pending::holds_off).max();
+                let from = held.map_or(reader.active, |held| held.max(reader.active));
+                (from, reader.idle)
+            })
         };
         // The clock is read only where a reader can end.
         if !self.consumers.values().any(|c| limited(c).is_some()) {
@@ -398,14 +428,40 @@ impl State {
         let now = clock.now();
         let over: Vec<String> = (self.consumers.iter())
             .filter(|(_, c)| {
-                limited(c).is_some_and(|(active, idle)| {
-                    (now - active).to_std().is_ok_and(|quiet| quiet >= idle)
+                limited(c).is_some_and(|(from, idle)| {
+                    (now - from).to_std().is_ok_and(|quiet| quiet >= idle)
                 })
             })
             .map(|(name, _)| name.clone())
             .collect();
         for name in over {
             self.remove_reader(&name, NOTES);
+        }
+    }
+
+    /// An answer to the delivery of `order` is activity of its note reader, and moves the
+    /// time of the delivery.
+    fn answered_note(&mut self, consumer: &str, order: u64, event: &Ev, now: Time) {
+        let Some(c) = self.consumers.get_mut(consumer) else {
+            return;
+        };
+        let Some(pending) = c.pending_notes.get_mut(&order) else {
+            return;
+        };
+        pending.lapse(now);
+        match event {
+            Ev::Progress => pending.since = now,
+            Ev::Nak(delay) if delay.is_zero() => pending.queued = true,
+            Ev::Nak(delay) => {
+                let delay = chrono::Duration::from_std(*delay).ok();
+                let due = delay.and_then(|delay| now.checked_add_signed(delay));
+                pending.since = due.unwrap_or(now) - ACK_WAIT;
+                pending.queued = false;
+            }
+            Ev::Ack | Ev::Term => {}
+        }
+        if let Some(reader) = c.readers.get_mut(NOTES) {
+            reader.active = now;
         }
     }
 
@@ -1021,6 +1077,7 @@ impl MemoryHub {
         futures::stream::try_unfold((self.clone(), rx, open), move |(hub, mut rx, open)| {
             let (consumer, filters, inbox) = (consumer.clone(), filters.clone(), inbox.clone());
             async move {
+                let _pull = open.pull();
                 loop {
                     rx.borrow_and_update();
                     let next = {
@@ -1051,7 +1108,7 @@ impl MemoryHub {
                                 // handle updates the durable. Only an inbox must inspect
                                 // inherited pending notes outside its filters.
                                 let inherited =
-                                    inbox.is_some() && c.pending_notes.contains(&m.order);
+                                    inbox.is_some() && c.pending_notes.contains_key(&m.order);
                                 if !inherited && !filters.iter().any(|f| matches(f, &m.subject)) {
                                     return false;
                                 }
@@ -1065,7 +1122,10 @@ impl MemoryHub {
                         found.map(|m| {
                             c.taken.insert(m.order);
                             if m.place.stream == NOTES {
-                                c.pending_notes.insert(m.order);
+                                let since = hub.clock.now();
+                                let queued = false;
+                                let pending = Pending { since, queued };
+                                c.pending_notes.insert(m.order, pending);
                             }
                             if let Some(r) = c.readers.get_mut(m.place.stream.as_str()) {
                                 r.through = r.through.max(m.place.seq);
@@ -1161,11 +1221,40 @@ impl Open {
             let mut state = self.hub.lock();
             let c = state.consumers.entry(self.consumer.clone()).or_default();
             f(&mut c.open_notes, &self.notes);
+        }
+        self.hub.bump();
+    }
+
+    /// Begin to wait for the next message; `None`: the stream reads no note.
+    fn pull(&self) -> Option<Pull> {
+        if self.notes.is_empty() {
+            return None;
+        }
+        let mut state = self.hub.lock();
+        let c = state.consumers.entry(self.consumer.clone()).or_default();
+        c.pulls += 1;
+        Some(Pull {
+            hub: self.hub.clone(),
+            consumer: self.consumer.clone(),
+        })
+    }
+}
+
+/// A pull of notes, until its stream has a message or is dropped.
+struct Pull {
+    hub: MemoryHub,
+    consumer: String,
+}
+
+impl Drop for Pull {
+    fn drop(&mut self) {
+        let mut state = self.hub.lock();
+        if let Some(c) = state.consumers.get_mut(&self.consumer) {
+            c.pulls -= 1;
             if let Some(reader) = c.readers.get_mut(NOTES) {
                 reader.active = self.hub.clock.now();
             }
         }
-        self.hub.bump();
     }
 }
 
@@ -1196,6 +1285,7 @@ impl MemoryAck {
     fn record(&self, e: Ev) {
         let mut state = self.hub.lock();
         if state.current_reader(&self.consumer, self.reader) {
+            state.answered_note(&self.consumer, self.order, &e, self.hub.clock.now());
             state.events.push(RecordedEvent {
                 consumer: self.consumer.clone(),
                 reader_created: self.reader.map(|(_, created)| created),
@@ -1275,6 +1365,13 @@ impl Drop for MemoryAck {
     /// A delivery dropped unsettled, as by a reader that stopped, comes again.
     fn drop(&mut self) {
         if self.first() {
+            {
+                let mut state = self.hub.lock();
+                if state.current_reader(&self.consumer, self.reader) {
+                    let (back, now) = (Ev::Nak(Duration::ZERO), self.hub.clock.now());
+                    state.answered_note(&self.consumer, self.order, &back, now);
+                }
+            }
             self.hub
                 .settle(&self.consumer, self.reader, self.order, false);
         }
@@ -1930,12 +2027,7 @@ impl Hub for MemoryClient {
         seat: &Seat,
         idle: Duration,
     ) -> Result<NoteInbox> {
-        check_limit("the idle time", idle)?;
-        self.inbox(
-            durable,
-            seat.note_filters().map_err(HubError::Invalid)?,
-            idle,
-        )
+        self.inbox(durable, expiring_note_filters(seat, idle)?, idle)
     }
 
     async fn expiring_control_inbox(
@@ -1944,8 +2036,7 @@ impl Hub for MemoryClient {
         name: &str,
         idle: Duration,
     ) -> Result<NoteInbox> {
-        check_limit("the idle time", idle)?;
-        self.inbox(durable, control_inbox_filters(name)?, idle)
+        self.inbox(durable, expiring_control_filters(name, idle)?, idle)
     }
 
     async fn note_readers(&self) -> Result<Vec<(String, Vec<String>)>> {
@@ -2705,41 +2796,37 @@ mod tests {
         );
     }
 
+    /// A pull that is under way keeps a reader, a stream that nobody waits on does not.
     #[tokio::test]
-    async fn a_note_reader_ends_by_the_clock_once_no_stream_of_it_is_open() {
+    async fn a_note_reader_ends_by_the_clock_once_nothing_pulls() {
         let (hub, clock) = MemoryHub::scripted();
         hub.grant("reader", "note.>");
         let reader = hub.connect("reader");
         let seat = Seat::from_key("control.desk").unwrap();
         let idle = Duration::from_secs(14 * 86_400);
         let days = chrono::Duration::days;
+        let second = chrono::Duration::seconds(1);
         let there = async || !reader.note_readers().await.unwrap().is_empty();
-        let mut inbox = reader
-            .expiring_note_inbox("desk", &seat, idle)
-            .await
-            .unwrap();
-        let note = Draft::new("note.note", json!({}));
-        let place = reader.send_note_to(&seat, note).await.unwrap().place;
-        // An open stream pulls, however long no note comes.
-        clock.advance(days(20));
-        let held = inbox.deliveries.next().await.unwrap().unwrap();
-        drop(inbox);
-        clock.advance(days(14) - chrono::Duration::seconds(1));
+        let open = async || {
+            let inbox = reader.expiring_note_inbox("desk", &seat, idle).await;
+            inbox.unwrap()
+        };
+        let unpolled = open().await;
+        clock.advance(days(14) - second);
         assert!(there().await);
-        clock.advance(chrono::Duration::seconds(1));
+        clock.advance(second);
         assert!(!there().await);
+        drop(unpolled);
 
-        // What was held of the one that is gone settles nothing of the next.
-        let mut inbox = reader
-            .expiring_note_inbox("desk", &seat, idle)
-            .await
-            .unwrap();
-        assert_eq!(inbox.opened_pending, 0);
-        held.ack().await.unwrap();
-        let again = inbox.deliveries.next().await.unwrap().unwrap();
-        assert_eq!((again.place(), again.delivered), (&place, 1));
-        again.ack().await.unwrap();
+        let mut inbox = open().await;
+        assert!(futures::poll!(inbox.deliveries.next()).is_pending());
+        clock.advance(days(20));
+        assert!(there().await);
         drop(inbox);
+        clock.advance(days(14) - second);
+        assert!(there().await);
+        clock.advance(second);
+        assert!(!there().await);
 
         // An open without a limit takes it away.
         drop(reader.note_inbox("desk", &seat).await.unwrap());
@@ -2754,6 +2841,64 @@ mod tests {
         ];
         for refused in refused {
             assert!(matches!(refused, Err(HubError::Denied { .. })));
+        }
+    }
+
+    /// As nats-server 2.15.3 does it (`deleteNotActive`, `checkPending`): a delivery with no
+    /// answer holds its retired reader for its wait, and once more as it is queued again.
+    #[tokio::test]
+    async fn an_unanswered_note_puts_off_the_end_of_a_retired_reader() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.grant("reader", "note.>");
+        let reader = hub.connect("reader");
+        let seat = Seat::from_key("control.desk").unwrap();
+        let note = Draft::new("note.note", json!({}));
+        let place = reader.send_note_to(&seat, note).await.unwrap().place;
+        let after = Duration::from_secs(10);
+        let there = async || !reader.note_readers().await.unwrap().is_empty();
+        // What is answered a minute after the delivery, and the reader's end from then on.
+        let minute = Duration::from_secs(60);
+        let rest = ACK_WAIT - minute;
+        for (answer, end) in [
+            (None, rest + ACK_WAIT + after),
+            (Some(Ev::Progress), ACK_WAIT * 2 + after),
+            (Some(Ev::Nak(Duration::ZERO)), rest + after),
+            (Some(Ev::Nak(minute)), minute + ACK_WAIT + after),
+            (Some(Ev::Ack), after),
+        ] {
+            let inbox = reader.expiring_note_inbox("desk", &seat, after * 2).await;
+            let mut inbox = inbox.unwrap();
+            assert_eq!(inbox.opened_pending, 0, "{answer:?}");
+            let held = inbox.deliveries.next().await.unwrap().unwrap();
+            assert_eq!((held.place(), held.delivered), (&place, 1), "{answer:?}");
+            let held = held.into_acker();
+            assert!(
+                !reader
+                    .retire_note_reader("desk", after, true)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                reader
+                    .retire_note_reader("desk", after, false)
+                    .await
+                    .unwrap()
+            );
+            clock.advance(chrono::Duration::from_std(minute).unwrap());
+            match &answer {
+                None => {}
+                Some(Ev::Progress) => held.in_progress().await.unwrap(),
+                Some(Ev::Nak(delay)) => held.nak(*delay).await.unwrap(),
+                Some(Ev::Ack) => held.ack().await.unwrap(),
+                Some(Ev::Term) => held.term().await.unwrap(),
+            }
+            let second = chrono::Duration::seconds(1);
+            clock.advance(chrono::Duration::from_std(end).unwrap() - second);
+            assert!(there().await, "{answer:?}");
+            clock.advance(second);
+            assert!(!there().await, "{answer:?}");
+            // What is held of the one that is gone settles nothing of the next.
+            held.ack().await.unwrap();
         }
     }
 

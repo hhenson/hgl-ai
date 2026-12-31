@@ -42,9 +42,9 @@ pub trait Fixture: Send + Sync {
     async fn window(&self, stream: &str) -> Duration;
     /// Check the first delivery against the hub before advancing the clock.
     async fn check_request_time(&self, message: &Message);
-    /// Retire the note reader `durable` of `reader` and return once the hub has removed
-    /// it, no sooner than `after` from now.
-    async fn end_note_reader(&self, reader: &dyn Hub, durable: &str, after: Duration);
+    /// Retire each of the note readers `durables` of `reader` and return once the hub has
+    /// ended them all, no sooner than `after` from now.
+    async fn end_note_readers(&self, reader: &dyn Hub, durables: &[&str], after: Duration);
     /// The clock that the hub's connections wait on.
     fn clock(&self) -> &ScriptedClock;
 }
@@ -106,9 +106,11 @@ impl Fixture for Memory {
         assert_eq!(message.accepted_at(), Some(self.clock.now()));
     }
 
-    async fn end_note_reader(&self, reader: &dyn Hub, durable: &str, after: Duration) {
-        let retired = reader.retire_note_reader(durable, after, false).await;
-        assert!(retired.unwrap());
+    async fn end_note_readers(&self, reader: &dyn Hub, durables: &[&str], after: Duration) {
+        for durable in durables {
+            let retired = reader.retire_note_reader(durable, after, false).await;
+            assert!(retired.unwrap(), "{durable}");
+        }
         self.clock.advance(TimeDelta::from_std(after).unwrap());
     }
 
@@ -1160,10 +1162,11 @@ pub async fn retires_note_readers(f: &dyn Fixture) {
     drop(reader.note_inbox("plain", &kept).await.unwrap());
     let inbox = reader.expiring_note_inbox("spent", &spent, LONG).await;
     drop(inbox.unwrap());
-    assert!(retire(&*reader, "ends", true).await);
-    f.end_note_reader(&*reader, "spent", Duration::from_secs(11))
+    // Later than the first two by more than the second that the hub may add to a limit.
+    let ended = ["ends", "spent"];
+    f.end_note_readers(&*reader, &ended, Duration::from_secs(12))
         .await;
-    for gone in ["ends", "spent"] {
+    for gone in ended {
         assert_eq!(state(gone).await, None, "{gone}");
         assert_eq!(filters(&*reader, gone).await, None, "{gone}");
         assert!(!retire(&*reader, gone, false).await, "{gone}");
