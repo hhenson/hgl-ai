@@ -1,7 +1,7 @@
 //! Round 7. A new snapshot must be distinguished from an actual replay
 //! before it can invalidate a read or require another push.
 use super::{
-    reconciliation::{bound_push, read_a, tier_two},
+    reconciliation::{bound_push, play_returned, read_a, returned, tier_two},
     regressions::{index, joined, sync},
     *,
 };
@@ -358,6 +358,30 @@ async fn visit_history_survives_supplements_and_expired_reads() {
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// The steps of routing leave room on the 2 MiB stack of a test's thread (#7207).
+/// An overflow aborts the whole program, and names only the thread.
+#[test]
+fn routing_fits_in_three_quarters_of_a_test_stack() {
+    let steps = || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(Box::pin(async {
+            let (p, ctx, _a) = joined().await;
+            let mut events = returned();
+            index(&p, &mut events);
+            play_returned(&ctx, &events).await;
+            labels(&p, &ctx, 14, "other", 13, "ordinary").await;
+            play(&ctx, &events[6]).await;
+        }));
+    };
+    let thread = std::thread::Builder::new()
+        .name("routing in 1536 KiB of stack".into())
+        .stack_size(1536 * 1024);
+    thread.spawn(steps).unwrap().join().unwrap();
 }
 
 // Round 8. Read 15 belongs to the next visit, even though a supplement

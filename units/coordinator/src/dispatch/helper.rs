@@ -47,7 +47,7 @@ impl Handling<'_> {
                 if self.landing.followed(&task.repo) {
                     return Ok(());
                 }
-                let class = Box::pin(Row::newest(hub, task)).await?.work.class;
+                let class = Row::newest(hub, task).await?.work.class;
                 let rules = rules(hub).await?;
                 let Some(why) = rules.not_in_mix(&task.worker(role), class) else {
                     return Ok(());

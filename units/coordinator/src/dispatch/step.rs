@@ -372,7 +372,7 @@ impl Handling<'_> {
         }
         // Even the last try can save a refusal and then fail to publish
         // its wake. Read without taking up the timer's work.
-        if let Ok(row) = Box::pin(Row::newest(hub, &ask.task)).await
+        if let Ok(row) = Row::newest(hub, &ask.task).await
             && let Some(why) = row.refused_binds.get(&req.env.id)
         {
             return WayOutcome::Refused(why.clone());
