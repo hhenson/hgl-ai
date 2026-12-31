@@ -78,45 +78,41 @@ impl Retention {
     }
 }
 
+/// True if restoring a timeline replaced the picture by a full index read.
 pub(super) async fn retain(
     hub: &dyn Hub,
     picture: &mut Picture,
     reading: &Reading,
     delivering: Option<u64>,
     cause: Option<&Message>,
-) -> Result<()> {
+) -> Result<bool> {
     // A reader beside the writer has no claim. It can change only its picture.
     let beside = picture.writer == 0;
     let timelines = &picture.timelines;
     if timelines.closed.is_empty() && timelines.expired.is_empty() {
         reading.invalid_rules(false);
-        return Ok(());
+        return Ok(false);
     }
     let rules = hub.doc_get("doc.rules.rules").await?.map(|doc| doc.value);
     let invalid = rules
         .as_ref()
         .is_some_and(|r| !schema::accepts("doc.rules.v2", r));
     reading.invalid_rules(invalid);
-    // Without a trustworthy policy, leave existing timelines alone. Reopen
-    // still restores a task that no longer belongs to the closed set.
-    if invalid
-        && timelines
-            .expired
-            .iter()
-            .all(|key| timelines.closed.contains_key(key))
+    // Invalid rules authorize neither deletion nor a longer retention.
+    // With no rules document the existing policy keeps every timeline.
+    let cutoff = (!invalid).then(|| {
+        rules
+            .as_ref()
+            .map_or(i64::MIN, |r| cutoff(r, hub.clock().now()))
+    });
+    if let Some(end) = cutoff
+        && let Some((since, next)) = timelines.checked
+        && end >= since
+        && next.is_none_or(|at| end < at)
     {
-        return Ok(());
+        return Ok(false);
     }
-    let rules = rules.filter(|_| !invalid);
-    let now = hub.clock().now();
-    let cutoff = rules.as_ref().map_or(i64::MIN, |r| cutoff(r, now));
-    if let Some((since, next)) = timelines.checked
-        && cutoff >= since
-        && next.is_none_or(|at| cutoff < at)
-    {
-        return Ok(());
-    }
-    let past = |done: &i64| *done <= cutoff;
+    let mut replayed = false;
     let mut fenced = false;
 
     // Reopening or extending retention needs even the middle parts, which
@@ -124,7 +120,10 @@ pub(super) async fn retain(
     if let Some(key) = timelines
         .expired
         .iter()
-        .find(|key| !timelines.closed.get(*key).is_some_and(past))
+        .find(|key| match timelines.closed.get(*key) {
+            None => true,
+            Some(done) => cutoff.is_some_and(|end| *done > end),
+        })
     {
         let why = if timelines.closed.contains_key(key) {
             "retention was extended"
@@ -152,7 +151,20 @@ pub(super) async fn retain(
             rebuild::begin_epoch(hub, &reading.fold, &mut restored).await?;
             fenced = true;
         }
+        if invalid {
+            // The index knows which tasks are closed, but only the old
+            // picture knows which of their timelines had already expired.
+            let mut previous = std::mem::take(&mut picture.timelines);
+            previous
+                .expired
+                .retain(|key| restored.timelines.closed.contains_key(key));
+            previous
+                .pending
+                .retain(|key| previous.expired.contains(key));
+            restored.timelines.published(previous);
+        }
         *picture = restored;
+        replayed = true;
     }
 
     let due: Vec<_> = picture
@@ -160,7 +172,7 @@ pub(super) async fn retain(
         .closed
         .iter()
         .filter(|(key, done)| {
-            past(done)
+            cutoff.is_some_and(|end| **done <= end)
                 && (!picture.timelines.expired.contains(*key)
                     || picture.timelines.pending.contains(*key))
         })
@@ -196,13 +208,15 @@ pub(super) async fn retain(
         }
     }
     let timelines = &mut picture.timelines;
-    let next = timelines
-        .closed
-        .values()
-        .filter(|&&at| at > cutoff)
-        .min()
-        .copied();
-    timelines.checked = Some((cutoff, next));
+    timelines.checked = cutoff.map(|end| {
+        let next = timelines
+            .closed
+            .values()
+            .filter(|&&at| at > end)
+            .min()
+            .copied();
+        (end, next)
+    });
     if !timelines.expired.is_empty() {
         picture
             .dirty
@@ -215,5 +229,5 @@ pub(super) async fn retain(
             .retain(|key, _| timelines.expired_root(key).is_none());
     }
     picture.resave |= fenced;
-    Ok(())
+    Ok(replayed)
 }

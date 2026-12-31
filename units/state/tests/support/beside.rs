@@ -8,13 +8,18 @@ use std::collections::BTreeSet;
 /// The writer, and one that reads beside it on a connection of its own name.
 fn pair() -> (MemoryHub, Ctx, Ctx, Arc<rejection::RejectOnce>) {
     let (bus, old) = context();
+    let (new, counted) = standby(&bus);
+    (bus, old, new, counted)
+}
+
+fn standby(bus: &MemoryHub) -> (Ctx, Arc<rejection::RejectOnce>) {
     bus.grant("standby", "doc.state.>");
     let counted = rejection::RejectOnce::new(Arc::new(bus.connect("standby")));
     let new = Ctx {
         unit: "state".into(),
         hub: counted.clone(),
     };
-    (bus, old, new, counted)
+    (new, counted)
 }
 
 fn of(fold: &str) -> Projector {
@@ -686,4 +691,51 @@ async fn takeover_does_not_replay_intentionally_expired_timelines() {
         assert!(!entries(&counted).contains(&1));
         assert!(old.hub.doc_get(key).await.unwrap().is_none());
     }
+}
+
+#[tokio::test]
+async fn takeover_rechecks_a_dirty_timeline_after_a_second_close() {
+    let Expiry { bus, c, clock, .. } = expiry().await;
+    let (new, counted) = standby(&bus);
+    let writer = of("old");
+    let closed = example("evt.forge.issue.v1", "closed");
+    let key = "doc.state.timeline.hgl-ai.2385";
+    apply(&writer, &c, closed.clone(), 1).await;
+    clock.advance(chrono::Duration::minutes(5));
+    assert_eq!(round(&of("new"), &new).await, read(1, 1));
+    apply(&writer, &c, example("evt.forge.issue.v1", "opened"), 2).await;
+    apply(&writer, &c, closed, 3).await;
+    clock.advance(chrono::Duration::minutes(5));
+    assert!(c.hub.doc_get(key).await.unwrap().is_some());
+    entries(&counted);
+    apply(&of("new"), &new, issue(102), 4).await;
+    assert!(!entries(&counted).contains(&1));
+    assert!(c.hub.doc_get(key).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn longer_retention_counts_the_whole_standby_replay() {
+    use hgl_ai_kit::Hub;
+    let Expiry {
+        bus,
+        c,
+        clock,
+        rules,
+        rev,
+    } = expiry().await;
+    let (new, counted) = standby(&bus);
+    let reader = of("new");
+    apply(&of("old"), &c, example("evt.forge.issue.v1", "closed"), 1).await;
+    clock.advance(chrono::Duration::minutes(5));
+    assert_eq!(round(&reader, &new).await, read(1, 1));
+    entries(&counted);
+    rules
+        .doc_update("doc.rules.rules", json!({"timeline_kept":"1h"}), rev)
+        .await
+        .unwrap();
+    let restored = round(&reader, &new).await;
+    assert!(entries(&counted).contains(&1));
+    assert_eq!(restored, read(1, 1));
+    assert_eq!(round(&reader, &new).await, read(1, 0));
+    only_pictures(&bus);
 }

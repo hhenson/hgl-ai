@@ -1239,3 +1239,40 @@ async fn health_answers_while_retention_restores_the_index() {
         service.stop().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn reopening_with_invalid_rules_restores_only_the_reopened_timeline() {
+    let Expiry {
+        c,
+        clock,
+        rules,
+        rev,
+        ..
+    } = expiry().await;
+    let p = Projector::default();
+    let mut closed = example("evt.forge.issue.v1", "closed");
+    apply(&p, &c, closed.clone(), 1).await;
+    closed["body"]["number"] = json!(2386);
+    apply(&p, &c, closed, 2).await;
+    clock.advance(chrono::Duration::minutes(5));
+    apply(&p, &c, issue(102), 3).await;
+    let first = "doc.state.timeline.hgl-ai.2385";
+    let other = "doc.state.timeline.hgl-ai.2386";
+    for key in [first, other] {
+        assert!(c.hub.doc_get(key).await.unwrap().is_none());
+    }
+    rules
+        .doc_update("doc.rules.rules", json!({"queue_priority":true}), rev)
+        .await
+        .unwrap();
+    apply(&p, &c, example("evt.forge.issue.v1", "opened"), 4).await;
+    let restored = c.hub.doc_get(first).await.unwrap().unwrap();
+    assert_eq!(restored.value["rows"].as_array().unwrap().len(), 2);
+    assert!(
+        p.checks(&c)
+            .await
+            .iter()
+            .any(|check| check.detail.contains("invalid rules"))
+    );
+    assert!(c.hub.doc_get(other).await.unwrap().is_none());
+}

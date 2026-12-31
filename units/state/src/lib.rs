@@ -1798,7 +1798,11 @@ async fn mend_other(
             }
             picture.dirty.insert(key);
         }
-        // The later events give the dirty ones.
+        // A later reopen and close can make an expired root dirty again.
+        // Record every stored part before skipping keys the later events give.
+        if kind == "timeline" {
+            keys.retain(|key| !picture.timelines.still_stored(key));
+        }
         keys.retain(|key| !picture.dirty.contains(key) && !days::past(key, hub.clock().now()));
         let (what, total) = (format!("{kind} documents compared"), keys.len());
         let requests = keys
@@ -1810,9 +1814,6 @@ async fn mend_other(
             let (n, key, found) = row?;
             reading.step(&what, n, total).await;
             let Some(found) = found else { continue };
-            if kind == "timeline" && picture.timelines.still_stored(&key) {
-                continue;
-            }
             let known = picture.stored.get(&key);
             if known.is_some_and(|known| *known == saved::mark(&found.value)) {
                 continue;
