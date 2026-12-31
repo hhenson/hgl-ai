@@ -361,7 +361,7 @@
     },
     {
       "type": "object",
-      "description": "Added in version 6 (hgl-ai#7400): as many turns of one host as the limit names ended at their time limit within its period. Source: evt.bridge.turn (v2 and v3) with `ending.kind` `limit` and `ending.limit` `time`, whatever its phase; an end at the memory limit does not count. A turn counts once by its `id`, so a replay adds nothing, and by its `ended_at`, or where that is absent by the time at which the hub took the event. The key is host and since. It is reported once, and again only after the count was below the number.",
+      "description": "Added in version 6 (hgl-ai#7400): as many turns of one host as the limit names ended at their time limit within its period. Source: evt.bridge.turn (v2 and v3) with `ending.kind` `limit` and `ending.limit` `time`, whatever its phase; an end at the memory limit does not count. A turn counts once by its `id`, so a replay adds nothing, at the time at which the hub first took its end. An end that the hub took later than its `ended_at` by more than the period is an old one published again (`hgl-ai bridge override turns`): it adds nothing, also where the watcher no longer knows its `id`. The key is host and since. It is reported once, and again only after the count was below the number.",
       "properties": {
         "kind": {
           "const": "turns_at_limit"
@@ -380,29 +380,13 @@
           "type": "array",
           "description": "The tasks of the counted turns, each once (reader check), by repository and issue. A turn without a task, such as a control seat's, adds none, so the list may be empty and may be shorter than `turns`.",
           "items": {
-            "type": "object",
-            "properties": {
-              "repo": {
-                "type": "string",
-                "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
-                "description": "A repository name: v2's check_repo."
-              },
-              "issue": {
-                "type": "integer",
-                "minimum": 1,
-                "description": "The task's issue."
-              }
-            },
-            "required": [
-              "repo",
-              "issue"
-            ]
+            "$ref": "evt.watcher.stall.v4.schema.json#/oneOf/27/properties/task"
           }
         },
         "since": {
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-          "description": "The end of the turn that brought the count to the number. It stays the same until the count was below the number."
+          "description": "The time at which the hub took the end that brought the count to the number. It stays the same until the count was below the number."
         },
         "limit": {
           "$ref": "evt.watcher.stall.v2.schema.json#/oneOf/0/properties/limit",

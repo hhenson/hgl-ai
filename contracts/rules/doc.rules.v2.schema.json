@@ -2227,7 +2227,7 @@
         "turns_at_limit_period": {
           "type": "string",
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
-          "description": "Added (hgl-ai#7400): the period, back from now, in which the turns of `turns_at_limit` are counted. Absent or zero, such as `0s`, or without the number: not checked. No v2 value."
+          "description": "Added (hgl-ai#7400): the period, back from now by the hub's time, in which the turns of `turns_at_limit` are counted. Absent or zero, such as `0s`, or without the number: not checked. No v2 value."
         },
         "version_drift": {
           "type": "string",
