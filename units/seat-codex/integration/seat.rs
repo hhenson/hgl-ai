@@ -394,6 +394,38 @@ fn a_run_that_ends_well_writes_its_lines_and_keeps_its_session() {
 }
 
 #[test]
+fn the_configured_prompt_limit_is_checked_before_starting_codex() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    h.set("max_prompt = 2");
+    let over = h.run("codex-a", 1, MODEL, None, "é!");
+    assert_eq!(kinds(&over), ["result"]);
+    assert_eq!(over.result()["ended"]["kind"], "cannot-start");
+    assert_eq!(
+        over.result()["error"],
+        "Codex prompt is 3 bytes, over the max_prompt limit of 2 bytes"
+    );
+    let at = h.run("codex-a", 1, MODEL, None, "é");
+    assert_eq!(at.code, 0, "{}", at.stdout);
+    assert_eq!(at.lines[0]["line"], "started");
+}
+
+#[test]
+fn a_cli_failure_before_the_first_answer_reports_only_the_error() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let out = h.run("codex-a", 1, MODEL, None, "early-error");
+    assert_eq!(kinds(&out), ["result"]);
+    let error = "Error: turn/start failed: input rejected";
+    assert_eq!(out.result()["error"], error);
+    assert!(out.stderr.contains(error));
+    for output in [&out.stdout, &out.stderr] {
+        assert!(!output.contains("early-error"));
+        assert!(!output.contains("acct-fixture-0001"));
+    }
+}
+
+#[test]
 fn a_spent_allowance_a_refusal_and_a_crash_are_told_apart() {
     let h = Host::new();
     h.signed_in("codex-a");

@@ -21,8 +21,31 @@ use hgl_ai_kit::adaptor::login::{LoginError, binding_dir, private_dir};
 use hgl_ai_kit::adaptor::proc::{self, Ended};
 use hgl_ai_kit::adaptor::turn::{Parsed, ended};
 
-/// The longest prompt read from stdin.
+/// The adaptor's allocation bound, independent of the CLI's input limit.
 pub const MAX_PROMPT: usize = 16 << 20;
+/// Codex's MAX_USER_INPUT_TEXT_CHARS, applied conservatively to UTF-8 bytes.
+pub const DEFAULT_PROMPT: usize = 1 << 20;
+
+pub fn read_prompt(stdin: &mut dyn std::io::BufRead, limit: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut prompt = Vec::new();
+    stdin
+        .take(MAX_PROMPT as u64 + 1)
+        .read_to_end(&mut prompt)
+        .map_err(|e| format!("reading the prompt: {e}"))?;
+    if prompt.len() > limit {
+        let bound = if prompt.len() > MAX_PROMPT {
+            "at least "
+        } else {
+            ""
+        };
+        return Err(format!(
+            "Codex prompt is {bound}{} bytes, over the max_prompt limit of {limit} bytes",
+            prompt.len()
+        ));
+    }
+    Ok(prompt)
+}
 
 /// The arguments, as given; what is missing is the refusal's, not a usage error.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -286,7 +309,14 @@ pub async fn run(
     })
     .await;
 
+    let answered = parser.answered();
     let mut parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
+    if !parsed.success(ran.ended.success()) && !answered && parsed.error.is_none() {
+        parsed.error = startup_error(&ran.stderr_tail).map(str::to_owned);
+    }
+    if let Some(message) = parsed.error.take() {
+        parsed.error = diagnostic(&message, prompt, &dir);
+    }
     if let Some(e) = tag_error {
         // The CLI ran. Preserve its exit status but give roles no session proof.
         parsed.session_id = None;
@@ -310,6 +340,60 @@ pub async fn run(
         }
     }
     (success, Value::Object(result))
+}
+
+/// Codex prints the prompt and its configuration on stderr too. Take the last
+/// explicit error, never the preceding transcript.
+fn startup_error(stderr: &str) -> Option<&str> {
+    let lines: Vec<_> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("Reading additional input"))
+        .collect();
+    match lines.as_slice() {
+        [only] => Some(only),
+        _ => lines.into_iter().rev().find(|line| {
+            line.starts_with("Error:") || line.starts_with("ERROR:") || line.starts_with("error:")
+        }),
+    }
+}
+
+/// The launch masker covers environment secrets. The CLI also reads its private
+/// login file. Remove those values and echoed input before cutting the message.
+fn diagnostic(message: &str, prompt: &[u8], dir: &Path) -> Option<String> {
+    let login = super::auth::credentials(dir).ok()??;
+    let login: Value = serde_json::from_slice(&login).ok()?;
+    let mut text = message.to_owned();
+    for value in [
+        &login["OPENAI_API_KEY"],
+        &login["tokens"]["access_token"],
+        &login["tokens"]["refresh_token"],
+        &login["tokens"]["id_token"],
+        &login["tokens"]["account_id"],
+    ] {
+        if let Some(secret) = value.as_str().filter(|s| !s.is_empty()) {
+            text = text.replace(secret, "[redacted]");
+        }
+    }
+    let prompt = String::from_utf8_lossy(prompt);
+    let text = hgl_ai_kit::redact::redact(&text);
+    let lines: Vec<_> = text
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(3)
+        .collect();
+    if lines.iter().any(|line| prompt.contains(line))
+        || prompt.lines().map(str::trim).any(|line| {
+            !line.is_empty()
+                && text.contains(line)
+                && (line.contains(char::is_whitespace) || lines.iter().any(|s| s.ends_with(line)))
+        })
+    {
+        return None;
+    }
+    let text = lines.join("\n");
+    (!text.is_empty()).then(|| text.chars().take(500).collect())
 }
 
 /// A run whose processes could not be verified to have ended is no success, whatever
@@ -380,6 +464,39 @@ mod tests {
             &Default::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn the_input_limit_counts_bytes_and_includes_the_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(config(root.path()).max_prompt, 1_048_576);
+        let mut at = "é".as_bytes();
+        assert_eq!(read_prompt(&mut at, 2).unwrap(), "é".as_bytes());
+        let mut over = "é!".as_bytes();
+        assert_eq!(
+            read_prompt(&mut over, 2).unwrap_err(),
+            "Codex prompt is 3 bytes, over the max_prompt limit of 2 bytes"
+        );
+    }
+
+    #[test]
+    fn diagnostics_keep_only_a_few_lines_and_hide_login_and_input() {
+        let root = tempfile::tempdir().unwrap();
+        let (cfg, _) = setup(root.path());
+        let login = cfg.logins.checked("codex-a").unwrap();
+        let message = "failed\na-token-for-tests\nretry later\nextra";
+        assert_eq!(
+            diagnostic(message, b"private", &login).unwrap(),
+            "failed\n[redacted]\nretry later"
+        );
+        assert!(diagnostic("Error: private prompt", b"private prompt", &login).is_none());
+        assert_eq!(
+            diagnostic(&"é".repeat(501), b"private", &login)
+                .unwrap()
+                .chars()
+                .count(),
+            500
+        );
     }
 
     /// A signed-in login and a binding file of `impl-demo#12`, number 1.

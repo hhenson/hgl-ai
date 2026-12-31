@@ -104,6 +104,8 @@ pub struct Settings {
     pub host: Option<String>,
     /// The longest line of the CLI's output kept, in bytes.
     pub max_line: Option<usize>,
+    /// The longest prompt sent to the CLI, in bytes.
+    pub max_prompt: Option<usize>,
     /// How long the CLI version probe may take (`2m`), and the read of the current
     /// limits, which has 30 s at most. Any value reads: a bad or zero one leaves
     /// the last good one in force.
@@ -193,6 +195,7 @@ pub struct Config {
     pub program: PathBuf,
     pub host: String,
     pub limits: Limits,
+    pub max_prompt: usize,
     /// The wait settings that keep their last good value.
     pub kept: kept::Kept,
     pub keep_transcripts: Kept,
@@ -252,6 +255,12 @@ impl Config {
         if let Some(n) = s.max_line {
             limits.max_line = n;
         }
+        let max_prompt = s.max_prompt.unwrap_or(run::DEFAULT_PROMPT);
+        anyhow::ensure!(
+            (1..=run::MAX_PROMPT).contains(&max_prompt),
+            "[{UNIT}] max_prompt must be between 1 and {} bytes",
+            run::MAX_PROMPT
+        );
         Ok(Config {
             env: LOGIN_ENV.inherited(ctx),
             login_dir: LOGIN_DIR,
@@ -272,6 +281,7 @@ impl Config {
                 None => host_name(),
             },
             limits,
+            max_prompt,
             kept: Self::resolve_kept(s),
             keep_transcripts,
         })

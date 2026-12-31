@@ -8,6 +8,7 @@ use hgl_ai_kit::adaptor::turn::{Parsed, is_network, is_quota, is_rate_limit, str
 #[derive(Debug, Default)]
 pub struct Parser {
     p: Parsed,
+    answered: bool,
     quota_hint: bool,
     rate_limit_hint: bool,
     /// The last structured error is the provider's content refusal.
@@ -50,6 +51,10 @@ impl Parser {
         self.p.session_id.as_deref()
     }
 
+    pub fn answered(&self) -> bool {
+        self.answered
+    }
+
     /// The tokens of the result, once seen.
     pub fn tokens(&self) -> Option<(Option<u64>, Option<u64>)> {
         (self.p.input_tokens.is_some() || self.p.output_tokens.is_some())
@@ -83,6 +88,9 @@ impl Parser {
     }
     fn codex(&mut self, v: &Value) {
         match str_at(v, "type") {
+            Some("item.completed") if v["item"]["type"] == "agent_message" => {
+                self.answered = true;
+            }
             Some("thread.started") => {
                 if let Some(id) = str_at(v, "thread_id").filter(|s| super::session::id_ok(s)) {
                     self.p.session_id = Some(id.to_string());
@@ -119,8 +127,7 @@ impl Parser {
             self.quota_hint |= rate_limit || is_quota(msg);
             self.rate_limit_hint |= rate_limit;
         }
-        let msg: String = msg.chars().take(500).collect();
-        self.p.error = Some(msg);
+        self.p.error = Some(msg.to_owned());
     }
 
     /// The verdict once the process ended (`exited_ok`: exit status 0). A quota refusal is
