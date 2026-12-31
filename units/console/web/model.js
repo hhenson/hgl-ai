@@ -286,13 +286,14 @@ const lasting = (turns, { turn_minutes: most }, now) => (now === null ? [] : tur
 
 /**
  * What to hold while the turns of a task are counted, or `null`: `held` still stands. The count
- * is asked for again when `rows` has another turn event, and some time after it failed.
+ * is asked for again when `rows` names other turn events, and some time after it failed.
  */
 export function recount(held, key, rows, now) {
-  const place = rows.findLast((r) => r.kind === "evt.bridge.turn")?.place ?? 0;
+  // A timeline that was made again can differ before its last event too.
+  const events = rows.filter((r) => r.kind === "evt.bridge.turn").map((r) => `${r.place} ${r.id}`).join("\n");
   const same = held?.key === key;
-  if (same && held.place === place && !(held.why && now > held.again)) return null;
-  return { key, place, told: same ? held.told : undefined };
+  if (same && held.events === events && !(held.why && now > held.again)) return null;
+  return { key, events, told: same ? held.told : undefined };
 }
 
 /** How many of the task's turns ended at the time limit, from what is held of its count. */

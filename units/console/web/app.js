@@ -967,14 +967,10 @@ function themesView() {
   ];
 }
 
-/** The timeline is read again when the task's document changes: state writes both. */
-async function readTimeline(key) {
-  const held = model.taskTimeline(state.docs, key, state.timeline);
-  if (held && !(held.why && Date.now() > held.again)) return;
-  const wanted = { key, place: model.folded(state.docs, key) };
-  state.timeline = wanted;
+/** Reads `path` into `wanted`: what it `told` or `why` it did not, and when it may be asked for `again`. */
+async function readInto(wanted, path) {
   try {
-    const answer = await fetch(`api/timeline/${encodeURIComponent(key)}`);
+    const answer = await fetch(path);
     const body = await answer.json();
     if (!answer.ok) throw new Error(body.why);
     wanted.told = body;
@@ -985,22 +981,22 @@ async function readTimeline(key) {
   draw();
 }
 
+/** The timeline is read again when the task's document changes: state writes both. */
+async function readTimeline(key) {
+  const held = model.taskTimeline(state.docs, key, state.timeline);
+  if (held && !(held.why && Date.now() > held.again)) return;
+  const wanted = { key, place: model.folded(state.docs, key) };
+  state.timeline = wanted;
+  await readInto(wanted, `api/timeline/${encodeURIComponent(key)}`);
+}
+
 /** The count of a task's turns is read beside its timeline, which does not wait for it. */
 async function readTurns(key) {
   const rows = model.taskTimeline(state.docs, key, state.timeline)?.told?.rows;
   const wanted = rows && model.recount(state.turns, key, rows, Date.now());
   if (!wanted) return;
   state.turns = wanted;
-  try {
-    const answer = await fetch(`api/turns/${encodeURIComponent(key)}`);
-    const body = await answer.json();
-    if (!answer.ok) throw new Error(body.why);
-    wanted.told = body;
-  } catch (e) {
-    wanted.why = String(e.message ?? e);
-  }
-  wanted.again = Date.now() + 5_000;
-  draw();
+  await readInto(wanted, `api/turns/${encodeURIComponent(key)}`);
 }
 
 const findingView = (f) =>

@@ -91,7 +91,7 @@ a search of the threads, which changes nothing.
   limit (hgl-ai#7379). For that count (`/api/turns/<repo>.<n>`) the console reads each
   `evt.bridge.turn` that the timeline names, once, at its place, and counts a turn once by its ID.
   A turn in which no model ran does not count. The page names how many events cannot be read. It
-  asks again when the timeline has another event of a turn, or 5 seconds after a failure, and shows
+  asks again when the timeline names other events of turns, or 5 seconds after a failure, and shows
   the timeline meanwhile.
   The raw events are one click further. The page reads the timeline again when the task
   changes and waits for its last event to match the task before showing the story.

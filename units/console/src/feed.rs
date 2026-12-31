@@ -3,7 +3,7 @@
 //! was the first of a task ([`crate::first`]).
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
 };
 
@@ -762,13 +762,38 @@ pub async fn reviews(hub: &dyn Hub, key: &str) -> Result<Vec<Value>, HubError> {
 /// How many events are asked of the hub at a time.
 const READS: usize = 16;
 
-/// How many events are kept as read. One more, and all are read anew when asked for.
+/// How many events are kept as read. For one more, the one that was read first goes.
 const KEPT: usize = 20_000;
 
-/// What the events of turns say, by their place and ID. An event does not change, so each is
-/// read once.
+/// What the events of turns say. An event does not change, so each is read once while kept.
 #[derive(Default)]
-pub struct Turns(Mutex<HashMap<(u64, String), Option<Ended>>>);
+pub struct Turns(Mutex<Kept>);
+
+/// An event's place and ID.
+type At = (u64, String);
+
+#[derive(Default)]
+struct Kept {
+    ends: HashMap<At, Option<Ended>>,
+    /// The keys of `ends`, in the order in which they came.
+    order: VecDeque<At>,
+}
+
+impl Kept {
+    /// Two pages can have read the same event at a time: it is kept once.
+    fn keep(&mut self, at: At, end: Option<Ended>, most: usize) {
+        if self.ends.insert(at.clone(), end).is_some() {
+            return;
+        }
+        self.order.push_back(at);
+        while self.order.len() > most {
+            let Some(first) = self.order.pop_front() else {
+                return;
+            };
+            self.ends.remove(&first);
+        }
+    }
+}
 
 /// The end of a turn in which a model ran.
 #[derive(Clone)]
@@ -790,7 +815,7 @@ impl Ended {
 }
 
 impl Turns {
-    fn kept(&self) -> MutexGuard<'_, HashMap<(u64, String), Option<Ended>>> {
+    fn kept(&self) -> MutexGuard<'_, Kept> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -799,7 +824,7 @@ impl Turns {
     /// turn in which no model ran is none. `unread`: the events that the hub does not give.
     /// These are asked for again the next time, and so is what a failed read left over.
     pub async fn count(&self, hub: &dyn Hub, rows: &[Value]) -> Result<Value, HubError> {
-        let named: BTreeSet<(u64, String)> = (rows.iter())
+        let named: BTreeSet<At> = (rows.iter())
             .filter(|r| r["kind"] == TURN)
             .map(|r| {
                 let id = r["id"].as_str().unwrap_or_default().to_owned();
@@ -810,7 +835,7 @@ impl Turns {
         {
             let kept = self.kept();
             for at in named {
-                match kept.get(&at) {
+                match kept.ends.get(&at) {
                     Some(end) => ends.push(end.clone()),
                     None => new.push(at),
                 }
@@ -834,11 +859,7 @@ impl Turns {
                 continue;
             };
             ends.push(end.clone());
-            let mut kept = self.kept();
-            if kept.len() >= KEPT {
-                kept.clear();
-            }
-            kept.insert(at, end);
+            self.kept().keep(at, end, KEPT);
         }
         let ids = |limited: bool| -> BTreeSet<&str> {
             (ends.iter().flatten())
@@ -892,4 +913,22 @@ pub async fn run(feed: Arc<Feed>, hub: Arc<dyn Hub>, live: Arc<Live>) {
         futures::future::join_all(sources),
         feed.check_hub(hub.as_ref(), &live)
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_store_of_events_gives_up_the_first_ones_alone() {
+        let at = |n: u64| (n, format!("e-{n}"));
+        let mut kept = Kept::default();
+        // The one that came twice takes one place.
+        for n in [1, 2, 2, 3, 4] {
+            kept.keep(at(n), None, 3);
+        }
+        let mut left: Vec<u64> = kept.ends.keys().map(|(n, _)| *n).collect();
+        left.sort_unstable();
+        assert_eq!((left, kept.order.len()), (vec![2, 3, 4], 3));
+    }
 }

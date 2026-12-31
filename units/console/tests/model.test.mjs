@@ -1507,19 +1507,26 @@ test("a task says how many of its turns ended at the time limit", () => {
   assert.equal(model.limited("demo.2", { key: "demo.1", told: { ended: 1, limited: 1, unread: 0 } }), null);
 });
 
-test("turns are counted again for a new turn event or after a failure, and for nothing else", () => {
-  const turn = { kind: "evt.bridge.turn", place: 4 };
-  const build = { kind: "evt.builder.progress", place: 5 };
+test("turns are counted again for other turn events or after a failure, and for nothing else", () => {
+  const turn = (place, id = `e-${place}`) => ({ kind: "evt.bridge.turn", place, id });
+  const build = { kind: "evt.builder.progress", place: 5, id: "b" };
   const told = { ended: 1, limited: 0, unread: 0 };
-  const held = { key: "demo.1", place: 4, told, again: NOW };
-  assert.deepEqual(model.recount(null, "demo.1", [turn], NOW), { key: "demo.1", place: 4, told: undefined });
-  assert.equal(model.recount(held, "demo.1", [turn, build], NOW + 9), null);
-  // The last count stands until the new one is there.
-  assert.deepEqual(model.recount(held, "demo.1", [turn, build, { ...turn, place: 6 }], NOW), { key: "demo.1", place: 6, told });
-  assert.deepEqual(model.recount(held, "demo.2", [], NOW), { key: "demo.2", place: 0, told: undefined });
+  const rows = [turn(3), turn(4)];
+  const first = model.recount(null, "demo.1", rows, NOW);
+  assert.deepEqual([first.key, first.told], ["demo.1", undefined]);
+  const held = { ...first, told, again: NOW };
+  assert.equal(model.recount(held, "demo.1", [...rows, build], NOW + 9), null);
+  // A new one, and a timeline made again with the same last event. The last count stands until the new one is there.
+  for (const other of [[...rows, turn(6)], [turn(4)], [turn(2), ...rows], [turn(3, "e-x"), turn(4)]]) {
+    const wanted = model.recount(held, "demo.1", other, NOW);
+    assert.equal(wanted.told, told);
+    assert.equal(model.recount(wanted, "demo.1", other, NOW), null);
+  }
+  assert.equal(model.recount(held, "demo.2", rows, NOW).told, undefined);
+  assert.equal(model.recount(model.recount(null, "demo.2", [], NOW), "demo.2", [build], NOW), null);
   const failed = { ...held, why: "offline" };
-  assert.equal(model.recount(failed, "demo.1", [turn], NOW), null);
-  assert.deepEqual(model.recount(failed, "demo.1", [turn], NOW + 1), { key: "demo.1", place: 4, told });
+  assert.equal(model.recount(failed, "demo.1", rows, NOW), null);
+  assert.deepEqual(model.recount(failed, "demo.1", rows, NOW + 1), { ...first, told });
 });
 
 test("missing or empty doc.state.usual leaves active tasks unmarked, and repo names are tokenised", () => {
