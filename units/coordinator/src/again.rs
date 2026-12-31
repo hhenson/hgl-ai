@@ -87,6 +87,8 @@ pub(crate) enum Later {
     Held(Time),
     /// The lander's record has yet to move on.
     Record(Time),
+    /// The same request remains eligible once its producer or fold catches up.
+    Waiting(Time, &'static str),
     /// The lander could not take it for a fault of its own: `failing` if that
     /// was its answer to the try before as well.
     Fault { at: Time, failing: bool },
@@ -97,7 +99,11 @@ pub(crate) enum Later {
 impl Later {
     pub fn at(self) -> Time {
         match self {
-            Self::Unanswered(at) | Self::Held(at) | Self::Record(at) | Self::NotRun(at) => at,
+            Self::Unanswered(at)
+            | Self::Held(at)
+            | Self::Record(at)
+            | Self::Waiting(at, _)
+            | Self::NotRun(at) => at,
             Self::Fault { at, .. } => at,
         }
     }
@@ -132,7 +138,12 @@ struct Ask {
     /// Nothing runs until then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     not_run: bool,
-    /// What gave no answer, for the health check.
+    /// Consecutive tries waiting for the same external condition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    waiting: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    repeated: bool,
+    /// What gave no answer or prevented completion, for the health check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     /// The host whose bridge gave no answer. New picks pass it over.
@@ -143,7 +154,7 @@ struct Ask {
 impl Ask {
     /// It waits for a seat document that can be read, and for no answer.
     fn unread(&self) -> bool {
-        !self.unanswered && self.reason.is_some()
+        self.step_after.is_none() && !self.unanswered && self.reason.is_some()
     }
 }
 
@@ -183,10 +194,16 @@ impl Asks {
                 (at, true, false)
             }
             Later::Held(at) => (at, true, false),
-            Later::Record(at) | Later::NotRun(at) => (at, false, false),
+            Later::Record(at) | Later::Waiting(at, _) | Later::NotRun(at) => (at, false, false),
             Later::Fault { at, failing } => (at, false, failing),
         };
-        let since = old.map_or(now, |i| self.asks[i].since);
+        let waiting = match later {
+            Later::Waiting(_, why) => Some(why.to_owned()),
+            _ => None,
+        };
+        let previous = old.map(|i| &self.asks[i]).filter(|a| a.waiting == waiting);
+        let since = previous.map_or(now, |a| a.since);
+        let repeated = waiting.is_some() && previous.is_some();
         let ask = Ask {
             task: task.clone(),
             step_after,
@@ -196,6 +213,8 @@ impl Asks {
             unanswered,
             failing,
             not_run: matches!(later, Later::NotRun(_)),
+            waiting,
+            repeated,
             reason: None,
             host: None,
         };
@@ -289,6 +308,25 @@ pub(crate) async fn step(
     let now = hub.clock().now();
     update(&STEP, hub, |asks| {
         let _ = asks.set(task, trigger, later, now, Some(pool));
+    })
+    .await
+}
+
+/// A timer hit a delivery or storage error. Keep the pool fence and retry
+/// without marking a bridge silent.
+pub(crate) async fn failed_step(
+    hub: &dyn Hub,
+    task: &Task,
+    pool: Revision,
+    trigger: u64,
+    at: Time,
+    reason: String,
+) -> Result<()> {
+    let now = hub.clock().now();
+    update(&STEP, hub, |asks| {
+        if let Some(ask) = asks.set(task, trigger, Some(Later::Record(at)), now, Some(pool)) {
+            ask.reason = Some(reason.clone());
+        }
     })
     .await
 }
@@ -396,11 +434,12 @@ pub(crate) async fn lists(list: &List, hub: &dyn Hub, task: &Task) -> Result<boo
     Ok(asks.asks.iter().any(|a| a.task == *task))
 }
 
-/// Mark that this task's entry, if it has one, got no answer.
-pub(crate) async fn silent(list: &List, hub: &dyn Hub, task: &Task) -> Result<()> {
-    update(list, hub, |asks| {
+/// Keep the last error of an open step after its initial tries.
+pub(crate) async fn step_error(hub: &dyn Hub, task: &Task, reason: Option<String>) -> Result<()> {
+    update(&STEP, hub, |asks| {
         if let Some(ask) = asks.asks.iter_mut().find(|a| a.task == *task) {
-            ask.unanswered = true;
+            ask.unanswered = reason.is_none();
+            ask.reason.clone_from(&reason);
         }
     })
     .await
@@ -495,6 +534,11 @@ pub(crate) async fn check(list: &List, hub: &dyn Hub) -> Check {
         (list.unanswered, found)
     } else if let Some(found) = first(|a| a.failing) {
         ("the lander could not take an ask", found)
+    } else if let Some(found) = first(|a| a.repeated) {
+        ("retry still waiting", found)
+    } else if let Some(found) = first(|a| a.step_after.is_some() && a.reason.is_some()) {
+        fix = "check the step error and the hub";
+        ("step failed", found)
     } else if let Some(found) = first(|a| a.unread()) {
         fix = "put the named seat document right";
         ("a seat document cannot be read", found)
@@ -507,6 +551,12 @@ pub(crate) async fn check(list: &List, hub: &dyn Hub) -> Check {
         at.format("%FT%TZ")
     );
     for a in &asks {
+        if a.repeated
+            && let Some(why) = &a.waiting
+        {
+            let age = (hub.clock().now() - a.since).num_seconds().max(0);
+            said += &format!("; {}#{}: {why} for {age}s", a.task.repo, a.task.issue);
+        }
         if let Some(reason) = &a.reason {
             said += &format!("; {}#{}: {reason}", a.task.repo, a.task.issue);
         }

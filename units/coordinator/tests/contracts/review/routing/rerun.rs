@@ -1385,3 +1385,32 @@ async fn repeated_late_producer_replies_keep_the_request_and_show_the_wait() {
     assert!(told(&p).is_empty());
     stalled(run_health(&ctx).await, "late");
 }
+
+#[tokio::test]
+async fn a_replacement_while_saving_the_retry_intent_stops_the_send() {
+    let work = Work { test: false };
+    let (p, _, ctx, _a) = answered(&work, runs(&work, 1)).await;
+    play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+    let builder = p.connect(&p.identity("builder"));
+    let id = work.id(1);
+    let key = format!("doc.builder.build.{id}");
+    let mut doc = example("builder/doc.builder.build.v2.examples/ok/ready-worker.json");
+    doc["id"] = json!(id);
+    doc["asked"]["request"]["env"]["id"] = json!("ask-1");
+    let replacement = async move {
+        builder.doc_create(&key, doc).await.unwrap();
+    };
+    let saving = |name: &str, pool: &Value| {
+        name == "doc.coordinator.pool" && pool["row"]["reruns"][0]["sent"] == true
+    };
+    let race = during(&ctx, saving, Box::pin(replacement));
+    after(&p, &race, 60, true).await;
+    assert!(
+        ctx.hub
+            .doc_get(&format!("doc.builder.build.{id}"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(work.asked(&p).is_empty());
+}

@@ -289,7 +289,7 @@ async fn rows_that_another_instance_wrote_replace_the_kept_ones() {
     let (counting, calls) = counted(&ctx);
     assert_eq!(d.handle(&counting, &changed).await, Handled::Done);
     assert_eq!(assigned(&p), [FIRST, 77, 66, 88]);
-    assert_eq!(reads(&calls.lock().unwrap()).get(ROWS), Some(&1));
+    assert_eq!(reads(&calls.lock().unwrap()).get(ROWS), None);
     assert!(answering.findings().is_empty());
 }
 

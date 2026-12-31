@@ -1150,10 +1150,10 @@ async fn a_pass_at_the_present_head_takes_back_the_refusal_of_the_old_one() {
     }
 }
 
-/// However many runs passed there, the tester's runs are listed once, and not at
+/// However many runs passed there, the tester's runs are held once, and not at
 /// all while the hand-back could not go out.
 #[tokio::test]
-async fn the_runs_of_every_task_are_listed_once_for_a_refusal_that_can_go_out() {
+async fn the_runs_are_held_once_for_a_refusal_that_can_go_out() {
     let (p, _, ctx) = coding().await;
     let ready = sent(&p, &ctx, "ready-1").await;
     build(&p, BUILD, |b| b["head"] = json!(NEXT)).await;
@@ -1172,7 +1172,8 @@ async fn the_runs_of_every_task_are_listed_once_for_a_refusal_that_can_go_out() 
     let (counting, calls) = super::altered::counted(&ctx);
     let lists = || {
         let calls = calls.lock().unwrap();
-        let runs = calls.iter().filter(|c| *c == "doc_keys doc.tester.run.");
+        assert!(!calls.iter().any(|c| c == "doc_keys doc.tester.run."));
+        let runs = calls.iter().filter(|c| *c == "doc_hold doc.tester.run.");
         runs.count()
     };
     assert_eq!(follows().handle(&counting, &m).await, Handled::Done);
@@ -1299,7 +1300,15 @@ async fn a_moved_ready_fence_is_seen_without_reading_unrelated_runs() {
     let next = sent(&p, &ctx, "ready-2").await;
     let refusal = left(&p, &next);
     assert_eq!(d.handle(&counting, &refusal).await, Handled::Done);
-    sent_back(&p);
+    // The second Ready can also tell the controller. Only one worker
+    // note is due, and it has a matching decision.
+    let notes = all(&p, "note.sendback");
+    assert_eq!(notes.len(), 1);
+    assert!(
+        handed(&p)
+            .iter()
+            .any(|m| m.body["note"]["id"] == notes[0].env.id)
+    );
     let reads = calls
         .lock()
         .unwrap()

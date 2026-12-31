@@ -12,11 +12,11 @@
 use super::report::{Decides, Halted};
 use super::unbuilt::{Back, Refused};
 use super::*;
+use crate::dispatch::held::Sets;
 use crate::{
     again::{self, Later, RUN},
     events::NotRun,
 };
-use futures::StreamExt;
 use hgl_ai_kit::Time;
 
 /// The work of one ask of a worker, for as long as the task lasts.
@@ -257,7 +257,7 @@ impl Handling<'_> {
             Ok(due) => rerun.next = Next::Due(due),
             Err(why) => {
                 let wait = if !invalid && in_a_row.is_none() && rerun.ask.is_some() {
-                    rerun.wait(hub).await?
+                    rerun.wait(hub, &self.kept.sets).await?
                 } else {
                     Wait::Stands
                 };
@@ -324,6 +324,29 @@ impl Handling<'_> {
         again::set(&RUN, hub, &task, trigger, next).await
     }
 
+    /// Stop a superseded retry, or leave it pending until the seat catches up.
+    async fn retry_stands(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        i: usize,
+        due: impl FnOnce() -> Time,
+    ) -> Result<ControlFlow<Option<Later>>> {
+        match j.row.reruns[i].wait(hub, &self.kept.sets).await? {
+            Wait::Stands => Ok(ControlFlow::Continue(())),
+            Wait::Hidden => Ok(ControlFlow::Break(Some(Later::Waiting(
+                due(),
+                "waiting for seat fold",
+            )))),
+            Wait::Over => {
+                j.row.reruns[i].runs();
+                *rev = j.save(hub, Some(*rev)).await?;
+                Ok(ControlFlow::Break(None))
+            }
+        }
+    }
+
     /// Gives when this work is looked at again, if it is.
     async fn rerun(
         &self,
@@ -347,14 +370,8 @@ impl Handling<'_> {
             return Ok(Some(Later::NotRun(at)));
         }
         let due = || clock.now() + chrono::Duration::seconds(tuning.land_retry_seconds as i64);
-        match r.wait(hub).await? {
-            Wait::Stands => (),
-            Wait::Hidden => return Ok(Some(Later::Record(due()))),
-            Wait::Over => {
-                j.row.reruns[i].runs();
-                *rev = j.save(hub, Some(*rev)).await?;
-                return Ok(None);
-            }
+        if let ControlFlow::Break(later) = self.retry_stands(hub, j, rev, i, due).await? {
+            return Ok(later);
         }
         // The figure can have dropped since the wait began. A request that went
         // out is still settled under its own ID.
@@ -377,6 +394,10 @@ impl Handling<'_> {
         if !j.row.reruns[i].sent {
             j.row.reruns[i].sent = true;
             *rev = j.save(hub, Some(*rev)).await?;
+        }
+        // Saving the intent can race a replacement or the end of a wait.
+        if let ControlFlow::Break(later) = self.retry_stands(hub, j, rev, i, due).await? {
+            return Ok(later);
         }
         let sent = clock.now();
         let valid = chrono::Duration::seconds(tuning.land_valid_seconds as i64);
@@ -402,7 +423,7 @@ impl Handling<'_> {
             }
             // It answers an earlier try. The one just sent can still be taken.
             State::Refused if reply.reason.as_deref() == Some(LATE) => {
-                return Ok(Some(Later::Record(due())));
+                return Ok(Some(Later::Waiting(due(), "late producer reply")));
             }
             State::Refused => {
                 let reason = reply.reason.unwrap_or_default();
@@ -440,38 +461,27 @@ async fn tell(
 
 pub(super) const RUNS: &str = "doc.tester.run.";
 
-/// The records of this kind that `ours` takes, made in the second of the work
-/// `since` or later, with so many `reads` at once. No key names an ask, so this
-/// goes through the work of every task since then: only for what is rare.
-pub(super) async fn made_since(
-    hub: &dyn Hub,
-    (prefix, since): (&str, &str),
-    reads: usize,
+const BUILDS: &str = "doc.builder.build.";
+
+/// Keep the producer's identity and timestamp checks within the ask.
+fn made_since<'a>(
+    docs: &'a [std::sync::Arc<Doc>],
+    prefix: &str,
+    since: &str,
     ours: impl Fn(&Value) -> bool,
-) -> Result<Vec<Value>> {
-    let mut keys = hub.doc_keys(prefix).await?;
-    keys.retain(|key| {
-        let id = key.strip_prefix(prefix).unwrap_or_default();
-        id.get(..15) >= since.get(..15)
-    });
-    let mut docs = futures::stream::iter(keys)
-        .map(|key| async move { hub.doc_get(&key).await })
-        .buffered(reads);
-    let mut found = Vec::new();
-    while let Some(doc) = docs.next().await {
-        if let Some(doc) = doc?
-            && doc.name.strip_prefix(prefix) == doc.value["id"].as_str()
-            && ours(&doc.value)
-        {
-            found.push(doc.value);
-        }
-    }
-    Ok(found)
+) -> Vec<&'a Value> {
+    docs.iter()
+        .filter_map(|doc| {
+            let id = doc.name.strip_prefix(prefix)?;
+            (id.get(..15) >= since.get(..15) && doc.value["id"] == id && ours(&doc.value))
+                .then_some(&doc.value)
+        })
+        .collect()
 }
 
 /// The attempt that no other one follows. The links order those made in the same
 /// second: `again_of` of a Ready build, `retry_of` of a test run.
-fn newest_try(tries: &[Value]) -> Option<&Value> {
+fn newest_try<'a>(tries: &[&'a Value]) -> Option<&'a Value> {
     let over = |old: &Value| {
         tries.iter().any(|r| {
             let links = [&r["again_of"], &r["retry_of"], &r["replaces"]];
@@ -479,7 +489,7 @@ fn newest_try(tries: &[Value]) -> Option<&Value> {
                 && (links.contains(&&old["id"]) || r["id"] == old["replaced"]["by"])
         })
     };
-    let last = tries.iter().filter(|r| !over(r));
+    let last = tries.iter().copied().filter(|r| !over(r));
     last.max_by_key(|r| r["id"].as_str())
 }
 
@@ -491,13 +501,14 @@ pub(super) async fn builds_at(
     hub: &dyn Hub,
     ask: &Value,
     reruns: &[Rerun],
-    reads: usize,
+    sets: &Sets,
 ) -> Result<Option<String>> {
     let (Some(id), Some(first)) = (ask["id"].as_str(), ask["ref"].as_str()) else {
         return Ok(None);
     };
     let ours = |b: &Value| b["asked"]["request"]["env"]["id"] == id;
-    let builds = made_since(hub, ("doc.builder.build.", first), reads, ours).await?;
+    let docs = sets.builds.attempts(hub, id).await?;
+    let builds = made_since(&docs, BUILDS, first, ours);
     let build = newest_try(&builds);
     let mut over = build.is_some_and(|b| b["status"] == "stopped")
         || reruns.iter().any(|r| r.given_up(false, id, build));
@@ -508,7 +519,8 @@ pub(super) async fn builds_at(
             let event = &r["asked"]["event"];
             event["ask"] == id && event["build"] == made
         };
-        let runs = made_since(hub, (RUNS, made), reads, ours).await?;
+        let docs = sets.runs.attempts(hub, id).await?;
+        let runs = made_since(&docs, RUNS, made, ours);
         if let Some(run) = newest_try(&runs) {
             over |= run["status"] == "stopped"
                 || reruns.iter().any(|r| r.given_up(true, id, Some(run)));
@@ -563,7 +575,7 @@ impl Rerun {
     /// of a seat, the newest that was not run, and shows it until a result
     /// comes. The bridge records which asks are still open, and the
     /// producer records which work has taken over.
-    async fn wait(&self, hub: &dyn Hub) -> Result<Wait> {
+    async fn wait(&self, hub: &dyn Hub, sets: &Sets) -> Result<Wait> {
         // The bridge can settle the ask before state folds the turn start.
         if let Some(ask) = self.ask.as_deref()
             && let Some(bridge) = closing::worker_doc(hub, &self.worker).await?
@@ -583,7 +595,7 @@ impl Rerun {
         {
             return Ok(Wait::Over);
         }
-        if self.replaced(hub).await? {
+        if self.replaced(hub, sets).await? {
             return Ok(Wait::Over);
         }
         Ok(folded.map_or(Wait::Hidden, |_| Wait::Stands))
@@ -600,42 +612,36 @@ impl Rerun {
 
     /// Whether the same ask has newer work on record: the same again, or for a
     /// test run a newer build, whose own tests follow it.
-    async fn replaced(&self, hub: &dyn Hub) -> Result<bool> {
-        const BUILDS: &str = "doc.builder.build.";
-        let prefixes: &[&str] = if self.test {
-            &[RUNS, BUILDS]
-        } else {
-            &[BUILDS]
+    async fn replaced(&self, hub: &dyn Hub, sets: &Sets) -> Result<bool> {
+        let Some(ask) = self.ask.as_deref() else {
+            return Ok(false);
         };
         let predecessors = if self.test {
             self.predecessors(hub).await?
         } else {
             BTreeSet::new()
         };
-        for &prefix in prefixes {
-            let same_kind = self.test == (prefix == RUNS);
-            for key in hub.doc_keys(prefix).await? {
+        for test in [true, false] {
+            if test && !self.test {
+                continue;
+            }
+            let same_kind = self.test == test;
+            let (prefix, docs) = if test {
+                (RUNS, sets.runs.attempts(hub, ask).await?)
+            } else {
+                (BUILDS, sets.builds.attempts(hub, ask).await?)
+            };
+            for doc in docs {
                 // An ID starts with the second in which it was made. A build of
                 // the run's own second can be the one that it tests.
-                let id = key.strip_prefix(prefix).unwrap_or_default();
+                let id = doc.name.strip_prefix(prefix).unwrap_or_default();
                 let (made, ours) = (id.get(..15), self.id.get(..15));
                 // The retry link orders attempts made in the same second.
                 if same_kind && predecessors.contains(id) {
                     continue;
                 }
                 let newer = made > ours || (same_kind && made == ours && id != self.id);
-                if !newer {
-                    continue;
-                }
-                let Some(doc) = hub.doc_get(&key).await? else {
-                    continue;
-                };
-                let asked = &doc.value["asked"];
-                let ask = [&asked["request"]["env"]["id"], &asked["event"]["ask"]];
-                if ask
-                    .iter()
-                    .any(|id| id.is_string() && id.as_str() == self.ask.as_deref())
-                {
+                if newer {
                     return Ok(true);
                 }
             }
