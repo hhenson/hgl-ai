@@ -364,6 +364,7 @@ fn work_at<'a>(
             platforms: gate.platforms.clone(),
             search: None,
             restart: None,
+            sent: None,
         },
         ask,
     ))

@@ -120,7 +120,7 @@ release tests, including automatic retries. A build under one of its IDs
 whose record names another asker is not its work and holds up nothing,
 also where the builder's refusal was lost (#6588). A record that does
 not say whose it is does hold it up. A withdrawal can stop the train's own
-work. A fenced miss keeps the same group for revalidation.
+work. [A search](trains-red.md#a-red-train) that a member left is stopped and not waited for. A fenced miss keeps the same group for revalidation.
 Line 9 counts failed pushes of the current gate, including those without a
 reason. Settlement saves the count in `train_refusals` across restarts.
 Replacing the gate resets it. An attempt stopped before pushing or lost

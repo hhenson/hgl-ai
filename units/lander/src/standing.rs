@@ -409,12 +409,15 @@ impl Standing {
     }
 
     pub(crate) fn train_recheck_pending(&self) -> bool {
-        !self.only_gate_open()
-            && self.end().is_none()
-            && !self
-                .rows
-                .iter()
-                .any(|(item, row)| *item != 5 && row.status == Status::Fails)
+        !self.only_gate_open() && self.end().is_none() && !self.is_kept_out()
+    }
+
+    /// Something other than the gate is known to be against it, such as a hold. What is only
+    /// missing can be back at the next look.
+    pub(crate) fn is_kept_out(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|(item, row)| *item != 5 && row.status == Status::Fails)
     }
 
     pub(crate) fn review_wait(&self) -> Option<&str> {

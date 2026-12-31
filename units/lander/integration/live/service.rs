@@ -497,6 +497,9 @@ async fn retried(
     }
 }
 
+/// With this document the played builder takes a cancellation and never answers it.
+pub(super) const MUTE: &str = "doc.builder.mute";
+
 async fn play_gate(
     builder: Arc<dyn Hub>,
     tester: Arc<dyn Hub>,
@@ -515,6 +518,10 @@ async fn play_gate(
         let m = delivery.message.clone().unwrap();
         // It comes too late here: the build goes on to its end.
         if m.env.kind == "req.builder.cancel" {
+            if builder.doc_get(MUTE).await?.is_some() {
+                delivery.ack().await?;
+                continue;
+            }
             let body = Reply::accepted().body(&m.env.id);
             builder.answer(&m, body).await?;
             delivery.ack().await?;
