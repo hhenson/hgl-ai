@@ -28,6 +28,7 @@
     "purpose": "gate",
     "group_proof": "compile",
     "rules_rev": 31,
-    "compile_only": {}
+    "compile_only": {},
+    "classifier": "6666666666666666666666666666666666666666666666666666666666666666"
   }
 }

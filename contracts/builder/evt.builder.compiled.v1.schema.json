@@ -6,6 +6,10 @@
     "job": {"$ref": "req.builder.compile.v1.schema.json"},
     "host": {"$ref": "summary.v1.schema.json#/properties/host"},
     "status": {"enum": ["pass", "fail", "not-run"]},
+    "not_run_cause": {
+      "description": "Refused plan, interruption or unavailable builder, respectively. Only invalid-request stops the configuration.",
+      "enum": ["invalid-request", "ended", "no-builder"]
+    },
     "reason": {"type": "string", "minLength": 1},
     "steps": {
       "description": "Executed prefix in recipe order. A pass requires the entire independently derived plan.",
@@ -30,11 +34,16 @@
         "steps": {"oneOf": [{"type": "array"}, {"const": []}], "items": {"properties": {"status": {"const": "pass"}}}}
       },
       "required": ["proof"],
-      "oneOf": [{}, {"required": ["reason"]}, {"required": ["handoff"]}, {"required": ["gate"]}, {"required": ["compile_only"]}, {"required": ["reused"]}]
+      "oneOf": [{}, {"required": ["reason"]}, {"required": ["not_run_cause"]}, {"required": ["handoff"]}, {"required": ["gate"]}, {"required": ["compile_only"]}, {"required": ["reused"]}]
     },
     {
-      "properties": {"status": {"enum": ["fail", "not-run"]}},
+      "properties": {"status": {"const": "fail"}},
       "required": ["reason"],
+      "oneOf": [{}, {"required": ["proof"]}, {"required": ["not_run_cause"]}]
+    },
+    {
+      "properties": {"status": {"const": "not-run"}},
+      "required": ["reason", "not_run_cause"],
       "oneOf": [{}, {"required": ["proof"]}]
     }
   ]

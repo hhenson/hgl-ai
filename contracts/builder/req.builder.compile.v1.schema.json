@@ -15,8 +15,9 @@
     "recipe_rev": {"$ref": "req.builder.gate.v1.schema.json#/properties/recipe_rev"},
     "purpose": {"const": "gate"},
     "group_proof": {"const": "compile"},
-    "rules_rev": {"description": "Exact KV revision of doc.rules.v2 used to select compile.", "type": "integer", "minimum": 1}
+    "classifier": {"description": "SHA-256 of the kit's shared command list including script digests.", "type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "rules_rev": {"description": "Exact KV revision of doc.rules.v2 used at dispatch. Must not exceed the landing mark revision.", "type": "integer", "minimum": 1}
   },
-  "required": ["id", "repo", "issue", "head", "base_sha", "tree", "unit", "platform", "arch", "recipe_rev", "purpose", "group_proof", "rules_rev"],
+  "required": ["id", "repo", "issue", "head", "base_sha", "tree", "unit", "platform", "arch", "recipe_rev", "purpose", "group_proof", "classifier", "rules_rev"],
   "oneOf": [{}, {"required": ["compile_only"]}, {"required": ["steps"]}, {"required": ["test"]}, {"required": ["quick_steps"]}]
 }

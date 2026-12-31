@@ -26,11 +26,13 @@
       "recipe_rev": 41,
       "purpose": "gate",
       "group_proof": "compile",
-      "rules_rev": 31
+      "rules_rev": 31,
+      "classifier": "6666666666666666666666666666666666666666666666666666666666666666"
     },
     "host": "lab1",
     "status": "not-run",
     "steps": [],
-    "reason": "no compile producer"
+    "reason": "no compile producer",
+    "not_run_cause": "invalid-request"
   }
 }

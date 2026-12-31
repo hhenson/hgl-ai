@@ -18,7 +18,7 @@
         "by": {"const": "rules"},
         "mode": {"enum": ["repository", "units"]},
         "group_proof": {"const": "compile"},
-        "rules_rev": {"$ref": "../builder/req.builder.compile.v1.schema.json#/properties/rules_rev"},
+        "rules_rev": {"description": "Current rules KV revision at landing, equal to the rules bound and at least each job revision.", "type": "integer", "minimum": 1},
         "gate": {
           "description": "One original compilation event per required pair. Derive the complete set independently, including for repository gates.",
           "type": "array",
