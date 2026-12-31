@@ -845,6 +845,8 @@ async fn a_closure_whose_close_has_begun_is_not_dropped() {
     assert_eq!(reply["state"], "refused", "{reply}");
     // The bridge that serves the seat next ends the note.
     h.change(rules(json!([]))).await;
+    // The one before returned it, and it comes again shortly.
+    beat(&h).await;
     h.ack(&place).await;
     let end = h.doc(&key).await["end"].clone();
     assert!(end["cleared"].is_object(), "{end}");
