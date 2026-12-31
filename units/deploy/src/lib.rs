@@ -8,6 +8,7 @@ pub mod limits;
 pub mod local;
 pub mod mac;
 mod marker;
+mod observe;
 pub mod pair;
 mod proof;
 pub mod proto;
@@ -24,6 +25,7 @@ mod ways;
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::testing::player::Contracts;
 use hgl_ai_kit::{Answer, Draft, Hub, HubError, Message, Reply, Revision, clock::utc_stamp};
+pub use observe::{Observed, Observer};
 pub use proof::{Entry, Plan, Release};
 use proto::{DeployRecord, DeployState as State, Operation, Order, SignedOrder};
 pub use requests::Requests;
@@ -190,6 +192,10 @@ pub struct Host {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_id: Option<String>,
     pub units: Map<String, Record>,
+    /// Units that another hand installs here. `Proof::host` leaves only those that `units`
+    /// does not have.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub observed: Map<String, Observed>,
     #[serde(default)]
     pub services: Set<String>,
     #[serde(default)]
