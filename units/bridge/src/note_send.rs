@@ -1100,7 +1100,7 @@ fn relay_reply(request: &Value, result: Result<Value>) -> Value {
     json!({"error":refusal(&error)})
 }
 
-/// Why the bridge refused, before JSON escaping. Only its own words are given:
+/// Why the bridge refused, on one line. Only its own words are given:
 /// an error of the hub, or of a library, shows no detail.
 fn refusal(error: &anyhow::Error) -> String {
     if error.chain().any(|e| e.is::<kit::HubError>()) {
@@ -1115,7 +1115,11 @@ fn refusal(error: &anyhow::Error) -> String {
         .or_else(|| error.downcast_ref::<&'static str>().copied());
     own.map_or_else(
         || "command refused for this turn".into(),
-        |why| redact::cut(redact::redact(why), 1024),
+        |why| {
+            // The client prints the decoded value as plain text.
+            let escaped = redact::escape(&redact::redact(why));
+            redact::cut(escaped.replace(r"\'", "'"), 1024)
+        },
     )
 }
 
