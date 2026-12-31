@@ -656,13 +656,15 @@ mod tests {
     /// in their order, and those after the last play get their bytes. A request without an
     /// address would reach the builder on `host-b`, which gets none.
     async fn fetch_of(build: &Value, plays: &[Play]) -> Fetched {
+        fetch_into(build, plays, tempfile::tempdir().unwrap()).await
+    }
+    async fn fetch_into(build: &Value, plays: &[Play], stage: tempfile::TempDir) -> Fetched {
         use futures::StreamExt;
         let (hub, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
         hub.only("req.builder.artifact", &["deploy"]);
         hub.unit("builder", "builder", true);
         let deploy = hub.connect("deploy");
         let (builder, peer) = (hub.connect("builder.host-a"), hub.connect("builder.host-b"));
-        let stage = tempfile::tempdir().unwrap();
         let local = Local {
             helper: "/helper".into(),
             stage: stage.path().into(),
@@ -744,6 +746,16 @@ mod tests {
         let commit = std::fs::read_to_string(fetched.stage.path().join("commit")).unwrap();
         assert_eq!(commit, format!("{A}\n"));
     }
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_reclaims_the_partial_program_of_a_killed_agent() {
+        let stage = tempfile::tempdir().unwrap();
+        let partial = stage.path().join("program.next");
+        std::fs::write(&partial, b"interrupted fetch").unwrap();
+        let fetched = fetch_into(&built(json!({"host":"host-a"})), &[], stage).await;
+        check_whole(&fetched);
+        assert!(!partial.exists());
+    }
+
     /// A fetch has no limit of its own, so the report can be saved between its parts.
     #[tokio::test(start_paused = true)]
     async fn a_fetch_lets_the_agent_report_after_each_part_but_the_last() {
@@ -825,6 +837,22 @@ mod tests {
             assert_eq!(std::fs::read_dir(fetched.stage.path()).unwrap().count(), 0);
         }
     }
+    #[test]
+    fn helper_failures_report_the_verb_and_exit_without_private_output() {
+        for (verb, code, timed_out, why) in [
+            ("install", None, true, "install timed out"),
+            ("rollback", Some(7), false, "rollback exited with code 7"),
+        ] {
+            let out = sys::Output {
+                code,
+                timed_out,
+                stderr: "failed at /stage/program".into(),
+                ..Default::default()
+            };
+            assert_eq!(supervised(verb, out).unwrap_err().to_string(), why);
+        }
+    }
+
     #[test]
     fn the_reason_of_a_failed_check_holds_no_path_of_the_host() {
         let e = anyhow::anyhow!("no space at /stage/program");

@@ -38,7 +38,9 @@ new=2222222222222222222222222222222222222222.20261218-161001-2b3c4e
 mkdir -p private/a/new
 cp -p program private/a/new
 manifest '' > private/a/new/digests
-printf 'bootstrap %s over none\n' "$old" > private/a/journal
+printf 'install %s over %s\nrollback %s over %s\n' "$new" "$old" "$old" "$new" > private/a/journal
+mkdir private/a/old
+cp -p private/a/new/* private/a/old/
 echo complete > private/a/phase
 ln -s a private/live
 
@@ -59,7 +61,10 @@ chown 1 stage/program stage/commit
 "$helper" check > checked
 grep -Fx "checked $new over $old" checked
 printf 'changed' > stage/program
+cp program program.deploy-next
 "$helper" --reserved install < program
+[ ! -e program.deploy-next ]
+[ "$(cat private/live/journal)" = "install $new over $old" ]
 [ "$(cat program)" = new ]
 "$helper" status | grep -Fx "installed $new"
 refuse "$helper" --reserved install < program
@@ -77,6 +82,7 @@ touch ready
 grep -Fx 'retire a b' calls
 "$helper" start-a
 "$helper" rollback
+[ "$(cat private/live/journal)" = "rollback $old over $new" ]
 "$helper" abandon
 [ "$("$helper" selection)" = b ]
 grep -Fx 'abandon a' calls

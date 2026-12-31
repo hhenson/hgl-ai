@@ -612,6 +612,7 @@ struct Fake {
     killed: bool,
     // The install gives up halfway.
     halfway: bool,
+    install_timeout: bool,
     // How often the service cannot be put back.
     unsettled: Mutex<usize>,
     // The helper saw only the process of the version put back.
@@ -655,6 +656,7 @@ impl Fake {
             unsynced: Mutex::new(vec![]),
             killed: false,
             halfway: false,
+            install_timeout: false,
             unsettled: Mutex::new(0),
             alone: false,
             pending: Mutex::new(0),
@@ -716,6 +718,11 @@ impl Helper for Fake {
     }
     async fn install(&self) -> Result<()> {
         self.log("install");
+        if self.install_timeout {
+            return Err(
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "at /stage/program").into(),
+            );
+        }
         if let Some(n) = &self.stop {
             n.notify_one();
             std::future::pending::<()>().await;
@@ -1614,6 +1621,23 @@ async fn a_restart_within_the_install_takes_it_back_and_the_version_did_not_fail
 }
 
 /// The helper itself gave up, so the next order would end the same way.
+#[tokio::test(start_paused = true)]
+async fn an_uncommitted_install_reports_timeout_without_the_local_path() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let p = f.tick().await;
+    let mut local = Fake::new(false);
+    local.install_timeout = true;
+    f.apply(&p, &local).await.unwrap();
+    let record = f.report().await["units"]["builder"].clone();
+    assert_eq!(record["installed"], OLD);
+    assert_eq!(
+        record["reason"],
+        "install did not commit: install timed out"
+    );
+    running.stop().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_install_that_fails_halfway_is_a_failed_version() {
     let (f, running) = memory().await;

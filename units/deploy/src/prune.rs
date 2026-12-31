@@ -1923,6 +1923,54 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn only_retired_hosts_without_restart_holds_lose_up_evidence() {
+        let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = memory.connect("deploy");
+        let rules = memory.connect("rules");
+        let rev = rules
+            .doc_create(
+                RULES,
+                json!({"dispatch_hold":{"holds":[
+                    {"host":"held","restart":true,"id":7}
+                ]}}),
+            )
+            .await
+            .unwrap();
+        let schemas = Schemas::built().unwrap();
+        let proof = Proof {
+            hub: &hub,
+            schemas: &schemas,
+            repo: "hgl-ai",
+            files: files::Files {
+                archive: None,
+                taken: None,
+                keep: false,
+            },
+        };
+        let mut p = plan();
+        for name in ["early", "gone", "held"] {
+            p.up.insert(
+                name.into(),
+                Map::from([("builder".into(), json!({"seq":1}))]),
+            );
+        }
+        let hosts = Map::from([
+            ("gone".into(), Host::default()),
+            ("held".into(), Host::default()),
+        ]);
+        proof.prune(&mut p, &hosts).await.unwrap();
+        assert_eq!(p.up.len(), 3);
+        let mut p: Plan = serde_json::from_value(serde_json::to_value(p).unwrap()).unwrap();
+        proof.prune(&mut p, &Map::new()).await.unwrap();
+        assert!(!p.up.contains_key("gone"));
+        assert!(p.up.contains_key("held"));
+        rules.doc_update(RULES, json!({}), rev).await.unwrap();
+        proof.prune(&mut p, &Map::new()).await.unwrap();
+        assert!(!p.up.contains_key("held"));
+        assert!(p.up.contains_key("early"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_long_retry_chain_keeps_only_its_end() {
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
         let hub = hub.connect("deploy");

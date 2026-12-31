@@ -3344,6 +3344,33 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn unreadable_rules_leave_restart_holds_unknown_even_without_a_report() {
+        let (hub, _) = MemoryHub::scripted();
+        seed_sample(&hub).await;
+        let client = hub.connect("deploy");
+        let flags = ["--host", "host-c"];
+        let known = status(&client, &flags).await;
+        assert!(
+            known["restarts"]["host-c"][0]
+                .as_str()
+                .unwrap()
+                .contains("clear 8")
+        );
+        hub.reads("deploy", &[]);
+        let partial = status(&client, &flags).await;
+        assert_eq!(partial["set"], known["set"]);
+        assert_eq!(partial["restarts"], Value::Null);
+        let error = partial["restarts_error"].as_str().unwrap();
+        assert!(error.contains(RULES), "{error}");
+        let text = render(&partial);
+        assert!(
+            text.contains("Restarts: unknown") && text.contains(error),
+            "{text}"
+        );
+        assert!(!text.contains("Restarts: none"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn unfiltered_status_preserves_json_and_renders_concise_table() {
         let (hub, _) = MemoryHub::scripted();
         seed_sample(&hub).await;
