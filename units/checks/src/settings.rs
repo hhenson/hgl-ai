@@ -94,8 +94,7 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
             files.insert(path.clone(), text);
         }
     }
-    // Follow out-of-line test modules even when their files sort before the parent.
-    let tests = crate::test_code::test_only_modules(&files);
+    let targets = records::Targets::files(&files);
     let mut calls = Calls {
         targets: records::Targets::ALL,
         matched: &mut matched,
@@ -108,7 +107,7 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
         roots: &mut roots,
     };
     for (path, text) in files {
-        if tests.contains(&path) {
+        if targets[&path].possible == 0 {
             continue;
         }
         let module = path
@@ -138,7 +137,7 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Rea
         if test_only(&file.attrs) {
             continue;
         }
-        calls.targets = records::Targets::ALL.with(&file.attrs);
+        calls.targets = targets[&path].with(&file.attrs);
         calls.scope = module;
         calls.visit_file(&file);
     }
@@ -990,6 +989,69 @@ mod tests {
              #[cfg(unix)]",
         );
         assert!(registered(roots, &covered, &child).is_empty());
+    }
+
+    #[test]
+    fn external_modules_inherit_targets_for_fields_and_calls() {
+        let child = ROW
+            .replace("poll_ms", "child")
+            .replace("main:Settings", "service/worker:Worker");
+        let key = ROW
+            .replace("poll_ms", "local")
+            .replace("main:Settings", "service:Every");
+        let list = format!("{child}\n{key}");
+        for (root, parent, binary, missing) in [
+            ("mod worker; #[cfg(unix)] mod service;", "", "", 0),
+            (
+                "mod worker; #[cfg(unix)] mod outer;",
+                "#[path = \"service.rs\"] mod service;",
+                "",
+                0,
+            ),
+            (
+                "mod worker; #[cfg(unix)] mod service;",
+                "",
+                "mod worker; #[cfg(windows)] mod service;",
+                2,
+            ),
+        ] {
+            let head = Mem::new([
+                ("units/demo/src/lib.rs", root),
+                ("units/demo/src/main.rs", binary),
+                ("units/demo/src/outer.rs", parent),
+                (
+                    "units/demo/src/worker.rs",
+                    "pub struct Worker { parent: bool }",
+                ),
+                (
+                    "units/demo/src/service.rs",
+                    r#"
+                    use super::*;
+                    #[cfg(unix)] mod worker { pub struct Worker { child: bool } }
+                    struct Root { #[serde(flatten)] worker: worker::Worker }
+                    const KEY: &str = "outer";
+                    fn read() {
+                        #[cfg(unix)] const KEY: &str = "local";
+                        Every::new(file, KEY, 1, 5);
+                    }
+                "#,
+                ),
+                ("units/demo/service-readers.tsv", "demo/service:Root\t-"),
+                (LIST, list.as_str()),
+            ]);
+            let mut out = Report::new("units");
+            check(&head, &head.paths().unwrap(), &mut out).unwrap();
+            assert_eq!(out.findings().len(), missing, "{:?}", out.findings());
+            if missing > 0 {
+                for field in ["parent", "outer"] {
+                    assert!(
+                        out.findings()
+                            .iter()
+                            .any(|f| f.message.contains(&format!("field {field} ")))
+                    );
+                }
+            }
+        }
     }
 
     #[test]

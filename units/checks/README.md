@@ -206,6 +206,8 @@ only on platforms where they apply. Each field or call needs rows for
 the bindings it can reach on its own platforms. A bare key uses lexical bindings.
 `Self::KEY` looks up the associated constant.
 Each platform's reader needs rows, even when imports share a name.
+Child files inherit platform conditions from their module declarations.
+If multiple parents include a file, their platforms are combined.
 Test-only modules are excluded. Rename colliding function-local readers
 if two blocks use the same name. Review type aliases, dynamic keys,
 effective defaults, refresh behavior and reasons separately.

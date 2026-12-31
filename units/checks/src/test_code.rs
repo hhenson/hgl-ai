@@ -697,11 +697,12 @@ fn eval_cfg_with(
 // Unknown feature flags cannot prove that a binding hides a fallback.
 pub(crate) const ALL_PRODUCTION_TARGETS: u64 = (1 << (TARGETS.len() + 1)) - 1;
 
+fn production_platforms() -> impl Iterator<Item = (&'static str, &'static str)> {
+    TARGETS.iter().copied().chain([("windows", "x86_64")])
+}
+
 pub(crate) fn production_targets(expr: &str, unknown: bool) -> u64 {
-    TARGETS
-        .iter()
-        .copied()
-        .chain([("windows", "x86_64")])
+    production_platforms()
         .enumerate()
         .filter(|(_, (os, arch))| {
             eval_cfg_with(expr, false, &|_| None, os, arch).unwrap_or(unknown)
@@ -1093,6 +1094,44 @@ fn modules(path: &str, text: &str, raw: &str, is_root: bool) -> Vec<(String, usi
     candidates
 }
 
+/// Each external module and the possible and certain production targets
+/// of its declaration, including enclosing inline modules and file attributes.
+pub(crate) fn module_targets(path: &str, raw: &str) -> Vec<(String, u64, u64)> {
+    if !raw.contains("mod") && !raw.contains("include!") {
+        return Vec::new();
+    }
+    let children = modules(path, raw, raw, false);
+    if children.is_empty() {
+        return Vec::new();
+    }
+    let (text, code) = strip_comments(raw);
+    let tests = test_fn_spans(&code);
+    let mut masks = vec![(ALL_PRODUCTION_TARGETS, ALL_PRODUCTION_TARGETS); children.len()];
+    for (i, (os, arch)) in production_platforms().enumerate() {
+        for unknown in [true, false] {
+            let excluded = excluded_cfg_spans(&code, &text, |expr| {
+                requires_test(expr)
+                    || !eval_cfg_with(expr, false, &|_| None, os, arch).unwrap_or(unknown)
+            });
+            for ((_, offset), (possible, certain)) in children.iter().zip(&mut masks) {
+                if tests
+                    .iter()
+                    .chain(&excluded)
+                    .any(|(start, end)| start <= offset && offset < end)
+                {
+                    let mask = if unknown { possible } else { certain };
+                    *mask &= !(1 << i);
+                }
+            }
+        }
+    }
+    children
+        .into_iter()
+        .zip(masks)
+        .map(|((child, _), (possible, certain))| (child, possible, certain))
+        .collect()
+}
+
 /// The files that `text`, a file's test code, declares as modules.
 fn test_modules(path: &str, text: &str, raw: &str) -> impl Iterator<Item = String> {
     let binary = re!(r"^(?:units/[^/]+|kit)/tests/[^/]+\.rs$").is_match(path);
@@ -1104,19 +1143,7 @@ fn test_modules(path: &str, text: &str, raw: &str) -> impl Iterator<Item = Strin
 /// Each file with test code, cut to that code; its lines stay where they were.
 /// Test directories and modules declared only by test code count whole.
 pub fn test_code(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    collect_tests(files, test_gated).0
-}
-
-/// A settings reader counts on every production platform. A module behind
-/// any(windows, test) is a production reader even on a Unix builder.
-pub(crate) fn test_only_modules(files: &BTreeMap<String, String>) -> BTreeSet<String> {
-    collect_tests(files, requires_test).1
-}
-
-fn collect_tests(
-    files: &BTreeMap<String, String>,
-    predicate: fn(&str) -> bool,
-) -> (BTreeMap<String, String>, BTreeSet<String>) {
+    let predicate = test_gated;
     // An integration harness can include the library or import a private
     // production module. Keep scanning its test spans without treating every
     // deadline in the program under test as a test deadline.
@@ -1150,8 +1177,7 @@ fn collect_tests(
             found.insert(path, raw.clone());
         }
     }
-    seen.retain(|path| !production.contains(path));
-    (found, seen)
+    found
 }
 
 struct TargetConfig {

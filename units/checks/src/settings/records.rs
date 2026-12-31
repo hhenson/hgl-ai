@@ -151,13 +151,60 @@ impl Kind {
 type Matches = BTreeMap<String, u64>;
 
 // Unknown features allow a binding but cannot rule out a fallback.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Targets {
     pub possible: u64,
     certain: u64,
 }
 
 impl Targets {
+    // A file may have multiple parents, including both library and binary
+    // roots. Propagate their union before indexing any reader. Also scan
+    // standalone files, as the source set need not contain a crate root.
+    pub fn files(files: &BTreeMap<String, String>) -> BTreeMap<String, Self> {
+        let mut edges = BTreeMap::new();
+        let mut reach = BTreeMap::new();
+        for (path, text) in files {
+            let mut children = Vec::new();
+            for (child, possible, certain) in crate::test_code::module_targets(path, text) {
+                if files.contains_key(&child) {
+                    reach.insert(child.clone(), Self::default());
+                    children.push((child, Self { possible, certain }));
+                }
+            }
+            edges.insert(path, children);
+        }
+        let mut pending = Vec::new();
+        for path in files.keys() {
+            if crate::test_code::test_directory(path) {
+                reach.insert(path.clone(), Self::default());
+                continue;
+            }
+            if !reach.contains_key(path)
+                || path.ends_with("/src/lib.rs")
+                || path.ends_with("/src/main.rs")
+            {
+                reach.insert(path.clone(), Self::ALL);
+                pending.push(path);
+            }
+        }
+        while let Some(path) = pending.pop() {
+            let parent = reach[path];
+            for (child, targets) in &edges[path] {
+                if crate::test_code::test_directory(child) {
+                    continue;
+                }
+                let current = reach.get_mut(child).unwrap();
+                let before = *current;
+                current.include(parent.intersect(*targets));
+                if *current != before {
+                    pending.push(child);
+                }
+            }
+        }
+        reach
+    }
+
     pub const ALL: Self = Self {
         possible: ALL_PRODUCTION_TARGETS,
         certain: ALL_PRODUCTION_TARGETS,
