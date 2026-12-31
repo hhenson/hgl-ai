@@ -98,6 +98,10 @@ impl Worker {
         self.beside.builds.lock().unwrap().contains(id)
     }
 
+    pub(super) fn beside_builds(&self) -> BTreeSet<String> {
+        self.beside.builds.lock().unwrap().clone()
+    }
+
     /// Whether another process of this host runs any build.
     pub(super) fn any_beside(&self) -> bool {
         !self.beside.builds.lock().unwrap().is_empty()
