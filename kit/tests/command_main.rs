@@ -47,11 +47,6 @@ impl command::Command for Probe {
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         Some("serve" | "fail" | "progress") => return command::main(&Probe),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        Some("nofile") => {
-            raising_the_soft_limit_preserves_the_hard_limit_and_is_idempotent();
-            return ExitCode::SUCCESS;
-        }
         Some("parse") => {
             let ctx = command::parse_process(&[], &mut io::empty()).unwrap();
             assert!(!ctx.env.contains_key(std::ffi::OsStr::new("NOTIFY_SOCKET")));
@@ -59,6 +54,8 @@ fn main() -> ExitCode {
             // SAFETY: still in single-threaded startup.
             unsafe { hgl_ai_kit::service::take_socket() };
             assert!(std::env::var_os("NOTIFY_SOCKET").is_none());
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            raising_the_soft_limit_preserves_the_hard_limit_and_is_idempotent();
             return ExitCode::SUCCESS;
         }
         _ => {}
@@ -75,11 +72,6 @@ fn main() -> ExitCode {
         }
         cmd.output().unwrap()
     };
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let nofile = child("nofile", false);
-        assert!(nofile.status.success(), "{nofile:?}");
-    }
     let parsed = child("parse", false);
     assert!(parsed.status.success(), "{parsed:?}");
     let served = child("serve", false);
