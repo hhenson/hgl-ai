@@ -101,6 +101,10 @@ pub struct Options {
     /// Serde alone does not check the rules: `load_host` goes by the kit's reader.
     #[serde(default)]
     pub tuning: Tuning,
+    /// After how many seconds a control seat states again what it does, where nothing of
+    /// that changed. Not 0. Without it, [`tuning::SEAT_ALIVE_S`]. Followed as `tuning` is.
+    #[serde(default)]
+    pub seat_alive_s: Option<std::num::NonZeroU32>,
     /// How the program reaches the hub. `Bridge::start` is given its hub.
     #[serde(default)]
     pub hub: Option<kit::settings::HubSettings>,
@@ -570,6 +574,7 @@ struct RunState {
     /// This bridge was told to stop, and only ends its last turns ([`leaving`]).
     leaving: bool,
     tuning: Tuning,
+    seat_alive_s: Option<std::num::NonZeroU32>,
     /// The asks whose askers know that no report came ([`unreported`]).
     told: std::collections::BTreeSet<String>,
     /// What was read of the logins here, for the check before a turn.

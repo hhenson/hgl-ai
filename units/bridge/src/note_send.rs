@@ -4533,6 +4533,7 @@ mod relay_tests {
             file: None,
             played: None,
             played_tree: None,
+            seat_alive_s: None,
         };
         let successor = Bus {
             hub: p.connect("bridge.second"),

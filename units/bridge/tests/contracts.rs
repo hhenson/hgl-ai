@@ -177,6 +177,7 @@ fn options(dir: &Path, roles: PathBuf) -> Options {
         file: None,
         played: Some(reads(dir.into())),
         played_tree: Some(std::sync::Arc::new(no_claims)),
+        seat_alive_s: None,
     }
 }
 
@@ -723,17 +724,18 @@ async fn an_idle_control_seat_is_stated_once_while_another_works() {
     const PASSES: usize = 100;
     let mut h = H::new(json!([])).await;
     h.opts.roles = h.opts.data_dir.join("no-roles");
-    h.opts.tuning.state_beats = 2;
+    h.opts.seat_alive_s = std::num::NonZeroU32::new(60);
     let mut both = rules(json!([]));
     let mut other = both["seat"][0].clone();
     other["name"] = json!("other");
     both["seat"].as_array_mut().unwrap().push(other);
     h.change(both).await;
-    let desk = |hub: &MemoryHub| -> Vec<Value> {
+    let stated = |hub: &MemoryHub, name: &str| -> Vec<Value> {
         let seats = messages(hub, "evt.bridge.seat").into_iter();
-        let own = seats.filter(|m| m.body["seat"]["name"] == "desk");
+        let own = seats.filter(|m| m.body["seat"]["name"] == name);
         own.map(|m| m.body).collect()
     };
+    let desk = |hub: &MemoryHub| stated(hub, "desk");
     let idle = |hub: &MemoryHub| desk(hub).last().is_some_and(|b| b["state"] == "idle");
     let over = |hub: &MemoryHub| {
         let notes = messages(hub, "evt.bridge.note").into_iter();
@@ -745,6 +747,12 @@ async fn an_idle_control_seat_is_stated_once_while_another_works() {
         .until(|hub| idle(hub) && messages(hub, "evt.bridge.account").len() == 2)
         .await;
     h.check_loop(&mut running).await;
+    // The start states each seat once.
+    for name in ["desk", "other"] {
+        let own = stated(&h.p.hub, name);
+        assert_eq!(own.len(), 1, "{name}: {own:?}");
+        assert_eq!(own[0]["state"], "idle");
+    }
     let before = desk(&h.p.hub);
     let coordinator = h.p.connect("coordinator");
     for n in 0..PASSES {
@@ -764,7 +772,7 @@ async fn an_idle_control_seat_is_stated_once_while_another_works() {
     h.check_loop(&mut running).await;
     let after = desk(&h.p.hub);
 
-    // With no change it is stated again after `state_beats` beats, and not at each.
+    // With no change it is stated again after `seat_alive_s`, and not at each beat.
     let refreshes = |hub: &MemoryHub| hub.writes().iter().filter(|w| w.name == SEAT).count();
     let written = refreshes(&h.p.hub);
     h.p.clock.advance(chrono::Duration::seconds(31));
@@ -777,6 +785,15 @@ async fn an_idle_control_seat_is_stated_once_while_another_works() {
     let again = desk(&h.p.hub);
     assert_eq!(again.len(), after.len() + 1);
     assert_eq!(again.last(), after.last());
+
+    // A clock that is set back does not keep the repeat away.
+    h.p.clock.advance(chrono::Duration::hours(-1));
+    h.check_loop(&mut running).await;
+    h.p.hub.until(|hub| desk(hub).len() > again.len()).await;
+    h.check_loop(&mut running).await;
+    let back = desk(&h.p.hub);
+    assert_eq!(back.len(), again.len() + 1);
+    assert_eq!(back.last(), after.last());
     running.stop().await.unwrap();
     h.check();
 }
