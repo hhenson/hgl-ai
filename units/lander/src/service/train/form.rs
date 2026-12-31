@@ -739,7 +739,7 @@ impl Lander {
             "train queue changed"
         );
         if train.live.is_some() && active.is_none() && (gate.is_some() || recheck.is_some()) {
-            let current = self.settings.current();
+            let current = self.settings.for_repo(&lane.repo);
             ensure!(
                 (current.train_repositories.contains(&lane.repo)
                     || (current.write_v5 && lane.batch.single()))
@@ -793,12 +793,12 @@ impl Lander {
                 || (without_gate.is_some() && active.is_none() && !later);
             let mut enabled = self.check_train_enabled(&lane.repo, batch);
             if enabled.is_ok() && (replacing || (active.is_none() && recheck.is_some())) {
-                let current =
-                    Batch::for_repo(self.hub.as_ref(), &lane.repo, &self.settings.current())
-                        .await?;
+                let rules = self.settings.refresh_rules(self.hub.as_ref()).await;
+                let settings = self.settings.for_repo(&lane.repo);
+                let current = Batch::for_repo(rules, &lane.repo, &settings)?;
                 if current != (batch, lane.flow_destination)
-                    || (active.is_none()
-                        && self.settings.current().recipe_limits(&lane.repo) != limits)
+                    || self.check_train_enabled(&lane.repo, batch).is_err()
+                    || (active.is_none() && settings.recipe_limits(&lane.repo) != limits)
                 {
                     enabled = Err(anyhow::anyhow!("train admission changed"));
                 }
