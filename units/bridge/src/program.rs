@@ -212,7 +212,7 @@ fn local_checks(ctx: &command::Ctx) -> (Vec<Check>, Option<Programs>) {
 fn end(ctx: &command::Ctx, words: &[&str]) -> Result<command::Done> {
     let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
     let end = ending::parse(words, &mut contracts)?;
-    let tuning = Tuning::for_command(ctx.host_file());
+    let tuning = tuning::for_command(ctx.host_file());
     on_hub(ctx, async |hub: &Arc<dyn Hub>| {
         end.send(&**hub, &tuning).await
     })
@@ -221,7 +221,7 @@ fn end(ctx: &command::Ctx, words: &[&str]) -> Result<command::Done> {
 fn way_out(ctx: &command::Ctx, words: &[&str]) -> Result<command::Done> {
     let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
     let order = super::command::parse(words, &mut contracts)?;
-    let tuning = Tuning::for_command(ctx.host_file());
+    let tuning = tuning::for_command(ctx.host_file());
     on_hub(ctx, async |hub: &Arc<dyn Hub>| {
         order.send(&**hub, &tuning).await
     })
