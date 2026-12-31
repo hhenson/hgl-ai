@@ -25,6 +25,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What is kept from message to message.
 #[derive(Clone, Default)]
 pub struct Kept {
+    pub(super) statuses: Arc<tokio::sync::Mutex<super::status::Statuses>>,
     rows: Arc<Mutex<Rows>>,
     /// The documents of the other units.
     pub(super) sets: Arc<Sets>,
