@@ -1219,6 +1219,35 @@ async fn overall_limit_ends_prepare_and_pack_even_with_live_host_beats() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn cleanup_retries_a_busy_generation_without_touching_current_jobs() {
+    use crate::exec::{Executor, local::Local};
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let mut lane = Lane::new(site.worker.lane.cfg.clone()).await.unwrap();
+    let root = &lane.cfg.root;
+    let open = || {
+        Local::new(root.clone(), Default::default(), Default::default())
+            .toolchain_host(root.join("no-tools").into_os_string(), None)
+            .recorded_with(crate::cap::Method::Rlimit)
+            .unwrap()
+    };
+    let outgoing = open();
+    let old = root.join("fetch.1/archive");
+    fs::create_dir_all(&old).unwrap();
+    let successor = open();
+    successor.take_over(&Default::default()).unwrap();
+    let current = successor.jobs_dir().join(FIRST);
+    fs::create_dir_all(&current).unwrap();
+    lane.exec = Arc::new(successor);
+    let next = Worker::new(lane);
+    next.free_kept(site.h.as_ref(), None).await;
+    assert!(old.exists());
+    drop(outgoing);
+    next.free_kept(site.h.as_ref(), None).await;
+    assert!(!old.exists());
+    assert!(current.exists());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_successor_cannot_free_a_tree_with_an_unproven_local_writer() {
     use crate::exec::{
         local::Local,

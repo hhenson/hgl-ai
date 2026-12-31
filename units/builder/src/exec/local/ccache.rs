@@ -32,7 +32,7 @@ impl Local {
         {
             let layout = self.fetch_layout()?;
             (
-                self.profiled_sources(&layout, sources, logs, cancel)?,
+                self.profiled_sources(ws, &layout, sources, logs, cancel)?,
                 layout.sources,
             )
         } else {

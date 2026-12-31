@@ -254,6 +254,41 @@ fn a_taken_lock_is_an_answer_at_once_and_the_next_try_has_it() {
 }
 
 #[test]
+fn history_stops_at_the_first_proven_seed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = CxxStore::new(tmp.path(), "demo", 1 << 20);
+    assert!(store.pages(|_| panic!("empty index")).unwrap().is_none());
+    let tree = "a".repeat(40);
+    CxxStore::new(tmp.path(), "demo", 1 << 20)
+        .publish(&workspace(tmp.path()), &tree, true)
+        .unwrap();
+    let tip = format!("{} {tree}", "1".repeat(40));
+    let seed = store
+        .pages(|from| {
+            assert_eq!(from, "refs/heads/input");
+            Ok(tip.clone())
+        })
+        .unwrap()
+        .unwrap();
+    let newer = format!("{} {tree}", "2".repeat(40));
+    let next = store
+        .pages(|from| {
+            if from == "refs/heads/input" {
+                Ok(newer.clone())
+            } else {
+                assert_eq!(from, "2".repeat(40));
+                Ok(tip.clone())
+            }
+        })
+        .unwrap()
+        .unwrap();
+    assert_ne!(seed.commit, next.commit);
+    assert!(store.select(&tip).unwrap().is_none());
+    drop((seed, next));
+    discard(&store.root).unwrap();
+}
+
+#[test]
 fn promotions_follow_main_and_eviction_respects_readers_across_reopens() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

@@ -39,6 +39,7 @@ struct Site {
     contracts: Mutex<Contracts>,
     backend: Arc<dyn Backend>,
     phase: watch::Sender<Phase>,
+    stalled: watch::Sender<bool>,
 }
 struct Intake {
     site: Arc<Site>,
@@ -88,6 +89,7 @@ pub async fn start(
         backend: Arc::new(backend),
         contracts: Mutex::new(Contracts::built().map_err(anyhow::Error::msg)?),
         phase: watch::Sender::new(Phase::Standby),
+        stalled: watch::Sender::new(false),
     });
     let clock = hub.clock();
     let live = waits.clone();
@@ -129,6 +131,26 @@ pub async fn start(
 }
 
 impl Site {
+    fn pending(&self) -> String {
+        format!("doc.builder.windows.pending.{}.", self.host)
+    }
+
+    async fn index(&self, h: &dyn Hub, id: &str) -> Result<()> {
+        let name = format!("{}{id}", self.pending());
+        match h.doc_create(&name, json!({})).await {
+            Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn retire(&self, h: &dyn Hub, id: &str) -> Result<()> {
+        let name = format!("{}{id}", self.pending());
+        if let Some(doc) = h.doc_get(&name).await? {
+            h.doc_delete(&name, doc.revision).await?;
+        }
+        Ok(())
+    }
+
     fn activate(&self) {
         self.phase.send_if_modified(|phase| {
             if *phase != Phase::Standby {
@@ -210,7 +232,13 @@ fn transient(e: &anyhow::Error) -> bool {
 #[async_trait]
 impl Unit for Intake {
     async fn checks(&self, _: &Ctx) -> Vec<Check> {
-        if self.admitting() {
+        if *self.site.stalled.borrow() {
+            vec![Check::warn(
+                "Windows recovery",
+                "pending work stalled",
+                "check the hub",
+            )]
+        } else if self.admitting() {
             vec![Check::ok("Windows artifact builder", &self.site.host)]
         } else {
             vec![Check::ok(
@@ -338,12 +366,18 @@ impl Intake {
         // Reserve the exact durable fallback, including its event envelope.
         let mut fallback = row.clone();
         bound_inventory(h.as_ref(), &mut fallback)?;
+        // Index first. An interrupted create either left a durable build,
+        // or the unacknowledged request will be delivered again.
+        self.site.index(h.as_ref(), id).await?;
         let pending = match h.doc_create(&key, row).await {
             Ok(_) => true,
             Err(e @ (HubError::Conflict { .. } | HubError::Unreachable { .. })) => {
                 let Some(doc) = h.doc_get(&key).await? else {
                     return Err(e.into());
                 };
+                if doc.value["windows_pending"] != true || doc.value["host"] != self.site.host {
+                    self.site.retire(h.as_ref(), id).await?;
+                }
                 self.site.verify(&key, &doc.value)?;
                 ensure!(
                     crate::request::same_ask(&doc.value["asked"], &asked),
@@ -533,18 +567,63 @@ impl Worker {
         }
     }
 
+    // Only the lock holder backfills. Publish the checkpoint after every
+    // local pending row is indexed, so an interrupted scan can start over.
+    async fn recovery(&self) -> Result<Vec<String>> {
+        let h = self.hub.as_ref();
+        let ready = format!("doc.builder.windows.indexed.{}", self.site.host);
+        if h.doc_get(&ready).await?.is_none() {
+            let rows = h.doc_hold(PREFIX).await?.newest().await?;
+            for (key, doc) in rows.iter() {
+                if *self.site.phase.borrow() == Phase::Stopping {
+                    return Ok(Vec::new());
+                }
+                if doc.value["windows_pending"] == true
+                    && doc.value["host"] == self.site.host
+                    && let Some(id) = key.strip_prefix(PREFIX)
+                {
+                    self.site.index(h, id).await?;
+                }
+            }
+            h.doc_create(&ready, json!({})).await?;
+        }
+        let prefix = self.site.pending();
+        let pending = h.doc_hold(&prefix).await?.newest().await?;
+        let mut keys = Vec::new();
+        for (name, doc) in pending.iter() {
+            if *self.site.phase.borrow() == Phase::Stopping {
+                break;
+            }
+            let Some(id) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let key = format!("{PREFIX}{id}");
+            // Remove reservations without a build before opening admission.
+            if h.doc_get(&key).await?.is_none() {
+                h.doc_delete(name, doc.revision).await?;
+            } else {
+                keys.push(key);
+            }
+        }
+        Ok(keys)
+    }
+
     pub async fn run(mut self) -> Result<()> {
         let mut phase = self.site.phase.subscribe();
         let keys = loop {
             if *phase.borrow() == Phase::Stopping {
                 return Ok(());
             }
-            match self.hub.doc_keys(PREFIX).await {
+            match self.recovery().await {
                 Ok(keys) => break keys,
-                Err(HubError::Unreachable { .. }) => self.pause().await,
-                Err(e) => return Err(e.into()),
+                Err(e) if transient(&e) => {
+                    self.site.stalled.send_replace(true);
+                    self.pause().await;
+                }
+                Err(e) => return Err(e),
             }
         };
+        self.site.stalled.send_replace(false);
         self.site.activate();
         let mut keys = keys.into_iter();
         loop {
@@ -561,7 +640,11 @@ impl Worker {
             };
             let mut completed = None;
             loop {
-                match self.finish(&key, &mut completed).await {
+                let result = self.finish(&key, &mut completed).await;
+                self.site
+                    .stalled
+                    .send_replace(result.as_ref().is_err_and(transient));
+                match result {
                     Ok(()) => break,
                     Err(e) if transient(&e) => {
                         if *phase.borrow() == Phase::Stopping {
@@ -581,12 +664,13 @@ impl Worker {
 
     async fn finish(&self, key: &str, completed: &mut Option<Completed>) -> Result<()> {
         let h = &self.hub;
+        let id = key.strip_prefix(PREFIX).context("bad build key")?;
         let Some(doc) = h.doc_get(key).await? else {
-            return Ok(());
+            return self.site.retire(h.as_ref(), id).await;
         };
         let mut row = doc.value;
         if row["windows_pending"] != true || row["host"] != self.site.host {
-            return Ok(());
+            return self.site.retire(h.as_ref(), id).await;
         }
         self.site.verify(key, &row)?;
         let mut rev = doc.revision;
@@ -635,7 +719,7 @@ impl Worker {
         h.publish(event(&row)).await?;
         row.as_object_mut().unwrap().remove("windows_pending");
         h.doc_update(key, row, rev).await?;
-        Ok(())
+        self.site.retire(h.as_ref(), id).await
     }
 }
 
@@ -720,6 +804,15 @@ pub(crate) mod tests {
         let accepted = ask(&operator, "run", body.clone()).await;
         assert_eq!(accepted.state, State::Accepted, "{accepted:?}");
         service.stop().await.unwrap();
+        // Simulate a previous release with no index and a reservation
+        // interrupted before it created its build.
+        let prefix = worker.site.pending();
+        worker.site.retire(h.as_ref(), ID).await.unwrap();
+        worker
+            .site
+            .index(h.as_ref(), "20261218-171920-5d1a09")
+            .await
+            .unwrap();
         drop(worker);
         let (service, worker) = backend.open(&h).await;
         let task = tokio::spawn(worker.run());
@@ -784,6 +877,61 @@ pub(crate) mod tests {
         service.stop().await.unwrap();
         task.await.unwrap().unwrap();
         assert_eq!(backend.1.load(Ordering::SeqCst), 1);
+        assert!(h.doc_keys(&prefix).await.unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn health_reports_a_stalled_recovery() {
+        use crate::service::{Fault, Faulty};
+        let (bus, _, h) = hub();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Fixture(dir.path().into(), Default::default());
+        let faulty = Faulty::at(&h, "hold", PREFIX, Fault::Away, 1);
+        let (service, worker) = backend.open(&faulty).await;
+        let mut stalled = worker.site.stalled.subscribe();
+        let task = tokio::spawn(worker.run());
+        stalled.wait_for(|v| *v).await.unwrap();
+        let health = ask(&bus.connect("operator"), "health", json!({})).await;
+        assert!(
+            health
+                .value
+                .unwrap()
+                .to_string()
+                .contains("pending work stalled")
+        );
+        service.stop().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn only_the_first_recovery_reads_unrelated_builds() {
+        use crate::service::{Fault, Faulty};
+        let (_, _, h) = hub();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Fixture(dir.path().into(), Default::default());
+        let other = format!("{PREFIX}{ID}");
+        h.doc_create(&other, json!({"host":"other","status":"pass"}))
+            .await
+            .unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let count = reads.clone();
+            let h = Faulty::picked(&h, move |call, name, _| {
+                if matches!(call, "keys" | "hold") && name == PREFIX {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                Fault::No
+            });
+            let (service, worker) = backend.open(&h).await;
+            let mut phase = worker.site.phase.subscribe();
+            let task = tokio::spawn(worker.run());
+            phase.wait_for(|p| *p == Phase::Active).await.unwrap();
+            service.stop().await.unwrap();
+            task.await.unwrap().unwrap();
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 
     fn hub() -> (MemoryHub, hgl_ai_kit::ScriptedClock, Bus) {
@@ -926,7 +1074,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let backend = Fixture(dir.path().into(), Default::default());
         let (mut service, worker) = backend.open(&h).await;
-        let held = bus.gate(&format!("keys:{PREFIX}"));
+        let held = bus.gate(&format!("newest:{PREFIX}"));
         let drain = worker.handover();
         let task = tokio::spawn(worker.run());
         held.reached().await;

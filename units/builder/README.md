@@ -39,6 +39,10 @@ paths. The builder checks messages with the contracts that it was built with
 (#4085). It ignores a former `contracts` setting, which an older builder still
 needs. `HGL_AI_CAP` selects the cap program. Optional `sdk`, `git_urls`,
 `resources`, `rust_default` and `remote` configure the executor.
+In `[builder]`, `source_cache_bytes` bounds retained source archives or
+profiled trees (8 GiB by default). Zero keeps only active trees. Cleanup
+retries after readers release them. `cxx_history_rows` sets the number of
+first-parent commits per seed lookup page (1–65535, default 1024).
 
 ## Commands
 

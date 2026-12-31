@@ -945,6 +945,92 @@ fn claim_with(base: &Path, created: &mut dyn FnMut()) -> Result<Claim, String> {
     ))
 }
 
+/// Staging and trimming exclude each other. Concurrent stagers can
+/// still publish the same pin. A tree reader takes over before staging
+/// releases the store, and holds the tree until workspace cleanup.
+pub(super) fn staging(path: &Path) -> Result<Hold, String> {
+    let dir = open_dir(path)?;
+    rustix::fs::flock(&dir, rustix::fs::FlockOperation::LockShared)
+        .map_err(|e| format!("locking source store: {e}"))?;
+    Ok(Hold(dir))
+}
+
+pub(super) fn readers(path: &Path, sources: &[Source]) -> Result<Vec<Hold>, String> {
+    sources
+        .iter()
+        .map(|s| staging(&path.join(&s.sha256)))
+        .collect()
+}
+
+pub(super) fn reclaim(path: &Path, budget: u64) {
+    if let Err(error) = trim(path, budget) {
+        tracing::warn!(%error, "could not trim source cache");
+    }
+}
+
+fn trim(path: &Path, budget: u64) -> Result<(), String> {
+    use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, flock, openat, statat};
+    let dir = open_dir(path)?;
+    let exclusive = |fd: &Fd| match flock(fd, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(false),
+        Err(e) => Err(e.to_string()),
+    };
+    if !exclusive(&dir)? {
+        return Ok(());
+    }
+    let store = Hold(dir);
+    let mut entries = Vec::new();
+    let mut total = 0u128;
+    let items = rustix::fs::Dir::read_from(&store.0).map_err(|e| e.to_string())?;
+    for item in items {
+        let item = item.map_err(|e| e.to_string())?;
+        let name = item.file_name();
+        let bytes = name.to_bytes();
+        if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
+            continue;
+        }
+        let st = statat(&store.0, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| e.to_string())?;
+        let kind = FileType::from_raw_mode(st.st_mode);
+        let size = match kind {
+            FileType::RegularFile => st.st_size as u64,
+            FileType::Directory => {
+                let tree = openat(&store.0, name, DIR, Mode::empty()).map_err(|e| e.to_string())?;
+                let mut measured = Walk::default();
+                walk(&tree, &mut Vec::new(), &mut measured, &LIMITS)?;
+                measured.bytes
+            }
+            _ => continue,
+        };
+        total += u128::from(size);
+        entries.push((
+            st.st_mtime,
+            name.to_owned(),
+            size,
+            kind == FileType::Directory,
+        ));
+    }
+    entries.sort_unstable();
+    for (_, name, size, tree) in entries {
+        if total <= u128::from(budget) {
+            break;
+        }
+        let _held = if tree {
+            let fd =
+                openat(&store.0, name.as_c_str(), DIR, Mode::empty()).map_err(|e| e.to_string())?;
+            if !exclusive(&fd)? {
+                continue;
+            }
+            Some(Hold(fd))
+        } else {
+            None
+        };
+        crate::cache::remove_at(&store.0, &name).map_err(|e| e.to_string())?;
+        total -= u128::from(size);
+    }
+    Ok(())
+}
+
 /// Remove each directory in `base` whose lock is free: its build has ended.
 fn prune(base: &Fd) {
     use rustix::fs::{FileType, FlockOperation, Mode, flock, openat};
@@ -1116,6 +1202,35 @@ mod tests {
 
     fn log(f: &Fixture) -> String {
         fs::read_to_string(f.logs.join("fetch-download-date.log")).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_source_budget_reclaims_only_idle_digests() {
+        let f = fixture();
+        let seen = RefCell::new(Vec::new());
+        shared(&f, &mut scripted(ARCHIVE, &seen)).unwrap();
+        let tree = f.shared.join(date().sha256);
+        let first = readers(&f.shared, &[date()]).unwrap();
+        let last = readers(&f.shared, &[date()]).unwrap();
+        drop(first);
+        trim(&f.shared, 0).unwrap();
+        assert!(tree.exists());
+        drop(last);
+        trim(&f.shared, 0).unwrap();
+        assert!(!tree.exists());
+
+        let _build = per_build(&f, "build", &mut scripted(ARCHIVE, &seen)).unwrap();
+        let archive = f.archives.join(date().sha256);
+        let stale = f.archives.join(sum(b"stale"));
+        fs::write(&stale, b"stale").unwrap();
+        let staging = staging(&f.archives).unwrap();
+        trim(&f.archives, 0).unwrap();
+        assert!(archive.exists() && stale.exists());
+        drop(staging);
+        trim(&f.archives, ARCHIVE.len() as u64).unwrap();
+        assert!(!(archive.exists() && stale.exists()));
+        trim(&f.archives, 0).unwrap();
+        assert!(!archive.exists() && !stale.exists());
     }
 
     /// The shared store: the first build downloads, lists, extracts and publishes; the

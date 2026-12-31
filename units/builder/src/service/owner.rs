@@ -415,6 +415,11 @@ impl Worker {
         if !all && main.is_none() || self.handed_over() {
             return;
         }
+        let keep = all.then(|| {
+            let mut ids = self.beside_builds();
+            ids.extend(self.kept.0.lock().unwrap().keys().cloned());
+            ids
+        });
         let rest = self.cleanup_attempt(h, async {
             let writing = self
                 .slots
@@ -431,7 +436,12 @@ impl Worker {
                     } else {
                         None
                     };
-                    [None, shells.err().map(|error| error.to_string()), commands]
+                    let cleanup = keep.and_then(|ids| lane.exec.clean_older(&ids).err());
+                    [
+                        cleanup.map(|e| format!("{e:?}")),
+                        shells.err().map(|error| error.to_string()),
+                        commands,
+                    ]
                 })
                 .await?)
         });

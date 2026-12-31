@@ -1,18 +1,24 @@
 //! Mask a log of any length in bounded memory. Only a private key can reach over a line
 //! end, so whole lines are masked at a time and an open key is carried to the next ones.
-use super::{masked, masked_view, readable, xml};
+use super::xml;
+#[cfg(any(windows, test))]
+use super::{masked, masked_view, readable};
+#[cfg(any(windows, test))]
 use crate::redact::Masked;
 use regex::Regex;
+use std::sync::LazyLock;
+#[cfg(any(windows, test))]
 use std::{
     io::{self, Read, Write},
     ops::Range,
-    sync::LazyLock,
 };
 
 /// The most text masked at a time. A line that does not fit is withheld.
 pub(crate) const WINDOW: usize = 4 << 20;
+#[cfg(any(windows, test))]
 const MASK: &[u8] = b"[redacted]";
 /// Stands before text that starts inside a key. The kit's rule then finds where it ends.
+#[cfg(any(windows, test))]
 const OPEN_KEY: &str = "-----BEGIN PRIVATE KEY-----\n";
 
 // The markers of the kit's rule for a private key.
@@ -71,6 +77,7 @@ impl Key {
         };
     }
 
+    #[cfg(any(windows, test))]
     fn before(&self) -> &'static str {
         if self.open { OPEN_KEY } else { "" }
     }
@@ -78,18 +85,18 @@ impl Key {
 
 /// The text as it is and with its XML entities decoded. A marker can stand in one alone.
 #[derive(Default)]
-struct Keys {
+pub(crate) struct Keys {
     raw: Key,
     decoded: Key,
     entity: String,
 }
 
 impl Keys {
-    fn open(&self) -> bool {
+    pub(crate) fn open(&self) -> bool {
         self.raw.open || self.decoded.open
     }
 
-    fn advance(&mut self, text: &str) {
+    pub(crate) fn advance(&mut self, text: &str) {
         self.raw.advance(text);
         let joined = format!("{}{text}", self.entity);
         let cut = PARTIAL_ENTITY
@@ -101,6 +108,7 @@ impl Keys {
 
     /// The masks of whole lines, as the text before them leaves the two views.
     /// `source` is the text after [`Key::before`] of the raw view.
+    #[cfg(any(windows, test))]
     fn masks<'a>(&self, source: &'a str, text: &str) -> Masked<'a> {
         if self.raw.open == self.decoded.open {
             return masked(source);
@@ -125,6 +133,7 @@ fn shortened(entity: &str) -> String {
 }
 
 /// The bytes at the end of `data` that start a character and do not complete it.
+#[cfg(any(windows, test))]
 fn split_character(data: &[u8]) -> usize {
     (1..=data.len().min(3))
         .find(|n| {
@@ -136,6 +145,7 @@ fn split_character(data: &[u8]) -> usize {
 
 /// Write the masked bytes of each range of `input` to its output. A secret across a range's
 /// edge is masked on both sides.
+#[cfg(any(windows, test))]
 pub(crate) fn mask_ranges(
     mut input: impl Read,
     window: usize,

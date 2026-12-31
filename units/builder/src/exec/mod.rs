@@ -1054,6 +1054,10 @@ pub trait Executor: Send + Sync {
     fn end_left(&self, _owner: u32) -> Result<bool, HostError> {
         Ok(false)
     }
+    /// Sweep retired local roots alongside active builds.
+    fn clean_older(&self, _keep: &std::collections::BTreeSet<String>) -> Result<(), HostError> {
+        Ok(())
+    }
     /// Remove every job directory left by an earlier run of this builder, but those named
     /// in `keep` (an outgoing builder's, hgl-ai#1122).
     fn clean_all(&self, keep: &std::collections::BTreeSet<String>) -> Result<(), HostError>;
