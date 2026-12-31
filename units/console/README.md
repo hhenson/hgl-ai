@@ -616,7 +616,7 @@ a figure. Issued sessions keep their stored expiry.
 | --- | --- | --- |
 | `first_days` | 8 | Days of first-test results shown |
 | `reads` | 16 | Concurrent event reads per turn-history request |
-| `kept` | 20000 | Cached turn events, trimmed on the next turn-history request |
+| `kept` | 20000 | Cached turn events, trimmed on the next turn-history request or cache write |
 
 ## Health of a host
 

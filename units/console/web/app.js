@@ -1095,17 +1095,20 @@ const serviceRow = (s) =>
 const shareOf = ({ share, ended }) => (ended ? `${share} of ${ended}` : "none ended");
 
 /** Its platforms stand below the whole, where there are several. */
-const firstCell = (r, span) =>
-  cell(span === "day" ? "last 24 hours" : "7 days before", null, h("span", { class: "count" }, shareOf(r[span])),
+const firstCell = (r, span, label) =>
+  cell(label, null, h("span", { class: "count" }, shareOf(r[span])),
     r.platforms.length > 1 ? r.platforms.map((p) => h("small", null, `${p.platform}: ${shareOf(p[span])}`)) : h("small", null, r.platforms[0]?.platform));
 
 function firstTestsView() {
-  const rows = model.firstTests(state.firsts, now());
+  const days = state.status?.first_days ?? model.FIRST_TEST_DAYS;
+  const earlier = days - 1;
+  const before = earlier === 1 ? "1 day before" : `${earlier} days before`;
+  const rows = model.firstTests(state.firsts, now(), days);
   return [
     h("h3", null, "First tests that failed"),
-    rows.length ? table(["Repository", "Last 24 hours", "7 days before"], rows.map((r) =>
-      h("tr", { "data-row": `first ${r.repo}` }, cell("", null, r.repo, r.undated ? h("small", null, `${r.undated} not counted, no end stated`) : null), firstCell(r, "day"), firstCell(r, "before"))), "firsts")
-      : h("p", { class: "empty card" }, state.firsts ? "No first test has ended in these eight days." : "Not read yet."),
+    rows.length ? table(["Repository", "Last 24 hours", ...(earlier ? [before] : [])], rows.map((r) =>
+      h("tr", { "data-row": `first ${r.repo}` }, cell("", null, r.repo, r.undated ? h("small", null, `${r.undated} not counted, no end stated`) : null), firstCell(r, "day", "Last 24 hours"), earlier ? firstCell(r, "before", before) : null)), "firsts")
+      : h("p", { class: "empty card" }, state.firsts ? `No first test has ended in the last ${days === 1 ? "24 hours" : `${days} days`}.` : "Not read yet."),
     h("p", { class: "quiet" }, "Of each task the first test of a change that was handed in, on each platform: how many failed, of how many that ended. Repeats, results taken over from another run, landing checks, artifact tests and runs that ended without a result are left out."),
   ];
 }

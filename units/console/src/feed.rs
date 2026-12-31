@@ -456,6 +456,7 @@ impl State {
         let first_days_changed = self.limits.first_days != limits.first_days;
         if first_days_changed {
             self.firsts_at = at;
+            self.status_at = at;
         }
         self.limits = limits;
         if self.shown == settings {
@@ -557,6 +558,7 @@ impl Feed {
                 "issue_url": s.issue_url,
                 "pr_url": s.pr_url,
                 "landed_hours": s.tuning.landed_hours,
+                "first_days": state.limits.first_days,
                 "beat_seconds": s.tuning.beat_seconds,
                 "draw_ms": s.tuning.draw_ms,
                 "glide_ms": s.tuning.glide_ms,
@@ -628,7 +630,11 @@ impl Feed {
             if refused {
                 state.status_at = at;
             }
-            let value = read.unwrap_or_default();
+            let value = match read {
+                Ok(value) => value,
+                Err(_) if doc.name == RULES => return refused || found,
+                Err(_) => None,
+            };
             // Nothing that a page was told of has changed: it does not hear of a comment
             // on an issue, or of a build that was over before.
             let told = state.docs.get(&doc.name).and_then(|e| e.value.as_ref());
@@ -824,10 +830,9 @@ struct Kept {
 impl Kept {
     /// Two pages can have read the same event at a time: it is kept once.
     fn keep(&mut self, at: At, end: Option<Ended>, most: usize) {
-        if self.ends.insert(at.clone(), end).is_some() {
-            return;
+        if self.ends.insert(at.clone(), end).is_none() {
+            self.order.push_back(at);
         }
-        self.order.push_back(at);
         self.trim(most);
     }
 
@@ -865,6 +870,11 @@ impl Turns {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn remember(&self, live: &Live, at: At, end: Option<Ended>) {
+        let mut kept = self.kept();
+        kept.keep(at, end, live.limits().kept);
+    }
+
     /// How many turns of the task with the timeline `rows` ended, and how many of them at
     /// their time limit. Each is known by its ID, so an event that came twice counts once. A
     /// turn in which no model ran is none. `unread`: the events that the hub does not give.
@@ -873,7 +883,7 @@ impl Turns {
         &self,
         hub: &dyn Hub,
         rows: &[Value],
-        limits: Limits,
+        live: &Live,
     ) -> Result<Value, HubError> {
         let named: BTreeSet<At> = (rows.iter())
             .filter(|r| r["kind"] == TURN)
@@ -885,7 +895,7 @@ impl Turns {
         let (mut ends, mut new) = (Vec::new(), Vec::new());
         {
             let mut kept = self.kept();
-            kept.trim(limits.kept);
+            kept.trim(live.limits().kept);
             for at in named {
                 match kept.ends.get(&at) {
                     Some(end) => ends.push(end.clone()),
@@ -903,7 +913,7 @@ impl Turns {
             });
             Ok::<_, HubError>(found.map(|m| ((seq, id), Ended::of(&m.body))))
         });
-        let mut events = futures::stream::iter(events).buffered(limits.reads);
+        let mut events = futures::stream::iter(events).buffered(live.limits().reads);
         let mut unread = 0;
         while let Some(event) = events.next().await {
             let Some((at, end)) = event? else {
@@ -911,7 +921,7 @@ impl Turns {
                 continue;
             };
             ends.push(end.clone());
-            self.kept().keep(at, end, limits.kept);
+            self.remember(live, at, end);
         }
         let ids = |limited: bool| -> BTreeSet<&str> {
             (ends.iter().flatten())
@@ -1021,7 +1031,7 @@ mod tests {
         };
         put(
             1,
-            json!({"console": {
+            json!({"queue_priority": ["demo"], "console": {
                 "draw_ms": 0, "first_days": 3, "reads": 4, "kept": 50, "port": 80,
                 "sign_in": {"figures": {"session_days": 7}, "dir": "from-rules"}
             }}),
@@ -1041,6 +1051,8 @@ mod tests {
         );
         let (at, page) = feed.since(0, Time::UNIX_EPOCH);
         assert_eq!(page["status"]["draw_ms"], 0);
+        assert_eq!(page["status"]["first_days"], 3);
+        assert_eq!(page["docs"][RULES]["queue_priority"][0], "demo");
         assert_eq!(page["first_tests"], json!([]));
         assert!(page["docs"][landed].is_null());
 
@@ -1053,8 +1065,13 @@ mod tests {
         assert_eq!(live.now(), good);
         assert_eq!(live.limits().first_days, 3);
         assert!(feed.check().detail.contains(RULES));
+        assert_eq!(feed.doc(RULES).unwrap()["queue_priority"][0], "demo");
+        assert!(feed.since(at, now).1["docs"].get(RULES).is_none());
 
-        put(3, json!({"console": {"reads": 2, "landed_hours": 240}}));
+        put(
+            3,
+            json!({"queue_priority": ["demo"], "console": {"reads": 2, "landed_hours": 240}}),
+        );
         let effective = live.now();
         assert_eq!(effective.tuning.draw_ms, 200);
         assert_eq!(effective.sign_in.figures.session_days, 30);
@@ -1070,8 +1087,32 @@ mod tests {
         assert_eq!(page["first_tests"].as_array().unwrap().len(), 1);
         assert!(page["docs"][landed].is_object());
 
+        let (at, _) = feed.since(at, now);
+        put(
+            4,
+            json!({"queue_priority": ["demo"], "console": {
+                "reads": 2, "landed_hours": 240, "first_days": 14
+            }}),
+        );
+        let (at, page) = feed.since(at, now);
+        assert_eq!(page["status"]["first_days"], 14);
+
         put(0, Value::Null);
         assert_eq!(live.limits(), Limits::default());
+        assert!(feed.doc(RULES).is_none());
+        assert_eq!(feed.since(at, now).1["docs"].get(RULES), Some(&Value::Null));
+    }
+
+    #[test]
+    fn a_late_event_read_uses_the_reduced_cache_limit() {
+        let live = Live::default();
+        let turns = Turns::default();
+        let at = |n| (n, format!("e-{n}"));
+        turns.remember(&live, at(1), None);
+        live.set_rules(json!({"kept": 1}));
+        turns.remember(&live, at(2), None);
+        turns.remember(&live, at(3), None);
+        assert_eq!(turns.kept().order, [at(3)]);
     }
 
     #[test]
