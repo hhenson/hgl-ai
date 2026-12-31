@@ -1389,7 +1389,8 @@ pub trait Hub: Send + Sync {
     /// gives [Doc::is_deleted] (revision zero, value null) and the watch stays open.
     /// A purge may discard unread revisions. A bucket that is deleted and made again
     /// counts its revisions anew, so the watch then ends with an error, whatever they are:
-    /// watch and read the document again.
+    /// watch and read the document again. A NATS reconnect also ends the watch
+    /// because restoring server files can reuse a revision.
     async fn doc_watch(&self, name: &str) -> Result<Revisions>;
 
     /// [`Self::doc_watch`] of every document under `prefix`, whole tokens and a last dot

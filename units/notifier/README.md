@@ -13,11 +13,12 @@ report ("The report") and times the gates ("Gate speed").
 - Consumes `evt.coordinator.decision.v2`, `evt.roles.question.v1`,
   `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, `evt.builder.fault.v1`,
   `evt.release.published.v1`, `evt.release.stopped.v1`, `evt.watcher.stall.v2`, `evt.watcher.stall.v4`,
-  `evt.scheduler.tick.v1`, `evt.lander.landed.v1`, `evt.owner.answer.v1`, every
+  `evt.watcher.stall.v6`, `evt.scheduler.tick.v1`, `evt.lander.landed.v1`, `evt.owner.answer.v1`, every
   `evt.<unit>.override` (`override-record.v1`), `doc.rules.v2`, `doc.owner.thread.v1`,
   `doc.state.{unit.v1,pr.v1,seat.v2,host.v1,task.v1,day.v1}`, `doc.builder.build.v2`
   and `doc.tester.run.v2`.
-- Commands: `hgl-ai notifier serve`, `health [--json]`, `wakes`, `override skip|unskip MESSAGE --reason ...`;
+- Commands: `hgl-ai notifier serve`, `health [--json]`, `wakes`, `tasks ID`,
+  `override skip|unskip MESSAGE --reason ...`;
   `hgl-ai report post`, `report list`, `report show`.
 
 ## What is sent
@@ -57,6 +58,17 @@ bounded so oversized unknown fields on an event cannot evict active deduplicatio
   up to `stall_repeat_max_seconds`. Where a `wakes` row at stage `instead` holds the item for
   the deputy, no reminder goes out while the hold is active and the repeat wait starts after the
   hold ends.
+- **Turns at the time limit.** `turns_at_limit` (v6) is one message for a host, with the count,
+  the period and the tasks. Its key is the host and `turn`, the turn that reached the number. It
+  is told once for that key and has no reminder. `doc.notifier.stall-told.<digest>`, private to
+  this unit, records the key and the tasks. An event that the hub took more than 14 days after
+  its `since` is not told: the hub no longer holds the end of that turn. It holds an event for 14
+  days, so a start deletes a record after 28 days, when no event that could be told again is left.
+  A later crossing has another `turn`, and is told. Tasks that do not fit in `title_chars` go
+  whole on a second line, which leaves room for the deputy's message. The rest is counted, and
+  `hgl-ai notifier tasks ID`, named there, shows all. A link of more than 1000 bytes is left out.
+- **Reader checks.** What the v6 schema cannot say is checked here, and an event that breaks it
+  is refused ([contracts](../../contracts/README.md)).
 - **Re-notification on ticks.** On each fresh `evt.scheduler.tick.v1` of schedule `watch` (not
   past `not_after`), each tracked stall is verified against its current `doc.state.*` document
   where one backs it (`doc.state.pr`, `doc.state.seat`, `doc.state.host`, `doc.state.task`). If
@@ -82,8 +94,8 @@ A hub that already has a rules document keeps its own rows. `hgl-ai rules set ur
 The health check `urgent` lists the events of the rows, and those that this version does not
 read.
 
-A title is one line, bounded, with known secrets and home paths masked, since it leaves the
-fleet. No context is sent. The link is the question's thread on the console, or else the
+A title is one line, but for the tasks of `turns_at_limit`. It is bounded, with known secrets
+and home paths masked, since it leaves the fleet. No context is sent. The link is the question's thread on the console, or else the
 issue or pull request, or else the console.
 
 ### A release

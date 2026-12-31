@@ -60,6 +60,8 @@ test `MemoryHub::remake_stream` does that, and `cut("stream:<stream>", n)` fails
 again, or put back from an older copy, its revisions start again, so the watch ends with
 an error and never goes on in the new one: open another and read the document again. Only
 its consumer lost, a watch goes on after the last revision that it gave.
+On reconnect the watch ends with an error because restored files can reuse both
+the creation time and revision. A fetch rebuilds its index on the new connection.
 `Hub::doc_watch_all("doc.state.task.")` does the same for every document under a prefix,
 with one reader on the hub: the current value of each, then each write and deletion.
 
@@ -199,6 +201,10 @@ relay (`cmd.bridge.relay.v2`), with the token of `HGL_AI_NOTE_TOKEN`: `settings`
 called and no credential is read. Without it `settings` gives the hub, as in every turn of
 v2. A relay that is named and cannot be used is an error. A service connects by itself and
 never calls this.
+
+Each relay document read or list has 30 seconds to connect and get an answer.
+Set `HGL_AI_RELAY_READ_WAIT_S` to a positive whole number of seconds to change
+that limit. Expiry gives `Unreachable`. Requests keep their own deadlines.
 
 | Through the relay | |
 | --- | --- |
