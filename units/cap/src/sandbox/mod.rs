@@ -876,11 +876,13 @@ impl Launch {
         }
         let mut path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
         // The builder and the tester give their steps the tools that they chose.
+        let named = std::env::var_os("DEVELOPER_DIR");
+        let selected = Path::new(seatbelt::compiler::SELECTED);
         if opts.role == Role::Seat
-            && let Some(tools) = seatbelt::compiler::find()
+            && let Some(tools) = run.compiler(named.as_deref(), selected)
         {
             let sdkroot = std::env::var_os("SDKROOT");
-            path = run.compiler(&tools, &path, sdkroot.as_deref())?;
+            path = run.use_compiler(&tools, &path, sdkroot.as_deref())?;
             run.set_env("PATH", &path);
         }
         for path in &opts.read {

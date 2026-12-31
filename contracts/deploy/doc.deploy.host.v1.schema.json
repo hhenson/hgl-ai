@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.deploy.host.<host>: what is installed on one host, for each unit. Each unit's value is v2's `DeployRecord` and `DeployState` (crates/proto/src/host.rs) with its wire names, and that unit's `Status` and `Daemon` (crates/install/src/host/agent.rs). Beside them, the running facts of v2's host report, `report_body` and `put` (crates/install/src/host.rs) under `record`: `running_version`, `running_commit`, `pid`, `started_at`, `updated_at`, `active` and `blocked`. In v2 these are the deploy agent's own process, so they stay at the top. Added: `platform`, `boot`, `boot_id`, and `build`, `prior_build` and `without` for each unit. Left out: none. A unit's version (`installed`, `prior`, `work`, the keys of `failed`, `status.installed` and `previous`) is the commit of `main` that last changed it (page 5); v2's were release versions. A unit's record requires what v2's `DeployRecord` decodes without a default: `last_round`, `state`, `failed`, `seconds`, `since_us`. Key: the host.",
+  "description": "doc.deploy.host.<host>: what is installed on one host, for each unit. Each unit's value is v2's `DeployRecord` and `DeployState` (crates/proto/src/host.rs) with its wire names, and that unit's `Status` and `Daemon` (crates/install/src/host/agent.rs). Beside them, the running facts of v2's host report, `report_body` and `put` (crates/install/src/host.rs) under `record`: `running_version`, `running_commit`, `pid`, `started_at`, `updated_at`, `active` and `blocked`. In v2 these are the deploy agent's own process, so they stay at the top. Added: `platform`, `boot`, `boot_id`, `observed`, and `build`, `prior_build` and `without` for each unit. Left out: none. A unit's version (`installed`, `prior`, `work`, the keys of `failed`, `status.installed` and `previous`) is the commit of `main` that last changed it (page 5); v2's were release versions. A unit's record requires what v2's `DeployRecord` decodes without a default: `last_round`, `state`, `failed`, `seconds`, `since_us`. Key: the host.",
   "type": "object",
   "required": [
     "running_version",
@@ -225,6 +225,29 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 128
+    },
+    "observed": {
+      "description": "Added (hgl-ai#7280): unit to what the agent found of it on this host, for a unit that the agent only observes: it gives it no order, installs nothing and keeps no prior version of it. A unit that the agent rolls is in `units` alone. One that was taken out of the agent's settings keeps a record in `units` and can be here too. A reader takes its version from here only where that record has `state` `idle`, `pending` and `installed` each absent or null, and `build` absent (it is never null). In every other case where both have it, a reader takes `units`: also for a record without `installed` that is `broken`, has an alert `pending` or still names a `build`. A unit whose version the agent cannot tell is left out. Absent from an agent that observes nothing or is older than this field, so absence does not say that a unit is not installed.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "version",
+          "where"
+        ],
+        "properties": {
+          "version": {
+            "description": "The commit of `main` that last changed the unit, as `installed` in `units`.",
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "where": {
+            "description": "Where on the host the agent found that version, for a person to read. Nothing is decided by it.",
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
     }
   }
 }

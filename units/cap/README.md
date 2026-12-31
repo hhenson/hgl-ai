@@ -279,11 +279,13 @@ step from source to program keeps its intermediate objects in `TMPDIR`, if it is
 one of Xcode or the Command Line Tools. `/usr/bin/cc` and Apple's other starters of that
 kind set `TMPDIR` back to the account's directory, so there such a run is refused
 (hgl-ai#6440). The builder and the tester put the real tools before `/usr/bin` on `PATH`.
-For the seat profiles, `implementor` and the like, cap does so itself, grants the tools to
-read and sets `SDKROOT` unless the caller has (hgl-ai#7300). It takes the directory that
-`xcode-select -p` names, as they do. Without a usable one the run starts unchanged. A
-command that names `/usr/bin/cc`, or a login shell that puts `/usr/bin` first, still gets
-Apple's starter.
+For the seat profiles, `implementor` and the like, cap does so itself and sets
+`SDKROOT` unless the caller has (hgl-ai#7300). It takes the directory of `DEVELOPER_DIR`,
+else the one that `xcode-select` chose, else Apple's default. It grants nothing for it: with
+its links resolved the directory must be in `/Applications/Xcode.app` or in the system's
+`Library/Developer`, which every profile lets a run read. Without such a one, as with an
+Xcode of another name, the run starts unchanged. A command that names `/usr/bin/cc`, or a
+login shell that puts `/usr/bin` first, still gets Apple's starter.
 
 Cap counts and limits such a run as any other, since it is itself outside the rules. A
 plain cap inside the run cannot read its processes. Its result, time limit and stop work as
