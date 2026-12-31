@@ -1,0 +1,10 @@
+{
+  "args": ["--tests", "unit", "--times", "0", "--json"],
+  "exit": 0,
+  "result": {
+    "tests": ["unit"],
+    "times": 0,
+    "custom": false,
+    "deferred": true
+  }
+}

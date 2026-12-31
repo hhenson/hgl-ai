@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "cmd.roles.run-build: `hgl-ai roles run-build [--unit U] [--platform linux|macos|windows] [--tests A,B [--times N]] [--custom] --json` in a running turn of an implementor or a debugger (hgl-ai#7386). It gives the turn's role an ask for a build. The role sends req.builder.run after the round end has pushed the head, and the bridge stamps it. The answer starts a later turn as note.build or note.test. `--unit` and `--platform` are the implementor's: a debugger's build has the unit and the platform of its ask. `--tests` names steps of `tests.toml` to run once it has built. Without it no tests follow. `--times`, 1 to 1000 and only with `--tests`, runs each that often; 1 where absent. `--custom` is the debugger's, only with `--tests`: it compiles those tests alone against the build whose test run failed. An option that the role of the turn does not take is refused, and so is a call outside a turn. No v2 type.",
+  "type": "object",
+  "properties": {
+    "args": {
+      "description": "The arguments after the command's name.",
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "exit": {"type": "integer", "minimum": 0, "maximum": 255}
+  },
+  "required": ["args", "exit"],
+  "oneOf": [
+    {
+      "description": "The role has the ask. Nothing is built or sent yet.",
+      "properties": {
+        "exit": {"const": 0},
+        "result": {
+          "description": "The ask as the role took it. A field other than `deferred` is absent, null or empty where the caller did not name it.",
+          "type": "object",
+          "properties": {
+            "deferred": {
+              "description": "The ask waits for the push at the round end. This is no build result.",
+              "const": true
+            },
+            "unit": {"type": ["string", "null"], "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+            "platform": {"enum": ["linux", "macos", "windows", null]},
+            "tests": {
+              "type": ["array", "null"],
+              "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
+            },
+            "times": {"type": ["integer", "null"], "minimum": 1, "maximum": 1000},
+            "custom": {"type": ["boolean", "null"]}
+          },
+          "required": ["deferred"]
+        }
+      },
+      "required": ["result"]
+    },
+    {
+      "description": "Refused, or failed. After a refusal the role has no new ask. Where the answer was lost, `error` says so and the role may have the ask.",
+      "properties": {
+        "exit": {"const": 1},
+        "result": {
+          "type": "object",
+          "properties": {
+            "error": {"description": "The reason, for a person.", "type": "string", "minLength": 1}
+          },
+          "required": ["error"]
+        }
+      },
+      "required": ["result"]
+    },
+    {
+      "description": "Usage error in the common flags. The reason goes to stderr.",
+      "properties": {
+        "exit": {"const": 2},
+        "result": {"enum": []}
+      }
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "args": ["--unit", "demo", "--platform", "linux", "--tests", "unit,contracts", "--times", "3", "--json"],
+  "exit": 0,
+  "result": {
+    "unit": "demo",
+    "platform": "linux",
+    "tests": ["unit", "contracts"],
+    "times": 3,
+    "custom": false,
+    "deferred": true
+  }
+}
