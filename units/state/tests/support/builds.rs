@@ -736,3 +736,34 @@ async fn a_skipped_result_does_not_end_its_build() {
         assert!(!saved::entries(&counted).contains(&1), "{refused}");
     }
 }
+
+/// Two builds of one task end after the same event. The task builds until the last end,
+/// whichever ID comes first.
+#[tokio::test]
+async fn builds_that_end_after_one_event_end_in_the_order_of_their_ends() {
+    for last_sorts_first in [false, true] {
+        let mut b = Begun::new().await;
+        let first = b.id.clone();
+        let second = if last_sorts_first {
+            "20200101-000000-aaaaaa"
+        } else {
+            "20991231-235959-ffffff"
+        };
+        assert_eq!(second < first.as_str(), last_sorts_first);
+        let [mut start, _] = operators_builds().remove(0);
+        start["env"]["id"] = json!("other-start");
+        start["body"]["work"]["id"] = json!(second);
+        b.deliver(&Projector::saving_every(1), &b.give(&start))
+            .await;
+        for id in [first.as_str(), second] {
+            b.wait(HOUR);
+            b.id = id.into();
+            b.record("pass").await;
+        }
+        b.wait(HOUR);
+        let new = Projector::saving_as("newer", 1);
+        b.deliver(&new, &b.other("last")).await;
+        assert_eq!(b.state().await, "QUEUED", "{second}");
+        assert_eq!(b.built().await, 2 * HOUR, "{second}");
+    }
+}

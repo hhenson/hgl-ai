@@ -333,7 +333,7 @@ has its result by the ID `result-<id>`:
   has ended, there is no entry. The end is then folded after the last event before it, and
   keeps its own time: the hub's time of the result, or `ended_at` of the record. A record
   without `ended_at` counts from when it was last written. Progress after the end is late
-  and does not move it.
+  and does not move it. Ends after the same event are folded in the order of their times.
 - A result or a record that names another build counts as none. With no result and no
   record that says that it ended, the build goes on.
 - A result that a skip leaves out does not end the build, and then its record does not

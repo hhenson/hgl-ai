@@ -730,9 +730,9 @@ struct Picture {
     // The builds whose result a skip leaves out: nothing else may end them. A skip or an
     // unskip reads everything, which finds them again.
     skipped_ends: BTreeSet<String>,
-    // By place, the builds that ended after that event with no entry that says so, each
-    // with the time of its end.
-    over_at: BTreeMap<u64, BTreeMap<String, String>>,
+    // By place, the builds that ended after that event with no entry that says so: the
+    // time of each end and the build, in the order of the ends.
+    over_at: BTreeMap<u64, BTreeSet<(String, String)>>,
     usual: usual::Usual,
     #[serde(skip)]
     days: days::Days,
@@ -1151,7 +1151,7 @@ impl Picture {
         // Also one whose own event this read left out.
         let later = self.over_at.split_off(&(self.through + 1));
         let due = std::mem::replace(&mut self.over_at, later);
-        for (id, at) in due.into_values().flatten() {
+        for (at, id) in due.into_values().flatten() {
             let end = Event::new(e.msg, at.max(e.at.clone()));
             let key = ("builder".to_owned(), id.clone());
             for t in self.running.remove(&key).into_iter().flatten() {
@@ -1560,7 +1560,7 @@ async fn replay(
     // discover again. Each such pass removes at least one event permanently
     // from this replay. No rows are published until the links agree.
     let mut looked = before.is_some() || picture.writer == 0;
-    let mut over = BTreeMap::<u64, BTreeMap<String, String>>::new();
+    let mut over = BTreeMap::<u64, BTreeSet<(String, String)>>::new();
     let left_out = decisions.iter().filter(|(_, (take, ..))| !take);
     let skipped_ends: BTreeSet<String> = left_out
         .filter_map(|(id, _)| id.strip_prefix(builds::RESULT).map(str::to_owned))
@@ -1622,7 +1622,7 @@ async fn replay(
                     }
                 }
                 let place = build.place(&history);
-                over.entry(place).or_default().insert(build.id, build.at);
+                over.entry(place).or_default().insert((build.at, build.id));
             }
             total = history.len();
         }
@@ -1634,8 +1634,8 @@ async fn replay(
             ended_builds: over
                 .get(&0)
                 .into_iter()
-                .flat_map(BTreeMap::keys)
-                .cloned()
+                .flatten()
+                .map(|(_, id)| id.clone())
                 .collect(),
             skipped_ends: skipped_ends.clone(),
             over_at: over.clone(),
