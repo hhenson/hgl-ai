@@ -28,6 +28,10 @@
       "const": true,
       "description": "Added (hgl-ai#6509). For a placed Ready pass, testers ensure one durable automatic release run for the build, even when its host disappeared before claiming it. Only that host executes it. After peer_grace_seconds of absence by the tester takeover rule, a peer rechecks absence and atomically ends the pending run as not-run with this flag at its current revision. A completed result or newer claim wins against that write. Never set it for a cancelled, ended or replaced task or work. Keep the build, asked.event and original ask id. The flag is permanent. No later claim, result, test note or retry against those artifacts may count. The coordinator leaves this not-run to the builders, which reconcile the document even if its event is lost (doc.builder.build.v2 replaced.ready_run)."
     },
+    "note_owed": {
+      "description": "Added (hgl-ai#7373): this run ended as `not-run` and the tester owes its asker note.test.v2. The tester writes it in the same write as that end, for no other end, and never takes it off, so it says nothing of whether the note is out. The bridge reads it: while this is the last attempt at the ask in force, a note.assign does not end the wait (doc.bridge.seat.v3 asks). Absent, as from a tester that does not send the note yet: none is owed. evt.tester.not_run does not carry it.",
+      "const": true
+    },
     "automatic_retry": {
       "description": "The coordinator requested this retry. Without this stamp a retry may be manual and the lander leaves it alone.",
       "type": "boolean"
@@ -235,7 +239,7 @@
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
     },
     "notify_parts": {
-      "description": "The asking worker or topic. A summary target, if present, must equal the target in `asked`. The reader checks the form and value even on reuse or replay. Send a completed run's test note to `env.to_parts` for a worker or topic, `env.to` for a control seat. A run that did not run gives no note but note.test.v2, to an implementor for the tests of its own `iterate` build that ended as `not-run` (hgl-ai#7373).",
+      "description": "The asking worker or topic. A summary target, if present, must equal the target in `asked`. The reader checks the form and value even on reuse or replay. Send a completed run's test note to `env.to_parts` for a worker or topic, `env.to` for a control seat. A run that did not run gives no note but note.test.v2, to an implementor whose own `iterate` build passed and whose planned test run ended as `not-run` (hgl-ai#7373).",
       "$ref": "../bridge/seat-parts.v1.schema.json",
       "properties": {"kind": {"enum": ["worker", "topic"]}, "issue": {"maximum": 18446744073709551615}}
     },

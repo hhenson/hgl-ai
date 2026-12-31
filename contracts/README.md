@@ -462,6 +462,8 @@ For Ready, a gate, a run asked for directly and every other role, a build or a r
 Deploy the readers first: the bridge, which ends the wait, roles, which shows the reason, and state, which drops the wait that it shows.
 A bridge or roles from before v2 refuses the notes, and the wait would stay.
 Then the builder and the tester send the notes.
+They write `note_owed` in the record of the build or the run with its end, so that the bridge lets no assignment end the wait before the note does.
+A record without it, from before they send, leaves that rule as it was.
 Last, the coordinator stops asking for such a build or run again.
 If it stopped before the notes are sent, the author would get neither a new try nor a note.
 Until it stops, it asks nothing once the bridge no longer lists the ask.

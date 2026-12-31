@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.tester.not_run: a run that could not run, or that `end` or a restart ended (tester card). No verdict, and no note but note.test.v2, to an implementor for the tests of its own `iterate` build that ended as `not-run` (hgl-ai#7373). The body is v2's `Summary` (`summary.v1`) as the `not-run` event carries it (`NotRunCause`), filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`. `tests.toml` whole, in `kind`, is what `file.tester.tests.v2` says in \"Which steps a run has\".",
+  "description": "evt.tester.not_run: a run that could not run, or that `end` or a restart ended (tester card). No verdict, and no note but note.test.v2, to an implementor whose own `iterate` build passed and whose planned test run ended as `not-run` (hgl-ai#7373). The body is v2's `Summary` (`summary.v1`) as the `not-run` event carries it (`NotRunCause`), filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`. `tests.toml` whole, in `kind`, is what `file.tester.tests.v2` says in \"Which steps a run has\".",
   "$ref": "../builder/summary.v1.schema.json",
   "type": "object",
   "properties": {
