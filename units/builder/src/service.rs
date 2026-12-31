@@ -519,7 +519,7 @@ impl Worker {
                 }
                 Err(HubError::Conflict { .. }) => Some(get(hub, id).await?),
                 Err(error @ HubError::Unreachable { .. }) => {
-                    // Resolve an uncertain write now. If absent, retry the same ID.
+                    // Resolve an uncertain write before handing retry back to the caller.
                     Some(hub.doc_get(&key(id)).await?.ok_or(error)?)
                 }
                 Err(error) => return Err(error.into()),
@@ -742,7 +742,10 @@ impl Worker {
                         let mut r = self.initial(h.as_ref(), &id, asked);
                         r["landing"] = issue.into();
                         r["landing_seq"] = m.place.seq.into();
-                        self.submit(h.clone(), r).await?;
+                        // The event service owns retries and must be able to
+                        // mark the landing stuck for skip and unskip.
+                        let mut created = false;
+                        self.submit_once(&h, &mut r, &mut created).await?;
                     }
                     builds.push(id);
                 }
