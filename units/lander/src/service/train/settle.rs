@@ -127,18 +127,14 @@ impl Lander {
             if lane.train.as_ref().is_none_or(|train| train.live.is_some()) {
                 self.check_train_enabled(&lane.repo, lane.batch)?;
             }
-            self.terminal(r, s, ask, &judged, end, &why).await?;
+            ensure!(
+                self.terminal(r, s, ask, &judged, end, &why).await?,
+                "train queue changed"
+            );
             conflicts.insert(ask.pr);
             removed.insert(ask.request.clone());
         }
-        if !removed.is_empty() {
-            asks.retain(|(a, _)| !removed.contains(&a.request));
-            // Keep the original snapshot for the queue guard, minus our own removals.
-            let total = asks.len();
-            for (index, (_, place)) in asks.iter_mut().enumerate() {
-                *place = (index + 1, total);
-            }
-        }
+        compact(asks, &removed);
         Ok(())
     }
 
@@ -213,5 +209,17 @@ impl Lander {
         }
         let j = self.journal(slot, repo, figures).await?;
         self.drain_train(j, repo).await
+    }
+}
+
+/// Keep the original queue snapshot, minus only our own refusals.
+pub(super) fn compact(asks: &mut Vec<(LandAsk, (usize, usize))>, removed: &BTreeSet<String>) {
+    if removed.is_empty() {
+        return;
+    }
+    asks.retain(|(a, _)| !removed.contains(&a.request));
+    let total = asks.len();
+    for (index, (_, place)) in asks.iter_mut().enumerate() {
+        *place = (index + 1, total);
     }
 }

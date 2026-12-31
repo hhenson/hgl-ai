@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000602",
+    "kind": "req.builder.override",
+    "v": 4,
+    "time": "20261231T150000Z",
+    "sender": "operator",
+    "until": "20261231T150500Z",
+    "reply": "_INBOX.operator.602",
+    "host": "host-a"
+  },
+  "body": {
+    "way": "first",
+    "item": {
+      "id": "20261231-144700-a83d2f"
+    },
+    "reason": "this fix goes before the build that was put first"
+  }
+}

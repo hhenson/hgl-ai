@@ -913,7 +913,7 @@ impl Plan {
         known
     }
 
-    // `holds` includes stopped answers still set aside for missing hosts.
+    // `holds` includes stopped answers still set aside, even after a report returns.
     fn drop_drains(&mut self, hosts: &Map<String, Host>, holds: &Map<String, Set<u64>>) {
         let all = self.fences.get_or_insert_default();
         let fences = &mut all.drains;
@@ -978,46 +978,58 @@ impl Walk {
 }
 
 impl Proof<'_> {
-    // A stopped answer set aside by the kit can still be given at its old
-    // place after the hold clears. Keep its boot evidence until then, but
-    // leave the restart decision to delivery of the answer itself.
-    async fn skipped_drains(
+    // Startup can prune before the cursor has passed an event set aside
+    // by the kit. Count skipped starts only for their own host's retirement.
+    // A skipped stopped answer still needs its boot evidence and a way
+    // past the drain fence, even if the report returns before unskip.
+    async fn skipped_events(
         &self,
         p: &Plan,
         hosts: &Map<String, Host>,
         holds: &mut Map<String, Set<u64>>,
-    ) -> Result<()> {
-        let Some(fences) = &p.fences else {
-            return Ok(());
-        };
-        let missing: Set<_> = fences
-            .reported
+    ) -> Result<Map<String, u64>> {
+        let mut through: Map<_, _> = p
+            .fences
             .iter()
+            .flat_map(|f| &f.reported)
             .filter(|name| !hosts.contains_key(*name))
-            .map(String::as_str)
+            .map(|name| (name.clone(), p.seq))
             .collect();
-        if missing.is_empty() {
-            return Ok(());
+        let awaiting = p.fences.as_ref().is_some_and(|f| !f.awaited.is_empty());
+        let dropping = p
+            .drains
+            .values()
+            .any(|answers| answers.len() > p.limits.values.restarts);
+        if through.is_empty() && !awaiting && !dropping {
+            return Ok(through);
         }
         for key in self.hub.doc_keys("doc.deploy.aside.").await? {
             let Some(doc) = self.hub.doc_get(&key).await? else {
                 continue;
             };
-            let message = &doc.value["message"];
-            let body = &message["body"];
-            if message["env"]["kind"] != "evt.bridge.drain"
-                || message["env"]["v"] != 2
-                || body["outcome"] != "stopped"
-                || !doc.value["skip"].is_string()
+            if !doc.value["skip"].is_string()
                 || doc.value["unskip"]["given"] == true
+                || doc.value["place"]["stream"] != hgl_ai_kit::hub::EVENTS
             {
                 continue;
             }
-            let (Some(host), Some(id)) = (body["host"].as_str(), body["hold"].as_u64()) else {
+            let message = &doc.value["message"];
+            let env = &message["env"];
+            let body = &message["body"];
+            let Some(host) = body["host"].as_str() else {
                 continue;
             };
-            if missing.contains(host)
-                && message["env"]["sender"] == format!("bridge.{host}")
+            if string(&env["kind"]).ends_with(".up")
+                && let Some(end) = through.get_mut(host)
+                && let Some(at) = doc.value["place"]["seq"].as_u64()
+            {
+                *end = (*end).max(at);
+            }
+            if env["kind"] == "evt.bridge.drain"
+                && env["v"] == 2
+                && body["outcome"] == "stopped"
+                && env["sender"] == format!("bridge.{host}")
+                && let Some(id) = body["hold"].as_u64()
                 && !p.late_drain(host, id)
                 && !p
                     .drains
@@ -1027,7 +1039,7 @@ impl Proof<'_> {
                 holds.entry(host.into()).or_default().insert(id);
             }
         }
-        Ok(())
+        Ok(through)
     }
 
     /// Drop landings and results that no version in use needs. The caller
@@ -1107,7 +1119,7 @@ impl Proof<'_> {
             }
         }
 
-        self.skipped_drains(p, hosts, &mut holds).await?;
+        let through = self.skipped_events(p, hosts, &mut holds).await?;
         // Nothing below can fail, so the plan is never left half pruned.
         let mut fences = p.fences.take().unwrap_or_default();
         // Keep early up events until the first report. A missing host can
@@ -1144,7 +1156,7 @@ impl Proof<'_> {
             }
             // An older up can still be set aside even if none arrived.
             p.up.remove(host);
-            fences.retired_up.insert(host.clone(), p.seq);
+            raise_at(&mut fences.retired_up, host, through[host]);
             false
         });
         fences.reported.extend(hosts.keys().cloned());
@@ -2061,8 +2073,45 @@ mod tests {
     fn up(host: &str, at: u64) -> Message {
         let mut event = landing(at, "a", 1);
         event.env.kind = "evt.bridge.up".into();
+        event.env.sender = format!("bridge.{host}");
         event.body = json!({"host":host,"boot":"20261218T010000Z"});
         event
+    }
+
+    async fn set_aside(hub: &dyn Hub, event: &Message) {
+        hub.doc_create(
+            &format!("doc.deploy.aside.{}", event.env.id),
+            json!({"message":event.to_json(), "place":event.place, "skip":"skip-event"}),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_retires_a_skipped_start_beyond_the_saved_cursor() {
+        let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = memory.connect("deploy");
+        let schemas = Schemas::built().unwrap();
+        let proof = proof(&hub, &schemas);
+        let mut p = plan();
+        p.ingest(&up("other", 3), proof.repo);
+        let hosts = Map::from([("gone".into(), Host::default())]);
+        proof.prune(&mut p, &hosts).await.unwrap();
+        p.save(&hub, Revision(0)).await.unwrap();
+        let skipped = up("gone", 4);
+        set_aside(&hub, &skipped).await;
+        // Startup runs reduce before consuming another event. Only the
+        // aside knows the skipped place, and the report is already gone.
+        let (mut p, rev) = Plan::load(&hub).await.unwrap();
+        proof.reduce(&mut p).await.unwrap();
+        assert_eq!(p.seq, 3);
+        p.save(&hub, rev).await.unwrap();
+        let (mut p, _) = Plan::load(&hub).await.unwrap();
+        p.ingest(&skipped, proof.repo);
+        proof.reduce(&mut p).await.unwrap();
+        assert!(!p.up.contains_key("gone"));
+        p.ingest(&up("gone", 5), proof.repo);
+        assert_eq!(p.up["gone"]["bridge"]["seq"], 5);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2104,11 +2153,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_answered_clear_needs_up_until_the_returning_agent_finishes() {
-        answered_clear(false).await;
-        answered_clear(true).await;
+        answered_clear(false, false).await;
+        answered_clear(true, false).await;
+        answered_clear(true, true).await;
     }
 
-    async fn answered_clear(skipped: bool) {
+    async fn answered_clear(skipped: bool, returns_before_unskip: bool) {
         let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
         let hub = memory.connect("deploy");
         let schemas = Schemas::built().unwrap();
@@ -2126,8 +2176,20 @@ mod tests {
         let mut p = plan();
         let mut host = Host::default();
         host.services.insert("bridge".into());
+        if returns_before_unskip {
+            // Enough finished drains to drop a newer answer while 7 is awaited.
+            let answers = p.drains.entry("demo".into()).or_default();
+            for id in 9..=9 + limits().restarts as u64 {
+                answers.insert(id, json!({"outcome":"stopped"}));
+                host.restarts.insert(id, Restart::Done);
+            }
+        }
         let mut hosts = Map::from([("demo".into(), host)]);
         proof.prune(&mut p, &hosts).await.unwrap();
+        if returns_before_unskip {
+            assert!(p.late_drain("demo", 9));
+            assert!(!p.late_drain("demo", 7));
+        }
         // The report can disappear before either the answer or the new boot.
         proof.prune(&mut p, &Map::new()).await.unwrap();
         let mut answer = landing(2, "a", 1);
@@ -2136,15 +2198,7 @@ mod tests {
         answer.env.sender = "bridge.demo".into();
         answer.body = json!({"host":"demo","hold":7,"outcome":"stopped","boot":"20261218T000000Z"});
         if skipped {
-            hub.doc_create(
-                "doc.deploy.aside.e2",
-                json!({
-                    "message":answer.to_json(),
-                    "place":answer.place,"skip":"skip-drain"
-                }),
-            )
-            .await
-            .unwrap();
+            set_aside(&hub, &answer).await;
         } else {
             p.ingest(&answer, proof.repo);
         }
@@ -2153,14 +2207,26 @@ mod tests {
         let mut p: Plan = serde_json::from_value(json!(p)).unwrap();
         proof.prune(&mut p, &Map::new()).await.unwrap();
         assert!(p.fences.as_ref().unwrap().reported.contains("demo"));
+        hosts.get_mut("demo").unwrap().boot = "20261218T010000Z".into();
         if skipped {
             // Only unskip delivers the answer, after the new boot's up and a prune.
-            assert!(!p.drains.contains_key("demo"));
+            assert!(!p.late_drain("demo", 7));
+            if returns_before_unskip {
+                proof.prune(&mut p, &hosts).await.unwrap();
+                p = serde_json::from_value(json!(p)).unwrap();
+                assert!(!p.late_drain("demo", 7));
+            }
+            assert!(!p.drains.get("demo").is_some_and(|a| a.contains_key(&7)));
             p.ingest(&answer, proof.repo);
-            proof.prune(&mut p, &Map::new()).await.unwrap();
+            assert_eq!(p.drains["demo"][&7], answer.body);
+            if returns_before_unskip {
+                proof.prune(&mut p, &hosts).await.unwrap();
+                assert!(!p.fences.as_ref().unwrap().awaited.contains_key("demo"));
+            } else {
+                proof.prune(&mut p, &Map::new()).await.unwrap();
+            }
         }
         let host = hosts.get_mut("demo").unwrap();
-        host.boot = "20261218T010000Z".into();
         let options: Options = serde_json::from_value(json!({
             "repo":proof.repo, "host":"demo", "hub":"unused", "credential":"unused"
         }))

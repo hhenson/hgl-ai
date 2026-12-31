@@ -12,7 +12,7 @@ use futures::{StreamExt, stream::SelectAll};
 use hgl_ai_kit::{About, Check, Doc, Draft, Hub, HubError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, convert::Infallible, sync::Arc};
 
 pub(crate) const WAITS: &str = "doc.coordinator.waits";
 const TIMELINE_RULE: &str = "timeline-caught-up";
@@ -298,15 +298,46 @@ async fn behind(hub: &dyn Hub) -> Result<Vec<String>> {
 
 /// Wake each parked row, each ask, bind and operator's step that is due again,
 /// and the tasks that wait for an allowance or for the owner.
-pub async fn watch(hub: Arc<dyn Hub>, tuning: Live, kept: Kept) -> Result<()> {
+pub async fn watch(hub: Arc<dyn Hub>, tuning: Live, kept: Kept) -> Infallible {
+    use crate::{
+        again::{self, BIND, LAND, RUN, STEP},
+        allowance, question,
+    };
+    let retry = |list: &'static again::List| {
+        supervise(&hub, &tuning, list.doc, move |hub| again::watch(list, hub))
+    };
+    let questions = |hub| question::watch(hub, &tuning, kept.clone());
     tokio::select! {
-        ended = folds(hub.clone()) => ended,
-        ended = crate::again::watch(&crate::again::LAND, hub.clone()) => ended,
-        ended = crate::again::watch(&crate::again::STEP, hub.clone()) => ended,
-        ended = crate::again::watch(&crate::again::BIND, hub.clone()) => ended,
-        ended = crate::again::watch(&crate::again::RUN, hub.clone()) => ended,
-        ended = crate::question::watch(hub.clone(), tuning, kept.clone()) => ended,
-        ended = crate::allowance::watch(hub, kept) => ended,
+        never = supervise(&hub, &tuning, WAITS, folds) => never,
+        never = retry(&LAND) => never,
+        never = retry(&STEP) => never,
+        never = retry(&BIND) => never,
+        never = retry(&RUN) => never,
+        never = supervise(&hub, &tuning, question::HELD, questions) => never,
+        never = supervise(&hub, &tuning, allowance::WAITS, |hub| allowance::watch(hub, kept.clone())) => never,
+    }
+}
+
+/// Each list reopens independently. Its reader subscribes before rereading
+/// the persisted list, including changes made during the backoff.
+async fn supervise<F: Future<Output = Result<()>>>(
+    hub: &Arc<dyn Hub>,
+    tuning: &Live,
+    key: &str,
+    open: impl Fn(Arc<dyn Hub>) -> F,
+) -> Infallible {
+    let clock = hub.clock();
+    loop {
+        let why = match open(hub.clone()).await {
+            Ok(()) => "stream ended".to_owned(),
+            Err(error) => format!("{error:#}"),
+        };
+        tuning.refresh();
+        let settings = tuning.get();
+        let why = crate::redact::single_line(&why, settings.escalation_bytes);
+        eprintln!("coordinator: {key} watch failed: {why}");
+        let delay = chrono::Duration::seconds(settings.accounts_look_seconds as i64);
+        clock.until(clock.now() + delay).await;
     }
 }
 
@@ -331,7 +362,15 @@ async fn folds(hub: Arc<dyn Hub>) -> Result<()> {
                 let (task, on) = wait;
                 let watched = hub.doc_watch(&on.key(task)).await?;
                 let owned = wait.clone();
-                docs.push(watched.map(move |d| (owned.clone(), d)).boxed());
+                // SelectAll silently removes an exhausted stream. Reopen
+                // the list instead so this wait cannot lose its wake.
+                docs.push(
+                    watched
+                        .map(Some)
+                        .chain(futures::stream::once(async { None }))
+                        .map(move |d| (owned.clone(), d))
+                        .boxed(),
+                );
                 let folded = on.folded(hub.as_ref(), task).await?;
                 if folded.is_some_and(|f| f >= *through) {
                     publish(hub.as_ref(), task, *on, *through).await?;
@@ -344,6 +383,7 @@ async fn folds(hub: Arc<dyn Hub>) -> Result<()> {
                 current = Some(doc?);
             }
             Some((wait, doc)) = docs.next(), if !docs.is_empty() => {
+                let Some(doc) = doc else { return Ok(()) };
                 let doc = doc?;
                 let folded = wait.1.folded_in(hub.as_ref(), &doc).await?;
                 if let Some(through) = waits.get(&wait)

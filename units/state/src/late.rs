@@ -190,6 +190,7 @@ pub(super) async fn refold(
     new.epoch = old.epoch;
     new.last_excluded = old.last_excluded;
     new.skipped = old.skipped;
+    new.skipped_ends = old.skipped_ends;
     // A copy made while a retry was folded has the mark of that delivery.
     new.retry_after = None;
     let why = new.fold_later(hub, later, delivering, reading).await?;

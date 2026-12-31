@@ -1,0 +1,10 @@
+{
+  "name": "check",
+  "run": "sh check.sh",
+  "platforms": [
+    "linux"
+  ],
+  "needs": [
+    "resource:bad-name/plain"
+  ]
+}
