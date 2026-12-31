@@ -4,10 +4,14 @@
 //! the turn.
 //!
 //! That takes writes in several documents, and a bind can take the turn between two of them.
-//! So the first write decides it, in the seat's document: the turn has there what it took
-//! ([`mark`]). From then on whoever finds the turn, this bridge at a later try, the next one or
+//! So the first write decides it, in the seat's document ([`mark`]): the seat waits again, and
+//! the turn has there what is still to be given back. From then on whoever finds the turn, this bridge at a later try, the next one or
 //! a bind, carries that through ([`reopen`], then [`take`]) and never takes it for one that
 //! ran. A bind that was first took the turn out, and the mark is never written.
+//!
+//! An open note can be moved to another seat, which ends the wait that it answers here. So no
+//! note is open before each such wait is back, also that of a topic's control seat, and none is
+//! put back after.
 use super::*;
 use bindings::list;
 
@@ -16,9 +20,12 @@ const MARK: &str = "given_back";
 /// What the admission of a turn took.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, Deserialize)]
 pub(super) struct Undo {
-    /// The asks that its note ended, as the seat's document had them.
+    /// The asks that its note ended, as the seat's document had them. The mark has none: they
+    /// are back with it.
+    #[serde(default, skip_serializing)]
     pub asks: Vec<Value>,
-    /// The same of the control seat of a topic.
+    /// The same of the control seat of a topic. None are left in the mark once that seat waits
+    /// for them again ([`parent_waits`]).
     pub parent: Vec<Value>,
     /// The notes that it gave their end. One that runs again has it by an earlier turn.
     pub notes: Vec<Open>,
@@ -49,10 +56,19 @@ pub(super) fn marked(value: &Value) -> Result<Option<Undo>> {
     Ok(mark.map(serde_json::from_value).transpose()?)
 }
 
-/// Decide in the document's next value that its turn is given back.
+/// Decide in the document's next value that its turn is given back. The seat waits again for
+/// what the turn ended.
 pub(super) fn mark(next: &mut Value, undo: &Undo) {
     if next["turn"].get(MARK).is_none() {
         next["turn"][MARK] = json!(undo);
+        wait_again(next, &undo.asks);
+    }
+}
+
+/// Note in the next value of a topic's document that its control seat waits again.
+pub(super) fn parent_waits(next: &mut Value) {
+    if let Some(mark) = next["turn"].get_mut(MARK) {
+        mark["parent"] = json!([]);
     }
 }
 
@@ -75,9 +91,15 @@ pub(super) async fn decide(bus: &Bus, doc: &mut Record, id: &str, undo: &Undo) -
     Ok(doc.value["turn"]["id"] == id)
 }
 
-/// Take the ends by the turn `id` out of the documents of its notes. An override that let one
-/// start stands again.
-pub(super) async fn reopen(bus: &Bus, id: &Value, undo: &Undo) -> Result<()> {
+/// Take the ends by the marked turn of the document `value` out of those of its notes. An
+/// override that let one start stands again.
+pub(super) async fn reopen(bus: &Bus, value: &Value) -> Result<()> {
+    let undo = marked(value)?.context("the turn is not given back")?;
+    ensure!(
+        undo.parent.is_empty(),
+        "the control seat does not wait again yet"
+    );
+    let id = &value["turn"]["id"];
     for Open { note, overrides } in &undo.notes {
         let key = dispatch::note_key(note);
         while let Some(old) = bus.hub.doc_get(&key).await? {
@@ -101,16 +123,13 @@ pub(super) async fn reopen(bus: &Bus, id: &Value, undo: &Undo) -> Result<()> {
     Ok(())
 }
 
-/// Take the turn out of the document's next value. Of one that is given back, the seat waits
-/// again for what it ended.
+/// Take the turn out of the document's next value. The waits of one that is given back are
+/// there since the mark, and one that ended since stays so.
 pub(super) fn take(next: &mut Value) -> Result<()> {
     let undo = marked(next)?;
     next.as_object_mut().context("no document")?.remove("turn");
-    if let Some(undo) = undo {
-        wait_again(next, &undo.asks);
-        if let Some(row) = undo.again {
-            deputy::owe_again(next, row);
-        }
+    if let Some(row) = undo.and_then(|undo| undo.again) {
+        deputy::owe_again(next, row);
     }
     Ok(())
 }

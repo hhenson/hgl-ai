@@ -2919,6 +2919,11 @@ mod tests {
                 rig.memory.cut(cut, writes);
                 let finish = async || work::finish(bus, &admission.doc, id, &out, false).await;
                 assert!(finish().await.is_err(), "{cut} {writes}");
+                // The worker waits again before the note is open.
+                let left = bus.hub.doc_get(&key).await.unwrap().unwrap().value;
+                let open = note().await.get("end").is_none();
+                assert_eq!(open, writes == 1, "{cut} {writes}");
+                assert_eq!(left["asks"] == card["asks"], cut != &key || open);
                 // The last one comes with the turn gone, as where only the answer was lost.
                 for _ in 0..2 {
                     assert!(finish().await.unwrap(), "{cut} {writes}");
@@ -2927,6 +2932,25 @@ mod tests {
                     assert!(note().await.get("end").is_none(), "{cut} {writes}");
                 }
             }
+            // The open note is moved before the last write, which ends the wait: it stays so.
+            let (_, job) = admission.begin(&msg, current).await;
+            let id = (job.id.as_str(), job.id.as_str());
+            let out = TurnOut::unstarted(job.undo);
+            rig.memory.cut(&key, 1);
+            let finish = async || work::finish(bus, &admission.doc, id, &out, false).await;
+            assert!(finish().await.is_err());
+            let live = bus.hub.doc_get(&key).await.unwrap().unwrap();
+            let moved = changed(&live.value, |v| v["asks"] = json!([]));
+            bus.hub
+                .doc_update(&key, moved, live.revision)
+                .await
+                .unwrap();
+            assert!(finish().await.unwrap());
+            let live = bus.hub.doc_get(&key).await.unwrap().unwrap();
+            assert_eq!(live.value, changed(&card, |v| v["asks"] = json!([])));
+            let again = bus.hub.doc_update(&key, card.clone(), live.revision).await;
+            again.unwrap();
+
             // The next bridge finds it decided, and goes on with it.
             let (_, job) = admission.begin(&msg, current).await;
             let mut doc = Record::unknown(name);

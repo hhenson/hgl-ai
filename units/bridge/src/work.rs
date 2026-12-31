@@ -839,7 +839,7 @@ async fn put_back(
     if !give_back::decide(bus, doc, id, undo).await? {
         return give_back::over(bus, &json!(id), undo).await;
     }
-    give_back::reopen(bus, &json!(id), undo).await?;
+    give_back::reopen(bus, &doc.value).await?;
     withdraw(bus, doc, id).await?;
     Ok(true)
 }
@@ -1039,8 +1039,8 @@ pub(super) async fn cut(
         return Ok(None);
     };
     // It never ran, whatever its note says yet.
-    if let Some(undo) = give_back::marked(value)? {
-        give_back::reopen(bus, &turn["id"], &undo).await?;
+    if give_back::marked(value)?.is_some() {
+        give_back::reopen(bus, value).await?;
         return Ok(Some(Cut::Not));
     }
     if !admitted(bus, value).await? {

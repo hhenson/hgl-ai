@@ -38,6 +38,7 @@ A stop gives it back at once, and it does not count as a failure (`src/give_back
 Such a turn leaves no start and no end on the hub, and a `deliver` that let its note start stands again.
 For that a control seat's own turn states its start once its command runs.
 The first write is the decision, as `given_back` in the document's turn: a later try, the next bridge or a bind that finds it there carries it through.
+The seat waits again from that write on, and a note is open only once every seat waits again for what it answers, since a move of an open note ends such a wait.
 The health check `starts` warns while a turn waits so.
 Any other cause ends the turn as `failed`, with the reason in `error`.
 

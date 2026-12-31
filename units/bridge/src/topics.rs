@@ -327,14 +327,27 @@ async fn settle_claim(bus: &Bus, own: &Document, doc: &Document) -> Result<()> {
     let mut parent = bus.record(own).await?;
     let mut topic = doc.lock().await;
     seat::read(bus, &mut topic).await?;
-    // A turn that is given back ended nothing here: the seat waits for that again, before
-    // the note is open.
+    // A turn that is given back ended nothing here: the seat waits for that again, and only
+    // once the topic says so can the note be open.
     if let Some(undo) = give_back::marked(&topic.value)? {
+        if undo.parent.is_empty() {
+            return Ok(());
+        }
+        let id = topic.value["turn"]["id"].clone();
         let mut next = parent.value.clone();
         give_back::wait_again(&mut next, &undo.parent);
         if next != parent.value {
             parent.save(bus, next).await?;
         }
+        topic
+            .amend(bus, &|value: &Value| {
+                let mut next = value.clone();
+                if value["turn"]["id"] == id {
+                    give_back::parent_waits(&mut next);
+                }
+                Ok((next != *value).then_some(next))
+            })
+            .await?;
         return Ok(());
     }
     let claim = topic.value["turn"]["claim"].clone();
@@ -369,6 +382,44 @@ async fn settle_claim(bus: &Bus, own: &Document, doc: &Document) -> Result<()> {
         })
         .await?;
     Ok(())
+}
+
+/// Write the topic's binding as [`follow`] has it, with what becomes of its turn. `own` and
+/// `cfg`: the control seat's document and its row in the rules.
+async fn settle_binding(
+    bus: &Bus,
+    (own, cfg): (&Document, &SeatConfig),
+    doc: &Document,
+    topic: &Seat,
+    rules: &Doc,
+    life: Option<u64>,
+) -> Result<()> {
+    let now = bus.hub.clock().now();
+    loop {
+        // At each try: what the turn took of the control seat goes back by the revision that
+        // is settled here, and a stop can have marked it since the last look.
+        settle_claim(bus, own, doc).await?;
+        let value = {
+            let mut doc = doc.lock().await;
+            seat::read(bus, &mut doc).await?;
+            doc.value.clone()
+        };
+        if give_back::marked(&value)?.is_some_and(|undo| !undo.parent.is_empty()) {
+            continue;
+        }
+        let cut = work::cut(bus, &value, &rules.value, true).await?;
+        let at = rules.revision.0;
+        let Some(next) = follow(&value, topic, cfg, at, life, cut.as_ref(), now)? else {
+            return Ok(());
+        };
+        let mut doc = doc.lock().await;
+        if doc.value != value {
+            continue;
+        }
+        if doc.save_if_current(bus, next).await? {
+            return work::publish_ends(bus, &mut doc).await;
+        }
+    }
 }
 
 impl SeatRt {
@@ -523,28 +574,7 @@ impl SeatRt {
         rules: &Doc,
         life: Option<u64>,
     ) -> Result<()> {
-        settle_claim(bus, &self.doc, doc).await?;
-        let now = bus.hub.clock().now();
-        let cfg = self.cfg.clone();
-        loop {
-            let value = {
-                let mut doc = doc.lock().await;
-                seat::read(bus, &mut doc).await?;
-                doc.value.clone()
-            };
-            let cut = work::cut(bus, &value, &rules.value, true).await?;
-            let at = rules.revision.0;
-            let Some(next) = follow(&value, topic, &cfg, at, life, cut.as_ref(), now)? else {
-                return Ok(());
-            };
-            let mut doc = doc.lock().await;
-            if doc.value != value {
-                continue;
-            }
-            if doc.save_if_current(bus, next).await? {
-                return work::publish_ends(bus, &mut doc).await;
-            }
-        }
+        settle_binding(bus, (&self.doc, &self.cfg), doc, topic, rules, life).await
     }
 
     /// A cleared topic leaves the list that a new session is given.
@@ -1145,56 +1175,143 @@ mod tests {
         assert!(opens(&over, LIFE + 1, 21));
     }
 
-    /// hgl-ai#7576: the control seat waits again only for what a turn that is given back ended.
-    /// Of one that a bind took first, its topic has no turn, and so the reply stands.
-    #[tokio::test(start_paused = true)]
-    async fn a_seat_waits_again_only_once_its_topics_turn_is_given_back() {
-        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
-        let bus = Bus {
-            hub: p.connect("bridge.one"),
-            contracts: Arc::new(Mutex::new(p.contracts)),
-            publications: Default::default(),
-            bound: Default::default(),
-            senders: Default::default(),
-            link: None,
-        };
-        let (desk, name) = ("doc.bridge.seat.control.desk", "topic.desk.demo.12");
-        let (ask, id) = (
-            json!({"id":"ask-a","kind":"question"}),
-            "20261224T000000Z-one-desk-1",
-        );
-        let own = json!({"seat":{"kind":"control","name":"desk"},"serving":"one","asks":[]});
-        let revision = bus.hub.doc_create(desk, own.clone()).await.unwrap();
-        let own: Document = Arc::new(tokio::sync::Mutex::new(Record {
-            name: desk.into(),
-            revision: Some(revision),
-            value: own,
-            writing: None,
-        }));
-        let card = json!({"seat":topic(),"repo":"demo","issue":12,"asks":[],
-            "bindings":[{"number":1,"host":"one","account":"login","model":"model-a"}]});
-        let key = seat::document(name);
-        let revision = bus.hub.doc_create(&key, card.clone()).await.unwrap();
-        let doc = Arc::new(tokio::sync::Mutex::new(Record::unknown(name)));
-        let undo = give_back::Undo {
-            parent: vec![ask.clone()],
-            ..Default::default()
-        };
-        for there in [false, true] {
-            if there {
-                let mut runs = card.clone();
-                runs["turn"] = json!({"id":id,"started_at":"20261224T000000Z","notes":["one"],
-                    "binding":1,"end_id":"end"});
-                bus.hub.doc_update(&key, runs, revision).await.unwrap();
-            }
-            let decided = give_back::decide(&bus, &mut *doc.lock().await, id, &undo).await;
-            assert_eq!(decided.unwrap(), there);
-            for _ in 0..2 {
-                settle_claim(&bus, &own, &doc).await.unwrap();
-                let expected = if there { json!([ask]) } else { json!([]) };
-                let live = bus.hub.doc_get(desk).await.unwrap().unwrap().value;
-                assert_eq!(live["asks"], expected);
+    /// A control seat that waits for nothing, a topic of it whose turn on the note `one` ended
+    /// the wait `ask-a`, and what gives that back.
+    struct Given {
+        hub: kit::hub::memory::MemoryHub,
+        bus: Bus,
+        own: Document,
+        doc: Document,
+        undo: give_back::Undo,
+    }
+
+    const DESK: &str = "doc.bridge.seat.control.desk";
+    const TOPIC: &str = "topic.desk.demo.12";
+    const TURN: &str = "20261224T000000Z-one-desk-1";
+
+    impl Given {
+        async fn new() -> Self {
+            let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+            let bus = Bus {
+                hub: p.connect("bridge.one"),
+                contracts: Arc::new(Mutex::new(p.contracts)),
+                publications: Default::default(),
+                bound: Default::default(),
+                senders: Default::default(),
+                link: None,
+            };
+            let own = json!({"seat":{"kind":"control","name":"desk"},"serving":"one","asks":[]});
+            let revision = bus.hub.doc_create(DESK, own.clone()).await.unwrap();
+            let own = Arc::new(tokio::sync::Mutex::new(Record {
+                name: DESK.into(),
+                revision: Some(revision),
+                value: own,
+                writing: None,
+            }));
+            let card = json!({"seat":topic(),"repo":"demo","issue":12,"asks":[],"turns":[],
+                "bindings":[{"number":1,"host":"one","account":"login","model":"model-a"}],
+                "turn":{"id":TURN,"started_at":"20261224T000000Z","notes":["one"],"answers":[],
+                    "binding":1,"end_id":"end"}});
+            let key = seat::document(TOPIC);
+            bus.hub.doc_create(&key, card).await.unwrap();
+            let note = json!({"seat":topic(),"note":"one","seq":1,
+                "end":{"kind":"turn","turn":TURN,"at":"20261224T000000Z"}});
+            let key = dispatch::note_key("one");
+            bus.hub.doc_create(&key, note).await.unwrap();
+            let mut undo = give_back::Undo {
+                parent: vec![json!({"id":"ask-a","kind":"question"})],
+                ..Default::default()
+            };
+            undo.note("one", &Value::Null);
+            Self {
+                hub: p.hub,
+                bus,
+                own,
+                doc: Arc::new(tokio::sync::Mutex::new(Record::unknown(TOPIC))),
+                undo,
             }
         }
+
+        async fn live(&self, key: &str) -> Value {
+            self.bus.hub.doc_get(key).await.unwrap().unwrap().value
+        }
+
+        /// As the turn's own bridge writes it, which has another copy of the document.
+        async fn decide(&self) {
+            let mut doc = Record::unknown(TOPIC);
+            let there = give_back::decide(&self.bus, &mut doc, TURN, &self.undo).await;
+            assert!(there.unwrap());
+        }
+    }
+
+    /// hgl-ai#7576: a stop marks the turn between two steps of the bind that follows the seat:
+    /// before the revision that it settles is read, or before its write.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_marked_while_its_topic_is_bound_leaves_the_seat_its_wait() {
+        let key = seat::document(TOPIC);
+        for (point, nth) in [("get", 2), ("put", 1)] {
+            let g = Given::new().await;
+            let rules = g.hub.connect("rules");
+            rules.doc_create(RULES, json!({})).await.unwrap();
+            let rules = g.bus.hub.doc_get(RULES).await.unwrap().unwrap();
+            let cfg = SeatConfig {
+                name: "desk".into(),
+                role: "designer".into(),
+                binding: json!({"host":"one","account":"other","model":"model-a"}),
+                text: String::new(),
+            };
+            let gates: Vec<_> = (0..nth)
+                .map(|_| g.hub.gate(&format!("{point}:{key}")))
+                .collect();
+            let topic = topic();
+            let bound = settle_binding(&g.bus, (&g.own, &cfg), &g.doc, &topic, &rules, None);
+            let mut bound = std::pin::pin!(bound);
+            for (n, gate) in gates.iter().enumerate() {
+                tokio::select! {
+                    () = gate.reached() => {}
+                    done = &mut bound => panic!("{point}: over before: {done:?}"),
+                }
+                if n + 1 == nth {
+                    g.decide().await;
+                }
+                gate.open();
+            }
+            bound.await.unwrap();
+            assert_eq!(g.live(DESK).await["asks"], json!(g.undo.parent), "{point}");
+            let doc = g.live(&key).await;
+            assert!(doc.get("turn").is_none(), "{point}");
+            assert_eq!(doc["turns"], json!([]), "{point}");
+            assert_eq!(doc["bindings"][1]["account"], "other", "{point}");
+            let note = g.live(&dispatch::note_key("one")).await;
+            assert!(note.get("end").is_none(), "{point}");
+        }
+    }
+
+    /// The note stays shut until its control seat waits again. A move that takes it then ends
+    /// that wait for good.
+    #[tokio::test(start_paused = true)]
+    async fn a_seat_waits_again_once_and_before_its_topics_note_is_open() {
+        let g = Given::new().await;
+        // Unmarked, the turn has what it took.
+        settle_claim(&g.bus, &g.own, &g.doc).await.unwrap();
+        assert_eq!(g.live(DESK).await["asks"], json!([]));
+        g.decide().await;
+        let marked = g.live(&seat::document(TOPIC)).await;
+        assert!(give_back::reopen(&g.bus, &marked).await.is_err());
+        let key = dispatch::note_key("one");
+        assert!(g.live(&key).await.get("end").is_some());
+
+        settle_claim(&g.bus, &g.own, &g.doc).await.unwrap();
+        assert_eq!(g.live(DESK).await["asks"], json!(g.undo.parent));
+        let marked = g.live(&seat::document(TOPIC)).await;
+        give_back::reopen(&g.bus, &marked).await.unwrap();
+        assert!(g.live(&key).await.get("end").is_none());
+        let mut own = g.bus.record(&g.own).await.unwrap();
+        let mut next = own.value.clone();
+        next["asks"] = json!([]);
+        own.save(&g.bus, next).await.unwrap();
+        drop(own);
+        settle_claim(&g.bus, &g.own, &g.doc).await.unwrap();
+        assert_eq!(g.live(DESK).await["asks"], json!([]));
     }
 }

@@ -795,7 +795,7 @@ impl<'a> Draw<'a> {
         // that seat's to write, so there the turn stays for it.
         if let Some(undo) = give_back::marked(&with)?.filter(|_| reads) {
             if undo.parent.is_empty() {
-                give_back::reopen(self.bus, &with["turn"]["id"], &undo).await?;
+                give_back::reopen(self.bus, &with).await?;
                 give_back::take(&mut with)?;
             }
             self.next = with;

@@ -1472,6 +1472,10 @@ mod tests {
                     .finish(&rig.bus, Ok(TurnOut::unstarted(undo)))
                     .await;
                 assert_eq!(done.is_ok(), writes == 9, "{cut} {writes}");
+                // The seat waits again before a note of it is open.
+                let doc = rig.bus.hub.doc_get(&name).await.unwrap().unwrap().value;
+                let waits = doc["asks"] == json!([ask]);
+                assert_eq!(waits, (cut, writes) != (&name, 0), "{cut} {writes}");
                 while rig.seat.done.is_some() {
                     let _ = rig.seat.end(&rig.bus).await;
                 }

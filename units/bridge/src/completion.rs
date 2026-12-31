@@ -484,8 +484,8 @@ pub(super) async fn recover(
     prepared: Option<MissingStart>,
 ) -> Result<bool> {
     publish_owed(bus, doc).await?;
-    if let Some(undo) = give_back::marked(&doc.value)? {
-        carry_back(bus, doc, &undo).await?;
+    if give_back::marked(&doc.value)?.is_some() {
+        carry_back(bus, doc).await?;
         return Ok(true);
     }
     let Some(mut turn) = doc.value.get("turn").cloned() else {
@@ -530,8 +530,8 @@ pub(super) async fn recover(
 }
 
 /// Carry through that the turn of a control seat is given back, once its document says so.
-async fn carry_back(bus: &Bus, doc: &mut Record, undo: &give_back::Undo) -> Result<()> {
-    give_back::reopen(bus, &doc.value["turn"]["id"], undo).await?;
+async fn carry_back(bus: &Bus, doc: &mut Record) -> Result<()> {
+    give_back::reopen(bus, &doc.value).await?;
     let mut next = doc.value.clone();
     give_back::take(&mut next)?;
     doc.save(bus, next).await
@@ -591,7 +591,7 @@ impl SeatRt {
                 if next != doc.value {
                     doc.save(bus, next).await?;
                 }
-                carry_back(bus, &mut doc, undo).await?;
+                carry_back(bus, &mut doc).await?;
                 true
             }
             Some(undo) => give_back::over(bus, &id, undo).await?,
