@@ -131,6 +131,43 @@ fn exact_worker_starts_from_old_main_without_a_task_push() {
     assert_eq!(made["file"]["start"], f.base);
 }
 
+/// hgl-ai#7381: the note of a failed turn gave the new place its branch name.
+#[test]
+fn a_moved_task_keeps_its_branch_or_is_refused_and_never_takes_a_name_from_the_title() {
+    let f = Fixture::new();
+    f.topic();
+    second_host(&f);
+    let mut ask = exact("topic", &f.head);
+    ask["create"].as_object_mut().unwrap().remove("branch");
+    ask["create"]["title"] = "a turn of yours failed, put this right".into();
+
+    f.git
+        .run(&f.seed, ["push", "origin", "topic:refs/heads/other"])
+        .unwrap();
+    f.err(&["make"], ask.clone(), "branch-unknown");
+    assert!(!f.root.join("second/.tasks/demo-12/demo-12/src").exists());
+    f.git
+        .run(&f.seed, ["push", "origin", ":refs/heads/other"])
+        .unwrap();
+    at(&f, &f.ok(&["make"], ask.clone()), "topic", &f.head);
+    f.free(SECOND_KEY, turn("impl"));
+
+    // The place stands: its own record names the branch, wherever the forge has it now.
+    f.git.run(&f.seed, ["checkout", "topic"]).unwrap();
+    commit(&f.git, &f.seed, "newer", "newer", "newer");
+    f.git.run(&f.seed, ["push", "origin", "topic"]).unwrap();
+    at(&f, &f.ok(&["make"], ask), "topic", &f.head);
+}
+
+#[test]
+fn a_moved_task_without_work_takes_a_name_from_the_title() {
+    let f = Fixture::new();
+    second_host(&f);
+    let mut ask = exact("topic", &f.base);
+    ask["create"].as_object_mut().unwrap().remove("branch");
+    at(&f, &f.ok(&["make"], ask), "q12-fix", &f.base);
+}
+
 #[test]
 fn exact_worker_ignores_a_newer_branch_tip_on_creation_and_reuse() {
     let f = Fixture::new();

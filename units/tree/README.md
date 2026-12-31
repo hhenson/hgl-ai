@@ -58,6 +58,10 @@ commit ID in `head`. It checks that the configured origin serves the exact
 commit and fetches it into the shared clone under lock. It returns `repo` and
 `head` without opening a task checkout or taking a user claim.
 
+A writer's `make` with a `head` and no `branch` takes the branch that this host has on record for the task, else the one branch on the forge that stands at that head (hgl-ai#7381).
+Where none or several do, it is refused as `branch-unknown`.
+A name is made from the title only where the head is on `main`, or where no head is named.
+
 With `recover`, a turn that first does the round end an earlier turn of its seat owes
 takes the tree over that turn's claim, or takes a free one (hgl-ai#3088). Every other
 claim is still `in-use`. Tree does not check that the owed turn's processes have ended.

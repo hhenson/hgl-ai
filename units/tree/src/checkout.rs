@@ -597,6 +597,47 @@ impl Trees {
             && (self.is_pushed(src, base, tips)? || self.serves(src, repo, base)?))
     }
 
+    /// The branch that this host has on record for the task: its standing tree's, or the one
+    /// that a removed place had, with which a place that is opened again goes on.
+    fn own_branch(&self, p: &Place, task: &TaskKey) -> Result<Option<String>> {
+        if p.dir.join(TASK_FILE).is_file() {
+            let file = p.file(task)?;
+            if !file.review && file.branch.is_some() {
+                return Ok(file.branch);
+            }
+        }
+        Ok(p.life()?.branch)
+    }
+
+    /// The branch of a task that goes on at `head`, where neither the request nor this host
+    /// names it: the one that stands there on the forge. None where `main` has the head, so
+    /// the task has no work yet. Else its branch is not known, and no name is made up.
+    fn branch_at(&self, repo: &str, head: &str) -> Result<Option<String>> {
+        let _guard = self.lock_clone(repo)?;
+        let clone = self.ensure_clone(repo)?;
+        self.fetch_exact_head(&clone, self.layout.root(), repo, head)
+            .map_err(|error| TreeError::BranchBlocked(error.to_string()))?;
+        let (main, _) = self.pushed_heads(&clone, repo, "main")?;
+        if self.is_pushed(&clone, head, &[main])? {
+            return Ok(None);
+        }
+        let tips = self.remote_tips(&clone)?;
+        let mut there = tips.into_iter().filter(|(tip, _)| tip == head);
+        let found = match (there.next(), there.next()) {
+            (Some((_, branch)), None) => return Ok(Some(branch)),
+            (None, _) => "no branch",
+            _ => "more than one branch",
+        };
+        Err(TreeError::Refused(
+            "branch-unknown",
+            format!(
+                "the task's branch is not known on this host: the request names none, and {found} \
+                 on the forge stands at {head}. A turn on the task's last host records it, or \
+                 leave the task's branch alone at that commit"
+            ),
+        ))
+    }
+
     fn branch_for(
         &self,
         p: &Place,
@@ -607,14 +648,22 @@ impl Trees {
         let branch = match what {
             Create::Implement { title, .. } => match create.get("branch") {
                 Some(b) => parse(b)?,
-                // A place that was opened again goes on with the branch it had.
-                None => p.life()?.branch.unwrap_or_else(|| {
-                    slug::branch_name(
-                        &self.remote.branch_prefix,
-                        task.issue,
-                        &slug::note_slug(title),
-                    )
-                }),
+                None => match self.own_branch(p, task)? {
+                    Some(branch) => branch,
+                    None => {
+                        let at = match create["head"].as_str() {
+                            Some(head) => self.branch_at(&task.repo, head)?,
+                            None => None,
+                        };
+                        at.unwrap_or_else(|| {
+                            slug::branch_name(
+                                &self.remote.branch_prefix,
+                                task.issue,
+                                &slug::note_slug(title),
+                            )
+                        })
+                    }
+                },
             },
             Create::PullRequest { branch, .. } => branch.clone(),
             _ => return Err(invalid("invalid create")),
