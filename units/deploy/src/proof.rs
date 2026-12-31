@@ -77,6 +77,13 @@ pub struct Plan {
     pub requests: Requests,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings_error: Option<String>,
+    // Whether the service orders nothing by itself, and what it then would order, by unit.
+    pub hold: Hold,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub would: Map<String, Would>,
+    // The newest event at the service's start, while it still reads up to there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread: Option<u64>,
     // Signed orders from elsewhere. Our own carry a sequence instead.
     pub seen: Set<String>,
     // Absent only in a set that an older service wrote. See `load`.
@@ -1772,6 +1779,28 @@ impl Proof<'_> {
                 {
                     self.find_origin(p, &d.value).await;
                 }
+            }
+        }
+    }
+
+    /// Read the landing of each installed version that the set does not know, as where its
+    /// event was set aside. Else an older one could seem to be the newest.
+    pub(crate) async fn find_installed(&self, p: &mut Plan, hosts: &Map<String, Host>) {
+        let records = hosts.values().flat_map(|h| &h.units);
+        for (unit, r) in records {
+            let Some(installed) = &r.installed else {
+                continue;
+            };
+            let wanted = p.wanted.get(unit);
+            if wanted.is_none_or(|v| v == installed) || p.landing(unit, installed).is_some() {
+                continue;
+            }
+            let key = format!("doc.builder.build.{}", r.build);
+            let doc = self.schemas.doc(self.hub, &key, "doc.builder.build.v2");
+            if let Ok(d) = doc.await
+                && (string(&d.value["unit"]), string(&d.value["version"])) == (unit, installed)
+            {
+                self.find_origin(p, &d.value).await;
             }
         }
     }

@@ -144,6 +144,7 @@ impl Fleet {
             signer: None,
             installer: None,
             agent: None,
+            held: false,
             file: Some(file),
         };
         Self {
@@ -169,6 +170,7 @@ impl Fleet {
             hub: String::new(),
             credential: PathBuf::new(),
             agent: None,
+            held: false,
             signer: None,
             installer: None,
             file: self.opts.file.clone(),
@@ -4436,6 +4438,7 @@ async fn rules_wake_a_bridgeless_agent_without_a_release_set() {
     let dir = tempfile::tempdir().unwrap();
     // An invalid path stops at the helper boundary without starting a process.
     let opts = Options {
+        held: false,
         repo: "hgl-ai".into(),
         host: "demo".into(),
         manifests: PathBuf::new(),

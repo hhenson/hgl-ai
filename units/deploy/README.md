@@ -128,6 +128,9 @@ hold a roll, as a reader can land before its provider. Deploy status names it
 in `unprovided`, with the unit and version that consume it, while that unit
 rolls.
 
+Where nobody has the `unit.toml` of a wanted version, it holds only the units that consume a contract which its unit is known to provide, by an installed or kept version.
+`stalled` of those names the wanted version.
+
 A unit that a host only observes (Observed units, below) counts there as installed, for
 this and for the next rule. An older one holds the roll until another hand has brought it
 up to date.
@@ -258,6 +261,42 @@ in `closed`, unless the rules pin the unit at the order's version.
 `--json`). `hgl-ai deploy override skip MESSAGE --reason TEXT [--thread ID]
 [--id ID]` sets a stuck event aside, and `hgl-ai deploy override unskip
 MESSAGE --reason TEXT [--thread ID] [--id ID]` gives it again.
+
+### The first start, and one after a long stop
+
+Do this before deploy is switched on for the first time, and again after a long stop:
+
+1. Set `held = true` in `[deploy]` of the service's host file.
+2. Start the agent of each host. Each one reports what is installed there.
+3. Start the service. It reads the events that are on the hub. Until it has read the newest one that was there at its start, no tick makes a round, so nothing is ordered. `deploy status` says `Reading` meanwhile.
+4. Run `hgl-ai deploy status`. It says `Held`, and lists under `Without the hold` the order that each unit would get: `next` is the first one, and the others come `later`, one at a time. A unit that waits has its reason in the table of units, such as `installed is newer`. A unit in neither has nothing to do.
+5. Pin each unit that must not roll with `hgl-ai rules set pins.UNIT`, and look again after the next tick.
+6. Set `held = false`. The next tick gives the order that was `next`, unless an event, a pin or a report has changed since.
+
+`held` is false where it is left out.
+The service reads it again at each event, so a change needs no restart.
+A bad value or file leaves the last good one in force, and status and health say why. The service does not start with one.
+While it is held:
+
+- It reads events, saves the set and answers status and health. Health warns with `held`.
+- It gives no order, asks builder and tester for no retry and gives no rights on the hub. So `next` can still wait for its rights once the hold has ended.
+- An override goes on, with all that it needs. So does an order that was under way.
+- An ordinary request, `hgl-ai deploy rollback` too, waits, and ends after `wait` as any other. To go back at once, use `hgl-ai deploy override roll`.
+
+An older version of deploy does not know `held`, and orders.
+
+There is no command yet that sets the hold with a reason: it needs a new version of the override contract first (hgl-ai#7344).
+
+### Never an older version by itself
+
+An ordinary round never orders a version that landed before the installed one.
+`stalled` then says `installed is newer`, no way is named, and the host does not count as `behind`.
+Only a request takes a unit back: a rollback, a signed order or an override.
+What such a request rolled is still wanted on the unit's other hosts.
+
+The order of the landings is that of their events.
+Where the set does not know the landing of the installed version, deploy reads it from that version's build record.
+If the hub no longer has the event, the installed version counts as the older one.
 
 ### Rights on the hub
 

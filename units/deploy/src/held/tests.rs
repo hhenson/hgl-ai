@@ -1,0 +1,493 @@
+//! A service on a hub in memory, with a history that was there before it started.
+use super::*;
+use hgl_ai_kit::{
+    Running,
+    clock::parse_stamp,
+    hub::memory::{MemoryClient, MemoryHub},
+};
+use nkeys::KeyPair;
+use rights::{Given, Installer};
+use std::sync::Mutex;
+
+const BOOT: &str = "20261218T020000Z";
+const PLATFORM: &str = "linux-x86_64";
+const HOST: &str = "doc.deploy.host.demo";
+
+fn example(file: &str) -> Value {
+    let path = format!("../../contracts/{file}.json");
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+fn version(n: u32) -> String {
+    n.to_string().repeat(40)
+}
+fn number(unit: &str) -> u32 {
+    if unit == "builder" { 1 } else { 2 }
+}
+fn build(unit: &str, n: u32) -> String {
+    format!("20261218-1610{}{n}-2b3c4d", number(unit))
+}
+
+/// An installer that gives every right, and says how often it was asked.
+#[derive(Default)]
+struct Asked(Mutex<usize>);
+#[async_trait::async_trait]
+impl Installer for Asked {
+    async fn give(&self, request: &Value, _: &limits::Limits) -> Result<Given> {
+        *self.0.lock().unwrap() += 1;
+        let units = request["in_use"].as_object().unwrap().values();
+        let versions = units.flat_map(|v| v.as_array().unwrap());
+        Ok(Given {
+            read: versions.map(|v| string(v).into()).collect(),
+            ..Default::default()
+        })
+    }
+}
+
+struct Farm {
+    hub: MemoryHub,
+    dir: tempfile::TempDir,
+    installer: Arc<Asked>,
+}
+
+impl Farm {
+    async fn new(held: bool) -> Self {
+        let farm = Self {
+            hub: MemoryHub::scripted().0,
+            dir: tempfile::tempdir().unwrap(),
+            installer: Arc::default(),
+        };
+        for (request, who) in [
+            ("req.deploy.roll", "operator"),
+            ("req.deploy.override", "operator"),
+            ("req.builder.again", "deploy"),
+        ] {
+            farm.hub.only(request, &[who]);
+        }
+        farm.set(&format!("held = {held}"));
+        let rules = farm.as_("rules");
+        rules.doc_create(RULES, json!({})).await.unwrap();
+        farm
+    }
+    fn as_(&self, who: &str) -> MemoryClient {
+        self.hub.connect(who)
+    }
+    fn set(&self, line: &str) {
+        let text = format!("[deploy]\nhost = 'demo'\n{line}\n");
+        std::fs::write(self.dir.path().join("host.toml"), text).unwrap();
+    }
+    async fn start(&self) -> Running {
+        let signer = KeyPair::new_user();
+        let options = Options {
+            repo: "hgl-ai".into(),
+            host: "demo".into(),
+            manifests: self.dir.path().join("archive"),
+            taken: Some(self.dir.path().join("taken")),
+            keys: proto::HostKeys {
+                install: vec![signer.public_key()],
+                restart: vec![],
+            },
+            hub: String::new(),
+            credential: PathBuf::new(),
+            signer: None,
+            installer: None,
+            agent: None,
+            held: false,
+            file: Some(self.dir.path().join("host.toml")),
+        };
+        let deploy = Deploy::new(options, signer).unwrap();
+        let deploy = deploy.with_installer(self.installer.clone());
+        let hub = Arc::new(self.as_("deploy"));
+        let boot = parse_stamp(BOOT).unwrap();
+        deploy.start(hub, boot, None).await.unwrap()
+    }
+    /// The host has these versions.
+    async fn installed(&self, units: &[(&str, u32)]) {
+        let mut host = Host {
+            running_version: "1".into(),
+            started_at: BOOT.into(),
+            updated_at: BOOT.into(),
+            platform: PLATFORM.into(),
+            boot: BOOT.into(),
+            ..Default::default()
+        };
+        for (unit, n) in units {
+            let mut r = Record {
+                build: build(unit, *n),
+                ..Default::default()
+            };
+            r.installed = Some(version(*n));
+            r.last_round = BOOT.into();
+            host.units.insert((*unit).into(), r);
+        }
+        let hub = self.as_("deploy");
+        let old = hub.doc_get(HOST).await.unwrap();
+        let revision = old.map_or(Revision(0), |d| d.revision);
+        put(&hub, HOST, json!(host), revision).await.unwrap();
+    }
+    fn manifest(&self, unit: &str, n: u32, more: &str) {
+        let dir = self.dir.path().join("archive").join(version(n)).join(unit);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = format!("name = '{unit}'\njob = 'demo'\nplatforms = ['{PLATFORM}']\n{more}\n");
+        std::fs::write(dir.join("unit.toml"), text).unwrap();
+    }
+    /// A version lands. Its build and its release tests pass.
+    async fn land(&self, unit: &str, n: u32) {
+        self.manifest(unit, n, "");
+        self.land_bare(unit, n).await;
+    }
+    /// The same, and nobody has its `unit.toml`.
+    async fn land_bare(&self, unit: &str, n: u32) {
+        let head = version(n);
+        let mut landed = example("lander/evt.lander.landed.v1.examples/ok/by-rules");
+        for key in ["resulting_main", "merge_commit"] {
+            landed["body"]["merge"][key] = json!(head);
+        }
+        landed["body"]["units"] = json!([{"unit":unit,"platforms":[PLATFORM]}]);
+        let mut about = landed["env"]["about"].clone();
+        about["head"] = json!(head);
+        let draft = Draft::new("evt.lander.landed", landed["body"].clone());
+        let draft = draft.about(serde_json::from_value(about).unwrap());
+        let event = self.as_("lander").publish(draft).await.unwrap().id;
+
+        let mut b =
+            example("builder/evt.builder.built.v1.examples/ok/gate-pass-retried")["body"].clone();
+        let asked = "builder/doc.builder.build.v2.examples/ok/queued-artifact-from-landed";
+        b["asked"] = example(asked)["asked"].clone();
+        b["asked"]["event"]["id"] = json!(event);
+        b["id"] = json!(build(unit, n));
+        b["unit"] = json!(unit);
+        b["purpose"] = json!("artifact");
+        for key in ["head", "version", "base_sha"] {
+            b[key] = json!(head);
+        }
+        for key in ["id", "unit", "head"] {
+            b["asked"]["event"]["body"][key] = b[key].clone();
+        }
+        self.result("builder", "build", "built", b).await;
+
+        let mut v = example("tester/evt.tester.verdict.v1.examples/ok/gate-pass")["body"].clone();
+        v.as_object_mut().unwrap().remove("word");
+        v["asked"] =
+            example("tester/doc.tester.run.v1.examples/ok/release-replaced")["asked"].clone();
+        v["id"] = json!(format!("20261218-1722{}{n}-9c04ee", number(unit)));
+        v["unit"] = json!(unit);
+        v["purpose"] = json!("artifact");
+        v["build"] = json!(build(unit, n));
+        for key in ["head", "base_sha"] {
+            v[key] = json!(head);
+        }
+        for key in ["unit", "purpose", "build"] {
+            v["asked"]["event"][key] = v[key].clone();
+        }
+        self.result("tester", "run", "verdict", v).await;
+    }
+    async fn result(&self, unit: &str, kind: &str, event: &str, mut doc: Value) {
+        let hub = self.as_(unit);
+        let key = format!("doc.{unit}.{kind}.{}", string(&doc["id"]));
+        hub.doc_create(&key, doc.clone()).await.unwrap();
+        doc.as_object_mut().unwrap().remove("asked");
+        if unit == "tester" {
+            doc["word"] = doc["status"].clone();
+        }
+        let draft = Draft::new(format!("evt.{unit}.{event}"), doc);
+        hub.publish(draft).await.unwrap();
+    }
+    async fn publish_tick(&self) -> String {
+        let b = example("scheduler/evt.scheduler.tick.v1.examples/ok/slot")["body"].clone();
+        let draft = Draft::new("evt.scheduler.tick", b);
+        self.as_("scheduler").publish(draft).await.unwrap().id
+    }
+    /// The set after this tick.
+    async fn after(&self, tick: &str) -> Plan {
+        use futures::StreamExt;
+        let mut sets = self.as_("deploy").doc_watch(SET).await.unwrap();
+        loop {
+            let set = sets.next().await.unwrap().unwrap().value;
+            if set["tick"] == tick {
+                return serde_json::from_value(set).unwrap();
+            }
+        }
+    }
+    async fn tick(&self) -> Plan {
+        self.after(&self.publish_tick().await).await
+    }
+    async fn command(&self, line: &str) -> Result<Value> {
+        let args: Vec<String> = line.split(' ').map(String::from).collect();
+        command(&self.as_("operator"), &args).await
+    }
+    async fn status(&self) -> String {
+        let filter = status::StatusFilter::default();
+        let hub = self.as_("operator");
+        status::query_done(&hub, &filter).await.unwrap().text
+    }
+}
+
+fn ordered(p: &Plan) -> (&str, &str, &str, &str) {
+    let op = p.flight.as_ref().expect("an order").op();
+    (&op.unit, &op.version, &op.host, &op.build)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_start_orders_nothing_from_the_past_that_it_reads() {
+    let farm = Farm::new(false).await;
+    farm.manifest("builder", 1, "");
+    farm.installed(&[("builder", 1)]).await;
+    farm.land("builder", 2).await;
+    let old = farm.publish_tick().await;
+    farm.land("builder", 3).await;
+    let running = farm.start().await;
+    let p = farm.tick().await;
+    assert_ne!(p.tick, old);
+    // One order at a time, so none was given for the version that landed first.
+    assert_eq!(p.orders, 1);
+    assert_eq!(ordered(&p).1, version(3));
+    assert!(p.unread.is_none());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tick_of_the_past_says_what_is_still_to_be_read() {
+    let farm = Farm::new(false).await;
+    farm.manifest("builder", 1, "");
+    farm.installed(&[("builder", 1)]).await;
+    farm.land("builder", 2).await;
+    farm.publish_tick().await;
+    // Not one of the events that the service takes, and the newest all the same.
+    let draft = Draft::new("evt.lander.other", json!({}));
+    let newest = farm.as_("lander").publish(draft).await.unwrap().place.seq;
+    let running = farm.start().await;
+    // Once this one is taken, the tick was too, and no newer tick has come.
+    farm.land("tester", 2).await;
+    let p = {
+        use futures::StreamExt;
+        let mut sets = farm.as_("deploy").doc_watch(SET).await.unwrap();
+        loop {
+            let set = sets.next().await.unwrap().unwrap().value;
+            if set["landed"]["tester"].is_object() {
+                break serde_json::from_value::<Plan>(set).unwrap();
+            }
+        }
+    };
+    assert_eq!(p.unread, Some(newest));
+    assert!(p.flight.is_none());
+    let text = farm.status().await;
+    let line = format!("Reading: no order before event {newest} is read");
+    assert!(text.contains(&line), "{text}");
+    assert_eq!(ordered(&farm.tick().await).1, version(2));
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_gives_no_order_and_its_end_gives_the_one_that_status_named() {
+    let farm = Farm::new(true).await;
+    for unit in ["builder", "tester"] {
+        farm.land(unit, 1).await;
+        farm.land(unit, 2).await;
+    }
+    farm.installed(&[("builder", 1), ("tester", 1)]).await;
+    let running = farm.start().await;
+    // A second look changes nothing.
+    farm.tick().await;
+    let p = farm.tick().await;
+    assert!(p.hold.held && p.flight.is_none() && p.blocked.is_none());
+    assert_eq!((p.orders, *farm.installer.0.lock().unwrap()), (0, 0));
+    let would = |unit: &str, next| Would {
+        version: version(2),
+        host: "demo".into(),
+        build: build(unit, 2),
+        next,
+    };
+    let expected = [("builder", true), ("tester", false)];
+    let expected = expected.map(|(unit, next)| (unit.to_owned(), would(unit, next)));
+    assert_eq!(p.would, Map::from(expected));
+    let text = farm.status().await;
+    for part in ["Held: ", "Without the hold:", "next", "later"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+
+    // A bad value ends no hold.
+    farm.set("held = 'no'");
+    let p = farm.tick().await;
+    assert!(p.hold.held && p.hold.refused.is_some() && p.flight.is_none());
+
+    farm.set("held = false");
+    let p = farm.tick().await;
+    let named = &would("builder", true);
+    let named = ("builder", &*named.version, &*named.host, &*named.build);
+    assert_eq!(ordered(&p), named);
+    assert!(p.would.is_empty() && !p.hold.held);
+    let text = farm.status().await;
+    assert!(!text.contains("hold") && !text.contains("Held"), "{text}");
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_asks_for_no_retry_and_lets_an_override_go() {
+    use futures::{FutureExt, StreamExt};
+    let farm = Farm::new(true).await;
+    farm.land("builder", 1).await;
+    farm.land("builder", 2).await;
+    farm.installed(&[("builder", 1), ("tester", 1)]).await;
+    farm.manifest("tester", 1, "");
+    // The build of tester did not run, so deploy would ask for another one.
+    let mut landed = example("lander/evt.lander.landed.v1.examples/ok/by-rules");
+    landed["body"]["merge"]["resulting_main"] = json!(version(2));
+    landed["body"]["units"] = json!([{"unit":"tester","platforms":[PLATFORM]}]);
+    let draft = Draft::new("evt.lander.landed", landed["body"].clone());
+    let about = serde_json::from_value(landed["env"]["about"].clone()).unwrap();
+    farm.as_("lander")
+        .publish(draft.about(about))
+        .await
+        .unwrap();
+    let builder = farm.as_("builder");
+    let mut not_run =
+        example("builder/evt.builder.not_run.v1.examples/ok/no-builder")["body"].clone();
+    for (key, value) in [
+        ("id", build("tester", 2)),
+        ("repo", "hgl-ai".into()),
+        ("unit", "tester".into()),
+        ("purpose", "artifact".into()),
+        ("head", version(2)),
+        ("base_sha", version(2)),
+        ("platform", "linux".into()),
+        ("arch", "x86_64".into()),
+    ] {
+        not_run[key] = json!(value);
+    }
+    Schemas::built()
+        .unwrap()
+        .check("evt.builder.not_run.v1", &not_run)
+        .unwrap();
+    builder
+        .publish(Draft::new("evt.builder.not_run", not_run))
+        .await
+        .unwrap();
+    let mut asked = builder.requests("builder").await.unwrap();
+    let running = farm.start().await;
+    let p = tokio::select! {
+        p = farm.tick() => p,
+        _ = asked.next() => panic!("the builder was asked"),
+    };
+    assert!(p.retries.contains_key(&build("tester", 2)));
+    assert!(p.stalled.contains_key("tester"), "{:?}", p.stalled);
+
+    let line = format!("deploy override roll builder@{} --reason now", version(2));
+    farm.command(&line).await.unwrap();
+    let p = farm.tick().await;
+    assert!(p.hold.held && p.flight.as_ref().unwrap().force.is_some());
+    assert_eq!(ordered(&p).1, version(2));
+    assert!(asked.next().now_or_never().is_none());
+    running.stop().await.unwrap();
+}
+
+/// As where the landing of version 2 was set aside.
+async fn without_the_landing(farm: &Farm) {
+    let hub = farm.as_("deploy");
+    let doc = hub.doc_get(SET).await.unwrap().unwrap();
+    let mut set = doc.value;
+    let two = version(2);
+    for map in ["/landed/builder", "/places/landings/builder"] {
+        let map = set.pointer_mut(map).unwrap().as_object_mut().unwrap();
+        assert!(map.remove(&two).is_some());
+    }
+    for map in ["/wanted", "/main_versions"] {
+        set.pointer_mut(map).unwrap()["builder"] = json!(version(1));
+    }
+    for map in ["/places/wanted", "/places/main_versions"] {
+        set.pointer_mut(map).unwrap()["builder"] = json!(1);
+    }
+    hub.doc_update(SET, set, doc.revision).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_older_version_than_the_installed_one_goes_only_by_request() {
+    let farm = Farm::new(false).await;
+    farm.land("builder", 1).await;
+    farm.land("builder", 2).await;
+    farm.installed(&[("builder", 2)]).await;
+    let running = farm.start().await;
+    assert!(farm.tick().await.flight.is_none());
+    running.stop().await.unwrap();
+    without_the_landing(&farm).await;
+
+    let running = farm.start().await;
+    let p = farm.tick().await;
+    assert_eq!(p.wanted["builder"], version(1));
+    assert!(p.flight.is_none());
+    let why = &p.stalled["builder"];
+    assert!(why.starts_with("installed is newer: "), "{why}");
+    // No command that would take it back, and nothing else is wrong.
+    assert!(p.ways.is_empty() && p.blocked.is_none());
+    assert!(farm.status().await.contains("installed is newer"));
+
+    // A roll-back.
+    let body = json!({"unit":"builder","version":version(1),"prior":version(2)});
+    let hub = farm.as_("operator");
+    let draft = Draft::new("req.deploy.roll", body);
+    ask(&hub, Duration::from_secs(30), draft).await.unwrap();
+    assert_eq!(ordered(&farm.tick().await).1, version(1));
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_older_version_goes_by_an_override() {
+    let farm = Farm::new(false).await;
+    farm.land("builder", 1).await;
+    farm.land("builder", 2).await;
+    farm.installed(&[("builder", 2)]).await;
+    let running = farm.start().await;
+    farm.tick().await;
+    let line = format!("deploy override roll builder@{} --reason back", version(1));
+    farm.command(&line).await.unwrap();
+    assert_eq!(ordered(&farm.tick().await).1, version(1));
+    running.stop().await.unwrap();
+}
+
+#[test]
+fn a_host_with_a_newer_version_does_not_lag_behind() {
+    let mut p = Plan::default();
+    p.wanted.insert("builder".into(), version(1));
+    let places = p.places.get_or_insert_default();
+    let landings = Map::from([(version(1), 5), (version(2), 9)]);
+    places.landings.insert("builder".into(), landings);
+    let host = |installed| {
+        let mut r = Record {
+            build: build("builder", installed),
+            ..Default::default()
+        };
+        r.installed = Some(version(installed));
+        Host {
+            units: Map::from([("builder".into(), r)]),
+            ..Default::default()
+        }
+    };
+    assert!(p.wanted_on(&host(2)).is_empty());
+    // One whose landing nobody knows is from before the first event.
+    assert_eq!(p.wanted_on(&host(3)), p.wanted);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_manifest_holds_only_who_needs_what_its_unit_is_known_to_provide() {
+    let verdict = "evt.tester.verdict.v1";
+    for (provides, held) in [("evt.tester.not_run.v1", false), (verdict, true)] {
+        let farm = Farm::new(false).await;
+        farm.manifest("builder", 1, "");
+        farm.manifest("tester", 1, &format!("provides = ['{provides}']"));
+        farm.installed(&[("builder", 1), ("tester", 1)]).await;
+        farm.land("builder", 2).await;
+        farm.manifest("builder", 2, &format!("consumes = ['{verdict}']"));
+        farm.land_bare("tester", 2).await;
+        let running = farm.start().await;
+        let p = farm.tick().await;
+        if held {
+            assert!(p.flight.is_none());
+            let why = &p.stalled["builder"];
+            let named = format!("cannot tell if tester {}", version(2));
+            assert!(why.starts_with(&named) && why.contains(verdict), "{why}");
+        } else {
+            assert!(p.flight.is_some(), "{:?} {:?}", p.stalled, p.blocked);
+            assert_eq!(ordered(&p).0, "builder");
+        }
+        running.stop().await.unwrap();
+    }
+}

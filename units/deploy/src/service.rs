@@ -39,6 +39,9 @@ pub struct Options {
     #[serde(default)]
     pub installer: Option<PathBuf>,
     pub agent: Option<local::Config>,
+    /// The service orders nothing by itself. Overrides go on.
+    #[serde(default)]
+    pub held: bool,
     /// The host file, for the settings that a running process reads again.
     #[serde(skip)]
     pub file: Option<PathBuf>,
@@ -129,6 +132,8 @@ pub struct Deploy {
     signer: KeyPair,
     live: Live,
     installer: Option<Arc<dyn Installer>>,
+    /// The newest event at the start. No round comes before it.
+    newest: u64,
 }
 
 impl Deploy {
@@ -145,6 +150,7 @@ impl Deploy {
             options,
             signer,
             live: Live::default(),
+            newest: 0,
         })
     }
 
@@ -160,13 +166,15 @@ impl Deploy {
     }
 
     fn refresh(&self, p: &mut Plan) -> bool {
-        let changed = p.limits.refresh(self.options.file.as_deref());
+        let file = self.options.file.as_deref();
+        let limits = p.limits.refresh(file);
         self.live.set(p.limits.values);
-        changed
+        let hold = p.hold.refresh(file, self.options.held);
+        limits || hold
     }
 
     pub async fn start(
-        self,
+        mut self,
         h: Arc<dyn Hub>,
         boot: hgl_ai_kit::Time,
         boot_id: Option<&str>,
@@ -176,6 +184,7 @@ impl Deploy {
                 "requires deploy identity".into(),
             ));
         }
+        self.newest = h.events_tail().await?.seq;
         // Every event saves the set, so make room before the first one. A
         // process that is still draining can win the save. Then it had room.
         if let Err(e) = self.reduce(h.as_ref()).await {
@@ -342,7 +351,12 @@ impl Deploy {
         // The kit gives an event again after a lost acknowledgement, and at
         // its old place after `unskip`. Only `ingest` can tell them apart.
         let before = (!limits && m.place.seq <= p.seq).then(|| json!(p));
-        let round = p.next_tick(m);
+        let tick = p.next_tick(m);
+        // What is wanted by a part of the past can be older than what runs.
+        let round = tick && m.place.seq >= self.newest;
+        if tick {
+            p.unread = (!round).then_some(self.newest);
+        }
         p.restore_attempts(h, &self.options.repo).await?;
         p.ingest(m, &self.options.repo);
         if before.is_some_and(|before| before == json!(p)) {
@@ -461,6 +475,7 @@ impl Deploy {
         p.no_way.clear();
         p.turn = None;
         p.targets.clear();
+        p.would.clear();
         p.last_round = stamp(h);
         let mut hosts = Hosts::new();
         let mut unreadable = Vec::new();
@@ -468,8 +483,10 @@ impl Deploy {
         for (host, record) in proof.hosts().await? {
             let record = record.ok();
             let now = h.clock().now();
+            let wanted = record.as_ref().map(|host| p.wanted_on(host));
+            let wanted = wanted.unwrap_or_default();
             p.health
-                .observe(&host, record.as_ref(), &p.main, &p.wanted, now, &limits);
+                .observe(&host, record.as_ref(), &p.main, &wanted, now, &limits);
             match record {
                 Some(host_doc) => {
                     hosts.insert(host, host_doc);
@@ -496,6 +513,7 @@ impl Deploy {
                 platforms.insert(host.platform.clone());
             }
         }
+        proof.find_installed(p, &hosts).await;
         proof.prune(p, &hosts).await?;
         let newest = prune::newest_order(&hosts);
         if newest > p.orders {
@@ -645,6 +663,8 @@ impl Deploy {
             .map(|(_, r)| r)
             .filter(|r| r.force.is_some());
         let forced = override_roll.is_some();
+        // Look for the next order as ever, but ask nobody for anything and give none.
+        let held = p.hold.held && !forced;
         p.turn = request
             .as_ref()
             .filter(|_| forced)
@@ -672,6 +692,7 @@ impl Deploy {
                 .retry_pending(p, roll.builds.values().cloned().collect(), false)
                 .await?;
         } else if let Some(op) = signed_target
+            && !held
             && (queued || p.candidate(&op.unit, Some(op)).is_err())
         {
             proof
@@ -758,7 +779,7 @@ impl Deploy {
                         p.select_builds(unit, version, &mut selected);
                     }
                 }
-                if !selected.is_empty() || queued {
+                if !held && (!selected.is_empty() || queued) {
                     // A refused retry must not veto another unit's proof.
                     stalled = proof.retry_pending(p, selected, true).await.err();
                 }
@@ -849,6 +870,18 @@ impl Deploy {
                 if r.build == build && r.installed.as_ref() == Some(&version) {
                     continue;
                 }
+                // A host that has a later one waits for the next landing.
+                if let Some(installed) = &r.installed
+                    && !forced
+                    && signed.is_none()
+                    && p.installed_newer(&unit, installed, &version)
+                {
+                    let why =
+                        format!("installed is newer: {installed} on {name} landed after {version}");
+                    p.stalled.entry(unit.clone()).or_insert(why);
+                    p.no_way.insert(unit.clone());
+                    continue;
+                }
                 if let Some(why) = p.away(name) {
                     p.stalled.entry(unit.clone()).or_insert_with(|| why.clone());
                     p.no_way.insert(unit.clone());
@@ -881,7 +914,7 @@ impl Deploy {
                         Ok(contracts) => unprovided = contracts,
                         Err(e) => {
                             p.stalled.insert(unit.clone(), e.to_string());
-                            if started {
+                            if started && p.would.is_empty() {
                                 return Err(e);
                             }
                             stalled.get_or_insert(e);
@@ -899,6 +932,7 @@ impl Deploy {
                 }
                 // Last of all, so that only an order that is due changes the hub.
                 let given = match &self.installer {
+                    Some(_) if held => Ok(()),
                     Some(installer) => proof.give_rights(installer.as_ref(), p, &hosts, &op).await,
                     None => Err(anyhow::anyhow!(
                         "no `installer` in [deploy], so nobody can give {unit} its rights on the hub"
@@ -907,13 +941,30 @@ impl Deploy {
                 if let Err(e) = given {
                     p.stalled.insert(unit.clone(), e.to_string());
                     if !forced {
-                        if started {
+                        if started && p.would.is_empty() {
                             return Err(e);
                         }
                         stalled.get_or_insert(e);
                         break;
                     }
                     tracing::warn!(%unit, %version, error = %e, "an override goes on without");
+                }
+                if held {
+                    let next = p.would.is_empty();
+                    let Operation {
+                        version,
+                        host,
+                        build,
+                        ..
+                    } = op;
+                    let would = Would {
+                        version,
+                        host,
+                        build,
+                        next,
+                    };
+                    p.would.insert(unit.clone(), would);
+                    break;
                 }
                 let fingerprint = if forced {
                     None
@@ -964,7 +1015,8 @@ impl Deploy {
                 }
             }
         }
-        if let Some(e) = stalled {
+        // With an order to give, the round would have ended there.
+        if let Some(e) = stalled.filter(|_| p.would.is_empty()) {
             return Err(e);
         }
         p.blocked = pin_block;
@@ -1372,14 +1424,24 @@ impl Proof<'_> {
         // A contract that a wanted, installed or kept version of another
         // unit provides must be installed.
         let mut known = Set::new();
+        // The wanted ones whose `unit.toml` nobody has, and what each unit keeps.
+        let mut unknown = Vec::new();
+        let mut kept_by = Map::<_, Set<_>>::new();
         // A signed order narrows the proof, but does not waive readiness
         // of providers elsewhere in the fleet.
         for (name, version) in &plan.wanted {
             if *name == op.unit {
                 continue;
             }
-            let target = self.manifest(plan, name, version).await?;
-            providers.insert(name, offered(&target.provides));
+            let provides = match self.manifest(plan, name, version).await {
+                Ok(target) => target.provides,
+                Err(e) if files::absent(&e) => {
+                    unknown.push((name, version, e));
+                    Vec::new()
+                }
+                Err(e) => return Err(e),
+            };
+            providers.insert(name, offered(&provides));
         }
         let still_consumes = |name: &str, consumes: &[String]| -> Result<()> {
             for c in consumes {
@@ -1406,7 +1468,9 @@ impl Proof<'_> {
                 {
                     for version in [&over.version, &over.prior].into_iter().chain(&r.prior) {
                         let kept = self.manifest(plan, name, version).await?;
-                        known.extend(offered(&kept.provides));
+                        let offers = offered(&kept.provides);
+                        kept_by.entry(name).or_default().extend(&offers);
+                        known.extend(offers);
                         still_consumes(name, &kept.consumes)?;
                     }
                     continue;
@@ -1426,7 +1490,9 @@ impl Proof<'_> {
                     None => None,
                 };
                 if let Some(prior) = &prior {
-                    known.extend(offered(&prior.provides));
+                    let offers = offered(&prior.provides);
+                    kept_by.entry(name).or_default().extend(&offers);
+                    known.extend(offers);
                 }
                 for other in std::iter::once(&installed).chain(prior.as_ref()) {
                     still_consumes(name, &other.consumes)?;
@@ -1443,6 +1509,17 @@ impl Proof<'_> {
                 providers.entry(name).or_default().extend(offers);
                 still_consumes(name, &installed.consumes)?;
                 instances.push((name, installed.provides));
+            }
+        }
+        // Such a version can drop what the unit provides now. It holds nobody else.
+        for (name, version, e) in unknown {
+            let mut offers = providers[name]
+                .iter()
+                .chain(kept_by.get(name).into_iter().flatten());
+            if let Some(contract) = offers.next() {
+                bail!(
+                    "cannot tell if {name} {version}, which is wanted, provides {contract}: {e:#}"
+                );
             }
         }
         known.extend(providers.values().flatten().copied());
@@ -1536,6 +1613,20 @@ impl Unit for Deploy {
                 "rights",
                 "no installer is there, so only an override rolls",
                 "set `installer` in [deploy] of the service, see units/deploy/README.md",
+            ));
+        }
+        if plan.hold.held || plan.hold.refused.is_some() {
+            let now = if plan.hold.held {
+                "only an override rolls"
+            } else {
+                "rolls go on"
+            };
+            let refused = plan.hold.refused.iter();
+            let refused: String = refused.map(|why| format!(", {why}")).collect();
+            checks.push(Check::warn(
+                "held",
+                format!("held is {}: {now}{refused}", plan.hold.held),
+                "set `held` in [deploy] of the service's host file, no restart is needed",
             ));
         }
         let mut documents = vec![("set".to_owned(), prune::size(&plan), plan.limits.clone())];
