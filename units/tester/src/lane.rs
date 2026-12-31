@@ -1166,7 +1166,7 @@ impl Lane {
 
     /// A build's own test recipe alone, without the pack around it.
     pub async fn recipe(&self, h: &dyn Hub, b: &Value) -> Result<Recipe> {
-        Ok(self.read_recipe(h, b, false).await?.0)
+        Ok(self.read_recipe(h, b, false, true).await?.0)
     }
     /// Read the packed recipe using the same placement constraint as execution.
     pub(crate) async fn timing_recipe(
@@ -1175,34 +1175,43 @@ impl Lane {
         r: &Value,
         b: &Value,
     ) -> Result<(Recipe, u64)> {
-        self.read_recipe(h, b, crate::plan::placed_ready(r, b))
+        self.read_recipe(h, b, crate::plan::placed_ready(r, b), true)
             .await
     }
 
-    /// Verify an explicitly empty release plan without fetching the rest of the pack.
+    /// A Ready release may leave every step for the train without a recorded plan.
+    pub(crate) fn needs_ready_recipe(r: &Value, b: &Value) -> bool {
+        r["kind"] == "release"
+            && r["purpose"] == "ready"
+            && crate::plan::test_plan(r, b).is_none()
+            && offers_recipe(b)
+    }
+
+    /// Verify a release selection without fetching the rest of the pack.
     pub(crate) async fn empty_release(
         &self,
         h: &dyn Hub,
         r: &Value,
         b: &Value,
+        check_ready: bool,
     ) -> Result<Option<(Vec<crate::build::StepSummary>, u64)>> {
         if r["kind"] != "release" {
             return Ok(None);
         }
         let opts = run_scope(r, b, crate::plan::selectors(r)?)?;
-        let Some(rows) = &opts.plan else {
-            return Ok(None);
-        };
         if opts.only.is_some()
-            || rows.iter().any(|row| {
-                row.trigger_skip.is_none()
-                    && row.selection != Some(crate::build::StepSelection::Unrelated)
-            })
+            || match &opts.plan {
+                Some(rows) => rows.iter().any(|row| {
+                    row.trigger_skip.is_none()
+                        && row.selection != Some(crate::build::StepSelection::Unrelated)
+                }),
+                None => !check_ready,
+            }
         {
             return Ok(None);
         }
         let (recipe, revision) = self
-            .read_recipe(h, b, crate::plan::placed_ready(r, b))
+            .read_recipe(h, b, crate::plan::placed_ready(r, b), false)
             .await?;
         check_run_recipe(&recipe, r)?;
         self.check_jobs(&recipe)?;
@@ -1226,11 +1235,17 @@ impl Lane {
             }))
     }
 
-    async fn read_recipe(&self, h: &dyn Hub, b: &Value, local_only: bool) -> Result<(Recipe, u64)> {
+    async fn read_recipe(
+        &self,
+        h: &dyn Hub,
+        b: &Value,
+        local_only: bool,
+        once: bool,
+    ) -> Result<(Recipe, u64)> {
         let mut text = Vec::new();
         let mut expected = None;
         let mut pieces = Pieces {
-            once: true,
+            once,
             local_only,
             ..Pieces::of(h, self, b)
         };

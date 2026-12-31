@@ -317,6 +317,16 @@ mod tests {
             h.doc_create(&key(run), empty).await?;
 
             let answer_recipe = async {
+                if run == OLD {
+                    let d = requests.next().await.unwrap()?;
+                    let m = d.message.as_ref().unwrap();
+                    assert_eq!(m.body["step"], path);
+                    assert_eq!(w.line.borrow().counts(), (10, 1));
+                    builder
+                        .answer(m, Reply::refused("temporarily unavailable").body(&m.env.id))
+                        .await?;
+                    d.ack().await?;
+                }
                 let d = requests.next().await.unwrap()?;
                 let m = d.message.as_ref().unwrap();
                 assert_eq!(m.body["step"], path);
@@ -343,6 +353,64 @@ mod tests {
             assert!(result["taking"].is_null());
             assert_eq!(w.line.borrow().counts(), (10, 1));
         }
+
+        let mut build = p
+            .contracts
+            .examples("doc.builder.build.v2")
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|example| example.file.ends_with("ready-worker.json"))
+            .unwrap()
+            .value;
+        build["platform"] = std::env::consts::OS.into();
+        build["arch"] = std::env::consts::ARCH.into();
+        build["steps"][0]["artifacts"] = json!([path]);
+        let mut event = p
+            .contracts
+            .examples("evt.builder.built.v2")
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|example| example.file.ends_with("ready-worker.json"))
+            .unwrap()
+            .value;
+        event["env"]["about"] = build["asked"]["request"]["env"]["about"].clone();
+        event["env"]["about"]["ask"] = build["asked"]["request"]["env"]["id"].clone();
+        event["body"] = build.clone();
+        event["body"].as_object_mut().unwrap().remove("asked");
+        let m = Message::decode(
+            &serde_json::to_vec(&event)?,
+            hgl_ai_kit::Place::new("examples", 1),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let run = "20261219-101502-cccccc";
+        let empty = plan::event(h.as_ref(), "test-a", run, &m, &build)?;
+        builder
+            .doc_create(&format!("{}{}", lane::BUILDS, field(&build, "id")?), build)
+            .await?;
+        h.doc_create(&key(run), empty).await?;
+        let answer_recipe = async {
+            let d = requests.next().await.unwrap()?;
+            let m = d.message.as_ref().unwrap();
+            assert_eq!(m.body["step"], path);
+            assert!(get(h.as_ref(), run).await?.value["fingerprint"].is_string());
+            assert_eq!(w.line.borrow().counts(), (10, 2));
+            let recipe =
+                "repo='demo'\nunit='demo'\n[[step]]\nname='suite'\nrun='test'\non=['train']\n";
+            let value = json!({"size":recipe.len(),"mode":0o644,"data":STANDARD.encode(recipe)});
+            builder
+                .answer(m, Reply::value(value).body(&m.env.id))
+                .await?;
+            d.ack().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let begun = AtomicBool::new(false);
+        tokio::try_join!(w.run_job(h.clone(), run, &cancel, &begun), answer_recipe)?;
+        let ready = get(h.as_ref(), run).await?.value;
+        assert_eq!(ready["status"], "pass");
+        assert_eq!(ready["steps"][0]["left_for"], "train");
+        assert!(ready["taking"].is_null());
 
         let short = w.enter_run("short-gate", "demo", true);
         w.line

@@ -721,6 +721,7 @@ mod tests {
     const SAME: &str = "20261218-170000-00000a";
     const CHANGED: &str = "20261218-170000-00000b";
     const DIFFERENT_STEP: &str = "20261218-170000-00000d";
+    const SILENT: &str = "20261218-170000-00000e";
     const UNREADABLE: &str = "20261218-170000-00000c";
 
     fn recipe_of(build: &str) -> String {
@@ -732,23 +733,32 @@ mod tests {
     }
 
     /// The builder answers each read of a recipe.
-    async fn serve_recipes(memory: &MemoryHub) {
+    async fn serve_recipes(memory: &MemoryHub) -> UnboundedReceiver<String> {
         use base64::{Engine, engine::general_purpose::STANDARD};
         memory.unit("builder", "builder", true);
         memory.only("req.builder.artifact", &["tester"]);
         let builder = memory.connect("builder.test-a");
         let mut asks = builder.requests("builder").await.unwrap();
+        let (served, seen) = unbounded_channel();
         tokio::spawn(async move {
             while let Some(d) = asks.next().await {
                 let d = d.unwrap();
                 let m = d.message.clone().unwrap();
-                let text = recipe_of(m.body["id"].as_str().unwrap());
+                let id = m.body["id"].as_str().unwrap();
+                if id == SILENT {
+                    d.ack().await.unwrap();
+                    let _ = served.send(id.to_owned());
+                    continue;
+                }
+                let text = recipe_of(id);
                 let value = json!({"size":text.len(),"mode":0o644,"data":STANDARD.encode(text)});
                 let reply = Reply::value(value).body(&m.env.id);
                 builder.answer(&m, reply).await.unwrap();
                 d.ack().await.unwrap();
+                let _ = served.send(id.to_owned());
             }
         });
+        seen
     }
 
     /// Runs that wait while a long one has the only ordinary place, and saved passes of
@@ -759,12 +769,13 @@ mod tests {
         following: Following,
         cancel: Cancel,
         long: line::Turn,
+        served: UnboundedReceiver<String>,
     }
 
     impl Queue {
         async fn new(passes: &[(&str, u64)]) -> Self {
             let site = Site::new();
-            serve_recipes(&site.memory).await;
+            let served = serve_recipes(&site.memory).await;
             let w = site.start();
             let cancel = Cancel::default();
             let long = w.enter("long");
@@ -776,6 +787,7 @@ mod tests {
                 following,
                 cancel,
                 long,
+                served,
             };
             for (n, (unit, minutes)) in passes.iter().enumerate() {
                 queue.passed(n, unit, *minutes, SAME).await;
@@ -1006,32 +1018,52 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn earlier_passes_count_when_the_selected_steps_stay_the_same() {
-        let q = Queue::new(&[("quick", 2)]).await;
-        let h = q.site.h.as_ref();
+        let mut q = Queue::new(&[]).await;
         let builder = q.site.memory.connect("builder.test-a");
-        let mut build: Value = serde_json::from_str(include_str!(
-            "../../../../contracts/builder/doc.builder.build.v2.examples/ok/artifact-files.json"
-        ))
-        .unwrap();
-        build["id"] = SAME.into();
-        build["repo"] = "demo".into();
-        build["host"] = "test-a".into();
-        builder
-            .doc_create(&format!("{}{SAME}", lane::BUILDS), build)
-            .await
+        for (n, build_id, minutes) in [(0, SAME, 2), (1, SILENT, 40)] {
+            q.passed(n, "quick", minutes, build_id).await;
+            let h = q.site.h.as_ref();
+            let mut build: Value = serde_json::from_str(include_str!(
+                "../../../../contracts/builder/doc.builder.build.v2.examples/ok/artifact-files.json"
+            ))
             .unwrap();
-        let pass_id = key("20261217-181500-000000");
-        let mut pass = h.doc_get(&pass_id).await.unwrap().unwrap();
-        pass.value["build"] = SAME.into();
-        h.doc_update(&pass_id, pass.value, pass.revision)
-            .await
-            .unwrap();
+            build["id"] = build_id.into();
+            build["repo"] = "demo".into();
+            build["host"] = "test-a".into();
+            builder
+                .doc_create(&format!("{}{build_id}", lane::BUILDS), build)
+                .await
+                .unwrap();
+            let pass_id = key(&format!("20261217-181500-{n:06}"));
+            let mut pass = h.doc_get(&pass_id).await.unwrap().unwrap();
+            pass.value["build"] = build_id.into();
+            h.doc_update(&pass_id, pass.value, pass.revision)
+                .await
+                .unwrap();
+        }
 
         let (changed, turn) = q.enters(1, "quick", "gate");
-        q.learns(&changed, CHANGED).await;
+        let build = Queue::build(CHANGED);
+        let lookup = q.w.learn_usual(q.site.h.as_ref(), &changed, &build);
+        let advance = async {
+            let mut seen = BTreeSet::new();
+            for _ in 0..3 {
+                seen.insert(q.served.recv().await.unwrap());
+            }
+            assert_eq!(seen, [CHANGED, SAME, SILENT].map(str::to_owned).into());
+            q.site.clock.advance(chrono::Duration::seconds(300));
+        };
+        tokio::join!(lookup, advance);
         assert!(q.starts(&turn));
         drop(turn);
 
+        let h = q.site.h.as_ref();
+        let silent = h
+            .doc_get(&key("20261217-181500-000001"))
+            .await
+            .unwrap()
+            .unwrap();
+        h.doc_delete(&silent.name, silent.revision).await.unwrap();
         let (changed, turn) = q.enters(2, "quick", "gate");
         q.learns(&changed, DIFFERENT_STEP).await;
         assert!(!q.starts(&turn));
@@ -1047,8 +1079,7 @@ mod tests {
         let h = q.site.h.as_ref();
         let id = field(&gate, "id").unwrap().to_owned();
         h.doc_create(&key(&id), gate).await.unwrap();
-        let wait = q.w.keep_stated(h, &id);
-        tokio::pin!(wait);
+        let mut wait = Box::pin(q.w.keep_stated(h, &id));
         assert!(futures::poll!(&mut wait).is_pending());
         let before = get(h, &id).await.unwrap();
         assert!(
@@ -1061,10 +1092,21 @@ mod tests {
         q.site.clock.advance(chrono::Duration::seconds(20));
         assert!(futures::poll!(&mut wait).is_pending());
         assert_eq!(get(h, &id).await.unwrap().revision, before.revision);
+        drop(wait);
+        amend(h, &id, |r| {
+            line::clear_for_requeue(r);
+            Ok(true)
+        })
+        .await
+        .unwrap();
         q.site.file("short_wait_seconds=21");
         q.following.reread(h).await;
+        let mut wait = Box::pin(q.w.keep_stated(h, &id));
         assert!(futures::poll!(&mut wait).is_pending());
-        assert_eq!(get(h, &id).await.unwrap().revision, before.revision);
+        assert_eq!(
+            get(h, &id).await.unwrap().value["place_wait"]["since"],
+            before.value["place_wait"]["since"]
+        );
 
         q.site.clock.advance(chrono::Duration::seconds(1));
         assert!(futures::poll!(&mut wait).is_pending());
@@ -1075,9 +1117,24 @@ mod tests {
                 .unwrap()
                 .contains("extra short places are full, occupied by 20261218-181500-000001")
         );
+        drop(wait);
+        let handed = amend(h, &id, |r| {
+            line::clear_for_requeue(r);
+            Ok(true)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            handed.value["reason"],
+            warned.value["place_wait"]["warning"]
+        );
+        let mut wait = Box::pin(q.w.keep_stated(h, &id));
+        assert!(futures::poll!(&mut wait).is_pending());
+        let resumed = get(h, &id).await.unwrap();
+        assert_eq!(resumed.value["place_wait"], warned.value["place_wait"]);
         q.site.clock.advance(chrono::Duration::seconds(180));
         assert!(futures::poll!(&mut wait).is_pending());
-        assert_eq!(get(h, &id).await.unwrap().revision, warned.revision);
+        assert_eq!(get(h, &id).await.unwrap().revision, resumed.revision);
     }
 
     #[tokio::test(start_paused = true)]

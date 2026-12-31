@@ -745,9 +745,11 @@ existing work finish before filling a smaller limit. A free slot takes work
 regardless of processor use. Among eligible hosts with free slots, prefer
 the lowest one-minute load. Missing readings do not block work.
 
-A release with an explicit plan that selects nothing settles without a slot
-after the tester verifies the packed recipe. Landing-group runs take eligible
-places before Ready, author and nightly runs. Within the gate queue,
+A release that selects nothing settles without a slot after the tester verifies
+the packed recipe with the usual artifact retries. A Ready without an explicit
+plan checks for train-only steps after reuse lookup, while its queue entry leaves
+places available to other runs. Landing-group runs take eligible places before
+Ready, author and nightly runs. Within the gate queue,
 repositories with fewer active gate runs go first, then the oldest run.
 
 `short_slots` (default 1) adds places beside `slots` for runs that usually
@@ -757,12 +759,14 @@ a time, and a recipe edit removed its earlier duration evidence.
 
 - Admission uses the median time of matching passes on this host. If there is
   no pass for the current recipe revision, the tester checks available earlier
-  packs for the same selected steps and recipe-wide execution settings.
+  packs concurrently for the same selected steps and recipe-wide execution
+  settings. A silent pack does not discard times already verified.
 - A run without matching history or a readable recipe counts as long.
 - A higher-priority estimate can hold an extra place until the lookup ends
   or reaches `artifact_wait_seconds` (default 300).
 - When a landing-group run has waited `short_wait_seconds` and all places
   are full, its status records the runs occupying the extra places once.
+  The wait origin and warning survive tester restart and handover.
   Set this in `[tester.resources]`. It reloads live and defaults to 180 seconds.
   Set it to 0 to disable the status update. The maximum is 86400 seconds.
 - Places count runs. Steps use the same memory admission in either lane.

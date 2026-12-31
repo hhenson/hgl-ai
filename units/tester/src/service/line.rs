@@ -5,6 +5,8 @@
 use super::*;
 use crate::{config::Builder, driver::figures};
 
+const PLACE_WAIT: &str = "place_wait";
+
 /// How the reason starts where the run waits for another one, whose id follows.
 pub(super) const WAITS_FOR_RUN: &str = "waits for test run ";
 
@@ -68,6 +70,7 @@ struct Entry {
     repo: String,
     at: At,
     usual: Usual,
+    checking_recipe: bool,
 }
 
 /// Entries keep arrival order within each class.
@@ -143,7 +146,7 @@ impl Line {
 
     pub(super) fn waiting_can_use_free_place(&self) -> bool {
         match self.free_place() {
-            Some(At::Runs) => self.count(At::Place) > 0 || !self.returned.is_empty(),
+            Some(At::Runs) => self.next(At::Runs).is_some() || !self.returned.is_empty(),
             Some(At::Short) => !self.draining && self.next(At::Short).is_some(),
             _ => false,
         }
@@ -173,7 +176,9 @@ impl Line {
         self.entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.at == At::Place && (at == At::Runs || self.may_be_short(e)))
+            .filter(|(_, e)| {
+                e.at == At::Place && !e.checking_recipe && (at == At::Runs || self.may_be_short(e))
+            })
             .min_by_key(|(_, e)| Self::priority(e, &running))
             .filter(|(_, e)| at == At::Runs || e.usual != Usual::Pending)
             .map(|(index, _)| index)
@@ -238,8 +243,11 @@ impl Line {
             At::Runs | At::Short => None,
             At::Place => {
                 let runs = if places == 1 { "run" } else { "runs" };
-                let why =
-                    format!("waits for a free place: {host} has {places} test {runs} at a time");
+                let why = if own.checking_recipe {
+                    "waits for the packed test recipe".into()
+                } else {
+                    format!("waits for a free place: {host} has {places} test {runs} at a time")
+                };
                 let running = self.running_gates();
                 let own_rank = (Self::priority(own, &running), index);
                 let ahead = self
@@ -247,7 +255,9 @@ impl Line {
                     .iter()
                     .enumerate()
                     .filter(|(i, e)| {
-                        e.at == At::Place && (Self::priority(e, &running), *i) < own_rank
+                        e.at == At::Place
+                            && !e.checking_recipe
+                            && (Self::priority(e, &running), *i) < own_rank
                     })
                     .count();
                 Some((ahead + 1, why))
@@ -266,6 +276,14 @@ pub(super) struct Turn {
 }
 
 impl Turn {
+    pub(super) fn recipe_checked(&self) {
+        self.line.send_modify(|line| {
+            if let Some(entry) = line.entries.iter_mut().find(|e| e.id == self.id) {
+                entry.checking_recipe = false;
+            }
+        });
+    }
+
     // A finding has no durable run to return on drain and no short-run estimate.
     pub(super) fn ordinary_only(&mut self) {
         self.queued = false;
@@ -328,6 +346,31 @@ pub(super) fn clear(r: &mut Value) {
     }
 }
 
+pub(super) fn clear_finished(r: &mut Value) {
+    clear(r);
+    r.as_object_mut().unwrap().remove(PLACE_WAIT);
+}
+
+/// Leave a saved warning visible while the next owner rebuilds the line.
+pub(super) fn clear_for_requeue(r: &mut Value) {
+    clear(r);
+    if let Some(warning) = r[PLACE_WAIT]["warning"].as_str() {
+        r["reason"] = warning.to_owned().into();
+    }
+}
+
+fn set_wait_status(r: &mut Value, at: Option<usize>, why: &str) {
+    let reason = match r[PLACE_WAIT]["warning"].as_str() {
+        Some(warning) => format!("{why}. {warning}"),
+        None => why.to_owned(),
+    };
+    clear(r);
+    if let Some(at) = at {
+        r["queue_position"] = at.into();
+    }
+    r["reason"] = reason.into();
+}
+
 /// Write what a queued run waits for, once.
 pub(super) async fn state(
     h: &dyn Hub,
@@ -339,11 +382,7 @@ pub(super) async fn state(
     amend(h, id, |r| {
         ensure!(rescue::claim(r) == claim, "claim changed");
         ensure!(r["status"] == "queued", "ended");
-        clear(r);
-        if let Some(at) = at {
-            r["queue_position"] = at.into();
-        }
-        r["reason"] = why.into();
+        set_wait_status(r, at, why);
         Ok(true)
     })
     .await
@@ -369,6 +408,16 @@ impl Worker {
     }
 
     pub(super) fn enter_run(&self, id: &str, repo: &str, gate: bool) -> Turn {
+        self.enter_run_checking(id, repo, gate, false)
+    }
+
+    pub(super) fn enter_run_checking(
+        &self,
+        id: &str,
+        repo: &str,
+        gate: bool,
+        checking_recipe: bool,
+    ) -> Turn {
         let id = id.to_owned();
         let entry = Entry {
             id: id.clone(),
@@ -376,6 +425,7 @@ impl Worker {
             repo: repo.to_owned(),
             at: At::Place,
             usual: Usual::Pending,
+            checking_recipe,
         };
         self.line.send_modify(|line| line.insert(entry));
         Turn {
@@ -410,11 +460,7 @@ impl Worker {
         let id = r["id"].as_str().unwrap_or_default();
         let clock = h.clock();
         let end = clock.now() + self.lane.artifact_wait();
-        let found = tokio::select! {
-            biased;
-            found = self.usual(h, id, r, b) => found,
-            () = clock.until(end) => Err(anyhow::anyhow!("not looked up in time")),
-        };
+        let found = self.usual(h, id, r, b, end).await;
         let usual = match found {
             Ok(ms) => ms.map_or(Usual::Unknown, Usual::Known),
             Err(e) => {
@@ -427,62 +473,130 @@ impl Worker {
 
     /// By the passes of the same tests with the recipe that the build has. Without
     /// any such pass, the builder is not asked for that recipe.
-    async fn usual(&self, h: &dyn Hub, id: &str, r: &Value, b: &Value) -> Result<Option<u64>> {
-        let runs = retry_unreachable(h, id, || self.history(h)).await?;
-        let values = || runs.values().map(|d| &d.value);
-        let candidates = progress::comparable_passes(r, values(), false);
-        if candidates.is_empty() {
+    async fn usual(
+        &self,
+        h: &dyn Hub,
+        id: &str,
+        r: &Value,
+        b: &Value,
+        end: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<u64>> {
+        let clock = h.clock();
+        let current = async {
+            let runs = retry_unreachable(h, id, || self.history(h)).await?;
+            let recipe = if progress::comparable_passes(r, runs.values().map(|d| &d.value), false)
+                .is_empty()
+            {
+                None
+            } else {
+                Some(self.lane.timing_recipe(h, r, b).await?)
+            };
+            Ok::<_, anyhow::Error>((runs, recipe))
+        };
+        let (runs, recipe) = tokio::select! {
+            biased;
+            found = current => found?,
+            () = clock.until(end) => bail!("not looked up in time"),
+        };
+        let Some((recipe, revision)) = recipe else {
             return Ok(None);
-        }
-        let (recipe, revision) = self.lane.timing_recipe(h, r, b).await?;
+        };
+        let values = || runs.values().map(|d| &d.value);
         let exact = progress::passes(r, values());
         if let Some(ms) = progress::median_ms(&exact, Some(revision)) {
             return Ok(Some(ms));
         }
         let steps = lane::timing_steps(&recipe, r, b)?;
-        // Older passes carry the packed recipe revision. Verify the previous pack
-        // before using it as evidence, once per readable revision and selection.
-        let mut matches = HashMap::new();
-        let mut times = Vec::new();
-        for pass in candidates {
-            let (Some(rev), Some(build), Some(ms)) = (
+        // Compare independently so a silent archive cannot hide a readable one.
+        let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for pass in progress::comparable_passes(r, values(), false) {
+            if let (Some(rev), Some(build), Some(ms)) = (
                 pass["recipe_rev"].as_u64(),
                 pass["build"].as_str(),
                 pass["wall_ms"].as_u64(),
-            ) else {
-                continue;
-            };
-            let scope = (rev, pass["purpose"].as_str(), pass["test_plan"].to_string());
-            let same = if let Some(same) = matches.get(&scope) {
-                *same
-            } else {
-                let old = async {
-                    let build = self.lane.build(h, build).await?;
-                    let (recipe, actual) = self.lane.timing_recipe(h, pass, &build).await?;
-                    ensure!(actual == rev, "previous packed recipe changed");
-                    lane::timing_steps(&recipe, pass, &build)
-                };
-                let Ok(prior) = old.await else {
-                    continue;
-                };
-                let same = steps == prior;
-                matches.insert(scope, same);
-                same
-            };
-            if same {
-                times.push(ms);
+            ) {
+                let scope = (rev, pass["purpose"].as_str(), pass["test_plan"].to_string());
+                groups.entry(scope).or_default().push((build, pass, ms));
+            }
+        }
+        const PARALLEL_READS: usize = 8;
+        let attempts = groups
+            .values()
+            .map(Vec::len)
+            .sum::<usize>()
+            .div_ceil(PARALLEL_READS);
+        let slice = (end - clock.now()) / i32::try_from(attempts.max(1)).unwrap_or(i32::MAX);
+        let clock = clock.as_ref();
+        let mut reads = Vec::new();
+        for ((rev, _, _), passes) in groups {
+            reads.push(self.historical_times(h, clock, (end, slice), (rev, steps), passes));
+        }
+        let mut historical = futures::stream::iter(reads).buffer_unordered(PARALLEL_READS);
+        let mut times = Vec::new();
+        loop {
+            tokio::select! {
+                biased;
+                found = historical.next() => match found {
+                    Some(found) => times.extend(found),
+                    None => break,
+                },
+                () = clock.until(end) => break,
             }
         }
         times.sort_unstable();
         Ok(times.get(times.len() / 2).copied())
     }
 
+    async fn historical_times(
+        &self,
+        h: &dyn Hub,
+        clock: &dyn hgl_ai_kit::Clock,
+        (end, slice): (chrono::DateTime<chrono::Utc>, chrono::Duration),
+        (rev, steps): (u64, u64),
+        passes: Vec<(&str, &Value, u64)>,
+    ) -> Vec<u64> {
+        let mut tried = BTreeSet::new();
+        for &(build, pass, _) in &passes {
+            if !tried.insert(build) {
+                continue;
+            }
+            let old = async {
+                let build = self.lane.build(h, build).await?;
+                let (recipe, actual) = self.lane.timing_recipe(h, pass, &build).await?;
+                ensure!(actual == rev, "previous packed recipe changed");
+                lane::timing_steps(&recipe, pass, &build)
+            };
+            let found = tokio::select! {
+                biased;
+                found = old => found.ok(),
+                () = clock.until((clock.now() + slice).min(end)) => None,
+            };
+            if let Some(prior) = found {
+                return if steps == prior {
+                    passes.into_iter().map(|(_, _, ms)| ms).collect()
+                } else {
+                    Vec::new()
+                };
+            }
+        }
+        Vec::new()
+    }
+
     pub(super) async fn keep_stated(&self, h: &dyn Hub, id: &str) {
         let mut line = self.line.subscribe();
         let mut stated = None;
         let clock = h.clock();
-        let started = clock.now();
-        let mut full_warning = None;
+        let entered = clock.now();
+        let Ok(saved) = retry_unreachable(h, id, || get(h, id)).await else {
+            return;
+        };
+        let started = saved.value[PLACE_WAIT]["since"]
+            .as_str()
+            .and_then(hgl_ai_kit::clock::parse_stamp)
+            .unwrap_or(entered);
+        let mut full_warning = saved.value[PLACE_WAIT]["warning"]
+            .as_str()
+            .map(str::to_owned);
         let deadline = |line: &Line| {
             (line.limits.short_wait_seconds > 0
                 && line.limits.short_slots > 0
@@ -514,20 +628,28 @@ impl Worker {
                 let current = line.borrow();
                 current
                     .of(id, &self.lane.cfg.host, current.limits.slots as usize)
-                    .map(|(at, mut why)| {
-                        if let Some(warning) = &full_warning {
-                            why.push_str(". ");
-                            why.push_str(warning);
-                        }
-                        (at, why)
-                    })
+                    .map(|(at, why)| (at, why, full_warning.clone()))
             };
             if now() != stated {
-                // A later attempt states what holds by then.
                 let write = || async {
                     let said = now();
-                    if let Some((at, why)) = &said {
-                        state(h, id, self.claim(), Some(*at), why).await?;
+                    if let Some((at, why, warning)) = &said {
+                        amend(h, id, |r| {
+                            ensure!(rescue::claim(r) == self.claim(), "claim changed");
+                            ensure!(r["status"] == "queued", "ended");
+                            let before = r.clone();
+                            if r[PLACE_WAIT]["since"].is_null() {
+                                r[PLACE_WAIT]["since"] = utc_stamp(started).into();
+                            }
+                            if r[PLACE_WAIT]["warning"].is_null()
+                                && let Some(warning) = warning
+                            {
+                                r[PLACE_WAIT]["warning"] = warning.clone().into();
+                            }
+                            set_wait_status(r, Some(*at), why);
+                            Ok(*r != before)
+                        })
+                        .await?;
                     }
                     Ok(said)
                 };
@@ -578,6 +700,7 @@ fn queue_times_with_and_without_the_task_lock() {
                 repo: String::new(),
                 at: At::Place,
                 usual: Usual::Unknown,
+                checking_recipe: false,
             });
             loop {
                 ends.retain(|_, end| *end > start);
@@ -629,6 +752,7 @@ fn each_run_that_waits_has_its_own_position_and_reason() {
             repo: String::new(),
             at: At::Place,
             usual: Usual::Unknown,
+            checking_recipe: false,
         });
     }
     assert!(line.take("a"));
@@ -655,6 +779,7 @@ fn a_promoted_gate_cannot_take_a_place_released_during_drain() {
             repo: String::new(),
             at: At::Place,
             usual: Usual::Unknown,
+            checking_recipe: false,
         });
         if id == "active" {
             assert!(line.take(id));
@@ -677,6 +802,7 @@ fn gates_and_promoted_leaders_take_free_places_in_order() {
             repo: String::new(),
             at: At::Place,
             usual: Usual::Unknown,
+            checking_recipe: false,
         });
         if id == "used" {
             assert!(line.take(id));
@@ -707,6 +833,7 @@ fn promoting_a_running_leader_keeps_its_place() {
             repo: String::new(),
             at: At::Place,
             usual: Usual::Unknown,
+            checking_recipe: false,
         });
         if id == "leader" {
             assert!(line.take(id));
@@ -736,6 +863,7 @@ fn short_line(short_slots: u32, runs: &[(&str, bool, Option<u64>)]) -> Line {
             repo: String::new(),
             at: At::Place,
             usual: usual_ms.map_or(Usual::Unknown, Usual::Known),
+            checking_recipe: false,
         });
     }
     line
@@ -758,6 +886,7 @@ fn a_landing_check_takes_the_extra_place_before_an_older_short_run() {
             repo: String::new(),
             at: At::Place,
             usual: usual_ms.map_or(Usual::Unknown, Usual::Known),
+            checking_recipe: false,
         });
     }
     for id in ["long-gate", "older", "newer"] {
@@ -788,6 +917,7 @@ fn a_gate_in_an_extra_place_counts_toward_its_repository() {
             repo: repo.into(),
             at: At::Place,
             usual: Usual::Known(60_000),
+            checking_recipe: false,
         });
         if id == "active" {
             assert!(line.take(id));
@@ -816,6 +946,7 @@ fn a_free_ordinary_place_is_used_before_an_extra_one() {
         repo: String::new(),
         at: At::Place,
         usual: Usual::Unknown,
+        checking_recipe: false,
     });
     assert!(line.take("c"));
     line.draining = true;
@@ -826,6 +957,7 @@ fn a_free_ordinary_place_is_used_before_an_extra_one() {
         repo: String::new(),
         at: At::Place,
         usual: Usual::Known(60_000),
+        checking_recipe: false,
     });
     assert!(!line.take("d"));
 }
@@ -841,6 +973,7 @@ fn no_run_passes_one_whose_usual_time_is_looked_up() {
             repo: String::new(),
             at: At::Place,
             usual: Usual::Pending,
+            checking_recipe: false,
         });
     }
     // The answer for the second comes first.
@@ -860,6 +993,7 @@ fn no_run_passes_one_whose_usual_time_is_looked_up() {
         repo: String::new(),
         at: At::Place,
         usual: Usual::Pending,
+        checking_recipe: false,
     });
     line.leave("gate");
     line.leave("long");
