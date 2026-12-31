@@ -25,6 +25,7 @@ const PART_BYTES: usize = 500 * 1024;
 const GROUP: u64 = 50;
 /// The sources and schemas that decide what a fold gives (build.rs). A build
 /// that folds differently must fold the stored events again.
+#[derive(Clone)]
 pub(super) struct Fold(pub String);
 impl Default for Fold {
     fn default() -> Self {
