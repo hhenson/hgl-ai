@@ -7,6 +7,10 @@ changed. A version that proves wrong gets the next number: its schema and exampl
 `v<N+1>` and change there. The old version's files go in that change where no
 `unit.toml` names it; where one does, they stay until none does.
 
+Nothing gets stricter inside a major version, for every request that could succeed
+before. A command may refuse at once, in its present version, a request whose work would
+certainly have been refused later (hgl-ai#7398).
+
 ## A contract's id
 
 Its name on the hub, with its major version:
