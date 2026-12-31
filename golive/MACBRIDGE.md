@@ -119,9 +119,11 @@ finishes run `sh macbridge.sh away codex` to remove the account and then
 its guards. To unregister on the Mac, hold the host, run
 `sh macbridge.sh away codex` as SEAT and release. Substitute `agy` to
 withdraw only Agy. Linux `account.sh` handles the local hold and removal
-together. The installer has no unregister command. Removal backs up the
-host file and generation under `golive/away-*` and drops just the selected
-registration from both login tables. Programs and vendor sign-ins stay.
+together. Both use `install login LOGIN --remove` of the staged set. It
+removes the login's own file, `bridge/logins/LOGIN.toml`. For a login that the
+host file has from before hgl-ai#5693 it writes one with `removed = true`, and
+the old tables stay. An installer from before that cannot: roll the set first.
+Programs and vendor sign-ins stay.
 The owner revokes the session separately.
 
 For Linux rolls, feed `sh account.sh KIND LOGIN table NEWSET` to the

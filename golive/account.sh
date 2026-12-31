@@ -135,7 +135,15 @@ version() (
     fi
     printf '%s\n' "$said" | grep -E '^[[:alnum:] ,._+()/-]*[0-9]+\.[0-9]+[[:alnum:] ,._+()/-]*$' | tail -1 | grep .
 )
-signed() { grep -qxF "[bridge.logins.$login]" "$host" 2>/dev/null; }
+# A login has a file of its own (hgl-ai#5693). It goes before a table that the
+# host file has from earlier, also where it says that the login is removed.
+registered_runtime() {
+    from=$base/bridge/logins/$login.toml at='[login]'
+    if [ ! -e "$from" ] && [ ! -L "$from" ]; then from=$host at="[bridge.logins.$login]"; fi
+    [ -f "$from" ] || return 0
+    awk -v at="$at" '/^\[/ { on=($0==at) } on && /^runtime = "[a-z0-9_-]+"$/ { split($0, part, "\""); print part[2] }' "$from"
+}
+signed() { [ -n "$(registered_runtime)" ]; }
 # Only these public fields cross hosts. A hub usage record can change
 # reporters between sign-in and preview, even before the first preview.
 seat_reading() {
@@ -150,37 +158,20 @@ program() {
     printf "\n[program.\"%s\"]\npath = '%s'\nsha256 = '%s'\nmanifest = '%s'\nreplace = true\n" \
         "$1" "$set_/bin/$2" "$(sha "$set_/bin/$2")" "$set_/manifests/$2/unit.toml"
 }
-# The installer has no unregister command. Keep the staged programs and the
-# sign-in. Drop just this registration from the two installer-generated maps.
+# The installer takes the registration away in either form. The staged programs
+# and the vendor's sign-in stay.
 unregister() (
     signed || no "no registered $login"
-    if [ "$base" = "$HOME" ]; then idle; fi
-    journal=$base/.host-generation
-    old=$(mktemp -d "$here/away-$login.XXXXXX")
-    trap 'rm -rf "$old"' EXIT
-    cp "$host" "$journal" "$old/"
-
-    before=$(sha "$old/host.toml")
-    grep -qxF "$before" "$old/.host-generation" || no "host generation drift"
-    awk -v login="$login" -v kind="$kind" '
-        /^\[/ {
-            skip=($0=="[bridge.logins." login "]" || $0=="[install.logins." login "]")
-            if (skip) tables++
-        }
-        skip && $0=="runtime = \"" kind "\"" { runtimes++ }
-        !skip { print }
-        END { if (tables!=2 || runtimes!=2) exit 1 }
-    ' "$old/host.toml" >"$old/next" || no "unexpected login tables"
-    after=$(sha "$old/next")
-    cmp -s "$host" "$old/host.toml" && cmp -s "$journal" "$old/.host-generation" || no "host changed. Retry"
-    # Same two-generation rename protocol as install::client::Host::save.
-    printf '%s\n%s' "$before" "$after" >"$old/intent"
-    trap - EXIT
-    mv "$old/intent" "$journal"
-    mv "$old/next" "$host"
-    printf %s "$after" >"$old/final"
-    mv "$old/final" "$journal"
-    echo "unregistered $login. Backup in $old. Programs, service and vendor sign-in retained"
+    [ "$(registered_runtime)" = "$kind" ] || no "$login is not of $kind"
+    if [ "$base" = "$HOME" ]; then
+        idle
+        [ -f "$here/set" ] || no "nothing staged"
+        RELEASE=$(cat "$here/set")
+    fi
+    "$RELEASE/bin/install" install login "$login" --remove ||
+        no "the installer did not remove $login, see above. One from before hgl-ai#5693 has no --remove: roll first"
+    ! signed || no "$login is still registered"
+    echo "unregistered $login. Programs, service and vendor sign-in retained"
 )
 
 if [ "$platform" != Darwin ]; then

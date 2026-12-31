@@ -794,7 +794,7 @@ impl Handling<'_> {
         };
         let held = Held::No;
         let judgement = judge_held(Ok(&doc), &facts, &[], &tuning, &held);
-        let row = &j.row;
+        let row = &*j.row;
         let mut stage_waits = BTreeMap::new();
         let mut allowance_wait = false;
         let pick = alternatives_for(

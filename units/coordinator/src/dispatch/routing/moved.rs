@@ -117,7 +117,7 @@ impl Handling<'_> {
 
     async fn try_move(&self, hub: &dyn Hub, worker: &Worker, trigger: u64) -> Result<()> {
         let task = &worker.task;
-        let row = Box::pin(Row::newest(hub, task)).await?;
+        let row = Row::newest(hub, task).await?;
         let reads = self.tuning.get().history_reads;
         if row.pending.as_ref().is_some_and(|p| p.moved.is_some()) {
             // A cut one. Its bind may be out already.

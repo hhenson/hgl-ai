@@ -86,10 +86,14 @@ EOF
 build() { HOME=$builder sh "$builder/golive/macbridge.sh" "$@"; }
 mac() { HOME=$seat sh "$kit/macbridge.sh" "$@"; }
 account() { HOME=$seat sh "$kit/account.sh" "$@"; }
+# RUNTIME LOGIN: what account.sh says of the registration.
+registered() { account "$1" "$2" check >"$b/said" && grep -qx "$2 registered" "$b/said"; }
+unregistered() { account "$1" "$2" check >"$b/said" && grep -qx "$2 unregistered" "$b/said"; }
 refuses() { if "$@" >"$b/refused" 2>&1; then echo "unexpected success $1 $2" >&2; exit 1; fi; }
-build build "$set_" | tee "$b/build"
-grep -qx 'took tester of the set' "$b/build"
-grep -qx "built builder at $HGL_AI_BUILD_COMMIT" "$b/build"
+build build "$set_" >"$b/built"
+cat "$b/built"
+grep -qx 'took tester of the set' "$b/built"
+grep -qx "built builder at $HGL_AI_BUILD_COMMIT" "$b/built"
 cmp "$set_/bin/tester" "$set_/seat/bin/tester"
 build pack "$set_" >"$b/set.tar"
 mac put set first <"$b/set.tar"
@@ -182,8 +186,8 @@ cmp "$seat/bin/seat-codex" "$CARGO_TARGET_DIR/debug/seat-codex"
 grep -q 'already registered' "$b/roll"
 clients
 for name in agy-mac192 codex-h-hn-mac192 codex-another; do
-    grep -qxF "[bridge.logins.$name]" "$seat/host.toml"
-    grep -qxF "[install.logins.$name]" "$seat/host.toml"
+    [ -f "$seat/bridge/logins/$name.toml" ]
+    registered "${name%%-*}" "$name"
 done
 diff -qr "$b/agy-before" "$seat/.gemini"
 cmp "$seat/.local/bin/agy" "$b/agy-cli"
@@ -357,17 +361,30 @@ echo "PASS typed host hold, shared account before preview, during set and on a l
 cp "$seat/.host-generation" "$b/generation"
 echo drift >"$seat/.host-generation"
 refuses mac away codex
-[ -z "$(find "$kit" -name 'away-*')" ]
+grep -q 'host file drift' "$b/refused"
+registered codex codex-h-hn-mac192
 mv "$b/generation" "$seat/.host-generation"
+# The seats from before hgl-ai#5693 have their logins in the host file.
+mv "$seat/bridge/logins/codex-another.toml" "$b/another"
+for section in bridge install; do
+    printf '\n[%s.logins.codex-another]\n' "$section" >>"$seat/host.toml"
+    sed 1d "$b/another" >>"$seat/host.toml"
+done
+shasum -a 256 "$seat/host.toml" | cut -d' ' -f1 >"$seat/.host-generation"
+registered codex codex-another
+refuses account agy codex-another away
+grep -qx 'STOP: codex-another is not of agy' "$b/refused"
 for gone in codex agy; do
-    if [ "$gone" = codex ]; then other=agy-mac192; else other=codex-h-hn-mac192; fi
+    if [ "$gone" = codex ]; then login=codex-h-hn-mac192 other=agy-mac192
+    else login=agy-mac192 other=codex-h-hn-mac192; fi
     linux back "$gone"
     linux away "$gone"
     jq -e --arg o "$other" '.accounts[$o] and .usage_dispatch.guards[$o] and
         any(.mix[].models[]; .accounts|index($o))' "$hub/doc" >/dev/null
     mac away "$gone"
-    grep -qxF "[bridge.logins.$other]" "$seat/host.toml"
-    grep -qxF '[bridge.logins.codex-another]' "$seat/host.toml"
+    unregistered "$gone" "$login"
+    registered "${other%%-*}" "$other"
+    registered codex codex-another
     [ -f "$seat/queue-bridge/ready" ]
     if [ "$gone" = codex ]; then
         mac add "$first" codex >/dev/null
@@ -376,11 +393,17 @@ for gone in codex agy; do
         linux set codex
     fi
 done
+account codex codex-another away
+unregistered codex codex-another
+grep -qx 'removed = true' "$seat/bridge/logins/codex-another.toml"
+refuses account codex codex-another away
+grep -qx 'STOP: no registered codex-another' "$b/refused"
 mac add "$first" codex >/dev/null
+unregistered codex codex-another
 linux back codex
 linux away codex
 jq -S . "$hub/doc" | cmp - "$b/before"
-echo "PASS rules, stale set refusal, independent back/away, registration and re-stage"
+echo "PASS rules, stale set refusal, independent back/away, both forms of a registration and re-stage"
 
 # Linux commands in another private home. A stand-in supplies the missing
 # seat-kimi unit and synthetic native sign-in, never an account key.
@@ -390,13 +413,21 @@ ACCOUNT=$(id -un)
 ENDPOINT=nats://127.0.0.1:1
 v3=$HOME/service
 EOF
-mkdir -p "$hub/service/bridge" "$hub/service/services/bin" "$hub/bin" "$hub/.local/bin"
+mkdir -p "$hub/service/bridge/logins" "$hub/service/services/bin" "$hub/bin" "$hub/.local/bin"
 echo role >"$hub/bin/roles"
 cp "$hub/bin/roles" "$hub/service/services/bin/"
 cat >"$hub/bin/install" <<'EOF'
 #!/bin/sh
-[ "$1 $2" = 'install stage' ] || exit 1
-cat >"$HOME/staged"
+case "$1 $2 ${4:-}" in
+'install stage ') cat >"$HOME/staged" ;;
+'install login --remove')
+    # As the real one: a file over a table of the host file, else no file.
+    at=$HOME/service/bridge/logins/$3.toml
+    if grep -qxF "[install.logins.$3]" "$HOME/service/bridge/host.toml"; then
+        printf '[login]\nremoved = true\n' >"$at"
+    else rm "$at"; fi ;;
+*) exit 1 ;;
+esac
 EOF
 chmod 700 "$hub/bin/install"
 login_cli() { HOME=$hub WAIT_SECONDS=0 PATH="$hub:/usr/bin:/bin" sh "$hub/golive/account.sh" "$@"; }
@@ -435,10 +466,17 @@ for runtime in kimi claude codex agy; do
         claude) grep -q 'login claude-other --runtime claude .* --pasted$' "$b/owner" ;;
         codex) grep -q "login codex-other --runtime codex --user $(id -un)$" "$b/owner" ;;
     esac
-    for section in bridge install; do
-        printf '[%s.logins.%s]\nruntime = "%s"\n' "$section" "$name" "$runtime" >>"$hub/service/bridge/host.toml"
-    done
-    shasum -a 256 "$hub/service/bridge/host.toml" | cut -d' ' -f1 >"$hub/service/.host-generation"
+    # Codex as on a seat from before hgl-ai#5693, the others with a file each.
+    if [ "$runtime" = codex ]; then
+        for section in bridge install; do
+            printf '[%s.logins.%s]\nruntime = "%s"\n' "$section" "$name" "$runtime" >>"$hub/service/bridge/host.toml"
+        done
+    else
+        printf '[login]\nuser = "worker"\nruntime = "%s"\nlogin_dir = true\n' "$runtime" \
+            >"$hub/service/bridge/logins/$name.toml"
+    fi
+    login_cli "$runtime" "$name" check >"$b/said"
+    grep -qx registered "$b/said"
     family=$runtime
     [ "$runtime" != codex ] || family=gpt
     [ "$runtime" != agy ] || family=gemini
@@ -480,7 +518,8 @@ for runtime in kimi claude codex agy; do
         echo "PASS Linux checksum coverage, seat and deputy refusal before and during hold"
     fi
     login_cli "$runtime" "$name" away
-    ! grep -qF "$name" "$hub/service/bridge/host.toml" || exit 1
+    login_cli "$runtime" "$name" check >"$b/said"
+    grep -qx unregistered "$b/said"
     jq -e 'length==0' "$hub/holds" >/dev/null
 done
 echo "PASS Linux simulation for all four kinds, including first Kimi without a peer and roll tables"
