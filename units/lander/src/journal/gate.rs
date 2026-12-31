@@ -950,7 +950,7 @@ impl Gate<'_> {
         prove_ancestors(
             remote,
             target.main,
-            [target.head].into_iter().chain(chain.root),
+            [target.head].into_iter().chain(chain.bases()),
             &mut on_main,
         )
         .await?;

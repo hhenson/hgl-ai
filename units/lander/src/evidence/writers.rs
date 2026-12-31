@@ -104,18 +104,23 @@ fn writer(m: &Message, t: &Target<'_>) -> Option<Seat> {
 pub(crate) struct Chain<'a> {
     writers: Writers,
     // Only a validated carried stamp can replace the Git root proof.
-    pub root: Option<&'a str>,
+    root: Option<&'a str>,
+    // Where turns off the line ended as they started. Each must be on main.
+    idle: BTreeSet<&'a str>,
 }
 
-impl Chain<'_> {
+impl<'a> Chain<'a> {
+    /// The heads besides the target's that `prove` asks `on_main` about.
+    pub fn bases(&self) -> impl Iterator<Item = &'a str> {
+        self.root.into_iter().chain(self.idle.iter().copied())
+    }
+
     pub fn prove(self, t: &Target<'_>, on_main: impl Fn(&str) -> bool) -> Result<Writers, String> {
         if on_main(t.head) {
             return Err(t.head.into());
         }
-        if let Some(root) = self.root
-            && !on_main(root)
-        {
-            return Err(root.into());
+        if let Some(base) = self.bases().find(|base| !on_main(base)) {
+            return Err(base.into());
         }
         Ok(self.writers)
     }
@@ -369,20 +374,18 @@ impl Writers {
             return Err(t.head.into());
         }
         let (at, seen) = walk(t.head, &links)?;
+        // A turn that wrote nothing off the line leaves its head for `prove`.
+        let (wrote, mut idle): (BTreeSet<_>, BTreeSet<_>) = tips
+            .values()
+            .copied()
+            .filter(|tip| !seen.contains(tip))
+            .partition(|tip| links.contains_key(tip) && !merges.contains_key(tip));
         // Only a changed writer tip can name the line set aside.
         let mut detached_root = None;
-        if let Some(gap) = tips.values().copied().find(|tip| !seen.contains(tip)) {
+        if let Some(&gap) = wrote.first() {
             let parents: BTreeSet<_> = links.values().copied().collect();
-            let tip = tips
-                .values()
-                .copied()
-                .find(|h| {
-                    !seen.contains(h)
-                        && links.contains_key(h)
-                        && !merges.contains_key(h)
-                        && !parents.contains(h)
-                })
-                .ok_or(gap)?;
+            let mut outer = wrote.iter().copied().filter(|h| !parents.contains(h));
+            let tip = outer.next().ok_or(gap)?;
             if !events.iter().any(|m| {
                 m.body["detached_writer_head"] == tip
                     && m.body["rule"] == "override"
@@ -393,20 +396,21 @@ impl Writers {
             }
             let (root, line) = walk(tip, &links)?;
             detached_root = Some(root);
-            // Includes stationary turns. A second line cannot be waived.
-            if let Some(&other) = tips
-                .values()
-                .find(|h| !seen.contains(*h) && !line.contains(*h))
-            {
+            // A second line cannot be waived.
+            if let Some(&other) = wrote.iter().find(|h| !line.contains(*h)) {
                 return Err(other.into());
             }
+            idle.retain(|h| !line.contains(h));
         }
-        if carried.is_some_and(|root| root != at && Some(root) != detached_root) {
+        if carried
+            .is_some_and(|root| root != at && Some(root) != detached_root && !idle.contains(root))
+        {
             return Err(at.into());
         }
         Ok(Chain {
             writers,
             root: (carried != Some(at)).then_some(at),
+            idle,
         })
     }
 }
