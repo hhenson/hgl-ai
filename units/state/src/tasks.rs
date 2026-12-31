@@ -166,6 +166,14 @@ struct ActiveTurn {
     kept: Vec<Wait>,
 }
 
+// The newest blocked turn: the place of its word, and that of the owner's wait
+// that stands for it. An escalation of that word begins a new wait.
+#[derive(Clone, Serialize, Deserialize)]
+struct Stopped {
+    said: u64,
+    wait: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct ReportedBlock {
     ask: Option<String>,
@@ -326,6 +334,12 @@ pub(super) struct Work {
     had_pr: bool,
     landing: Option<String>,
     fixing: bool,
+    // The place of the newest Ready since the task began or began again. Only
+    // a task that has one can wait for a review.
+    ready_at: Option<u64>,
+    // What the last blocked note says, until the next Ready.
+    blocked_note: String,
+    stopped: Option<Stopped>,
     done: bool,
     // The queue entry that the last label event allows, kept while the
     // issue is closed: a reopen with the same labels has no label event.
@@ -360,6 +374,9 @@ impl Work {
     fn finish(&mut self) {
         self.done = true;
         self.landing = None;
+        self.ready_at = None;
+        self.blocked_note.clear();
+        self.stopped = None;
         self.waiting.clear();
         self.reviews.clear();
         remove(&mut self.row, &["slot", "queue"]);
@@ -654,6 +671,17 @@ impl Work {
             | Wait::ReviewAllowance(at) => *at >= place,
             _ => true,
         });
+        if e.kind != "evt.coordinator.decision" {
+            self.stopped = Some(Stopped {
+                said: place,
+                wait: place,
+            });
+        } else if let Some(stopped) = &mut self.stopped
+            && e.b["action"] == "escalate"
+            && e.b["trigger"] == stopped.said
+        {
+            stopped.wait = place;
+        }
         let key = if on == "allowance" && e.b["action"] == "park" && e.pr().is_some() {
             Wait::ReviewAllowance(place)
         } else {
@@ -733,6 +761,8 @@ impl Work {
     }
     fn ready(&mut self, ready: &PendingReady) {
         self.unblock(ready.place);
+        self.ready_at = self.ready_at.max(Some(ready.place));
+        self.blocked_note.clear();
         self.fixing = false;
         let mut authors = self.turns.values_mut().filter(|turn| {
             turn.state == "CODING"
@@ -1273,7 +1303,12 @@ impl Work {
                 self.refused_commits.insert(place);
                 self.refuse(e, turn, &refused_commit(refused))
             }
-            "evt.roles.blocked" => self.block(e, "owner", "blocked", fleet),
+            "evt.roles.blocked" => {
+                let said: Vec<_> = text(&b["text"]).split_whitespace().collect();
+                self.blocked_note = single_line(&said.join(" "), 200);
+                // The console knows a report that nobody has judged by this word.
+                self.block(e, "owner", "blocked", fleet)
+            }
             // Helper done closes the helper's assignment. The requester
             // still awaits admission of the corresponding report.
             "evt.roles.asked" => {
@@ -1525,6 +1560,8 @@ impl Work {
                 && let Some(landing) = self.waiting.get(&Wait::Landing)
             {
                 &landing.detail
+            } else if self.stands_for_block(key) && self.names_block() {
+                &self.blocked_note
             } else {
                 &wait.detail
             };
@@ -1535,11 +1572,33 @@ impl Work {
                 matches!(key, Wait::Admission { paused: true, .. }),
             );
         }
+        // The label outlasts the wait that the note began.
+        if self.names_block() {
+            return ("WAITING", "owner", &self.blocked_note, false);
+        }
         ("QUEUED", "", "", false)
     }
+    /// Whether this is the owner's wait of the newest blocked turn.
+    fn stands_for_block(&self, key: &Wait) -> bool {
+        let stopped = self.stopped.as_ref();
+        matches!(key, Wait::Owner { place, .. } if stopped.is_some_and(|s| s.wait == *place))
+    }
+    /// Whether the issue has the label `blocked` and a note says why.
+    fn names_block(&self) -> bool {
+        let blocked = |name: &Value| text(name).eq_ignore_ascii_case("blocked");
+        !self.blocked_note.is_empty() && rows(&self.row["labels"]).iter().any(blocked)
+    }
     fn open_waits(&self) -> impl Iterator<Item = (&Wait, &OpenWait)> {
-        self.waiting.iter().filter(|(key, _)| {
+        self.waiting.iter().filter(|(key, wait)| {
             if self.landing.is_some() && **key == Wait::Landing {
+                return false;
+            }
+            // Without a Ready there is nothing to review. The cause that a park
+            // states is the coordinator's own word.
+            if wait.on == "review"
+                && self.ready_at.is_none()
+                && matches!(key, Wait::Note(..) | Wait::Bound(_))
+            {
                 return false;
             }
             // A seat can be limited while it has nothing to run for this task.
@@ -1557,10 +1616,16 @@ impl Work {
             .waiting
             .get(&Wait::Landing)
             .is_some_and(|wait| matches!(wait.on.as_str(), "queue" | "change"));
+        // A turn that ended blocked after the last Ready says more than a
+        // review from before it.
+        let said = self.stopped.as_ref().map(|stopped| stopped.said);
+        let blocked =
+            said > self.ready_at && self.waiting.keys().any(|key| self.stands_for_block(key));
         self.open_waits()
             .min_by_key(|(key, wait)| match wait.on.as_str() {
                 "hold" => 0,
                 "allowance" | "push" => 1,
+                "review" if blocked => 4,
                 "review" | "signoff" => 2,
                 "change" if **key == Wait::Landing && wait.detail.starts_with(LANDING_CONFLICT) => {
                     2
@@ -1725,12 +1790,13 @@ impl Work {
         if self.row.is_null() {
             self.row = t.value();
         }
-        // The newest that states one counts, whichever head it is for.
-        if e.kind == "evt.roles.ready"
-            && e.task().is_none_or(|named| named == *t)
-            && let Some(headline) = e.b["headline"].as_str()
-        {
-            self.row["headline"] = json!(headline);
+        if e.kind == "evt.roles.ready" && e.task().is_none_or(|named| named == *t) {
+            // Also one that waits for the forge to confirm its head.
+            self.ready_at = self.ready_at.max(Some(e.msg.place.seq));
+            // The newest that states one counts, whichever head it is for.
+            if let Some(headline) = e.b["headline"].as_str() {
+                self.row["headline"] = json!(headline);
+            }
         }
         self.update_pr(t, e, table);
         let current = table.current(t, e);

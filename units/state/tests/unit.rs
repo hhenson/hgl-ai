@@ -1050,33 +1050,34 @@ async fn specific_waits_survive_unrelated_activity_until_their_matching_end() {
     let p = Projector::default();
     let key = "task.demo.12";
     apply_owed(&p, &c).await;
+    apply(&p, &c, readied("demo", 12), 2).await;
     let mut note = example("evt.bridge.note.v1", "taken");
-    apply(&p, &c, note.clone(), 2).await;
+    apply(&p, &c, note.clone(), 3).await;
     assert_eq!(get(&c, key).await["state"]["for"], "push");
     let mut done = example("evt.bridge.turn.v2", "round-end-done");
     let id = done["body"]["id"].clone();
     done["body"]["id"] = json!("20261219T090000Z-host-a-impl-demo-12-1-9");
-    apply(&p, &c, done.clone(), 3).await;
+    apply(&p, &c, done.clone(), 4).await;
     assert_eq!(get(&c, key).await["state"]["for"], "push");
     done["body"]["id"] = id;
     let mut unrelated = done.clone();
     unrelated["body"]["from_turn"] = json!("wrong-end");
-    apply(&p, &c, unrelated, 4).await;
+    apply(&p, &c, unrelated, 5).await;
     assert_eq!(get(&c, key).await["state"]["for"], "push");
-    apply(&p, &c, done, 5).await;
+    apply(&p, &c, done, 6).await;
     assert_eq!(get(&c, key).await["state"]["for"], "review");
     note["body"]["state"] = json!("ended");
     note["body"]["end"] = json!("drop");
     note["body"]["reason"] = json!("cleared");
-    apply(&p, &c, note, 6).await;
+    apply(&p, &c, note, 7).await;
     assert_eq!(get(&c, key).await["state"]["name"], "QUEUED");
     let mut test = example("evt.tester.not_run.v1", "no-tester");
     test["env"]["about"]["issue"] = json!(12);
-    apply(&p, &c, test.clone(), 7).await;
+    apply(&p, &c, test.clone(), 8).await;
     let mut build = example("evt.builder.built.v1", "gate-pass-fresh");
     build["env"]["about"] = test["env"]["about"].clone();
     build["body"]["replaces"] = json!("20261127-083000-aaaaaa");
-    apply(&p, &c, build, 8).await;
+    apply(&p, &c, build, 9).await;
     assert_eq!(get(&c, "task.hgl-ai.12").await["state"]["for"], "test");
 }
 
@@ -1085,6 +1086,14 @@ fn park() -> Value {
     v["env"]["about"] = json!({"repo":"demo","issue":12});
     v["body"]["action"] = json!("park");
     v["body"]["reason"] = json!("waiting for a dependency");
+    v
+}
+
+/// A Ready of a task that has no pull request yet.
+fn readied(repo: &str, issue: u64) -> Value {
+    let mut v = example("evt.roles.ready.v1", "ready");
+    v["body"]["ready_authors"]["task"] = json!({"repo":repo,"issue":issue});
+    v["env"]["about"] = json!({"repo":repo,"issue":issue});
     v
 }
 
@@ -1738,15 +1747,19 @@ async fn owner_wait_respects_an_unblock_before_the_anonymous_blocked_turn_ends()
 async fn owner_wait_does_not_return_after_review() {
     let mut review = decision("review", 115924);
     review["body"]["to"] = json!("seat-r");
-    for resume in [example("evt.roles.ready.v1", "ready"), review] {
+    for (seq, resume) in [(1, example("evt.roles.ready.v1", "ready")), (2, review)] {
         let (_, c) = context();
         let p = Projector::default();
         let key = "task.demo.12";
-        apply(&p, &c, example("evt.roles.blocked.v1", "blocked"), 1).await;
-        apply(&p, &c, resume, 2).await;
+        // A review is asked for once there has been a Ready.
+        if seq == 2 {
+            apply(&p, &c, readied("demo", 12), 1).await;
+        }
+        apply(&p, &c, example("evt.roles.blocked.v1", "blocked"), seq).await;
+        apply(&p, &c, resume, seq + 1).await;
         assert_eq!(get(&c, key).await["state"]["for"], "review");
         let receipt = example("evt.roles.receipt.v2", "findings");
-        apply(&p, &c, receipt, 3).await;
+        apply(&p, &c, receipt, seq + 2).await;
         assert_eq!(get(&c, key).await["state"]["name"], "QUEUED");
     }
 }
@@ -3361,18 +3374,19 @@ async fn only_the_matching_reviewer_retires_a_review_wait() {
     note["env"]["about"] = json!({"repo":"x","issue":7});
     note["body"]["task"] = note["env"]["about"].clone();
     note["body"]["seat"] = json!({"kind":"worker","role":"review","repo":"x","issue":7});
-    apply(&p, &c, note, 1).await;
+    apply(&p, &c, readied("x", 7), 1).await;
+    apply(&p, &c, note, 2).await;
     let mut receipt = example("evt.roles.receipt.v2", "v3-review-final-of-x");
     receipt["body"]["reviewer"]["issue"] = json!(77);
     assert!(matches!(
-        p.handle(&c, &msg(receipt.clone(), 2)).await,
+        p.handle(&c, &msg(receipt.clone(), 3)).await,
         Handled::Refused(_)
     ));
     receipt["body"]["reviewer"]["issue"] = json!(7);
-    apply(&p, &c, receipt.clone(), 2).await;
+    apply(&p, &c, receipt.clone(), 3).await;
     assert_eq!(get(&c, "task.x.7").await["state"]["for"], "review");
     receipt["body"]["reviewer"]["role"] = json!("review");
-    apply(&p, &c, receipt, 3).await;
+    apply(&p, &c, receipt, 4).await;
     assert_eq!(get(&c, "task.x.7").await["state"]["name"], "QUEUED");
 }
 
@@ -3758,12 +3772,13 @@ async fn reviewer_with_underscore_matches_the_same_raw_name_only() {
     review["body"]["to"] = json!("rev_a");
     let mut receipt = example("evt.roles.receipt.v2", "findings");
     review["env"]["about"] = receipt["env"]["about"].clone();
-    apply(&p, &c, review, 1).await;
+    apply(&p, &c, readied("demo", 12), 1).await;
+    apply(&p, &c, review, 2).await;
     receipt["body"]["reviewer"] = json!("rev_5fa");
-    apply(&p, &c, receipt.clone(), 2).await;
+    apply(&p, &c, receipt.clone(), 3).await;
     assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "review");
     receipt["body"]["reviewer"] = json!("rev_a");
-    apply(&p, &c, receipt, 3).await;
+    apply(&p, &c, receipt, 4).await;
     assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "QUEUED");
 }
 
@@ -6450,14 +6465,15 @@ async fn bridge_notices_bind_review_to_the_recorded_seat_and_turn() {
     end["body"]["role"] = json!("reviewer");
     end["body"]["seat"] = taken["body"]["seat"].clone();
     end["body"]["id"] = notice["body"]["turn"].clone();
-    apply(&p, &c, taken, 1).await;
-    for seq in [2, 3] {
-        if seq == 3 {
-            apply(&p, &c, notice.clone(), 2).await;
+    apply(&p, &c, readied("demo", 12), 1).await;
+    apply(&p, &c, taken, 2).await;
+    for seq in [3, 4] {
+        if seq == 4 {
+            apply(&p, &c, notice.clone(), 3).await;
         }
         let before = picture(&c).await;
         for (wrong_seat, wrong_turn) in [(true, false), (true, true), (false, true)] {
-            if seq == 2 && !wrong_seat {
+            if seq == 3 && !wrong_seat {
                 continue;
             }
             let mut wrong = end.clone();
@@ -6478,7 +6494,7 @@ async fn bridge_notices_bind_review_to_the_recorded_seat_and_turn() {
     }
     assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "review");
     for handler in [&p, &Projector::default()] {
-        apply(handler, &c, end.clone(), 3).await;
+        apply(handler, &c, end.clone(), 4).await;
         assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "QUEUED");
     }
 }
@@ -6520,18 +6536,19 @@ async fn bridge_notices_invalidate_a_later_admission_on_ordered_replay() {
     turn["body"]["trigger"][0]["kind"] = json!("review");
     turn["body"]["role"] = json!("reviewer");
     turn["body"]["seat"] = notice["body"]["seat"].clone();
-    apply(&p, &c, example("evt.bridge.note.v1", "taken"), 1).await;
-    apply(&p, &c, turn, 3).await;
+    apply(&p, &c, readied("demo", 12), 1).await;
+    apply(&p, &c, example("evt.bridge.note.v1", "taken"), 2).await;
+    apply(&p, &c, turn, 4).await;
     assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "QUEUED");
     for handler in [&p, &Projector::default()] {
-        apply(handler, &c, notice.clone(), 2).await;
+        apply(handler, &c, notice.clone(), 3).await;
         assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "review");
         assert_eq!(
             get(&c, "timeline.demo.12").await["rows"]
                 .as_array()
                 .unwrap()
                 .len(),
-            2
+            3
         );
     }
 }
@@ -7375,8 +7392,11 @@ async fn a_verdict_retires_its_seats_wait_however_the_seat_is_named() {
                 let p = Projector::default();
                 let mut asked = asked.clone();
                 asked["env"]["about"] = about.clone();
-                apply(&p, &c, asked, 1).await;
-                for (seq, seat, waits) in [(2, other, true), (3, reviewer, false)] {
+                if kind == "review" {
+                    apply(&p, &c, readied("demo", 12), 1).await;
+                }
+                apply(&p, &c, asked, 2).await;
+                for (seq, seat, waits) in [(3, other, true), (4, reviewer, false)] {
                     let mut v = verdict.clone();
                     v["body"]["reviewer"] = seat;
                     apply(&p, &c, v, seq).await;
@@ -7514,7 +7534,11 @@ async fn a_binding_waits_for_what_its_role_does() {
                 fields.retain(|k, _| !matches!(k.as_str(), "account" | "model" | "family"));
             }
         }
-        apply(&p, &c, seat, 1).await;
+        // Only a task with a Ready has something to review.
+        if on == "review" {
+            apply(&p, &c, readied("demo", 12), 1).await;
+        }
+        apply(&p, &c, seat, 2).await;
         let state = get(&c, "task.demo.12").await["state"].clone();
         assert_eq!(state["for"], on, "{role}");
         assert_eq!(state["detail"], detail, "{role}");
@@ -9226,6 +9250,114 @@ async fn a_blocked_turn_waits_for_the_owner_despite_a_park_for_room() {
     apply(&p, &c, park_for("room"), 3).await;
     apply(&p, &c, end, 4).await;
     assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "owner");
+}
+
+/// A seat of `host-a` that reports in, as after an exchange of the bridge.
+fn reports_in(state: &str) -> Value {
+    let mut v = example("evt.bridge.seat.v1", state);
+    v["body"]["host"] = json!("host-a");
+    v
+}
+
+/// A review request that no Ready came before, or that an older one asked for.
+fn review_asked() -> Value {
+    let mut v = decision("review", 115924);
+    v["body"]["to"] = json!("seat-r");
+    v
+}
+
+/// The state after each event, the same from a warm fold and from a replay.
+async fn states(events: Vec<Value>) -> Vec<Value> {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut states = Vec::new();
+    for (event, seq) in events.into_iter().zip(1..) {
+        apply(&p, &c, event.clone(), seq).await;
+        let live = get(&c, "task.demo.12").await;
+        apply(&Projector::default(), &c, event, seq).await;
+        assert_eq!(get(&c, "task.demo.12").await, live, "place {seq}");
+        states.push(live["state"].clone());
+    }
+    states
+}
+
+#[tokio::test]
+async fn a_seat_that_reports_in_after_a_blocked_turn_leaves_the_tasks_wait() {
+    let ready = || readied("demo", 12);
+    for (name, before) in [
+        ("no review", vec![]),
+        ("a review without a Ready", vec![review_asked()]),
+        ("a Ready before the turn", vec![ready()]),
+        (
+            "a review of an earlier Ready",
+            vec![ready(), review_asked()],
+        ),
+    ] {
+        for noted in [true, false] {
+            let [taken, start, mut end] = worker_turn("assign", "coordinator");
+            end["body"]["outcome"] = json!("blocked");
+            let mut events = before.clone();
+            events.extend([taken, start]);
+            if noted {
+                events.push(example("evt.roles.blocked.v1", "blocked"));
+            }
+            events.extend([end, reports_in("held"), reports_in("idle")]);
+            let states = states(events).await;
+            let [.., ended, held, idle] = states.as_slice() else {
+                panic!("{name}: {states:?}")
+            };
+            assert_eq!(ended["for"], "owner", "{name}: {ended}");
+            assert_eq!(held["for"], "hold", "{name}: {held}");
+            assert_eq!(idle["for"], "owner", "{name}: {idle}");
+            assert_eq!(idle.get("detail"), ended.get("detail"), "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_task_waits_for_a_review_only_after_a_ready_that_no_block_followed() {
+    let blocked = || example("evt.roles.blocked.v1", "blocked");
+    let ready = || readied("demo", 12);
+    for (events, shown) in [
+        (vec![review_asked()], json!(null)),
+        (vec![review_asked(), ready()], json!("review")),
+        (vec![ready(), blocked()], json!("owner")),
+        (vec![blocked(), ready()], json!("review")),
+        // A park is no turn's end: the review goes on.
+        (vec![ready(), park()], json!("review")),
+    ] {
+        let states = states(events).await;
+        assert_eq!(states.last().unwrap()["for"], shown, "{states:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_task_labelled_blocked_says_what_its_last_blocked_note_said() {
+    let said = "Blocked: demo#12 waits on demo#41";
+    let blocked = || example("evt.roles.blocked.v1", "blocked");
+    let mut escalate = park();
+    escalate["body"]["action"] = json!("escalate");
+    escalate["body"]["rule"] = json!("worker-blocked");
+    escalate["body"]["trigger"] = json!(1);
+    let mut unblock = park();
+    unblock["body"]["action"] = json!("unblock");
+    let label = || labelled(&["blocked"]);
+    for (events, detail) in [
+        (vec![blocked()], "blocked"),
+        (vec![blocked(), label()], said),
+        (vec![blocked(), escalate, label()], said),
+        // The label stands when the wait has ended.
+        (vec![blocked(), label(), unblock], said),
+        // A later park has a cause of its own.
+        (vec![blocked(), label(), park()], "waiting for a dependency"),
+    ] {
+        let states = states(events).await;
+        let last = states.last().unwrap();
+        assert_waits(&json!({"state":last}), "owner", detail);
+        assert_eq!(last["detail"] == "blocked", detail == "blocked");
+    }
+    let ended = states(vec![blocked(), readied("demo", 12), label()]).await;
+    assert_eq!(ended[2]["for"], "review");
 }
 
 #[tokio::test]

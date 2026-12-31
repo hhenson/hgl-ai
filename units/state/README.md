@@ -145,6 +145,15 @@ the task waits for `hold` with `state.paused` true. The timeline row marking
 that change carries `paused` too. Both forms of `status` say `paused`, distinct
 from an ordinary `hold`, a full pool (`room`) and an `owner` wait (#5874).
 
+A review request or a reviewer's binding is a wait for `review` only once the task
+has had a Ready since it began or was opened again. A turn that ended blocked after
+the last Ready is shown before a review, until that block ends; a park is not. So a
+seat that reports `held` and then `idle` uncovers no older review (hgl-ai#7498).
+The `detail` of a worker's block is the word `blocked`, or the coordinator's reason
+once it escalates. While the issue has the label `blocked`, it is the text of the last
+`evt.roles.blocked`, also after that wait has ended with nothing else to wait for.
+The next Ready ends that. A later park keeps its own reason.
+
 `evt.roles.blocked` with `commit_refused` makes the task wait for `change`, with
 the rule, file and line in `state.detail` (hgl-ai#4243). Of several it gives the
 count first, then as many as fit in the 200 bytes of the detail. The end of that turn
