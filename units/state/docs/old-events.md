@@ -64,7 +64,7 @@ Read in the code. How often each asks on the live hub is not counted.
 
 | Who | Requests | Needed? |
 | --- | --- | --- |
-| Coordinator, `doc_hold` of `task.` and of `pr.`, at each reading | 1 if nothing was written to the bucket since, else 2 or more, **and a last-of-each-key reader** | The state, yes. **The reader, no:** it is made for its count alone |
+| Coordinator, `doc_hold` of `task.` and of `pr.`, at each reading | 1 if nothing was written to the bucket since, else 2 or more, **and a last-of-each-key reader** | The state, yes. The reader fills the copy the first time, and again after the copy was dropped. **In each refresh of a filled copy, no:** there it is made for its count alone |
 | Each `doc_watch` and `doc_watch_all` | 2 when it opens, 1 when it opens again | Yes |
 | Each process that reads one document, so each `hgl-ai state get` and `status` | 1 | Yes, once |
 | Console, its check of the hub | 1 each 5 s | Any answer of the hub would do. It is cheap, so it can stay |
@@ -89,14 +89,15 @@ at each save, and three kinds of document at each start.
 
 | | Needs | From old events |
 | --- | --- | --- |
-| Start with a fitting picture | The places of all, the entries after the picture | Only their number |
+| Start with a fitting picture | How many places there are up to its end, and the entries after it | Their number. For the picture of another fold, which can end long ago, also the entries since |
 | Full read: a new fold, `rebuild`, no fitting picture | Every entry, in order | All |
-| `skip` | The one entry that it names | One, by its place |
+| `skip` | The kit takes the message itself from its own record, by ID. State then reads everything, since a skip changes what earlier events mean, and looks up the one entry by its place | All |
 | `unskip` | The entry at its old place, which it writes again. Then a full read | One, and to replace it. Then all |
-| Late link | The entries since the copy before its first event: near the end, else a full read | None, or all |
+| Late link | The entries since the copy before its first event. A copy can be old: they are bounded by number, 8, and not by age. With no copy, a full read | Those since the copy, or all |
 | `newer_fold` (is this row of a later event) | Whether one place is known | None: only places after the picture |
 
-So old events are read whole and in order, or one by its place. They are never listed by key.
+So old events are read in order from some place on, or one by its place. They are never listed
+by key.
 
 ## The choices
 
@@ -111,41 +112,79 @@ So old events are read whole and in order, or one by its place. They are never l
 
 ## The design
 
-**Parts.** `doc.state.past.<n>`, `n` from 1 with leading zeros. A part has its first and last
-place and its entries in order: place, the hub's time, the whole message, and `retried_after`
-where there is one. It is filled up to the size of a picture part (500 KB) and never changed
-once the mark counts it. An event too large for that has a part of its own.
+**Parts.** A part has its entries in order: place, the hub's time, the whole message, and
+`retried_after` where there is one. It is filled up to the size of a picture part (500 KB). An
+event too large for that has a part of its own. A part is created once and never written again.
+Its name is `doc.state.past.<mark>.<writer>`: the revision of the mark that its writer had
+read, 0 for none, and the revision of that writer's claim. So two writers never write one name.
 
-**The mark.** `doc.state.event.moved`: a version number, the last place moved, how many
-entries, how many parts, and a digest over the parts in order. It is beside the events on
-purpose. Today's code reads each name there but `writer` as a number, so an older version
-fails at its start. It has claimed the writer by then, and has written no other document.
+**The mark.** `doc.state.event.moved` alone says which parts count. It has a version number, the
+last place moved, and a row for each part in order: name, first and last place, number of
+entries, digest. At 1,000 rows they go into a directory, a document that is named and chosen as
+a part is, and the mark keeps one row for it.
 
-**One rule for reading:** the history is what the parts hold and what the index holds, by
-place. Where both have a place, the index is right. It follows that
-- a move changes no picture: neither the places nor their number change, so both saved
-  pictures of hgl-ai#7282 stay good;
-- a move that broke off halfway is still right to read;
-- `unskip` of a moved event writes it into the index again, at its place, from the part.
+The mark is beside the events on purpose. Today's code reads each name there but `writer` as a
+number, so the start of an older version fails there. By then it can have claimed the writer,
+noted that its picture must be compared, and finished a rebuild that was cut short. What
+the mark prevents is that it folds a history without its beginning and publishes that.
 
-**What may move.** An entry that is not `pending`, is not one of the newest 50,000
-(`index_events` in `[state]`), and is before the oldest copy that either saved picture keeps
-for a late link. One that stays `pending`, such as a skipped event, is left in the index.
+**The history** is what the named parts and the index hold, by place. Where both have a place,
+the index is right.
+
+**What may move.** An entry that is not `pending` and is not one of the newest 50,000
+(`index_events` in `[state]`). A saved picture or a copy for a late link holds nothing back.
+What stays below the mark is an entry that stays `pending`, such as a skipped event, one that
+an `unskip` wrote again, and one that state took late, after the move had passed its place. All
+three are few.
 
 **The move,** by the instance that holds the writer, between events:
-1. Write the next part. If it is there from a broken move, compare it, and write it again if
-   it differs: the mark does not count it yet.
-2. Read it back and compare. Then update the mark, at its revision.
-3. Purge the moved keys one at a time, each only up to the revision that was read. A key
-   whose entry differs from the part is left.
+1. Read the mark, then the entries of the next part. Create the part. If this writer had created
+   it before, use that one if it is sound, else stop the move and say so in `health`.
+2. Read it back and check it. Then write the mark at the revision read in 1, with the new row.
+   If that fails, purge nothing and begin again at 1.
+3. For each key of the named part, one at a time: read it, compare it with the part, and if it
+   is the same purge it up to the revision just read. One that differs stays. Then the next part
+   begins.
 
-A start goes on with a purge that broke off. At most `index_moves_per_second` keys are
-purged (200 if not set), so the move never holds the hub up for long: one purge took about
-1 ms on the test hub.
+Why a takeover loses nothing:
+- A key is purged only after the mark names a part that holds its entry, and that part can no
+  longer be changed. It does not matter who holds the writer by then.
+- Of two writers that move at once, one write of the mark wins. The other's part is of a
+  revision that is gone, so no later mark can name it.
+- What another writer changed in the index meanwhile has a later revision. The purge leaves
+  it, and the index is right over the part.
 
-**A full read** checks the count and the digest of the mark. If a part is missing or differs,
-the start fails and says which. It never folds a history with a hole. The limit on reading
-speed that hgl-ai#7283 needs holds for parts too.
+A part that lost stays as it is, up to 500 KB for each takeover in the middle of a move. No
+code lists the parts to find it: such a listing would open every block file that has one.
+
+A start goes on with a purge that broke off, by step 3 for the index keys at or below the mark.
+At most `index_moves_per_second` keys are purged (200 if not set). One purge took about 1 ms on
+the test hub.
+
+**Reading,** with or without the writer, as the check of a NOTE is without it:
+1. List the index.
+2. **Then** read the mark, and its directories. A key that a purge took before or during the
+   listing is in a part that this mark names, since the mark was written first.
+3. Read the entries from the place wanted. If a listed key is gone, read the mark again and take
+   the entry from its part. If no part has it, the read fails.
+
+A part that is missing, or is not of its row's digest and number, fails the read, and a start
+says which. No fold is accepted from a history with a hole. The limit on reading speed that
+hgl-ai#7283 needs holds for parts too.
+
+**A saved picture after a move.** A move changes neither the places nor their number, so the
+pictures of both folds stay good. To check one, a start counts the places up to its end:
+- a part that ends at or before it counts by its row; the one that it ends in is read;
+- an index key above the last moved place counts as one;
+- an index key at or below it can be a second copy, so the part around its place is read. It
+  counts only if that part does not have it. Such keys are those of one part in the middle of a
+  purge, and the few that stay.
+
+The entries after the picture come from the parts and then from the index, also where the
+picture ends inside the moved range. A late link reads from its copy's place in the same way.
+
+**`unskip` of a moved event** looks its place up in the parts first. It writes the entry into
+the index again and goes on as today. The entry counts as known, not as a new one.
 
 **Not in it:** compressed parts. The 1.1 million events are then about 3 GB, and it grows with
 every event. Each part names its encoding, so a later version can add one. Slice 5 measures
@@ -158,7 +197,7 @@ about 6,000 parts and, at 200 a second, about 90 minutes of purges.
 
 | | Today | After, estimated |
 | --- | --- | --- |
-| Keys of events | about 1.1 million | 50,000, and about 6,000 parts |
+| Keys of events | about 1.1 million | 50,000 with the few that stay, and about 6,000 parts |
 | Other keys, markers with them | about 0.3 million | the live documents, once slice 6 has purged the markers |
 | Bytes | 7.0 GB | about 3.5 GB: each old event once, not twice |
 | Block files | 32,157 | about 1,000 for the parts, and those that the rows and the newest events hold |
@@ -178,7 +217,7 @@ Each is one change of one unit. 1 and 2 do not depend on the rest of this page.
 
 | | Unit | What | Waits for |
 | --- | --- | --- | --- |
-| 1 (hgl-ai#7352) | kit | `doc_hold` counts its keys without a last-of-each-key reader. `STREAM.INFO` with a subject filter counts the keys in the hub's memory and opens no file (read in the server's source, not measured) | nothing |
+| 1 (hgl-ai#7352) | kit | A refresh of a filled `doc_hold` counts its keys without a last-of-each-key reader. A first fill, and one after the copy was dropped, still makes it. `STREAM.INFO` with a subject filter counts the keys in the hub's memory and opens no file (read in the server's source, not measured) | nothing |
 | 2 | kit | A purge that removes a key and leaves no marker, up to a revision, on both hubs. The right to it, for a unit's own bucket only | nothing |
 | 3 | install | The new right reaches the hub that runs | 2 |
 | 4 | state | One reader for index and parts, and the mark. It moves nothing | the architect's yes to this page |
@@ -188,7 +227,18 @@ Each is one change of one unit. 1 and 2 do not depend on the rest of this page.
 **Tests of 4 and 5,** on the memory hub and with no real time: a full read gives the same
 documents before, during and after a move. A move that is broken off at each write and purge
 goes on. `skip`, `unskip` and a late link of a moved event give what they give today. A
-missing part stops the start. A build without slice 4 stops at the mark.
+missing part stops the start. A build without slice 4 stops at the mark. And these orders:
+- another writer takes over after the part was checked and before the mark is written, and
+  moves too. Each of the two wins once. No entry is lost, and the loser purges nothing;
+- the same, and the new writer does an `unskip` of an entry in that part;
+- a reader without the writer lists the index before, and reads the mark after, a part is named
+  and purged. And a listed key is purged before it is read;
+- a picture that ends inside a part, before the moved range's end, and at a place whose key is
+  still there twice, is a `pending` entry or came back by `unskip`;
+- a late link whose copy is older than the last moved place.
+
+On live JetStream: a listing of the index while its keys are purged. The kit goes on where a
+pull ends early, which was read in its code and not tried.
 
 ## For the architect
 
