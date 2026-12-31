@@ -14,7 +14,7 @@ bridge	activity.GAP	TimeDelta::minutes(2)	constant	no	move: operating limit #761
 bridge	activity.MAX_FILE	4 << 10	constant	no	rights: input or resource ceiling	bridge/activity:MAX_FILE
 bridge	activity.REFRESH	TimeDelta::seconds(30)	constant	no	move: operating limit #7613	bridge/activity:REFRESH
 bridge	adaptors	empty	service	no	rights: trusted code or destination	bridge/lib:Options
-bridge	bridge_note_readers.per_minute	50	service	file	rules: bridge.note_readers_per_minute.*	bridge/tuning:Sweep
+bridge	bridge_note_readers.per_minute	50	service	file	move: note readers inspected per minute by the background sweep #7613	bridge/tuning:Sweep
 bridge	cadence.SEARCH_DAYS	8 * 366	constant	no	move: operating limit #7613	bridge/cadence:SEARCH_DAYS
 bridge	command.LONGEST_ID	256	constant	no	move: operating limit #7613	bridge/command:LONGEST_ID
 bridge	contracts	ignored	service	no	retired: compatibility only	bridge/lib:Options
@@ -28,9 +28,9 @@ bridge	gather.STRETCH	32	constant	no	move: operating limit #7613	bridge/gather:S
 bridge	gather.STRETCHES	256	constant	no	move: operating limit #7613	bridge/gather:STRETCHES
 bridge	host	required	service	no	rights: local account or filesystem access	bridge/lib:Options
 bridge	hub	none	service	no	hub: bootstrap address and credential	bridge/lib:Options
-bridge	hub_store.fail_percent	required	service	file	rules: install.client.*.store_fail_percent	bridge/load/store:Set
+bridge	hub_store.fail_percent	required	service	file	move: service policy #7613	bridge/load/store:Set
 bridge	hub_store.monitor	required	service	file	rights: trusted code or destination	bridge/load/store:Set
-bridge	hub_store.warn_percent	required	service	file	rules: install.client.*.store_warn_percent	bridge/load/store:Set
+bridge	hub_store.warn_percent	required	service	file	move: service policy #7613	bridge/load/store:Set
 bridge	load.volumes	empty	service	file	move: service policy #7613	bridge/load/volumes:Table
 bridge	load.volumes.*.name	required	service	file	move: service policy #7613	bridge/load/volumes:Named
 bridge	load.volumes.*.path	required	service	file	rights: local account or filesystem access	bridge/load/volumes:Named
@@ -53,15 +53,15 @@ bridge	mix.*.models.*.effort	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#m
 bridge	mix.*.models.*.model	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#mix.*.models.*.model
 bridge	mix.*.role	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#mix.*.role
 bridge	models	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#models
-bridge	models	empty	service	no	rules: bridge.models.*.*.*	bridge/lib:Options
+bridge	models	empty	service	no	move: service policy #7613	bridge/lib:Options
 bridge	models.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#models.*
 bridge	models.*.family	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#models.*.family
-bridge	note_send.MAX_IN_FLIGHT	8	constant	no	rules: bridge.max_in_flight.*	bridge/note_send:MAX_IN_FLIGHT
+bridge	note_send.MAX_IN_FLIGHT	8	constant	no	move: operating limit #7613	bridge/note_send:MAX_IN_FLIGHT
 bridge	note_send.MAX_REQUEST	7 * (1 << 20) + 64 * 1024	constant	no	rights: input or resource ceiling	bridge/note_send:MAX_REQUEST
-bridge	note_send.READY_ATTEMPTS	8	constant	no	rules: bridge.ready_attempts.*	bridge/note_send:READY_ATTEMPTS
+bridge	note_send.READY_ATTEMPTS	8	constant	no	move: operating limit #7613	bridge/note_send:READY_ATTEMPTS
 bridge	replies.KEPT	chrono::TimeDelta::seconds(60)	constant	no	move: operating limit #7613	bridge/replies:KEPT
 bridge	replies.PART	256	constant	no	move: operating limit #7613	bridge/replies:PART
-bridge	repositories.AT_ONCE	4	constant	no	rules: bridge.repositories_at_once.*	bridge/repositories:AT_ONCE
+bridge	repositories.AT_ONCE	4	constant	no	move: operating limit #7613	bridge/repositories:AT_ONCE
 bridge	repositories.MOST_OUTPUT	4096	constant	no	move: operating limit #7613	bridge/repositories:MOST_OUTPUT
 bridge	role_service/output.OUTPUT_LIMIT	4 * 1024 * 1024	constant	no	move: operating limit #7613	bridge/role_service/output:OUTPUT_LIMIT
 bridge	role_service/output.SPOOL_LIMIT	64 * 1024 * 1024	constant	no	move: operating limit #7613	bridge/role_service/output:SPOOL_LIMIT
@@ -99,49 +99,49 @@ bridge	seat.*.then.*.effort	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#se
 bridge	seat.*.then.*.model	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#seat.*.then.*.model
 bridge	seat.*.tier	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#seat.*.tier
 bridge	seat.*.user	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#seat.*.user
-bridge	seat_alive_s	absent	service	file	rules: bridge.seat_alive_s.*	bridge/tuning:remove
+bridge	seat_alive_s	absent	service	file	move: legacy fallback for tuning.seat_alive_s #7613	bridge/tuning:remove
 bridge	service.WHOLE_REQUEST	4 << 10	constant	no	move: operating limit #7613	bridge/service:WHOLE_REQUEST
 bridge	standing	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#standing
 bridge	standing.leave_pct	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#standing.leave_pct
 bridge	standing.return_pct	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#standing.return_pct
-bridge	status.AHEAD	32	constant	no	rules: bridge.document_reads.*	bridge/status:AHEAD
+bridge	status.AHEAD	32	constant	no	move: operating limit #7613	bridge/status:AHEAD
 bridge	tree.clone_url	required without roles.clone_url	service	file	rights: destination for authenticated Git	bridge/repositories:Tree
 bridge	tree.work_root	none	service	file	rights: local filesystem access	bridge/load:Tree
-bridge	tuning	type default	service	file	rules: bridge (host tuning fields)	bridge/lib:Options
-bridge	tuning	type default	service	file	rules: bridge (host tuning fields)	bridge/tuning:Table
-bridge	tuning	type default	service	file	rules: bridge (host tuning fields)	bridge/tuning:remove
+bridge	tuning	type default	service	file	move: service policy #7613	bridge/lib:Options
+bridge	tuning	type default	service	file	move: service policy #7613	bridge/tuning:Table
+bridge	tuning	type default	service	file	move: service policy #7613	bridge/tuning:remove
 bridge	tuning.BEAT_S	30	constant	no	move: heartbeat interval #7613	kit/tuning:BEAT_S
-bridge	tuning.close_again_s	30	service	file	rules: bridge.close_again_s.*	kit/tuning:Tuning
-bridge	tuning.debt_retry_s	3600	service	file	rules: bridge.debt_retry_s.*	kit/tuning:Tuning
+bridge	tuning.close_again_s	30	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.debt_retry_s	3600	service	file	move: service policy #7613	kit/tuning:Tuning
 bridge	tuning.held_notes	ignored	service	no	retired: compatibility only	kit/tuning:Tuning
-bridge	tuning.helper_report_s	3600	service	file	rules: bridge.helper_report_s.*	kit/tuning:Tuning
-bridge	tuning.host_every_s	600	service	file	rules: bridge.host_every_s.*	kit/tuning:Tuning
-bridge	tuning.hub_retry_s	2	service	file	rules: bridge.hub_retry_s.*	kit/tuning:Tuning
-bridge	tuning.hub_store_answer_bytes	1 << 20	service	file	rules: bridge.hub_store_answer_bytes.*	kit/tuning:Tuning
-bridge	tuning.hub_store_wait_s	5	service	file	rules: bridge.hub_store_wait_s.*	kit/tuning:Tuning
-bridge	tuning.late_note_s	30	service	file	rules: bridge.late_note_s.*	kit/tuning:Tuning
-bridge	tuning.load_every_s	30	service	file	rules: bridge.load_every_s.*	kit/tuning:Tuning
-bridge	tuning.load_history_every_s	600	service	file	rules: bridge.load_history_every_s.*	kit/tuning:Tuning
-bridge	tuning.load_history_rows	288	service	file	rules: bridge.load_history_rows.*	kit/tuning:Tuning
-bridge	tuning.load_history_s	86400	service	file	rules: bridge.load_history_s.*	kit/tuning:Tuning
-bridge	tuning.load_silent_after	3	service	file	rules: bridge.load_silent_after.*	kit/tuning:Tuning
-bridge	tuning.load_volumes	8	service	file	rules: bridge.load_volumes.*	kit/tuning:Tuning
-bridge	tuning.note_reader_idle_s	1209600	service	file	rules: bridge.note_reader_idle_s.*	kit/tuning:Tuning
+bridge	tuning.helper_report_s	3600	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.host_every_s	600	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.hub_retry_s	2	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.hub_store_answer_bytes	1 << 20	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.hub_store_wait_s	5	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.late_note_s	30	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.load_every_s	30	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.load_history_every_s	600	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.load_history_rows	288	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.load_history_s	86400	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.load_silent_after	3	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.load_volumes	8	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.note_reader_idle_s	1209600	service	file	move: note reader inactivity limit #7613	kit/tuning:Tuning
 bridge	tuning.override_wait_s	300	service	file	move: service policy #7613	kit/tuning:Tuning
-bridge	tuning.quiet_beats	10	service	file	rules: bridge.quiet_beats.*	kit/tuning:Tuning
-bridge	tuning.repositories_every_s	600	service	file	rules: bridge.repositories_every_s.*	kit/tuning:Tuning
-bridge	tuning.repositories_wait_s	30	service	file	rules: bridge.repositories_wait_s.*	kit/tuning:Tuning
-bridge	tuning.return_after_s	1	service	file	rules: bridge.return_after_s.*	kit/tuning:Tuning
-bridge	tuning.seat_alive_s	bridge.seat_alive_s then 600	service	file	rules: bridge.seat_alive_s.*	kit/tuning:Tuning
-bridge	tuning.seat_lease_s	120	service	file	rules: bridge.seat_lease_s.*	kit/tuning:Tuning
-bridge	tuning.state_beats	20	service	file	rules: bridge.state_beats.*	kit/tuning:Tuning
-bridge	tuning.tree_limit_s	600	service	file	rules: bridge.tree_limit_s.*	kit/tuning:Tuning
-bridge	tuning.usage_age_s	3600	service	file	rules: bridge.usage_age_s.*	kit/tuning:Tuning
-bridge	tuning.usage_every_s	900	service	file	rules: bridge.usage_every_s.*	kit/tuning:Tuning
-bridge	tuning.usage_limit_s	300	service	file	rules: bridge.usage_limit_s.*	kit/tuning:Tuning
-bridge	tuning.usage_min_s	60	service	file	rules: bridge.usage_min_s.*	kit/tuning:Tuning
-bridge	tuning.volume_wait_s	5	service	file	rules: bridge.volume_wait_s.*	kit/tuning:Tuning
-bridge	tuning.wait_receipts	32	service	file	rules: bridge.wait_receipts.*	kit/tuning:Tuning
+bridge	tuning.quiet_beats	10	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.repositories_every_s	600	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.repositories_wait_s	30	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.return_after_s	1	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.seat_alive_s	bridge.seat_alive_s then 600	service	file	move: seconds before repeating unchanged seat state #7613	kit/tuning:Tuning
+bridge	tuning.seat_lease_s	120	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.state_beats	20	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.tree_limit_s	600	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.usage_age_s	3600	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.usage_every_s	900	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.usage_limit_s	300	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.usage_min_s	60	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.volume_wait_s	5	service	file	move: service policy #7613	kit/tuning:Tuning
+bridge	tuning.wait_receipts	32	service	file	move: service policy #7613	kit/tuning:Tuning
 bridge	ways/renew.ENTRIES	64	constant	no	move: operating limit #7613	bridge/ways/renew:ENTRIES
 bridge	ways/renew.ENTRY	256	constant	no	move: operating limit #7613	bridge/ways/renew:ENTRY
 bridge	ways/renew.KEPT	chrono::TimeDelta::seconds(14 * 86_400 + 1)	constant	no	move: operating limit #7613	bridge/ways/renew:KEPT
