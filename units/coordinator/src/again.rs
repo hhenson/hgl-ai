@@ -257,10 +257,23 @@ pub(crate) async fn set(
     later: Option<Later>,
 ) -> Result<()> {
     let now = hub.clock().now();
-    update(list, hub, |asks| {
+    let result = update(list, hub, |asks| {
         let _ = asks.set(task, trigger, later, now, None);
     })
-    .await
+    .await;
+    // Clearing an obsolete wake can wait for repair. The watcher and health
+    // check still see the original document. Never lose a required retry or
+    // acknowledge a failed hub operation.
+    match result {
+        Err(e)
+            if later.is_none()
+                && e.downcast_ref::<serde_json::Error>()
+                    .is_some_and(serde_json::Error::is_data) =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 /// A step is listed before its pool save. A completion at revision R
@@ -499,4 +512,21 @@ pub(crate) async fn check(list: &List, hub: &dyn Hub) -> Check {
         }
     }
     Check::warn(list.check, said, fix)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_malformed_list_cannot_acknowledge_a_required_retry() {
+    let (bus, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let hub = bus.connect("coordinator");
+    let task = Task {
+        repo: "demo".into(),
+        issue: 12,
+    };
+    let bad = serde_json::json!({"asks":[{}]});
+    let revision = hub.doc_create(LAND.doc, bad.clone()).await.unwrap();
+    let due = Later::Record(Time::UNIX_EPOCH);
+    assert!(set(&LAND, &hub, &task, 1, Some(due)).await.is_err());
+    let kept = hub.doc_get(LAND.doc).await.unwrap().unwrap();
+    assert_eq!((kept.revision, kept.value), (revision, bad));
 }

@@ -1594,7 +1594,28 @@ async fn recheck_retires_capacity_when_the_bridge_refuses_a_free_place() {
 
 #[tokio::test]
 async fn an_effort_offer_fits_the_bridge_and_a_refusal_tries_the_next_effort() {
+    effort_fallback(false).await;
+}
+
+#[tokio::test]
+async fn a_legacy_refusal_still_tries_the_next_effort_for_an_unchanged_login() {
+    effort_fallback(true).await;
+}
+
+async fn effort_fallback(legacy: bool) {
     let (mut p, unit, ctx, mut m) = setup().await;
+    if legacy {
+        inject(&p, &mut read_login(1, "host-a", "claude-a", true));
+        ctx.hub
+            .doc_create(
+                "doc.coordinator.allowances",
+                json!({"waits":[],"logins":[
+                    {"host":"host-a","login":"claude-a","signed_in":true,"at":1}
+                ]}),
+            )
+            .await
+            .unwrap();
+    }
     inject(&p, &mut m);
     fold(&p, &m).await;
     let expected = example("bridge/req.bridge.bind.v1.examples/ok/effort.json");
@@ -1624,6 +1645,14 @@ async fn an_effort_offer_fits_the_bridge_and_a_refusal_tries_the_next_effort() {
         result,
         Handled::Refused("tree in use (requested effort xhigh)".into())
     );
+    if legacy {
+        revise(&p, "coordinator", "doc.coordinator.pool", |pool| {
+            let revision = &mut pool["row"]["refused_offers"][0]["revision"];
+            assert_eq!(revision[1], 1);
+            revision.as_array_mut().unwrap().truncate(2);
+        })
+        .await;
+    }
     let first = bind_requests(&p).remove(0).body;
     for field in ["number", "account", "model", "host", "effort"] {
         assert_eq!(first[field], expected[field], "{field}");

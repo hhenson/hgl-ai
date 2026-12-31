@@ -4,7 +4,7 @@ use super::*;
 #[tokio::test]
 async fn a_missing_retry_deadline_does_not_stop_timeline_wakes() {
     use futures::FutureExt;
-    let (p, _, ctx, _) = setup().await;
+    let (p, unit, ctx, mut label) = setup().await;
     let key = "doc.coordinator.asks";
     let bad = json!({"asks":[{"repo":"demo","issue":13,"trigger":1,
         "since":"2026-12-01T00:00:00Z","unanswered":true}]});
@@ -24,6 +24,16 @@ async fn a_missing_retry_deadline_does_not_stop_timeline_wakes() {
         .unwrap();
     assert!(watch.as_mut().now_or_never().is_none());
     assert_eq!(wakes(&p).len(), 1);
+    // A wake must also get through the serial handler before it can take
+    // the next assignment. Neither task has a land ask.
+    let answering = p.answer_requests(&unit).await;
+    let d = dispatch();
+    assert_eq!(d.handle(&ctx, &wakes(&p)[0]).await, Handled::Done);
+    inject(&p, &mut label);
+    fold(&p, &label).await;
+    assert_eq!(d.handle(&ctx, &label).await, Handled::Done);
+    assert_eq!(crate::room::assigned(&p), [2385]);
+    assert!(answering.findings().is_empty());
     let kept = ctx.hub.doc_get(key).await.unwrap().unwrap();
     assert_eq!((kept.revision, &kept.value), (revision, &bad));
     let checks = service().checks(&ctx).await;

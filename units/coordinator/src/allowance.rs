@@ -160,18 +160,22 @@ impl Known {
             Some(d) => {
                 let mut known = Self::decode(d.value)?;
                 // Date all legacy entries before any edit can move the document date.
-                if known.logins.values().any(|s| s.origin.is_none()) {
-                    let today = Origin::today(hub).await?;
-                    let origin = if today.after(d.created) {
-                        Origin::GONE
-                    } else {
-                        today
-                    };
+                if known.logins.values().any(|s| {
+                    s.origin.is_none() || (s.observed.is_some() && s.observed_origin.is_none())
+                }) {
+                    let state = hub.stream_state("evt.forge.pr").await?;
+                    let date = |seq| Origin::legacy(&state, seq, Some(d.created));
                     for signed in known.logins.values_mut() {
-                        signed.origin.get_or_insert(origin);
-                        if signed.observed.is_some() {
-                            signed.observed_origin.get_or_insert(origin);
+                        // A change cannot be younger than its last observation.
+                        if let Some(seq) = signed.observed {
+                            signed.observed_origin.get_or_insert_with(|| date(seq));
                         }
+                        let origin = if signed.observed_origin == Some(Origin::GONE) {
+                            Origin::GONE
+                        } else {
+                            date(signed.at)
+                        };
+                        signed.origin.get_or_insert(origin);
                     }
                 }
                 (known, Some(d.revision))

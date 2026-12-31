@@ -917,6 +917,21 @@ pub(crate) struct OfferRevision(
     #[serde(default, skip_serializing_if = "Option::is_none")] pub Option<Origin>,
 );
 
+impl OfferRevision {
+    /// An old pair has no origin. Zero means no login change at all.
+    pub async fn date(&mut self, hub: &dyn Hub, saved: Option<Time>) -> Result<()> {
+        if self.1 != 0 && self.2.is_none() {
+            let state = hub.stream_state("evt.forge.pr").await?;
+            self.2 = Some(Origin::legacy(&state, self.1, saved));
+        }
+        Ok(())
+    }
+
+    pub fn matches(self, other: Self) -> bool {
+        self.0 == other.0 && At::of(self.1, self.2).is(&At::of(other.1, other.2))
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Step {
     pub trigger: u64,
@@ -1301,6 +1316,9 @@ impl Step {
     /// Find the EVT of each place that an earlier version saved without it, as
     /// far as can be told. An operator's step has no place.
     pub async fn date(&mut self, hub: &dyn Hub, saved: Option<Time>) -> Result<()> {
+        if let Some(revision) = &mut self.offer_revision {
+            revision.date(hub, saved).await?;
+        }
         if self.trigger > 0 && self.trigger_in.is_none() {
             self.trigger_in = Origin::left(hub, self.trigger, saved).await?;
         }
@@ -1576,6 +1594,33 @@ mod tests {
     /// What a restart has of it.
     fn saved(step: &Step) -> Step {
         serde_json::from_value(json!(step)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_legacy_pending_offer_keeps_the_login_change_of_its_evt() {
+        use hgl_ai_kit::{Revision, hub::memory::MemoryHub};
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("coordinator");
+        let origin = Origin::today(&hub).await.unwrap();
+        let mut step = assigned(At::of(1, Some(origin)), None);
+        step.offer_revision = Some(serde_json::from_value(json!([7, 1])).unwrap());
+        let when = origin.created();
+        for remade in [false, true] {
+            if remade {
+                bus.remake_stream("EVT");
+            }
+            bus.inject("evt.bridge.account", vec![]);
+            let current = Origin::today(&hub).await.unwrap();
+            let mut pending = saved(&step);
+            pending.date(&hub, when).await.unwrap();
+            let revision = saved(&pending).offer_revision.unwrap();
+            assert!(revision.2.is_some());
+            assert_eq!(
+                revision.matches(OfferRevision(Revision(7), 1, Some(current))),
+                !remade
+            );
+            assert!(!revision.matches(OfferRevision(Revision(8), 1, Some(current))));
+        }
     }
 
     #[test]

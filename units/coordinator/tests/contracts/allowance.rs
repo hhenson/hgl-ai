@@ -793,3 +793,36 @@ async fn a_legacy_login_is_dated_by_its_document_before_evt_replacement() {
     let doc = ctx.hub.doc_get(WAITS).await.unwrap().unwrap();
     assert_eq!(doc.value["logins"][0]["signed_in"], true);
 }
+
+#[tokio::test]
+async fn a_rewritten_legacy_list_can_still_hold_places_beyond_the_new_evt() {
+    let (p, _, ctx, _) = setup().await;
+    ctx.hub
+        .doc_create(
+            WAITS,
+            json!({"waits":[],"logins":[
+                {"host":"host-a","login":"claude-a","at":90,"signed_in":false},
+                {"host":"host-a","login":"claude-b","at":2,"observed":91,"signed_in":false}
+            ]}),
+        )
+        .await
+        .unwrap();
+    p.clock.advance(chrono::Duration::seconds(1));
+    p.hub.remake_stream("EVT");
+    super::review::routing::upgrade(&p, 5);
+    // An earlier version changed a different login in the shared record.
+    revise(&p, "coordinator", WAITS, |doc| {
+        doc["logins"].as_array_mut().unwrap().push(json!({
+            "host":"host-b","login":"codex-b","at":5,"signed_in":false
+        }));
+    })
+    .await;
+    for (seq, (host, login)) in [3, 4, 2].into_iter().zip(LOGINS) {
+        let m = read_login(seq, host, login, true);
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    }
+    let doc = ctx.hub.doc_get(WAITS).await.unwrap().unwrap();
+    for login in doc.value["logins"].as_array().unwrap() {
+        assert_eq!(login["signed_in"], login["login"] != "codex-b", "{login}");
+    }
+}

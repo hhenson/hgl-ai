@@ -580,6 +580,9 @@ impl Row {
                 }
             }
             self.one_more.date(hub, saved).await?;
+            for offer in &mut self.refused_offers {
+                offer.revision.date(hub, saved).await?;
+            }
             if let Some(step) = &mut self.pending {
                 step.date(hub, saved).await?;
             }
@@ -2250,7 +2253,7 @@ impl Handling<'_> {
             let change = changes.get(&login).copied().unwrap_or_default();
             crate::events::OfferRevision(doc.revision, change.seq, change.origin)
         };
-        refused.retain(|offer| offer.revision == revision(&offer.binding));
+        refused.retain(|offer| offer.revision.matches(revision(&offer.binding)));
         let now = hub.clock().now();
         let pool = Pool {
             rules: &rules,
