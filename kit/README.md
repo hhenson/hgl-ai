@@ -357,7 +357,7 @@ Each NATS connection reads these host settings when it opens. Defaults follow.
 hub_retry = "1s"
 hub_retry_max = "8s"
 hub_away = "60s"
-serial_ack_wait = "15s"
+serial_ack_wait = "300s"
 serial_progress = "5s"
 ```
 
@@ -367,8 +367,8 @@ the maximum is capped at half the outage limit (1–3600 s). Once the limit
 is spent the call returns `Unreachable` (exit 10 if propagated). Other traffic
 cannot reset its budget. Permission, validation and revision errors return
 immediately. Initial connection failure still goes to the caller.
-The budget includes the first call. Each successful batch starts a fresh
-budget. A pull asks for at most a third of the limit so an idle reader can
+The budget includes the first call. A batch starts a fresh budget only when it
+advances past the previous scan position. A pull asks for at most a third of the limit so an idle reader can
 receive normal expiry replies. A request deadline covers publishing and
 waiting for a reply. An immediate deadline still sends once without retry.
 
@@ -382,10 +382,11 @@ waiting for a reply. An immediate deadline still sends once without retry.
 - Consumer creation repeats the same name and settings. A broken batch
   resumes on a fresh reader from verified state.
 - ACK and TERM settle the same delivery. Progress renews its wait. A NAK
-  may already have returned it. The kit waits for that confirmation for
-  the outage budget. Failure leaves the return uncertain and reports an
-  error. Neither cancellation nor drop sends a second NAK. A lost NAK
-  leaves the delivery outstanding until expiry.
+  may already have returned it. On missing confirmation the kit probes
+  the hub within the remaining budget. If reachable, the caller continues
+  with a logged uncertain return. A retry probes only. Cancellation and
+  drop cannot repeat the NAK. If it never arrived, the hub's expiry
+  governs redelivery and the requested delay may be lost.
 
 Serial event and note readers send progress while holding a delivery, even
 during retry. An issued pull runs through receipt and starts renewal even
@@ -394,8 +395,10 @@ A crash stops progress. JetStream can then redeliver after one wait from the
 last extension. This requires a running executor and a connection able to
 carry extensions while work continues.
 
-**Rollout** A short wait is used only on strict consumer creation or an
-identical bind. If a legacy reader created or updated the durable, the
+**Rollout** Default to 300 s even on replacement. An old handle can pull
+by name without reopening. Only after all legacy readers and their pulls
+have drained and cannot restart, set `serial_ack_wait` to e.g. `"15s"` on
+all readers. A short wait requires strict creation or an identical bind. If a legacy reader created or updated the durable, the
 fallback uses 300 s. No opener shortens an existing wait. For an existing
 serial durable, stop all holders and prevent legacy restarts, drain pulls
 and outstanding deliveries, then have the hub administrator update the

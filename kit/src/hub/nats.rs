@@ -443,6 +443,26 @@ impl Conn {
         .await
     }
 
+    async fn create_strict(
+        &self,
+        stream: &jetstream::stream::Stream<()>,
+        config: pull::Config,
+        what: &str,
+    ) -> Result<Option<PullConsumer>> {
+        let made = past_the_limit(
+            || stream.create_consumer_strict(config.clone()),
+            |e| {
+                matches!(e.kind(), ConsumerCreateStrictErrorKind::JetStream(api)
+                        if api.error_code() == ErrorCode::MAXIMUM_CONSUMERS_LIMIT)
+            },
+        );
+        match Box::pin(made).await {
+            Ok(consumer) => Ok(Some(consumer)),
+            Err(e) if e.kind() == ConsumerCreateStrictErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(self.failed(what, e)),
+        }
+    }
+
     /// Strict creation also binds an identical durable atomically. Only the
     /// one-time upgrade from a capped inbox needs an update. Never rewrite
     /// an already upgraded durable, even on a reconnect.
@@ -452,17 +472,8 @@ impl Conn {
         let s = self.stream(NOTES).await?;
         Box::pin(self.retry(&subject, || async {
             for _ in 0..REOPENS {
-                let made = past_the_limit(
-                    || s.create_consumer_strict(config.clone()),
-                    |e| {
-                        matches!(e.kind(), ConsumerCreateStrictErrorKind::JetStream(api)
-                        if api.error_code() == ErrorCode::MAXIMUM_CONSUMERS_LIMIT)
-                    },
-                );
-                match Box::pin(made).await {
-                    Ok(consumer) => return Ok(consumer),
-                    Err(e) if e.kind() == ConsumerCreateStrictErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(self.failed(&what, e)),
+                if let Some(c) = self.create_strict(&s, config.clone(), &what).await? {
+                    return Ok(c);
                 }
                 // Another opener won, possibly with the subjects reversed.
                 // If the consumer disappeared, restart with strict creation.
@@ -554,26 +565,9 @@ impl Conn {
         let s = self.stream(stream).await?;
         let made = self.retry(&subject, || async {
             let what = format!("opening {stream}/{name}");
-            let strict = self.recovery.serial(&config, |short| {
-                let s = &s;
-                let what = &what;
-                async move {
-                    let made = past_the_limit(
-                        || s.create_consumer_strict(short.clone()),
-                        |e| {
-                            matches!(e.kind(), ConsumerCreateStrictErrorKind::JetStream(api)
-                            if api.error_code() == ErrorCode::MAXIMUM_CONSUMERS_LIMIT)
-                        },
-                    );
-                    match Box::pin(made).await {
-                        Ok(c) => Ok(Some(c)),
-                        Err(e) if e.kind() == ConsumerCreateStrictErrorKind::AlreadyExists => {
-                            Ok(None)
-                        }
-                        Err(e) => Err(self.failed(what, e)),
-                    }
-                }
-            });
+            let strict = self
+                .recovery
+                .serial(&config, |short| self.create_strict(&s, short, &what));
             if let Some(c) = Box::pin(strict).await? {
                 return Ok(c);
             }
@@ -738,20 +732,15 @@ impl NatsHub {
     /// before constructing an acker whose drop would immediately NAK the note.
     fn inbox_deliveries(&self, reader: Reader) -> Deliveries {
         let filters = reader.config.filter_subjects.clone();
-        let state = (recovery::driven(pulled(reader)), filters, self.conn.clone());
-        futures::stream::try_unfold(state, |(mut messages, filters, conn)| async move {
-            let Some(msg) = messages.next().await.transpose()? else {
-                return Ok(None);
-            };
+        let conn = self.conn.clone();
+        checked_inbox(pulled(reader), move |msg| {
             if !filters.iter().any(|f| matches(f, msg.subject.as_str())) {
                 return Err(HubError::Invalid(
                     "note delivered outside the seat's inbox subjects".into(),
                 ));
             }
-            let note = delivery(msg, conn.clone(), None)?;
-            Ok(Some((note, (messages, filters, conn))))
+            delivery(msg, conn.clone(), None)
         })
-        .boxed()
     }
 
     async fn note(&self, target: NoteTarget<'_>, note: Draft) -> Result<SendReceipt> {
@@ -993,6 +982,7 @@ impl NatsHub {
         let conn = &self.conn;
         let read = async {
             while let Some(count) = batches.next() {
+                let mut through = 0;
                 let batch = async {
                     let batch = reader.fetch().max_messages(count).messages();
                     let mut batch = batch.await.map_err(|e| conn.failed(what, e))?;
@@ -1002,6 +992,7 @@ impl NatsHub {
                         if !batches.given(info.consumer_sequence, info.pending) {
                             return Err(conn.away(format!("{what}: a message was lost")));
                         }
+                        through = info.stream_sequence;
                         if visit(&m) {
                             return Ok(true);
                         }
@@ -1015,7 +1006,7 @@ impl NatsHub {
                         .map_err(late)?
                 };
                 let found = backoff.attempt(&conn.url, what, batch).await?;
-                backoff.answered(what);
+                backoff.progressed(what, through);
                 if found {
                     return Ok(true);
                 }
@@ -1640,8 +1631,30 @@ fn delivery(
     Ok(Delivery::new(subject, message, delivered, Box::new(acker)))
 }
 
-/// A settlement made once: it counts only when it has succeeded, so one that failed may
-/// be made again, and the delivery, dropped, comes again.
+// Park only a checked delivery whose drop can return it. A failed check
+// ends the stream without ever creating an acker for a foreign subject.
+fn checked_inbox<T: Send + 'static, U: Send + 'static>(
+    messages: BoxStream<'static, Result<T>>,
+    check: impl Fn(T) -> Result<U> + Send + 'static,
+) -> BoxStream<'static, Result<U>> {
+    recovery::driven(
+        futures::stream::try_unfold((messages, check), |(mut messages, check)| async move {
+            let Some(msg) = messages.next().await.transpose()? else {
+                return Ok(None);
+            };
+            Ok(Some((check(msg)?, (messages, check))))
+        })
+        .boxed(),
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReturnOutcome {
+    Confirmed,
+    Uncertain,
+}
+
+/// ACK and TERM can be retried. A return retires the delivery before sending.
 #[derive(Default)]
 struct Once {
     done: AtomicBool,
@@ -1666,11 +1679,47 @@ impl Once {
         Ok(())
     }
 
-    // Called under run's lock. Set before polling the send so even
-    // cancellation cannot cause another return on drop.
-    async fn return_once(&self, send: impl Future<Output = Result<()>>) -> Result<()> {
-        self.returning.store(true, Ordering::SeqCst);
-        send.await
+    async fn give_back<F: Future<Output = Result<()>>>(
+        &self,
+        policy: Recovery,
+        url: &str,
+        send: impl Future<Output = Result<()>>,
+        mut probe: impl FnMut() -> F,
+    ) -> Result<ReturnOutcome> {
+        let _one = self.one.lock().await;
+        if self.done() {
+            return Ok(ReturnOutcome::Confirmed);
+        }
+        // Cancellation, a caller retry and Drop must never send a second
+        // NAK to a delivery that can already have another holder.
+        let mut backoff = policy.begin();
+        let start = tokio::time::Instant::now();
+        if !self.returning.swap(true, Ordering::SeqCst) {
+            let wait = SIGNAL_WAIT.min(policy.limit / 3);
+            let error = match tokio::time::timeout(wait, send).await {
+                Ok(Ok(())) => {
+                    self.done.store(true, Ordering::SeqCst);
+                    return Ok(ReturnOutcome::Confirmed);
+                }
+                Ok(Err(e)) => e,
+                Err(_) => HubError::Unreachable {
+                    url: url.to_owned(),
+                    reason: format!("no return confirmation in {wait:?}"),
+                },
+            };
+            tracing::warn!(elapsed = ?start.elapsed(), "return unconfirmed, checking hub reachability");
+            backoff.wait("returning a delivery", error).await?;
+        }
+        loop {
+            match backoff.attempt(url, USER_INFO, probe()).await {
+                Err(e @ HubError::Unreachable { .. }) => backoff.wait(USER_INFO, e).await?,
+                Err(e) => return Err(e),
+                Ok(()) => {
+                    tracing::warn!(elapsed = ?start.elapsed(), "hub reachable, return still unconfirmed, leaving redelivery to the hub");
+                    return Ok(ReturnOutcome::Uncertain);
+                }
+            }
+        }
     }
 
     fn retired(&self) -> bool {
@@ -1701,35 +1750,18 @@ impl NatsAck {
             .run(async {
                 let reply = self.reply.clone();
                 let reply = reply.ok_or_else(|| self.unsettled(what, "no ack subject"))?;
-                // A NAK may already have caused redelivery. Neither another
-                // NAK nor a progress signal should reach its next holder.
                 let signal = || async {
                     let asked = self.conn.client.request(reply.clone(), kind.into());
                     match tokio::time::timeout(SIGNAL_WAIT, asked).await {
                         Ok(Ok(_)) => Ok(()),
                         Ok(Err(e)) => Err(self.unsettled(what, e)),
-                        Err(_) => Err(self.unsettled(what, format!("no answer in {SIGNAL_WAIT:?}"))),
+                        Err(_) => {
+                            Err(self.unsettled(what, format!("no answer in {SIGNAL_WAIT:?}")))
+                        }
                     }
                 };
                 let policy = self.conn.recovery;
-                let result = if matches!(kind, AckKind::Nak(_)) {
-                    if let Some(renewal) = &self.renewal { renewal.stop(); }
-                    let start = tokio::time::Instant::now();
-                    // Wait for this specific confirmation for the whole
-                    // budget. A different successful RPC proves nothing.
-                    let request = async_nats::Request::new().payload(kind.into()).timeout(None);
-                    let send = async {
-                        self.conn.client.send_request(reply.clone(), request).await
-                            .map(drop).map_err(|e| self.unsettled(what, e))
-                    };
-                    let result = self.settled.return_once(policy.begin().attempt(&self.conn.url, what, send)).await;
-                    if result.is_err() {
-                        tracing::warn!(what, elapsed = ?start.elapsed(), "return unconfirmed, leaving redelivery to the hub");
-                    }
-                    result
-                } else {
-                    policy.run(&self.conn.url, what, signal).await
-                };
+                let result = policy.run(&self.conn.url, what, signal).await;
                 if result.is_ok()
                     && let Some(renewal) = &self.renewal
                 {
@@ -1749,7 +1781,27 @@ impl Acker for NatsAck {
 
     async fn nak(&self, delay: Duration) -> Result<()> {
         let delay = (!delay.is_zero()).then_some(delay);
-        self.settle(AckKind::Nak(delay), "returning").await
+        let conn = &self.conn;
+        let send = async {
+            if let Some(renewal) = &self.renewal {
+                renewal.stop();
+            }
+            let reply = self
+                .reply
+                .clone()
+                .ok_or_else(|| self.unsettled("returning", "no ack subject"))?;
+            conn.client
+                .request(reply, AckKind::Nak(delay).into())
+                .await
+                .map(drop)
+                .map_err(|e| self.unsettled("returning", e))
+        };
+        self.settled
+            .give_back(conn.recovery, &conn.url, send, || async {
+                user_info(&conn.client, &conn.url).await.map(drop)
+            })
+            .await
+            .map(drop)
     }
 
     async fn term(&self) -> Result<()> {
@@ -3039,6 +3091,13 @@ mod tests {
             events.consumer_info(name).await.unwrap().config.ack_wait,
             ACK_WAIT
         );
+        // The old handle pulls by name, including after replacement.
+        events.delete_consumer(name).await.unwrap();
+        let _replacement = hub.consume("legacy", &filters).await.unwrap();
+        assert_eq!(
+            events.consumer_info(name).await.unwrap().config.ack_wait,
+            ACK_WAIT
+        );
         hub.publish(Draft::new("evt.state.legacy", serde_json::json!({})))
             .await
             .unwrap();
@@ -3414,24 +3473,73 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_return_confirmation_does_not_end_a_healthy_service() {
+        let once = Once::default();
+        let outcome = once
+            .give_back(
+                Recovery::read(None),
+                "hub",
+                std::future::pending(),
+                || async { Ok(()) },
+            )
+            .await;
+        assert_eq!(outcome, Ok(ReturnOutcome::Uncertain));
+        assert!(once.retired());
+        assert!(!once.done());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_lost_or_cancelled_return_is_neither_confirmed_nor_replayed() {
+        let policy = Recovery::read(None);
         for cancelled in [true, false] {
             let once = Once::default();
             if cancelled {
-                let send = once.run(once.return_once(std::future::pending()));
+                let send =
+                    once.give_back(policy, "hub", std::future::pending(), || async { Ok(()) });
                 assert!(futures::poll!(Box::pin(send)).is_pending());
             } else {
-                assert_eq!(
-                    once.run(once.return_once(std::future::ready(Err(away()))))
-                        .await,
-                    Err(away())
-                );
+                let result = once
+                    .give_back(policy, "hub", async { Err(away()) }, || async {
+                        Err(away())
+                    })
+                    .await;
+                assert_eq!(result, Err(away()));
             }
             assert!(once.retired());
+            let retry = once
+                .give_back(policy, "hub", async { panic!("replayed") }, || async {
+                    Ok(())
+                })
+                .await;
+            assert_eq!(retry, Ok(ReturnOutcome::Uncertain));
             assert!(!once.done());
             assert!(once.run(async { panic!("replayed") }).await.is_err());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_an_inbox_returns_a_note_received_while_the_caller_was_busy() {
+        struct Note(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for Note {
+            fn drop(&mut self) {
+                self.0.take().unwrap().send(()).unwrap();
+            }
+        }
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let (give_back, returned) = tokio::sync::oneshot::channel();
+        let checked = Arc::new(tokio::sync::Notify::new());
+        let signal = checked.clone();
+        let messages = futures::stream::once(async { Ok(receive.await.unwrap()) }).boxed();
+        let mut inbox = checked_inbox(messages, move |reply| {
+            signal.notify_one();
+            Ok(Note(Some(reply)))
+        });
+        assert!(futures::poll!(inbox.next()).is_pending());
+        send.send(give_back).unwrap();
+        checked.notified().await;
+        drop(inbox);
+        returned.await.unwrap();
     }
 
     /// A settlement counts once it has succeeded: one that failed is made again, and

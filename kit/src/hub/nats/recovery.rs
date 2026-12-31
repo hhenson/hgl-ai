@@ -25,7 +25,7 @@ impl Recovery {
         let cap = seconds("hub_retry_max", 8, 60).min(limit / 2);
         let first = seconds("hub_retry", 1, 60).min(cap);
         // Applied only with strict creation. A legacy durable keeps its wait.
-        let serial_wait = seconds("serial_ack_wait", 15, ACK_WAIT.as_secs());
+        let serial_wait = seconds("serial_ack_wait", ACK_WAIT.as_secs(), ACK_WAIT.as_secs());
         let progress = seconds("serial_progress", 5, 100).min(serial_wait / 3);
         Self {
             first,
@@ -57,6 +57,7 @@ impl Recovery {
             pause: self.first,
             settings: self,
             retried: false,
+            through: 0,
         }
     }
 
@@ -84,6 +85,7 @@ pub(super) struct Backoff {
     pause: Duration,
     settings: Recovery,
     retried: bool,
+    through: u64,
 }
 
 impl Backoff {
@@ -115,6 +117,14 @@ impl Backoff {
         tokio::time::timeout_at(self.deadline(), call)
             .await
             .map_err(|_| self.expired(url, what))?
+    }
+
+    // Reopening a scan may replay its entire successful prefix.
+    pub fn progressed(&mut self, what: &str, through: u64) {
+        if through > self.through {
+            self.answered(what);
+            self.through = through;
+        }
     }
 
     pub fn answered(&mut self, what: &str) {
@@ -432,7 +442,7 @@ serial_progress = "8s"
                 ack_wait: ACK_WAIT,
                 ..Default::default()
             };
-            let strict = Recovery::read(None)
+            let strict = short_wait()
                 .serial(&config, |short| {
                     if legacy_arrives {
                         self.wait = Some(ACK_WAIT);
@@ -450,6 +460,34 @@ serial_progress = "8s"
         }
     }
 
+    fn short_wait() -> Recovery {
+        Recovery {
+            serial_wait: Duration::from_secs(15),
+            ..Recovery::read(None)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replaying_a_prefix_does_not_hide_a_missing_second_batch() {
+        let policy = Recovery {
+            limit: Duration::from_secs(7),
+            ..Recovery::read(None)
+        };
+        let mut scan = policy.begin();
+        let start = Instant::now();
+        for elapsed in [0, 1, 3] {
+            scan.attempt("hub", "listing", ready(Ok(()))).await.unwrap();
+            scan.progressed("listing", 256);
+            assert_eq!(start.elapsed().as_secs(), elapsed);
+            let error = scan
+                .attempt("hub", "listing", ready(Err::<(), _>(unanswered())))
+                .await
+                .unwrap_err();
+            assert_eq!(scan.wait("listing", error).await.is_err(), elapsed == 3);
+        }
+        assert_eq!(start.elapsed(), policy.limit);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_stalled_caller_renews_until_its_holder_dies() {
         let mut hub = Broker::default();
@@ -460,7 +498,7 @@ serial_progress = "8s"
         let input = futures::stream::once(async { Ok(first.await.unwrap()) }).boxed();
         let mut reader = serial_deliveries(
             input,
-            Recovery::read(None),
+            short_wait(),
             move |&number| {
                 let sent = progress.clone();
                 move || {
