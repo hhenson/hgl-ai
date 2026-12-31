@@ -306,7 +306,7 @@ fn a_build_from_before_the_visit_is_named() -> Result<()> {
         merge: "d".repeat(40),
     };
     let mut built = Message::decode(
-        include_bytes!("../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"),
+        include_bytes!("../../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"),
         hgl_ai_kit::Place::new("EVT", 7),
     )
     .map_err(anyhow::Error::msg)?;
