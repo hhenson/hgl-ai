@@ -126,11 +126,33 @@ struct Reader {
     initial_floor: u64,
     /// Last sequence delivered, preserved through filter changes and redelivery.
     through: u64,
-    /// Of a reader of notes: it is removed once so long has passed since `active`, with no
-    /// pull, and since each delivery held it off ([`Pending::holds_off`]). Zero is no limit.
+    /// The inactivity limit of a reader of notes, zero for none. It ends by the timer of
+    /// nats-server 2.15.3 ([`Consumer::over`]).
     idle: Duration,
-    /// When it was opened, its limit was set, a pull of it ended or a delivery was answered.
+    /// When it was made, a pull of it ended or, where `acks_count`, a delivery was answered.
     active: Time,
+    /// When its timer looks at it next.
+    check: Time,
+    /// It was made with a limit. The hub on NATS takes an answer to a delivery as activity
+    /// only then: it asks once, as it starts to read them (`processInboundAcks`), so a
+    /// limit that is set later does not change it until the hub starts again.
+    acks_count: bool,
+}
+
+impl Reader {
+    /// The hub starts its timer again only where the limit is another.
+    fn limit(&mut self, idle: Duration, now: Time) {
+        if self.idle != idle {
+            (self.idle, self.check) = (idle, after(now, idle));
+        }
+    }
+}
+
+/// `time` and `by`, or the last time that there is.
+fn after(time: Time, by: Duration) -> Time {
+    let by = chrono::Duration::from_std(by).ok();
+    let sum = by.and_then(|by| time.checked_add_signed(by));
+    sum.unwrap_or(Time::MAX_UTC)
 }
 
 /// A NOTE delivery with no final answer, as the hub on NATS times it.
@@ -147,11 +169,6 @@ impl Pending {
         if !self.queued && now >= self.since + ACK_WAIT {
             (self.since, self.queued) = (self.since + ACK_WAIT, true);
         }
-    }
-
-    /// The inactivity limit of its reader counts from here at the earliest.
-    fn holds_off(&self) -> Time {
-        self.since + ACK_WAIT * if self.queued { 1 } else { 2 }
     }
 }
 
@@ -184,6 +201,35 @@ struct Consumer {
 }
 
 impl Consumer {
+    /// Whether the inactivity limit of its reader of notes has ended it by `now`: each look
+    /// of the timer until then, as `deleteNotActive` of nats-server 2.15.3 does it.
+    fn over(&mut self, now: Time) -> bool {
+        let Some(reader) = self.readers.get_mut(NOTES) else {
+            return false;
+        };
+        while !reader.idle.is_zero() && reader.check <= now {
+            if self.pulls > 0 {
+                reader.check = after(now, reader.idle);
+                return false;
+            }
+            let at = reader.check;
+            let mut from = reader.active;
+            if after(from, reader.idle) <= at {
+                // Each delivery with no answer holds it for its wait.
+                for pending in self.pending_notes.values_mut() {
+                    pending.lapse(at);
+                    from = from.max(pending.since + ACK_WAIT);
+                }
+            }
+            let next = after(from, reader.idle);
+            if next <= at {
+                return true;
+            }
+            reader.check = next;
+        }
+        false
+    }
+
     /// Outstanding deliveries survive a filter change. Only new deliveries
     /// must match the current filters and be ahead of the stream cursor.
     fn waiting(&self, reader: &Reader, m: &Stored) -> bool {
@@ -374,12 +420,13 @@ impl State {
                     through: initial_floor,
                     idle: Duration::ZERO,
                     active: now,
+                    check: now,
+                    acks_count: stream == NOTES && !idle.is_zero(),
                 }
             });
             reader.filters = selected;
             if stream == NOTES {
-                reader.idle = idle;
-                reader.active = now;
+                reader.limit(idle, now);
             }
         }
     }
@@ -413,38 +460,31 @@ impl State {
 
     /// Delete each note reader whose inactivity limit has passed.
     fn expire(&mut self, clock: &dyn Clock) {
-        let limited = |c: &Consumer| {
-            let reader = c.readers.get(NOTES)?;
-            (c.pulls == 0 && !reader.idle.is_zero()).then(|| {
-                let held = c.pending_notes.values().map(Pending::holds_off).max();
-                let from = held.map_or(reader.active, |held| held.max(reader.active));
-                (from, reader.idle)
-            })
-        };
+        let limited = |c: &Consumer| c.readers.get(NOTES).is_some_and(|r| !r.idle.is_zero());
         // The clock is read only where a reader can end.
-        if !self.consumers.values().any(|c| limited(c).is_some()) {
+        if !self.consumers.values().any(limited) {
             return;
         }
         let now = clock.now();
-        let over: Vec<String> = (self.consumers.iter())
-            .filter(|(_, c)| {
-                limited(c).is_some_and(|(from, idle)| {
-                    (now - from).to_std().is_ok_and(|quiet| quiet >= idle)
-                })
-            })
-            .map(|(name, _)| name.clone())
+        let over: Vec<String> = (self.consumers.iter_mut())
+            .filter_map(|(name, c)| c.over(now).then(|| name.clone()))
             .collect();
         for name in over {
             self.remove_reader(&name, NOTES);
         }
     }
 
-    /// An answer to the delivery of `order` is activity of its note reader, and moves the
-    /// time of the delivery.
+    /// An answer to the delivery of `order` moves the time of the delivery, and can be
+    /// activity of its note reader.
     fn answered_note(&mut self, consumer: &str, order: u64, event: &Ev, now: Time) {
         let Some(c) = self.consumers.get_mut(consumer) else {
             return;
         };
+        if let Some(reader) = c.readers.get_mut(NOTES)
+            && reader.acks_count
+        {
+            (reader.active, reader.check) = (now, after(now, reader.idle));
+        }
         let Some(pending) = c.pending_notes.get_mut(&order) else {
             return;
         };
@@ -459,9 +499,6 @@ impl State {
                 pending.queued = false;
             }
             Ev::Ack | Ev::Term => {}
-        }
-        if let Some(reader) = c.readers.get_mut(NOTES) {
-            reader.active = now;
         }
     }
 
@@ -2082,7 +2119,7 @@ impl Hub for MemoryClient {
             return Ok(false);
         }
         if let Some(reader) = c.readers.get_mut(NOTES) {
-            (reader.idle, reader.active) = (after, now);
+            reader.limit(after, now);
         }
         Ok(true)
     }
@@ -2844,47 +2881,51 @@ mod tests {
         }
     }
 
-    /// As nats-server 2.15.3 does it (`deleteNotActive`, `checkPending`): a delivery with no
-    /// answer holds its retired reader for its wait, and once more as it is queued again.
+    /// The end of a retired reader that has given a note, by what became of the note. The
+    /// cases of an ack and of no answer were measured on nats-server 2.15.3, with other
+    /// limits. The rest is as `deleteNotActive`, `checkPending` and `processNak` have it.
     #[tokio::test]
-    async fn an_unanswered_note_puts_off_the_end_of_a_retired_reader() {
+    async fn an_answer_moves_the_end_of_a_retired_reader_as_on_nats() {
         let (hub, clock) = MemoryHub::scripted();
         hub.grant("reader", "note.>");
         let reader = hub.connect("reader");
         let seat = Seat::from_key("control.desk").unwrap();
         let note = Draft::new("note.note", json!({}));
         let place = reader.send_note_to(&seat, note).await.unwrap().place;
-        let after = Duration::from_secs(10);
         let there = async || !reader.note_readers().await.unwrap().is_empty();
-        // What is answered a minute after the delivery, and the reader's end from then on.
-        let minute = Duration::from_secs(60);
-        let rest = ACK_WAIT - minute;
-        for (answer, end) in [
-            (None, rest + ACK_WAIT + after),
-            (Some(Ev::Progress), ACK_WAIT * 2 + after),
-            (Some(Ev::Nak(Duration::ZERO)), rest + after),
-            (Some(Ev::Nak(minute)), minute + ACK_WAIT + after),
-            (Some(Ev::Ack), after),
+        let s = Duration::from_secs;
+        let wait = ACK_WAIT.as_secs();
+        // Made with a limit, the answer, and in seconds from its retirement, which is when it
+        // gave the note: the answer's time and the reader's end. The limit is 10 s.
+        for (limited, answer, answered, end) in [
+            (true, None, 2, 2 * wait + 10),
+            (false, None, 2, 2 * wait + 10),
+            // Before the timer's first look, and after it.
+            (true, Some(Ev::Ack), 2, 12),
+            (false, Some(Ev::Ack), 2, 10),
+            (true, Some(Ev::Ack), 60, 70),
+            (false, Some(Ev::Ack), 60, wait + 10),
+            (true, Some(Ev::Term), 60, 70),
+            (true, Some(Ev::Progress), 60, 60 + 2 * wait + 10),
+            (true, Some(Ev::Nak(s(0))), 60, wait + 10),
+            (true, Some(Ev::Nak(s(60))), 60, 120 + wait + 10),
         ] {
-            let inbox = reader.expiring_note_inbox("desk", &seat, after * 2).await;
+            let case = format!("{limited} {answer:?} {answered}");
+            let inbox = match limited {
+                true => reader.expiring_note_inbox("desk", &seat, s(86_400)).await,
+                false => reader.note_inbox("desk", &seat).await,
+            };
             let mut inbox = inbox.unwrap();
-            assert_eq!(inbox.opened_pending, 0, "{answer:?}");
+            assert_eq!(inbox.opened_pending, 0, "{case}");
             let held = inbox.deliveries.next().await.unwrap().unwrap();
-            assert_eq!((held.place(), held.delivered), (&place, 1), "{answer:?}");
+            assert_eq!((held.place(), held.delivered), (&place, 1), "{case}");
             let held = held.into_acker();
-            assert!(
-                !reader
-                    .retire_note_reader("desk", after, true)
-                    .await
-                    .unwrap()
-            );
-            assert!(
-                reader
-                    .retire_note_reader("desk", after, false)
-                    .await
-                    .unwrap()
-            );
-            clock.advance(chrono::Duration::from_std(minute).unwrap());
+            let retire = async |empty| reader.retire_note_reader("desk", s(10), empty).await;
+            assert_eq!(retire(true).await, Ok(false), "{case}");
+            assert_eq!(retire(false).await, Ok(true), "{case}");
+            let start = clock.now();
+            let at = |seconds| start + chrono::Duration::from_std(s(seconds)).unwrap();
+            clock.set(at(answered));
             match &answer {
                 None => {}
                 Some(Ev::Progress) => held.in_progress().await.unwrap(),
@@ -2892,11 +2933,10 @@ mod tests {
                 Some(Ev::Ack) => held.ack().await.unwrap(),
                 Some(Ev::Term) => held.term().await.unwrap(),
             }
-            let second = chrono::Duration::seconds(1);
-            clock.advance(chrono::Duration::from_std(end).unwrap() - second);
-            assert!(there().await, "{answer:?}");
-            clock.advance(second);
-            assert!(!there().await, "{answer:?}");
+            clock.set(at(end - 1));
+            assert!(there().await, "{case}");
+            clock.set(at(end));
+            assert!(!there().await, "{case}");
             // What is held of the one that is gone settles nothing of the next.
             held.ack().await.unwrap();
         }

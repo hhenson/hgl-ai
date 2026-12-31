@@ -1288,17 +1288,22 @@ pub trait Hub: Send + Sync {
 
     /// Have the hub remove this identity's note durable `durable` once nothing has pulled
     /// from it for `after`: not at once, and not by a deletion, which would need a right on
-    /// the readers of every unit. A pull and an acknowledgement of any kind begin that time
-    /// again, and a delivery with no answer puts it off by up to twice the hub's wait for an
-    /// acknowledgement. `false`: there is none, or with `empty_only` it has a note
-    /// that waits or is unanswered, and stays as it was. The notes themselves stay: one that
-    /// the hub does not count yet, or that comes meanwhile, is given by the durable made again.
+    /// the readers of every unit. A pull begins that time again, and a delivery with no
+    /// answer puts the end off by up to twice the hub's wait for an acknowledgement. An
+    /// answer begins the time again only for a durable that was made with a limit; the end
+    /// of another can come sooner, or as if there were no answer yet. So look whether it is
+    /// gone, and do not count on a time.
+    ///
+    /// `false`: there is none, or with `empty_only` it has a note that waits or is
+    /// unanswered, and stays as it was. The notes themselves stay: one that the hub does not
+    /// count yet, or that comes meanwhile, is given by the durable made again.
     ///
     /// Two bridges of one host share an identity, and the hub cannot tell them apart. The
     /// caller holds the lock of the seat that the durable is of, so that no other one opens
     /// it meanwhile: the hub updates a durable by its name and has no condition on which one
-    /// it is. Where one made without that lock took its place, this is an error, and that one
-    /// is left with no limit until its next open.
+    /// it is. Where one made without that lock took its place between the look and the
+    /// update, this is an error, and that one has got the limit and the subjects of the one
+    /// before it.
     async fn retire_note_reader(
         &self,
         _durable: &str,

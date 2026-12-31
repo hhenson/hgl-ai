@@ -46,8 +46,7 @@ use async_nats::jetstream::{
     kv,
     message::StreamMessage,
     stream::{
-        ConsumerCreateStrictErrorKind, ConsumerError, ConsumerErrorKind, ConsumerUpdateError,
-        ConsumerUpdateErrorKind,
+        ConsumerCreateStrictErrorKind, ConsumerError, ConsumerErrorKind, ConsumerUpdateErrorKind,
     },
 };
 use async_trait::async_trait;
@@ -513,23 +512,16 @@ impl Conn {
             .map_err(|e| self.failed(&what, e))?;
         config.inactive_threshold = after;
         let stream = self.stream(NOTES).await?;
-        let updated = stream.update_consumer(config.clone()).await;
-        if let Ok(c) = &updated
-            && c.cached_info().created != info.created
-        {
-            // An update has no condition on the generation. This one is not the
-            // caller's to end. What limit it had is not told: none loses nothing.
-            config.inactive_threshold = Duration::ZERO;
-            let undone = stream.update_consumer(config).await;
-            undone.map_err(|e| self.failed(&format!("{what}: undoing it"), e))?;
-        }
-        Ok(self.updated(updated, info.created, &what)?.is_some())
+        let updated = self.update_inbox(&stream, config, info.created, &what);
+        Ok(updated.await?.is_some())
     }
 
     /// Update the note durable made at `created` in place. `config` is its own
     /// but for what changes: its subjects and other settings are preserved.
-    /// JetStream updates by name, so another generation is an error. None
-    /// means that it is gone.
+    /// JetStream updates by name with no condition on the generation: another
+    /// one has got `config`, which is an error. What it had is not known, and a
+    /// second write could hit a third, so none is made. The lock of the seat
+    /// keeps others from making one meanwhile. None means that it is gone.
     async fn update_inbox(
         &self,
         stream: &jetstream::stream::Stream<()>,
@@ -537,16 +529,7 @@ impl Conn {
         created: time::OffsetDateTime,
         what: &str,
     ) -> Result<Option<PullConsumer>> {
-        self.updated(stream.update_consumer(config).await, created, what)
-    }
-
-    fn updated(
-        &self,
-        updated: std::result::Result<PullConsumer, ConsumerUpdateError>,
-        created: time::OffsetDateTime,
-        what: &str,
-    ) -> Result<Option<PullConsumer>> {
-        match updated {
+        match stream.update_consumer(config).await {
             Ok(c) if c.cached_info().created == created => Ok(Some(c)),
             Ok(_) => Err(HubError::Invalid(format!("{what}: replaced during update"))),
             Err(e) if e.kind() == ConsumerUpdateErrorKind::DoesNotExist => Ok(None),
@@ -2959,16 +2942,19 @@ mod tests {
         let own = [("seat".to_owned(), seat.note_filters().unwrap())];
         assert_eq!(hub.note_readers().await.unwrap(), own);
 
-        // One that took its place since it was looked at is not ended.
+        // One made without the seat's lock since it was looked at, for other subjects: the
+        // caller is told, and it has got what the one before had, by one write.
         let name = consumer_name(hub.identity(), "seat");
         let stale = stream.consumer_info(&name).await.unwrap();
         stream.delete_consumer(&name).await.unwrap();
         assert!(!hub.conn.retire(stale.clone(), short).await.unwrap());
-        drop(hub.expiring_note_inbox("seat", &seat, long).await.unwrap());
+        let next = Seat::from_key("worker.impl.x.2").unwrap();
+        drop(hub.expiring_note_inbox("seat", &next, long).await.unwrap());
         let (replacement, _) = limit(&hub).await;
         let refused = hub.conn.retire(stale, short).await;
         assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
-        assert_eq!(limit(&hub).await, (replacement, Duration::ZERO));
+        assert_eq!(limit(&hub).await, (replacement, short));
+        assert_eq!(hub.note_readers().await.unwrap(), own);
     }
 
     #[cfg(feature = "integration")]
