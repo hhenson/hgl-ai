@@ -1036,9 +1036,30 @@ async fn a_progress_rejection_leaves_the_result_and_note_deliverable() {
     assert!(subjects.contains(&"note.seat-a"));
     assert!(!subjects.contains(&"evt.builder.progress"));
 
-    // The regular scan can deliver the marker when the subject becomes writable.
+    // Startup can reconcile the published row even if clearing its marker would fail.
+    let marker = key(FIRST);
+    let fail_clear = Faulty::picked(&site.h, move |call, name, value| {
+        if call == "put" && name == marker && value.get("final_progress").is_none() {
+            Fault::Away
+        } else {
+            Fault::No
+        }
+    });
+    site.worker
+        .reconcile_runs(fail_clear.clone())
+        .await
+        .unwrap();
+    let mut after = String::new();
+    site.worker
+        .retry_published_progress(fail_clear.as_ref(), &mut after)
+        .await
+        .unwrap();
+    assert!(site.saved(FIRST).await.get("final_progress").is_some());
     for _ in 0..2 {
-        site.worker.discover_ends(site.h.as_ref()).await.unwrap();
+        site.worker
+            .retry_published_progress(site.h.as_ref(), &mut after)
+            .await
+            .unwrap();
     }
     let events: Vec<_> = site
         .memory
@@ -1050,6 +1071,45 @@ async fn a_progress_rejection_leaves_the_result_and_note_deliverable() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].body["fields"][0], fields);
     assert!(site.saved(FIRST).await.get("final_progress").is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_progress_retry_batches_advance_past_rejected_snapshots() {
+    let site = Site::new("").await;
+    for n in 0..9 {
+        let id = format!("20261218-163500-{n:06x}");
+        let mut row = record(&id, "pass");
+        row["published"] = true.into();
+        row["final_progress"] = json!({
+            "work":{"kind":"build","id":id},"platform":"linux-x86_64",
+            "fields":[{"name":"steps","value":1,"total":1}]
+        });
+        site.h.doc_create(&key(&id), row).await.unwrap();
+    }
+    let h = Faulty::at(
+        &site.h,
+        "publish",
+        "evt.builder.progress",
+        Fault::Invalid,
+        8,
+    );
+    let mut after = String::new();
+    site.worker
+        .retry_published_progress(h.as_ref(), &mut after)
+        .await
+        .unwrap();
+    assert_eq!(after, key("20261218-163500-000007"));
+    assert!(site.memory.stored().is_empty());
+    site.worker
+        .retry_published_progress(h.as_ref(), &mut after)
+        .await
+        .unwrap();
+    let events = site.memory.stored();
+    assert_eq!(events.len(), 8);
+    assert_eq!(
+        events[0].decode().unwrap().body["work"]["id"],
+        "20261218-163500-000008"
+    );
 }
 
 /// hgl-ai#4518: the hub is away for the last progress of a pass and for the reads after it.

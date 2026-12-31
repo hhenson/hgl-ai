@@ -1559,8 +1559,6 @@ impl Worker {
         let mut cursor = self.end_scan.lock().await;
         let evt = h.stream_state(EVT).await?;
         let history = self.history(h).await?;
-        // Reuse this periodic view to retry final snapshots still owed by this host.
-        self.retry_published_progress(h, &history).await;
         let host = self.lane.cfg.host.as_str();
         let mut tasks = BTreeMap::new();
         let mut openings = BTreeSet::new();

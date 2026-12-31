@@ -161,7 +161,7 @@ async fn send_final_progress(h: &dyn Hub, r: &Value, id: &str) -> bool {
 }
 
 impl Worker {
-    pub(super) async fn retry_final_progress(&self, h: &dyn Hub, mut doc: Doc) -> Result<()> {
+    async fn retry_final_progress(&self, h: &dyn Hub, mut doc: Doc) -> Result<()> {
         let id = field(&doc.value, "id")?;
         if send_final_progress(h, &doc.value, id).await {
             doc.value.as_object_mut().unwrap().remove("final_progress");
@@ -173,20 +173,45 @@ impl Worker {
         Ok(())
     }
 
+    /// This loop owns no task-end or startup work while waiting for progress writes.
+    pub(super) async fn follow_final_progress(&self, h: &dyn Hub) {
+        let mut after = String::new();
+        loop {
+            self.kept_pause(h).await;
+            if let Err(error) = self.retry_published_progress(h, &mut after).await {
+                tracing::warn!(%error, "cannot read pending final progress");
+            }
+        }
+    }
+
     pub(super) async fn retry_published_progress(
         &self,
         h: &dyn Hub,
-        history: &hgl_ai_kit::HeldDocs,
-    ) {
-        for doc in history.values().filter(|doc| {
-            doc.value["host"] == self.lane.cfg.host
-                && doc.value["published"] == true
-                && doc.value.get("final_progress").is_some()
-        }) {
+        after: &mut String,
+    ) -> Result<()> {
+        const BATCH: usize = 8;
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let history = self.history(h).await?;
+        let ordered = history
+            .range::<str, _>((Excluded(after.as_str()), Unbounded))
+            .chain(history.range(..=after.clone()));
+        let batch: Vec<_> = ordered
+            .filter(|(_, doc)| {
+                doc.value["host"] == self.lane.cfg.host
+                    && doc.value["published"] == true
+                    && doc.value.get("final_progress").is_some()
+            })
+            .take(BATCH)
+            .map(|(_, doc)| doc.clone())
+            .collect();
+        for doc in batch {
+            after.clone_from(&doc.name);
             if let Err(error) = self.retry_final_progress(h, doc.as_ref().clone()).await {
                 tracing::warn!(name = %doc.name, %error, "cannot settle final progress");
             }
         }
+        Ok(())
     }
 }
 

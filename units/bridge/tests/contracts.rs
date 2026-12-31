@@ -177,6 +177,7 @@ fn options(dir: &Path, roles: PathBuf) -> Options {
         file: None,
         played: Some(reads(dir.into())),
         played_tree: Some(std::sync::Arc::new(no_claims)),
+        seat_alive_s: None,
     }
 }
 
@@ -714,6 +715,87 @@ async fn a_served_bridge_ends_with_an_error_when_its_seat_loop_stops() {
         .await;
     stop.send(()).unwrap();
     served.await.unwrap().unwrap();
+}
+
+/// A pass of the loop comes with any seat's work, and each statement costs every reader
+/// of it (hgl-ai#7582). The `roles` program is not there, so each turn ends at once.
+#[tokio::test(start_paused = true)]
+async fn an_idle_control_seat_is_stated_once_while_another_works() {
+    const PASSES: usize = 100;
+    let mut h = H::new(json!([])).await;
+    h.opts.roles = h.opts.data_dir.join("no-roles");
+    h.opts.seat_alive_s = std::num::NonZeroU32::new(60);
+    let mut both = rules(json!([]));
+    let mut other = both["seat"][0].clone();
+    other["name"] = json!("other");
+    both["seat"].as_array_mut().unwrap().push(other);
+    h.change(both).await;
+    let stated = |hub: &MemoryHub, name: &str| -> Vec<Value> {
+        let seats = messages(hub, "evt.bridge.seat").into_iter();
+        let own = seats.filter(|m| m.body["seat"]["name"] == name);
+        own.map(|m| m.body).collect()
+    };
+    let desk = |hub: &MemoryHub| stated(hub, "desk");
+    let idle = |hub: &MemoryHub| desk(hub).last().is_some_and(|b| b["state"] == "idle");
+    let over = |hub: &MemoryHub| {
+        let notes = messages(hub, "evt.bridge.note").into_iter();
+        notes.filter(|m| m.body["state"] == "ended").count()
+    };
+    let mut running = h.start().await;
+    // The logins are read: nothing more is to change for the desk.
+    h.p.hub
+        .until(|hub| idle(hub) && messages(hub, "evt.bridge.account").len() == 2)
+        .await;
+    h.check_loop(&mut running).await;
+    // The start states each seat once.
+    for name in ["desk", "other"] {
+        let own = stated(&h.p.hub, name);
+        assert_eq!(own.len(), 1, "{name}: {own:?}");
+        assert_eq!(own[0]["state"], "idle");
+    }
+    let before = desk(&h.p.hub);
+    let coordinator = h.p.connect("coordinator");
+    for n in 0..PASSES {
+        let note = Draft::new("note.assign", json!({"text":"work"})).id(format!("work-{n}"));
+        coordinator.send_note("other", note).await.unwrap();
+    }
+    h.p.hub.until(|hub| over(hub) == PASSES).await;
+    h.check_loop(&mut running).await;
+    assert_eq!(desk(&h.p.hub), before);
+
+    // The end of its own turn is news.
+    h.send("own").await;
+    let ended = |body: &Value| body["activity"]["last_turn_ended_at"].is_string();
+    h.p.hub
+        .until(|hub| idle(hub) && desk(hub).last().is_some_and(ended))
+        .await;
+    h.check_loop(&mut running).await;
+    let after = desk(&h.p.hub);
+
+    // With no change it is stated again after `seat_alive_s`, and not at each beat.
+    let refreshes = |hub: &MemoryHub| hub.writes().iter().filter(|w| w.name == SEAT).count();
+    let written = refreshes(&h.p.hub);
+    h.p.clock.advance(chrono::Duration::seconds(31));
+    h.p.hub.until(|hub| refreshes(hub) > written).await;
+    h.check_loop(&mut running).await;
+    assert_eq!(desk(&h.p.hub), after);
+    h.p.clock.advance(chrono::Duration::seconds(31));
+    h.p.hub.until(|hub| desk(hub).len() > after.len()).await;
+    h.check_loop(&mut running).await;
+    let again = desk(&h.p.hub);
+    assert_eq!(again.len(), after.len() + 1);
+    assert_eq!(again.last(), after.last());
+
+    // A clock that is set back does not keep the repeat away.
+    h.p.clock.advance(chrono::Duration::hours(-1));
+    h.check_loop(&mut running).await;
+    h.p.hub.until(|hub| desk(hub).len() > again.len()).await;
+    h.check_loop(&mut running).await;
+    let back = desk(&h.p.hub);
+    assert_eq!(back.len(), again.len() + 1);
+    assert_eq!(back.last(), after.last());
+    running.stop().await.unwrap();
+    h.check();
 }
 
 #[tokio::test(start_paused = true)]

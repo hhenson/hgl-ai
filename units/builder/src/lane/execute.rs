@@ -17,16 +17,8 @@ impl Lane {
         cancel: &Cancel,
         progress: &mut dyn FnMut(&Summary, bool, bool),
     ) -> Result<Summary> {
-        let mut start = driver::start(
-            &job.meta,
-            self.exec.as_ref(),
-            &job.opts.log_dir,
-            BuildStatus::Running,
-        );
         let synthetic = !job.recipe.steps.iter().any(|s| s.name == "pack");
         let total = (job.recipe.steps.len() + usize::from(synthetic)) as u32;
-        start.total_steps = None;
-        progress(&start, false, false);
         // The packing below is a step that runs, also where the plan left out the
         // recipe's own `pack`.
         let without = job.opts.without.as_deref() == Some("pack");
@@ -40,12 +32,18 @@ impl Lane {
             total_steps: s.total_steps.map(|n| n + packs),
             ..s.clone()
         };
+        let mut resources = crate::exec::resource::Build {
+            lane: self,
+            job,
+            staged: None,
+        };
         let (driven, cxx_candidate) = driver::drive_for_pack(
             self.exec.as_ref(),
             &job.ws,
             &job.recipe,
             &job.meta,
             &job.opts,
+            Some(&mut resources),
             cancel,
             &mut |s| progress(&counted(s), false, false),
         );
@@ -99,7 +97,8 @@ impl Lane {
                 ));
             }
             progress(&start, true, false);
-            if let Err(error) = crate::pack::pack(self, job, &mut summary, cancel) {
+            if let Err(error) = crate::pack::pack(self, job, &mut summary, cancel, resources.staged)
+            {
                 // Its own files and copies are the builder's, not the change's.
                 let host = error.is::<crate::exec::HostFault>() || error.is::<std::io::Error>();
                 let (step, build) = if host {
