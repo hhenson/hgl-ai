@@ -173,6 +173,8 @@ impl Worker {
                     r["automatic_retry"] = true.into();
                     if let Some(left) = plan::resume::remaining(&old) {
                         r["retry_steps"] = json!(left);
+                    } else if plan::resume::unscheduled(&old) {
+                        r["retry_steps"] = old["retry_steps"].clone();
                     }
                 }
                 r["retry_of"] = old["id"].clone();

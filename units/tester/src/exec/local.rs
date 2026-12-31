@@ -416,8 +416,8 @@ impl Executor for Local {
             .attempt(ws, step, cancel)
             .map_err(|e| HostError::Failed(e.to_string()))
     }
-    fn settle(&self, step: &StepSpec, keep: bool) {
-        self.states.settle(&step.name, keep);
+    fn settle(&self, step: &StepSpec, keep: bool) -> bool {
+        self.states.settle(&step.name, keep)
     }
 
     #[cfg(unix)]

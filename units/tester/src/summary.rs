@@ -23,6 +23,14 @@ pub struct Collect {
 }
 
 impl Collect {
+    pub(crate) fn counts(&self) -> Option<crate::build::Tests> {
+        (self.passed != 0 || self.skipped != 0 || self.failed != 0).then_some(crate::build::Tests {
+            passed: self.passed,
+            skipped: self.skipped,
+            failed: self.failed,
+            failures: Vec::new(),
+        })
+    }
     pub(crate) fn carried(tests: &crate::build::Tests) -> Self {
         Self {
             passed: tests.passed,

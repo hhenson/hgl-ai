@@ -1907,6 +1907,10 @@ async fn ready_retry_runs_only_the_missing_step_and_proves_the_whole_plan() {
     let (h, tester) = two.tester("test-b", linux(), &[]);
     two.row(OLD, "test-b", &linux(), |r| {
         r["status"] = "not-run".into();
+        r["steps"][0]["unchanged"] = true.into();
+        r["steps"][1]["unchanged"] = true.into();
+        r["steps"][0]["flaky"] = true.into();
+        r["steps"][0]["tests"] = json!({"passed":496,"skipped":0,"failed":0});
         r["steps"][2] = json!({"name":"integration","status":"not-run"});
     })
     .await;
@@ -1953,6 +1957,9 @@ async fn ready_retry_runs_only_the_missing_step_and_proves_the_whole_plan() {
     assert_eq!(verdict.body["word"], "pass");
     assert_eq!(verdict.body["purpose"], "ready");
     assert_eq!(verdict.body["tests"]["passed"], 496);
+    assert_eq!(verdict.body["steps"][0]["carried_from"], OLD);
+    assert_eq!(verdict.body["steps"][0]["flaky"], true);
+    assert!(verdict.body["steps"][2]["carried_from"].is_null());
     assert_eq!(verdict.body["steps"].as_array().unwrap().len(), 3);
     assert!(
         verdict.body["steps"]
@@ -1984,4 +1991,44 @@ async fn a_failed_step_prevents_automatic_retry_even_if_the_run_says_not_run() {
     let reply = tester.request(&ctx(&h), &message(&again)).await;
     assert_eq!(reply, Reply::refused("a test step failed"));
     assert_eq!(records(h.as_ref()).await.unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fetch_failure_keeps_the_original_proof_and_the_direct_retry_link() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-b", linux(), &[]);
+    two.row(OLD, "test-b", &linux(), |r| {
+        r["status"] = "not-run".into();
+        r["steps"][2]["status"] = "not-run".into();
+    })
+    .await;
+    let mut again = two.example("req.tester.again.v1", "coordinator.json");
+    again["body"]["id"] = OLD.into();
+    let first = tester.request(&ctx(&h), &message(&again)).await;
+    let middle = field(first.value.as_ref().unwrap(), "id").unwrap();
+    tester
+        .jobs
+        .finish(h.as_ref(), middle, &Err(anyhow::anyhow!("fetch failed")))
+        .await
+        .unwrap();
+    again["env"]["id"] = "again-after-fetch".into();
+    again["body"]["id"] = middle.into();
+    let second = tester.request(&ctx(&h), &message(&again)).await;
+    let last = field(second.value.as_ref().unwrap(), "id").unwrap();
+    let r = get(h.as_ref(), last).await.unwrap().value;
+    assert_eq!(r["retry_of"], middle);
+    assert_eq!(r["retry_steps"], json!(["integration"]));
+    let resume = plan::resume::load(h.as_ref(), &r, 7)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resume.rows["unit"].carried_from.as_deref(), Some(OLD));
+    assert!(plan::resume::load(h.as_ref(), &r, 8).await.is_err());
+    amend(h.as_ref(), middle, |doc| {
+        doc["head"] = "changed".into();
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    assert!(plan::resume::load(h.as_ref(), &r, 7).await.is_err());
 }

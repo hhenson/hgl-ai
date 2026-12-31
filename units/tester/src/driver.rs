@@ -324,7 +324,7 @@ pub(crate) fn plan<'a>(
         );
         return Err(why);
     }
-    let planned: Vec<_> = steps
+    let mut planned: Vec<_> = steps
         .into_iter()
         .filter(|step| {
             named || row(step).is_some() || ready_omission(step) || left_out(step).is_none()
@@ -379,6 +379,9 @@ pub(crate) fn plan<'a>(
             }))
     {
         return Err("retry steps differ from the original plan".into());
+    }
+    if let Some(prior) = &opts.resume {
+        prior.plan(&mut planned);
     }
     Ok(Plan {
         rows: planned,
@@ -454,13 +457,7 @@ fn drive_at_width<const WIDTH: usize>(
     let indices: Vec<_> = planned
         .iter()
         .enumerate()
-        .filter(|(_, (step, p))| {
-            !p.is_skipped()
-                && !opts
-                    .resume
-                    .as_ref()
-                    .is_some_and(|prior| prior.passed(&step.name))
-        })
+        .filter(|(_, (_, p))| !p.is_skipped() && !p.carried)
         .map(|(i, _)| i)
         .collect();
     let scratch_root = if indices.is_empty() || cancel.is_cancelled() {

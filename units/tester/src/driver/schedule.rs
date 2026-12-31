@@ -85,15 +85,16 @@ impl<'a> Schedule<'a> {
                     Need::Step(dep) => absent.get(dep.as_str()).cloned(),
                     _ => None,
                 });
-                // Omission bypasses this step, never its prerequisites.
-                if plan.omitted
+                // An omitted or carried step supplies no workspace. Dependents
+                // must still wait for any inputs rebuilt behind it.
+                if (plan.omitted || plan.carried)
                     && let Some(why) = &missing
                 {
                     absent.insert(step.name.as_str(), why.clone());
                 }
                 indices.insert(
                     step.name.as_str(),
-                    if plan.omitted {
+                    if plan.omitted || plan.carried {
                         deps.clone()
                     } else {
                         vec![index]
@@ -584,6 +585,7 @@ impl<'a> Schedule<'a> {
             }
         }
         (st.errors, st.warnings) = self.findings[index].add(&st.name, done.parsed);
+        st.tests = self.findings[index].counts();
         self.slots[index].summary = Some(st);
         Collect::fill_ordered(&self.findings, &mut self.summary);
     }
@@ -659,16 +661,23 @@ pub(super) fn run(
     let mut state = Schedule::new(plan, absent, summary, ctx.started);
     if let Some(prior) = &ctx.opts.resume {
         // Keep prerequisite edges and recipe positions. Logs and resource
-        // measurements belong to the predecessor named by retry_of.
+        // measurements belong to the execution named by carried_from.
         for (index, slot) in state.slots.iter_mut().enumerate() {
-            if prior.passed(&slot.step.name) {
+            if slot.plan.carried {
+                let original = &prior.rows[&slot.step.name];
                 let mut row = StepSummary::new(&slot.step.name, StepStatus::Pass);
+                row.carried_from.clone_from(&original.carried_from);
+                row.flaky = original.flaky;
+                row.unchanged = original.unchanged;
+                row.tests.clone_from(&original.tests);
+                if let Some(counts) = &row.tests {
+                    state.findings[index] = Collect::carried(counts);
+                }
                 row.index = u32::try_from(index + 1).ok();
                 row.selection = slot.plan.selection;
                 slot.summary = Some(row);
             }
         }
-        state.findings.push(Collect::carried(&prior.tests));
         Collect::fill_ordered(&state.findings, &mut state.summary);
     }
     let child = Cancel::default();

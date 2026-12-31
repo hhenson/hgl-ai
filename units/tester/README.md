@@ -100,8 +100,16 @@ On a coordinator retry of a partly completed run, the tester saves the
 remaining names in `retry_steps` when it binds `req.tester.again`. The
 request identifies the original run. Its frozen selectors stay unchanged.
 The tester checks the source record, build, head, platform, packed recipe
-revision and plan before counting earlier passes. A blocked dependent
-waits again. A failure ends automatic retries.
+revision and plan before counting earlier passes. It follows direct retry
+links through attempts that ended before scheduling. A blocked dependent
+waits again. Its prerequisites run again to rebuild their file changes
+unless the executor verified that they changed no files. A failure ends
+automatic retries.
+
+A carried row names its original execution in `carried_from` and retains
+its flakiness and reported case counts. Only executed steps contribute
+timing and flake samples. Retry durations are compared within the same
+remaining step list.
 
 The verdict covers the whole plan in recipe order. Follow `retry_of` for
 the original passes and logs, including across successive retries. Landing

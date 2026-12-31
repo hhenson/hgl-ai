@@ -2372,3 +2372,69 @@ pub(crate) fn ready_retry(prior: crate::plan::resume::Resume) -> Summary {
     });
     build.run::<1>(&exec, &Cancel::default(), |_| {}).summary
 }
+
+#[test]
+fn partial_parser_output_is_counted_only_on_the_completed_attempt() {
+    let mut build = Build::from_recipe(
+        Recipe::parse(
+            "repo='fixture'\n[[step]]\nname='done'\nrun='done'\nparser='cargo'\n\
+         [[step]]\nname='suite'\nrun='suite'\nparser='cargo'",
+        )
+        .unwrap(),
+    );
+    let exec = Script(|spec: &StepSpec, log: &Path, _: &Cancel| {
+        std::fs::write(log, "test a ... ok\ntest b ... ignored\n").unwrap();
+        StepRun {
+            output_incomplete: spec.name == "suite",
+            ..pass()
+        }
+    });
+    let first = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(statuses(&first), [StepStatus::Pass, StepStatus::NotRun]);
+    assert_eq!((first.tests.passed, first.tests.skipped), (2, 2));
+    build.opts.resume = Some(
+        crate::plan::resume::Resume::from_run(&serde_json::json!({
+            "id":"first","steps":first.steps
+        }))
+        .unwrap(),
+    );
+    let retry = Script(|spec: &StepSpec, log: &Path, _: &Cancel| {
+        assert_eq!(spec.name, "suite");
+        std::fs::write(log, "test a ... ok\ntest b ... ignored\ntest c ... ok\n").unwrap();
+        pass()
+    });
+    let last = build.run::<1>(&retry, &Cancel::default(), |_| {}).summary;
+    assert_eq!(last.status, BuildStatus::Pass);
+    assert_eq!((last.tests.passed, last.tests.skipped), (3, 2));
+}
+
+#[test]
+fn a_carried_check_does_not_bypass_the_generator_it_depends_on() {
+    let mut build = Build::new(&[
+        ("generate", &[]),
+        ("check", &["generate"]),
+        ("consume", &["check"]),
+    ]);
+    build.opts.resume = Some(
+        crate::plan::resume::Resume::from_run(&serde_json::json!({
+            "id":"first","steps":[
+                {"name":"generate","status":"pass"},
+                {"name":"check","status":"pass","unchanged":true},
+                {"name":"consume","status":"not-run"}
+            ]
+        }))
+        .unwrap(),
+    );
+    let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+        match spec.name.as_str() {
+            "generate" => assert!(spec.after.is_empty()),
+            "consume" => assert_eq!(spec.after, ["generate"]),
+            other => panic!("unexpected execution of {other}"),
+        }
+        pass()
+    });
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(result.status, BuildStatus::Pass);
+    assert!(result.steps[0].carried_from.is_none());
+    assert_eq!(result.steps[1].carried_from.as_deref(), Some("first"));
+}

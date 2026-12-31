@@ -135,23 +135,28 @@ impl States {
     }
 
     /// The step has ended. Keep its changes if another step builds on them.
-    pub fn settle(&self, step: &str, keep: bool) {
+    pub fn settle(&self, step: &str, keep: bool) -> bool {
         let Some((root, before)) = self.started.lock().unwrap().remove(step) else {
-            return;
+            return false;
         };
         // A step that builds on this one gets a new home too.
         discard(&home(&root));
         if !keep {
-            return discard(&root);
+            discard(&root);
+            return false;
         }
         let changes = Changes::new(&root, before).map_err(|e| {
             discard(&root);
             e.to_string()
         });
+        let unchanged = changes
+            .as_ref()
+            .is_ok_and(|c| c.written.is_empty() && c.removed.is_empty());
         self.finished
             .lock()
             .unwrap()
             .insert(step.into(), Arc::new(changes));
+        unchanged
     }
 }
 
@@ -581,6 +586,46 @@ mod tests {
 
     fn read(ws: &Workspace, name: &str) -> Option<String> {
         fs::read_to_string(Path::new(&ws.src).join(name)).ok()
+    }
+
+    #[test]
+    fn retry_recreates_a_written_input_through_a_read_only_prerequisite() {
+        use crate::{Recipe, build::Platform, driver, plan::resume::Resume};
+        let recipe = Recipe::parse(
+            "repo='fixture'\n[[step]]\nname='generate'\nrun='generate'\n\
+             [[step]]\nname='check'\nrun='check'\nneeds=['generate']\n\
+             [[step]]\nname='consume'\nrun='consume'\nneeds=['check']",
+        )
+        .unwrap();
+        let generate = |run: &Run| {
+            let ws = run.attempt(0, "generate", &[]);
+            fs::write(Path::new(&ws.src).join("data/one"), "generated").unwrap();
+            run.states.settle("generate", true)
+        };
+        let first = Run::new();
+        let written = generate(&first);
+        let check = first.attempt(1, "check", &["generate"]);
+        assert_eq!(read(&check, "data/one").as_deref(), Some("generated"));
+        let clean = first.states.settle("check", true);
+        drop(first);
+        let prior = Resume::from_run(&serde_json::json!({"id":"first","steps":[
+            {"name":"generate","status":"pass","unchanged":written},
+            {"name":"check","status":"pass","unchanged":clean},
+            {"name":"consume","status":"not-run"}
+        ]}))
+        .unwrap();
+        let opts = driver::Options {
+            resume: Some(prior),
+            ..Default::default()
+        };
+        let plan = driver::plan(&recipe, Platform::Linux, &opts).unwrap();
+        let retry = Run::new();
+        assert!(plan.rows[1].1.carried);
+        if !plan.rows[0].1.carried {
+            generate(&retry);
+        }
+        let consumer = retry.attempt(2, "consume", &["generate", "check"]);
+        assert_eq!(read(&consumer, "data/one").as_deref(), Some("generated"));
     }
 
     #[test]
