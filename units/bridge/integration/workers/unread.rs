@@ -640,6 +640,81 @@ async fn a_topics_result_waits_for_its_document_and_its_control_seat_does_not() 
     w.check_turns();
 }
 
+/// The role moves while the end of a topic's turn is kept from its document. Nothing starts
+/// at the new place before that end is on record: another host does not get the lease, and
+/// this one does not go on under another model, nor where the role is back by then
+/// (hgl-ai#7336).
+#[tokio::test(start_paused = true)]
+async fn a_move_waits_for_the_end_that_a_topics_document_keeps_out() {
+    use crate::place::{at, first_place, put, second_place};
+    let same_host = json!({"account":"login","model":"model-b","host":PLAYED_HOST});
+    for (place, back) in [
+        (second_place(), false),
+        (same_host.clone(), false),
+        (second_place(), true),
+        (same_host, true),
+        // As where the watch gave the last of several moves alone.
+        (first_place(), false),
+    ] {
+        let mut w = W::new().await;
+        put(&w.h.p, at(1, first_place())).await;
+        w.roles.answers(quiet());
+        w.roles.hold(1);
+        w.roles.pipes_reply(1);
+        let running = w.start().await;
+        let (second, theirs) = w.second().await;
+        theirs.answers(quiet());
+        let long = w.h.send_task("long").await;
+        let reply = w.roles.replied(&w.h.p.hub, 1).await;
+        assert!(reply["accepted"].is_object(), "{reply}");
+        w.amend(PLAYED_HOST, TOPIC, |d| d["asks"] = malformed())
+            .await;
+        let bad = writer(&w.h).doc_get(TOPIC).await.unwrap().unwrap();
+        w.end_turn(&bad.value["turn"]["id"]).await;
+        put(&w.h.p, at(2, place.clone())).await;
+        let mut place = place;
+        if back {
+            // The bridge has taken the move, and the role comes back before the repair.
+            w.beats(1).await;
+            place = first_place();
+            put(&w.h.p, at(3, place.clone())).await;
+        }
+        let next = w.h.send("next").await;
+        // Longer than a lease.
+        w.beats(4).await;
+        assert_eq!(w.h.record().await["serving"], PLAYED_HOST);
+        assert_eq!(w.roles.runs().len() + theirs.runs().len(), 1);
+        if place["host"] == PLAYED_HOST {
+            let said = w.seats("held").pop().unwrap();
+            let why = said["held"]["reason"].as_str().unwrap();
+            assert!(why.contains("no end on record"), "{why}");
+        }
+        w.amend(PLAYED_HOST, TOPIC, |d| {
+            d.as_object_mut().unwrap().remove("asks");
+        })
+        .await;
+        w.beats(1).await;
+        w.h.ack(&long).await;
+        let doc = w.until(TOPIC, |d| d["turns"][0]["published"] == true).await;
+        assert_eq!(doc["turns"][0]["body"]["outcome"], "clean");
+        assert_eq!(doc["turns"][0]["body"]["host"], PLAYED_HOST);
+        w.beats(2).await;
+        w.h.ack(&next).await;
+        let there = [&w.roles, &theirs][usize::from(place["host"] != PLAYED_HOST)].runs();
+        let bound = &there.last().unwrap()["binding"];
+        assert_eq!(bound["account"], place["account"]);
+        assert_eq!(bound["model"], place["model"]);
+        assert_eq!(w.roles.runs().len() + theirs.runs().len(), 2);
+        let ends = w.turns("ended");
+        assert_eq!(ends[0].body["notes"][0]["id"], "long");
+        assert_eq!(ends[1].body["notes"][0]["id"], "next");
+        running.stop().await.unwrap();
+        second.stop().await.unwrap();
+        check_but(&mut w.h, TOPIC, bad.revision);
+        w.check_turns();
+    }
+}
+
 /// A document that cannot be read says nothing of a clearing: no note is dropped by it.
 #[tokio::test(start_paused = true)]
 async fn a_drained_worker_that_cannot_be_read_drops_no_note() {

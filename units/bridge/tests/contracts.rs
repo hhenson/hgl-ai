@@ -22,6 +22,8 @@ mod bounds;
 #[path = "contracts/outage.rs"]
 #[cfg_attr(not(feature = "integration"), allow(dead_code, unused_imports))]
 mod outage;
+#[path = "contracts/place.rs"]
+mod place;
 #[path = "contracts/replies.rs"]
 #[cfg_attr(not(feature = "integration"), allow(dead_code, unused_imports))]
 mod replies;
