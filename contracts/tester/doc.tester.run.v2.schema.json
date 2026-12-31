@@ -4,6 +4,14 @@
   "$ref": "../builder/summary.v1.schema.json",
   "type": "object",
   "properties": {
+    "steps": {
+      "description": "The rows of summary.v1. Added (hgl-ai#7201): `tests` of a row, in the shape of evt.tester.verdict.v1. The tester writes it here first and the verdict repeats it, so a reader finds the same counts and names here once the event has gone.",
+      "items": {
+        "properties": {
+          "tests": {"$ref": "evt.tester.verdict.v1.schema.json#/properties/steps/items/properties/tests"}
+        }
+      }
+    },
     "fetching": {
       "description": "While running, progress through one build's artifacts. File numbers start at one. Bytes and size concern the current file, once its length is known.",
       "type": "object",

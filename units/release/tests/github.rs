@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use chrono::Duration;
 use hgl_ai_kit::{
     Clock, ScriptedClock, Time,
+    adaptor::stamp::sha256_hex,
     command::{Done, WithValue},
     hub::memory::MemoryHub,
     testing::hub_process::OwnedDir,
@@ -460,6 +461,193 @@ async fn a_pull_request_is_merged_once_and_only_at_its_head() {
     let merges = w.calls();
     let merges = merges.iter().filter(|c| c.starts_with("PUT"));
     assert_eq!(merges.count(), 2);
+}
+
+/// The one next answer of GitHub.
+fn next(w: &World, body: Value) {
+    w.hub.state().next = Some(Reply {
+        status: 200,
+        body: body.to_string(),
+        ..Reply::default()
+    });
+}
+
+#[tokio::test]
+async fn a_release_page_is_read_with_its_files() {
+    let w = World::new();
+    assert!(w.client.released(REPO, "1.0").await.unwrap().is_none());
+    let page = |files: Value| {
+        json!({
+            "tag_name": "1.0", "draft": false, "html_url": "https://pages.example/p", "assets": files,
+        })
+    };
+    let file = json!({
+        "id": 5, "name": "a.zip", "state": "uploaded", "size": 3, "digest": "sha256:00",
+        "browser_download_url": "https://pages.example/d/a.zip",
+    });
+    next(&w, page(json!([file])));
+    let read = w.client.released(REPO, "1.0").await.unwrap().unwrap();
+    assert_eq!(read.slug, format!("{OWNER}/{REPO}"));
+    assert_eq!(read.digest("a.zip"), Some("00"));
+    assert_eq!(read.base(), Some("https://pages.example/d"));
+    // One entry that cannot be read is not left out.
+    for bad in [json!([file, { "id": 6 }]), Value::Null] {
+        next(&w, page(bad));
+        assert!(w.client.released(REPO, "1.0").await.is_err());
+    }
+
+    // A file is read with the token, and kept only where it is small.
+    let at = |id: u64| format!("{API}/repos/{OWNER}/{REPO}/releases/assets/{id}");
+    let large = "x".repeat(5000);
+    w.hub.state().places = [
+        (at(5), (200, "one".to_owned())),
+        (at(6), (200, large.clone())),
+    ]
+    .into();
+    let small = w.client.file(REPO, 5).await.unwrap();
+    assert_eq!((small.size, small.text.as_deref()), (3, Some("one")));
+    assert_eq!(small.sha256, sha256_hex(b"one"));
+    let read = w.client.file(REPO, 6).await.unwrap();
+    assert_eq!((read.size, read.text), (5000, None));
+    assert_eq!(read.sha256, sha256_hex(large.as_bytes()));
+    assert!(w.client.file(REPO, 7).await.is_err());
+    let reads = std::mem::take(&mut w.hub.state().reads);
+    assert_eq!(reads, [(at(5), true), (at(6), true), (at(7), true)]);
+    w.public("max_file = 2");
+    assert!(w.client.file(REPO, 5).await.is_err());
+}
+
+/// Neither place gets a credential, and a release that needs one that is not set gets no tag.
+#[tokio::test]
+async fn the_index_and_the_marketplace_are_asked_without_a_token() {
+    let w = World::new();
+    let list = List::own().unwrap();
+    let can = |w: &World| w.client.can_check(list.release(REPO).unwrap());
+    let why = error(can(&w)).to_string();
+    assert!(why.contains("index_base"), "{why}");
+    assert!(w.client.indexed("demo", "1.0").await.is_err());
+    assert!(w.client.marketed("7", "1.0").await.is_err());
+    w.public(
+        "index_base = \"https://index.example/api\"\nmarket_base = \"https://market.example\"",
+    );
+    can(&w).unwrap();
+
+    assert!(w.client.indexed("demo", "1.0").await.unwrap().is_none());
+    let index = "https://index.example/api/demo/1.0/json";
+    let updates = "https://market.example/api/plugins/7/updates";
+    let set = |url: &str, status: u16, text: String| {
+        let mut state = w.hub.state();
+        state.places.insert(url.into(), (status, text));
+    };
+    let file = json!({
+        "filename": "demo-1.0.tar.gz", "url": "https://files.example/1", "size": 3,
+        "digests": { "sha256": sha256_hex(b"one") }, "yanked": false,
+    });
+    let of = |files: Value| {
+        json!({ "info": { "release_url": "https://index.example/p" }, "urls": files }).to_string()
+    };
+    set(index, 200, of(json!([file])));
+    let read = w.client.indexed("demo", "1.0").await.unwrap().unwrap();
+    assert_eq!(read.page, "https://index.example/p");
+    assert_eq!(read.files[0].sha256, sha256_hex(b"one"));
+    set("https://files.example/1", 200, "one".into());
+    let sum = w.client.index_file(&read.files[0]).await.unwrap();
+    assert_eq!((sum.sha256, sum.size), (sha256_hex(b"one"), 3));
+    for (status, text) in [
+        (200, of(json!([file, {}]))),
+        (200, "no JSON".into()),
+        (500, String::new()),
+    ] {
+        set(index, status, text);
+        assert!(w.client.indexed("demo", "1.0").await.is_err());
+    }
+
+    assert!(w.client.marketed("7", "1.0").await.is_err());
+    set(updates, 200, json!([{ "version": "0.9" }]).to_string());
+    assert_eq!(w.client.marketed("7", "1.0").await.unwrap(), None);
+    set(
+        updates,
+        200,
+        json!([{ "version": "1.0" }, { "version": "0.9" }]).to_string(),
+    );
+    let page = w.client.marketed("7", "1.0").await.unwrap();
+    assert_eq!(page.as_deref(), Some("https://market.example/plugin/7"));
+    assert!(w.hub.state().reads.iter().all(|(_, token)| !token));
+}
+
+#[tokio::test]
+async fn the_pull_request_of_the_tap_is_read_whole() {
+    let w = World::new();
+    let (head, merge) = ("a".repeat(40), "b".repeat(40));
+    let pull = |number: u64, state: &str, merged: Option<&str>| {
+        json!({
+            "number": number, "state": state, "merged_at": merged, "merge_commit_sha": merge,
+            "html_url": "https://pages.example/1",
+            "head": { "sha": head, "ref": "codex/x-1" }, "base": { "ref": "main" },
+        })
+    };
+    let merged_at = Some("2026-12-24T06:00:00Z");
+    let all = json!([
+        pull(1, "open", None),
+        pull(2, "closed", None),
+        pull(3, "closed", merged_at)
+    ]);
+    next(&w, all);
+    // One that was closed and not merged is none.
+    let pulls = w.client.pulls(TAP, "codex/x-1").await.unwrap();
+    let read: Vec<_> = pulls.iter().map(|p| (p.number, p.merged.clone())).collect();
+    assert_eq!(read, [(1, None), (3, Some(merge.clone()))]);
+    next(&w, json!([pull(1, "open", None)]));
+    assert!(w.client.pulls(TAP, "another").await.is_err());
+
+    // The files of the head itself, or of what was merged.
+    w.calls();
+    let files = json!([{ "filename": "Formula/x.rb", "status": "modified" }]);
+    next(&w, json!({ "status": "ahead", "files": files }));
+    let changed = w.client.changed(TAP, &pulls[0]).await.unwrap();
+    assert_eq!(
+        (&*changed[0].file, &*changed[0].status),
+        ("Formula/x.rb", "modified")
+    );
+    next(&w, files);
+    assert_eq!(w.client.changed(TAP, &pulls[1]).await.unwrap(), changed);
+    let compared = format!("GET compare/main...{head}");
+    assert_eq!(w.calls(), [compared, "GET pulls/3/files".into()]);
+    for bad in [
+        json!({ "status": "ahead" }),
+        json!({ "files": [] }),
+        json!({ "files": [{ "filename": "x" }] }),
+    ] {
+        next(&w, bad);
+        assert!(w.client.changed(TAP, &pulls[0]).await.is_err());
+    }
+
+    next(&w, json!([{ "sha": merge }, { "sha": head }]));
+    assert_eq!(w.client.first_commit(TAP, 1).await.unwrap(), merge);
+    for bad in [json!([]), json!([{ "sha": "x" }])] {
+        next(&w, bad);
+        assert!(w.client.first_commit(TAP, 1).await.is_err());
+    }
+
+    // GitHub breaks the text of a file into lines.
+    next(
+        &w,
+        json!({ "encoding": "base64", "content": "Y2xh\nc3M=\n" }),
+    );
+    let text = w.client.text(TAP, "Formula/x.rb", &head).await.unwrap();
+    assert_eq!(text.as_deref(), Some("class"));
+    next(&w, json!({ "encoding": "none", "content": "" }));
+    assert!(w.client.text(TAP, "Formula/x.rb", "main").await.is_err());
+
+    let run = json!({
+        "id": 9, "name": "a", "head_sha": head, "status": "completed", "conclusion": "success",
+        "app": { "slug": "github-actions" },
+    });
+    next(&w, json!({ "total_count": 1, "check_runs": [run] }));
+    let checks = w.client.checked(TAP, &head).await.unwrap();
+    assert!(checks[0].is_over && checks[0].app == "github-actions");
+    next(&w, json!({ "check_runs": [{ "name": "a" }] }));
+    assert!(w.client.checked(TAP, &head).await.is_err());
 }
 
 #[tokio::test]
@@ -1446,6 +1634,12 @@ impl Forge for At {
     }
     async fn push_main(&self, _: &str, _: &str, _: &str) -> Result<()> {
         unreachable!("only the tap is pushed")
+    }
+    async fn own_tag(&self, _: &str, _: &str) -> Result<Option<String>> {
+        unreachable!("only a release asks this")
+    }
+    async fn push_tag(&self, _: &str, _: &str, _: &str) -> Result<()> {
+        unreachable!("only a release is tagged")
     }
 }
 

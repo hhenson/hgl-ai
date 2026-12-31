@@ -2,6 +2,8 @@
 //! 5 and 6): the tag on the cut, the dry run on it where the list asks for one, the release page
 //! where the list has one, and the wait for the workflows that publish. It asks nobody.
 //!
+//! What follows, from the check of what came out on, is in [`super::outcome`].
+//!
 //! Each step first reads what GitHub has. What is right is recorded as done, whoever did it.
 //! What is missing is made once and read back, what is wrong stops the run. The document is
 //! written before each act and after it, so a run that was stopped anywhere goes on from there.
@@ -18,8 +20,9 @@ use serde_json::json;
 
 use super::{
     Held, Preparer,
+    outcome::{Out, TAP},
     prove::{Looked, earlier},
-    question::{is_overridden, valid_yes},
+    question::{RECHECK, is_overridden, valid_yes},
     rehearse::{Late, REHEARSAL},
     set_step,
 };
@@ -35,9 +38,10 @@ use crate::{
 
 pub(super) const TAG: &str = "tag";
 const PAGE: &str = "github-release";
+const WORKFLOW: &str = "workflow";
 
 /// Why a run does nothing on GitHub, and who does it.
-const NOT_LET_OUT: &str = "The tag was there already, and this run has neither the owner's yes nor \
+pub(super) const NOT_LET_OUT: &str = "The tag was there already, and this run has neither the owner's yes nor \
                            `approval` `none` that still holds, so it changes nothing on GitHub. The owner's own \
                            release command (hgl-ai#4340) does that step, and then the command goes on";
 
@@ -102,7 +106,7 @@ impl Preparer {
         Ok(())
     }
 
-    /// Take a run that has its tag as far as this unit takes it.
+    /// Take a run that has its tag to its end.
     pub(super) async fn publish(
         &self,
         r: &Entry,
@@ -112,9 +116,10 @@ impl Preparer {
         let Some(publisher) = self.publisher.as_deref() else {
             return Ok(None);
         };
+        let steps = plan::after(r).into_iter().map(|step| step.name);
+        let steps: Vec<_> = steps.filter(|step| step != RECHECK).collect();
         loop {
-            let mut steps = plan::on_tag(r).into_iter().map(|(step, _)| step);
-            let Some(step) = steps.find(|step| !held.run.done(step)) else {
+            let Some(step) = steps.iter().find(|step| !held.run.done(step)) else {
                 return Ok(None);
             };
             let went = self.publish_step(r, held, figures, publisher, step).await;
@@ -133,7 +138,7 @@ impl Preparer {
         held: &mut Held,
         figures: &Figures,
         publisher: &dyn Publisher,
-        step: &'static str,
+        step: &str,
     ) -> Result<Looked> {
         self.restart(held, step).await?;
         // Nothing goes on for a tag that somebody moved or took away.
@@ -150,9 +155,21 @@ impl Preparer {
         }
         match step {
             PAGE => self.page(r, held, publisher, &tag, &cut).await,
-            _ => {
+            REHEARSAL | WORKFLOW => {
                 self.workflows(r, held, figures, publisher, step, (&tag, &cut))
                     .await
+            }
+            _ => {
+                let out = Out {
+                    r,
+                    figures,
+                    publisher,
+                    step,
+                    version: held.run.version.clone().unwrap_or_default(),
+                    tag,
+                    cut,
+                };
+                self.outcome(&out, held).await
             }
         }
     }
@@ -168,6 +185,9 @@ impl Preparer {
             return Ok(());
         }
         let mut w = waits::of(self.hub.as_ref(), &held.run).await?;
+        if step == TAP {
+            w.waits.tap = None;
+        }
         for f in w.waits.awaited.iter_mut().filter(|f| f.step == step) {
             // What was seen of its run stays the least that counts: a list can be stale.
             *f = Awaited {
@@ -232,7 +252,7 @@ impl Preparer {
         held: &mut Held,
         figures: &Figures,
         publisher: &dyn Publisher,
-        step: &'static str,
+        step: &str,
         (tag, cut): (&str, &str),
     ) -> Result<Looked> {
         let (hub, repo, now) = (self.hub.as_ref(), r.repo.as_str(), self.now());
@@ -470,7 +490,7 @@ impl Preparer {
     }
 
     /// Write down that the step is under way, before it changes anything.
-    async fn begin(&self, held: &mut Held, step: &str) -> Result<()> {
+    pub(super) async fn begin(&self, held: &mut Held, step: &str) -> Result<()> {
         if held.run.step(step).is_none() {
             let open = json!({ "state": "open", "at": utc_stamp(self.now()) });
             set_step(&mut held.value, step, open);
@@ -480,7 +500,7 @@ impl Preparer {
     }
 
     /// `found`: it was there, and the unit did nothing.
-    async fn done(&self, held: &mut Held, step: &str, found: bool) -> Result<()> {
+    pub(super) async fn done(&self, held: &mut Held, step: &str, found: bool) -> Result<()> {
         let mut done = json!({ "state": "done", "at": utc_stamp(self.now()) });
         if found {
             done["found"] = json!(true);

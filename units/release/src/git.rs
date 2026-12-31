@@ -242,6 +242,20 @@ impl Copy {
         self.commit_at(main).await
     }
 
+    /// The commit under a tag of the forge, as the last [`Self::fetch`] saw it. `None`: it has no
+    /// such tag.
+    pub async fn tag_at(&self, tag: &str) -> Result<Option<String>> {
+        let _shared = self.lock.read().await;
+        ensure!(is_plain_tag(tag), "not the name of a tag");
+        let name = format!("{TAGS}{tag}");
+        let list = ["for-each-ref", "--format=%(refname)", &name];
+        let listed = self.checked(&list, None, None).await?;
+        match listed.lines().any(|line| line == name) {
+            true => Ok(Some(self.commit_at(&format!("{name}^{{commit}}")).await?)),
+            false => Ok(None),
+        }
+    }
+
     async fn commit_at(&self, name: &str) -> Result<String> {
         let parse = ["rev-parse", "--verify", name];
         let at = self.checked(&parse, None, None).await?;
@@ -563,6 +577,12 @@ impl Copy {
             .map_err(|_| anyhow!("git {name} timed out"))?
             .map_err(|e| anyhow!("git {name} failed: {}", e.kind()))
     }
+}
+
+/// Whether it is a tag of plain characters, which no command takes for a pattern.
+pub fn is_plain_tag(tag: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-+".contains(&b);
+    !tag.is_empty() && !tag.starts_with(['.', '-']) && tag.bytes().all(plain)
 }
 
 /// A text for `fast-import`, by its length.

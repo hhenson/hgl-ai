@@ -1,6 +1,7 @@
 //! One request to GitHub's API, and the next page of a list. From v2's one HTTP layer
 //! (`crates/forge/src/forge/http.rs` and `http/transport.rs`): no redirect is followed, an
-//! answer is bounded, and no error shows an address, a body or a credential.
+//! answer is bounded, and no error shows an address, a body or a credential. A file is read by
+//! [`Transport::read`], which follows one without the credential.
 
 use std::{fmt, time::Duration};
 
@@ -8,6 +9,10 @@ use anyhow::{Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 pub use reqwest::Method;
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+
+/// GitHub and an index send a file from another address than they name.
+const MOST_REDIRECTS: usize = 5;
 
 pub struct Request<'a> {
     pub method: Method,
@@ -37,9 +42,88 @@ impl fmt::Debug for Reply {
     }
 }
 
+/// A file to be read whole, or an answer from another place than GitHub's API.
+pub struct Get<'a> {
+    pub url: &'a str,
+    /// It goes to this address alone, and to none that it leads to.
+    pub authorization: Option<&'a str>,
+    pub accept: &'static str,
+    /// Most bytes of it, and up to how many of them are kept.
+    pub max: usize,
+    pub keep: usize,
+    /// For all of it.
+    pub wait: Duration,
+}
+
+/// What was read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Got {
+    pub status: u16,
+    pub size: u64,
+    pub sha256: String,
+    /// All of it, where that is no more than was to be kept.
+    pub kept: Option<Vec<u8>>,
+}
+
+impl Got {
+    /// Of these bytes, as [`Transport::read`] gives it.
+    pub fn of(status: u16, bytes: &[u8], keep: usize) -> Self {
+        let mut got = Reading::new(keep);
+        got.take(bytes);
+        got.end(status)
+    }
+}
+
+/// A body as it comes.
+struct Reading {
+    hash: Sha256,
+    size: usize,
+    keep: usize,
+    kept: Vec<u8>,
+}
+
+impl Reading {
+    fn new(keep: usize) -> Self {
+        Self {
+            hash: Sha256::new(),
+            size: 0,
+            keep,
+            kept: Vec::new(),
+        }
+    }
+
+    fn take(&mut self, bytes: &[u8]) {
+        self.hash.update(bytes);
+        self.size += bytes.len();
+        match self.size <= self.keep {
+            true => self.kept.extend_from_slice(bytes),
+            false => self.kept = Vec::new(),
+        }
+    }
+
+    fn end(self, status: u16) -> Got {
+        let hash = self.hash.finalize();
+        Got {
+            status,
+            size: self.size as u64,
+            sha256: hash.iter().map(|b| format!("{b:02x}")).collect(),
+            kept: (self.size <= self.keep).then_some(self.kept),
+        }
+    }
+}
+
 #[async_trait]
 pub trait Transport: Send + Sync {
     async fn send(&self, request: Request<'_>) -> Result<Reply>;
+
+    /// Read a file.
+    async fn read(&self, get: Get<'_>) -> Result<Got>;
+}
+
+/// Whether a file may come from there: over HTTPS, or from this host.
+fn is_safe(url: &url::Url) -> bool {
+    let own = matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback());
+    url.scheme() == "https" || (url.scheme() == "http" && own)
 }
 
 pub struct Http {
@@ -106,6 +190,53 @@ impl Transport for Http {
         reply.body =
             String::from_utf8(body).map_err(|_| anyhow!("GitHub's answer is not UTF-8"))?;
         Ok(reply)
+    }
+
+    async fn read(&self, get: Get<'_>) -> Result<Got> {
+        let late = || anyhow!("the file did not come in {}s", get.wait.as_secs());
+        let failed = |e: reqwest::Error| match e.is_connect() {
+            true => anyhow!("the place of the file cannot be reached"),
+            false => anyhow!("the file broke off"),
+        };
+        let read = async {
+            let mut url = url::Url::parse(get.url).map_err(|_| anyhow!("a file has no address"))?;
+            let mut authorization = get.authorization;
+            for _ in 0..=MOST_REDIRECTS {
+                ensure!(is_safe(&url), "a file is at an address without HTTPS");
+                let mut asked = self.client.get(url.as_str()).header("accept", get.accept);
+                if let Some(value) = authorization.take() {
+                    let mut secret = reqwest::header::HeaderValue::from_str(value)
+                        .map_err(|_| anyhow!("the credential is no header value"))?;
+                    secret.set_sensitive(true);
+                    asked = asked
+                        .header("authorization", secret)
+                        .header("x-github-api-version", "2022-11-28");
+                }
+                let mut answer = asked.send().await.map_err(failed)?;
+                let status = answer.status();
+                if status.is_redirection() {
+                    let to = answer.headers().get("location");
+                    let to = to.and_then(|to| to.to_str().ok());
+                    let next = to.and_then(|to| url.join(to).ok());
+                    url = next.ok_or_else(|| anyhow!("a file leads to no address"))?;
+                    continue;
+                }
+                let mut reading = Reading::new(get.keep);
+                while let Some(chunk) = answer.chunk().await.map_err(failed)? {
+                    reading.take(&chunk);
+                    ensure!(
+                        reading.size <= get.max,
+                        "the file has more than {} bytes",
+                        get.max
+                    );
+                }
+                return Ok(reading.end(status.as_u16()));
+            }
+            bail!("the file leads to more than {MOST_REDIRECTS} other addresses")
+        };
+        tokio::time::timeout(get.wait, read)
+            .await
+            .map_err(|_| late())?
     }
 }
 
