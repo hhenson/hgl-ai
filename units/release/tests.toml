@@ -85,8 +85,15 @@ needs = ["step:approval"]
 time = "10m"
 
 [[step]]
+name = "outcome"
+run = "tests/outcome"
+parser = "cargo"
+needs = ["step:publish"]
+time = "10m"
+
+[[step]]
 name = "contracts"
 run = "tests/contracts"
 parser = "cargo"
-needs = ["step:publish"]
+needs = ["step:outcome"]
 time = "10m"

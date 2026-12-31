@@ -5,6 +5,12 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use hgl_ai_kit::{Time, way::Check};
 
+use crate::{
+    list::Entry,
+    published::{IndexFile, Indexed, Page, Sum},
+    tap::{Changed, Checked, Pull},
+};
+
 /// Something that trying again does not mend, such as a file at the cut that names
 /// nothing. Any other error of a read is tried again.
 #[derive(Debug)]
@@ -171,6 +177,13 @@ pub trait Forge: Send + Sync {
     /// Move the forge's `main` forward from `from` to `commit`: for a repository that
     /// changes on GitHub first.
     async fn push_main(&self, repo: &str, commit: &str, from: &str) -> Result<()>;
+
+    /// The commit under a tag, as [`Self::look`] saw it. `None`: there is no such tag.
+    async fn own_tag(&self, repo: &str, tag: &str) -> Result<Option<String>>;
+
+    /// Put the tag of a release on `commit`, which the copy has, where the forge has none of
+    /// that name. It is the last thing of a release, since a tag here means "published".
+    async fn push_tag(&self, repo: &str, tag: &str, commit: &str) -> Result<()>;
 }
 
 /// What a tag stands on.
@@ -262,9 +275,9 @@ pub trait Github: Send + Sync {
     }
 }
 
-/// GitHub as a release writes it once it was let out (hgl-ai#4355), apart from [`Github`], so
-/// that nothing before that can tag or publish. A tag is named as the repository has it.
-/// [`crate::github::Client`] is the real one.
+/// GitHub as a release writes it once it was let out (hgl-ai#4355), and the places where what it
+/// published is read (hgl-ai#4356), apart from [`Github`], so that nothing before that can tag or
+/// publish. A tag is named as the repository has it. [`crate::github::Client`] is the real one.
 #[async_trait]
 pub trait Publisher: Send + Sync {
     /// The commit under the tag. `None`: there is no such tag.
@@ -315,6 +328,44 @@ pub trait Publisher: Send + Sync {
 
     /// Run the failed jobs of a run again. `until` and errors as for [`Self::start_on_tag`].
     async fn rerun_failed(&self, repo: &str, run: u64, until: Option<Time>) -> Result<()>;
+
+    /// Whether what the release publishes can be checked, by the list and the settings. It is
+    /// asked before the tag, and asks nobody.
+    fn can_check(&self, r: &Entry) -> Result<()>;
+
+    /// The release page of the tag with its files. `None`: none is out.
+    async fn released(&self, repo: &str, tag: &str) -> Result<Option<Page>>;
+
+    /// Read a file of a release page whole, by its number.
+    async fn file(&self, repo: &str, id: u64) -> Result<Sum>;
+
+    /// What the package index has of a package at a version. `None`: nothing.
+    async fn indexed(&self, package: &str, version: &str) -> Result<Option<Indexed>>;
+
+    /// Read a file of the package index whole.
+    async fn index_file(&self, file: &IndexFile) -> Result<Sum>;
+
+    /// The page of the plugin at the Marketplace. `None`: it does not have the version.
+    async fn marketed(&self, plugin: &str, version: &str) -> Result<Option<String>>;
+
+    /// The pull requests of the tap from this branch of its own to `main` that are open or were
+    /// merged.
+    async fn pulls(&self, tap: &str, branch: &str) -> Result<Vec<Pull>>;
+
+    /// The files that a pull request changes at its head: all of them, or an error.
+    async fn changed(&self, tap: &str, pull: &Pull) -> Result<Vec<Changed>>;
+
+    /// The first commit of a pull request.
+    async fn first_commit(&self, tap: &str, number: u64) -> Result<String>;
+
+    /// The text of a file of the tap at a commit, or at `main`. `None`: there is no such file.
+    async fn text(&self, tap: &str, path: &str, at: &str) -> Result<Option<String>>;
+
+    /// The runs of the checks at a head.
+    async fn checked(&self, tap: &str, head: &str) -> Result<Vec<Checked>>;
+
+    /// Merge the pull request, only at `head`. [`Wrong`]: it is at another one, or closed.
+    async fn merge(&self, tap: &str, number: u64, head: &str) -> Result<()>;
 }
 
 /// In place of a source that this service does not have. Every read fails with the reason,
@@ -342,6 +393,12 @@ impl Forge for Absent {
         bail!(self.0)
     }
     async fn push_main(&self, _: &str, _: &str, _: &str) -> Result<()> {
+        bail!(self.0)
+    }
+    async fn own_tag(&self, _: &str, _: &str) -> Result<Option<String>> {
+        bail!(self.0)
+    }
+    async fn push_tag(&self, _: &str, _: &str, _: &str) -> Result<()> {
         bail!(self.0)
     }
 }
