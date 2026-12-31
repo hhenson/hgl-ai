@@ -430,6 +430,8 @@ struct Intent {
     // The note has less than the whole of them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     excerpt: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    architect_whole: bool,
     // The note has none of its text, so no Ready can dispute it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     untold: bool,
@@ -534,6 +536,7 @@ impl Intent {
             told_findings: None,
             edits: None,
             excerpt: false,
+            architect_whole: false,
             untold: false,
             stamp: None,
             answered: None,
@@ -1700,6 +1703,7 @@ impl Handling<'_> {
         // The objection that a new sign-off request names, and the Ready that
         // disputes it.
         let mut contested = None;
+        let mut signed_pr = None;
         let main = hub.doc_get(&main_key(&task.repo)?).await?;
         let pending = main.as_ref().filter(|d| d.value.get("train").is_some());
         let known = main.as_ref().and_then(|d| known_main(&d.value));
@@ -1858,16 +1862,19 @@ impl Handling<'_> {
                     stop.rule = Some(sendback::FINDINGS.into());
                     signoff = Some(stop);
                     architect_stop = true;
-                } else if new
-                    && let Some(step) = &o.step
-                    && j.row
-                        .routing
-                        .signoff
-                        .as_ref()
-                        .is_some_and(|ask| ask.sent && ask.id == *step && j.row.visits(ask))
+                } else if !j.row.routing.in_dispute(&named)
+                    && sendback.as_ref().is_some_and(|back| {
+                        back.objection.is_none()
+                            || (new
+                                && o.step.as_ref().is_some_and(|step| {
+                                    j.row.routing.signoff.as_ref().is_some_and(|ask| {
+                                        ask.sent && ask.id == *step && j.row.visits(ask)
+                                    })
+                                }))
+                    })
+                    && sendback::has_objection_text(reason)
                 {
-                    // A response to this sign-off request also goes back when
-                    // other findings were already sent for the same head.
+                    // Include new architect feedback alongside the earlier findings.
                     sendback = None;
                 }
             }
@@ -1940,6 +1947,9 @@ impl Handling<'_> {
             });
             let signed = c.assessment.bar != Some(Bar::Architect)
                 || checked.as_ref().is_ok_and(|v| v.signed);
+            if signed && c.assessment.bar == Some(Bar::Architect) {
+                signed_pr = Some(c.pr);
+            }
             // The author has an objection that no Ready disputes. The architect
             // is asked again at a new head, or once a Ready at this one does.
             if !architect_stop && !signed && (contested.is_some() || !objected) {
@@ -2125,6 +2135,10 @@ impl Handling<'_> {
             {
                 spent = rules.spent(&usage, &signed_out, now);
             }
+        }
+        if signed_pr.is_some_and(|pr| j.row.routing.architect_rounds(pr).is_some()) {
+            j.row.routing.architect_rounds = None;
+            rev = j.save(hub, Some(rev)).await?;
         }
         if j.row.routing.waits_for_account() || !spent.is_empty() {
             // It waits for an account only while no reviewer can be picked.

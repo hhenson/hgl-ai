@@ -301,8 +301,24 @@ fn opening(quote: &str) -> Option<&str> {
     Some(&said[..at + c.len_utf8()])
 }
 
-/// The note, whether it states some of the architect's objection, if there is
-/// one, and whether it has less than the whole of the designer's edits.
+pub(super) fn has_objection_text(text: &str) -> bool {
+    opening(&quoted(text.trim_start(), usize::MAX)).is_some()
+}
+
+fn item_bytes(item: &Item) -> usize {
+    encoded(&item.head) + encoded(CUT) + item.parts.iter().map(|p| encoded(p)).sum::<usize>()
+}
+
+// Leave room for the transport envelope and the worker's turn.
+const TEXT_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
+
+struct CorrectionNote {
+    text: String,
+    architect_shown: bool,
+    architect_whole: bool,
+    designer_excerpt: bool,
+}
+
 async fn text(
     hub: &dyn Hub,
     task: &Task,
@@ -311,7 +327,7 @@ async fn text(
     raised: Raised<'_>,
     faults: &[(Refusal, Fault)],
     tuning: &Tuning,
-) -> Result<(String, bool, bool)> {
+) -> Result<CorrectionNote> {
     let shown = |s: &str| quoted(s, tuning.sendback_evidence_bytes);
     let mut max = tuning.sendback_note_bytes;
     let mut note = format!(
@@ -320,12 +336,8 @@ async fn text(
     );
     let mut told = false;
     let mut items = Vec::new();
-    let sign_limit = if raised.objections.len() == 1 && faults.is_empty() && raised.edits.is_none()
-    {
-        max
-    } else {
-        max / 2
-    };
+    let ordinary = max;
+    let mut architect_whole = false;
     for o in raised.objections {
         // The saved receipt keeps one bounded line. Give the author the whole
         // text while EVT still holds the original.
@@ -337,18 +349,13 @@ async fn text(
                 .filter(|s| !s.trim().is_empty())
         };
         let signs = o.role == ARCHITECT;
-        let said = field(if signs { "text" } else { "evidence" });
-        let said = said.unwrap_or(&o.summary);
-        // Blanks before an objection would use up its bound, and a Ready can
-        // dispute only what is shown of it. A finding keeps its layout.
-        let full = signs.then(|| quoted(said.trim_start(), usize::MAX));
-        let fits = full
-            .as_ref()
-            .is_some_and(|text| encoded(text) + encoded(&note) + 256 <= sign_limit);
-        let evidence = full
-            .filter(|_| fits)
-            .unwrap_or_else(|| shown(if signs { said.trim_start() } else { said }));
-        let reference = signs && (!fits || whole.is_none());
+        let source = field(if signs { "text" } else { "evidence" });
+        let said = source.unwrap_or(&o.summary);
+        let evidence = if signs {
+            quoted(said.trim_start(), usize::MAX)
+        } else {
+            shown(said)
+        };
         let opening = opening(&evidence);
         let mut parts = vec![if signs && opening.is_none() {
             "\nIt has no text to show, so a Ready at this head does not dispute it.\n".to_owned()
@@ -358,21 +365,12 @@ async fn text(
         if let Some(limits) = field("limitations") {
             parts.push(format!("\nLimitations:\n\n{}", shown(limits)));
         }
-        let item = Item {
+        let mut item = Item {
             seq: o.seq,
             head: if signs {
                 format!(
-                    "\nObjection of {} (architect) at EVT {}:{}\n",
-                    o.reviewer,
-                    o.seq,
-                    if reference {
-                        format!(
-                            " Read the full text with {}.",
-                            contract_read::read_event(o.seq)
-                        )
-                    } else {
-                        String::new()
-                    }
+                    "\nObjection of {} (architect) at EVT {}:\n",
+                    o.reviewer, o.seq
                 )
             } else {
                 format!(
@@ -383,8 +381,26 @@ async fn text(
             parts,
         };
         if signs {
-            // Reserve space for other evidence. A Ready disputes what this note names.
-            note = fit(note, std::slice::from_ref(&item), sign_limit);
+            let limit = if raised.edits.is_some() {
+                TEXT_LIMIT / 2
+            } else {
+                TEXT_LIMIT
+            };
+            let required = encoded(&note) + item_bytes(&item);
+            architect_whole = source.is_some() && opening.is_some() && required <= limit;
+            if source.is_none() {
+                item.head += "EVT no longer has the full text.\n";
+            } else if required > limit {
+                item.head += &format!(
+                    "Ask the operator for the full event ({}).\n",
+                    contract_read::read_event(o.seq)
+                );
+            }
+            let budget = (ordinary / 2)
+                .max(encoded(&note) + item_bytes(&item))
+                .min(limit);
+            note = fit(note, std::slice::from_ref(&item), budget);
+            max = max.max(encoded(&note) + ordinary / 2).min(TEXT_LIMIT);
             told = opening.is_some_and(|text| note.contains(&format!("{}\n{text}", item.head)));
         } else {
             items.push(item);
@@ -422,36 +438,34 @@ async fn text(
             head += "EVT no longer has the text. This is how it began, and more can be missing:\n";
         }
         let part = format!("\n{}", quoted(said.unwrap_or(&e.summary), usize::MAX));
-        let need = |i: &Item| {
-            let parts = i.parts.iter().map(|p| encoded(p));
-            encoded(&i.head) + encoded(CUT) + parts.sum::<usize>()
-        };
         let mut item = Item {
             seq: e.seq,
             head,
             parts: vec![part.clone()],
         };
-        let others = items.iter().map(need).sum::<usize>().min(max / 4);
-        // The ordinary evidence budget yields to the designer's full text.
-        // Leave room for both the transport envelope and the worker's turn.
-        const TEXT_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
-        if said.is_none() || encoded(&note) + need(&item) > TEXT_LIMIT {
+        let others = items
+            .iter()
+            .map(item_bytes)
+            .sum::<usize>()
+            .min(ordinary / 4);
+        if said.is_some() && encoded(&note) + item_bytes(&item) > TEXT_LIMIT {
             item.head += &format!(
-                "Read the full event with {}. In this turn, use `hgl-ai issues show {}#{}` \
-                 and find the designer's comment for EVT {}.\n",
-                contract_read::read_event(e.seq),
-                task.repo,
-                c.pr,
-                e.seq
+                "Ask the operator for the full event ({}).\n",
+                contract_read::read_event(e.seq)
             );
         }
-        let required = encoded(&note) + need(&item);
+        let required = encoded(&note) + item_bytes(&item);
         max = max.max(required + others).min(TEXT_LIMIT);
         let reserved = others.min(max.saturating_sub(required));
         note = fit(note, &[item], max - reserved);
         excerpt = said.is_none() || !note.ends_with(&part);
     }
-    Ok((fit(note, &items, max), told, excerpt))
+    Ok(CorrectionNote {
+        text: fit(note, &items, max),
+        architect_shown: told,
+        architect_whole,
+        designer_excerpt: excerpt,
+    })
 }
 
 /// Whether this visit's faults start an implementor for a pin update. `entry`
@@ -541,18 +555,18 @@ pub(super) async fn correct(
     };
     intent.rule = Some((*rule).into());
     if intent.action == "sendback" {
-        let (note, told, excerpt) =
-            text(by.0, &row.task, c, &what, raised, &faults, tuning).await?;
-        intent.text = Some(note);
+        let note = text(by.0, &row.task, c, &what, raised, &faults, tuning).await?;
+        intent.text = Some(note.text);
         intent.edits = raised.edits.map(|e| e.seq);
-        intent.excerpt = excerpt;
+        intent.excerpt = note.designer_excerpt;
+        intent.architect_whole = note.architect_whole;
         let mut signs = objections.iter().filter(|o| o.role == ARCHITECT);
         if let Some(o) = signs.next() {
             (intent.objection, intent.objected) = (Some(o.seq), Some(o.named.clone()));
         }
         let findings = objections.iter().filter(|o| o.role != ARCHITECT);
         intent.told_findings = Some(findings.map(|o| o.named.clone()).collect());
-        intent.untold = intent.objection.is_some() && !told;
+        intent.untold = intent.objection.is_some() && !note.architect_shown;
         let mut newest = faults.iter().rev();
         if let Some((r, _)) = newest.find(|(_, fault)| *fault == Fault::Conflict) {
             intent.conflict = r.main.clone();
@@ -758,6 +772,7 @@ impl Row {
             self.last_note = Some(order.note_id());
         }
         if order.intent.action == "sendback"
+            && order.intent.architect_whole
             && let Some(last) = &order.intent.objected
         {
             let rounds = self.routing.architect_rounds(order.intent.pr);

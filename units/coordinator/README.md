@@ -758,7 +758,7 @@ answer is kept in `doc.coordinator.move.<id>`, so the same request moves the rol
 | `policy_id_bytes` | 80 | 16 to 16384 | An id quoted from review rows that are refused |
 | `policy_error_bytes` | 512 | 16 to 16384 | The decoder's error for review rows it cannot read |
 | `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note, the author's text in a review's, and one receipt's findings in the review of a landed head |
-| `sendback_note_bytes` | 262144 | 4096 to 1000000 | The send-back evidence budget in encoded bytes. A designer’s edits can extend it within the note limit. What is cut stays named by its EVT place |
+| `sendback_note_bytes` | 262144 | 4096 to 1000000 | The send-back evidence budget in encoded bytes. Designer or architect feedback can extend it within the note limit. What is cut stays named by its EVT place |
 | `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line, a line or a path of the forge's refusal of a Ready, and each text of a worker's report to the controller |
 | `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request |
 | `land_valid_seconds` | 1209600 | 86401 to 31536000 | Seconds for which the lander can take one land request, from each time it is sent. Longer than the day for which the hub takes a repeat for sent already, so that a later try is a new message |
@@ -1083,12 +1083,12 @@ The edits go to the author as findings do (#6151, "Send-backs" below), with the 
 `contract-read`, or `receipt-findings` where review findings or an architect's
 objection go with them. If a send-back for this head was out before the designer's
 turn was over, one more takes its place, with the edits and what else still stands.
-The note can extend past `sendback_note_bytes` to carry the designer's full text
+The note can extend past `sendback_note_bytes` to carry the designer's or architect's full text
 within the note limit. Other findings keep up to a quarter of the ordinary
 budget when there is room after the designer’s text. A note with an excerpt names
-the EVT place and the command to retrieve it. A delivered note counts as one round.
-The send-back and escalation decisions name the EVT place of the text. An escalation whose reason cuts the designer's text starts
-with `Excerpt:`.
+the EVT place and the command to retrieve it. A note counts as one round when it carries the full feedback. For a retained
+excerpt, the operator can retrieve the event with the command in the note.
+The send-back and escalation decisions name the EVT place of the text. An escalation that cuts the designer's text marks the event with `Excerpt:` after the round count.
 
 On the pull request, look for a comment beginning with `Designer contract read`.
 Match the head and `EVT N` on its first line to the designer's reply,
@@ -1103,7 +1103,7 @@ cites a reply, use that reply's EVT position to find its comment.
 A new head gets a new request. A Ready at the same head records one wait.
 The designer’s count carries across heads of the pull request until a read passes.
 Architect sign-off has its own count on the pull request and uses the same live
-limit and escalation openings.
+limit and escalation openings. A valid sign-off resets that count.
 
 A last review that was asked for before the read held does not count, and is
 asked for again, once: an answer to the early one that comes later asks for no
@@ -1325,14 +1325,15 @@ objection by its EVT place and quotes it, with the author's text of that Ready. 
 signoff moves the change on. An objection again goes back once more, and then only a
 new head enters review again.
 
-The objection comes first in the send-back's note, in up to half of
-`sendback_note_bytes`, so that long findings do not push it out. Only the objection
+The objection comes first in the send-back note. Its full text can use space
+beyond the ordinary evidence budget. Only the objection
 that the note states can be disputed: some of its own text has to be there, and a
 heading or the notice of a cut is not enough. So one with no text waits for a new
 head, or for the architect's signoff. While a reviewer has a dispute to answer, such
 an objection does not go back alone: the reviewer is asked first, and it goes back
-once that answer is there. A later one, also after other findings were sent back,
-goes to the author at the next Ready there, and only a Ready after that disputes it.
+once that answer is there. An objection received after review findings went back
+is added in a replacement note. A newer objection to a head whose author already
+has an objection goes back at the next Ready unless it answers the current sign-off request.
 If the architect signs without being asked, that signoff counts, but a send-back that
 is out stays until the next Ready or head. A signoff that the lander does not count
 leaves the objection standing, so the next request names it too.

@@ -445,11 +445,11 @@ impl Read {
             let count = round_count(self.answered(self.order.intent.pr));
             Err(Gate::Refused(match objection {
                 Some(o) => {
-                    let text = format!("{}{count}; {why}: {}", whole_at(o.seq), o.text);
+                    let text = format!("{count}; {}{why}: {}", whole_at(o.seq), o.text);
                     if o.cut.unwrap_or_else(|| o.text.ends_with('…'))
                         || crate::redact::line(&text).len() > tuning.escalation_bytes
                     {
-                        format!("Excerpt: {text}")
+                        format!("{count}; Excerpt: EVT {}: {why}: {}", o.seq, o.text)
                     } else {
                         text
                     }
@@ -550,10 +550,11 @@ impl Routing {
         back.is_some_and(|o| o.intent.edits != Some(edits.seq))
     }
 
-    /// The author has this send-back’s edits or their event reference.
+    /// The author has the complete edits from this read.
     pub(super) fn returned(&mut self, back: &Order) {
         let i = &back.intent;
         if i.edits.is_some()
+            && !i.excerpt
             && let Some(read) = &mut self.read
             && read.order.intent.pr == i.pr
             && read.order.intent.head == i.head

@@ -505,7 +505,7 @@ async fn edits_go_to_the_author_whole_until_the_live_round_limit() {
     let shown = reasons(&p, "contract-read");
     assert_eq!(shown.len(), 1, "{shown:?}");
     let place = format!(
-        "EVT {} has the whole text of the designer; 1 author round; the designer requests more edits",
+        "1 author round; EVT {} has the whole text of the designer; the designer requests more edits",
         at + 9
     );
     assert!(shown[0].contains(&place), "{shown:?}");
@@ -586,9 +586,9 @@ async fn edits_after_a_send_back_go_to_the_author_too() {
     keeps_contracts(&mut p, &unit);
 }
 
-/// A delivered reference also gives the author a correction round.
+/// An excerpt or an undelivered note does not spend a correction round.
 #[tokio::test]
-async fn a_round_counts_once_its_note_is_delivered() {
+async fn incomplete_edits_do_not_count_as_a_round() {
     for case in ["unsent", "cut", "gone"] {
         let file = HostFile::new(&format!("read-{case}"));
         file.set("sendback_note_bytes = 4096");
@@ -640,8 +640,8 @@ async fn a_round_counts_once_its_note_is_delivered() {
         for m in [word(&again, at + 7, true), ended(&again, at + 8)] {
             assert_eq!(live.handle(&ctx, &m).await, Handled::Done);
         }
-        assert_eq!(all(&p, "note.sendback").len(), 1, "{case}");
-        assert_eq!(reasons(&p, "contract-read").len(), sent.len(), "{case}");
+        assert_eq!(all(&p, "note.sendback").len(), sent.len() + 1, "{case}");
+        assert!(reasons(&p, "contract-read").is_empty(), "{case}");
         assert!(answering.findings().is_empty());
     }
 }
@@ -755,16 +755,26 @@ async fn a_read_that_could_not_be_made_goes_to_a_person() {
         give(&m).await;
         let note = requests(&p).remove(0);
         upgrade(&p, 20);
-        let word = says(&p, &note, "unread-1", why);
+        let word = if name == "short" {
+            let mut word = word(&note, 1_000_000, true);
+            word.body["text"] = json!(why);
+            word
+        } else {
+            says(&p, &note, "unread-1", why)
+        };
         give(&word).await;
         give(&ended(&note, word.place.seq + 1)).await;
         let shown = reasons(&p, "contract-read");
         assert_eq!(shown.len(), 1, "{name}: {shown:?}");
-        for part in [format!("EVT {} has", word.place.seq).as_str(), shows] {
+        for part in [
+            format!("EVT {}", word.place.seq).as_str(),
+            "0 author rounds",
+            shows,
+        ] {
             assert!(shown[0].contains(part), "{name}: {shown:?}");
         }
         if name == "short" {
-            let excerpt = format!("Excerpt: EVT {} has the whole text", word.place.seq);
+            let excerpt = format!("0 author rounds; Excerpt: EVT {}", word.place.seq);
             assert!(shown[0].contains(&excerpt), "{shown:?}");
         } else if name == "whole" {
             assert!(shown[0].ends_with("its card is gone…"), "{shown:?}");
@@ -1219,7 +1229,7 @@ async fn a_read_path_escalates_as_a_contract_does_and_names_none() {
         ("wrote", "the designer wrote this change"),
         (
             "unread",
-            "EVT 41 has the whole text of the designer; 0 author rounds; the designer could not read this change",
+            "0 author rounds; EVT 41 has the whole text of the designer; the designer could not read this change",
         ),
         ("no-done", "no done that names"),
     ] {
