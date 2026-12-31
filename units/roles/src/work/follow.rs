@@ -491,18 +491,49 @@ impl Trees {
             }
         }
         let range = format!("{base}..{}", o.main);
-        let list = args(&["rev-list", "--first-parent", &range]);
-        let history = self.git.run(src, list)?;
-        let mut all = Vec::new();
-        let mut hits = Vec::new();
-        for commit in history.lines() {
-            valid_sha(commit)?;
-            let changed = self.changed_paths(src, &[&format!("{commit}^1"), commit])?;
-            if !names.is_disjoint(&changed) {
-                hits.push(commit.to_owned());
+        // With -z each raw record has a colon header and exactly one path.
+        // Read paths separately so even an object ID or a newline is a literal name.
+        let list = args(&[
+            "log",
+            "--first-parent",
+            "--diff-merges=first-parent",
+            "--raw",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--format=%H",
+            "--no-color",
+            "--no-notes",
+            "-z",
+            &range,
+            "--",
+        ]);
+        let (all, hits) = self.git.read(src, list, |history| {
+            let mut all = Vec::<String>::new();
+            let mut hits = Vec::new();
+            let mut field = Vec::new();
+            while history.read_until(0, &mut field)? != 0 {
+                let header = field.strip_suffix(&[0]).unwrap_or(&field).trim_ascii();
+                if header.starts_with(b":") {
+                    let commit = all
+                        .last()
+                        .ok_or_else(|| std::io::Error::other("missing commit"))?;
+                    field.clear();
+                    history.read_until(0, &mut field)?;
+                    if field.pop() != Some(0) || field.is_empty() {
+                        return Err(std::io::Error::other("missing changed path"));
+                    }
+                    if names.contains(&field) && hits.last() != Some(commit) {
+                        hits.push(commit.clone());
+                    }
+                } else if !header.is_empty() {
+                    let id = std::str::from_utf8(header).map_err(std::io::Error::other)?;
+                    valid_sha(id).map_err(std::io::Error::other)?;
+                    all.push(id.to_owned());
+                }
+                field.clear();
             }
-            all.push(commit.to_owned());
-        }
+            Ok((all, hits))
+        })?;
         ensure!(!all.is_empty(), "no main history for conflict");
         Ok(if hits.is_empty() { all } else { hits })
     }
@@ -847,7 +878,7 @@ mod tests {
         let o = offer();
         let base = "c".repeat(40);
         let older = "d".repeat(40);
-        let history = format!("{}\n{older}\n", o.main);
+        let history = format!("{}\0\n:meta\0unrelated\0{older}\0\n:meta\0theirs\0", o.main);
         for (name, want) in [
             ("ours", vec![older.clone()]),
             ("elsewhere", vec![o.main.clone(), older.clone()]),
@@ -857,9 +888,11 @@ mod tests {
                 ("merge-base", 0, &base),
                 ("--find-renames", 0, "R100\0base\0ours\0"),
                 ("--find-renames", 0, "R100\0base\0theirs\0"),
-                ("rev-list --first-parent", 0, &history),
-                (&format!("{}^1 {}", o.main, o.main), 0, "unrelated\0"),
-                (&format!("{older}^1 {older}"), 0, "theirs\0"),
+                (
+                    "log --first-parent --diff-merges=first-parent --raw --no-renames",
+                    0,
+                    &history,
+                ),
             ]);
             assert_eq!(f.trees.follow_causes(&o, &[name.into()]).unwrap(), want);
             f.script.done();

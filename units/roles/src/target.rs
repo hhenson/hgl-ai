@@ -422,14 +422,46 @@ fn checkout_has_units(checkout: &Path) -> Result<bool> {
 
 /// The units that `head` has.
 fn units_at(trees: &Trees, head: &str) -> Result<Vec<String>> {
-    let args = ["ls-tree", "-r", "-z", "--name-only", head, "--", "units"];
-    let files = trees.git.run(&trees.checkout, args)?;
-    Ok(files
-        .split('\0')
-        .filter_map(|path| path.strip_prefix("units/")?.strip_suffix("/unit.toml"))
-        .filter(|unit| is_unit(unit))
-        .map(Into::into)
-        .collect())
+    // Only a full commit ID is immutable. Keep just the last one for this turn.
+    let cacheable = crate::check_head(head).is_ok();
+    if cacheable
+        && let Some((id, units)) = &*trees.units.lock().unwrap()
+        && id == head
+    {
+        return Ok(units.clone());
+    }
+    let dirs = trees.git.run(
+        &trees.checkout,
+        ["ls-tree", "-d", "-z", "--name-only", head, "--", "units/"],
+    )?;
+    let paths: Vec<_> = dirs
+        .split_terminator('\0')
+        .filter(|path| path.strip_prefix("units/").is_some_and(is_unit))
+        .map(|path| format!("{path}/unit.toml"))
+        .collect();
+    let mut units = vec![];
+    for paths in paths.chunks(crate::work::PATH_BATCH) {
+        let args = ["--literal-pathspecs", "ls-tree", "-z", head, "--"];
+        let files = trees.git.run(
+            &trees.checkout,
+            args.into_iter().chain(paths.iter().map(String::as_str)),
+        )?;
+        for entry in files.split_terminator('\0') {
+            let (meta, path) = entry.split_once('\t').context("invalid unit entry")?;
+            if !meta.starts_with("040000 ")
+                && let Some(unit) = path
+                    .strip_prefix("units/")
+                    .and_then(|p| p.strip_suffix("/unit.toml"))
+                && is_unit(unit)
+            {
+                units.push(unit.to_owned());
+            }
+        }
+    }
+    if cacheable {
+        *trees.units.lock().unwrap() = Some((head.to_owned(), units.clone()));
+    }
+    Ok(units)
 }
 
 /// The model can write the checkout: never follow a link or wait on a FIFO.
@@ -1107,4 +1139,26 @@ mod tests {
     }
 
     crate::integration_items!("src_target_tests.rs");
+
+    #[test]
+    fn only_immediate_unit_manifests_are_listed_once_per_commit() {
+        let f = crate::scripted::fixture();
+        let head = "a".repeat(40);
+        f.script.expect(&[
+            (
+                "ls-tree -d -z --name-only",
+                0,
+                "units/a\0units/b\0units/Bad\0",
+            ),
+            (
+                "-- units/a/unit.toml units/b/unit.toml",
+                0,
+                "100644 blob id\tunits/a/unit.toml\x00040000 tree id\tunits/b/unit.toml\0",
+            ),
+        ]);
+        for _ in 0..2 {
+            assert_eq!(units_at(&f.trees, &head).unwrap(), ["a"]);
+        }
+        f.script.done();
+    }
 }

@@ -1037,6 +1037,7 @@ async fn execute(
     let result = match made {
         // An ended make can have taken the tree: free it below.
         _ if control.ended().is_some() => Err(anyhow::anyhow!("ended before the run")),
+        Err(e) if e.is::<launch::Interrupted>() => Err(e),
         Ok(made) => run_held(env, j, &made, (&runs, idle), out, control).await,
         Err(e) => {
             let way = match e.downcast_ref::<launch::Refusal>().map(|r| r.code.as_str()) {

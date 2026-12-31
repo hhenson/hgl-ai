@@ -213,3 +213,43 @@ fn an_end_while_ready_or_a_review_reads_the_forge_publishes_nothing() {
     assert!(f.run.runs().is_empty());
     assert_eq!(f.free.runs().len(), 1);
 }
+
+#[test]
+fn a_silent_preparation_is_named_and_the_possible_claim_is_freed() {
+    for step in ["make", "where"] {
+        let f = Fixture::new();
+        f.host_file("[roles]\nprepare_answer = \"1s\"\n");
+        f.fifo("silent");
+        let program = if step == "make" {
+            "hgl-ai"
+        } else {
+            "seat-claude"
+        };
+        let path = f.root.join("bin").join(program);
+        let original = fs::read_to_string(&path).unwrap();
+        script(
+            &path,
+            &format!("case \" $* \" in *' {step} '*) exec head -n 1 <>silent ;; esac\n{original}"),
+        );
+        let result = f.turn(&assign());
+        assert!(result.to_string().contains("prepare_answer"), "{result}");
+        assert!(result.to_string().contains(step), "{result}");
+        assert_eq!(f.free.runs().len(), 1);
+        assert!(f.cap.runs().is_empty());
+    }
+}
+
+#[test]
+fn a_broken_make_reports_the_command_exit_and_redacted_diagnostic() {
+    let f = Fixture::new();
+    script(
+        &f.root.join("bin/hgl-ai"),
+        "echo '{'; echo 'broken https://user:secret@example.org' >&2; exit 17",
+    );
+    let result = f.turn(&assign());
+    let why = result["why"].as_str().unwrap();
+    for part in ["tree make", "17", "broken"] {
+        assert!(why.contains(part), "{why}");
+    }
+    assert!(!why.contains("secret"), "{why}");
+}

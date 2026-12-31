@@ -201,7 +201,7 @@ tree)
     elif [ "$2" = remove ]; then
         echo "$*" >>removals
         # Hold tree until roles stops it, or answer outside the examples.
-        if [ -p hold ]; then echo held >started; exec cat hold; fi
+        if [ -p hold ]; then head -n 1 <>hold & echo $! >descendant; echo held >started; wait; fi
         if [ -f remove-answer ]; then cat remove-answer; exit "$(cat remove-exit)"; fi
         shift 2
         exec remove/program "$@"
@@ -2533,4 +2533,36 @@ exec run/program "$@""#,
         fs::read_to_string(git_dir.join(saved_name)).unwrap(),
         unformatted
     );
+}
+
+#[test]
+fn health_finishes_the_other_checks_when_a_git_descendant_keeps_the_pipes() {
+    let f = Fixture::new();
+    f.host_file("[roles]\nhelp_answer = \"1s\"\n");
+    f.fifo("silent");
+    script(
+        &f.root.join("bin/git"),
+        &format!(
+            "cd '{}'\nhead -n 1 <>silent & echo $! >descendant",
+            f.root.display()
+        ),
+    );
+    let env = [(
+        "PATH".into(),
+        format!(
+            "{}:{}",
+            f.root.join("bin").display(),
+            std::env::var("PATH").unwrap()
+        )
+        .into(),
+    )]
+    .into();
+    let checks = hgl_ai_roles::health::checks(&env, Some(&f.root.join("config/hgl-ai/host.toml")));
+    assert!(checks[0].detail.contains("help_answer"), "{checks:?}");
+    assert_eq!(checks[1].name, "settings");
+    assert_eq!(checks[2].name, "tools");
+    let pid = fs::read_to_string(f.root.join("descendant")).unwrap();
+    assert!(!hgl_ai_kit::adaptor::proc::alive(
+        pid.trim().parse().unwrap()
+    ));
 }
