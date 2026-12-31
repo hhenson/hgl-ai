@@ -694,28 +694,48 @@ impl ReviewLimits {
         actual: Option<PromptSize>,
         description: &impl std::fmt::Display,
     ) -> Result<()> {
+        const SEARCH_LIMIT: usize = 100_000;
         let mut failures = BTreeSet::new();
-        // Match the coordinator's default search budget and share it across paths.
-        let mut budget = 100_000;
+        let mut rejected = Vec::new();
         for path in &self.paths {
-            if let Some(stage) = path.iter().find(|stage| {
+            let too_small = path.iter().find(|stage| {
                 !actual
                     .is_some_and(|size| stage.offers.limits.iter().any(|limit| limit.accepts(size)))
-            }) {
-                if path.iter().all(|stage| !stage.offers.limits.is_empty()) {
-                    match families_fit(path, None, &mut budget) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            failures.insert(REVIEW_FAMILY_CONFLICT.into());
-                            continue;
-                        }
-                        Err(why) => {
-                            failures.insert(why.to_string());
-                            continue;
-                        }
+            });
+            if too_small.is_some() {
+                rejected.push((path, too_small));
+                continue;
+            }
+            // Use the coordinator's default budget for each alternative.
+            let mut path_budget = SEARCH_LIMIT;
+            match families_fit(path, actual, &mut path_budget) {
+                Ok(true) => return Ok(()),
+                Ok(false) => rejected.push((path, None)),
+                Err(why) => {
+                    failures.insert(why.to_string());
+                }
+            }
+        }
+
+        // Size-independent searches explain refusals after all paths have had a
+        // chance to fit. Use a separate budget for these diagnostics.
+        let mut diagnostic_budget = SEARCH_LIMIT;
+        for (path, too_small) in rejected {
+            if path.iter().all(|stage| !stage.offers.limits.is_empty()) {
+                match families_fit(path, None, &mut diagnostic_budget) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        failures.insert(REVIEW_FAMILY_CONFLICT.into());
+                        continue;
+                    }
+                    Err(why) => {
+                        failures.insert(why.to_string());
+                        continue;
                     }
                 }
-                let StageOffers { role, offers, .. } = stage;
+            }
+
+            let why = if let Some(StageOffers { role, offers, .. }) = too_small {
                 let mut why = if offers.limits.is_empty() {
                     format!("No usable review seat is offered for {role} in the task class.")
                 } else {
@@ -724,25 +744,13 @@ impl ReviewLimits {
                 if let Some(error) = offers.invalid.first() {
                     why.push_str(&format!(" Local seat configuration: {error}"));
                 }
-                failures.insert(why);
+                why
             } else {
-                match families_fit(path, actual, &mut budget) {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => {
-                        let why = match families_fit(path, None, &mut budget) {
-                            Ok(true) => format!(
-                                "The review diff is {description}. The seats that fit cannot meet the path's family exclusions. Split the change before Ready."
-                            ),
-                            Ok(false) => REVIEW_FAMILY_CONFLICT.into(),
-                            Err(why) => why.to_string(),
-                        };
-                        failures.insert(why);
-                    }
-                    Err(why) => {
-                        failures.insert(why.to_string());
-                    }
-                }
-            }
+                format!(
+                    "The review diff is {description}. The seats that fit cannot meet the path's family exclusions. Split the change before Ready."
+                )
+            };
+            failures.insert(why);
         }
         ensure!(
             failures.is_empty(),
@@ -1598,6 +1606,45 @@ mod tests {
                 "{why}"
             );
         }
+    }
+
+    #[test]
+    fn a_later_fitting_path_gets_its_own_search_budget() {
+        let path = |stages: usize, families: usize, bytes: u64| {
+            (0..stages)
+                .map(|index| {
+                    let limit = PromptLimit { bytes, chars: None };
+                    StageOffers {
+                        role: format!("review-{index}"),
+                        id: index.to_string(),
+                        excludes_stages: (0..index).map(|prior| prior.to_string()).collect(),
+                        offers: Offers {
+                            limits: BTreeSet::from([limit]),
+                            families: (0..families)
+                                .map(|family| (family.to_string(), limit))
+                                .collect(),
+                            ..Offers::default()
+                        },
+                    }
+                })
+                .collect()
+        };
+        let size = PromptSize::of("diff");
+        // An oversized path needs no search. A size-fitting path can use
+        // its whole budget without starving a later alternative.
+        let limits = ReviewLimits {
+            paths: vec![path(8, 7, 1), path(8, 7, 1), path(2, 2, 20)],
+        };
+        assert!(limits.check(Some(size), &size).is_ok());
+        let limits = ReviewLimits {
+            paths: vec![
+                path(8, 1, 1),
+                path(8, 7, 20),
+                path(8, 7, 20),
+                path(2, 2, 20),
+            ],
+        };
+        assert!(limits.check(Some(size), &size).is_ok());
     }
 
     #[test]
