@@ -27,6 +27,8 @@ a search of the threads, which changes nothing.
     duration from `doc.state.usual.<repo>`, marking tasks running longer than usual as late.
     If the issue title names no single unit with a matching duration, the page uses the
     repository-wide duration for that step when available.
+    While a worker's turn runs, the row has how long that turn has run and, apart from it, the
+    limit set for its model's run (`turn_minutes`). Of several it has the one that has run longest.
     First those that wait for a person, then the nearest to landing. A hold or a question does
     not state the place, so none is marked.
   - Each build and test run that goes on: what it is for, its machine and step, its time
@@ -84,6 +86,13 @@ a search of the threads, which changes nothing.
   recorded (`doc.state.task.<repo>.<n>`); the rounds, newest first, each step with how long it
   took, what it waited for before, how it ended and what the reviews found; and where the time
   went. The lengths are between the hub's own times.
+  The facts have each worker's present turn, from `doc.state.seat`, the limit set for its
+  model's run, which begins after the turn, and how many of the task's turns ended at the time
+  limit (hgl-ai#7379). For that count (`/api/turns/<repo>.<n>`) the console reads each
+  `evt.bridge.turn` that the timeline names, once, at its place, and counts a turn once by its ID.
+  A turn in which no model ran does not count. The page names how many events cannot be read. It
+  asks again when the timeline names other events of turns, or 5 seconds after a failure, and shows
+  the timeline meanwhile.
   The raw events are one click further. The page reads the timeline again when the task
   changes and waits for its last event to match the task before showing the story.
   A saved link still shows a timeline ending in `DONE` after the task leaves the feed.
@@ -577,6 +586,7 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `glide_ms` | 300 | 0 to 2000 | How long a movement on the page takes; 0: nothing moves |
 | `quiet_hours` | 4 | 1 to 168 | Without a word for so long, a message from the first screen starts a new thread |
 | `message_minutes` | 60 | 1 to 600 | For how long unit owner may still take a message, as after a stop |
+| `turn_minutes` | 120 | 1 to 1440 | The limit that the page names for the model's run of a turn. It ends none: unit roles has the limit (`HARD_SECS`), and no document states it |
 | `weekday_days` | 6 | 0 to 6 | Within how many days from now a time on another day has its weekday, not its date; 0: always the date |
 
 | `[console.sign_in]` | Default | Range | |

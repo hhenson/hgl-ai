@@ -61,7 +61,11 @@ impl Request {
                 Err(())
             };
         };
-        let seat = target.ok_or(())?.key().map_err(|_| ())?;
+        // The operator can ask for a build with no seat: none waits for it.
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        let seat = target.key().map_err(|_| ())?;
         Ok(Some(Self {
             seat,
             task: e.task(),

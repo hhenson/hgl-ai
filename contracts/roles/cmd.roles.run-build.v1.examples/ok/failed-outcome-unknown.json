@@ -1,0 +1,7 @@
+{
+  "args": ["--unit", "demo", "--json"],
+  "exit": 1,
+  "result": {
+    "error": "deadline has elapsed"
+  }
+}

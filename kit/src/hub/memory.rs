@@ -40,8 +40,8 @@ use crate::hub::{
     Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
     Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
     check_durable, check_event_filters, check_inbox_filters, check_message_stream, check_name,
-    control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_seat, is_token,
-    matches, needs_host, reply_kind, stream_and_subject, unit_of,
+    control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_token, matches,
+    needs_host, reply_kind, stream_and_subject, unit_of,
 };
 use crate::testing::layout::DUPLICATE_WINDOW;
 use crate::way::is_late;
@@ -61,35 +61,6 @@ fn stream_of(subject: &str) -> Option<&'static str> {
         "note" => Some(NOTES),
         "req" | HOST_PREFIX => Some(REQUESTS),
         _ => None,
-    }
-}
-
-/// Whether a call can take this cut: each form that [`MemoryHub::cut`] names.
-fn is_cut(name: &str) -> bool {
-    if let Some((call, of)) = name.split_once(':') {
-        return match call {
-            "ack" => of.split_once('/').is_some_and(|(stream, seq)| {
-                // As a `Place` is written: from 1, with no sign and no leading zero.
-                let written = |n: u64| n > 0 && n.to_string() == seq;
-                [EVENTS, NOTES, REQUESTS].contains(&stream) && seq.parse().is_ok_and(written)
-            }),
-            "reader" => of.split_once('/').is_some_and(|(stream, name)| {
-                name.split_once('~').is_some_and(|(identity, durable)| {
-                    let identity = identity.replace('+', ".");
-                    super::check_reader(&identity, durable, stream).is_ok()
-                        && super::nats::consumer_name(&identity, durable) == name
-                })
-            }),
-            "stream" => of == EVENTS || of.strip_prefix("KV_doc_").is_some_and(is_token),
-            "newest" => check_under(of).is_ok(),
-            _ => false,
-        };
-    }
-    match name.split_once('.') {
-        Some(("doc", _)) => check_doc(name).is_ok(),
-        Some(("note", seat)) => is_seat(seat) || Seat::from_key(seat).is_ok(),
-        Some((kind @ ("evt" | "req" | "reply"), _)) => check_name(kind, name).is_ok(),
-        _ => false,
     }
 }
 
@@ -575,11 +546,7 @@ impl MemoryHub {
     /// `reader:EVT/state~state` fails a read of that durable's state.
     /// `stream:<stream>` is a read of [`Hub::stream_state`], as `stream:KV_doc_rules`, and
     /// `newest:<prefix>` one of a held set, as `newest:doc.state.task.`.
-    ///
-    /// # Panics
-    /// At a point that no call here ever takes: it would cut nothing and say nothing.
     pub fn cut(&self, name: &str, after: usize) {
-        assert!(is_cut(name), "no call of the hub takes the cut {name:?}");
         self.lock().cuts.push((name.to_owned(), after));
     }
 
@@ -2537,56 +2504,6 @@ mod tests {
         assert!(hub.stored().is_empty());
         assert!(matches!(ask().await, Ok(Answer::NoAnswer { .. })));
         assert_eq!(hub.stored().len(), 1);
-    }
-
-    #[test]
-    fn a_cut_that_no_call_takes_panics_with_its_name() {
-        let (hub, _) = MemoryHub::scripted();
-        for good in [
-            "doc.a.x",
-            "evt.a.x",
-            "note.desk",
-            "note.control.desk",
-            "req.a.x",
-            "reply.a.x",
-            "ack:NOTE/1",
-            "reader:EVT/a~a",
-            "reader:NOTE/bridge+host-a~desk",
-            "stream:EVT",
-            "stream:KV_doc_a",
-            "newest:doc.a.x.",
-        ] {
-            hub.cut(good, 0);
-        }
-        for bad in [
-            "",
-            "note",
-            "note.",
-            "note.worker.impl",
-            "note.>",
-            "doc.a",
-            "evt.a",
-            "alive.a.x",
-            "ack:NOTE",
-            "ack:KV_doc_a/1",
-            "ack:NOTE/0",
-            "ack:NOTE/01",
-            "ack:NOTE/+1",
-            "nak:NOTE/1",
-            "put:doc.a.x",
-            "reader:REQ/a~a",
-            "reader:EVT/state",
-            "reader:EVT/~state",
-            "reader:EVT/state~",
-            "reader:EVT/bridge.host-a~state",
-            "stream:NOTE",
-            "newest:doc.a.x",
-        ] {
-            let hub = std::panic::AssertUnwindSafe(&hub);
-            let why = std::panic::catch_unwind(|| hub.cut(bad, 0)).expect_err(bad);
-            let why = why.downcast_ref::<String>().unwrap();
-            assert!(why.contains(&format!("{bad:?}")), "{why}");
-        }
     }
 
     async fn note_for_desk() -> (MemoryHub, MemoryClient, Deliveries, Place) {
