@@ -2745,6 +2745,11 @@ async fn pinned_resource_is_reused_only_from_the_landed_producer() {
         }"#,
     )
     .unwrap();
+    fs::write(
+        tool.join("standalone.rs"),
+        r#"fn main() { print!("{}", include_str!("data/value")); }"#,
+    )
+    .unwrap();
     git(&tool, &["add", "."]);
     git(&tool, &["commit", "-m", "tool"]);
     let first = git(&tool, &["rev-parse", "HEAD"]);
@@ -2783,23 +2788,19 @@ run='test "$("$HGL_AI_RESOURCE_COMPILER/tool")" = one'
     fixture.lane.exec.take_over(&Default::default()).unwrap();
     // The fetch fixture supplies the crate and its sparse index entry.
     let seed = fixture.lane.cfg.root.join("registry-seed");
-    let registry_id = "index.crates.io-1949cf8c6b5b557f";
-    let index = seed.join("index").join(registry_id);
+    let entry = fs::read_to_string(registry.join("index/3/d/dep")).unwrap();
+    let registry_id = crate::exec::fetch::tests::sparse_index(
+        &seed,
+        "3/d/dep",
+        "0.1.0",
+        entry.trim(),
+        "https://example.invalid",
+    );
     let cache = seed.join("cache").join(registry_id);
-    fs::create_dir_all(index.join(".cache/3/d")).unwrap();
     fs::create_dir_all(&cache).unwrap();
     fs::copy(
         registry.join("dep-0.1.0.crate"),
         cache.join("dep-0.1.0.crate"),
-    )
-    .unwrap();
-    let entry = fs::read_to_string(registry.join("index/3/d/dep")).unwrap();
-    let mut record = b"\x03\x02\0\0\0".to_vec();
-    record.extend(format!("etag: \"own\"\x000.1.0\0{}\0", entry.trim()).bytes());
-    fs::write(index.join(".cache/3/d/dep"), record).unwrap();
-    fs::write(
-        index.join("config.json"),
-        r#"{"dl":"https://example.invalid"}"#,
     )
     .unwrap();
     // The producer runs under the real offline profile.
@@ -2870,6 +2871,26 @@ run='test "$("$HGL_AI_RESOURCE_COMPILER/tool")" = one'
     let log =
         fs::read_to_string(Path::new(&summary.log_dir).join("@fetch-compiler-plain.log")).unwrap();
     assert!(log.contains("not the workspace lock"), "{log}");
+
+    // A standalone compiler invocation needs the lane's Rustup home without a fetch.
+    let (before, rest) = next.split_once("run='''").unwrap();
+    let (_, after) = rest.split_once("'''").unwrap();
+    let before = before.replace("lock='Cargo.lock'\n", "");
+    let head = commit(&format!(
+        r#"{before}run='''
+set -eu
+cd "$HGL_AI_RESOURCE_SRC"
+mkdir "$HGL_AI_BUILD_DIR/bin"
+rustc standalone.rs -o "$HGL_AI_BUILD_DIR/bin/tool"
+'''{after}"#
+    ));
+    let (_, summary) = fixture.resource_build(18, &head, crate::build::BuildStatus::Pass);
+    assert!(matches!(summary.resources[0].result, Made { .. }));
+    assert!(
+        !Path::new(&summary.log_dir)
+            .join("@fetch-compiler-plain.log")
+            .exists()
+    );
 }
 
 #[cfg(target_os = "linux")]

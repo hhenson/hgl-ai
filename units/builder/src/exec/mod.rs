@@ -810,8 +810,7 @@ pub trait Executor: Send + Sync {
     fn resource_rust(
         &self,
         _checkout: &Path,
-        _manifest: &Path,
-        _cargo: &Path,
+        _locked: Option<(&Path, &Path)>,
         _log_dir: &Path,
         _cancel: &Cancel,
     ) -> Result<crate::cache::fetch_env::Rust, String> {

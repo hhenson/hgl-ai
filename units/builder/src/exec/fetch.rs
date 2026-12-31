@@ -1357,7 +1357,7 @@ pub(crate) fn link_step_cargo_home(step_home: &Path, fetch_home: &Path) -> Resul
     Ok(())
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::exec::Cancel;
     use std::cell::RefCell;

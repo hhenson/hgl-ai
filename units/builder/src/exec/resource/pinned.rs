@@ -45,6 +45,12 @@ impl Producer<'_> {
             rust: fetch_env::Rust::default(),
             tools: Vec::new(),
         };
+        if let Ok(bin) = crate::cache::service_home()?
+            .join(".cargo/bin")
+            .canonicalize()
+        {
+            input.tools.push(bin);
+        }
         if let Some(lock) = &self.r.lock {
             let log = self
                 .job
@@ -58,6 +64,12 @@ impl Producer<'_> {
                 }
                 return Err(error);
             }
+        } else {
+            input.rust = self
+                .lane
+                .exec
+                .resource_rust(&input.tree, None, &self.job.opts.log_dir, self.cancel)
+                .map_err(anyhow::Error::msg)?;
         }
         Ok(input)
     }
@@ -89,17 +101,15 @@ impl Producer<'_> {
             .exec
             .resource_rust(
                 &input.tree,
-                &manifest,
-                &program,
+                Some((&manifest, &program)),
                 &self.job.opts.log_dir,
                 self.cancel,
             )
             .map_err(anyhow::Error::msg)?;
         if fetch_env::rustup_proxy(&program, &path).is_none() {
-            input.tools = super::super::toolchain::distribution(&program, &home);
-        }
-        if let Ok(bin) = home.join(".cargo/bin").canonicalize() {
-            input.tools.push(bin);
+            input
+                .tools
+                .extend(super::super::toolchain::distribution(&program, &home));
         }
         let mut reads = vec![input.tree.as_path()];
         reads.extend(input.tools.iter().map(PathBuf::as_path));
