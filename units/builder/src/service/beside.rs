@@ -225,6 +225,8 @@ impl Worker {
         ended.send_modify(|ended| {
             ended.entry(id.clone()).or_insert(now);
         });
+        // Only now has end_left accounted for a dead builder's commands.
+        self.reclaim_stages(Some(&id)).await?;
         let settled = self.settle_released(h, &id).await;
         drop(place);
         ended.send_modify(|ended| {

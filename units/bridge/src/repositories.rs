@@ -149,7 +149,9 @@ impl Forge for Git {
     async fn reads(&self, url: &str) -> bool {
         let run = async {
             // As `roles` calls it (its git.rs), and outside every repository.
-            let mut child = Command::new("git")
+            let mut command = Command::new("git");
+            nofile::keep(&mut command);
+            let mut child = command
                 .args(["ls-remote", "--", url, "refs/heads/main"])
                 .current_dir("/")
                 .env_remove("GIT_DIR")

@@ -141,10 +141,10 @@ impl Worker {
             }
             // A handler used before start has no snapshot yet.
             if lock.by_task.is_none() {
-                let rows = records(h).await?;
+                let rows = self.history(h).await?;
                 lock.by_task = Some(HashMap::new());
-                for r in &rows {
-                    self.track_output(&mut lock, r);
+                for d in rows.values() {
+                    self.track_output(&mut lock, &d.value);
                 }
                 continue;
             }

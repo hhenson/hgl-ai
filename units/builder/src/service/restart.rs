@@ -42,8 +42,25 @@ impl Worker {
         Ok(())
     }
 
+    pub(super) async fn reclaim_stages(&self, only: Option<&str>) -> Result<()> {
+        let worker = self.clone();
+        let only = only.map(str::to_owned);
+        let scan = move || {
+            crate::pack::reclaim_stages(&worker.lane, |id| {
+                only.as_deref().is_none_or(|build| build == id)
+                    && !worker.handed_over()
+                    && !worker.held_beside(id)
+            })
+        };
+        if let Err(error) = tokio::task::spawn_blocking(scan).await? {
+            tracing::warn!(%error, "cannot recover pack staging directories");
+        }
+        Ok(())
+    }
+
     /// Settle the builds that a former start left. This asks tree nothing.
     pub(super) async fn settle_runs(&self, h: Bus) -> Result<()> {
+        self.reclaim_stages(None).await?;
         let history = self.history(h.as_ref()).await?;
         // Before any build starts, so that its steps reserve what former ones used.
         if let Some(pool) = self.lane.pool() {
@@ -200,46 +217,41 @@ impl Worker {
         &self,
         h: &Bus,
         old: &str,
-        mut r: Value,
+        expected: Value,
     ) -> Result<Reply> {
-        loop {
-            match self.submit(h.clone(), r.clone()).await {
-                Err(error) if error.is::<IdTaken>() => {
-                    r = self.renumber(h.as_ref(), old, r, error).await?;
+        self.finish_submission(h.as_ref(), old, || async {
+            loop {
+                // A lost reply or a concurrent recovery on the next owner
+                // can advance the link. Always follow the winning revision.
+                let mut source = get(h.as_ref(), old).await?;
+                let mut r = source.value["replacement"].clone();
+                ensure!(
+                    r["id"] == source.value["replaced"]["by"]
+                        && same_build(&r, &expected, &self.lane.cfg.host),
+                    "replacement changed"
+                );
+                let mut created = Creation::New;
+                match self.submit_once(h, &mut r, &mut created).await {
+                    // Another submitter withdrew the provisional row and may
+                    // already have written a different ID on the source.
+                    Err(error) if error.is::<Withdrawn>() => continue,
+                    Err(error) if error.is::<IdTaken>() => {}
+                    result => return result,
                 }
-                result => return result,
-            }
-        }
-    }
-
-    /// Save the replacement `r` of `old` under a free ID, as its own is `taken`.
-    pub(super) async fn renumber(
-        &self,
-        h: &dyn Hub,
-        old: &str,
-        mut r: Value,
-        taken: anyhow::Error,
-    ) -> Result<Value> {
-        let was = r["id"].clone();
-        loop {
-            let mut d = get(h, old).await?;
-            if d.value["replaced"]["by"] != was {
-                return Err(taken);
-            }
-            let by = free_id(h, old).await?;
-            r["id"] = by.clone().into();
-            // It keeps the override: the same `fresh` again finds its build by that.
-            d.value["replaced"]["by"] = by.clone().into();
-            d.value["replacement"] = r.clone();
-            match h.doc_update(&d.name, d.value, d.revision).await {
-                Ok(_) => {
-                    tracing::info!(%old, %by, "another build has the ID of a replacement");
-                    return Ok(r);
+                let by = free_id(h.as_ref(), old).await?;
+                source.value["replaced"]["by"] = by.clone().into();
+                source.value["replacement"]["id"] = by.clone().into();
+                match h
+                    .doc_update(&source.name, source.value, source.revision)
+                    .await
+                {
+                    Ok(_) => tracing::info!(%old, %by, "another build has the ID of a replacement"),
+                    Err(HubError::Conflict { .. }) => continue,
+                    Err(e) => return Err(e.into()),
                 }
-                Err(HubError::Conflict { .. }) => continue,
-                Err(e) => return Err(e.into()),
             }
-        }
+        })
+        .await
     }
 
     pub(super) async fn recover(

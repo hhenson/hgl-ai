@@ -1516,6 +1516,26 @@ pub trait Hub: Send + Sync {
     /// The names of the documents under `prefix` (`doc.bridge.note.`), in order
     /// (`state_keys`).
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>>;
+
+    /// The current documents, including revisions, in name order as in [`Self::doc_keys`].
+    /// Without batch reads, get at most `reads` documents concurrently (at least one).
+    /// Fail if a listed key disappears before it can be read.
+    async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
+        read_list(self, self.doc_keys(prefix).await?, reads).await
+    }
+}
+
+async fn read_list<H: Hub + ?Sized>(hub: &H, names: Vec<String>, reads: usize) -> Result<Vec<Doc>> {
+    use futures::{StreamExt, TryStreamExt};
+    futures::stream::iter(names)
+        .map(|name| async move {
+            hub.doc_get(&name)
+                .await?
+                .ok_or_else(|| HubError::Invalid(format!("{name} moved during listing")))
+        })
+        .buffered(reads.max(1))
+        .try_collect()
+        .await
 }
 
 /// One observation of a durable reader ([`Hub::reader_state`]).
