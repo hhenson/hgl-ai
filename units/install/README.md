@@ -2113,9 +2113,16 @@ on them: the single service ends its work with systemd's own limit.
    | The slot | How long its end may take |
    | --- | --- |
    | of bridge, builder, tester, or one with `hands_over` | `stop_seconds`, by default without a limit |
+   | of the lander, without `hands_over` | `[kit] stop_for` and 20 s. One that hangs is killed after 3660 s |
    | of another unit | 90 s, systemd's default |
    | deploy's agent | `agent_back_seconds` |
    | any that did not get ready | also `unready_seconds` at most. Then it is killed |
+
+   The stop signal goes to the slot's own process alone (`KillMode=mixed`) for the units of the
+   first row and for the lander, whose running `git push` it would cut (#7337). A pair from
+   before has it once `install pair lander` ran again. The 3660 s cover each `stop_for` that the
+   kit takes. A roll waits for the lander's end too, so with a `stop_for` of minutes keep
+   `manager_seconds` well above it and 20 s.
 
    To end one that hangs, from another shell: `systemctl --user kill --signal=SIGKILL
    --kill-whom=all hgl-v3-UNIT-SLOT.service`. Its work is lost. The single service

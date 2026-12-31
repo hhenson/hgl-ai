@@ -1,7 +1,10 @@
 //! Current open records at startup and an explicit read of one issue or PR.
 use super::{
     Delivery, ForgejoForge, Ingress, decisions, find, landings, live, receipts, record, risk, sync,
-    sync::Origin, tiers, write,
+    sync::Origin,
+    tiers,
+    turns::{Turn, Turns},
+    write,
 };
 use crate::{
     Error, MAX_JSON, Result,
@@ -11,11 +14,7 @@ use crate::{
 use axum::http::StatusCode;
 use hgl_ai_kit::{Changed, Ctx, Hub, HubError, Message, Override, Reply, Unit, WayOutcome};
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
-};
-use tokio::sync::Notify;
+use std::{collections::BTreeSet, sync::Arc};
 
 pub(super) struct Reader(pub(super) Arc<Ingress>);
 
@@ -154,44 +153,12 @@ pub(super) async fn pause(hub: &dyn Hub, seconds: i64) {
 
 /// Items to read again, each at most once. An entry stays from the time
 /// it is asked for until its read begins, so a change on the forge after
-/// that always leaves another. The value tells whether a refresh has it.
-#[derive(Default)]
-pub(super) struct Deferred {
-    items: Mutex<BTreeMap<(String, u64), bool>>,
-    wake: Notify,
-}
-
-impl Deferred {
-    pub(super) fn items(&self) -> std::sync::MutexGuard<'_, BTreeMap<(String, u64), bool>> {
-        self.items
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn take(&self) -> Option<(String, u64)> {
-        let mut items = self.items();
-        let (item, taken) = items.iter_mut().find(|(_, taken)| !**taken)?;
-        *taken = true;
-        Some(item.clone())
-    }
-
-    async fn next(&self) -> (String, u64) {
-        loop {
-            if let Some(item) = self.take() {
-                return item;
-            }
-            self.wake.notified().await;
-        }
-    }
-}
+/// that always leaves another.
+pub(super) type Deferred = Turns<(String, u64)>;
 
 impl Ingress {
     pub(super) fn defer(&self, repo: &ForgejoForge, number: u64) {
-        self.deferred
-            .items()
-            .entry((repo.repo.clone(), number))
-            .or_insert(false);
-        self.deferred.wake.notify_one();
+        self.deferred.put((repo.repo.clone(), number), ());
     }
 
     /// Refresh each deferred item, independently of the others.
@@ -400,7 +367,9 @@ impl Ingress {
                 // refresh, which supersedes a retry of this one.
                 match self.deferred.items().entry(item.clone()) {
                     std::collections::btree_map::Entry::Occupied(_) => return,
-                    std::collections::btree_map::Entry::Vacant(entry) => entry.insert(true),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(Turn::taken(()))
+                    }
                 };
                 if result == Err(StatusCode::LOCKED) {
                     continue;
@@ -711,6 +680,7 @@ impl Ingress {
                     .await
                     .map_err(|_| StatusCode::BAD_GATEWAY)?;
                 if head != tip {
+                    tracing::info!(repo=%repo.repo, number, "the pull request is not at its branch's tip yet");
                     let branch = record::Observation::Branch {
                         head: &tip,
                         verified_open: true,

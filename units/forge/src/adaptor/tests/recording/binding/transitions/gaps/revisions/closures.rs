@@ -584,33 +584,22 @@ async fn a_late_opener_sync_is_verified_also_after_the_task_was_opened_again() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_an_ordered_closed_interval_can_explain_an_unmatched_update() {
+async fn an_update_with_no_row_is_excused_after_a_reopen_only_with_its_action() {
     let (bus, state, ingress) = opened().await;
     let _close = lifecycle(&state, "closed");
     let _reopen = lifecycle(&state, "reopened");
+    // An action for another comment cannot locate the reopen.
+    state.lock().unwrap().status_actions[1].2 = 79;
     update(&state, D, None);
     update(&state, E, Some(85));
     let ready = at(&ingress, &state, E);
-    // The reopen must follow the close and precede this push.
-    for invalid in [82, 85] {
-        state.lock().unwrap().timeline[2]["id"] = json!(invalid);
-        assert!(matches!(apply(&ingress, &ready).await, Handled::Stuck(_)));
-    }
-    state.lock().unwrap().timeline[2]["id"] = json!(84);
     assert_eq!(apply(&ingress, &ready).await, Handled::Done);
     assert_eq!(snapshots(&bus).last().unwrap().body["push"], 85);
-    // An open-period hole after 85 cannot use the earlier close.
     update(&state, NEXT, None);
     update(&state, FRESH, Some(87));
     let next = at(&ingress, &state, FRESH);
     assert!(matches!(apply(&ingress, &next).await, Handled::Stuck(_)));
-    state
-        .lock()
-        .unwrap()
-        .timeline
-        .as_array_mut()
-        .unwrap()
-        .insert(4, push(86, NEXT));
+    state.lock().unwrap().status_actions[1].2 = 84;
     assert_eq!(apply(&start(&bus, &state), &next).await, Handled::Done);
     assert_eq!(snapshots(&bus).last().unwrap().body["push"], 87);
 }
