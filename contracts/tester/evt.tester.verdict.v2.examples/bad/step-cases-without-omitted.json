@@ -1,0 +1,89 @@
+{
+  "env": {
+    "id": "verdict-step-names-uncounted-v2",
+    "kind": "evt.tester.verdict",
+    "v": 2,
+    "time": "20261220T020230Z",
+    "sender": "tester",
+    "about": {
+      "repo": "demo",
+      "issue": 7,
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "ask": "ask-step-counts-v2"
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261220-020200-cd7202",
+    "repo": "demo",
+    "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "host": "test-a",
+    "platform": "linux",
+    "arch": "x86_64",
+    "executor": "local",
+    "recipe_rev": 7,
+    "started_at": "20261220T020200Z",
+    "log_dir": "",
+    "status": "pass",
+    "steps": [
+      {
+        "name": "unit",
+        "status": "pass",
+        "wall_ms": 12340,
+        "tests": {
+          "passed": 41,
+          "failed": 0,
+          "skipped": 1,
+          "cases": {
+            "names": [
+              "queue::keeps_the_order",
+              "queue::refuses_a_second_claim"
+            ]
+          }
+        }
+      },
+      {
+        "name": "contracts",
+        "status": "pass",
+        "wall_ms": 8100,
+        "tests": {
+          "passed": 41,
+          "failed": 0,
+          "skipped": 1,
+          "cases": {
+            "names": [
+              "examples::every_ok_is_accepted"
+            ],
+            "omitted": 40
+          }
+        }
+      },
+      {
+        "name": "docs",
+        "status": "pass",
+        "wall_ms": 900
+      }
+    ],
+    "tests": {
+      "passed": 82,
+      "failed": 0,
+      "skipped": 2
+    },
+    "build": "20261220-020100-ab7202",
+    "builder": "build-a",
+    "full": true,
+    "kind": "release",
+    "purpose": "ready",
+    "unit": "demo",
+    "notify_parts": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 7
+    },
+    "word": "pass",
+    "base_sha": "1111111111111111111111111111111111111111",
+    "worktree": false,
+    "tree": "2222222222222222222222222222222222222222"
+  }
+}

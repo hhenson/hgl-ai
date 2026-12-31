@@ -1,0 +1,30 @@
+{
+  "repo": "demo",
+  "issue": 12,
+  "parts": 1,
+  "issue_text": {
+    "title": "The queue loses its order",
+    "body": "Seen twice today.",
+    "author": "owner-a",
+    "at": "2026-12-19T09:00:00Z"
+  },
+  "comments": [
+    {
+      "id": 901,
+      "author": "owner-a",
+      "body": "Keep the old order.",
+      "at": "2026-12-19T09:05:00Z"
+    },
+    {
+      "id": 902,
+      "pr": 0,
+      "author": "reviewer-a",
+      "body": "Keep the old order.",
+      "at": "2026-12-19T10:05:00Z"
+    }
+  ],
+  "folded": {
+    "place": 120902,
+    "id": "forge-comment-902"
+  }
+}
