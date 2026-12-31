@@ -12,6 +12,8 @@ fn ready_checks(health: &Value) -> Vec<Value> {
     let ready = |c: &&Value| c["name"].as_str().unwrap().starts_with("ready-");
     checks.filter(ready).cloned().collect()
 }
+use super::super::transitions::at;
+use hgl_ai_kit::ScriptedClock;
 
 async fn past(hub: &Arc<dyn Hub>, id: &str) {
     let mut held = hub
@@ -429,10 +431,8 @@ async fn a_ready_that_this_version_cannot_read_can_be_skipped() {
     drop(workers);
 }
 
-// Its webhook is lost, and neither history ever shows the push (hgl-ai#7278).
-#[tokio::test(start_paused = true)]
-async fn worker_and_operator_are_told_once_of_a_ready_that_stays_unproved() {
-    use super::super::transitions::at;
+/// The Ready `id` waits: its webhook is lost, and neither history shows the push to NEXT.
+async fn unproved(id: &str) -> (MemoryHub, ScriptedClock, Pushed, Running) {
     let (bus, clock) = MemoryHub::scripted();
     setup(&bus);
     let state = Arc::new(StdMutex::new(Forge::default()));
@@ -442,24 +442,35 @@ async fn worker_and_operator_are_told_once_of_a_ready_that_stays_unproved() {
     running.wait(|s| s.handled.len() == 1).await;
     assert_eq!(bound(&bus), 1);
     at(&ingress, &state, NEXT);
-    send_at(&bus, "waits", NEXT).await;
+    send_at(&bus, id, NEXT).await;
     running.wait(|s| s.handled.len() == 2).await;
-    assert!(super::super::refused::events(&bus).is_empty());
-    let mut told = ingress
-        .hub
-        .doc_watch("doc.forge.refused.waits")
-        .await
-        .unwrap();
+    assert!(told(&bus).is_empty());
+    (bus, clock, (state, ingress), running)
+}
+
+type Pushed = (Arc<StdMutex<Forge>>, Arc<Ingress>);
+
+/// The Ready and the addressee of each refusal.
+fn told(bus: &MemoryHub) -> Vec<(Value, Value)> {
+    let events = super::super::refused::events(bus).into_iter();
+    let told = events.map(|e| (e.body["ready"].clone(), e.body["to"].clone()));
+    told.collect()
+}
+
+fn both(id: &str) -> [(Value, Value); 2] {
+    ["operator", "worker"].map(|to| (json!(id), json!(to)))
+}
+
+#[tokio::test(start_paused = true)]
+async fn worker_and_operator_are_told_once_of_a_ready_that_stays_unproved() {
+    let (bus, clock, (state, ingress), mut running) = unproved("waits").await;
     clock.advance(chrono::Duration::seconds(300));
     let workers = ready::workers(&ingress);
-    while told.next().await.unwrap().unwrap().value["sent"] != true {}
     past(&ingress.hub, "waits").await;
-    let events = super::super::refused::events(&bus);
-    let to: Vec<_> = events.iter().map(|e| e.body["to"].clone()).collect();
-    assert_eq!(to, ["operator", "worker"]);
-    for event in &events {
+    assert_eq!(told(&bus), both("waits"));
+    for event in &super::super::refused::events(&bus) {
         let head = event.env.about.as_ref().unwrap().head.as_deref();
-        assert_eq!((&event.body["ready"], head), (&json!("waits"), Some(NEXT)));
+        assert_eq!(head, Some(NEXT));
         assert!(event.body.get("both").is_none());
         let line = event.body["line"].as_str().unwrap();
         for part in [NEXT, "push a distinct commit, then ask Ready again"] {
@@ -479,7 +490,7 @@ async fn worker_and_operator_are_told_once_of_a_ready_that_stays_unproved() {
     send_at(&bus, "helps", LAST).await;
     running.wait(|s| s.handled.len() == 3).await;
     assert_eq!(bound(&bus), 2);
-    assert_eq!(super::super::refused::events(&bus).len(), 2);
+    assert_eq!(told(&bus).len(), 2);
     running.stop().await.unwrap();
     drop(workers);
 }
@@ -488,40 +499,30 @@ async fn worker_and_operator_are_told_once_of_a_ready_that_stays_unproved() {
 // coordinator hears only of the newest, so that one is told at once (hgl-ai#7278).
 #[tokio::test(start_paused = true)]
 async fn a_repeated_ready_waits_no_second_time_for_an_unproved_head() {
-    use super::super::transitions::at;
-    let (bus, clock) = MemoryHub::scripted();
-    setup(&bus);
-    let state = Arc::new(StdMutex::new(Forge::default()));
-    let ingress = start(&bus, &state);
-    let mut running = serve(&ingress).await;
-    send(&bus, "opens").await;
-    running.wait(|s| s.handled.len() == 1).await;
-    at(&ingress, &state, NEXT);
-    send_at(&bus, "waits", NEXT).await;
-    running.wait(|s| s.handled.len() == 2).await;
+    let (bus, clock, (_state, ingress), mut running) = unproved("waits").await;
     clock.advance(chrono::Duration::seconds(299));
     send_at(&bus, "repeats", NEXT).await;
     running.wait(|s| s.handled.len() == 3).await;
-    assert!(super::super::refused::events(&bus).is_empty());
+    assert!(told(&bus).is_empty());
     clock.advance(chrono::Duration::seconds(1));
     let workers = ready::workers(&ingress);
     for id in ["waits", "repeats"] {
         past(&ingress.hub, id).await;
     }
-    let told = || -> Vec<_> {
-        let events = super::super::refused::events(&bus).into_iter();
-        let told = events.map(|e| (e.body["ready"].clone(), e.body["to"].clone()));
-        told.collect()
-    };
-    let both = |id: &str| [(json!(id), json!("operator")), (json!(id), json!("worker"))];
-    assert_eq!(told(), [both("waits"), both("repeats")].concat());
+    let first = [both("waits"), both("repeats")].concat();
+    assert_eq!(told(&bus), first);
 
-    // Who asks after the answer begins anew.
+    // Who asks after the answer begins anew. The coordinator gives the same cause at the
+    // same head to the controller, so that one has no event of its own.
     send_at(&bus, "later", NEXT).await;
     running.wait(|s| s.handled.len() == 4).await;
+    assert_eq!(told(&bus), first);
     let mut wait = waits(&ingress.hub).await;
     while wait.next().await.unwrap().unwrap().value["ready"] != "later" {}
-    assert_eq!(told().len(), 4);
+    clock.advance(chrono::Duration::seconds(300));
+    past(&ingress.hub, "later").await;
+    let later = (json!("later"), json!("worker"));
+    assert_eq!(told(&bus), [first, vec![later]].concat());
     running.stop().await.unwrap();
     drop(workers);
 }
@@ -533,4 +534,31 @@ async fn waits(hub: &Arc<dyn Hub>) -> hgl_ai_kit::Revisions {
         panic!("not one: {keys:?}");
     };
     hub.doc_watch(key).await.unwrap()
+}
+
+// The controller has its answer, and the worker's is lost on the way.
+#[tokio::test(start_paused = true)]
+async fn an_unskip_passes_no_refusal_of_which_one_event_went_out() {
+    let (bus, clock, (state, ingress), running) = unproved("blocked").await;
+    bus.cut("evt.forge.refused", 1);
+    clock.advance(chrono::Duration::seconds(300));
+    let mut held = ingress
+        .hub
+        .doc_watch("doc.forge.stuck.blocked")
+        .await
+        .unwrap();
+    let workers = ready::workers(&ingress);
+    while held.next().await.unwrap().unwrap().value["hold"] != "trying" {}
+    while held.next().await.unwrap().unwrap().value["hold"] != "stuck" {}
+    assert_eq!(told(&bus), both("blocked")[..1]);
+    assert_eq!(ask(&bus, "skip").await["state"], "done");
+    // The forge has the push by now.
+    state.lock().unwrap().first_push();
+    for _ in 0..2 {
+        assert_eq!(ask(&bus, "unskip").await["state"], "refused");
+        assert_eq!(told(&bus), both("blocked"));
+    }
+    assert_eq!(bound(&bus), 1);
+    running.stop().await.unwrap();
+    drop(workers);
 }

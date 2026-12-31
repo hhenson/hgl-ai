@@ -223,7 +223,11 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> {
             "the writer, the branch or the forge changed after the Ready came: send a new Ready",
         ));
     }
-    apply(ingress, hub, &work, Attempt::Unskip, None).await
+    let outcome = apply(ingress, hub, &work, Attempt::Unskip, None).await;
+    if matches!(outcome, Err(Stop::Refused(_))) {
+        refused::complete(hub, &work.id, work.about()).await?;
+    }
+    outcome
 }
 
 async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> {
@@ -611,10 +615,6 @@ async fn drain_one(ingress: &Ingress, key: &str, failures: &mut u32) -> Result<b
     };
     match front {
         Front::Settled => {
-            // Also one that was skipped.
-            if let Some(id) = slot["id"].as_str() {
-                ingress.unproved.end(id);
-            }
             *failures = 0;
             cursor.advance(hub).await?;
         }

@@ -16,10 +16,7 @@ pub struct Figures {
     pub shown: u8,
     /// So many characters of a quoted name or list stand in a refusal.
     pub quoted: u16,
-    /// After so many seconds a second read of the forge's histories that shows the same
-    /// settles what only their lag speaks against.
-    pub settle_s: u32,
-    /// A Ready whose head they do not prove for so many seconds is refused.
+    /// A Ready whose head the forge does not prove for so many seconds is refused.
     pub unproved_s: u32,
 }
 
@@ -28,7 +25,6 @@ impl Default for Figures {
         Self {
             shown: 5,
             quoted: 300,
-            settle_s: 60,
             unproved_s: 300,
         }
     }
@@ -36,13 +32,8 @@ impl Default for Figures {
 
 impl Figures {
     pub(in crate::adaptor) fn valid(self) -> crate::Result<Self> {
-        if self.shown == 0 || self.quoted == 0 || self.settle_s == 0 {
+        if self.shown == 0 || self.quoted == 0 || self.unproved_s == 0 {
             return Err(crate::invalid("a figure of [forge.refused] is 0"));
-        }
-        if self.unproved_s <= self.settle_s {
-            return Err(crate::invalid(
-                "unproved_s of [forge.refused] is not above its settle_s",
-            ));
         }
         Ok(self)
     }

@@ -46,10 +46,6 @@ pub(super) struct Proof {
     /// The branch updates since the opening.
     pub updates: u64,
     pub anchor: Anchor,
-    /// The pull request was once shown at the head before the first new push, not
-    /// earlier than that push. It can have lagged, or the branch can have been there
-    /// again. The histories have no such return, but they can both be behind.
-    pub unsettled: bool,
 }
 
 /// As [`History`], with the opening proved.
@@ -316,9 +312,10 @@ impl Opened {
         targets: &[Target],
         positions: &[usize],
         push: u64,
+        lost_rows: bool,
     ) -> Anchor {
-        let activity = self.settled.max(self.recent);
-        let edges = self
+        let mut activity = self.settled.max(self.recent);
+        let mut edges = self
             .updates
             .partition_point(|row| row["id"].as_u64() <= Some(activity));
         let last = targets
@@ -326,7 +323,17 @@ impl Opened {
             .zip(positions)
             .take_while(|(_, position)| **position < edges)
             .last()
-            .map(|(target, _)| target.id);
+            .map(|(target, position)| (target.id, position + 1));
+        // The row of an update can come after all. Then it needs that update.
+        if lost_rows {
+            let matched = last.map_or(0, |(_, edges)| edges);
+            if matched < edges {
+                edges = matched;
+                let before = edges.checked_sub(1).map(|edge| &self.updates[edge]);
+                activity = before.map_or(self.settled, |row| row["id"].as_u64().unwrap_or(0));
+            }
+        }
+        let last = last.map(|(push, _)| push);
         match (edges, last) {
             // Without a push row an unread opening row could follow.
             (1.., None) if push == 0 => Anchor {
@@ -471,14 +478,16 @@ impl<'a> Feed<'a> {
                 .map(|positions| (positions, true))
                 .ok_or(Unplaced::Unproved)?,
         };
-        let anchor = feed.anchor(&tips, targets, &positions, matched_push);
+        let anchor = feed.anchor(&tips, targets, &positions, matched_push, lost_rows);
         let mut remaining = targets.iter().zip(positions).peekable();
         let mut visits = 0;
         let mut pending = progress.moves.as_slice();
         // A legacy cursor may name a later publication than the original
         // opening. Never count the opening itself as a pending ref move.
         let mut indexed = progress.indexed.clone();
-        // The preceding head, while only the lag of both histories can hide a return to it.
+        // The preceding head, where the pull request was shown at it not earlier than the
+        // first new push. It can have lagged, or the branch can have been there again:
+        // the histories have no such return, but they can both be behind.
         let mut doubt = None;
         let mut first = true;
         let mut unmatched = false;
@@ -525,6 +534,7 @@ impl<'a> Feed<'a> {
         }
         if !indexed.is_empty()
             || !pending.is_empty()
+            || doubt.is_some()
             || (unmatched && visits > 1)
             || !progress.identifies_visit(tip, visits)
         {
@@ -533,7 +543,6 @@ impl<'a> Feed<'a> {
         Ok(Some(Proof {
             updates: feed.base + updates.len() as u64,
             anchor,
-            unsettled: doubt.is_some(),
         }))
     }
 
@@ -883,7 +892,6 @@ mod tests {
         // What was not read is not missing.
         assert!(!matches!(proof, Err(Unplaced::Hole(_))), "{proof:?}");
         let proof = proof.ok().flatten()?;
-        assert!(!proof.unsettled);
         Some((proof.updates, proof.anchor))
     }
 
@@ -991,6 +999,68 @@ mod tests {
             pull,
             serde_json::from_value(saved).unwrap(),
         )
+    }
+
+    // The first page ends at the push to P2, whose row is not there when P3 is proved. It
+    // comes before the next Ready, also after a restart.
+    #[tokio::test(start_paused = true)]
+    async fn a_row_that_comes_late_still_finds_its_update_past_a_page_boundary() {
+        const P: [&str; 5] = [
+            A,
+            B,
+            C,
+            "dddddddddddddddddddddddddddddddddddddddd",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        ];
+        let made = json!({"id":12,"op_type":"create_pull_request","act_user_id":7,
+            "content":"[\"7\",\"Task\"]"});
+        let update = |n: usize| action(12 + n as u64, P[n - 1], P[n]);
+        let read = async |head: &str, rows: Value, pages: [Value; 2], seen: Value| {
+            let feed = "repos/Owner/alpha/activities/feeds";
+            let timeline = "repos/Owner/alpha/issues/7/timeline?page=0";
+            let mut script =
+                Scripted::new("https://forge.example.test/api/v1").ok(timeline, &rows.to_string());
+            for (page, rows) in (1..).zip(&pages) {
+                let path = format!("{feed}?page={page}&limit=50");
+                script = script.page(&path, &rows.to_string(), 7, None);
+            }
+            let pull = json!({"user":{"id":7},"updated_at":AT,"head":{"sha":head,"ref":"work",
+                "repo":{"full_name":"Owner/alpha"}}});
+            let seen: Progress = serde_json::from_value(seen).unwrap();
+            let repo = provider(Arc::new(script));
+            super::super::current_position(&repo, 7, &pull, &seen, true, None)
+                .await
+                .unwrap()
+        };
+        let found = read(
+            P[3],
+            json!([push(81, P[0]), push(82, P[1]), push(84, P[3])]),
+            [
+                json!([update(3), update(2)]),
+                json!([update(1), made, action(11, C, A)]),
+            ],
+            json!({"through":82,"updates":1,"moves":[],"verified_position":[82,1]}),
+        )
+        .await;
+        assert_eq!((found.push, found.updates), (Some(84), 3));
+        let found = read(
+            P[4],
+            json!([
+                push(81, P[0]),
+                push(82, P[1]),
+                push(83, P[2]),
+                push(84, P[3]),
+                push(85, P[4])
+            ]),
+            [
+                json!([update(4), update(3)]),
+                json!([update(2), update(1), made]),
+            ],
+            json!({"through":84,"updates":3,"moves":[],"verified_position":[84,3],
+                "anchor":found.anchor}),
+        )
+        .await;
+        assert_eq!((found.push, found.updates), (Some(85), 4));
     }
 
     // Another push leaves the row where it is.

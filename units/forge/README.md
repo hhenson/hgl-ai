@@ -61,7 +61,7 @@ answer_wait_s = 300   # how long `hgl-ai forge override` waits for the answer
 | A webhook was lost, or an unknown count of threads | `read REPO N` |
 | A Ready that waits for the forge, its history, a row or a file of another version | Mend what the health check `ready-*` names, or `skip` its ID. The task's next Ready goes on |
 | A Ready whose reason names a commit with no recorded push | None confirms the head yet (#4545). If the forge shows the push within `unproved_s`, the Ready goes on by itself. Else it is refused, and the task's next Ready meets the same hole |
-| A Ready whose head the histories do not prove | None is needed: a second read after `settle_s` settles it, or its worker and the operator are told after `unproved_s` what helps |
+| A Ready whose head the histories do not prove | The next webhook or read can prove it. Else its worker and the operator are told after `unproved_s` what helps, mostly a distinct commit |
 | A refused Ready | A new Ready, once what the refusal names is right |
 | The creation of a pull request whose answer was lost | None is needed: it is looked for, and sent again after `settle_s` of `[forge.write]` |
 | The task's pull request is closed | Open it again on the forge, then a new Ready |
@@ -117,8 +117,7 @@ paths = ["kit/"]
 [forge.refused]
 shown = 5     # so many tasks with a refused Ready are kept for the health check
 quoted = 300  # so many characters of a quoted name or list stand in a refusal
-settle_s = 60     # the pause before a second read of the histories settles a head
-unproved_s = 300  # a Ready whose head they do not prove for so long is refused
+unproved_s = 300  # a Ready whose head the forge does not prove for so long is refused
 
 [forge.comparison]
 max_boundary = 64        # most merge base candidates in base..head
@@ -181,21 +180,23 @@ refused too. If the hub or the record cannot be read, nothing is refused: the Re
 waits. A record without its `repo`, `issue` or `bindings`, or of another task, counts
 as one that cannot be read.
 
-Each refused Ready is published as `evt.forge.refused.v1` before it is settled (two for a head that stays unproved: `operator`, then `worker`), from
-the direct path and from the queue. `to` is `worker` for the causes `outside` and
-`moved`, for an empty `comparison`, for a head that stays unproved and for closing-line refusals, and `operator` for the rest. The refusal is
-saved first, in `doc.forge.refused.<id>`: the Ready stays refused after a stop, also
-if what was wrong is right by then, and has one event. So the way on is a new Ready.
-If the hub does not take the event, the Ready is tried again. These are in the log
-and in health only:
+Each refused Ready is published as `evt.forge.refused.v1` before it is settled, from the direct path and from the queue.
+`to` is `worker` for the causes `outside` and `moved`, for an empty `comparison` and for closing-line refusals, and `operator` for the rest.
+A refusal has one event, but for a head that stays unproved it has two: first `operator`, then `worker`.
+Where that was told of the head before this Ready was sent, it has the `worker` one alone: the coordinator gives a cause that a worker has had at that head to the controller.
+The refusal is saved first, in `doc.forge.refused.<id>`: the Ready stays refused after a stop, also if what was wrong is right by then, and no event is published twice.
+So the way on is a new Ready.
+If the hub does not take each event, the Ready is tried again, and only what is missing is published.
+These are in the log and in health only:
 
 - a Ready with no readable task or head: there is nothing to publish under;
 - a message that is no valid `evt.roles.ready.v1`, or whose id is another Ready's:
   the contract has no cause for it;
-- a refused unskip: the operator has the answer. Once the hub has the event of the
+- a refused unskip: the operator has the answer. Once the hub has an event of the
   first refusal, each unskip gets the same answer, and only a new Ready helps. An
   unskip asks the hub for it if the adaptor has not saved that it is there. Until
   then an unskip is checked afresh.
+  Where the hub has only the first of two events, the unskip publishes the other.
 
 **A task that was opened again** starts its claim anew at the first create of the later
 life, on a new branch or the same one, with a new marker. The claim goes by the `life` of
@@ -406,7 +407,7 @@ across restarts. A revision at the prior head before the first verified
 push can reflect an edit. One that is not older than that push can be
 a return that both histories still lack, or only a late index.
 A push to another head in a later second shows the histories past that time, so it settles this at once.
-Otherwise the pause below does.
+Otherwise a distinct commit does.
 
 For an older cursor, the adaptor recovers the published head
 from its opening event or a matching snapshot digest and stores it
@@ -419,7 +420,7 @@ A published head change raises the minimum update count by at least one
 and records any moves missing from the timeline. Only updates through
 the observed head count toward its position. A later update in the feed
 belongs to a subsequent head. If consecutive live changes outrun both
-histories, Ready waits for a signed synchronization or the pause below.
+histories, Ready waits for a signed synchronization.
 Its timeline ID must be the latest across all authors, and both histories must cover
 the observed visits in order before Ready supplies the comparison.
 
@@ -428,24 +429,19 @@ A webhook of a push that is answered 502 or 503 is kept in memory and tried agai
 Each is kept until it is taken itself or its time is over, since webhooks do not come in the order of their pushes.
 Forgejo does not send it again by itself, and its delivery page shows the first answer.
 A common cause of the 502 is a PR that is not at its branch's tip yet; the log says so.
-Where no webhook comes, a second read settles the head if all of this holds:
-- both histories end at the live head and have every observed move in order, with one visit to that head;
-- the first read showed the same push, count and observations, and ended at least `settle_s` before the second began.
-
-So a return to an earlier head is missed only if both histories lag for longer than the pause.
-The event is of the exact live head and its files in any case, and the next webhook or Ready goes on from the later push.
-A restart begins the pause again.
+Where no webhook comes, the Ready goes on only if the histories prove the head by themselves.
+Time alone proves nothing: both histories can be behind a return to an earlier head.
 
 A Ready whose head stays unproved for `unproved_s` is refused once, with the cause `comparison`.
-The time counts from the first attempt that found it so, also across restarts: `doc.forge.unproved.*` has it, one for each task.
+The time counts from the first attempt that found it so, also across restarts and other reasons: `doc.forge.unproved.*` has it, one for each task.
+Time in which no attempt comes as far as the proof does not count, so a forge that is away as a whole refuses no Ready.
 Another Ready of the same head that was sent before the refusal was told has waited as long, and is refused at once too.
 One that is sent after it begins anew.
-The worker and the operator are both told, each by an event of its own, with the reason and what helps: mostly a distinct commit and a new Ready.
+The worker and the operator are both told, with the reason and what helps: mostly a distinct commit and a new Ready.
 Where the feed lacks a push or shows none of the branch, another commit does not help, and the line says so.
 A PR that the forge still shows at another head than its branch counts as unproved too, and the line names both heads.
-The same holds where only the reads of the histories fail for `unproved_s`.
+The same holds where only the reads of the histories fail.
 A row that is not readable and timeline rows out of order are such failures: each later read has them too.
-A forge that is away as a whole refuses no Ready.
 
 **A push with no timeline row** (hgl-ai#7278).
 Forgejo can record a push in the activity feed and never write its row in the timeline.
@@ -466,7 +462,7 @@ head or any repeated head stays deferred even if the feeds catch up.
 To resume, push a distinct commit. Both histories must cover the pending
 moves in order and show exactly one update to that head since the saved
 timeline position. When `needs_sync` is set, the adaptor also needs
-that commit's signed `pull_request` synchronization webhook or the pause.
+that commit's signed `pull_request` synchronization webhook.
 Send or retry Ready to supply the comparison. The verified sync survives restart
 and later pushes can revisit earlier SHAs normally.
 The snapshot uses the same ordered batch and recovery as an explicit read.

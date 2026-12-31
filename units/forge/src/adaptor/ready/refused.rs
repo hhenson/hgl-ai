@@ -116,10 +116,10 @@ fn operators_id(id: &str) -> String {
     format!("refused-{}", digest(&(id, "operator")))
 }
 
-/// Whether the hub has the event, for an unskip: an error would end it for good.
-async fn is_told(hub: &dyn Hub, id: &str) -> Result<bool> {
+/// Whether the hub has this event, for an unskip: an error would end it for good.
+async fn is_told(hub: &dyn Hub, event: &str) -> Result<bool> {
     loop {
-        match hub.fetch(&event_id(id)).await {
+        match hub.fetch(event).await {
             Ok(event) => return Ok(event.is_some()),
             Err(e) if transient_lookup(&e) => backoff(hub).await,
             Err(_) => return Err(hub_away()),
@@ -135,10 +135,30 @@ pub(super) async fn earlier(hub: &dyn Hub, id: &str, attempt: Attempt) -> Result
     };
     let saved: Saved = serde_json::from_value(doc.value).map_err(|_| hub_away())?;
     // The mark can have been lost after the hub took the event.
-    if attempt == Attempt::Unskip && !saved.sent && !is_told(hub, id).await? {
-        return Ok(());
+    if attempt == Attempt::Unskip && !saved.sent {
+        // One of two is an answer too, and the other still follows it.
+        let mut told = is_told(hub, &event_id(id)).await?;
+        if !told && saved.refusal.both {
+            told = is_told(hub, &operators_id(id)).await?;
+        }
+        if !told {
+            return Ok(());
+        }
     }
     Err(Stop::Refused(saved.refusal.redacted()))
+}
+
+/// Where only the operator's event of two went out, the worker's follows. The refusal
+/// that an unskip gives has none of its own.
+pub(super) async fn complete(hub: &dyn Hub, id: &str, about: About) -> Result<()> {
+    let Some(doc) = read_doc(hub, &key(id), Attempt::Unskip).await? else {
+        return Ok(());
+    };
+    let saved: Saved = serde_json::from_value(doc.value).map_err(|_| hub_away())?;
+    if !saved.sent && saved.refusal.both && is_told(hub, &operators_id(id)).await? {
+        publish(hub, id, about, saved.refusal).await?;
+    }
+    Ok(())
 }
 
 /// The refusal that holds, once the hub has its event.

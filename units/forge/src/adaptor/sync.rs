@@ -38,9 +38,6 @@ pub(super) enum Unplaced {
     Hole(Hole),
     /// Both histories were read, and they do not show how the branch came to its head.
     Unproved,
-    /// They show it, and only a visit that both can still lack speaks against it. The
-    /// same position in a later read settles that (hgl-ai#7278).
-    Unsettled(Position),
 }
 
 impl From<StatusCode> for Unplaced {
@@ -54,7 +51,7 @@ impl From<Unplaced> for StatusCode {
     fn from(why: Unplaced) -> Self {
         match why {
             Unplaced::Status(status) => status,
-            Unplaced::Hole(_) | Unplaced::Unproved | Unplaced::Unsettled(_) => UPSTREAM,
+            Unplaced::Hole(_) | Unplaced::Unproved => UPSTREAM,
         }
     }
 }
@@ -319,8 +316,6 @@ struct PushRows {
     exact: Vec<(u64, String)>,
     updates: u64,
     anchor: Option<Anchor>,
-    /// As in [`Unplaced::Unsettled`].
-    unsettled: bool,
 }
 
 // An ordinary scan may retire earlier deliveries only before a gap.
@@ -350,16 +345,15 @@ pub(super) async fn current_position(
     signed: Option<u64>,
 ) -> Result<Position, Unplaced> {
     let mut rows = pushes(repo, pr, pull, Source::Current { moved, signed }, progress).await?;
-    let position = Position {
+    // Both histories can still lack a return, so only a signed push ends this.
+    if signed.is_none() && progress.needs_sync {
+        return Err(Unplaced::Unproved);
+    }
+    Ok(Position {
         push: rows.exact.pop().map(|(id, _)| id),
         updates: rows.updates,
         anchor: rows.anchor,
-    };
-    // A signed push ends this wait at once. Its webhook can be lost.
-    if signed.is_none() && (progress.needs_sync || rows.unsettled) {
-        return Err(Unplaced::Unsettled(position));
-    }
-    Ok(position)
+    })
 }
 
 async fn pushes(
@@ -480,10 +474,7 @@ async fn pushes(
         let feed = creation::Feed::new(repo, pr, pull)?;
         let proof = feed.prove_current(&timeline, &targets, progress).await?;
         let Some(proof) = proof.filter(|proof| {
-            // A signed push alone does not settle it.
-            (signed.is_none() || !proof.unsettled)
-                && (proof.updates > progress.updates
-                    || (!moved && proof.updates == progress.updates))
+            proof.updates > progress.updates || (!moved && proof.updates == progress.updates)
         }) else {
             if signed.is_some() {
                 // Incomplete or ambiguous evidence cannot resolve the gap.
@@ -500,7 +491,6 @@ async fn pushes(
             exact,
             updates: proof.updates,
             anchor: Some(proof.anchor),
-            unsettled: proof.unsettled,
         });
     }
     let Some((last, true)) = latest else {

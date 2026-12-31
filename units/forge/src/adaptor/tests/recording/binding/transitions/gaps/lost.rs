@@ -63,46 +63,43 @@ fn stuck(outcome: Handled) -> String {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_second_read_after_the_pause_settles_the_lost_webhook() {
-    let ((bus, clock, _state, ingress), next) = lost_push().await;
-    for _ in 0..2 {
-        let why = stuck(apply(&ingress, &next).await);
-        assert!(why.contains(&format!("{BRANCH} came to {NEXT}")), "{why}");
+/// The Ready is refused, and the line has all of `parts`.
+fn told(outcome: Handled, parts: &[&str]) {
+    let Handled::Refused(why) = outcome else {
+        panic!("not refused: {outcome:?}");
+    };
+    for part in parts {
+        assert!(why.contains(part), "{why}");
     }
-    clock.advance(seconds(59));
-    stuck(apply(&ingress, &next).await);
-    clock.advance(seconds(1));
-    assert_eq!(apply(&ingress, &next).await, Handled::Done);
-    let last = snapshots(&bus).pop().unwrap();
-    assert_eq!(
-        (&last.body["push"], &last.body["whole"]),
-        (&json!(82), &json!(true))
-    );
-    assert!(refused::events(&bus).is_empty());
 }
 
-// What the pause is for: both histories were behind a return of the branch.
+const DISTINCT: &str = "push a distinct commit, then ask Ready again";
+
+// The branch can have gone on to HEAD and back to NEXT, with both histories behind. No
+// time shows that it did not, so 82 is not taken for the push to the live head.
 #[tokio::test(start_paused = true)]
-async fn a_return_that_shows_during_the_pause_is_not_settled_by_it() {
-    let ((bus, clock, state, ingress), next) = lost_push().await;
-    stuck(apply(&ingress, &next).await);
-    clock.advance(seconds(30));
-    {
-        let mut f = state.lock().unwrap();
-        f.ref_updates.extend([HEAD, NEXT]);
-        let rows = f.timeline.as_array_mut().unwrap();
-        rows.extend([push(83, HEAD), push(84, NEXT)]);
-        f.pulls[1]["updated_at"] = json!("2026-12-18T17:00:01Z");
+async fn time_alone_settles_no_possible_return() {
+    for shown in [false, true] {
+        let ((bus, clock, state, ingress), next) = lost_push().await;
+        for pause in [0, 61, 238] {
+            clock.advance(seconds(pause));
+            stuck(apply(&ingress, &next).await);
+        }
+        if shown {
+            let mut f = state.lock().unwrap();
+            f.ref_updates.extend([HEAD, NEXT]);
+            let rows = f.timeline.as_array_mut().unwrap();
+            rows.extend([push(83, HEAD), push(84, NEXT)]);
+        }
+        clock.advance(seconds(1));
+        told(apply(&ingress, &next).await, &[NEXT, DISTINCT]);
+        assert_eq!(snapshots(&bus).len(), 1);
     }
-    clock.advance(seconds(31));
-    stuck(apply(&ingress, &next).await);
-    assert!(!snapshots(&bus).iter().any(|e| e.body["push"] == 82));
 }
 
-// Two moves outran both histories, so only a signed push ended this before.
+// Two moves outran both histories, so only a signed push ends this.
 #[tokio::test(start_paused = true)]
-async fn the_pause_stands_in_for_a_signed_push_that_never_comes() {
+async fn time_alone_stands_in_for_no_signed_push() {
     let (bus, clock, state, ingress) = clocked().await;
     for head in [NEXT, RETURN] {
         at(&ingress, &state, head);
@@ -114,30 +111,56 @@ async fn the_pause_stands_in_for_a_signed_push_that_never_comes() {
         f.ref_updates = vec![NEXT, RETURN];
         f.timeline = json!([push(81, HEAD), push(82, NEXT), push(83, RETURN)]);
     }
-    stuck(apply(&ingress, &last).await);
-    // A restart begins the pause again.
-    let restarted = start(&bus, &state);
-    clock.advance(seconds(60));
-    stuck(apply(&restarted, &last).await);
-    clock.advance(seconds(60));
-    assert_eq!(apply(&restarted, &last).await, Handled::Done);
+    for pause in [0, 61, 238] {
+        clock.advance(seconds(pause));
+        stuck(apply(&ingress, &last).await);
+    }
+    clock.advance(seconds(1));
+    told(apply(&ingress, &last).await, &[RETURN, DISTINCT]);
+    assert_eq!(delivery(&ingress, sync_hook(&state)).await, Ok(()));
+    assert_eq!(apply(&ingress, &last).await, Handled::Done);
     assert_eq!(snapshots(&bus).last().unwrap().body["whole"], true);
 }
 
+// The time in which the forge answers nothing is not the Ready's.
 #[tokio::test(start_paused = true)]
 async fn a_forge_that_is_away_refuses_no_ready() {
-    let (bus, clock, state, ingress) = clocked().await;
-    state.lock().unwrap().first_push();
+    let (_bus, clock, state, ingress) = clocked().await;
     let next = at(&ingress, &state, NEXT);
-    state.lock().unwrap().timeline_unavailable = true;
+    stuck(apply(&ingress, &next).await);
+    clock.advance(seconds(100));
+    state.lock().unwrap().unavailable = true;
     for _ in 0..3 {
-        let why = stuck(apply(&ingress, &next).await);
-        assert!(why.contains("no usable answer"), "{why}");
+        stuck(apply(&ingress, &next).await);
         clock.advance(seconds(400));
     }
-    state.lock().unwrap().timeline_unavailable = false;
-    assert_eq!(apply(&ingress, &next).await, Handled::Done);
-    assert!(refused::events(&bus).is_empty());
+    state.lock().unwrap().unavailable = false;
+    for pause in [0, 199] {
+        clock.advance(seconds(pause));
+        stuck(apply(&ingress, &next).await);
+    }
+    clock.advance(seconds(1));
+    told(apply(&ingress, &next).await, &[NEXT, DISTINCT]);
+}
+
+/// The worker tries what is kept again after its first pause, until the hub has `push`
+/// as the last one of the pull request, which was at `from`.
+async fn resent(ingress: &Arc<Ingress>, clock: &ScriptedClock, from: u64, push: u64) {
+    let hub = ingress.hub.clone();
+    let key = crate::fact::digest(&("demo", None::<u64>, 40, "push"));
+    let mut taken = hub.doc_watch(&format!("doc.forge.last.{key}")).await;
+    let taken = taken.as_mut().unwrap();
+    assert_eq!(taken.next().await.unwrap().unwrap().value, from);
+    let pushed = async { while taken.next().await.unwrap().unwrap().value != push {} };
+    let work = resend::work(ingress.clone());
+    tokio::pin!(work);
+    // It waits for its first pause.
+    assert!(futures::poll!(work.as_mut()).is_pending());
+    clock.advance(seconds(1));
+    tokio::select! {
+        () = &mut work => unreachable!("the worker ended"),
+        () = pushed => (),
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -149,43 +172,36 @@ async fn a_push_notice_that_failed_is_tried_again_until_it_is_taken() {
     state.lock().unwrap().timeline_unavailable = true;
     assert_eq!(delivery(&ingress, hook).await, Err(StatusCode::BAD_GATEWAY));
     state.lock().unwrap().timeline_unavailable = false;
-    let hub = ingress.hub.clone();
-    let key = crate::fact::digest(&("demo", None::<u64>, 40, "push"));
-    let mut taken = hub.doc_watch(&format!("doc.forge.last.{key}")).await;
-    let taken = taken.as_mut().unwrap();
-    assert_eq!(taken.next().await.unwrap().unwrap().value, 81);
-    let pushed = taken.next();
-    let work = resend::work(ingress.clone());
-    tokio::pin!(work, pushed);
-    // It waits for its first pause.
-    assert!(futures::poll!(work.as_mut()).is_pending());
-    clock.advance(seconds(1));
-    tokio::select! {
-        () = &mut work => unreachable!("the worker ended"),
-        doc = &mut pushed => assert_eq!(doc.unwrap().unwrap().value, 82),
-    }
-    let events = snapshots(&bus);
-    assert_eq!(events.last().unwrap().body["push"], 82);
+    resent(&ingress, &clock, 81, 82).await;
+    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 82);
 }
 
-// The forge answers all but the histories.
+// The forge answers all but the histories. However far the attempts are apart, and
+// whatever the Ready waited for before, the time is one.
 #[tokio::test(start_paused = true)]
 async fn histories_that_stay_unread_are_told() {
-    let (bus, clock, state, ingress) = clocked().await;
-    state.lock().unwrap().first_push();
-    let next = at(&ingress, &state, NEXT);
-    state.lock().unwrap().timeline_unavailable = true;
-    for _ in 0..3 {
-        stuck(apply(&ingress, &next).await);
-        clock.advance(seconds(100));
+    for (behind, pauses) in [
+        (false, &[0, 100, 100][..]),
+        (false, &[0, 150]),
+        (true, &[299]),
+    ] {
+        let (_bus, clock, state, ingress) = clocked().await;
+        state.lock().unwrap().first_push();
+        let next = at(&ingress, &state, NEXT);
+        if behind {
+            state.lock().unwrap().pulls[1]["head"]["sha"] = json!(HEAD);
+            stuck(apply(&ingress, &next).await);
+            state.lock().unwrap().pulls[1]["head"]["sha"] = json!(NEXT);
+        }
+        state.lock().unwrap().timeline_unavailable = true;
+        for pause in pauses {
+            clock.advance(seconds(*pause));
+            stuck(apply(&ingress, &next).await);
+        }
+        clock.advance(seconds(300 - pauses.iter().sum::<i64>()));
+        let parts = ["no usable answer", NEXT, "Another commit does not help"];
+        told(apply(&ingress, &next).await, &parts);
     }
-    let Handled::Refused(why) = apply(&ingress, &next).await else {
-        panic!("not refused");
-    };
-    for part in ["no usable answer", NEXT, "Another commit does not help"] {
-        assert!(why.contains(part), "{why}");
-    }
-    drop(bus);
 }
 
 const LAST: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
@@ -197,7 +213,7 @@ fn lost_row(state: &StdMutex<Forge>) {
     f.timeline = json!([push(81, HEAD), push(82, NEXT), push(84, LAST)]);
 }
 
-// As on pull request 7247. The clock does not move, so no pause is in this.
+// As on pull request 7247.
 #[tokio::test(start_paused = true)]
 async fn a_push_with_no_timeline_row_does_not_hold_the_next_ones() {
     // Whether a Ready was at B, and whether the webhook of C comes first.
@@ -290,48 +306,6 @@ async fn a_missing_row_proves_no_repeated_or_unrecorded_head() {
     }
 }
 
-/// The Ready is refused, and the line has all of `parts`.
-fn told(outcome: Handled, parts: &[&str]) {
-    let Handled::Refused(why) = outcome else {
-        panic!("not refused: {outcome:?}");
-    };
-    for part in parts {
-        assert!(why.contains(part), "{why}");
-    }
-}
-
-// Both histories are behind a return for longer than the pause. The operator's rule
-// takes the last activity and the last row at the live head for proof (hgl-ai#7278).
-// The event is of the live head all the same, and what comes later goes on from it.
-#[tokio::test(start_paused = true)]
-async fn a_return_that_both_histories_lack_after_the_pause_is_made_good_later() {
-    let ((bus, clock, state, ingress), next) = lost_push().await;
-    stuck(apply(&ingress, &next).await);
-    // The branch goes to HEAD and back to NEXT, and neither history has it.
-    clock.advance(seconds(61));
-    assert_eq!(apply(&ingress, &next).await, Handled::Done);
-    let last = snapshots(&bus).pop().unwrap();
-    assert_eq!(last.body["push"], 82);
-    assert_eq!(last.env.about.unwrap().head.as_deref(), Some(NEXT));
-    {
-        let mut f = state.lock().unwrap();
-        f.ref_updates.extend([HEAD, NEXT]);
-        let rows = f.timeline.as_array_mut().unwrap();
-        rows.extend([push(83, HEAD), push(84, NEXT)]);
-    }
-    assert_eq!(delivery(&ingress, sync_hook(&state)).await, Ok(()));
-    let last = snapshots(&bus).pop().unwrap();
-    assert_eq!(last.body["push"], 84);
-    assert_eq!(last.env.about.unwrap().head.as_deref(), Some(NEXT));
-    let fresh = fresh_head(&ingress, &state, 85);
-    assert_eq!(apply(&ingress, &fresh).await, Handled::Done);
-    let last = snapshots(&bus).pop().unwrap();
-    assert_eq!(
-        (&last.body["push"], &last.body["whole"]),
-        (&json!(85), &json!(true))
-    );
-}
-
 #[tokio::test(start_paused = true)]
 async fn restarts_do_not_put_off_the_word_on_an_unproved_head() {
     let (bus, clock, state, ingress) = clocked().await;
@@ -343,7 +317,7 @@ async fn restarts_do_not_put_off_the_word_on_an_unproved_head() {
     }
     clock.advance(seconds(1));
     let outcome = apply(&start(&bus, &state), &next).await;
-    told(outcome, &[NEXT, "push a distinct commit"]);
+    told(outcome, &[NEXT, DISTINCT]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -424,19 +398,6 @@ async fn an_older_push_notice_leaves_a_newer_one_that_failed() {
         }
         // The newer one is tried again until it is taken.
         state.lock().unwrap().timeline_unavailable = false;
-        let key = crate::fact::digest(&("demo", None::<u64>, 40, "push"));
-        let hub = ingress.hub.clone();
-        let mut taken = hub.doc_watch(&format!("doc.forge.last.{key}")).await;
-        let taken = taken.as_mut().unwrap();
-        let newer = async { while taken.next().await.unwrap().unwrap().value != 83 {} };
-        let work = resend::work(ingress.clone());
-        tokio::pin!(work);
-        // Each waits for its first pause.
-        assert!(futures::poll!(work.as_mut()).is_pending());
-        clock.advance(seconds(1));
-        tokio::select! {
-            () = &mut work => unreachable!("the worker ended"),
-            () = newer => (),
-        }
+        resent(&ingress, &clock, if older { 82 } else { 81 }, 83).await;
     }
 }
