@@ -683,34 +683,63 @@ async fn the_pin_of_the_readme_takes_a_unit_out_of_the_first_orders() {
     running.stop().await.unwrap();
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Left {
+    /// The hub still has the wanted landing.
+    Wanted,
+    Neither,
+    /// Only a later copy of the wanted one, and the set does not know its place.
+    Copy,
+    /// Another landing has the place that the set knows, as in a stream made again.
+    Another,
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_landing_that_the_hub_dropped_is_older_only_than_one_that_it_still_has() {
-    for wanted_dropped in [false, true] {
+async fn a_dropped_landing_of_the_installed_version_proves_nothing() {
+    for left in [Left::Wanted, Left::Neither, Left::Copy, Left::Another] {
         let farm = Farm::new(false).await;
-        farm.manifest("builder", 3, "");
-        let installed = farm.landing_at("builder", 3).await;
-        let record = results::built("builder", &version(3), &build("builder", 3), &installed.id);
-        farm.result(record).await;
+        farm.land("builder", 1).await;
         farm.land("builder", 2).await;
-        farm.installed(&[("builder", 3)]).await;
+        farm.installed(&[("builder", 2)]).await;
         let running = farm.start().await;
-        let wanted = farm.tick().await.landing("builder", &version(2)).unwrap();
+        let p = farm.tick().await;
         running.stop().await.unwrap();
-        forget_landing(&farm, 3).await;
-        farm.hub.remove(&installed.place);
-        if wanted_dropped {
-            farm.hub.remove(&hgl_ai_kit::Place::new("EVT", wanted));
+        without_the_landing(&farm).await;
+        let place = |n| hgl_ai_kit::Place::new("EVT", p.landing("builder", &version(n)).unwrap());
+        let wanted = farm.hub.connect("deploy").read_at(&place(1)).await;
+        let wanted = wanted.unwrap().unwrap();
+        farm.hub.remove(&place(2));
+        if left != Left::Wanted {
+            farm.hub.remove(&place(1));
+        }
+        if left == Left::Copy {
+            forget_landing(&farm, 1).await;
+            // The hub takes an ID again after a day.
+            farm.clock.advance(chrono::Duration::days(2));
+            let copy = Draft::new("evt.lander.landed", wanted.body.clone());
+            let copy = copy
+                .id(&wanted.env.id)
+                .about(wanted.env.about.clone().unwrap());
+            let copy = farm.as_("lander").publish(copy).await.unwrap();
+            assert!(copy.place.seq > place(2).seq);
+        }
+        if left == Left::Another {
+            let other = farm.landing_at("tester", 3).await.place.seq;
+            let hub = farm.as_("deploy");
+            let mut doc = hub.doc_get(SET).await.unwrap().unwrap();
+            doc.value["places"]["landings"]["builder"][version(1)] = json!(other);
+            hub.doc_update(SET, doc.value, doc.revision).await.unwrap();
         }
 
         let running = farm.start().await;
         let p = farm.tick().await;
-        if wanted_dropped {
-            let why = &p.stalled["builder"];
-            assert!(p.flight.is_none() && p.ways.is_empty());
-            assert!(why.ends_with("the hub has the landing of neither"), "{why}");
-        } else {
-            assert_eq!(ordered(&p).1, version(2));
-        }
+        let why = p.stalled.get("builder");
+        assert!(p.flight.is_none() && p.ways.is_empty(), "{left:?}");
+        let why = why.unwrap_or_else(|| panic!("{left:?}"));
+        assert!(
+            why.ends_with("the hub no longer has its landing"),
+            "{left:?} {why}"
+        );
         running.stop().await.unwrap();
     }
 }
@@ -812,4 +841,69 @@ async fn a_newer_host_is_named_beside_the_order_or_the_fault_of_another() {
             running.stop().await.unwrap();
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_host_that_keeps_its_version_is_named_whatever_their_order() {
+    // Version 3 has no known landing, 2 is newer than the wanted 1, and 0 can roll.
+    for hosts in [["a", "b", "c"], ["c", "b", "a"], ["b", "c", "a"]] {
+        for proven in [true, false] {
+            let farm = Farm::new(true).await;
+            farm.land("builder", 0).await;
+            farm.manifest("builder", 1, "");
+            if proven {
+                farm.land("builder", 1).await;
+            } else {
+                farm.land_untested("builder", 1).await;
+            }
+            farm.land("builder", 2).await;
+            farm.installed(&[("builder", 2)]).await;
+            let running = farm.start().await;
+            farm.tick().await;
+            running.stop().await.unwrap();
+            without_the_landing(&farm).await;
+            for (host, n) in hosts.iter().zip([3, 2, 0]) {
+                let key = format!("doc.deploy.host.{host}");
+                farm.host(&key, &[("builder", n)]).await;
+            }
+
+            let running = farm.start().await;
+            let p = farm.tick().await;
+            let why = &p.stalled["builder"];
+            let [unknown, newer, _] = hosts;
+            for part in [
+                format!("installed is newer: {} on {newer} ", version(2)),
+                format!("installed is newer: {} on demo ", version(2)),
+                format!("cannot tell if {} on {unknown} ", version(3)),
+            ] {
+                assert!(why.contains(&part), "{part}: {why}");
+            }
+            assert_eq!(p.has_next(), proven, "{why}");
+            assert!(p.ways.is_empty(), "{:?}", p.ways);
+            running.stop().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_set_that_the_service_cannot_read_keeps_no_old_preview() {
+    let farm = Farm::new(true).await;
+    farm.land("builder", 1).await;
+    farm.land("builder", 2).await;
+    farm.installed(&[("builder", 1)]).await;
+    let running = farm.start().await;
+    assert!(farm.tick().await.has_next());
+    running.stop().await.unwrap();
+    let hub = farm.as_("deploy");
+    let mut doc = hub.doc_get(SET).await.unwrap().unwrap();
+    doc.value["orders"] = json!("many");
+    hub.doc_update(SET, doc.value, doc.revision).await.unwrap();
+    assert!(Plan::load(&hub).await.is_err());
+
+    let running = farm.start().await;
+    let set = hub.doc_get(SET).await.unwrap().unwrap().value;
+    assert!(set["would"].is_null());
+    // The rest is as it was, for who repairs it.
+    assert_eq!(set["orders"], "many");
+    running.stop().await.unwrap();
 }

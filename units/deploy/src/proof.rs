@@ -128,12 +128,9 @@ pub struct Plan {
     #[serde(skip)]
     pub turn: Option<String>,
     // Of this round, see `stays`: unit and installed version to why nobody can tell when that
-    // landed, the older ones (unit, installed, wanted) whose place is not known, and the
-    // hosts with their units and installed versions.
+    // landed, and the hosts with their units and installed versions.
     #[serde(skip)]
     pub doubts: Map<(String, String), String>,
-    #[serde(skip)]
-    pub older: Set<(String, String, String)>,
     #[serde(skip)]
     pub running: Vec<(String, String, Option<String>)>,
     // Of this round, too: unit to the platforms of the hosts that run it.
@@ -1798,7 +1795,6 @@ impl Proof<'_> {
     /// the newest.
     pub(crate) async fn find_installed(&self, p: &mut Plan, hosts: impl Iterator<Item = &Host>) {
         p.doubts.clear();
-        p.older.clear();
         for (unit, r) in hosts.flat_map(|h| &h.units) {
             let (Some(installed), Some(wanted)) = (&r.installed, p.wanted.get(unit).cloned())
             else {
@@ -1807,48 +1803,31 @@ impl Proof<'_> {
             if wanted == *installed {
                 continue;
             }
-            let of = (unit.clone(), installed.clone());
-            match self.compare(p, unit, installed, &r.build, &wanted).await {
-                Ok(false) => {}
-                Ok(true) => {
-                    p.older.insert((of.0, of.1, wanted));
-                }
-                Err(e) => {
-                    p.doubts.insert(of, format!("{e:#}"));
-                }
+            if let Err(e) = self.find_both(p, unit, installed, &r.build, &wanted).await {
+                let of = (unit.clone(), installed.clone());
+                p.doubts.insert(of, format!("{e:#}"));
             }
         }
     }
 
-    // True: the installed one is the older one, though its place is not known. False: the
-    // places of both are. An error: nobody can tell.
-    async fn compare(
+    // Only the places of both landings say which one is older. A landing that the hub has
+    // dropped came before what is left, but what is left of the other one can be a copy.
+    async fn find_both(
         &self,
         p: &mut Plan,
         unit: &str,
         installed: &str,
         build: &str,
         wanted: &str,
-    ) -> Result<bool> {
-        let gone = p.landing(unit, installed).is_none()
-            && self.installed_gone(p, unit, installed, build).await?;
-        let at = self.wanted_landing(p, unit, wanted).await?;
-        if gone {
-            // The hub drops its oldest events first, so what it no longer had came before
-            // what it still has. Read after the other one, and by its place: a copy of the
-            // landing can have come later.
-            let place = hgl_ai_kit::Place::new(hgl_ai_kit::hub::EVENTS, at);
-            let there = self.hub.read_at(&place).await?;
-            ensure!(
-                there.is_some_and(|m| m.env.kind == "evt.lander.landed"),
-                "the hub has the landing of neither"
-            );
+    ) -> Result<()> {
+        if p.landing(unit, installed).is_none() {
+            self.installed_landing(p, unit, installed, build).await?;
         }
-        Ok(gone)
+        self.wanted_landing(p, unit, wanted).await
     }
 
     // An older set has no place of its landings.
-    async fn wanted_landing(&self, p: &mut Plan, unit: &str, wanted: &str) -> Result<u64> {
+    async fn wanted_landing(&self, p: &mut Plan, unit: &str, wanted: &str) -> Result<()> {
         let builds = p.builds.iter();
         let builds = builds.filter(|(_, a)| a.unit == unit && a.version == wanted);
         let builds: Vec<_> = builds.map(|(id, _)| id.clone()).collect();
@@ -1865,19 +1844,20 @@ impl Proof<'_> {
             };
             failed = found.err().or(failed);
         }
-        p.landing(unit, wanted).ok_or_else(|| {
-            failed.unwrap_or_else(|| anyhow::anyhow!("no landing of {wanted} is known"))
-        })
+        match failed {
+            _ if p.landing(unit, wanted).is_some() => Ok(()),
+            Some(e) => Err(e),
+            None => bail!("no landing of {wanted} is known"),
+        }
     }
 
-    // The hub no longer has its landing. Else the set now has the place.
-    async fn installed_gone(
+    async fn installed_landing(
         &self,
         p: &mut Plan,
         unit: &str,
         installed: &str,
         build: &str,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let key = format!("doc.builder.build.{build}");
         let doc = self.schemas.doc(self.hub, &key, "doc.builder.build.v2");
         let d = doc.await?.value;
@@ -1887,11 +1867,10 @@ impl Proof<'_> {
         );
         self.find_origin(p, &d).await?;
         let gone = p.origins.get(build).is_some_and(|o| o.place.is_none());
-        ensure!(
-            gone || p.landing(unit, installed).is_some(),
-            "build {build} names an event that did not land it"
-        );
-        Ok(gone && p.landing(unit, installed).is_none())
+        let known = p.landing(unit, installed).is_some();
+        ensure!(known || !gone, "the hub no longer has its landing");
+        ensure!(known, "build {build} names an event that did not land it");
+        Ok(())
     }
 
     // An error: the record or the hub does not say where it landed.

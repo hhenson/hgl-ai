@@ -307,6 +307,7 @@ async fn beside_roles() -> (Fleet, hgl_ai_kit::Running) {
     declare(&f, &[(MAIN, "bridge", "consumes")]);
     // The landing copies this manifest.
     declare(&f, &[(MAIN, "roles", "provides")]);
+    inputs::land(&f, FIRST, OLD, "roles").await;
     landings::land(&f, &["roles"]).await;
     let next = landings::NEXT;
     let mut b = landings::build(&f, BUILD, landings::NEW_BUILD, next, next).await;
@@ -358,7 +359,7 @@ async fn an_observed_provider_counts_as_installed_and_gets_no_order() {
     assert!(f.tick().await.flight.is_none());
     // The same version in `units` does.
     let build = "20261218-160000-444444";
-    f.record("roles", OLD, build, DROPPED).await;
+    f.record("roles", OLD, build, FIRST).await;
     change(&f, |host| {
         host.as_object_mut().unwrap().remove("observed");
         let mut roles = host["units"]["bridge"].clone();

@@ -89,9 +89,9 @@ mod ways;
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
 const BASE: &str = "20261218-160000-000000";
-// The landing of OLD, which asked for that build, and one that the hub has dropped.
+// The landing of OLD, which asked for that build, and an earlier one.
 const LANDED_OLD: &str = "01JFH000000000000000000110";
-const DROPPED: &str = "01JFH000000000000000000100";
+const FIRST: &str = "01JFH000000000000000000100";
 // The event that asked for each artifact, by the builder's example.
 const LANDED: &str = "01JFH000000000000000000120";
 const BUILD: &str = "20261218-161000-2b3c4d";

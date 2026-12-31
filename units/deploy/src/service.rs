@@ -245,30 +245,21 @@ impl Deploy {
         Ok((p, rev))
     }
 
-    // Status shows what the set has, so no preview of an earlier start may be left in it.
-    // A save that another process wins is tried again on what that one wrote.
+    // Status shows what the set has, so no preview of an earlier start may be left in it, also
+    // where this service cannot read the rest. A save that another process wins is tried
+    // again on what that one wrote.
     async fn forget_preview(&self, h: &dyn Hub) -> hgl_ai_kit::hub::Result<()> {
-        loop {
-            let saved = async {
-                let (mut p, rev) = Plan::load(h).await?;
-                if p.would.is_some() && self.refresh(&mut p) {
-                    p.save(h, rev).await?;
-                }
-                anyhow::Ok(())
-            };
-            match saved.await {
-                Err(e) if conflict(&e) => {}
-                Err(e) => match e.downcast::<hgl_ai_kit::HubError>() {
-                    Ok(e) => return Err(e),
-                    // Each event says so again.
-                    Err(e) => {
-                        tracing::warn!(error = %e, "cannot read the deploy set");
-                        return Ok(());
-                    }
-                },
-                Ok(()) => return Ok(()),
+        while let Some(mut set) = h.doc_get(SET).await? {
+            let would = set.value.as_object_mut().and_then(|v| v.remove("would"));
+            if would.is_none() {
+                break;
+            }
+            match h.doc_update(SET, set.value, set.revision).await {
+                Err(HubError::Conflict { .. }) => {}
+                saved => return saved.map(|_| ()),
             }
         }
+        Ok(())
     }
 
     async fn reduce(&self, h: &dyn Hub) -> Result<()> {
@@ -851,24 +842,25 @@ impl Deploy {
                         }
                         // What is wrong with an older version matters only to the hosts
                         // that can still get it.
-                        let (mut stays, mut lacks) = (None, false);
                         let wanted = p.wanted.get(&unit).filter(|_| signed_target.is_none());
-                        for (name, host) in &hosts {
-                            let Some((r, wanted)) = host.units.get(&unit).zip(wanted) else {
-                                continue;
-                            };
-                            match p.stays(name, &unit, r.installed.as_ref(), wanted) {
-                                Some(why) => stays = Some(why),
-                                None => lacks |= r.installed.as_ref() != Some(wanted),
-                            }
-                        }
+                        let stays = wanted.and_then(|v| p.all_stay(&hosts, &unit, v));
+                        let lacks = hosts.iter().any(|(name, host)| {
+                            host.units
+                                .get(&unit)
+                                .zip(wanted)
+                                .is_some_and(|(r, wanted)| {
+                                    let installed = r.installed.as_ref();
+                                    installed != Some(wanted)
+                                        && p.stays(name, &unit, installed, wanted).is_none()
+                                })
+                        });
                         match stays {
                             Some(why) if !lacks => {
                                 p.stalled.insert(unit, why);
                             }
                             Some(why) => {
                                 p.stalled
-                                    .insert(unit, format!("{e}. On another host, {why}"));
+                                    .insert(unit, format!("{e}. On other hosts, {why}"));
                                 stalled.get_or_insert(e);
                             }
                             None => {
@@ -933,15 +925,12 @@ impl Deploy {
             let (mut runs, mut away) = (false, None);
             // Said beside what the round finds on the other hosts, whichever comes first.
             let requested = forced || roll.is_some_and(|r| r.signed.is_some());
-            let mut units = hosts
-                .iter()
-                .filter_map(|(name, host)| Some((name, host.units.get(&unit)?)));
-            let stays = units.find_map(|(name, r)| {
-                p.stays(name, &unit, r.installed.as_ref(), &version)
-                    .filter(|_| !requested)
-            });
+            let stays = match requested {
+                true => None,
+                false => p.all_stay(&hosts, &unit, &version),
+            };
             let beside = |why: &str| match &stays {
-                Some(stays) => format!("{why}. On another host, {stays}"),
+                Some(stays) => format!("{why}. On other hosts, {stays}"),
                 None => why.to_owned(),
             };
             if let Some(stays) = &stays {

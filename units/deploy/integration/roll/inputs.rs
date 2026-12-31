@@ -7,7 +7,7 @@ const PACKED_RUN: &str = "20261218-170001-123456";
 const NEXT_BUILD: &str = "20261218-180001-123456";
 const EARLIER: &str = "landed-earlier";
 
-async fn land(f: &Fleet, id: &str, version: &str, unit: &str) {
+pub(super) async fn land(f: &Fleet, id: &str, version: &str, unit: &str) {
     let mut m = example("lander/evt.lander.landed.v1.examples/ok/by-rules");
     m["body"]["merge"]["resulting_main"] = json!(version);
     m["body"]["merge"]["merge_commit"] = json!(version);
@@ -375,7 +375,7 @@ async fn a_late_landing_is_compared_with_an_input_that_was_read_before_it() {
     })
     .await;
     let build = "20261218-160000-555555";
-    f.record("release", OLD, build, DROPPED).await;
+    f.record("release", OLD, build, LANDED_OLD).await;
     let h = f.hub("deploy");
     let mut host = h.doc_get(HOST).await.unwrap().unwrap();
     host.value["units"]["release"]["build"] = json!(build);

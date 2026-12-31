@@ -89,16 +89,37 @@ impl Plan {
         }
         let asked = self.roll_of(unit).is_some_and(|(v, _)| v == wanted);
         let known = |v| self.landing(unit, v).is_some();
-        let of = (unit.to_owned(), installed.clone(), wanted.to_owned());
-        if asked || known(installed) && known(wanted) || self.older.contains(&of) {
+        if asked || known(installed) && known(wanted) {
             return None;
         }
-        let why = self.doubts.get(&(of.0, of.1));
+        let why = self.doubts.get(&(unit.to_owned(), installed.clone()));
         let why = why.map_or("not looked up yet", String::as_str);
         Some(format!(
             "cannot tell if {installed} on {host} landed after {wanted}, \
              roll that one by request: {why}"
         ))
+    }
+
+    /// `stays` of each host with the unit, those with a newer version first.
+    pub(crate) fn all_stay(
+        &self,
+        hosts: &Map<String, Host>,
+        unit: &str,
+        wanted: &str,
+    ) -> Option<String> {
+        let units = hosts
+            .iter()
+            .filter_map(|(name, h)| Some((name, h.units.get(unit)?)));
+        let (mut newer, mut unknown) = (Vec::new(), Vec::new());
+        for (name, r) in units {
+            let installed = r.installed.as_ref();
+            if let Some(why) = self.stays(name, unit, installed, wanted) {
+                let known = installed.is_some_and(|v| self.installed_newer(unit, v, wanted));
+                if known { &mut newer } else { &mut unknown }.push(why);
+            }
+        }
+        newer.append(&mut unknown);
+        (!newer.is_empty()).then(|| newer.join("; "))
     }
 
     /// The hosts with a unit that this round found, for what is judged once it is over.
