@@ -71,6 +71,7 @@ use crate::way::is_late;
 
 mod direct;
 mod held;
+pub mod maintenance;
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
 pub const API_PREFIX: &str = "JS.HUB.API";

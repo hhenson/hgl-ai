@@ -560,8 +560,23 @@ delivery that a unit retries in its own queue stays with that unit.
 
 After acknowledgement the memory hub purges only revisions older than `past`
 for that key, checking the bucket generation under the same lock. JetStream
-cannot bind a filtered purge to a bucket generation. The kit warns and leaves
-those revisions in place on JetStream (hgl-ai#7594).
+cannot bind a filtered purge to a bucket generation. Unit clients warn and
+leave those revisions for administrator maintenance (hgl-ai#7594).
+
+Enable `hub::nats::maintenance::BucketMaintenance` only when every replacement
+and restore of a document bucket uses the same protocol. With the hub admin
+context, call `acquire` for the unit before replacement and `finish` only
+after confirmation. A separate persistent stream `MAINT_doc_<unit>` holds
+the lock. Never expire it. After interruption, exclude the previous holder
+and drain outstanding operations before manually removing an abandoned lock.
+No unit needs a stream purge grant.
+
+For cleanup, acquire the same lock and call `reclaim` for each history with a cursor and the
+configured nonzero record budget. It releases the lock on success. Start at
+zero, resume at each returned cursor and repeat from zero on a later pass
+to revisit pending acknowledgements. Only a settled consumer floor permits
+trimming before `past`. Only the coordinator's evidence part keys lose their
+`PURGE` markers, through the observed sequence (hgl-ai#7489).
 
 The one-call harness holds the unit to what its `unit.toml` consumes: it reads the events
 and documents named there, a note, and its own unit's names, and a read beyond that is
