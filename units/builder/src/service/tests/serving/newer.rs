@@ -67,6 +67,23 @@ impl Site {
         r
     }
 
+    /// What the kit keeps of the first request for the build `id`.
+    async fn first_place(&self, id: &str, seq: u64) {
+        let route = json!({"host":"host-a","passed":true,"from":{"stream":"REQ","seq":seq}});
+        let name = format!("doc.builder.request-host.req.builder.run.ask-{id}");
+        self.h.doc_create(&name, route).await.unwrap();
+    }
+
+    /// The queued record that a builder from before `asked_order` made for `m`.
+    async fn left_before(&self, m: &Message) {
+        let mut row = self.row(m).await;
+        row.as_object_mut().unwrap().remove("asked_order");
+        self.h
+            .doc_create(&key(m.body["id"].as_str().unwrap()), row)
+            .await
+            .unwrap();
+    }
+
     async fn take(&self, m: &Message) -> Reply {
         self.worker.request(self.h.clone(), m).await.unwrap()
     }
@@ -294,9 +311,7 @@ async fn a_retry_is_as_old_as_its_ask() {
 #[tokio::test(start_paused = true)]
 async fn a_passed_copy_has_the_place_of_its_original() {
     let site = Site::of_authors(0).await;
-    let route = json!({"host":"host-a","passed":true,"from":{"stream":"REQ","seq":1}});
-    let name = format!("doc.builder.request-host.req.builder.run.ask-{OLD}");
-    site.h.doc_create(&name, route).await.unwrap();
+    site.first_place(OLD, 1).await;
     site.take(&ask(NEW, HEAD, |_| {})).await;
     site.take(&ask_at(7, OLD, &other_head(), |_| {})).await;
     site.replaced(OLD).await;
@@ -332,4 +347,80 @@ async fn an_ask_that_does_not_get_its_id_ends_nothing() {
     assert_eq!(site.saved(OLD).await["status"], "queued");
     site.worker.quiesce();
     site.worker.drained().await;
+}
+
+/// The builder before this one took the newer ask, and the older one was still on its way.
+#[tokio::test(start_paused = true)]
+async fn a_delayed_older_ask_does_not_end_a_newer_build_from_before_the_upgrade() {
+    for known in [true, false] {
+        let site = Site::of_authors(0).await;
+        site.first_place(OLD, 1).await;
+        if known {
+            site.first_place(NEW, 2).await;
+        }
+        site.left_before(&ask(NEW, HEAD, |_| {})).await;
+        site.worker.reconcile_runs(site.h.clone()).await.unwrap();
+        // The passed copy has a later place than either.
+        site.take(&ask_at(7, OLD, &other_head(), |_| {})).await;
+        if known {
+            site.replaced(OLD).await;
+        } else {
+            // Nothing tells which is newer, so neither ends the other.
+            let old = site.saved(OLD).await;
+            assert_eq!(old["status"], "queued", "{old}");
+            let by = site.worker.superseded(site.h.as_ref(), &old).await;
+            assert_eq!(by.unwrap(), None);
+        }
+        let new = site.saved(NEW).await;
+        assert_eq!(new["status"], "queued", "{new}");
+        assert!(!site.worker.active.lock().unwrap()[NEW].is_cancelled());
+        site.worker.quiesce();
+        site.worker.drained().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_older_build_from_before_the_upgrade_ends_and_so_does_its_retry() {
+    let site = Site::of_authors(0).await;
+    let h = site.h.as_ref();
+    site.first_place(OLD, 1).await;
+    site.left_before(&ask(OLD, &other_head(), |_| {})).await;
+    // A retry that the former builder made of it.
+    let mut retry = site.saved(OLD).await;
+    retry["id"] = OTHER.into();
+    h.doc_create(&key(OTHER), retry).await.unwrap();
+    site.worker.reconcile_runs(site.h.clone()).await.unwrap();
+    site.take(&ask(NEW, HEAD, |_| {})).await;
+    site.replaced(OLD).await;
+    site.replaced(OTHER).await;
+    assert_eq!(site.saved(NEW).await["status"], "queued");
+    site.worker.quiesce();
+    site.worker.drained().await;
+}
+
+/// Somebody wanted the ID of the newer build, and stopped before it saw that build.
+#[tokio::test(start_paused = true)]
+async fn a_stranded_reservation_does_not_hide_the_newer_build() {
+    for status in ["queued", "pass"] {
+        let site = Site::of_authors(0).await;
+        let h = site.h.as_ref();
+        let mut new = site.row(&ask(NEW, HEAD, |_| {})).await;
+        new["status"] = status.into();
+        new["published"] = (status == "pass").into();
+        h.doc_create(&key(NEW), new).await.unwrap();
+        let note = format!("doc.builder.reserved.{NEW}");
+        let other = json!({"replaces":null,"again_of":null,"ask":"another"});
+        let wanted = json!({"for":other,"held":false});
+        h.doc_create(&note, wanted).await.unwrap();
+        site.take(&ask(OLD, &other_head(), |_| {})).await;
+        site.replaced(OLD).await;
+        let again = again(OLD, "operator");
+        let refused = site.worker.request(site.h.clone(), &again).await;
+        assert_eq!(refused.unwrap_err().to_string(), superseded::reason(NEW));
+        assert!(h.doc_get(&note).await.unwrap().is_none());
+        // The one that wanted it goes on, and finds the ID taken.
+        assert!(!ids::hold(h, NEW, &other).await.unwrap());
+        assert_eq!(site.saved(NEW).await["status"], status);
+        site.worker.drained().await;
+    }
 }

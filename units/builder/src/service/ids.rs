@@ -82,13 +82,6 @@ pub(super) async fn keeps(h: &dyn Hub, r: &Value) -> Result<bool> {
     Ok(true)
 }
 
-/// Whether the ID of the record `r` is its own beyond doubt, for one who only reads it. Before
-/// [`keeps`] has said so to its writer, the record may still be withdrawn.
-pub(super) async fn is_own(h: &dyn Hub, r: &Value) -> Result<bool> {
-    let kept = h.doc_get(&note(field(r, "id")?)).await?;
-    Ok(kept.is_none_or(|d| d.value["for"] == identity(r)))
-}
-
 /// Whether a build that is still to be made should not begin with `id`.
 pub(super) async fn is_kept(h: &dyn Hub, id: &str) -> Result<bool> {
     Ok(h.doc_get(&note(id)).await?.is_some())
