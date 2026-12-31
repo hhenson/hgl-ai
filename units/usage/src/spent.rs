@@ -8,13 +8,13 @@
 use anyhow::{Result, bail};
 use hgl_ai_kit::clock::parse_stamp;
 use hgl_ai_kit::hub::{is_host, is_seat};
-use hgl_ai_kit::{About, Draft, EventStep, Hub, HubError, Message, Place, Revision, Seat, Time};
+use hgl_ai_kit::{About, Draft, Hub, HubError, Message, Place, Revision, Seat, StreamState, Time};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::record::{Runtime, UsageRecord, check_account, check_profile, check_stamp};
-use crate::task::{Bound, Task, TaskUsage};
+use crate::task::{Bound, Earlier, Task, TaskUsage};
 use crate::{schema, store};
 
 pub const SPENT: &str = "evt.usage.spent";
@@ -288,8 +288,7 @@ async fn resolve_account(
     Ok(Some((rec.account.clone(), rec.profile.clone())))
 }
 
-/// A pending publication is conditional on the stream still ending at `after`.
-/// Even a sender held beyond the duplicate window can only fill that one slot.
+/// An uncertain send can only be after the tail sampled before publication.
 #[derive(Serialize, Deserialize)]
 struct Receipt {
     stream: Time,
@@ -301,16 +300,32 @@ fn receipt_name(id: &str) -> String {
     format!("doc.usage.spent-receipt.{id}")
 }
 
-/// Import pre-receipt publications once. No index of unrelated event IDs is retained.
+const HISTORY: &str = "doc.usage.spent-history";
+
+/// The previous version can still publish after startup. Extend the import
+/// through a fixed tail on a miss, without waiting for a quiet event stream.
 pub(crate) async fn migrate(hub: &dyn Hub) -> Result<()> {
-    const HISTORY: &str = "doc.usage.spent-history";
-    if hub.doc_get(HISTORY).await?.is_some() {
+    let cursor = hub.doc_get(HISTORY).await?;
+    let state = hub.stream_state(SPENT).await?;
+    let stream = state.created;
+    let after = cursor
+        .as_ref()
+        .filter(|doc| doc.value["stream"] == json!(stream))
+        .and_then(|doc| doc.value["through"].as_u64());
+    if after == Some(state.last) {
         return Ok(());
     }
-    let stream = hub.stream_state(SPENT).await?.created;
-    let mut earlier = crate::task::Earlier::open(hub, &[SPENT]).await?;
+    let mut earlier = refusals(&state, after.unwrap_or_default());
     while let Some(msg) = earlier.next(hub).await? {
         if !msg.env.id.starts_with("allowance-spent-") {
+            continue;
+        }
+        let key = receipt_name(&msg.env.id);
+        let held = hub.doc_get(&key).await?;
+        if held
+            .as_ref()
+            .is_some_and(|doc| doc.value["stream"] == json!(stream) && doc.value["sent"] == true)
+        {
             continue;
         }
         let receipt = Receipt {
@@ -318,25 +333,42 @@ pub(crate) async fn migrate(hub: &dyn Hub) -> Result<()> {
             after: msg.place.seq - 1,
             sent: true,
         };
-        match hub
-            .doc_create(&receipt_name(&msg.env.id), json!(receipt))
-            .await
-        {
-            Ok(_) | Err(HubError::Conflict { .. }) => {}
-            Err(e) => return Err(e.into()),
-        }
+        // A racing writer can only have installed its own receipt. A pending
+        // one checks its own range independently of the import cursor.
+        store::put_rev(hub, &key, held.as_ref(), json!(receipt)).await?;
     }
     anyhow::ensure!(
         hub.stream_state(SPENT).await?.created == stream,
         "event stream replaced during spent migration"
     );
-    match hub
-        .doc_create(HISTORY, json!({"through": earlier.tail.seq}))
-        .await
-    {
-        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
-        Err(e) => Err(e.into()),
+    store::put_rev(
+        hub,
+        HISTORY,
+        cursor.as_ref(),
+        json!({"stream":stream,"through":state.last}),
+    )
+    .await?;
+    Ok(())
+}
+
+fn refusals(state: &StreamState, after: u64) -> Earlier {
+    Earlier::between(&[SPENT], after, Place::new(&state.stream, state.last))
+}
+
+/// A retry may have published anywhere after the reservation. Only a matching
+/// spent event confirms it. An unreadable range cannot authorize a second send.
+async fn confirmed(hub: &dyn Hub, state: &StreamState, after: u64, id: &str) -> Result<bool> {
+    let mut earlier = refusals(state, after);
+    while let Some(msg) = earlier.next(hub).await? {
+        if msg.env.id == id {
+            return Ok(true);
+        }
     }
+    anyhow::ensure!(
+        earlier.gone == 0 && earlier.unread == 0,
+        "cannot confirm spent publication {id} after {after}"
+    );
+    Ok(false)
 }
 
 /// Publish `evt.usage.spent.v1` if `msg` is a validated `evt.bridge.turn` (v2 or v3) ending
@@ -350,49 +382,37 @@ pub async fn publish_if_spent(hub: &dyn Hub, msg: &Message) -> Result<bool> {
     let id = event_id(&turn.turn_id, &turn.at);
     let key = receipt_name(&id);
     let mut published = false;
-    let mut draft = None;
+    let mut draft: Option<Draft> = None;
+    let mut imported = false;
+    let mut contested = false;
     loop {
         let held = hub.doc_get(&key).await?;
-        // Do not depend on today's login to confirm an earlier publication.
-        // Resolve new refusals before sampling the tail for the conditional send.
-        if held.is_none() && draft.is_none() {
-            draft = prepare(hub, &turn, &id).await?;
-            if draft.is_none() {
-                return Ok(false);
-            }
-        }
         let state = hub.stream_state(SPENT).await?;
-        if let Some(doc) = &held {
-            let receipt: Receipt = serde_json::from_value(doc.value.clone())?;
-            if receipt.stream == state.created {
-                if receipt.sent {
+        let receipt = held
+            .as_ref()
+            .map(|doc| serde_json::from_value::<Receipt>(doc.value.clone()))
+            .transpose()?;
+        if let Some(receipt) = receipt.filter(|r| r.stream == state.created) {
+            if receipt.sent {
+                return Ok(published);
+            }
+            if confirmed(hub, &state, receipt.after, &id).await? {
+                let done = Receipt {
+                    sent: true,
+                    ..receipt
+                };
+                if store::put_rev(hub, &key, held.as_ref(), json!(done))
+                    .await?
+                    .is_some()
+                {
                     return Ok(published);
                 }
-                if state.last > receipt.after {
-                    let after = Place::new(&state.stream, receipt.after);
-                    let through = Place::new(&state.stream, receipt.after + 1);
-                    match hub
-                        .event_next(&[SPENT.to_owned()], &after, &through)
-                        .await?
-                    {
-                        EventStep::Event(msg) if msg.env.id == id => {
-                            let done = Receipt {
-                                sent: true,
-                                ..receipt
-                            };
-                            if store::put_rev(hub, &key, held.as_ref(), json!(done))
-                                .await?
-                                .is_some()
-                            {
-                                return Ok(published);
-                            }
-                            continue;
-                        }
-                        EventStep::Event(_) | EventStep::Passed(_) => {}
-                        _ => bail!("cannot confirm spent publication {id} at {through}"),
-                    }
-                }
+                continue;
             }
+        } else if !imported && hub.doc_get(HISTORY).await?.is_some() {
+            migrate(hub).await?;
+            imported = true;
+            continue;
         }
         let Some(event) = &draft else {
             draft = prepare(hub, &turn, &id).await?;
@@ -409,15 +429,20 @@ pub async fn publish_if_spent(hub: &dyn Hub, msg: &Message) -> Result<bool> {
         let Some(rev) = store::put_rev(hub, &key, held.as_ref(), json!(pending)).await? else {
             continue;
         };
-        let sent = match hub
-            .publish(event.clone().expected_events_tail(state.last))
-            .await
-        {
+        // Fence a delayed sender when possible. If unrelated traffic takes
+        // the slot, reconcile first and then append under the deterministic
+        // ID without requiring the whole stream to stand still.
+        let send = if contested {
+            event.clone()
+        } else {
+            event.clone().expected_events_tail(state.last)
+        };
+        let sent = match hub.publish(send).await {
             Ok(sent) => sent,
-            // Reconcile a new reservation that lost the slot. If a recovery
-            // send also loses, let the kit redeliver instead of chasing a busy
-            // event stream under the service lock.
-            Err(HubError::Conflict { .. }) if held.is_none() => continue,
+            Err(HubError::Conflict { .. }) if !contested => {
+                contested = true;
+                continue;
+            }
             Err(e) => return Err(e.into()),
         };
         if hub.stream_state(SPENT).await?.created != state.created {

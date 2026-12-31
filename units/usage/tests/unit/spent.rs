@@ -545,9 +545,7 @@ async fn replay_and_restart_never_emit_duplicate_spent_events() {
     assert_eq!(b.spent_events().len(), 1);
 }
 
-#[tokio::test]
-async fn a_new_refusal_and_its_replay_need_no_stream_wide_id_lookup() {
-    let b = bench();
+async fn refusal(b: Bench) -> (Bench, Message) {
     b.account(
         "acct-1",
         "host-a",
@@ -563,6 +561,12 @@ async fn a_new_refusal_and_its_replay_need_no_stream_wide_id_lookup() {
             spent_worker_turn(Some("claude-a")),
         )
         .await;
+    (b, msg)
+}
+
+#[tokio::test]
+async fn a_new_refusal_and_its_replay_need_no_stream_wide_id_lookup() {
+    let (b, msg) = refusal(bench()).await;
     let hub = super::fail_read(&b.ctx, "fetch");
     assert!(spent::publish_if_spent(hub.as_ref(), &msg).await.unwrap());
     assert!(!spent::publish_if_spent(hub.as_ref(), &msg).await.unwrap());
@@ -571,22 +575,7 @@ async fn a_new_refusal_and_its_replay_need_no_stream_wide_id_lookup() {
 
 #[tokio::test]
 async fn an_uncertain_spent_send_survives_the_window_but_not_stream_replacement() {
-    let b = bench();
-    b.account(
-        "acct-1",
-        "host-a",
-        account_reading("host-a", "claude-a", "5e1f0c2a9b77", None),
-    )
-    .await;
-    let msg = b
-        .publish(
-            "evt.bridge.turn",
-            2,
-            "turn-1",
-            "host-a",
-            spent_worker_turn(Some("claude-a")),
-        )
-        .await;
+    let (b, msg) = refusal(bench()).await;
     let hub = b.ctx.hub.as_ref();
     let id = spent::event_id(
         msg.body["id"].as_str().unwrap(),
@@ -610,32 +599,56 @@ async fn an_uncertain_spent_send_survives_the_window_but_not_stream_replacement(
 }
 
 #[tokio::test]
-async fn upgrade_imports_a_spent_event_from_before_receipts() {
-    let b = bench();
-    b.account(
-        "acct-1",
-        "host-a",
-        account_reading("host-a", "claude-a", "5e1f0c2a9b77", None),
-    )
-    .await;
-    let msg = b
-        .publish(
-            "evt.bridge.turn",
-            2,
-            "turn-1",
-            "host-a",
-            spent_worker_turn(Some("claude-a")),
-        )
-        .await;
-    let hub = b.ctx.hub.as_ref();
-    assert!(spent::publish_if_spent(hub, &msg).await.unwrap());
-    let key = format!("doc.usage.spent-receipt.{}", b.spent_events()[0].env.id);
-    let receipt = hub.doc_get(&key).await.unwrap().unwrap();
-    hub.doc_delete(&key, receipt.revision).await.unwrap();
-    b.clock.advance(chrono::Duration::days(3));
-    let running = hgl_ai_usage::start(b.ctx.hub.clone()).await.unwrap();
-    running.stop().await.unwrap();
-    assert!(hub.doc_get(&key).await.unwrap().is_some());
-    assert!(!spent::publish_if_spent(hub, &msg).await.unwrap());
+async fn upgrade_imports_legacy_spent_before_and_after_the_initial_scan() {
+    for late in [false, true] {
+        let b = bench();
+        if late {
+            let running = hgl_ai_usage::start(b.ctx.hub.clone()).await.unwrap();
+            running.stop().await.unwrap();
+        }
+        let (b, msg) = refusal(b).await;
+        let hub = b.ctx.hub.as_ref();
+        // Leave the event alone, as an instance without receipts would.
+        assert!(spent::publish_if_spent(hub, &msg).await.unwrap());
+        let key = format!("doc.usage.spent-receipt.{}", b.spent_events()[0].env.id);
+        let receipt = hub.doc_get(&key).await.unwrap().unwrap();
+        hub.doc_delete(&key, receipt.revision).await.unwrap();
+        b.clock.advance(chrono::Duration::days(3));
+        if !late {
+            let running = hgl_ai_usage::start(b.ctx.hub.clone()).await.unwrap();
+            running.stop().await.unwrap();
+            assert!(hub.doc_get(&key).await.unwrap().is_some());
+        }
+        assert!(!spent::publish_if_spent(hub, &msg).await.unwrap());
+        assert_eq!(b.spent_events().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn unrelated_events_at_publication_do_not_stall_spent() {
+    let (b, msg) = refusal(bench()).await;
+    let send = b.svc.handle(&b.ctx, &msg);
+    tokio::pin!(send);
+    let first = b.bus.gate("publish:evt.usage.spent");
+    let second = b.bus.gate("publish:evt.usage.spent");
+    tokio::select! {
+        () = first.reached() => {}
+        _ = &mut send => panic!("missed first publication"),
+    }
+    b.ctx
+        .hub
+        .publish(Draft::new("evt.usage.cost", json!({})))
+        .await
+        .unwrap();
+    first.open();
+    let result = tokio::select! {
+        () = second.reached() => {
+            b.ctx.hub.publish(Draft::new("evt.usage.cost",json!({}))).await.unwrap();
+            second.open();
+            send.await
+        }
+        result = &mut send => result,
+    };
+    assert_eq!(result, Handled::Done);
     assert_eq!(b.spent_events().len(), 1);
 }

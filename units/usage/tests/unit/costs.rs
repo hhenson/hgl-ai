@@ -1569,6 +1569,8 @@ async fn failed_corrective_delete_recovers_on_redelivery_and_restart() {
         ));
         assert!(b.cost("demo", 41).await.is_none());
 
+        // A restart overlaps the delayed create. It cannot retire that writer.
+        cost::settle_pending(b.ctx.hub.as_ref()).await.unwrap();
         // Permit the stale create (after=1) and fail the corrective delete.
         b.bus.cut("doc.usage.cost.demo.41", 1);
         g_replay.open();
@@ -1745,4 +1747,24 @@ async fn settled_restart_skips_unchanged_private_pr_state() {
     let hub = super::fail_read(&b.ctx, key);
     cost::settle_pending(hub.as_ref()).await.unwrap();
     assert!(hub.fail_get.lock().unwrap().is_some());
+}
+
+#[tokio::test]
+async fn legacy_publisher_can_resurrect_an_empty_pr_after_migration() {
+    let b = bench();
+    let hub = b.ctx.hub.as_ref();
+    cost::settle_pending(hub).await.unwrap();
+    hub.doc_create("doc.usage.cost-pr.demo.41", json!({"repo":"demo","pr":41}))
+        .await
+        .unwrap();
+    hub.doc_create("doc.usage.cost.demo.41", json!({"repo":"demo","pr":41}))
+        .await
+        .unwrap();
+    cost::settle_pending(hub).await.unwrap();
+    assert!(
+        hub.doc_get("doc.usage.cost.demo.41")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

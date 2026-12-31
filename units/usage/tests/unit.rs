@@ -1716,6 +1716,10 @@ async fn f3_pending_rewrite_after_target_write_never_replays_over_newer_state() 
         hub: Arc::new(hub.clone()),
     };
 
+    // A previous version can still write an unindexed journal after startup.
+    let running = hgl_ai_usage::start(ctx.hub.clone()).await.unwrap();
+    running.stop().await.unwrap();
+
     // Case 1: rewrite A stops after target write; rewrite B runs; redelivered A cannot revert B.
     let r = reading("host-f3a", "f3-acct-a", "20261218T160000Z");
     let base = record_from(&r, 10);
@@ -1733,12 +1737,6 @@ async fn f3_pending_rewrite_after_target_write_never_replays_over_newer_state() 
     hub.doc_update(&target, a_val.clone(), before_rev)
         .await
         .unwrap();
-    hub.doc_create(
-        &format!("doc.usage.rewrite-pending.{target}.ov-f3-a"),
-        json!(true),
-    )
-    .await
-    .unwrap();
     hub.doc_create(
         &rewrite_doc_name("ov-f3-a"),
         json!({
@@ -1786,12 +1784,6 @@ async fn f3_pending_rewrite_after_target_write_never_replays_over_newer_state() 
     hub.doc_update(&target2, c_val.clone(), before2_rev)
         .await
         .unwrap();
-    hub.doc_create(
-        &format!("doc.usage.rewrite-pending.{target2}.ov-f3-c"),
-        json!(true),
-    )
-    .await
-    .unwrap();
     hub.doc_create(
         &rewrite_doc_name("ov-f3-c"),
         json!({
@@ -3490,4 +3482,44 @@ async fn a_reading_skips_another_accounts_finished_rewrite() {
     other.login = "codex-b".into();
     give(&bus, &svc, &ctx, &other, "other-reading").await;
     assert!(fault.fail_get.lock().unwrap().is_some());
+}
+
+#[tokio::test]
+async fn losing_the_account_cas_settles_the_winners_lost_ack_before_rebase() {
+    let (bus, hub, svc, ctx) = fixture();
+    let r = reading("host-a", "competing", "20261218T160000Z");
+    give(&bus, &svc, &ctx, &r, "initial").await;
+    let target = usage_doc_name(r.runtime, &r.account);
+    let (a, first) = rewrite_req("first", "codex", &r.account, 5.0, "20261218T200000Z");
+    let (b, second) = rewrite_req("second", "codex", &r.account, 90.0, "20261218T210000Z");
+    let fault = fail_read(&ctx, "unused");
+    *fault.lose_update_ack.lock().unwrap() = Some(target.clone());
+    let mut other = ctx.clone();
+    other.hub = fault;
+    let writer = UsageService::default();
+    let gate = bus.gate(&format!("create:{}", rewrite_doc_name("first")));
+    let one = writer.way_or_later(&other, &a, &first);
+    tokio::pin!(one);
+    tokio::select! {
+        () = gate.reached() => {}
+        _ = &mut one => panic!("first request passed its journal create"),
+    }
+    let update = bus.gate(&format!("put:{target}"));
+    let two = svc.way_or_later(&ctx, &b, &second);
+    tokio::pin!(two);
+    tokio::select! {
+        () = update.reached() => {}
+        _ = &mut two => panic!("second request passed its account update"),
+    }
+    gate.open();
+    assert!(one.await.is_none());
+    update.open();
+    assert!(matches!(two.await, Some(hgl_ai_kit::WayOutcome::Done(_))));
+    let rev = hub.doc_get(&target).await.unwrap().unwrap().revision;
+    assert!(matches!(
+        writer.way_or_later(&ctx, &a, &first).await,
+        Some(hgl_ai_kit::WayOutcome::Done(_))
+    ));
+    assert_eq!(stored(&hub, &r).await.buckets[0].used_pct, 90.0);
+    assert_eq!(hub.doc_get(&target).await.unwrap().unwrap().revision, rev);
 }

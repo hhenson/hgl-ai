@@ -27,7 +27,7 @@ use crate::fold::{
     AccountReading, FoldOutcome, advance_override_place, apply_rewrite, fold_reading,
     parse_override_item,
 };
-use crate::record::{UsageBucket, rewrite_doc_name, usage_doc_name};
+use crate::record::{UsageBucket, UsageRecord, rewrite_doc_name, usage_doc_name};
 use crate::rollup;
 use crate::schema;
 use crate::seat;
@@ -157,6 +157,47 @@ async fn clear_pending(hub: &dyn Hub, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The hold proves the account write even if its writer lost the acknowledgement
+/// or predates the pending index. Record that proof before replacing any window.
+/// A caller that saw pending work must reload before using its snapshot.
+async fn settle_observed(hub: &dyn Hub, record: &UsageRecord, revision: Revision) -> Result<bool> {
+    for id in store::held_requests(record) {
+        let key = rewrite_doc_name(id);
+        let Some((
+            rev,
+            RewriteJournal::Pending {
+                target,
+                request_id,
+                before,
+                after,
+                ..
+            },
+        )) = read_journal_opt(hub, &key).await?
+        else {
+            continue;
+        };
+        anyhow::ensure!(
+            target == record.doc_name() && request_id == *id,
+            "mismatched rewrite journal {key}"
+        );
+        let done = RewriteJournal::Done {
+            changed: Changed {
+                before: Some(before),
+                after: Some(after),
+                revision: Some(revision.0),
+                ..Changed::default()
+            },
+        };
+        match hub.doc_update(&key, serde_json::to_value(done)?, rev).await {
+            Ok(_) => clear_pending(hub, &format!("{}{id}", pending_prefix(&target))).await?,
+            Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 impl UsageService {
     pub fn with_seat_days(seat_days: NonZeroUsize) -> Self {
         Self::with_cache(seat_days, rollup::MAX_PUBLIC_BYTES)
@@ -234,8 +275,13 @@ impl UsageService {
             // Another instance can have made a rewrite since and stopped before its journal
             // says so. This reading may end its hold, the only other sign that it was made
             // (hgl-ai#7296).
-            if current.as_ref().is_some_and(|(r, _)| r.operator.is_some()) {
+            if let Some((record, revision)) = &current
+                && record.operator.is_some()
+            {
                 self.settle_pending(hub, &name).await?;
+                if settle_observed(hub, record, *revision).await? {
+                    continue;
+                }
             }
             let forgotten = store::read_forgotten_for(hub, &reading.account).await?;
             let is_prev_forgotten = current
@@ -537,10 +583,21 @@ impl UsageService {
                 } => (target, request_id, buckets, before_rev, before, after),
             };
             let next = if let Some(doc) = hub.doc_get(&target).await? {
-                let applied = store::parse_record(&target, doc.value.clone())
-                    .ok()
-                    .and_then(|r| r.operator)
-                    .is_some_and(|op| op.windows.iter().any(|w| w.request == request_id));
+                let observed = store::parse_record(&target, doc.value.clone()).ok();
+                let applied = observed
+                    .as_ref()
+                    .is_some_and(|record| store::held_requests(record).any(|id| id == &request_id));
+                // Even the original snapshot may contain an unindexed hold. A
+                // failed account CAS can also reveal a newer, competing rewrite.
+                if !applied
+                    && let Some(record) = &observed
+                    && settle_observed(hub, record, doc.revision).await?
+                {
+                    (journal_rev, journal) = read_journal_opt(hub, journal_key)
+                        .await?
+                        .with_context(|| format!("journal {journal_key} disappeared"))?;
+                    continue;
+                }
                 if doc.revision.0 == before_rev || applied {
                     // A lost acknowledgement leaves Pending intact. On redelivery
                     // the hold proves the write even if a label changed since.

@@ -2541,13 +2541,22 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
     }
 }
 
-/// Import interrupted deletes from before publishers kept markers, once.
-async fn migrate_pending(hub: &dyn Hub) -> Result<()> {
-    const MIGRATED: &str = "doc.usage.cost-pending-migrated";
-    if hub.doc_get(MIGRATED).await?.is_some() {
-        return Ok(());
-    }
-    for key in hub.doc_keys(PR_STATE_PREFIX).await? {
+/// Legacy writers do not leave markers. Compare names only, excluding PRs
+/// with permanent evidence. A run link and a head-only escape can disappear,
+/// so neither can certify that a projection will stay nonempty.
+async fn settle_unmarked(hub: &dyn Hub) -> Result<()> {
+    const PUBLIC: &str = "doc.usage.cost.";
+    const PERMANENT: &str = "doc.usage.cost-permanent.";
+    let permanent: BTreeSet<_> = hub.doc_keys(PERMANENT).await?.into_iter().collect();
+    for output in hub.doc_keys(PUBLIC).await? {
+        let Some(suffix) = output.strip_prefix(PUBLIC) else {
+            continue;
+        };
+        let proof = format!("{PERMANENT}{suffix}");
+        if permanent.contains(&proof) {
+            continue;
+        }
+        let key = format!("{PR_STATE_PREFIX}{suffix}");
         let Some(doc) = hub.doc_get(&key).await? else {
             continue;
         };
@@ -2555,20 +2564,30 @@ async fn migrate_pending(hub: &dyn Hub) -> Result<()> {
             tracing::warn!(key, "skipping an unreadable cost-pr state during settle");
             continue;
         };
-        if !state.repo.is_empty() && may_be_empty(&state) {
+        if state.repo.is_empty() || pr_state_name(&state.repo, state.pr)? != key {
+            continue;
+        }
+        if !state.pr_events.is_empty()
+            || !state.receipts.is_empty()
+            || !state.direct_escaped.is_empty()
+            || state.landed.is_some()
+            || !state.explicit_tasks.is_empty()
+            || !state.inferred_tasks.is_empty()
+        {
+            match hub.doc_create(&proof, json!(true)).await {
+                Ok(_) | Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        } else if may_be_empty(&state) {
             publish_pr(hub, &state.repo, state.pr)
                 .await?
                 .map_err(anyhow::Error::msg)?;
         }
     }
-    match hub.doc_create(MIGRATED, json!(true)).await {
-        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
-        Err(e) => Err(e.into()),
-    }
+    Ok(())
 }
 
 pub async fn settle_pending(hub: &dyn Hub) -> Result<()> {
-    migrate_pending(hub).await?;
     for name in hub.doc_keys(PENDING).await? {
         let Some(doc) = hub.doc_get(&name).await? else {
             continue;
@@ -2576,6 +2595,11 @@ pub async fn settle_pending(hub: &dyn Hub) -> Result<()> {
         let (repo, pr): (String, u64) = serde_json::from_value(doc.value)?;
         let (_, state) = load::<PrState>(hub, &pr_state_name(&repo, pr)?).await?;
         if !state.repo.is_empty() && may_be_empty(&state) {
+            // A create can be in flight even after another publisher deleted
+            // the output. Only its writer can retire this marker while absent.
+            if hub.doc_get(&cost_doc_name(&repo, pr)?).await?.is_none() {
+                continue;
+            }
             publish_pr(hub, &repo, pr)
                 .await?
                 .map_err(anyhow::Error::msg)?;
@@ -2587,7 +2611,8 @@ pub async fn settle_pending(hub: &dyn Hub) -> Result<()> {
         .clear(hub)
         .await?;
     }
-    Ok(())
+    // Also covers a late create after its snapshot looked nonempty above.
+    settle_unmarked(hub).await
 }
 
 /// Once: count the events that the hub still has from before usage folded `doc.usage.cost`,

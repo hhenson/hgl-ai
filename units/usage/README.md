@@ -186,9 +186,11 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   (never the bridge login), roles absent from `doc.usage.cost.v1` are omitted, and models
   over 128 characters are cut with a SHA-256 suffix as in `doc.usage.seat.v1`.
 - The first start counts what the hub still has; `doc.usage.cost-history` marks it done.
-- Startup checks private PRs once for interrupted deletes. After
-  `doc.usage.cost-pending-migrated`, it checks only `doc.usage.cost-pending.*`.
-  Last-link changes and concurrent creates keep separate markers until reconciled.
+- Last-link changes and concurrent creates keep separate `doc.usage.cost-pending.*`
+  markers. Startup retains evidence for a delayed create while its output is absent.
+  Older writers leave no marker. To catch those creates too, startup compares public
+  names with `doc.usage.cost-permanent.*` and reads private state for candidates.
+  Only irreversible links or events can establish that a PR cannot become empty.
 
 ## Quota refusals
 
@@ -211,9 +213,11 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   publication rather than emitting an invalid event.
 - The event id is `allowance-spent-<24 hex>` (SHA-256 of `<turn_id>\0<ended_at>`),
   recorded in `doc.usage.spent-receipt.<id>` with the event stream creation time.
-  The first upgrade imports retained refusals once. A send names the expected
-  stream tail. After a lost acknowledgement only the next slot can hold that
-  send, even past the duplicate window. A missing slot leaves the outcome uncertain.
+  Startup and receipt misses import spent events since the saved stream position
+  to cover older writers during a roll. The first send checks the stream tail.
+  If other traffic wins that place, usage checks for the refusal through a fixed
+  tail and retries by ID without requiring a quiet stream. After a lost reply
+  it checks the whole uncertain range, even past the duplicate window.
 
 ## Per-model and per-host records
 
@@ -296,8 +300,9 @@ one instance alone would leave:
 - A place counts only in the stream that gave it. Where the hub's events are made again and
   the documents stay, a task's figures are stated in the new stream at its next event.
 - A rewrite indexes its journal under `doc.usage.rewrite-pending.<target>.<id>`
-  before writing the account. A reading checks that target again before dropping a
-  hold. Startup also recovers journals left before indexing. The kit retries a
+  before writing the account. Readings and competing rewrites also settle the
+  request IDs in the observed hold before replacing it, even for older writers.
+  Startup recovers journals left before indexing. The kit retries a
   deferred rewrite with the same request ID after a hub failure.
 - A quota refusal counts by the account that is known when its turn is read. The hub gives
   the instances one event at a time, so the readings before it are in.
