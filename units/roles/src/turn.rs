@@ -665,6 +665,15 @@ impl Checkout {
     fn handoff(&self, j: &Job, end: &Value, asked: Value) -> Value {
         let mut role =
             json!({"turn":j.turn_id,"head":end["head"],"commits":end["commits"],"asked":asked});
+        // For the task's next host: its tree has no record of this branch. A test writer's or
+        // a debugger's checkout is a copy, on a probe branch.
+        if !j.test_writer()
+            && !j.debugs()
+            && let Some(branch) = &self.file.branch
+        {
+            role["branch"] = json!(branch);
+            role["host"] = json!(j.binding.host);
+        }
         if end["pushed"] != true {
             role["owed"] = true.into();
             role["head"] = json!(
@@ -1037,6 +1046,7 @@ async fn execute(
     let result = match made {
         // An ended make can have taken the tree: free it below.
         _ if control.ended().is_some() => Err(anyhow::anyhow!("ended before the run")),
+        Err(e) if e.is::<launch::Interrupted>() => Err(e),
         Ok(made) => run_held(env, j, &made, (&runs, idle), out, control).await,
         Err(e) => {
             let way = match e.downcast_ref::<launch::Refusal>().map(|r| r.code.as_str()) {

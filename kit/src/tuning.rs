@@ -26,6 +26,9 @@ pub const MOST_RECEIPTS: u32 = 64;
 /// The most `load_volumes`. Each look at a volume has a thread of its own.
 pub const MOST_VOLUMES: u32 = 64;
 
+/// The least `note_reader_idle_s`, 14 days: longer than a task waits.
+pub const LEAST_NOTE_READER_IDLE_S: u32 = 14 * 24 * HOUR_S;
+
 const HOUR_S: u32 = 3600;
 /// The key that is taken and is no figure.
 const NO_EFFECT: &str = "held_notes";
@@ -44,7 +47,8 @@ pub struct Tuning {
     pub debt_retry_s: u32,
     /// A cleared worker's inbox closes after this many beats with no note.
     pub quiet_beats: u32,
-    /// How long a seat's note reader may have no bridge pulling from it.
+    /// The hub removes a seat's note reader that no bridge has pulled from for this
+    /// long. At least [`LEAST_NOTE_READER_IDLE_S`].
     pub note_reader_idle_s: u32,
     /// What a bound worker does now is stated at once when it changes, and
     /// again after this many beats without a change. Every reader of the event
@@ -128,7 +132,7 @@ impl Default for Tuning {
             close_again_s: 30,
             debt_retry_s: HOUR_S,
             quiet_beats: 10,
-            note_reader_idle_s: 14 * 86_400,
+            note_reader_idle_s: LEAST_NOTE_READER_IDLE_S,
             state_beats: 20,
             late_note_s: 30,
             hub_retry_s: 2,
@@ -185,12 +189,12 @@ impl Tuning {
         let zero = self.rows().into_iter().find(|(_, value)| *value == 0);
         let wrong = if let Some((key, _)) = zero {
             format!("{key} is 0")
-        } else if self.note_reader_idle_s < 14 * 86_400 {
-            "note_reader_idle_s is under 14 days".into()
         } else if self.hub_retry_s > BEAT_S {
             format!("hub_retry_s is over {BEAT_S}, the beat")
         } else if self.seat_lease_s < LEAST_LEASE_S {
             format!("seat_lease_s is under {LEAST_LEASE_S}, so a seat could have two bridges")
+        } else if self.note_reader_idle_s < LEAST_NOTE_READER_IDLE_S {
+            format!("note_reader_idle_s is under {LEAST_NOTE_READER_IDLE_S}, 14 days")
         } else if self.return_after() > ACK_WAIT {
             // The next start keeps the order of what came before it for no longer.
             format!(
@@ -267,6 +271,10 @@ impl Tuning {
         Duration::from_secs(self.return_after_s.into())
     }
 
+    pub fn note_reader_idle(&self) -> Duration {
+        Duration::from_secs(self.note_reader_idle_s.into())
+    }
+
     pub fn hub_retry(&self) -> TimeDelta {
         TimeDelta::seconds(self.hub_retry_s.into())
     }
@@ -341,6 +349,8 @@ mod tests {
             "hub_retry_s = 30",
             "seat_lease_s = 120",
             "seat_lease_s = 121",
+            "note_reader_idle_s = 1209600",
+            "note_reader_idle_s = 1209601",
             "return_after_s = 300",
             "load_every_s = 600",
             "load_history_every_s = 300",
@@ -369,6 +379,10 @@ mod tests {
         for (bad, why) in [
             ("hub_retry_s = 31", "hub_retry_s is over 30"),
             ("seat_lease_s = 119", "seat_lease_s is under 120"),
+            (
+                "note_reader_idle_s = 1209599",
+                "note_reader_idle_s is under 1209600",
+            ),
             ("return_after_s = 301", "return_after_s is over 300"),
             ("load_every_s = 601", "load_every_s is over load_history"),
             ("load_history_every_s = 299", "load_history_s is over"),

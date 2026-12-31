@@ -408,15 +408,8 @@ pub(super) async fn start(
         }
         let sweep_bus = bridge.bus.clone();
         let sweep_data = bridge.opts.data_dir.clone();
-        let sweep = async move {
-            let clock = sweep_bus.hub.clock();
-            loop {
-                if let Err(error) = bound::sweep_readers(&sweep_bus, &sweep_data).await {
-                    tracing::warn!(%error, "could not sweep note readers");
-                }
-                clock.until(clock.now() + chrono::Duration::days(1)).await;
-            }
-        };
+        let sweep_file = bridge.opts.file.clone();
+        let sweep = bound::sweep_readers(&sweep_bus, &sweep_data, sweep_file.as_deref());
         let served = tokio::select! {
             _ = sweep => unreachable!("the note reader sweep runs until the bridge stops"),
             served = bridge.serve_inbox(rules, rx, stopped) => served,
@@ -899,7 +892,7 @@ impl Bridge {
         doc.revision = Some(live.revision);
         doc.writing = None;
         drop(doc);
-        bound::remove_reader(&bus, name, &format!("control-{name}"), true).await;
+        bound::retire_reader(&bus, name, &format!("control-{name}"), true).await;
         self.retire(seat.doc, seat._lock).await
     }
 

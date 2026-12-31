@@ -347,13 +347,25 @@ sides of it (#4545). It does not if a later row is a push to that commit, since
 the rows can be out of order. The pending batch
 saves both the timeline position and the branch update count.
 
-Each verified position also saves its place in the activity feed. A
-later read stops there, so its cost does not grow with the age of the
-PR. The rows of the newest page are read again, since a row can appear
+Each verified position saves the creation second and activity ID, in
+that order. The adaptor rebuilds older ID-only positions. A later read
+stops at the saved pair and requires the timeline to confirm any unpublished
+push. The rows of the newest page are read again, since a row can appear
 late. If the read limit comes before the saved place, the timeline must
 show no closure since then and no push that the feed rows do not explain.
-A PR that was bound before this place was saved needs one full read.
-Rows that arrive during a read do not end it. A read with no saved place ends
+Scans and deliveries queue a background read for each open local PR.
+Periodic reads refresh it. Ready waits for a queued first read even
+when the head moves. The worker saves a position before any pending
+moves so Ready can still prove them. It keeps the matching close and
+reopen evidence until the saved push passes the reopen. It spends no
+push receipt.
+The first walk catches up with a second pass and saves its place only
+if the PR cursor is unchanged. Ready reports a failed proof once, even
+if a periodic read has already queued its retry.
+When a page moves, the reader finds the last row it took and continues
+after it. A changed row at that ID contradicts the read. The warning
+names the failure and the number of pages requested.
+A read with no saved place ends
 at the PR's creation if the PR's own row is missing, and at the creation of its
 task if the branch has no earlier row. A task's branch must not be older.
 
@@ -1466,6 +1478,49 @@ a label (`open_issues`), asked of the forge each time and not of a copy (hgl-ai#
 
 Other requests are answered while it waits for the forge.
 
+## A roll
+
+An adaptor that starts while another one has the webhook address is a standby
+(`src/adaptor/standby.rs`, #7291). It is up and answers health. It takes no webhook, event
+or other request and writes nothing on the forge. A request that the hub gives it goes back
+and comes again after `return_after_s`.
+
+1. It first reads the kinds of event for which no place is saved, such as those that are new
+   in its version. That is all of EVT and can take many minutes, in which the first adaptor
+   works on. Until it is done the health check `standby` fails and says `reads EVT for KIND,
+   at N of M`, so under `Type=notify` the service manager is not told that it is ready.
+   `TimeoutStartSec` has to allow for that: a read that is cut begins again.
+   If the first one still reads such a kind itself, the place that is saved first counts for
+   both.
+2. Then `standby` is ok, and the first one can be stopped. At SIGTERM that one finishes its
+   message or request within `[kit] stop_for`, and takes webhooks meanwhile. Then it answers
+   each new one with 503 at once, and has `drain_s` for those that have begun. It has the
+   address until it ends. Its workers are cut where they are: what they do is in documents,
+   and the next one goes on from there. Keep `stop_for` and `drain_s` together under
+   `TimeoutStopSec`.
+3. The standby binds the address, reads what came since, publishes `up` again with a new ID
+   and takes the queue.
+
+A webhook that comes in that drain gets 503. One between the end of the first one and the
+bind finds no listener. One that comes before the read is done waits. The scan of the open
+items then states what such a webhook told, but for an inline review comment and a comment on a
+closed item.
+
+SIGTERM ends a standby at once. If the address cannot be bound for another reason than that
+it is in use, the adaptor ends with the error. If another program has it, the adaptor waits
+as a standby: it cannot tell the two apart. If the address is free at the start there is no
+standby, and health answers only once all of EVT that is due is read.
+
+```toml
+[forge.standby]
+look_again_ms = 200   # the address is tried again after this (1 to 60000)
+return_after_s = 1    # a request that it gives back comes again after this (1 to 300)
+drain_s = 10          # at a stop, webhooks that have begun have so long to end (1 to 60)
+```
+
+The table is read again at each use. A value that is not valid leaves the last good ones in
+force, and the standby's health check `standby-settings` shows them.
+
 ## Webhooks
 
 The listener serves during recovery and the open issue and PR scan.
@@ -1572,6 +1627,7 @@ remain on #2392.
 `--features integration` the integration binary also tests the HTTP transport
 on loopback and runs the program against JetStream and a loopback API
 fixture, including restart and redelivery, and a worker's issue search and new issue
-as its bridge asks for them, and a triage seat's list, `show` and `close`. The receiver tests start a real Forgejo
+as its bridge asks for them, and a triage seat's list, `show` and `close`, and
+two programs on one webhook address. The receiver tests start a real Forgejo
 with a protected `main` and play the lander. The release test binaries embed
 the contract fixtures and hub layout for use outside a checkout.

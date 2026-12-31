@@ -1026,7 +1026,8 @@ impl Local {
     /// Recipe sources (hgl-ai#636) where steps run unconfined: the same staging, its
     /// children unconfined. A step could change a shared tree, so the verified archives
     /// are cached under `<root>/sources/` and each build extracts its own copy into a
-    /// directory it claims in `<build>/hgl-ai-sources/`, kept until its cleanup.
+    /// directory per source that it claims in `<build>/hgl-ai-sources/`, kept until its
+    /// cleanup.
     fn plain_sources(
         &self,
         ws: &Workspace,
@@ -1044,8 +1045,7 @@ impl Local {
             limits: super::source::LIMITS,
         };
         let archives = super::source::archive_dir(&self.sources_dir())?;
-        // This build's own directory, beside any other build sharing the build directory.
-        let claim = super::source::claim(&Path::new(&ws.build).join("hgl-ai-sources"))?;
+        let base = Path::new(&ws.build).join("hgl-ai-sources");
         let mut runner = |cmd: &Command, log: &Path, run: &Path, phase| match self.launcher.start(
             if phase == super::source::Phase::Download {
                 "fetch"
@@ -1061,23 +1061,40 @@ impl Local {
                 ..StepRun::default()
             },
         };
-        let staged = super::source::stage(
-            sources,
-            &super::source::Store::PerBuild {
-                archives: &archives,
-                out: &claim.dir,
-            },
-            &tools,
-            &mut super::source::PlainRuns(claim.runs.clone()),
-            log_dir,
-            cancel,
-            &mut runner,
-        )?;
+        let mut holds = Vec::new();
+        let staged = super::source::per_digest(sources, log_dir, |source| {
+            // This build's own directory, beside any other build sharing the build
+            // directory. One for each digest, so that its path does not depend on what
+            // else the build stages.
+            let claim = super::source::claim(&base, &source.sha256)?;
+            let staged = super::source::stage(
+                std::slice::from_ref(source),
+                &super::source::Store::PerBuild {
+                    archives: &archives,
+                    out: &claim.dir,
+                },
+                &tools,
+                &mut super::source::PlainRuns(claim.runs.clone()),
+                log_dir,
+                cancel,
+                &mut runner,
+            )?;
+            holds.push((ws.build.clone(), claim.hold));
+            Ok(staged)
+        })?;
         self.source_holds
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((ws.build.clone(), claim.hold));
+            .extend(holds);
         Ok(staged)
+    }
+
+    /// Give up what [`Self::plain_sources`] claimed for `ws`. The next claim removes it.
+    fn release_sources(&self, ws: &Workspace) {
+        self.source_holds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(build, _)| *build != ws.build);
     }
 }
 
@@ -1401,6 +1418,7 @@ impl Local {
     /// checkout or a removal, until the lock is dropped.
     pub(super) fn lock_clone(&self, clone: &str) -> Result<crate::lock::FileLock, HostError> {
         // A file beside the clone: across processes (a builder and `build shell`).
+        let _idle = crate::service::suspend_budget();
         crate::lock::FileLock::lock(Path::new(&format!("{clone}.lock")))
             .map_err(|e| HostError::Failed(format!("locking {clone}: {e}")))
     }
@@ -1746,7 +1764,11 @@ impl Executor for Local {
         cancel: &Cancel,
         waiting: &mut dyn FnMut(Option<crate::build::AdmissionWait>),
     ) -> Result<Option<(String, String)>, String> {
-        hgraph_sdk::ensure(self, ws, recipe, opts, compiler, cancel, waiting)
+        let sdk = hgraph_sdk::ensure(self, ws, recipe, opts, compiler, cancel, waiting);
+        // The SDK is complete and no step has a source yet. A step's copy of a source that
+        // the SDK used gets the path that it has in a build without this (hgl-ai#7522).
+        self.release_sources(ws);
+        sdk
     }
 
     fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
@@ -2251,10 +2273,7 @@ cargo fetch --offline --locked --target "$host""#;
     }
 
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
-        self.source_holds
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(build, _)| *build != ws.build);
+        self.release_sources(ws);
         if ws.slot
             && ws.clone.is_none()
             && self.generation().is_some()

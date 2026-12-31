@@ -52,6 +52,11 @@ is due. The coordinator publishes it after saving the refusal and before
 clearing the step timer. The health check `task-documents` names the tasks
 that wait, and does not fail.
 
+Each wait or retry list has its own watch. If a watch ends or a read or
+wake fails, the coordinator logs the list key and error. After
+`accounts_look_seconds` it opens that watch again and reads the saved list.
+The other watches continue (#7471).
+
 A task takes a place of `tasks_in_hand` while its implementor is bound or about
 to be bound, with a turn running or not, until the task ends or the worker is
 cleared. So a blocked task with a bound implementor holds its place, but for
@@ -384,7 +389,8 @@ copies that row to its own document, preserving replay and closure history.
 Oversized pool, task and PR records use ordered references to immutable
 `doc.coordinator.evidence.*` parts. Large comparisons stay separate from
 writer history. Each document stages its own parts before the revision
-change. The successful writer reclaims obsolete parts and leftovers
+change, and before the first of them `doc.coordinator.staged.*`, which says
+that parts can be there. Only then are they listed. The successful writer reclaims obsolete parts and leftovers
 from failed attempts. Reloading the owner resumes interrupted cleanup,
 including for a bound PR whose staging document no longer changes.
 Retries keep the step and use fresh request IDs. After an uncertain attempt,
@@ -1337,7 +1343,7 @@ the task's newest Ready and the task is not over:
 
 - `to` is `worker` and the implementor is bound: one `note.sendback` with the
   line and the paths, then its decision.
-- Otherwise: one `escalate` for the controller with the line, and its
+- Otherwise, unless that controller has a note of this refusal: one `escalate` for the controller with the line, and its
   `note.escalate` where the rules name one controller seat.
 
 Both have the rule `ready-refused` and go by the task, since there is often no
@@ -1355,7 +1361,13 @@ dropped by a turn start. A note that is out still gets its decision. If EVT no
 longer holds the Ready, the refusal counts if its head is that of the newest
 Ready in the row. If the worker already has a note of the same cause at the
 same head, the next such refusal goes to the controller, whatever other causes
-came in between. A refusal does not stop the review of a pull request that is
+came in between. The forge can state one refusal twice, to the operator and to the
+worker (#7278). Where both would go to the controller, it gets one note for that
+Ready and cause, and the other event makes no decision, also when it is given
+again after a worker is bound (#7358). A row of an earlier version does not say what
+the controller has, so it is read once from the note of the other refusal of that
+Ready, which is found by the ID that the forge adaptor gives it. A newer Ready at the
+same head is told anew. A refusal does not stop the review of a pull request that is
 open at the same head.
 
 ### A worker that stands still

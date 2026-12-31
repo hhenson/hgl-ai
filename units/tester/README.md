@@ -85,11 +85,32 @@ head, as a probe on top of it. An event that does not, that names a test
 twice or none, whose build record is missing or invalid, or that leaves no
 space for a result in a hub message, is refused: it starts no run and holds
 up no later event.
+A Ready merged onto main comes as `evt.builder.built.v4`. The run and
+`evt.tester.verdict.v2` keep its `head`, `base_sha` and `tree`. A Ready of the
+head alone, and every other purpose, keeps verdict v1.
+Keep the builder's `waits.ready_mode` at `head` until the readers that
+contracts/README.md names under "Ready on current main" are deployed: this
+tester, state (hgl-ai#7392), release and deploy (hgl-ai#7506).
 While the build record cannot be reached, the kit gives the event again
 and takes requests. The start event names the asker. A completed run
 sends `note.test` once, as `test-RUN` with the original ask in
 `about.ask`, also after reuse,
 `again`, `fresh` or a restart. A run that did not run sends no note.
+
+A run whose named tests cannot run ends as not run with the cause
+`invalid-request`, and asking again with the same names cannot succeed
+(hgl-ai#7431). That is so if a name is no step and no packed program, if its
+step is for another platform or processor, or if the run's trigger leaves out
+every named step. The reason names each step that gets no run and why, and
+lists the steps of this platform and processor. Where the run's record has no
+room for all of it, the reason is cut and the run's log has the whole, one name
+on each line. The reason then ends with the length of the whole and the first
+command to read it. One command shows at most 65,536 bytes, so ask for each
+further part by its range, up to that length:
+`hgl-ai test log RUN --bytes 0-65536`, then `--bytes 65536-131072` and so on.
+If the log could not be saved, the reason ends by saying so, and the rest is
+lost. The tester reads the recipe first, so a run with a wrong name fetches no
+other file.
 
 Failed test notes carry redacted excerpts from available failed step logs.
 Set `HGL_AI_FAILURE_LOG_BYTES` in the tester service environment to change
@@ -241,6 +262,10 @@ joined by `&&`, and the last one is a program:
 - `cd DIR`
 - `tar -xf artifacts/PATH`, which unpacks the whole archive. Names of members after the
   path are not accepted: put what a step needs alone into an archive of its own.
+  A link in the workspace that leads out of it, or would if its target were there, is
+  refused before and after. The reason names the path and the cause, and the prerequisite
+  where one left it: a link of the pack or of the archive has none. Any other link stops no
+  step, also one that leads nowhere (hgl-ai#7509).
 - a program with a slash in its name, such as `tests/check` or `./check`, with its
   arguments. Quotes work as in a shell, but the word `&&` always joins two parts, also in
   quotes: no argument can be `&&`. Variables, patterns and pipes do not work.

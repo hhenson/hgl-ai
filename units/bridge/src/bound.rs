@@ -456,27 +456,67 @@ pub(super) fn reader_seat(reader: &str, filters: &[String]) -> Option<Seat> {
         .then_some(parts)
 }
 
-pub(super) async fn sweep_readers(bus: &Bus, data: &std::path::Path) -> Result<()> {
-    let host = bus.host()?;
-    for (reader, filters) in bus.hub.note_readers().await? {
+const RETIRE_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub(super) async fn sweep_readers(
+    bus: &Bus,
+    data: &std::path::Path,
+    file: Option<&std::path::Path>,
+) {
+    let clock = bus.hub.clock();
+    let mut limit = tuning::Sweep::default().per_minute;
+    loop {
+        match bus.hub.note_readers().await {
+            Ok(readers) => {
+                let mut readers = readers.into_iter().peekable();
+                while readers.peek().is_some() {
+                    if let Some(file) = file {
+                        match kit::settings::load_from::<tuning::Sweep>(file, "bridge_note_readers")
+                        {
+                            Ok(settings) => limit = settings.per_minute,
+                            Err(error) => {
+                                tracing::warn!(%error, "keeping the note reader sweep limit")
+                            }
+                        }
+                    }
+                    sweep_batch(bus, data, readers.by_ref().take(limit.get())).await;
+                    if readers.peek().is_some() {
+                        clock
+                            .until(clock.now() + chrono::Duration::minutes(1))
+                            .await;
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(%error, "could not list note readers for the sweep"),
+        }
+        clock.until(clock.now() + chrono::Duration::days(1)).await;
+    }
+}
+
+async fn sweep_batch(
+    bus: &Bus,
+    data: &std::path::Path,
+    readers: impl IntoIterator<Item = (String, Vec<String>)>,
+) {
+    for (reader, filters) in readers {
         let Some(parts) = reader_seat(&reader, &filters) else {
             continue;
         };
-        let name = seat::key(&parts)?;
-        let Some(_lock) = lock::alone(data, &seat::lock(&parts)?)? else {
-            continue;
-        };
-        if let Err(error) = sweep_reader(bus, host, &name, &reader).await {
-            tracing::warn!(seat = name, reader, %error, "could not inspect a note reader");
+        if let Err(error) = sweep_reader(bus, data, &parts, &reader).await {
+            tracing::warn!(reader, %error, "could not inspect a note reader");
         }
     }
-    Ok(())
 }
 
-async fn sweep_reader(bus: &Bus, host: &str, name: &str, reader: &str) -> Result<()> {
-    if let Some(doc) = bus.hub.doc_get(&seat::document(name)).await? {
-        seat::check(bus, name, Some(doc.revision), &doc.value)?;
-        let kept = if seat::is_bound(name) {
+async fn sweep_reader(bus: &Bus, data: &std::path::Path, parts: &Seat, reader: &str) -> Result<()> {
+    let host = bus.host()?;
+    let name = seat::key(parts)?;
+    let Some(_lock) = lock::alone(data, &seat::lock(parts)?)? else {
+        return Ok(());
+    };
+    if let Some(doc) = bus.hub.doc_get(&seat::document(&name)).await? {
+        seat::check(bus, &name, Some(doc.revision), &doc.value)?;
+        let kept = if seat::is_bound(&name) {
             bindings::host(&doc.value) == Some(host) && !drained(&doc.value)
         } else {
             doc.value["serving"] == host
@@ -485,22 +525,26 @@ async fn sweep_reader(bus: &Bus, host: &str, name: &str, reader: &str) -> Result
             return Ok(());
         }
     }
-    if bus.hub.remove_note_reader(reader, false).await? {
-        tracing::info!(seat = name, reader, "removed a note reader");
+    if bus
+        .hub
+        .retire_note_reader(reader, RETIRE_AFTER, false)
+        .await?
+    {
+        tracing::info!(seat = name, reader, "retired a note reader");
     }
     Ok(())
 }
 
-pub(super) async fn remove_reader(bus: &Bus, seat: &str, reader: &str, empty_only: bool) {
+pub(super) async fn retire_reader(bus: &Bus, seat: &str, reader: &str, empty_only: bool) {
     match bus
         .direct()
         .hub
-        .remove_note_reader(reader, empty_only)
+        .retire_note_reader(reader, RETIRE_AFTER, empty_only)
         .await
     {
-        Ok(true) => tracing::info!(seat, reader, "removed a note reader"),
+        Ok(true) => tracing::info!(seat, reader, "retired a note reader"),
         Ok(false) => {}
-        Err(error) => tracing::warn!(seat, reader, %error, "could not remove a note reader"),
+        Err(error) => tracing::warn!(seat, reader, %error, "could not retire a note reader"),
     }
 }
 
@@ -806,14 +850,19 @@ impl Bound {
             return Ok(());
         }
         let taken = self
-            .take_held(bus, rules, opts.tuning.note_reader_idle_s)
+            .take_held(bus, rules, opts.tuning.note_reader_idle())
             .await;
         self.loosen();
         taken
     }
 
     /// The same, with the seat's lock held.
-    async fn take_held(&mut self, bus: &Bus, rules: &Value, idle_s: u32) -> Result<()> {
+    async fn take_held(
+        &mut self,
+        bus: &Bus,
+        rules: &Value,
+        idle: std::time::Duration,
+    ) -> Result<()> {
         self.settle(bus, rules).await?;
         let host = bus.host()?;
         if !self.here(host) {
@@ -837,11 +886,7 @@ impl Bound {
         let durable = durable(&self.name);
         let inbox = bus
             .hub
-            .expiring_note_inbox(
-                &durable,
-                &self.seat,
-                std::time::Duration::from_secs(idle_s.into()),
-            )
+            .expiring_note_inbox(&durable, &self.seat, idle)
             .await?;
         let now = bus.hub.clock().now();
         let mut owed = held::Owed::open(&inbox, now);
@@ -928,17 +973,17 @@ impl Bound {
             self.said = Value::Null;
         }
         if self.running.is_none() && self.settling.is_empty() {
-            self.remove_reader(bus, false).await;
+            self.retire_reader(bus, false).await;
         }
         self.loosen();
         Ok(())
     }
 
-    pub(super) async fn remove_reader(&mut self, bus: &Bus, empty_only: bool) {
+    pub(super) async fn retire_reader(&mut self, bus: &Bus, empty_only: bool) {
         if !self.worker() || self.lock.is_none() {
             return;
         }
-        remove_reader(bus, &self.name, &durable(&self.name), empty_only).await;
+        retire_reader(bus, &self.name, &durable(&self.name), empty_only).await;
     }
 
     async fn resume(&mut self, bus: &Bus) -> Result<()> {
@@ -1027,7 +1072,7 @@ impl Bound {
         drop(doc);
         self.look(bus).await?;
         self.inbox = None;
-        self.remove_reader(bus, false).await;
+        self.retire_reader(bus, false).await;
         self.loosen();
         Ok(())
     }
@@ -2454,7 +2499,8 @@ mod tests {
         clock.advance(chrono::Duration::days(3));
         let lock_name = seat::lock(&seat::parts(&names[3]).unwrap()).unwrap();
         let sibling = lock::alone(data.path(), &lock_name).unwrap().unwrap();
-        sweep_readers(&bus, data.path()).await.unwrap();
+        sweep_batch(&bus, data.path(), bus.hub.note_readers().await.unwrap()).await;
+        clock.advance(chrono::Duration::from_std(RETIRE_AFTER).unwrap());
         let present = |readers: Vec<(String, Vec<String>)>| {
             readers
                 .into_iter()
@@ -2471,8 +2517,26 @@ mod tests {
             .into_iter()
             .collect()
         );
+        let resumed = &names[3];
+        let resumed_seat = seat::parts(resumed).unwrap();
+        let idle = Tuning::default().note_reader_idle();
+        assert!(
+            bus.hub
+                .retire_note_reader(&durable(resumed), RETIRE_AFTER, true)
+                .await
+                .unwrap()
+        );
+        drop(
+            bus.hub
+                .expiring_note_inbox(&durable(resumed), &resumed_seat, idle)
+                .await
+                .unwrap(),
+        );
+        clock.advance(chrono::Duration::from_std(RETIRE_AFTER).unwrap());
+        assert!(present(bus.hub.note_readers().await.unwrap()).contains(&durable(resumed)));
         drop(sibling);
-        sweep_readers(&bus, data.path()).await.unwrap();
+        sweep_batch(&bus, data.path(), bus.hub.note_readers().await.unwrap()).await;
+        clock.advance(chrono::Duration::from_std(RETIRE_AFTER).unwrap());
         assert_eq!(
             present(bus.hub.note_readers().await.unwrap()),
             [durable(&names[0]), "another-reader".into()]
@@ -2496,7 +2560,13 @@ mod tests {
         drop(inbox);
 
         let reader = durable(&names[0]);
-        assert!(bus.hub.remove_note_reader(&reader, true).await.unwrap());
+        assert!(
+            bus.hub
+                .retire_note_reader(&reader, RETIRE_AFTER, true)
+                .await
+                .unwrap()
+        );
+        clock.advance(chrono::Duration::from_std(RETIRE_AFTER).unwrap());
         sender
             .send_note_to(
                 &seat,
@@ -2520,6 +2590,39 @@ mod tests {
         worker.on_delivery(&bus, new).await.unwrap();
         assert_eq!(worker.pending.len(), 1);
         assert_eq!(worker.pending[0].message.as_ref().unwrap().env.id, "new");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_sweep_spreads_readers_across_minutes_and_reloads_the_limit() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        std::fs::write(&file, "[bridge_note_readers]\nper_minute = 1\n").unwrap();
+        let clock = p.clock.clone();
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        for issue in 1..=3 {
+            let name = format!("worker.impl.demo.{issue}");
+            let parts = seat::parts(&name).unwrap();
+            drop(bus.hub.note_inbox(&durable(&name), &parts).await.unwrap());
+        }
+        let sweep = sweep_readers(&bus, dir.path(), Some(&file));
+        tokio::pin!(sweep);
+        assert!(futures::poll!(&mut sweep).is_pending());
+        clock.advance(chrono::Duration::seconds(59));
+        assert!(futures::poll!(&mut sweep).is_pending());
+        assert_eq!(bus.hub.note_readers().await.unwrap().len(), 2);
+        std::fs::write(&file, "[bridge_note_readers]\nper_minute = 2\n").unwrap();
+        clock.advance(chrono::Duration::seconds(1));
+        assert!(futures::poll!(&mut sweep).is_pending());
+        clock.advance(chrono::Duration::from_std(RETIRE_AFTER).unwrap());
+        assert!(bus.hub.note_readers().await.unwrap().is_empty());
     }
 
     fn note(id: &str) -> Message {

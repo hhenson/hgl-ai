@@ -452,6 +452,23 @@ that no build started, and the path count, order and uniqueness.
 `reader-bad` examples exercise these reader checks, which the schema
 vocabulary cannot fully express.
 
+## An author's own build that did not run
+
+`note.build.v2` and `note.test.v2` tell an implementor that its own `iterate` build, or the tests planned with it, did not run, and why (hgl-ai#7373).
+A pass or a failure stays v1 of either note.
+Each v2 note ends the wait of its ask, so the author can put the cause right or ask for the same build again.
+For Ready, a gate, a run asked for directly and every other role, a build or a run that did not run still gives no note.
+
+Deploy the readers first: the bridge, which ends the wait, roles, which shows the reason, and state, which drops the wait that it shows.
+A bridge or roles from before v2 refuses the notes, and the wait would stay.
+Then the builder and the tester send the notes.
+They write `note_owed` in the record of the build or the run with its end, so that the bridge lets no assignment end the wait before the note does.
+A record without it, from before they send, leaves that rule as it was.
+Last, the coordinator stops asking for such a build or run again.
+If it stopped before the notes are sent, the author would get neither a new try nor a note.
+Until it stops, it asks nothing once the bridge no longer lists the ask.
+If it asks again before the note is admitted, the bridge refuses that note, since a later attempt is in force, and the new attempt sends its own.
+
 ## Flow at join and landing
 
 The examples for issue 691 in `demo` follow one head. The task waits for
@@ -709,34 +726,41 @@ object with one key, its kind. One of each:
   without that, it still holds the task, and the coordinator tells the controller once.
 - An event without `waits_for` means what it meant before the field came.
 
-## Version drift, idle test queues and disk use
+## Version drift, idle test queues, disk use and turns at the limit
 
-`evt.watcher.stall.v5` (hgl-ai#7244) adds two kinds and more evidence for a third. All
-else is as in v4, save that a `not_run_wait` of a build or a run now refuses a top-level
-`repo`: `task.repo` and `parts.repo` name its repository. The kinds of v4 stand in v5 by
-reference, so v4's schema stays as long as v5 does.
+`evt.watcher.stall.v6` adds three kinds and more evidence for a fourth (hgl-ai#7244,
+hgl-ai#7400). It replaces v5, which no unit named. All else is as in v4, save that a
+`not_run_wait` of a build or a run now refuses a top-level `repo`: `task.repo` and
+`parts.repo` name its repository. The kinds of v4 stand in v6 by reference, so v4's
+schema stays as long as v6 does.
 
 | Kind | Evidence from | Limit |
 | --- | --- | --- |
 | `version_drift` | `units` of each `doc.state.host.v2` | `stall_limits.version_drift` in `doc.rules.v2` |
 | `test_queue_idle` | `doc.tester.resources.v1` of the host | `queue_stall_seconds` of that row |
 | `disk`: `largest`, `over_budget` | `trees` of the `doc.state.host.v2` | `stall_limits.target_budget_gb`, held against `build_bytes` alone |
+| `turns_at_limit` | `evt.bridge.turn.v2` and `.v3`: `ended` or `failed`, `ending.limit` `time` | `stall_limits.turns_at_limit`, the number, and `turns_at_limit_period` |
 
 The schema cannot say these, so the reader checks them: a drift names each host once, at
-least two hosts and at least two versions, and a tree in `over_budget` has more
-`build_bytes` than the budget. The `reader-bad` examples show each.
+least two hosts and at least two versions, a tree in `over_budget` has more
+`build_bytes` than the budget, and `turns_at_limit` has at least the number of turns and
+names each task once. The `reader-bad` examples show each.
 
-Zero turns each of the three limits off, so no event has it. A version counts for drift
+Zero turns each of the first three limits off, so no event has it. `turns_at_limit` is off
+without its number or its period, and with a period of zero. A version counts for drift
 only where the unit's entry has the same `boot` as its host's row. An entry of an earlier
 boot, or one without that evidence, is no running version.
 
 **Rollout.** In order:
 
-1. State and the notifier read v5. State provides `doc.state.host.v2`. No unit does yet,
+1. State and the notifier read v6. State provides `doc.state.host.v2`. No unit does yet,
    and the `trees` of v1 leave out a v3 task tree that nobody uses, so a list made from it
    would look complete and be wrong.
 2. The watcher consumes `doc.state.host.v2` and `doc.tester.resources.v1`. Only then does
    it fill `largest` and `over_budget` and report `version_drift` and `test_queue_idle`.
+3. `turns_at_limit` waits for step 1's readers, but not for `doc.state.host.v2`, and for
+   the watcher card (`design/v3/3-contracts.md`) to list `evt.bridge.turn` under Reads
+   (hgl-ai#7420). The watcher then consumes `evt.bridge.turn.v2` and `.v3` and reports it.
 
 Until then the watcher keeps v2 and v4, and both stay for the readers and the stored
 events that have them.

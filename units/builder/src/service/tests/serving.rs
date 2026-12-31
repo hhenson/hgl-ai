@@ -201,6 +201,19 @@ impl Site {
         get(self.h.as_ref(), id).await.unwrap().value
     }
 
+    async fn passes_after_waiting<G>(&self, waiting: &tokio::sync::Notify, held: G) {
+        self.submit(FIRST).await;
+        tokio::select! {
+            () = waiting.notified() => {},
+            row = self.ended(FIRST) => panic!("build ended before waiting for the resource: {row}"),
+        }
+        self.clock.advance(chrono::Duration::hours(1));
+        drop(held);
+        let row = self.ended(FIRST).await;
+        assert_eq!(row["status"], "pass", "{row}");
+        self.worker.drained().await;
+    }
+
     /// [`Self::ended`], where each next try to save the result is due at once.
     async fn ended_after_tries(&mut self, id: &str) -> Value {
         let retry = crate::waits::Waits::default().result_retry;
@@ -485,7 +498,7 @@ async fn a_follower_shows_the_second_preparation_after_a_failed_leader() {
         .value;
     assert_eq!(
         waiting["reason"],
-        format!("waits for the checkout of {FIRST}")
+        format!("waits for the checkout of {FIRST} (queue order: ready)")
     );
     assert_eq!(waiting["queue_position"], 1);
     let go = site
@@ -856,7 +869,8 @@ async fn a_record_follows_its_build_from_the_queue_to_the_end() {
         let row = rows.next().await.unwrap().unwrap().value;
         if row["status"] == "queued" && !row["queue_position"].is_null() {
             assert_eq!(row["queue_position"], 1);
-            let why = "waits for its turn on host-a, which runs one build at a time";
+            let why =
+                "waits for its turn on host-a, which runs one build at a time (queue order: ready)";
             assert_eq!(row["reason"], why);
             drop(slot.take().expect("one place in the queue"));
         }
@@ -1728,6 +1742,26 @@ async fn a_new_recipe_keeps_the_units_longer_limit_until_its_first_pass() {
     let row = site.ended(SECOND).await;
     assert_eq!(row["status"], "pass", "{row}");
     site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_can_hold_the_ledger_gate_past_the_build_limit() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let (gate, contended) = site.worker.lane.pool().unwrap().hold_gate();
+    site.passes_after_waiting(contended, gate).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_build_can_wait_for_memory_longer_than_its_overall_limit() {
+    let site = Site::with("[[step]]\nname='lint'\nrun='true'\n", |r| {
+        r.step_pool_gib = Some(32);
+        r.step_reserve_gib = Some(0);
+    })
+    .await;
+    let pool = site.worker.lane.pool().unwrap();
+    let wait = crate::exec::ResourceWait::unbounded("the test", &Cancel::default());
+    let held = pool.build().provision(1 << 30, &wait, &mut |_| ()).unwrap();
+    site.passes_after_waiting(&pool.idle, held).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -3250,7 +3284,7 @@ async fn landed_units_run_together_and_a_later_unit_waits_for_activation() {
     assert!(waits.as_mut().now_or_never().is_none());
     assert_eq!(
         site.saved(THIRD).await["reason"],
-        format!("waits for build {FIRST} of the same unit")
+        format!("waits for build {FIRST} of the same unit (queue order: artifact)")
     );
     assert_eq!(slots.available_permits(), 1);
 

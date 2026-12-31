@@ -353,7 +353,7 @@ fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
             assert_eq!(var("CCACHE_SLOPPINESS"), None);
             if stage && (available || step.name == "runtime-plain") {
                 assert_eq!(var("CCACHE_COMPILERCHECK"), Some("content"));
-                assert_eq!(var("CCACHE_BASEDIR"), None);
+                assert_eq!(var("CCACHE_BASEDIR"), root.to_str());
                 assert_eq!(var("CCACHE_DIR"), root.join("ccache").to_str());
                 assert_eq!(var("CCACHE_MAXSIZE"), Some("32G"));
                 let log = Path::new(var("CCACHE_STATSLOG").unwrap());
@@ -2231,7 +2231,7 @@ fn a_build_shows_what_its_step_reserved_and_used() {
     let (later, text) = run(2, "later", "gate");
     assert_eq!(later, 600 + 256);
     assert!(text.contains(" reserved 856M peak 600M/4G"), "{text}");
-    assert_eq!(run(3, "other", "artifact").0, 4096);
+    assert_eq!(run(3, "other", "artifact").0, 600 + 256);
 }
 
 /// hgl-ai#3068: the next build reserves by what the step was sampled to hold. A step that

@@ -4,7 +4,7 @@
 //! goes on. The kit still decides whether a request is taken. A delivery is acknowledged
 //! only once it is answered: after a stop the hub gives it again.
 use super::due::{Due, Job, Trouble};
-use super::{Ingress, live, risk, write};
+use super::{Ingress, live, risk, standby, write};
 use futures::stream::{FuturesUnordered, StreamExt};
 use hgl_ai_kit::{
     Answer, Clock, Deliveries, Delivery, Doc, Draft, EventStep, Hub, HubError, Message, NoteInbox,
@@ -286,12 +286,25 @@ impl Drop for LaterAck {
 pub(super) struct LaterHub {
     ingress: Arc<Ingress>,
     hub: Arc<dyn Hub>,
+    /// The service is a standby's, which takes no request but health.
+    standby: bool,
 }
 
 impl LaterHub {
     pub fn new(ingress: Arc<Ingress>) -> Self {
         let hub = ingress.hub.clone();
-        Self { ingress, hub }
+        Self {
+            ingress,
+            hub,
+            standby: false,
+        }
+    }
+
+    pub fn standby(ingress: Arc<Ingress>) -> Self {
+        Self {
+            standby: true,
+            ..Self::new(ingress)
+        }
     }
 }
 
@@ -318,6 +331,9 @@ impl Hub for LaterHub {
     async fn requests(&self, unit: &str) -> Result<Deliveries> {
         let ingress = self.ingress.clone();
         let requests = self.hub.requests(unit).await?;
+        if self.standby {
+            return Ok(standby::only_health(ingress, requests));
+        }
         Ok(requests
             .map(move |d| d.map(|d| wrapped(&ingress, d)))
             .boxed())

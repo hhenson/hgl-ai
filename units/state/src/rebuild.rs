@@ -108,6 +108,16 @@ impl Repair {
             && self.change.after == decided.change.after
     }
 
+    // A pending writer decision can be finished in the journal. Once the
+    // writer holds the result, even an intact earlier decision is stale.
+    fn agrees_with_writer(&self, writer: &Self) -> bool {
+        if writer.pending() {
+            self.is_of(writer)
+        } else {
+            self == writer
+        }
+    }
+
     fn refused(key: &str, why: &anyhow::Error) -> Self {
         Self {
             key: key.into(),
@@ -656,12 +666,13 @@ pub(super) async fn claim_writer(hub: &dyn Hub, fold: Option<&saved::Fold>) -> R
         Some(epoch) => epoch.to_owned(),
         None => new_epoch(writer.revision),
     };
-    let next = next(&epoch);
+    let mut next = next(&epoch);
     let Some(id) = writer.value["rebuild"].as_str() else {
         let revision = hub.doc_update(WRITER, next, writer.revision).await?;
         return Ok(Claim { revision, epoch });
     };
     let name = journal(id);
+    let request = id.to_owned();
     let reject = writer.value["reject"] == true;
     let decided = whole(&name, writer.value["repair"].clone());
     let claimed = hub
@@ -672,7 +683,7 @@ pub(super) async fn claim_writer(hub: &dyn Hub, fold: Option<&saved::Fold>) -> R
         let (repair, intact) = readable(&name, doc.value.clone(), None)?;
         let sound = decided
             .as_ref()
-            .is_none_or(|decided| intact && repair.is_of(decided));
+            .is_none_or(|decided| intact && repair.agrees_with_writer(decided));
         sound.then_some((repair, doc.revision))
     });
     let (repair, at) = match known {
@@ -695,8 +706,17 @@ pub(super) async fn claim_writer(hub: &dyn Hub, fold: Option<&saved::Fold>) -> R
         }
     };
     let result = repair.finish(hub, &name, at, reject).await?;
-    // The writer's copy goes with the next line.
-    put_copy(hub, &name, &result).await?;
+    // A projection can keep the terminal result in the writer until its
+    // separate copy succeeds. Another rebuild needs that space for itself.
+    if let Err(err) = put_copy(hub, &name, &result).await {
+        if fold.is_none() || !err.is::<HubError>() {
+            return Err(err);
+        }
+        tracing::warn!(%request, operation = "save result copy", cause = %err,
+            "retaining rebuild result in the writer");
+        next["rebuild"] = json!(request);
+        next["repair"] = sealed(&name, &result)?;
+    }
     let revision = hub.doc_update(WRITER, next, claimed).await?;
     Ok(Claim { revision, epoch })
 }
@@ -724,13 +744,39 @@ pub(super) async fn begin_epoch(
 ) -> Result<()> {
     let writer = Revision(picture.writer);
     let epoch = new_epoch(writer);
-    let next = json!({"fold":fold.0,"epoch":epoch});
+    // Keep any completed rebuild whose separate copy is still outstanding.
+    let Some(current) = hub.doc_get(WRITER).await?.filter(|d| d.revision == writer) else {
+        return Err(moved_on(writer));
+    };
+    let mut next = current.value;
+    next["fold"] = json!(fold.0);
+    next["epoch"] = json!(epoch);
     picture.writer = hub.doc_update(WRITER, next, writer).await?.0;
     picture.epoch = epoch;
     Ok(())
 }
 
-pub(super) async fn run(hub: &dyn Hub, req: &Message, ov: &Override) -> Result<Changed> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Attempts(u8);
+impl Default for Attempts {
+    fn default() -> Self {
+        Self(8)
+    }
+}
+impl Attempts {
+    pub fn new(value: i64) -> Result<Self> {
+        let n = u8::try_from(value).ok().filter(|&n| n > 0);
+        n.map(Self)
+            .context("rebuild_attempts must be from 1 to 255")
+    }
+}
+
+pub(super) async fn run(
+    hub: &dyn Hub,
+    req: &Message,
+    ov: &Override,
+    attempts: Attempts,
+) -> Result<Changed> {
     let key = ov.item.id.as_deref().context("missing rebuild key")?;
     let name = journal(&req.env.id);
     // The kit treats every returned refusal as permanent. A failed write
@@ -738,6 +784,7 @@ pub(super) async fn run(hub: &dyn Hub, req: &Message, ov: &Override) -> Result<C
     // the request that did. An installed write stays pending until its
     // conditional target write or its refusal has been recorded.
     let mut failure = None;
+    let mut remaining = attempts.0;
     loop {
         let why = failure.as_ref();
         let attempted = if in_parts(key) {
@@ -747,19 +794,31 @@ pub(super) async fn run(hub: &dyn Hub, req: &Message, ov: &Override) -> Result<C
         };
         // Each answer has its copy before the kit can have it, also a refusal and
         // one found on a retry.
+        let operation = if attempted.is_ok() {
+            "save result copy"
+        } else {
+            "recover or apply rebuild"
+        };
         let kept = match attempted {
             Ok(repair) => put_copy(hub, &name, &repair).await.map(|()| repair),
             Err(err) => Err(err),
         };
         match kept {
             Ok(repair) => return repair.answer(),
-            Err(err) => match err.downcast_ref::<HubError>() {
-                Some(HubError::Conflict { .. }) => continue,
+            Err(err) if err.is::<HubError>() => {
+                remaining -= 1;
+                if remaining == 0 {
+                    tracing::warn!(request = %req.env.id, %key, operation, cause = %err,
+                        attempts = attempts.0, "deferring rebuild");
+                    return Err(err);
+                }
                 // JetStream can reject an operation while connected. No
                 // hub error proves that a competing attempt did not act.
-                Some(_) => failure = Some(err),
-                None => return Err(err),
-            },
+                if !matches!(err.downcast_ref(), Some(HubError::Conflict { .. })) {
+                    failure = Some(err);
+                }
+            }
+            Err(err) => return Err(err),
         }
     }
 }
@@ -783,7 +842,9 @@ async fn attempt(
     match journal {
         Journal::Known(repair, _)
             if !repair.pending()
-                && decided.as_ref().is_none_or(|decided| repair.is_of(decided)) =>
+                && decided
+                    .as_ref()
+                    .is_none_or(|decided| repair.agrees_with_writer(decided)) =>
         {
             return Ok(*repair);
         }
@@ -802,6 +863,13 @@ async fn attempt(
         revision: writer,
         epoch,
     } = claim_writer(hub, None).await?;
+    // Taking over can restore or finish this very request. A later broken
+    // index entry cannot change a result that is already durable.
+    if let Journal::Known(repair, _) = read_journal(hub, name, key).await?
+        && !repair.pending()
+    {
+        return Ok(*repair);
+    }
     let mut picture = Picture::default();
     // The kit answers no health while a request of it runs, so only the log
     // tells of this one.

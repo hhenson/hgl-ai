@@ -9,7 +9,7 @@ use super::{
     closes::{Closes, Turn},
     due::{Due, Job, Trouble},
     figures::Source,
-    missed::Missed,
+    missed::{Missed, Which, create},
     ready, receipts, risk, sync,
 };
 use crate::{
@@ -279,6 +279,11 @@ impl Landings {
         open.values().any(names)
     }
 
+    /// How far the read of EVT is, while one runs.
+    pub fn reading(&self) -> Option<String> {
+        self.missed.reading()
+    }
+
     pub fn check(&self) -> Check {
         let (Figures { retry_s, shown }, wrong) = self.figures.now();
         let figures = format!("retry_s {retry_s}, shown {shown}");
@@ -433,7 +438,7 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, mut landed: Landed) -> crate::Re
         if landed.issue.is_none() {
             landed.issue = bound_issue(hub, repo, landed.pr).await?;
         }
-        let saved = hub.doc_create(&key, json!(landed)).await;
+        let saved = create(hub, &key, json!(landed)).await;
         saved.map_err(unsaved)?;
     }
     ingress.landings.add(landed, hub.clock().now());
@@ -463,8 +468,17 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
             Err(_) => ingress.landings.due.add(key, hub.clock().now()),
         }
     }
-    let missed = &ingress.landings.missed;
-    let mut scan = missed.scan(hub).await.map_err(unread)?;
+    catch_up(ingress, Which::All).await
+}
+
+/// Save each landing in EVT since the last one that was saved.
+pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<()> {
+    let hub = ingress.hub.as_ref();
+    let unread = |_| crate::invalid("could not read the landings");
+    let scan = ingress.landings.missed.scan(hub, which).await;
+    let Some(mut scan) = scan.map_err(unread)? else {
+        return Ok(());
+    };
     while let Some(msg) = scan.next().await.map_err(unread)? {
         // One that is not valid is refused when it is delivered.
         if let Ok(landed) = landed(&msg) {

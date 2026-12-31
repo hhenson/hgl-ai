@@ -302,9 +302,13 @@ struct Pieces<'a> {
     once: bool,
     /// A placed Ready may only copy a verified local file.
     local_only: bool,
+    /// Holds the recipe, which then comes first, to the request before any other file.
+    check: Option<RecipeCheck<'a>>,
     #[cfg(unix)]
     reported: BTreeSet<String>,
 }
+
+type RecipeCheck<'a> = Box<dyn Fn(&Path) -> Result<()> + Send + Sync + 'a>;
 
 impl<'a> Pieces<'a> {
     fn of(hub: &'a dyn Hub, lane: &'a Lane, build: &'a Value) -> Self {
@@ -317,6 +321,7 @@ impl<'a> Pieces<'a> {
             taken: None,
             once: false,
             local_only: false,
+            check: None,
             #[cfg(unix)]
             reported: BTreeSet::new(),
         }
@@ -540,6 +545,74 @@ fn inventory(build: &Value) -> Result<Vec<&str>> {
         .collect()
 }
 
+/// Give `recipe` a step for each of `names` that it lacks and whose program is in the
+/// pack's `tests/`, which `packed` knows. The driver refuses a name that has neither.
+fn add_packed(
+    recipe: &mut Recipe,
+    names: &[String],
+    packed: impl Fn(&str) -> bool,
+) -> Result<BTreeSet<String>> {
+    let mut added = BTreeSet::new();
+    let known: BTreeSet<_> = recipe.steps.iter().map(|s| s.name.clone()).collect();
+    for name in names {
+        if known.contains(name)
+            || !crate::recipe::name_ok(name)
+            || !(packed(name) || (cfg!(windows) && packed(&format!("{name}.exe"))))
+        {
+            continue;
+        }
+        let run = if cfg!(windows) {
+            format!("./tests/{name}")
+        } else {
+            format!("tests/{name}")
+        };
+        recipe
+            .steps
+            .push(serde_json::from_value(json!({"name":name,"run":run}))?);
+        added.insert(name.clone());
+    }
+    Ok(added)
+}
+
+/// Whether the recipe at `path`, with the programs that `b` lists, has the tests that `r`
+/// names. What is wrong with them needs no other file (hgl-ai#7431).
+fn check_named(r: &Value, b: &Value, names: &[String], path: &Path) -> Result<()> {
+    // The pack goes to the same volume. One that ignores case finds a program under
+    // another spelling, as the look at the unpacked files will.
+    let any_case = path.with_file_name("TESTS.TOML").try_exists()?;
+    check_listed(r, b, names, path, any_case)
+}
+
+fn check_listed(r: &Value, b: &Value, names: &[String], path: &Path, any_case: bool) -> Result<()> {
+    let text = crate::recipe::read(path).context("unusable packed tests.toml")?;
+    let mut recipe = Recipe::parse(&text)?;
+    check_owner(&recipe, r)?;
+    let spelled = |path: &str| match any_case {
+        true => path.to_lowercase(),
+        false => path.to_owned(),
+    };
+    let listed: BTreeSet<_> = inventory(b)?.into_iter().map(spelled).collect();
+    add_packed(&mut recipe, names, |file| {
+        listed.contains(&format!("artifacts/pack/tests/{file}"))
+    })?;
+    let platform = crate::build::Platform::current().context("unknown tester platform")?;
+    let opts = driver::Options {
+        release: r["kind"] == "release",
+        only: Some(names.to_vec()),
+        trigger: trigger(r)?,
+        ..Default::default()
+    };
+    Ok(driver::check_names(&recipe, platform, &opts)?)
+}
+
+fn trigger(r: &Value) -> Result<driver::Trigger> {
+    let asked = r.get("worktree_trigger").cloned();
+    Ok(asked
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default())
+}
+
 async fn fetch(
     mut pieces: Pieces<'_>,
     dest: &Path,
@@ -548,7 +621,10 @@ async fn fetch(
     send: &tokio::sync::watch::Sender<Value>,
 ) -> Result<u64> {
     let build = pieces.build;
-    let items = inventory(build)?;
+    let mut items = inventory(build)?;
+    if pieces.check.is_some() {
+        items.sort_by_key(|path| *path != TESTS);
+    }
     let most = u64::from(pieces.lane.figures().build_artifacts_gib) << 30;
     fetch_paths(&mut pieces, dest, inputs, cancel, send, &items, most).await
 }
@@ -659,6 +735,11 @@ async fn fetch_paths(
                 break hash.finalize().into();
             }
         };
+        if path == TESTS
+            && let Some(check) = &pieces.check
+        {
+            check(&target)?;
+        }
         inputs.insert(target, digest);
     }
     ensure!(inputs.len() > initial_files, "empty artifact");
@@ -1287,6 +1368,28 @@ impl Lane {
         let (host, step) = (&self.cfg.host, body["step"].as_str());
         crate::log::saved_redacted(&dir, id, host, step, body["bytes"].as_str())
     }
+    /// Keep `why`, which refuses the named tests of `r`, as the one log of the run, with a
+    /// name on each line. Its length is returned.
+    pub(crate) fn keep_refusal(&self, r: &Value, why: &str) -> Result<usize> {
+        const STEP: &str = "refusal";
+        let dir = self.attempt_dir(r)?.context("missing run directory")?;
+        let text = why
+            .replace("; ", "\n")
+            .replace(": ", ":\n")
+            .replace(", ", "\n")
+            + "\n";
+        let path = dir.join(format!("{STEP}.log"));
+        fs::write(&path, &text)?;
+        let mut row = crate::build::StepSummary::new(STEP, crate::build::StepStatus::NotRun);
+        row.log = Some(path.display().to_string());
+        row.log_bytes = text.len() as u64;
+        let status = json!({"v":r["v"],"id":r["id"],"repo":r["repo"],"host":self.cfg.host,
+            "platform":r["platform"],"executor":"local","status":"not-run",
+            "started_at":r["started_at"],"log_dir":dir.display().to_string(),"steps":[row]});
+        // The result itself has no such step, so only what finds a log names it.
+        crate::store::write_status(&dir, &serde_json::from_value(status)?)?;
+        Ok(text.len())
+    }
     pub(crate) fn attach_failure_logs(&self, r: &Value, body: &mut Value) {
         if let Ok(Some(dir)) = self.attempt_dir(r)
             && let Ok(id) = field(r, "id")
@@ -1383,8 +1486,15 @@ impl Lane {
         let tmp = base.join("scratch");
         let out = base.join("output");
         let mut inputs = BTreeMap::new();
+        let named = match diagnostic {
+            true => None,
+            false => crate::plan::selectors(r)?,
+        };
         let pieces = Pieces {
             local_only: crate::plan::placed_ready(r, b),
+            check: named.map(|names| -> RecipeCheck<'_> {
+                Box::new(move |path| check_named(r, b, &names, path))
+            }),
             ..Pieces::of(h, self, b)
         };
         let pack_left = if diagnostic {
@@ -1492,29 +1602,12 @@ impl Lane {
             recipe.steps.retain(|s| selected.contains(&s.name));
         }
         self.check_jobs(&recipe)?;
-        let mut build_only = BTreeSet::new();
-        if let Some(names) = &only {
-            for name in names {
-                if !recipe.steps.iter().any(|s| &s.name == name) {
-                    ensure!(
-                        crate::recipe::name_ok(name)
-                            && (pack.join("tests").join(name).is_file()
-                                || (cfg!(windows)
-                                    && pack.join("tests").join(format!("{name}.exe")).is_file())),
-                        "missing packed test"
-                    );
-                    let run = if cfg!(windows) {
-                        format!("./tests/{name}")
-                    } else {
-                        format!("tests/{name}")
-                    };
-                    recipe
-                        .steps
-                        .push(serde_json::from_value(json!({"name":name,"run":run}))?);
-                    build_only.insert(name.clone());
-                }
-            }
-        }
+        let build_only = match &only {
+            None => BTreeSet::new(),
+            Some(names) => add_packed(&mut recipe, names, |file| {
+                pack.join("tests").join(file).is_file()
+            })?,
+        };
         if self.admission.is_none() {
             self.in_force_now()
                 .rules
@@ -1563,12 +1656,7 @@ impl Lane {
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()?,
-            trigger: r
-                .get("worktree_trigger")
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()?
-                .unwrap_or_default(),
+            trigger: trigger(r)?,
             keep_going: r["kind"] == "release"
                 || r["asked"]["request"]["body"]["keep_going"] == true,
             after_failure,
@@ -2060,6 +2148,47 @@ fn a_prune_that_was_cut_short_is_finished_by_the_next() {
     fs::create_dir_all(pruned.join("artifacts")).unwrap();
     prune_logs(root.path(), 100);
     assert!(!pruned.exists());
+}
+
+/// hgl-ai#7431
+#[test]
+fn the_check_before_the_fetch_finds_a_program_as_the_volume_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let recipe = dir.path().join("tests.toml");
+    fs::write(
+        &recipe,
+        "repo='demo'\nunit='kit'\n[[step]]\nname='unit'\nrun='unit'\n",
+    )
+    .unwrap();
+    let r = json!({"repo":"demo","unit":"kit","kind":"custom"});
+    let program = if cfg!(windows) { "Suite.EXE" } else { "Suite" };
+    let listed = [
+        format!("artifacts/pack/tests/{program}"),
+        "artifacts/pack/other".into(),
+    ];
+    let b = json!({"steps":[{"name":"pack","status":"pass","artifacts":listed}]});
+    let check = |names: &[&str], any_case| {
+        let names: Vec<_> = names.iter().map(|n| (*n).to_owned()).collect();
+        check_listed(&r, &b, &names, &recipe, any_case)
+    };
+    check(&["unit", "suite"], true).unwrap();
+    // What is told is certain: a name in another spelling is a step or is refused too.
+    for (any_case, wrong, here) in [
+        (true, "typo, other", "unit, suite"),
+        (false, "suite, typo, other", "unit"),
+    ] {
+        let e = check(&["suite", "typo", "other"], any_case).unwrap_err();
+        assert!(e.downcast_ref::<driver::NoPlan>().unwrap().invalid);
+        let e = e.to_string();
+        assert!(e.contains(&format!(": no step {wrong}; steps on ")), "{e}");
+        assert!(e.ends_with(&format!(": {here}")), "{e}");
+    }
+    // The volume itself is asked.
+    fs::write(dir.path().join("Probe"), "").unwrap();
+    let ignores_case = dir.path().join("probe").exists();
+    let names = ["suite".to_owned()];
+    let found = check_named(&r, &b, &names, &recipe).is_ok();
+    assert_eq!(found, ignores_case);
 }
 
 #[test]

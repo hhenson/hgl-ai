@@ -201,7 +201,7 @@ tree)
     elif [ "$2" = remove ]; then
         echo "$*" >>removals
         # Hold tree until roles stops it, or answer outside the examples.
-        if [ -p hold ]; then echo held >started; exec cat hold; fi
+        if [ -p hold ]; then head -n 1 <>hold & echo $! >descendant; echo held >started; wait; fi
         if [ -f remove-answer ]; then cat remove-answer; exit "$(cat remove-exit)"; fi
         shift 2
         exec remove/program "$@"
@@ -444,6 +444,13 @@ exec '{}' --exact role_helper --nocapture 3>&1 >/dev/null"#,
             .unwrap()
             .trim()
             .into()
+    }
+    /// The tip of `branch` on the forge, as the checkout's origin has it.
+    fn on_forge(&self, branch: &str) -> String {
+        let name = format!("refs/heads/{branch}");
+        let tip = self.git.run(&self.src, ["ls-remote", "origin", &name]);
+        let tip = tip.unwrap();
+        tip.split_whitespace().next().unwrap_or_default().into()
     }
     fn pushed(&self, result: &Value) {
         let head = self.head();
@@ -811,6 +818,13 @@ impl Fixture {
     }
 }
 
+/// The handoff of a writer whose last round end was at `head` on `branch`, on another host.
+fn moved(head: &str, branch: &str) -> Value {
+    json!({"revision":1,"record":{"role":{
+        "turn":"20261219T083000Z-host-z-impl-demo-12-1-1","head":head,
+        "branch":branch,"host":"host-z"}}})
+}
+
 #[test]
 fn reassigned_writer_starts_at_the_confirmed_commit_with_normal_create_defaults() {
     let mut f = Fixture::new();
@@ -831,6 +845,7 @@ fn reassigned_writer_starts_at_the_confirmed_commit_with_normal_create_defaults(
     req["binding"]["number"] = json!(2);
     req["turn_id"] = json!("20261219T110000Z-host-a-impl-demo-12-2-1");
     req["target"]["resume_head"] = json!(head);
+    req["handoff"] = moved(&head, "previous-writer");
     let (result, prepared) = f.bound(&req, prepared::accept);
     assert_eq!(prepared.unwrap()["start_head"], head);
     assert_eq!(result["round_end"]["pushed"], true, "{result}");
@@ -844,10 +859,101 @@ fn reassigned_writer_starts_at_the_confirmed_commit_with_normal_create_defaults(
         make["create"],
         json!({
             "kind":"implement", "title":"Fix drain", "head":head,
+            "branch":"previous-writer",
             "delivery":{"seq":req["notes"][0]["seq"], "stream_created":req["notes_stream"]}
         })
     );
     assert!(make.get("at").is_none() && make.get("recover").is_none());
+}
+
+/// hgl-ai#7381: a task with a branch moves after a failed turn. Its new place is on that branch.
+#[test]
+fn a_task_that_moves_after_a_failed_turn_keeps_its_branch() {
+    let (mut f, first) = failed_turn();
+    let role = &first["handoff"]["role"];
+    assert_eq!(role["branch"], "q12-fix");
+    assert_eq!(role["host"], assign()["binding"]["host"]);
+    f.use_real_tree();
+
+    let mut req = after_the_move(&first);
+    // The tree of the fixture is host-a's, so the record is made another host's.
+    req["handoff"]["record"]["role"]["host"] = json!("host-z");
+    let (result, prepared) = f.bound(&req, prepared::accept);
+    assert_eq!(prepared.unwrap()["start_head"], role["head"], "{result}");
+    assert_eq!(result["round_end"]["pushed"], true, "{result}");
+    let make = read(f.root.join("tree-request"));
+    assert_eq!(make["create"]["branch"], "q12-fix", "{make}");
+    assert_eq!(result["handoff"]["role"]["branch"], "q12-fix");
+    assert_eq!(f.on_forge("q12-fix"), f.head());
+}
+
+/// The way out for a handoff from before it named the branch (README, "Ways out"): the
+/// operator puts the new place on the task's branch, and the turns after that keep it.
+#[test]
+fn an_operator_gives_a_moved_task_the_branch_that_its_handoff_lacks() {
+    let (mut f, first) = failed_turn();
+    f.use_real_tree();
+    let mut req = after_the_move(&first);
+    let role = req["handoff"]["record"]["role"].as_object_mut().unwrap();
+    role.remove("branch");
+    role.remove("host");
+    let (result, _) = f.bound(&req, prepared::accept);
+    assert_eq!(result["round_end"]["pushed"], true, "{result}");
+    let make = read(f.root.join("tree-request"));
+    assert!(make["create"].get("branch").is_none(), "{make}");
+    let named = result["handoff"]["role"]["branch"].as_str().unwrap();
+    assert_ne!(named, "q12-fix");
+    let head = f.head();
+    assert_eq!(f.on_forge(named), head);
+
+    // The operator's three steps.
+    for args in [
+        &["push", "-q", "origin", "HEAD:q12-fix"][..],
+        &["switch", "-q", "-c", "q12-fix"],
+    ] {
+        f.git.run(&f.src, args.iter().copied()).unwrap();
+    }
+    let set = Command::new(f.root.join("bin/tree"))
+        .args(["tree", "set-branch", "host-a=demo=12", "q12-fix", "--json"])
+        .current_dir(&f.root)
+        .env("HGL_AI_HOST_FILE", f.root.join("config/hgl-ai/host.toml"))
+        .env("GIT_CONFIG_GLOBAL", f.root.join("gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(set.status.success(), "{set:?}");
+
+    req["turn_id"] = json!("20261219T120000Z-host-a-impl-demo-12-2-2");
+    req["target"].as_object_mut().unwrap().remove("resume_head");
+    req["handoff"] = json!({"revision":2,"record":result["handoff"]});
+    let (result, prepared) = f.bound(&req, prepared::accept);
+    assert_eq!(prepared.unwrap()["start_head"], head, "{result}");
+    assert_eq!(result["round_end"]["pushed"], true, "{result}");
+    assert_eq!(result["handoff"]["role"]["branch"], "q12-fix");
+    assert_eq!(f.on_forge("q12-fix"), f.head());
+}
+
+/// A task's turn that failed with its work on the forge, on the branch `q12-fix`.
+fn failed_turn() -> (Fixture, Value) {
+    let f = Fixture::new();
+    f.run.answer("cannot-start.json").unwrap();
+    let first = f.turn(&assign());
+    assert_eq!(first["outcome"], "failed", "{first}");
+    assert_eq!(first["round_end"]["pushed"], true, "{first}");
+    f.run.answer("codex-ok.json").unwrap();
+    (f, first)
+}
+
+/// The request of the turn on the next host after `first`.
+fn after_the_move(first: &Value) -> Value {
+    let mut req = assign();
+    req.as_object_mut().unwrap().remove("create");
+    req["binding"]["number"] = json!(2);
+    req["turn_id"] = json!("20261219T110000Z-host-a-impl-demo-12-2-1");
+    req["thread"]["text"]["issue"]["title"] = json!("A turn of yours failed, put this right");
+    req["target"]["resume_head"] = first["handoff"]["role"]["head"].clone();
+    req["handoff"] = json!({"revision":1,"record":first["handoff"]});
+    req
 }
 
 #[test]
@@ -861,6 +967,7 @@ fn reassigned_writer_stops_when_tree_cannot_supply_the_confirmed_commit() {
         }
         let mut req = assign();
         req["target"]["resume_head"] = json!(missing);
+        req["handoff"] = moved(missing, "q12-fix");
         let (result, prepared) = f.bound(&req, |_| panic!("unexpected preparation"));
         assert!(prepared.is_none());
         assert_eq!(result["outcome"], "prep-failed", "{result}");
@@ -881,6 +988,7 @@ fn reassigned_writer_stops_when_tree_cannot_supply_the_confirmed_commit() {
         };
         let mut expected = req["create"].clone();
         expected["head"] = json!(missing);
+        expected["branch"] = json!("q12-fix");
         assert_eq!(make["create"], expected);
         assert!(f.location.runs().is_empty() && f.cap.runs().is_empty() && f.run.runs().is_empty());
         assert_eq!(result["messages"], json!([]));

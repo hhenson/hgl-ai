@@ -14,12 +14,15 @@ mod sample;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_nats::jetstream::{consumer::DeliverPolicy, stream::Stream};
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use hgl_ai_kit::hub::cred::Credential;
-use hgl_ai_kit::hub::nats::{MAX_MESSAGE_BYTES, NatsHub, bucket, reply_subject, request_consumer};
+use hgl_ai_kit::hub::nats::{
+    MAX_MESSAGE_BYTES, NatsHub, bucket, consumer_name, reply_subject, request_consumer,
+};
 use hgl_ai_kit::hub::{Answer, Draft, Hub, HubError};
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 use hgl_ai_kit::testing::hub_suite::{self, Fixture};
@@ -57,6 +60,17 @@ struct Nats {
 }
 
 impl Nats {
+    /// Put the two-hour cutoff immediately after this event's hub timestamp.
+    async fn age_through(&self, seq: u64) {
+        let events = self.hub.admin().get_stream("EVT").await.unwrap();
+        let last = events.get_raw_message(seq).await.unwrap();
+        let ns = last.time.unix_timestamp_nanos();
+        self.clock.set(
+            chrono::DateTime::from_timestamp_nanos(i64::try_from(ns).unwrap() + 1)
+                + chrono::Duration::hours(2),
+        );
+    }
+
     async fn start() -> Self {
         let mut units: Vec<String> = [
             "state",
@@ -195,6 +209,27 @@ impl Fixture for Nats {
             .timestamp_nanos_opt()
             .unwrap();
         assert_eq!(i128::from(nanos), raw.time.unix_timestamp_nanos());
+    }
+
+    /// By the hub's advisory of each. The hub sends it under the consumer's lock, in which it
+    /// also closes the consumer, and tells a closed one as not found (nats-server 2.15.3,
+    /// `stopWithFlags`, `infoWithSnapAndReply`): no later look finds it.
+    async fn end_note_readers(&self, reader: &dyn Hub, durables: &[&str], after: Duration) {
+        let client = self.hub.admin_client();
+        let mut ends = Vec::new();
+        for durable in durables {
+            let name = consumer_name(reader.identity(), durable);
+            let ended = format!("$JS.EVENT.ADVISORY.CONSUMER.DELETED.NOTE.{name}");
+            ends.push(client.subscribe(ended).await.unwrap());
+        }
+        client.flush().await.unwrap();
+        for durable in durables {
+            let retired = reader.retire_note_reader(durable, after, false).await;
+            assert!(retired.unwrap(), "{durable}");
+        }
+        for mut ended in ends {
+            ended.next().await.expect("the end of the consumer");
+        }
     }
 
     fn clock(&self) -> &ScriptedClock {
@@ -744,6 +779,65 @@ fn copy_all(from: &Path, to: &Path) {
     }
 }
 
+async fn restore(f: &mut Nats, kept: &OwnedDir) {
+    f.hub
+        .while_stopped(|store| {
+            std::fs::remove_dir_all(store).unwrap();
+            copy_all(kept.path(), store);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_watch_ends_when_restored_files_reuse_its_last_revision() {
+    let mut f = Nats::start().await;
+    let hub = f.connect("watch").await;
+    let name = "doc.watch.back";
+    let base = hub.doc_create(name, json!(0)).await.unwrap();
+    let kept = OwnedDir::new("kit-store").unwrap();
+    f.hub
+        .while_stopped(|store| copy_all(store, kept.path()))
+        .await;
+    let old = hub.doc_update(name, json!(1), base).await.unwrap();
+    let mut watch = hub.doc_watch(name).await.unwrap();
+    assert_eq!(watch.next().await.unwrap().unwrap().revision, old);
+
+    restore(&mut f, &kept).await;
+    let new = hub.doc_update(name, json!(2), base).await.unwrap();
+    assert_eq!(new, old);
+    // Give even a reader that skipped the replacement something to return.
+    hub.doc_update(name, json!(3), new).await.unwrap();
+    let next = watch.next().await;
+    assert!(matches!(&next, Some(Err(HubError::Invalid(_)))), "{next:?}");
+    assert!(watch.next().await.is_none());
+}
+
+#[tokio::test]
+async fn a_fetch_finds_a_new_id_at_a_place_reused_after_restore() {
+    let mut f = Nats::start().await;
+    let hub = f.connect("fetch").await;
+    let send = async |id: &str| {
+        hub.publish(Draft::new("evt.fetch.x", json!({})).id(id))
+            .await
+            .unwrap()
+            .place
+    };
+    send("base").await;
+    let kept = OwnedDir::new("kit-store").unwrap();
+    f.hub
+        .while_stopped(|store| copy_all(store, kept.path()))
+        .await;
+    let old = send("old").await;
+    assert_eq!(hub.fetch("old").await.unwrap().unwrap().place, old);
+
+    restore(&mut f, &kept).await;
+    let new = send("new").await;
+    assert_eq!(new.seq, old.seq);
+    let message = hub.read_at(&new).await.unwrap().unwrap();
+    assert_eq!(message.env.id, "new");
+    assert_eq!(hub.fetch("new").await.unwrap(), Some(message));
+}
+
 /// So too where the files of an older store were put back. The bucket then has its creation
 /// time, the last message that the set was given and as many keys as the set knows: only the
 /// connection, which was made again, shows that one key came back and another is gone.
@@ -776,12 +870,7 @@ async fn a_held_set_reads_a_bucket_whose_files_were_put_back_anew() {
         .await;
     purge(&f, "a").await;
     assert_eq!(names().await, ["b", "z"]);
-    f.hub
-        .while_stopped(|store| {
-            std::fs::remove_dir_all(store).unwrap();
-            copy_all(kept.path(), store);
-        })
-        .await;
+    restore(&mut f, &kept).await;
     let is = hub.stream_state("doc.shelf.>").await.unwrap();
     assert_eq!((is.created, is.last), (was.created, was.last));
     purge(&f, "b").await;
@@ -2047,6 +2136,34 @@ async fn a_reader_whose_consumer_the_hub_dropped_reads_on() {
     }
     assert_eq!(places.last(), Some(&p2.unwrap().place));
 
+    // The only peer covering older work disappears with the timed reader.
+    let peer = f.connect("per-host.host-a").await;
+    let joining = f.connect("per-host.host-b").await;
+    let kind = "evt.per-host.work";
+    let filters = [kind.to_owned()];
+    let publish = async |n: u32| {
+        peer.publish(Draft::new(kind, json!(n)))
+            .await
+            .unwrap()
+            .place
+    };
+    let old = publish(1).await;
+    f.age_through(old.seq).await;
+    drop(peer.consume("per-host", &filters).await.unwrap());
+    let start = hgl_ai_kit::StartBack::new("linux-arm64", [("host-a", "linux-arm64")]);
+    let recent = publish(2).await;
+    let mut timed = joining
+        .consume_with_start("per-host", &filters, Some(&start))
+        .await
+        .unwrap();
+    let got = timed.next().await.unwrap().unwrap();
+    assert_eq!(got.place(), &recent);
+    got.ack().await.unwrap();
+    drop_consumers("EVT").await;
+    let recovered = timed.next().await.unwrap().unwrap();
+    assert_eq!(recovered.place(), &old);
+    recovered.ack().await.unwrap();
+
     // Dropped before its first pull, a watch still gives each revision written after it
     // began (r18 P2-8).
     let hub = f.connect("watch").await;
@@ -2246,6 +2363,94 @@ async fn a_credential_is_the_identity_the_hub_knows_its_key_as() {
 /// Does nothing but run.
 struct Runs;
 impl hgl_ai_kit::Unit for Runs {}
+
+#[tokio::test]
+async fn a_new_host_answers_without_replaying_a_hundred_thousand_events() {
+    use hgl_ai_kit::{Handled, Service, StartBack, Unit};
+    struct Worker;
+    #[async_trait]
+    impl Unit for Worker {
+        async fn handle(&self, _: &hgl_ai_kit::Ctx, m: &Message) -> Handled {
+            assert_eq!(m.body, json!("live"));
+            Handled::Done
+        }
+        async fn request(&self, _: &hgl_ai_kit::Ctx, _: &Message) -> Reply {
+            Reply::value(json!("ok"))
+        }
+    }
+
+    let f = Nats::start().await;
+    let peer = f.connect("per-host.host-a").await;
+    let joining = f.connect("per-host.host-b").await;
+    let asker = f.connect("asker").await;
+    let kind = "evt.per-host.work";
+    let filters = [kind.to_owned()];
+    let admin = f.hub.admin();
+    let clock = &f.clock;
+    futures::stream::iter(0..100_000)
+        .for_each_concurrent(256, |i| async move {
+            let (env, body) = Draft::new(kind, json!(i))
+                .id(format!("old-{i}"))
+                .stamp("per-host.host-a", clock);
+            let old = Message {
+                env,
+                body,
+                place: Place::new("EVT", 0),
+            };
+            admin
+                .publish(kind, old.encode().into())
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+        })
+        .await;
+    f.age_through(100_000).await;
+    let start = StartBack::new("linux-arm64", [("host-a", "linux-arm64")]);
+    drop(
+        peer.consume_with_start("per-host", &filters, Some(&start))
+            .await
+            .unwrap(),
+    );
+    let state = async |h: &dyn Hub| {
+        h.reader_state(h.identity(), "per-host", "EVT")
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(state(&*peer).await.waiting, 100_000);
+    let mut created = None;
+    for version in ["v1", "v2"] {
+        let service = Service::new("per-host", version, joining.clone())
+            .boot(f.clock.now(), Some("host-b"))
+            .consume(&[kind])
+            .start_back(start.clone());
+        let publish = peer.publish(Draft::new(kind, json!("live")));
+        let began = std::time::Instant::now();
+        let (running, sent) = tokio::join!(service.start(Worker), publish);
+        let mut running = running.unwrap();
+        let ask = Draft::new("req.per-host.work.item", json!({})).host("host-b");
+        let reply = asker
+            .request(ask, f.clock.now() + chrono::Duration::minutes(1))
+            .await
+            .unwrap();
+        let Answer::Reply(reply) = reply else {
+            panic!("missing reply")
+        };
+        assert_eq!(Reply::of(&reply.body).unwrap().1.value, Some(json!("ok")));
+        eprintln!("{version} first request after {:?}", began.elapsed());
+        let status = running.wait(|s| !s.handled.is_empty()).await;
+        assert_eq!(status.handled.len(), 1);
+        assert_eq!(status.handled[0].0, sent.unwrap().place);
+        running.stop().await.unwrap();
+        let now = state(&*joining).await;
+        assert_eq!(now.waiting, 0);
+        assert_eq!(*created.get_or_insert(now.created), now.created);
+    }
+    // A later version without the option must bind the same timed consumer too.
+    drop(joining.consume("per-host", &filters).await.unwrap());
+    assert_eq!(Some(state(&*joining).await.created), created);
+}
 
 /// Two units on a real hub state that they run, and a unit that consumes `alive.v1` reads
 /// both records as they move on, and no other document of theirs (hgl-ai#3889).

@@ -573,7 +573,7 @@ impl SeatRt {
             .expiring_control_inbox(
                 &format!("control-{}", cfg.name),
                 &cfg.name,
-                std::time::Duration::from_secs(opts.tuning.note_reader_idle_s.into()),
+                opts.tuning.note_reader_idle(),
             )
             .await?;
         let owed = held::Owed::open(&inbox, bus.hub.clock().now());

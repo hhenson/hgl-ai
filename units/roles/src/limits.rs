@@ -116,7 +116,21 @@ pub const HELP_ANSWER: Wait = Wait {
     least: 1,
     most: 60,
 };
-const ALL: [&Wait; 12] = [
+/// A preparation helper can itself wait on the forge.
+pub const PREPARE_ANSWER: Wait = Wait {
+    name: "prepare_answer",
+    least: 1,
+    ..FORGE_ANSWER
+};
+pub const STATE_SWEEP: Wait = Wait {
+    name: "state_sweep",
+    default: 86400,
+    least: 60,
+    most: 604800,
+};
+const ALL: [&Wait; 14] = [
+    &PREPARE_ANSWER,
+    &STATE_SWEEP,
     &RUN_GRACE,
     &RUN_KILL_WAIT,
     &FORGE_ANSWER,
@@ -397,6 +411,21 @@ impl Limits {
         let rows = self.set.get(AUTHOR_CARGO);
         rows.and_then(|rows| rows.get(repo)?.as_bool())
             .unwrap_or(true)
+    }
+
+    /// The same on `host`: what `figures`, the rules' `roles`, says, else the host file.
+    pub fn author_cargo_on(&self, figures: &Value, host: &str, repo: &str) -> bool {
+        let own = self.author_cargo(repo);
+        let rule = &figures[AUTHOR_CARGO][host][repo];
+        if rule.is_null() {
+            return own;
+        }
+        rule.as_bool().unwrap_or_else(|| {
+            tracing::warn!(
+                "roles.{AUTHOR_CARGO}.{host}.{repo} of the rules is no boolean: {own} holds"
+            );
+            own
+        })
     }
 
     /// The numbers on bundles in force, for the prompt that has them.

@@ -57,10 +57,12 @@ the hub cannot be reached (exit 10).
 one check for each login and, after a start that wrote the drain record again, `drains`. A missing `roles`
 fails; a missing adaptor is a warning, since only its runtime is out.
 
-The bridge removes a seat's NOTE reader after the seat drains or moves and removes empty
-readers when it shuts down. On startup and daily it checks its own seat readers under the
-seat locks. A recreated reader starts with retained notes, and the note documents
-determine which still need delivery. The inactivity setting applies when a reader opens.
+The bridge asks JetStream to retire a seat's NOTE reader after the seat drains or moves and retires empty readers when it shuts down.
+At startup and daily, a background sweep checks its own seat readers under the seat locks.
+Set `per_minute` in `[bridge_note_readers]` to change how many readers the sweep checks each minute.
+The default is 50, and the bridge reads the setting again between batches.
+A seat that returns before retirement takes effect restores the normal inactivity limit and keeps its reader.
+A recreated reader starts with retained notes, and durable note records determine which still need delivery.
 
 `repositories` (`src/repositories.rs`, hgl-ai#6418) warns, here and so in `doctor`, where the
 host file has a `clone_url` in neither `[roles]` nor `[tree]`. It also names each repository

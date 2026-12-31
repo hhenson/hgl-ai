@@ -467,6 +467,7 @@ async fn the_cookies_of_other_services_go_nowhere() {
         "/api/session",
         "/api/passkeys",
         "/api/timeline/hgl-ai.1",
+        "/api/turns/hgl-ai.1",
         "/auth/passkeys",
         "/auth/device",
         "/auth/github/callback?error=access_denied",

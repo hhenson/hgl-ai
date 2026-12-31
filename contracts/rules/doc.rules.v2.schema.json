@@ -1287,6 +1287,15 @@
             "maximum": 1048576
           }
         },
+        "resource_store_mib": {
+          "type": "object",
+          "description": "Per-host limit in MiB for all kept resource tar files together, independent of step_artifacts_mib. The builder applies changes without restarting. A host with no setting uses 1024 MiB. Zero means unlimited.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1048576
+          }
+        },
         "step_wait_report_gib": {
           "type": "object",
           "description": "Added (hgl-ai#3249): how far a memory figure of the pool moves, in GiB, before a waiting build writes its record again. Default 4. 0: each figure that moved counts; a look at which none moved still writes nothing.",
@@ -1472,7 +1481,7 @@
     },
     "roles": {
       "type": "object",
-      "description": "Added (hgl-ai#6645): figures of the roles by host, that replace those of a host's own file. One is set by `roles.<figure>.<host>`. A host that is not named keeps its own file's figure. They limit what one author's commands start by themselves; nothing counts processors with them or holds a turn back.",
+      "description": "Overrides for an implementor's turn. The job and thread limits are set by `roles.<figure>.<host>` (hgl-ai#6645). They limit what one author's commands start by themselves and do not reserve processors or hold a turn back. Whether the author runs Cargo is set by host and repository (hgl-ai#7409). A missing override uses the host file's setting.",
       "properties": {
         "cargo_build_jobs": {
           "type": "object",
@@ -1490,6 +1499,14 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 256
+          }
+        },
+        "author_cargo": {
+          "type": "object",
+          "description": "Whether authors run Cargo in their turns, by host then repository. Set `roles.author_cargo.HOST.REPO` using the same keys as `builder.test_slots.HOST.REPO`. True allows local Cargo; false uses the build system. Read when a turn starts. A missing entry uses the host file's repository setting.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": { "type": "boolean" }
           }
         }
       }
@@ -2085,7 +2102,7 @@
     },
     "stall_limits": {
       "type": "object",
-      "description": "The watcher's and the coordinator's limits, each a named row (the designer's read on hgl-ai#2385). A row that v2's configuration has keeps its name and its value type; a constant in v2's code is a row in the same duration form, its description naming the constant. A duration is v2's parse_duration form (crates/config/src/lib.rs): a number of s, m, h or d, bare seconds. evt.watcher.stall's limit.name is a row's name, except `queue_stall_seconds` of `test_queue_idle` (v5), which is the tester's own setting in doc.tester.resources.v1. The two idle limits of v2's fleet section stay there: fleet.idle_intake_minutes and fleet.priority_idle_minutes. v2's OVERDUE_AFTER (crates/gh/src/land/queue.rs:461) has no row: only the overdue flag of land pending reads it, which cmd.lander.pending keeps, and the lander reads no stall_limits row.",
+      "description": "The watcher's and the coordinator's limits, each a named row (the designer's read on hgl-ai#2385). A row that v2's configuration has keeps its name and its value type; a constant in v2's code is a row in the same duration form, its description naming the constant. A duration is v2's parse_duration form (crates/config/src/lib.rs): a number of s, m, h or d, bare seconds. evt.watcher.stall's limit.name is a row's name, except `queue_stall_seconds` of `test_queue_idle` (v6), which is the tester's own setting in doc.tester.resources.v1. The two idle limits of v2's fleet section stay there: fleet.idle_intake_minutes and fleet.priority_idle_minutes. v2's OVERDUE_AFTER (crates/gh/src/land/queue.rs:461) has no row: only the overdue flag of land pending reads it, which cmd.lander.pending keeps, and the lander reads no stall_limits row.",
       "properties": {
         "stale_after": {
           "type": "string",
@@ -2217,6 +2234,17 @@
           "type": "string",
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
           "description": "How long a service's durable reader may go without advancing while events wait."
+        },
+        "turns_at_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "Added (hgl-ai#7400): how many turns of one host may end at their time limit within `turns_at_limit_period` before the operator is told: at this number, one message for the host. `turn_timeout` is another thing, the limit of a single turn. Absent, or without the period: not checked. No v2 value."
+        },
+        "turns_at_limit_period": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "Added (hgl-ai#7400): the period, back from now by the hub's time, in which the turns of `turns_at_limit` are counted. Absent or zero, such as `0s`, or without the number: not checked. No v2 value."
         },
         "version_drift": {
           "type": "string",

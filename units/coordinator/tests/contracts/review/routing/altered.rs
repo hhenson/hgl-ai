@@ -284,6 +284,7 @@ impl hgl_ai_kit::Hub for Altered {
         after: &hgl_ai_kit::Place,
         through: &hgl_ai_kit::Place,
     ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::EventStep> {
+        self.call("event_next", &filters.join(","));
         self.hub.event_next(filters, after, through).await
     }
     async fn settled(

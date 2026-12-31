@@ -1,0 +1,12 @@
+{
+  "builder": {
+    "resource_store_mib": {
+      "build-1": 2048,
+      "build-2": 0,
+      "build-3": 1048576
+    },
+    "step_artifacts_mib": {
+      "build-1": 512
+    }
+  }
+}
