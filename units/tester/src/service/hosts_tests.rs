@@ -1340,10 +1340,12 @@ async fn the_free_peer_claims_the_night_and_keeps_it_on_replay() {
     scan.reached().await;
     two.p.clock.advance(chrono::Duration::seconds(3));
     first.await.unwrap();
-    assert!(
-        full.doc_keys(lane::BUILDS).await.is_err() && full.holds.load(Ordering::SeqCst) == 0,
-        "the full peer scanned history"
-    );
+    // The peer has no usage row. Placement needs run history, but only the
+    // claimant may read build history to select the night's artifacts.
+    assert!(tester.jobs.history.initialized());
+    assert_eq!(full.holds.load(Ordering::SeqCst), 1);
+    assert!(!tester.jobs.builds.initialized());
+    assert!(full.doc_keys(lane::BUILDS).await.is_err());
     scan.open();
     preferred.await.unwrap();
     let plan = h.doc_get(&name).await.unwrap().unwrap();
