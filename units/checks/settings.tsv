@@ -225,7 +225,7 @@ builder	cli.LOOKUPS	16	constant	no	move: operating limit #7614	builder/cli:LOOKU
 builder	client/summary.HUB_MESSAGE	300	constant	no	rights: input or resource ceiling	builder/client/summary:HUB_MESSAGE
 builder	config/lan.MAX_ENDPOINTS	8	constant	no	rights: input or resource ceiling	builder/config/lan:MAX_ENDPOINTS
 builder	config/lan.MAX_PEERS	64	constant	no	move: operating limit #7614	builder/config/lan:MAX_PEERS
-builder	cxx_history_rows	1024	service	no	move: first-parent commits per C++ cache seed lookup page #7614	builder/lane:Settings
+builder	cxx_history_rows	1024	service	no	rules: fallback for builder.cxx_history_rows.*	builder/lane:Settings
 builder	driver.MAX_LOCAL_ORIGIN_HOPS	8	constant	no	rights: input or resource ceiling	builder/driver:MAX_LOCAL_ORIGIN_HOPS
 builder	driver.PARSE_LIMIT	256 << 20	constant	no	move: operating limit #7614	builder/driver:PARSE_LIMIT
 builder	driver.SDK_BUILD	std::time::Duration::from_secs(3600)	constant	no	move: operating limit #7614	builder/driver:SDK_BUILD
@@ -288,7 +288,7 @@ builder	peers	empty	service	no	move: service policy #7614	builder/lane:Settings
 builder	peers.*.arch	required	service	no	rights: trusted code or destination	builder/lane:Peer
 builder	peers.*.platform	required	service	no	rights: trusted code or destination	builder/lane:Peer
 builder	peers.*.sdks	empty	service	no	rights: trusted executors and programs	builder/lane:Peer
-builder	peers.*.slots	0	service	no	move: service policy #7614	builder/lane:Peer
+builder	peers.*.slots	0	service	no	rules: fallback for builder.peer_slots.*.*	builder/lane:Peer
 builder	pieces.MAX	64 << 10	constant	no	move: operating limit #7614	builder/pieces:MAX
 builder	pieces.MAX_STATUS	4 << 20	constant	no	rights: input or resource ceiling	builder/pieces:MAX_STATUS
 builder	pieces/stream.LABEL_END	64	constant	no	rights: input or resource ceiling	builder/pieces/stream:LABEL_END
@@ -371,7 +371,7 @@ builder	remote.lan.peer	empty	service	no	rights: trusted executors and programs	
 builder	remote.lan.peer.*.endpoints	empty	service	no	rights: trusted executors and programs	builder/config/lan:Peer
 builder	remote.lan.peer.*.name	required	service	no	rights: trusted executors and programs	builder/config/lan:Peer
 builder	remote.lan.peer.*.via	true	service	no	move: service policy #7614	builder/config/lan:Peer
-builder	remote.lan.probe_ms	800	service	no	move: service policy #7614	builder/config/lan:Lan
+builder	remote.lan.probe_ms	800	service	no	rules: fallback for builder.probe_ms.*	builder/config/lan:Lan
 builder	remote.platform	required	service	no	rights: trusted code or destination	builder/lane:Remote
 builder	remote.root	required	service	no	rights: local account or filesystem access	builder/lane:Remote
 builder	remote.ssh	required	service	no	rights: trusted code or destination	builder/lane:Remote
@@ -420,49 +420,49 @@ builder	selection.CHANGED_MAX_BYTES	64 * 1024	constant	no	rights: input or resou
 builder	service/fault.KNOWN	(MAX_DOC_BYTES - LISTED - (16 << 10)) / 40	constant	no	move: operating limit #7614	builder/service/fault:KNOWN
 builder	service/fault.LISTED	MAX_MESSAGE_BYTES / 4	constant	no	move: operating limit #7614	builder/service/fault:LISTED
 builder	source	required	service	no	rights: trusted code or destination	builder/windows/prepared/hub:Settings
-builder	source_cache_bytes	8 << 30	service	no	move: retained source archive and tree budget, zero keeps only active trees #7614	builder/lane:Settings
+builder	source_cache_bytes	8 << 30	service	no	rules: fallback for builder.source_cache_bytes.*	builder/lane:Settings
 builder	step_jobs	8	service	file	move: service policy #7614	builder/windows/prepared/hub:StepWidth
 builder	store.RECEIPT_LIMIT	512 << 10	constant	no	move: operating limit #7614	builder/store:RECEIPT_LIMIT
 builder	summary.KEEP	200	constant	no	move: operating limit #7614	builder/summary:KEEP
 builder	toolchain	required	service	no	rights: trusted code or destination	builder/lane:Settings
 builder	tree	required	service	no	rights: trusted code or destination	builder/lane:Settings
 builder	unit	required	service	no	rights: trusted code or destination	builder/windows/prepared/hub:Settings
-builder	waits	empty	service	file	move: service policy #7614	builder/waits#Live#reread:Table
+builder	waits	empty	service	file	rules: fallback for builder.waits.*	builder/waits#Live#reread:Table
 builder	waits.MOST_ALIVE_FOR	Duration::from_secs(3600)	constant	no	rights: input or resource ceiling	builder/waits:MOST_ALIVE_FOR
-builder	waits.absent_for	45 * 60s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.alive_every	30s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.alive_for	120s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.artifact_cache	16	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.artifact_copy	60s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.artifact_retry	5s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.build_limit	0s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.cap_grace	25s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.claim_late	3600s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.claim_look	120s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.fault_known	7 * 86400s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.fetch_main	600s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.keep_limit	86400s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.keep_sweep	60s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.kept_bytes	64 << 30	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.kept_retry	30s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.left_look	600s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.left_measure	6 * 3600s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.look_retry	30s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.owner_retry	30s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.progress_per_minute	4	service	file	move: ordinary progress events per rolling minute per build #7614	builder/waits:Waits
-builder	waits.ready_ask	30s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.ready_mode	empty	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.ready_placement	false	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.remote_grace	10s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.reply_kept	30s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.reply_refusals	5	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.reply_sweep_floor	1000	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.reread	30s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.result_retry	15s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.rules_retry	30s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.standby_return	2s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.step_output	5s	service	file	move: service policy #7614	builder/waits:Waits
-builder	waits.transfer_idle	300s	service	file	move: service policy #7614	builder/waits:Waits
+builder	waits.absent_for	45 * 60s	service	file	rules: fallback for builder.waits.*.absent_for	builder/waits:Waits
+builder	waits.alive_every	30s	service	file	rules: fallback for builder.waits.*.alive_every	builder/waits:Waits
+builder	waits.alive_for	120s	service	file	rules: fallback for builder.waits.*.alive_for	builder/waits:Waits
+builder	waits.artifact_cache	16	service	file	rules: fallback for builder.waits.*.artifact_cache	builder/waits:Waits
+builder	waits.artifact_copy	60s	service	file	rules: fallback for builder.waits.*.artifact_copy	builder/waits:Waits
+builder	waits.artifact_retry	5s	service	file	rules: fallback for builder.waits.*.artifact_retry	builder/waits:Waits
+builder	waits.build_limit	0s	service	file	rules: fallback for builder.waits.*.build_limit	builder/waits:Waits
+builder	waits.cap_grace	25s	service	file	rules: fallback for builder.waits.*.cap_grace	builder/waits:Waits
+builder	waits.claim_late	3600s	service	file	rules: fallback for builder.waits.*.claim_late	builder/waits:Waits
+builder	waits.claim_look	120s	service	file	rules: fallback for builder.waits.*.claim_look	builder/waits:Waits
+builder	waits.fault_known	7 * 86400s	service	file	rules: fallback for builder.waits.*.fault_known	builder/waits:Waits
+builder	waits.fetch_main	600s	service	file	rules: fallback for builder.waits.*.fetch_main	builder/waits:Waits
+builder	waits.keep_limit	86400s	service	file	rules: fallback for builder.waits.*.keep_limit	builder/waits:Waits
+builder	waits.keep_sweep	60s	service	file	rules: fallback for builder.waits.*.keep_sweep	builder/waits:Waits
+builder	waits.kept_bytes	64 << 30	service	file	rules: fallback for builder.waits.*.kept_bytes	builder/waits:Waits
+builder	waits.kept_retry	30s	service	file	rules: fallback for builder.waits.*.kept_retry	builder/waits:Waits
+builder	waits.left_look	600s	service	file	rules: fallback for builder.waits.*.left_look	builder/waits:Waits
+builder	waits.left_measure	6 * 3600s	service	file	rules: fallback for builder.waits.*.left_measure	builder/waits:Waits
+builder	waits.look_retry	30s	service	file	rules: fallback for builder.waits.*.look_retry	builder/waits:Waits
+builder	waits.owner_retry	30s	service	file	rules: fallback for builder.waits.*.owner_retry	builder/waits:Waits
+builder	waits.progress_per_minute	4	service	file	rules: fallback for builder.waits.*.progress_per_minute	builder/waits:Waits
+builder	waits.ready_ask	30s	service	file	rules: fallback for builder.waits.*.ready_ask	builder/waits:Waits
+builder	waits.ready_mode	empty	service	file	rules: fallback for builder.waits.*.ready_mode	builder/waits:Waits
+builder	waits.ready_placement	false	service	file	rules: fallback for builder.waits.*.ready_placement	builder/waits:Waits
+builder	waits.remote_grace	10s	service	file	rules: fallback for builder.waits.*.remote_grace	builder/waits:Waits
+builder	waits.reply_kept	30s	service	file	rules: fallback for builder.waits.*.reply_kept	builder/waits:Waits
+builder	waits.reply_refusals	5	service	file	rules: fallback for builder.waits.*.reply_refusals	builder/waits:Waits
+builder	waits.reply_sweep_floor	1000	service	file	rules: fallback for builder.waits.*.reply_sweep_floor	builder/waits:Waits
+builder	waits.reread	30s	service	file	rules: fallback for builder.waits.*.reread	builder/waits:Waits
+builder	waits.result_retry	15s	service	file	rules: fallback for builder.waits.*.result_retry	builder/waits:Waits
+builder	waits.rules_retry	30s	service	file	rules: fallback for builder.waits.*.rules_retry	builder/waits:Waits
+builder	waits.standby_return	2s	service	file	rules: fallback for builder.waits.*.standby_return	builder/waits:Waits
+builder	waits.step_output	5s	service	file	rules: fallback for builder.waits.*.step_output	builder/waits:Waits
+builder	waits.transfer_idle	300s	service	file	rules: fallback for builder.waits.*.transfer_idle	builder/waits:Waits
 cap	author_cpu_weight	25	service	file	move: service policy #7615	cap/settings:RawCapSettings
 cap	author_weight_recheck	30s	service	file	move: service policy #7615	cap/settings:RawCapSettings
 cap	block_for	300s	service	file	move: service policy #7615	cap/settings:RawCapSettings

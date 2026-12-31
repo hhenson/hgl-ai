@@ -1,8 +1,7 @@
-//! The builder's waits, `[builder.waits]` of the host file. A running builder reads the
-//! table again, so a change needs no restart. A bad table changes nothing: the last good
-//! one stays in force, and the hub shows it with why the new one was refused.
+//! The builder's waits. Live rules override individual fields of the host file.
 use hgl_ai_kit::{Clock, settings};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
@@ -255,6 +254,51 @@ impl Waits {
         waits.check().map(|()| waits)
     }
 
+    fn with_rules(&self, rules: &Value) -> Result<Self, String> {
+        let rules = rules.as_object().ok_or("builder.waits must be a table")?;
+        if rules.is_empty() {
+            return Ok(self.clone());
+        }
+        let mut merged = serde_json::to_value(self).expect("waits serialize");
+        merged["ready_mode"] = serde_json::json!(self.ready_mode);
+        for (key, value) in rules {
+            let field = merged
+                .get_mut(key)
+                .ok_or("builder.waits has an unknown field")?;
+            *field = match field {
+                Value::String(_) => {
+                    let seconds = value.as_u64().ok_or("builder.waits needs whole seconds")?;
+                    Value::String(format!("{seconds}s"))
+                }
+                _ => value.clone(),
+            };
+        }
+        let waits: Self =
+            serde_json::from_value(merged).map_err(|_| "builder.waits has an invalid value")?;
+        for (key, max) in [
+            ("artifact_cache", u64::from(u32::MAX)),
+            ("progress_per_minute", u64::from(u32::MAX)),
+            ("reply_refusals", u64::from(u32::MAX)),
+            ("reply_sweep_floor", u64::from(u32::MAX)),
+            ("kept_bytes", (1 << 53) - 1),
+        ] {
+            if rules
+                .get(key)
+                .is_some_and(|n| n.as_u64().is_none_or(|n| n > max))
+            {
+                return Err(format!("builder.waits.{key} is out of range"));
+            }
+        }
+        if rules
+            .get("cap_grace")
+            .is_some_and(|n| n.as_u64().is_none_or(|n| !(21..=300).contains(&n)))
+        {
+            return Err("builder.waits.cap_grace is out of range".into());
+        }
+        waits.check()?;
+        Ok(waits)
+    }
+
     fn check(&self) -> Result<(), String> {
         if self
             .ready_mode
@@ -347,6 +391,22 @@ pub struct Shown {
 pub struct Live {
     file: Option<PathBuf>,
     shown: Arc<watch::Sender<Shown>>,
+    sources: Arc<std::sync::Mutex<Sources>>,
+}
+
+#[derive(Debug)]
+struct Sources {
+    file: Waits,
+    rules: Value,
+}
+
+impl Default for Sources {
+    fn default() -> Self {
+        Self {
+            file: Waits::default(),
+            rules: serde_json::json!({}),
+        }
+    }
 }
 
 impl Live {
@@ -354,7 +414,7 @@ impl Live {
     pub fn of(file: PathBuf) -> Self {
         let live = Self {
             file: Some(file),
-            shown: Default::default(),
+            ..Self::default()
         };
         live.reread();
         live
@@ -363,6 +423,7 @@ impl Live {
     /// Also waits that a table may not have.
     #[cfg(all(unix, test))]
     pub(crate) fn set(&self, in_force: Waits) {
+        self.sources.lock().unwrap().file = in_force.clone();
         self.shown.send_modify(|shown| shown.in_force = in_force);
     }
 
@@ -376,13 +437,37 @@ impl Live {
 
     /// After a restart with a bad table: `last`, which this builder had in force before.
     pub fn restore(&self, last: Waits) {
+        let mut sources = self.sources.lock().unwrap();
+        // A persisted effective value may include a former rules override.
+        if sources
+            .rules
+            .as_object()
+            .is_some_and(|rules| rules.is_empty())
+            && self.shown.borrow().refused.is_some()
+            && last.check().is_ok()
+        {
+            sources.file = last.clone();
+            self.shown.send_modify(|shown| shown.in_force = last);
+        }
+    }
+
+    /// Commit a rules update only if the effective waits and the rest of the policy validate.
+    #[cfg(unix)]
+    pub(crate) fn apply_rules(
+        &self,
+        rules: Value,
+        apply: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut sources = self.sources.lock().unwrap();
+        let effective = sources.file.with_rules(&rules)?;
+        apply()?;
+        sources.rules = rules;
         self.shown.send_if_modified(|shown| {
-            let bad = shown.refused.is_some() && shown.in_force != last && last.check().is_ok();
-            if bad {
-                shown.in_force = last;
-            }
-            bad
+            let changed = shown.in_force != effective;
+            shown.in_force = effective;
+            changed
         });
+        Ok(())
     }
 
     /// Read the table again. A bad one is refused as a whole.
@@ -403,6 +488,12 @@ impl Live {
                 _ => "builder or its waits is not a table".into(),
             })
             .and_then(|table| Waits::of(&table.waits));
+        let mut sources = self.sources.lock().unwrap();
+        let read = read.and_then(|file| {
+            let effective = file.with_rules(&sources.rules)?;
+            sources.file = file;
+            Ok(effective)
+        });
         self.shown.send_if_modified(|shown| {
             let new = match read {
                 Ok(in_force) => Shown {
@@ -654,6 +745,28 @@ mod tests {
         live.restore(last.clone());
         assert_eq!(live.get(), last);
         assert!(live.shown().refused.is_some());
+    }
+
+    #[test]
+    fn rules_overlay_the_latest_host_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = Live::of(file(&dir, "[builder.waits]\nkept_retry = '2m'\n"));
+        let apply = |rules| live.apply_rules(rules, || Ok(()));
+        apply(serde_json::json!({"kept_retry": 45, "ready_mode": {"demo":"merged"}})).unwrap();
+        assert_eq!(live.get().kept_retry, Duration::from_secs(45));
+        assert_eq!(live.get().ready_mode["demo"], ReadyMode::Merged);
+        file(
+            &dir,
+            "[builder.waits]\nkept_retry = '3m'\nowner_retry = '4m'\n",
+        );
+        live.reread();
+        assert_eq!(live.get().kept_retry, Duration::from_secs(45));
+        assert_eq!(live.get().owner_retry, Duration::from_secs(240));
+        assert!(apply(serde_json::json!({"alive_every": 61})).is_err());
+        assert_eq!(live.get().kept_retry, Duration::from_secs(45));
+        apply(serde_json::json!({})).unwrap();
+        assert_eq!(live.get().kept_retry, Duration::from_secs(180));
+        assert!(live.get().ready_mode.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

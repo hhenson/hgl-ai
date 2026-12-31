@@ -370,17 +370,19 @@ pub(crate) fn live(
         ));
     }
     for (name, hosts) in section.as_object().into_iter().flatten() {
-        if matches!(
-            name.as_str(),
-            "test_slots"
-                | "queue_order"
-                | "queue_wait_minutes"
-                | "step_min_jobs"
-                | "step_cpu_sample_ms"
-                | "step_cpu_burst_ms"
-                | "step_wait_report_cores"
-                | "step_sdk_jobs"
-        ) {
+        if crate::operating::NAMES.contains(&name.as_str())
+            || matches!(
+                name.as_str(),
+                "test_slots"
+                    | "queue_order"
+                    | "queue_wait_minutes"
+                    | "step_min_jobs"
+                    | "step_cpu_sample_ms"
+                    | "step_cpu_burst_ms"
+                    | "step_wait_report_cores"
+                    | "step_sdk_jobs"
+            )
+        {
             continue;
         }
         if name == "jobs_by_step" {
@@ -426,7 +428,10 @@ pub(crate) fn of_host(section: &Value, host: &str) -> Value {
         "test_slots",
         "queue_order",
         "queue_wait_minutes",
-    ] {
+    ]
+    .into_iter()
+    .chain(crate::operating::NAMES)
+    {
         if let Some(value) = section.get(name).and_then(|v| v.get(host)) {
             result[name] = value.clone();
         }

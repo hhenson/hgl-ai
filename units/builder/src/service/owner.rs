@@ -661,12 +661,20 @@ impl Worker {
 
     /// Read the waits again when it is time, and show a change. `shown` is what the hub
     /// has, `None` after a write that failed.
-    async fn next_waits(&self, h: &dyn Hub, owner: i64, shown: &mut Option<Shown>) {
+    async fn next_waits(
+        &self,
+        h: &dyn Hub,
+        owner: i64,
+        shown: &mut Option<Shown>,
+        changes: &mut tokio::sync::watch::Receiver<Shown>,
+    ) {
         let cfg = &self.lane.cfg;
         let clock = h.clock();
-        cfg.waits.pause(clock.as_ref(), |w| w.reread).await;
-        cfg.waits.reread();
-        let now = cfg.waits.shown();
+        tokio::select! {
+            () = cfg.waits.pause(clock.as_ref(), |w| w.reread) => cfg.waits.reread(),
+            _ = changes.changed() => {}
+        }
+        let now = changes.borrow_and_update().clone();
         if shown.as_ref() == Some(&now) {
             return;
         }
@@ -732,7 +740,8 @@ impl Worker {
             "successor took over"
         );
         // Only a start that has taken over shows its waits: the next one may restore them.
-        let first = self.lane.cfg.waits.shown();
+        let mut wait_changes = self.lane.cfg.waits.changes();
+        let first = wait_changes.borrow_and_update().clone();
         post_waits(h.as_ref(), &self.lane.cfg.host, epoch, &first).await?;
         let mut shown = Some(first);
         let mut artifacts = if h.host().is_some() {
@@ -807,7 +816,9 @@ impl Worker {
             };
             let waits = async {
                 loop {
-                    worker.next_waits(h.as_ref(), epoch, &mut shown).await;
+                    worker
+                        .next_waits(h.as_ref(), epoch, &mut shown, &mut wait_changes)
+                        .await;
                 }
             };
             tokio::select! {
