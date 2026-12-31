@@ -260,6 +260,7 @@ impl Bridge {
         for seat in self.seats.values_mut() {
             seat.retiring = true;
         }
+        self.state.places.forget(&self.state.rules);
         self.state.unavailable.clear();
         self.take_seats(seats).await
     }

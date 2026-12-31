@@ -245,19 +245,25 @@ one mechanism for each role with a row, the controller too, and each runtime.
 - **Only the bridge of the document's host serves the role.** A turn that runs ends where it
   started, and its seat event keeps that account. The bridge that is left keeps the lease
   until that end is on record, returns the notes that it had in hand and lets the seat go.
-  The other takes it at a beat, and has each waiting note once.
+  The other takes it at a beat, and has each waiting note once. A topic's document that
+  cannot be read keeps the end of its turn out, so it keeps the seat here too. On one host
+  the seat is `held` for that end before it goes on at another account or model.
 - **A start reads the document again** once the turn is written, as it does the rules. A move
   that came between takes the turn back before its note ends.
 - **What moves with it** is what moves with a changed row, one topic at a time and each with
-  its next note. Another effort alone is no handover.
+  its next note. Another effort alone is no handover. A topic whose close waits to run
+  again takes no note, so the close itself brings it to the new place.
 - **While no place has room** (`waits`) no turn starts and the notes stay. The seat is `held`
   with the reason and no hold id. A `deliver` gives no room: it stands until the role serves.
 - A document that is not by its contract, is of another seat or has a lower number than the
   one before starts nothing, and the seat stays where it was, `held` with that reason. A
+  deletion does not lower the number: it is kept until the seat's row is gone as well. A
   place whose account or model the rules no longer have is served by nobody until the
   coordinator chooses again.
 - `hgl-ai bridge status` has a line for each document: the place and its number, since when,
-  the cause, the pin and the wait. The JSON has the account, model and effort in the seat's
+  the cause, the pin and the wait. It says apart a role that is only to serve there (another
+  host has it still, none has it yet, or the bridge there is away) and a document that is not
+  gone by. No `deliver` is offered where none would help. The JSON has the account, model and effort in the seat's
   row, and the wait as its `held`.
 
 ## The load of the machine

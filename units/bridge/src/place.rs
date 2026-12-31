@@ -12,11 +12,25 @@ fn document(name: &str) -> Option<String> {
     Some(format!("{PLACES}{token}"))
 }
 
+/// What the held seat of a document that cannot be gone by gives as its reason.
+const REJECTED: &str = "its place document ";
+/// The same where a turn from the place before has no end on record.
+const UNENDED: &str = "its place before has no end on record of turn ";
+
+/// The name of the seat whose place document is `name`.
+pub(super) fn seat_of(name: &str) -> Option<String> {
+    kit::hub::read_key_token(name.strip_prefix(PLACES)?).ok()
+}
+
 /// A place document as it was last read.
+#[derive(Default)]
 struct Known {
-    revision: Revision,
+    /// None: it was deleted, and the row says where the seat serves.
+    revision: Option<Revision>,
     /// The last value that can be gone by. Null: none was.
     value: Value,
+    /// The number of the last such value. It outlives a deletion: it never falls.
+    number: Option<u64>,
     /// Why the document at `revision` cannot be gone by.
     wrong: Option<String>,
 }
@@ -29,29 +43,45 @@ impl Places {
     /// Take a document as the hub has it. False: it says nothing new.
     pub fn take(&mut self, bus: &Bus, doc: &Doc) -> bool {
         if doc.is_deleted() {
-            return self.0.remove(&doc.name).is_some();
+            let known = self.0.get_mut(&doc.name);
+            let Some(known) = known.filter(|known| known.revision.is_some()) else {
+                return false;
+            };
+            *known = Known {
+                number: known.number,
+                ..Known::default()
+            };
+            return true;
         }
-        let known = self.0.get(&doc.name);
+        let known = self.0.entry(doc.name.clone()).or_default();
         // A watch can give older revisions again.
-        if known.is_some_and(|known| known.revision >= doc.revision) {
+        if known.revision >= Some(doc.revision) {
             return false;
         }
-        let was = known.map_or(Value::Null, |known| known.value.clone());
-        let wrong = wrong(bus, &was, doc);
-        if let Some(why) = &wrong {
+        known.revision = Some(doc.revision);
+        let number = doc.value["number"].as_u64();
+        known.wrong = wrong(bus, doc).or_else(|| {
+            let (before, now) = (known.number?, number?);
+            (now < before).then(|| format!("{}{before}", lower(now)))
+        });
+        if let Some(why) = &known.wrong {
             tracing::warn!("{} at revision {} {why}", doc.name, doc.revision);
+        } else {
+            known.value = doc.value.clone();
+            known.number = number;
         }
-        let value = match wrong {
-            None => doc.value.clone(),
-            Some(_) => was,
-        };
-        let known = Known {
-            revision: doc.revision,
-            value,
-            wrong,
-        };
-        self.0.insert(doc.name.clone(), known);
         true
+    }
+
+    /// Forget the numbers of the seats that have neither a document nor a row in `rules`:
+    /// a new row starts at 1.
+    pub fn forget(&mut self, rules: &Value) {
+        let rows = bindings::list(rules, "seat").iter();
+        let rows: Vec<_> = rows
+            .filter_map(|row| document(row["name"].as_str()?))
+            .collect();
+        self.0
+            .retain(|name, known| known.revision.is_some() || rows.contains(name));
     }
 
     fn known(&self, name: &str) -> Option<&Known> {
@@ -67,7 +97,7 @@ impl Places {
     pub fn bars(&self, name: &str) -> Option<String> {
         let known = self.known(name)?;
         if let Some(why) = &known.wrong {
-            return Some(format!("its place document {why}"));
+            return Some(format!("{REJECTED}{why}"));
         }
         waits(&known.value)
     }
@@ -75,28 +105,38 @@ impl Places {
     /// What a start of the seat `name` is decided by, with the rules at `rules`.
     pub fn basis(&self, name: &str, rules: u64) -> Basis {
         let place = document(name).map(|doc| {
-            let at = self.0.get(&doc).map(|known| known.revision);
+            let at = self.0.get(&doc).and_then(|known| known.revision);
             (doc, at)
         });
         Basis { rules, place }
     }
 }
 
-/// Why the document `doc`, after the value `was`, cannot be gone by.
-fn wrong(bus: &Bus, was: &Value, doc: &Doc) -> Option<String> {
+/// Why the document `doc` says nothing of its seat, whatever was there before.
+pub(super) fn wrong(bus: &Bus, doc: &Doc) -> Option<String> {
     let value = &doc.value;
     if bus.check(CONTRACT, value).is_err() {
         return Some("is not by its contract".into());
     }
     let name = value["seat"].as_str().and_then(document);
-    if name.as_ref() != Some(&doc.name) {
-        return Some("is of another seat".into());
-    }
-    let (before, now) = (was["number"].as_u64(), value["number"].as_u64());
-    (now < before).then(|| {
-        let [before, now] = [before, now].map(Option::unwrap_or_default);
-        format!("has the number {now} after {before}")
-    })
+    (name.as_ref() != Some(&doc.name)).then(|| "is of another seat".into())
+}
+
+fn lower(number: u64) -> String {
+    format!("has the number {number} after ")
+}
+
+/// Why a bridge that states `reason` does not go by the document `value`: only it knows the
+/// numbers from before. A reason that it had with another document is none.
+pub(super) fn refused<'a>(value: &Value, reason: &'a str) -> Option<&'a str> {
+    let why = reason.strip_prefix(REJECTED)?;
+    why.starts_with(&lower(value["number"].as_u64()?))
+        .then_some(why)
+}
+
+/// Whether `reason` is of a turn from the place before: no `deliver` passes it.
+pub(super) fn unended(reason: &str) -> bool {
+    reason.starts_with(UNENDED)
 }
 
 /// That the role of the place document `value` waits for room, and for which.
@@ -196,6 +236,18 @@ impl RunState {
     }
 }
 
+impl SeatRt {
+    /// Why no turn of the seat may start, a `deliver` or not. The end of a topic's turn can
+    /// be kept from its document while the seat goes on, but not to another place.
+    pub(super) fn barred(&self, state: &RunState) -> Option<String> {
+        let own = &self.cfg.binding;
+        let mut ends = self.ends.values().map(|(run, _)| run);
+        let before = ends.find(|run| run.login != own["account"] || run.model != own["model"]);
+        let why = state.places.bars(&self.cfg.name);
+        why.or_else(|| before.map(|run| format!("{UNENDED}{}", run.id)))
+    }
+}
+
 impl Bridge {
     /// Read every place document before the first seat is taken. The watch is open by then.
     pub(super) async fn read_places(&mut self) -> Result<()> {
@@ -265,9 +317,41 @@ mod tests {
         assert!(places.take(&bus, &gone));
         assert!(!places.take(&bus, &gone));
         assert!(places.of("desk_b").is_none() && places.bars("desk_b").is_none());
-        // The first of a new row starts at 1.
-        assert!(places.take(&bus, &doc("desk_b", 9, 1)));
-        assert_eq!(places.bars("desk_b"), None);
+    }
+
+    /// The row holds while there is no document, but the number still never falls. Only a
+    /// row that went away starts at 1 again.
+    #[test]
+    fn a_deletion_keeps_the_number_while_the_row_is_there() {
+        let bus = Bus::test_bus();
+        let mut places = Places::default();
+        assert!(places.take(&bus, &doc("desk", 7, 3)));
+        let gone = |places: &mut Places| {
+            let mut gone = doc("desk", 0, 1);
+            gone.value = Value::Null;
+            places.take(&bus, &gone)
+        };
+        assert!(gone(&mut places) && !gone(&mut places));
+        assert!(places.of("desk").is_none() && places.bars("desk").is_none());
+        places.forget(&json!({"seat":[{"name":"desk"}]}));
+        assert!(places.take(&bus, &doc("desk", 9, 1)));
+        let why = places.bars("desk").unwrap();
+        assert_eq!(why, "its place document has the number 1 after 3");
+        assert_eq!(
+            refused(&doc("desk", 9, 1).value, &why),
+            why.strip_prefix(REJECTED)
+        );
+        assert_eq!(refused(&doc("desk", 9, 4).value, &why), None);
+        assert!(places.of("desk").is_none());
+        assert!(places.take(&bus, &doc("desk", 10, 3)));
+        assert_eq!(places.bars("desk"), None);
+        // Not while the document is there.
+        places.forget(&json!({"seat":[]}));
+        assert!(places.of("desk").is_some());
+        assert!(gone(&mut places));
+        places.forget(&json!({"seat":[]}));
+        assert!(places.take(&bus, &doc("desk", 12, 1)));
+        assert_eq!(places.bars("desk"), None);
     }
 
     /// The place's effort alone counts: without one the runtime's default holds.

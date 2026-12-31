@@ -107,6 +107,16 @@ fn outlived(value: &Value, seq: u64) -> Option<u64> {
         .flatten()
 }
 
+/// Whether the topic's binding in force is of the place that `row` binds the seat to.
+fn bound_as(value: &Value, row: &Value) -> bool {
+    let bound = bindings::in_force(value);
+    bound.is_some_and(|bound| {
+        ["host", "account", "model"]
+            .iter()
+            .all(|k| bound[*k] == row[*k])
+    })
+}
+
 /// Bind the topic as the control seat's row has it now. None: it is so already.
 /// `life`: the task's, where it is known. A cleared topic starts a later one anew.
 /// `cut`: what became of the turn that the document shows, whose bridge is gone.
@@ -122,13 +132,7 @@ fn follow(
     let row = &cfg.binding;
     let later = life.filter(|life| Some(*life) > value["life"].as_u64());
     let again = later.is_some() && value["cleared"] == true;
-    if later.is_none()
-        && let Some(bound) = bindings::in_force(value)
-        && ["host", "account", "model"]
-            .iter()
-            .all(|k| bound[*k] == row[*k])
-        && value.get("turn").is_none()
-    {
+    if later.is_none() && bound_as(value, row) && value.get("turn").is_none() {
         return Ok(None);
     }
     let mut next = if value.is_null() {
@@ -158,11 +162,7 @@ fn follow(
         next["before"] = json!({"seq":value["ended"]["seq"],
             "revision":value["cleared_by"]["revision"]});
         bindings::reopen(&mut next)?;
-    } else if let Some(bound) = bindings::in_force(&next)
-        && ["host", "account", "model"]
-            .iter()
-            .all(|k| bound[*k] == row[*k])
-    {
+    } else if bound_as(&next, row) {
         return Ok(Some(next));
     }
     let mut binding = json!({"number":bindings::next_number(&next),"host":row["host"],
@@ -392,13 +392,14 @@ impl SeatRt {
     }
 
     /// Write the ends that are kept, and open again, as at the start, the topics whose
-    /// documents could not be read. An end is tried whatever became of its topic since.
+    /// documents could not be read. An end is tried whatever became of its topic since, and
+    /// also where the seat is to be let go: that waits for it.
     pub(super) async fn reopen_topics(&mut self, bus: &Bus) -> Result<()> {
-        if self.retiring {
-            return Ok(());
-        }
         for name in self.ends.keys().cloned().collect::<Vec<_>>() {
             self.end_topic(bus, &name, true).await?;
+        }
+        if self.retiring {
+            return Ok(());
         }
         let mut rules = None;
         for name in self.unread.keys().cloned().collect::<Vec<_>>() {
@@ -915,20 +916,31 @@ impl SeatRt {
             if self.unread.contains_key(&name) {
                 continue;
             }
-            let Some(value) = self.read_topic(bus, &name, &doc).await? else {
+            let due = |value: &Value| {
+                let closing = value.get("closing");
+                closing.is_some_and(|c| work::close_due(c, now, state.tuning.close_again()))
+                    && value.get("turn").is_none()
+                    && value.get("ended").is_none()
+                    && value["cleared"] != true
+            };
+            let Some(mut value) = self.read_topic(bus, &name, &doc).await? else {
                 continue;
             };
-            let Some(closing) = value.get("closing") else {
-                continue;
-            };
-            if value.get("turn").is_some()
-                || value.get("ended").is_some()
-                || value["cleared"] == true
-                || !work::close_due(closing, now, state.tuning.close_again())
-            {
+            if !due(&value) {
                 continue;
             }
             let topic = seat::parts(&name)?;
+            // The seat has moved since, and no other note takes the topic along: those
+            // wait for this close.
+            if !bound_as(&value, &self.cfg.binding) {
+                let rules = bus.hub.doc_get(RULES).await?.context("no rules")?;
+                self.follow(bus, &doc, &topic, &rules, None).await?;
+                match self.read_topic(bus, &name, &doc).await? {
+                    Some(followed) if due(&followed) => value = followed,
+                    _ => continue,
+                }
+            }
+            let closing = &value["closing"];
             let cfg = match work::config(&name, &value, &state.rules, Some(&self.cfg)) {
                 Ok(cfg) => cfg,
                 Err(error) => {

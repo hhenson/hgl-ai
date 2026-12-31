@@ -768,7 +768,7 @@ impl SeatRt {
         } else if state.invalid {
             body["held"] = json!({"reason":passed::UNREAD,"queued":queued});
             "held"
-        } else if let Some(why) = state.places.bars(&self.cfg.name) {
+        } else if let Some(why) = self.barred(state) {
             body["held"] = json!({"reason":why,"queued":queued});
             "held"
         } else if deputy::is(&self.cfg) {
@@ -834,7 +834,7 @@ impl SeatRt {
             return Ok(());
         }
         // No place has room. A `deliver` passes a hold, and gives no room.
-        if state.places.bars(&self.cfg.name).is_some() {
+        if self.barred(state).is_some() {
             return Ok(());
         }
         if self.close_again(bus, state, opts, turns).await? {
@@ -1110,6 +1110,7 @@ impl SeatRt {
             topic: None,
             claims: None,
             login: cfg.binding["account"].clone(),
+            model: cfg.binding["model"].clone(),
             decision,
             warning,
             ending: false,

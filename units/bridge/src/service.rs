@@ -763,7 +763,8 @@ impl Bridge {
         let retiring: Vec<_> = self
             .seats
             .values()
-            .filter(|s| s.retiring && s.idle())
+            // The lease stays here until the end of each topic's turn is on record.
+            .filter(|s| s.retiring && s.idle() && s.ends.is_empty())
             .map(|s| s.cfg.name.clone())
             .collect();
         for name in retiring {
@@ -2031,6 +2032,7 @@ mod tests {
             topic: None,
             claims: None,
             login: Value::Null,
+            model: Value::Null,
             warning: Arc::new(Mutex::new(Some("soft-limit-current".into()))),
             ending: false,
         };
