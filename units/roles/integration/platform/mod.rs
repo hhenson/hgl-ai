@@ -1,4 +1,5 @@
 //! The unit and platform of a Ready build, and what the worker is told of it (hgl-ai#2676).
+use super::prepared::accept;
 use super::*;
 
 const READY: &str =
@@ -18,14 +19,6 @@ fn agent(script_text: &str) -> Fixture {
     script(&path, &text.replace(READY, script_text));
     f
 }
-
-/// Shell for the agent: the unit's tests have a step for macOS alone.
-const TESTS: &str = r#"cat >work/demo-12/src/units/coordinator/tests.toml <<'END'
-[[step]]
-name = "notary"
-run = "notary"
-platforms = ["macos"]
-END"#;
 
 /// Shell for the agent: it writes the unit's file with these platforms.
 fn unit(platforms: &str) -> String {
@@ -173,7 +166,7 @@ fn a_unit_that_lost_the_platform_by_the_round_end_gets_no_build() {
 #[test]
 fn a_followup_names_the_unit_and_only_the_built_processor_makes_ready() {
     let f = agent(&format!(
-        "{}\n{TESTS}\nhgl-ai note send --kind ready --headline Sooner. --unit {UNIT} --body done --json >ack",
+        "{}\nhgl-ai note send --kind ready --headline Sooner. --unit {UNIT} --body done --json >ack",
         unit(r#""linux-x86_64""#)
     ));
     let first = f.turn(&assign());
@@ -191,11 +184,7 @@ fn a_followup_names_the_unit_and_only_the_built_processor_makes_ready() {
         let output = f.command(&bad).output().unwrap();
         assert!(!output.status.success(), "{key}: {output:?}");
     }
-    let left_out = "Not run here: notary, macos.";
-    let r = f.turn(&pass);
-    let ready = find(&r, "evt.roles.ready").unwrap();
-    let text = ready["body"]["text"].as_str().unwrap();
-    assert!(text.contains(left_out), "{text}");
+    assert!(find(&f.turn(&pass), "evt.roles.ready").is_some());
     assert_eq!(f.run.runs().len(), 1);
 
     let mut next = assign();
@@ -206,10 +195,85 @@ fn a_followup_names_the_unit_and_only_the_built_processor_makes_ready() {
     assert!(
         text.contains("Your branch changes the unit `coordinator`")
             && text.contains("--unit coordinator --body-file -")
-            && text.contains("The default is linux-x86_64")
-            && text.contains(left_out),
+            && text.contains("The default is linux-x86_64"),
         "{text}"
     );
+}
+
+/// hgl-ai#7376: the line of the run that the result is of, in the Ready and for the author.
+#[test]
+fn a_result_names_the_steps_for_a_platform_that_a_ready_of_the_unit_can_choose() {
+    let f = agent(&format!(
+        "{}\nprintf '{}' >work/demo-12/src/units/{UNIT}/tests.toml\nhgl-ai note send --kind ready --headline Sooner. --unit {UNIT} --platform linux --body done --json >ack",
+        unit(r#""linux-x86_64", "macos-arm64""#),
+        STEPS.replace('\n', "\\n")
+    ));
+    let first = f.turn(&assign());
+    let build = find(&first, "req.builder.run").unwrap()["body"].clone();
+    let line =
+        "Not run here: notary, macos; registry, windows (no Ready of this unit can choose it).";
+    f.built_as(&build, json!({"unit":UNIT}));
+    let pass = f.result_of(&first, &build, "20261219T120000Z-host-a-impl-demo-12-1-3");
+    assert!(f.ready_text(&pass).contains(line));
+    // Without the record of that build nothing is named.
+    f.built_as(&build, json!({"unit":UNIT,"id":"20261219-085000-4c2a20"}));
+    assert!(!f.ready_text(&pass).contains("Not run here"));
+
+    // A failed run goes to the author, who can change the head. So it comes last.
+    let mut fail = f.result_of(&first, &build, "20261219T110000Z-host-a-impl-demo-12-1-2");
+    let body = &mut fail["notes"][0]["note"]["body"];
+    body["status"] = json!("fail");
+    body["tests"]["failed"] = json!(1);
+    body["steps"][0]["status"] = json!("fail");
+    f.built_as(&build, json!({"unit":UNIT}));
+    f.bound(&fail, accept);
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert_eq!(prompt.matches(line).count(), 1, "{prompt}");
+}
+
+/// The change of a repository is compared as the builder did it.
+#[test]
+fn a_result_of_a_repository_names_what_its_plan_has_on_another_platform() {
+    let f = Fixture::new();
+    let start = f.head();
+    f.commit_text("releases/1.md", "one\n", "q12-fix");
+    let cut = f.head();
+    let steps = "[release]\npaths = ['releases']\nsteps = ['night']\n".to_owned()
+        + &[
+            ("src", "paths = ['src/**']"),
+            ("docs", "paths = ['docs/**']"),
+            ("main", "on = ['main']"),
+            ("night", "on = ['nightly']"),
+        ]
+        .map(|(name, more)| {
+            format!("[[step]]\nname = '{name}'\nrun = 'a'\nplatforms = ['macos']\n{more}\n")
+        })
+        .concat();
+    f.commit_text("tests.toml", &steps, "q12-fix");
+    let tests = f.head();
+    f.commit_text("src/a", "a\n", "q12-fix");
+    let first = f.turn(&assign());
+    let build = find(&first, "req.builder.run").unwrap()["body"].clone();
+    let pass = f.result_of(&first, &build, "20261219T110000Z-host-a-impl-demo-12-1-2");
+    for (compared, named) in [
+        (Some(&tests), "src, macos."),
+        // Its own tests.toml: no path leaves out a step.
+        (Some(&cut), "src, macos; docs, macos."),
+        // A release cut runs as the night does.
+        (Some(&start), "src, macos; docs, macos; night, macos."),
+        (None, "src, macos; docs, macos; night, macos."),
+    ] {
+        let mut more = json!({"unit":"repository","test_plan":[]});
+        if let Some(compared) = compared {
+            more["compared"] = json!(compared);
+        }
+        f.built_as(&build, more);
+        let text = f.ready_text(&pass);
+        assert!(
+            text.contains(&format!("Not run here: {named}")),
+            "{compared:?}: {text}"
+        );
+    }
 }
 
 #[test]
@@ -241,7 +305,50 @@ fn a_choice_that_the_pushed_head_does_not_allow_is_stated_as_a_refused_ready() {
     refused_ready(&f, &r, "it has no linux platform, only: windows-x86_64");
 }
 
+/// Steps for each platform.
+const STEPS: &str = r#"[[step]]
+name = "unit"
+run = "unit"
+[[step]]
+name = "notary"
+run = "notary"
+platforms = ["macos"]
+[[step]]
+name = "registry"
+run = "registry"
+platforms = ["windows"]
+"#;
+
 impl Fixture {
+    /// The turn `id` with the pass on Linux of `build`, the Ready of the turn `first`.
+    fn result_of(&self, first: &Value, build: &Value, id: &str) -> Value {
+        let mut pass = self.ready_pass(&first["handoff"], &build["id"]);
+        pass["turn_id"] = json!(id);
+        for (key, value) in [("platform", "linux"), ("arch", "x86_64")] {
+            pass["notes"][0]["matched"][key] = json!(value);
+            pass["notes"][0]["note"]["body"][key] = json!(value);
+        }
+        pass
+    }
+
+    /// The builder's record of `build` with `more`, for a bridge to read.
+    fn built_as(&self, build: &Value, more: Value) {
+        let mut record = json!({"id":build["id"],"repo":"demo","head":self.head()});
+        for (key, value) in more.as_object().unwrap() {
+            record[key] = value.clone();
+        }
+        let name = format!("doc.builder.build.{}", build["id"].as_str().unwrap());
+        fs::create_dir_all(self.root.join("records")).unwrap();
+        fs::write(self.root.join("records").join(name), record.to_string()).unwrap();
+    }
+
+    /// The text of the Ready that `pass` makes.
+    fn ready_text(&self, pass: &Value) -> String {
+        let (r, _) = self.bound(pass, accept);
+        let ready = find(&r, "evt.roles.ready").unwrap_or_else(|| panic!("no Ready: {r}"));
+        ready["body"]["text"].as_str().unwrap().to_owned()
+    }
+
     /// Commits `file` on the branch and pushes it to `to` as well.
     fn commit(&self, file: &str, to: &str) {
         self.commit_text(file, "platforms = [\"linux-x86_64\"]\n", to);

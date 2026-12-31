@@ -15,7 +15,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::fmt::Write as _;
+use std::{collections::BTreeMap, fmt::Write as _};
 
 pub struct Context<'a> {
     pub job: &'a Job,
@@ -27,8 +27,9 @@ pub struct Context<'a> {
     pub format_errors: Option<&'a str>,
     /// The record of the passing Ready run at this head.
     pub passed: Option<&'a str>,
-    /// The steps that the platform of the Ready's test run left out, as a line for its note.
-    pub elsewhere: Option<&'a str>,
+    /// The steps that the platform of a Ready's test run left out, as a line for its note, by
+    /// the note's place.
+    pub elsewhere: &'a BTreeMap<u64, String>,
     pub merge: Option<&'a Merge>,
     pub ready: &'a Ask,
     /// What the saved session was given of the comments, where that is known.
@@ -1303,11 +1304,11 @@ fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
 }
 
 fn context(j: &Job, limits: &Limits, s: &mut String) {
-    context_with(j, limits, None, s);
+    context_with(j, limits, &BTreeMap::new(), s);
 }
 
-/// `elsewhere` goes with the result of the Ready's tests.
-fn context_with(j: &Job, limits: &Limits, elsewhere: Option<&str>, s: &mut String) {
+/// `elsewhere` has a line for the results of Readys, by the note's place.
+fn context_with(j: &Job, limits: &Limits, elsewhere: &BTreeMap<u64, String>, s: &mut String) {
     if let Some(mode) = &j.mode {
         let _ = writeln!(s, "State mode is {mode}.");
     }
@@ -1352,7 +1353,7 @@ fn context_with(j: &Job, limits: &Limits, elsewhere: Option<&str>, s: &mut Strin
         if matches!(e["kind"].as_str(), Some("note.build" | "note.test")) && item.matched.is_some()
         {
             let _ = writeln!(s, "{}", crate::note_send::work_result(item));
-            if let Some(line) = elsewhere.filter(|_| crate::elsewhere::is_result(item)) {
+            if let Some(line) = elsewhere.get(&item.seq) {
                 let _ = writeln!(s, "{line}");
             }
         }
@@ -1444,7 +1445,7 @@ mod tests {
                 formatted: None,
                 format_errors: None,
                 passed: None,
-                elsewhere: None,
+                elsewhere: &BTreeMap::new(),
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,
@@ -1513,7 +1514,7 @@ mod tests {
             formatted: None,
             format_errors: None,
             passed: None,
-            elsewhere: None,
+            elsewhere: &BTreeMap::new(),
             merge: None,
             ready: &Ask::Plain,
             given,
@@ -1728,7 +1729,7 @@ mod tests {
                 formatted: None,
                 format_errors: None,
                 passed,
-                elsewhere: None,
+                elsewhere: &BTreeMap::new(),
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,
@@ -1751,9 +1752,15 @@ mod tests {
         v["notes"][0]["note"]["env"]["kind"] = "note.test".into();
         v["notes"][0]["note"]["body"] = json!({"kind":"release","status":"fail"});
         v["notes"][0]["matched"] = json!({"kind":"build","purpose":"ready"});
+        let mut other = v["notes"][0].clone();
+        other["note"]["body"]["status"] = "pass".into();
+        other["seq"] = 9002.into();
+        v["notes"][0]["seq"] = 9001.into();
+        v["notes"].as_array_mut().unwrap().push(other);
         let mut job = Job::parse(&example("assign")).unwrap();
         job.notes = serde_json::from_value(v["notes"].take()).unwrap();
         let line = "Not run here: check-lists-pins, linux.";
+        let lines = BTreeMap::from([(9001, line.to_owned())]);
         let s = build(Context {
             job: &job,
             file: &json!({}),
@@ -1762,7 +1769,7 @@ mod tests {
             formatted: None,
             format_errors: None,
             passed: None,
-            elsewhere: Some(line),
+            elsewhere: &lines,
             merge: None,
             ready: &Ask::Plain,
             given: None,
@@ -1771,7 +1778,10 @@ mod tests {
         });
         assert!(s.contains("--platform linux|macos|windows"), "{s}");
         let result = s.find("Release tests failed").unwrap();
-        assert!(s.find(line).unwrap() > result, "{s}");
+        // Each result has its own line, or none.
+        let next = s.find("Release tests passed").unwrap();
+        assert_eq!(s.matches(line).count(), 1);
+        assert!((result..next).contains(&s.find(line).unwrap()), "{s}");
     }
 
     #[test]
@@ -1800,7 +1810,7 @@ mod tests {
                 formatted: None,
                 format_errors: None,
                 passed: None,
-                elsewhere: None,
+                elsewhere: &BTreeMap::new(),
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,
@@ -1856,7 +1866,7 @@ mod tests {
                 formatted: None,
                 format_errors: None,
                 passed: None,
-                elsewhere: None,
+                elsewhere: &BTreeMap::new(),
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,
@@ -1908,7 +1918,7 @@ mod tests {
                 formatted: None,
                 format_errors: None,
                 passed: None,
-                elsewhere: None,
+                elsewhere: &BTreeMap::new(),
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,

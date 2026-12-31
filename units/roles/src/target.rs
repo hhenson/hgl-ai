@@ -12,7 +12,7 @@ use std::{io::Read, path::Path};
 const MAX: u64 = 1 << 16;
 
 /// Reserved: no directory under `units/` has this name, and its build needs no `unit.toml`.
-const REPOSITORY: &str = "repository";
+pub(crate) const REPOSITORY: &str = "repository";
 
 /// Reserved too: the directory of this name at the root, which has no `unit.toml`.
 const AREAS: [&str; 2] = ["kit", "contracts"];
@@ -305,7 +305,7 @@ fn in_checkout(checkout: &Path, unit: &str) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
-fn in_commit(trees: &Trees, head: &str, unit: &str) -> Result<Option<String>> {
+pub(crate) fn in_commit(trees: &Trees, head: &str, unit: &str) -> Result<Option<String>> {
     if is_area(unit) {
         let row = trees
             .git
@@ -323,8 +323,20 @@ pub(crate) fn tests_at(trees: &Trees, head: &str, unit: &str) -> Result<Option<S
         unit if is_unit(unit) && !is_area(unit) => format!("units/{unit}/tests.toml"),
         _ => return Ok(None),
     };
+    blob_at(trees, head, &path)
+}
+
+/// A recipe file of `head`, within the builder's own limit for one.
+pub(crate) fn blob_at(trees: &Trees, head: &str, path: &str) -> Result<Option<String>> {
     let max = hgl_ai_kit::command::MAX_REQUEST_BYTES as u64;
-    blob(trees, head, &path, max)
+    blob(trees, head, path, max)
+}
+
+/// The processor that a Ready with `--platform OS` gets here for a unit with this
+/// `unit.toml`. None: such a Ready is refused.
+pub(crate) fn arch_on(unit: &str, os: &str) -> Option<String> {
+    let (target, _) = select(unit, Some(os), &Platform::local()).ok()?;
+    Some(target.arch().to_owned())
 }
 
 /// A plain file of at most `max` bytes in `head`. None: it has none at `path`.

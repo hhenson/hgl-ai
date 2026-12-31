@@ -214,7 +214,7 @@ mod tests {
             formatted: None,
             format_errors: None,
             passed: None,
-            elsewhere: None,
+            elsewhere: &Default::default(),
             merge: None,
             ready: &Ask::Plain,
             given: None,
