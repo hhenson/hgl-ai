@@ -660,7 +660,7 @@
             "code": {
               "type": "string",
               "minLength": 1,
-              "description": "A short stable reason: `in-use` (another user has it, named in `error`; with `recover`, one that is not the turn it names), `not-at-head` (a reviewer's tree stands elsewhere on the host where the task is worked), `not-clean`, `removed` (the place was removed at its task's end: tree makes no place for the life that ended, nor for one before it)."
+              "description": "A short stable reason: `in-use` (another user has it, named in `error`; with `recover`, one that is not the turn it names), `not-at-head` (a reviewer's tree stands elsewhere on the host where the task is worked), `not-clean`, `removed` (the place was removed at its task's end: tree makes no place for the life that ended, nor for one before it), `branch-unknown` (added, hgl-ai#7381: `create` names a `head` outside `main` and no `branch`, this host has no record of the task's branch, and not exactly one branch on the forge stands at that head)."
             },
             "id": {
               "type": "string",
