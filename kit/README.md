@@ -571,10 +571,12 @@ the lock. Never expire it. After interruption, exclude the previous holder
 and drain outstanding operations before manually removing an abandoned lock.
 No unit needs a stream purge grant.
 
-For cleanup, acquire the same lock and call `reclaim` for each history with a cursor and the
-configured nonzero record budget. It releases the lock on success. Start at
-zero, resume at each returned cursor and repeat from zero on a later pass
-to revisit pending acknowledgements. Only a settled consumer floor permits
+For cleanup, acquire the same lock and call `reclaim` with the configured
+nonzero record budget. It releases the lock on success. Start each history
+with `None`, then pass back `Page::next` until it returns `None`. The first
+page fixes the last sequence to scan so new writes cannot prolong the pass.
+Start another pass to revisit pending acknowledgements and cover new writes.
+Only a settled consumer floor permits
 trimming before `past`. Only the coordinator's evidence part keys lose their
 `PURGE` markers, through the observed sequence (hgl-ai#7489).
 

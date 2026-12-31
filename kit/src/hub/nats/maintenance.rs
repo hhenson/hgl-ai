@@ -29,10 +29,17 @@ pub enum History {
     Evidence,
 }
 
+/// Bounds iteration only. Every purge uses a record read under the current lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cursor {
+    after: u64,
+    last: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct Page {
-    /// Resume after this sequence. None ends a pass. Start the next at zero.
-    pub after: Option<u64>,
+    /// Pass back for the same unit and history. None ends this pass.
+    pub next: Option<Cursor>,
     pub purged: u64,
 }
 
@@ -74,14 +81,14 @@ impl<'a> BucketMaintenance<'a> {
     }
 
     /// Inspect at most `limit` records and release after confirmed purges.
-    /// The cursor only skips work. No boundary survives a change of lock.
+    /// Start with None to fix the scan ceiling for the whole pass.
     pub async fn reclaim(
         mut self,
         history: History,
-        after: u64,
+        cursor: Option<Cursor>,
         limit: NonZeroUsize,
     ) -> Result<Page> {
-        let page = self.scan(history, after, limit).await;
+        let page = self.scan(history, cursor, limit).await;
         // A read failure leaves nothing in flight. An unanswered purge may
         // still execute, so leave the lock for administrator recovery.
         if !self.purging {
@@ -90,7 +97,12 @@ impl<'a> BucketMaintenance<'a> {
         page
     }
 
-    async fn scan(&mut self, history: History, after: u64, limit: NonZeroUsize) -> Result<Page> {
+    async fn scan(
+        &mut self,
+        history: History,
+        cursor: Option<Cursor>,
+        limit: NonZeroUsize,
+    ) -> Result<Page> {
         let bucket = bucket(self.unit);
         let stream = self.admin.get_stream(format!("KV_{bucket}")).await?;
         let prefix = format!("$KV.{bucket}.");
@@ -101,33 +113,29 @@ impl<'a> BucketMaintenance<'a> {
                 format!("{prefix}evidence.*.*.*")
             }
         };
-        let last = stream.cached_info().state.last_sequence;
+        let mut cursor = cursor.unwrap_or(Cursor {
+            after: 0,
+            last: stream.cached_info().state.last_sequence,
+        });
         let mut page = Page::default();
-        let mut cursor = after;
         for _ in 0..limit.get() {
-            if cursor >= last {
-                break;
+            if cursor.after >= cursor.last {
+                return Ok(page);
             }
             let raw = match stream
-                .get_first_raw_message_by_subject(&filter, cursor + 1)
+                .get_first_raw_message_by_subject(&filter, cursor.after + 1)
                 .await
             {
-                Ok(raw) if raw.sequence <= last => raw,
-                Ok(_) => {
-                    page.after = None;
-                    break;
-                }
-                Err(e) if e.kind() == RawMessageErrorKind::NoMessageFound => {
-                    page.after = None;
-                    break;
-                }
+                Ok(raw) if raw.sequence <= cursor.last => raw,
+                Ok(_) => return Ok(page),
+                Err(e) if e.kind() == RawMessageErrorKind::NoMessageFound => return Ok(page),
                 Err(e) => return Err(e.into()),
             };
-            ensure!(raw.sequence > cursor, "bucket cursor did not advance");
-            cursor = raw.sequence;
+            ensure!(raw.sequence > cursor.after, "bucket cursor did not advance");
+            cursor.after = raw.sequence;
             page.purged += self.trim(&stream, &prefix, raw).await?;
-            page.after = (cursor < last).then_some(cursor);
         }
+        page.next = (cursor.after < cursor.last).then_some(cursor);
         Ok(page)
     }
 
@@ -198,7 +206,10 @@ fn evidence_part(key: &str) -> bool {
 mod tests {
     use super::*;
     use crate::testing::layout::{LaidOut, Layout};
-    use crate::{Hub, ScriptedClock, hub::Draft};
+    use crate::{
+        Hub, ScriptedClock,
+        hub::{Delivery, Draft, Revision, nats::NatsHub},
+    };
     use futures::StreamExt;
     use serde_json::json;
     use std::sync::Arc;
@@ -212,10 +223,7 @@ mod tests {
     const STREAM: &str = "KV_doc_coordinator";
     const PREFIX: &str = "$KV.doc_coordinator.";
 
-    #[tokio::test]
-    async fn past_needs_settlement_and_keeps_a_later_write() {
-        let server = start().await;
-        let admin = server.admin();
+    async fn pending_past(server: &LaidOut) -> (NatsHub, Delivery, String, Revision) {
         let hub = server
             .connect(UNIT, Arc::new(ScriptedClock::at_epoch()))
             .await
@@ -237,10 +245,59 @@ mod tests {
         let first = hub.doc_create(&name, held("stuck")).await.unwrap();
         let trying = hub.doc_update(&name, held("trying"), first).await.unwrap();
         let past = hub.doc_update(&name, held("past"), trying).await.unwrap();
+        (hub, delivery, name, past)
+    }
+
+    #[tokio::test]
+    async fn appends_cannot_keep_a_pass_from_revisiting_a_settled_past() {
+        let server = start().await;
+        let admin = server.admin();
+        let (hub, delivery, name, past) = pending_past(&server).await;
+        let store = admin.get_key_value(bucket(UNIT)).await.unwrap();
+        store.put("stuck.backlog", "0".into()).await.unwrap();
+        let mut cursor = None;
+        // Read Stuck, Trying and the still pending Past, adding a matching
+        // record between every pair of pages.
+        for i in 1..=3 {
+            let lock = BucketMaintenance::acquire(admin, UNIT).await.unwrap();
+            let page = lock
+                .reclaim(History::Stuck, cursor, NonZeroUsize::MIN)
+                .await
+                .unwrap();
+            assert_eq!(page.purged, 0);
+            assert!(page.next.is_some());
+            cursor = page.next;
+            store
+                .put(format!("stuck.more{i}"), "0".into())
+                .await
+                .unwrap();
+        }
+        delivery.ack().await.unwrap();
+        let lock = BucketMaintenance::acquire(admin, UNIT).await.unwrap();
+        let end = lock
+            .reclaim(History::Stuck, cursor, NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        assert_eq!((end.next, end.purged), (None, 0));
+        let lock = BucketMaintenance::acquire(admin, UNIT).await.unwrap();
+        let revisit = lock
+            .reclaim(History::Stuck, end.next, 3.try_into().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(revisit.purged, 2);
+        assert_eq!(hub.doc_get(&name).await.unwrap().unwrap().revision, past);
+        assert_eq!(store.stream.get_info().await.unwrap().state.messages, 5);
+    }
+
+    #[tokio::test]
+    async fn past_needs_settlement_and_keeps_a_later_write() {
+        let server = start().await;
+        let admin = server.admin();
+        let (hub, delivery, name, past) = pending_past(&server).await;
         let stream = admin.get_stream(STREAM).await.unwrap();
         let lock = BucketMaintenance::acquire(admin, UNIT).await.unwrap();
         assert_eq!(
-            lock.reclaim(History::Stuck, 0, 3.try_into().unwrap())
+            lock.reclaim(History::Stuck, None, 3.try_into().unwrap())
                 .await
                 .unwrap()
                 .purged,
@@ -302,7 +359,7 @@ mod tests {
         store.delete(part(3)).await.unwrap();
         let lock = BucketMaintenance::acquire(admin, UNIT).await.unwrap();
         let page = lock
-            .reclaim(History::Evidence, 0, 2.try_into().unwrap())
+            .reclaim(History::Evidence, None, 2.try_into().unwrap())
             .await
             .unwrap();
         assert_eq!(page.purged, 1);
@@ -314,15 +371,12 @@ mod tests {
         assert_eq!(lock.trim(&stream, PREFIX, raw).await.unwrap(), 1);
         lock.finish().await.unwrap();
         let lock = BucketMaintenance::acquire(admin, UNIT).await.unwrap();
+        assert!(page.next.is_some());
         let end = lock
-            .reclaim(
-                History::Evidence,
-                page.after.unwrap(),
-                10.try_into().unwrap(),
-            )
+            .reclaim(History::Evidence, page.next, 10.try_into().unwrap())
             .await
             .unwrap();
-        assert_eq!((end.after, end.purged), (None, 0));
+        assert_eq!((end.next, end.purged), (None, 0));
         assert_eq!(stream.get_info().await.unwrap().state.messages, 4);
         assert_eq!(store.entry(part(2)).await.unwrap().unwrap().revision, new);
         assert!(store.entry("ordinary").await.unwrap().is_some());
