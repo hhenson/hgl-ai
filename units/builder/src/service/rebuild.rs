@@ -485,53 +485,80 @@ impl Worker {
         tokio::join!(self.follow_docs(h, RUNS), self.follow_docs(h, PREFIX));
     }
 
+    pub(super) fn placement_check(&self) -> Option<hgl_ai_kit::Check> {
+        let faults = self.placement_faults.lock().unwrap();
+        if faults.is_empty() {
+            return None;
+        }
+        let detail = faults
+            .iter()
+            .map(|(prefix, error)| format!("{prefix} {error}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(hgl_ai_kit::Check::warn(
+            "Ready placement",
+            detail,
+            "check hub watches and builder access",
+        ))
+    }
+
     /// Work off the fences or the accepted builds under `prefix`, from the start and at each
     /// change, and each one again until nothing is left to do for it.
-    async fn follow_docs(&self, h: &Bus, prefix: &str) {
+    async fn follow_docs(&self, h: &Bus, prefix: &'static str) {
         let fences = prefix == RUNS;
         let clock = h.clock();
         let pause = || self.lane.cfg.waits.pause(clock.as_ref(), |w| w.look_retry);
         loop {
-            if let Ok(mut stream) = h.doc_watch_all(prefix).await {
-                let mut retry = BTreeSet::new();
-                let mut timer = Box::pin(pause());
-                loop {
-                    let names = tokio::select! {
-                        item=stream.next()=>{
-                            let Some(Ok(doc))=item else {break};
-                            let r=&doc.value;
-                            let due=match fences {
-                                true=>r["ready_rebuild"]==true,
-                                false=>r["placing"].is_object()
-                                    || r["ready_placement"].is_string() && r["status"]=="queued",
-                            };
-                            if !due {continue}
-                            BTreeSet::from([doc.name])
-                        }
-                        ()=&mut timer=>{
-                            timer=Box::pin(pause());
-                            std::mem::take(&mut retry)
-                        }
-                    };
-                    for name in names {
-                        let done = match fences {
-                            true => self.rebuild_ready(h, &name).await,
-                            false => self.place_accepted(h, &name).await,
-                        };
-                        match done {
-                            Ok(true) => {
-                                retry.remove(&name);
+            let error = match h.doc_watch_all(prefix).await {
+                Err(error) => error.to_string(),
+                Ok(mut stream) => {
+                    self.placement_faults.lock().unwrap().remove(prefix);
+                    let mut retry = BTreeSet::new();
+                    let mut timer = Box::pin(pause());
+                    loop {
+                        let names = tokio::select! {
+                            item=stream.next()=>{
+                                let doc = match item {
+                                    Some(Ok(doc)) => doc,
+                                    Some(Err(error)) => break error.to_string(),
+                                    None => break "unexpected EOF".to_owned(),
+                                };
+                                let r=&doc.value;
+                                let due=match fences {
+                                    true=>r["ready_rebuild"]==true,
+                                    false=>r["placing"].is_object()
+                                        || r["ready_placement"].is_string() && r["status"]=="queued",
+                                };
+                                if !due {continue}
+                                BTreeSet::from([doc.name])
                             }
-                            result => {
-                                if let Err(error) = result {
-                                    tracing::warn!(%error,%name,"retrying a Ready placement");
+                            ()=&mut timer=>{
+                                timer=Box::pin(pause());
+                                std::mem::take(&mut retry)
+                            }
+                        };
+                        for name in names {
+                            let done = match fences {
+                                true => self.rebuild_ready(h, &name).await,
+                                false => self.place_accepted(h, &name).await,
+                            };
+                            match done {
+                                Ok(true) => {
+                                    retry.remove(&name);
                                 }
-                                retry.insert(name);
+                                result => {
+                                    if let Err(error) = result {
+                                        tracing::warn!(%error,%name,"retrying a Ready placement");
+                                    }
+                                    retry.insert(name);
+                                }
                             }
                         }
                     }
                 }
-            }
+            };
+            tracing::warn!(%prefix, %error, "reopening Ready placement watch");
+            self.placement_faults.lock().unwrap().insert(prefix, error);
             pause().await;
         }
     }

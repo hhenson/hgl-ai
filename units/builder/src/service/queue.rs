@@ -678,6 +678,10 @@ impl Places {
         self.0.send_modify(|held| held.first = First::Landings);
     }
 
+    pub(super) fn pending_removals(&self) -> Vec<(String, u64)> {
+        self.0.borrow().retiring.iter().flatten().cloned().collect()
+    }
+
     /// A cleanup retry takes no slot. Check it in the same step that grants a checkout.
     pub(super) fn retiring(&self, repo: &str, issue: u64, pending: bool) {
         let tree = Some((repo.to_owned(), issue));

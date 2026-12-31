@@ -44,6 +44,12 @@ impl Worker {
 
     /// Settle the builds that a former start left. This asks tree nothing.
     pub(super) async fn settle_runs(&self, h: Bus) -> Result<()> {
+        let root = self.lane.cfg.root.join("artifacts");
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || crate::pack::reclaim_stages(&root)).await?
+        {
+            tracing::warn!(%error, "cannot recover pack staging directories");
+        }
         let history = self.history(h.as_ref()).await?;
         // Before any build starts, so that its steps reserve what former ones used.
         if let Some(pool) = self.lane.pool() {
@@ -200,16 +206,29 @@ impl Worker {
         &self,
         h: &Bus,
         old: &str,
-        mut r: Value,
+        expected: Value,
     ) -> Result<Reply> {
-        loop {
-            match self.submit(h.clone(), r.clone()).await {
-                Err(error) if error.is::<IdTaken>() => {
-                    r = self.renumber(h.as_ref(), old, r, error).await?;
+        self.insist(h.as_ref(), old, || async {
+            // A lost renumber reply may already have advanced the link.
+            let source = get(h.as_ref(), old).await?.value;
+            let mut r = source["replacement"].clone();
+            ensure!(
+                r["id"] == source["replaced"]["by"]
+                    && same_build(&r, &expected, &self.lane.cfg.host),
+                "replacement changed"
+            );
+            loop {
+                ensure!(self.leads(h.as_ref()).await?, "successor took over");
+                let mut created = false;
+                match self.submit_once(h, &mut r, &mut created).await {
+                    Err(error) if error.is::<IdTaken>() => {
+                        r = self.renumber(h.as_ref(), old, r, error).await?;
+                    }
+                    result => return result,
                 }
-                result => return result,
             }
-        }
+        })
+        .await
     }
 
     /// Save the replacement `r` of `old` under a free ID, as its own is `taken`.

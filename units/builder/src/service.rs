@@ -189,6 +189,7 @@ impl Unit for Builder {
             let mut checks = vec![Check::ok("executor", &lane.cfg.host)];
             if ctx.hub.host().is_some() {
                 checks.push(self.jobs.claims_check());
+                checks.extend(self.jobs.placement_check());
             }
             checks.extend(self.jobs.left_check());
             checks
@@ -296,6 +297,9 @@ pub struct Worker {
     missing_input: Option<Arc<tokio::sync::Barrier>>,
     admin: Arc<dyn Admin>,
     history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
+    placement_faults: Arc<Mutex<BTreeMap<&'static str, String>>>,
+    retirements: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
+    tester_runs: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     artifact_claims: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     salvages: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
@@ -382,6 +386,9 @@ impl Worker {
             shows: Default::default(),
             admin: lane.clone(),
             history: Default::default(),
+            placement_faults: Default::default(),
+            retirements: Default::default(),
+            tester_runs: Default::default(),
             artifact_claims: Default::default(),
             pack_access: Default::default(),
             pack_changes: Default::default(),
@@ -468,66 +475,81 @@ impl Worker {
         r["admitted"] = json!({"evt":evt.created,"seen":evt.last});
         Ok(())
     }
+    /// A create can commit just before handover. Even a fenced worker must
+    /// resolve it and wake the successor before it can answer the request.
     async fn submit(&self, h: Bus, mut r: Value) -> Result<Reply> {
-        let creating = if r["reservation_parent"].is_string() {
+        let mut created = false;
+        loop {
+            match self.submit_once(&h, &mut r, &mut created).await {
+                Err(error) if is_away(&error) => {
+                    tracing::warn!(id=%r["id"], %error, "retrying build submission");
+                    self.result_pause(h.as_ref()).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn submit_once(&self, h: &Bus, r: &mut Value, created: &mut bool) -> Result<Reply> {
+        let creating = if !*created && r["reservation_parent"].is_string() {
             let guard = self.pack_changes.lock().await;
-            self.inherit_end(h.as_ref(), &mut r).await?;
+            self.inherit_end(h.as_ref(), r).await?;
             Some(guard)
         } else {
             None
         };
-        let id = field(&r, "id")?;
+        let id = field(r, "id")?;
         crate::build::check_build_id(id)?;
-        let mut reply = Reply {
-            value: Some(json!({"id":id})),
-            ..Reply::accepted()
-        };
-        // Placement and stamping may have outlasted the reservation. A retry
-        // of a previously accepted ID must still get its original answer.
-        let existing = if creating.is_none()
-            && let Err(error) = self.check_deadline(h.as_ref(), &r)
+        let hub = h.as_ref();
+        let existing = if *created {
+            // Recheck the record after a failed ID check or wake. It may have moved.
+            Some(get(hub, id).await?)
+        } else if creating.is_none()
+            && let Err(error) = self.check_deadline(hub, r)
         {
-            Some(h.doc_get(&key(id)).await?.ok_or(error)?)
+            // An earlier acceptance stands even if its reservation has expired.
+            Some(hub.doc_get(&key(id)).await?.ok_or(error)?)
         } else {
-            match h.doc_create(&key(id), r.clone()).await {
-                Ok(_) => None,
-                Err(HubError::Conflict { .. }) => Some(get(h.as_ref(), id).await?),
-                Err(e) => return Err(e.into()),
+            let write = h.doc_create(&key(id), r.clone()).await;
+            drop(creating);
+            match write {
+                Ok(_) => {
+                    *created = true;
+                    None
+                }
+                Err(HubError::Conflict { .. }) => Some(get(hub, id).await?),
+                Err(error @ HubError::Unreachable { .. }) => {
+                    // Resolve an uncertain write now. If absent, retry the same ID.
+                    Some(hub.doc_get(&key(id)).await?.ok_or(error)?)
+                }
+                Err(error) => return Err(error.into()),
             }
         };
-        drop(creating);
-        if existing.is_none() && r["reservation_parent"].is_string() {
-            // Creation committed. A transient outage must not turn the
-            // queued retry into a refusal before we dispatch it.
-            self.insist(h.as_ref(), id, || self.reconcile_retry(h.as_ref(), id))
-                .await?;
-        }
-        // Only now: the ID may have been kept meanwhile, for a build that found no record.
-        if !ids::keeps(h.as_ref(), &r).await? {
-            ids::withdraw(h.as_ref(), &r).await?;
+        let row = existing.as_ref().map_or(&*r, |d| &d.value);
+        if existing.is_some() && (row["id"] != id || !same_build(row, r, &self.lane.cfg.host)) {
             return Err(IdTaken.into());
         }
-        match existing {
-            None => match r["status"] == "queued" {
-                true => self.start_queued(h.clone(), id).await?,
-                false => publish(h.as_ref(), &r, &self.lane).await?,
-            },
-            Some(old) => {
-                if !same_build(&old.value, &r, &self.lane.cfg.host) {
-                    return Err(IdTaken.into());
-                }
-                if old.value["host"] != self.lane.cfg.host {
-                    // A peer has it since. It was accepted all the same.
-                } else if old.value["status"] == "queued" {
-                    self.start_queued(h.clone(), id).await?;
-                } else if old.value["status"] == "not-run" {
-                    publish(h.as_ref(), &old.value, &self.lane).await?;
-                }
-                reply.repeated = true;
+        if row["reservation_parent"].is_string() && row["status"] == "queued" {
+            self.reconcile_retry(hub, id).await?;
+        }
+        // Only now: the ID may have been kept meanwhile, for a build that found no record.
+        if !ids::keeps(hub, row).await? {
+            ids::withdraw(hub, row).await?;
+            return Err(IdTaken.into());
+        }
+        if row["host"] == self.lane.cfg.host {
+            if row["status"] == "queued" {
+                self.start_queued(h.clone(), id).await?;
+            } else if existing.is_none() || row["status"] == "not-run" {
+                publish(hub, row, &self.lane).await?;
             }
         }
-        self.end_older(h.as_ref(), &r).await;
-        Ok(reply)
+        self.end_older(hub, r).await;
+        Ok(Reply {
+            value: Some(json!({"id":id})),
+            repeated: !*created,
+            ..Reply::accepted()
+        })
     }
     async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
         let d = get(h, id).await?;

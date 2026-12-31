@@ -137,6 +137,66 @@ pub(crate) fn cargo_executable(message: &Value) -> Option<&str> {
     }
 }
 
+const STAGING: &str = ".pack-";
+
+fn lock_stage(path: &Path) -> io::Result<Option<crate::lock::FileLock>> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => Some(file),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(crate::lock::FileLock::try_file(&mut file)?.filter(|lock| lock.is_at(path)))
+}
+
+/// A successor can see the directory between creation and locking. If it
+/// claimed that empty directory first, start again before writing anything.
+pub(crate) fn stage(root: &Path, id: &str) -> Result<(tempfile::TempDir, crate::lock::FileLock)> {
+    crate::build::check_build_id(id)?;
+    loop {
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("{STAGING}{id}-"))
+            .tempdir_in(root)?;
+        if let Some(writer) = lock_stage(dir.path())? {
+            return Ok((dir, writer));
+        }
+    }
+}
+
+/// Only named staging directories participate. Old anonymous temporary
+/// directories carry no proof of ownership and may still have a writer.
+pub(crate) fn reclaim_stages(root: &Path) -> io::Result<()> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((id, suffix)) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix(STAGING))
+            .and_then(|s| s.rsplit_once('-'))
+        else {
+            continue;
+        };
+        if suffix.is_empty()
+            || crate::build::check_build_id(id).is_err()
+            || !entry.file_type()?.is_dir()
+        {
+            continue;
+        }
+        let path = entry.path();
+        if let Some(_guard) = lock_stage(&path)?
+            && let Err(error) = fs::remove_dir_all(&path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(%id, %error, "cannot remove abandoned pack");
+        }
+    }
+    Ok(())
+}
+
 pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Result<()> {
     let check = || {
         ensure!(!cancel.is_cancelled(), "packing ended");
@@ -146,7 +206,8 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
     let root = lane.cfg.root.join("artifacts");
     fs::create_dir_all(&root)?;
     let mut tries = Tries::new(job.opts.waits.clone());
-    let tmp = tempfile::tempdir_in(&root)?;
+    let (stage, _writer) = stage(&root, &s.id)?;
+    let tmp = tempfile::tempdir_in(stage.path())?;
     let mut names = BTreeSet::new();
     let mut programs = BTreeMap::new();
     let service = stamped_service(job)?;
@@ -238,7 +299,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
                     .into();
             }
             let dest = tmp.path().join(&rel);
-            let staging = tempfile::tempdir_in(&root)?;
+            let staging = tempfile::tempdir_in(stage.path())?;
             fs::create_dir_all(dest.parent().unwrap())?;
             ensure!(!dest.exists(), "duplicate executable {name}");
             let got = lane.exec.collect(
@@ -387,7 +448,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
             if parent != base {
                 continue;
             }
-            let staging = tempfile::tempdir_in(&root)?;
+            let staging = tempfile::tempdir_in(stage.path())?;
             let got = lane.exec.collect(
                 &job.ws,
                 &crate::unit::dir(root_unit),

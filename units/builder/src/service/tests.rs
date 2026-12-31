@@ -765,7 +765,8 @@ async fn a_tree_removal_leaves_a_waiting_build_its_record() {
 /// hgl-ai#3028, item 2: `builder.lock` does not cover another machine or root.
 #[tokio::test(start_paused = true)]
 async fn a_builder_that_lost_its_lane_leaves_queued_builds_to_the_successor() {
-    let (memory, h) = hub();
+    let (memory, clock) = MemoryHub::scripted();
+    let (memory, h) = on(memory);
     let roots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let (first, second) = (worker(roots[0].path()).await, worker(roots[1].path()).await);
     let _busy = first.slots.acquire().await.unwrap();
@@ -785,7 +786,10 @@ async fn a_builder_that_lost_its_lane_leaves_queued_builds_to_the_successor() {
     r["id"] = SECOND.into();
     // It is not accepted while the second may have missed it.
     memory.cut(&owner::late_doc("host-a"), 0);
-    first.submit(h.clone(), r.clone()).await.unwrap_err();
+    let mut submission = Box::pin(first.submit(h.clone(), r.clone()));
+    assert!(submission.as_mut().now_or_never().is_none());
+    clock.advance(chrono::Duration::from_std(first.lane.cfg.waits.get().result_retry).unwrap());
+    assert!(!submission.await.unwrap().repeated);
     assert!(first.submit(h.clone(), r).await.unwrap().repeated);
     first.drained().await;
     let owner = second.generation.load(std::sync::atomic::Ordering::SeqCst);
@@ -1006,7 +1010,7 @@ async fn a_start_outlives_a_failed_listing_of_the_landings() {
     use faulty::{Fault, Faulty};
     let mut site = Looks::new().await;
     site.save_landing().await;
-    let away = Faulty::at(&site.h, "keys", "doc.builder.landing.", Fault::Away, 1);
+    let away = Faulty::at(&site.h, "hold", "doc.builder.landing.", Fault::Away, 1);
     let ownership = site.worker.start(away).await.unwrap();
     let row = site.h.doc_get(Looks::LANDING).await.unwrap().unwrap().value;
     assert!(row["done"].is_null(), "{row}");

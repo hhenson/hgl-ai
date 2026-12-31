@@ -156,17 +156,18 @@ async fn release_checks_do_not_rescan_history_for_each_unmarked_build() {
 async fn recovery_removes_abandoned_staging_but_spares_a_live_pack() {
     let site = Site::new("").await;
     let root = site.worker.lane.cfg.root.join("artifacts");
-    let stage = root.join(format!(".pack-{FIRST}-partial"));
     let published = root.join(FIRST);
-    fs::create_dir_all(&stage).unwrap();
     fs::create_dir_all(&published).unwrap();
+    let unrelated = root.join(".pack-unrelated");
+    fs::create_dir(&unrelated).unwrap();
+    let (dir, writer) = crate::pack::stage(&root, FIRST).unwrap();
+    let stage = dir.keep();
     fs::write(stage.join("partial"), b"incomplete").unwrap();
-    let mut dir = Some(fs::File::open(&stage).unwrap());
-    let writer = crate::lock::FileLock::try_file(&mut dir).unwrap().unwrap();
     site.worker.settle_runs(site.h.clone()).await.unwrap();
     assert!(stage.join("partial").exists());
     drop(writer);
     site.worker.settle_runs(site.h.clone()).await.unwrap();
     assert!(!stage.exists());
     assert!(published.exists());
+    assert!(unrelated.exists());
 }

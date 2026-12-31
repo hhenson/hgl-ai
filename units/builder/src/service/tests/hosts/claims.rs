@@ -69,7 +69,7 @@ async fn started(memory: &MemoryHub, site: &Site) -> Ownership {
     // look at the landings is the end of what the builder does on a wake.
     let heard = wakes() - before + before.min(1);
     assert!(heard > 0);
-    let end = format!("keys:doc.builder.retire.{}.", site.worker.lane.cfg.host);
+    let end = format!("newest:doc.builder.retire.{}.", site.worker.lane.cfg.host);
     let mut look = memory.gate(&end);
     for _ in 1..heard {
         look.reached().await;

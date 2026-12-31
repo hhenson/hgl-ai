@@ -1328,7 +1328,7 @@ async fn a_borrower_never_names_another_build_as_its_replacement() {
         if how == "kept" {
             let kept = json!({"for":{"ask":"another"},"held":true});
             f.site.h.doc_create(&note, kept).await.unwrap();
-        } else {
+        } else if how == "lost" {
             f.save(&other).await;
         }
         let (plain, source) = (f.site.h.clone(), key(id(&f.old)));
@@ -1356,22 +1356,36 @@ async fn a_borrower_never_names_another_build_as_its_replacement() {
                 "kept" => ("get", note),
                 _ => ("create", key(&taken)),
             };
-            f.site.h = Faulty::at(&plain, call, &of, Fault::Away, 1);
-            fresh(&f, id(&old)).await.unwrap_err();
+            let (hit, failed) = tokio::sync::oneshot::channel();
+            let hit = Mutex::new(Some(hit));
+            f.site.h = Faulty::picked(&plain, move |op, name, _| {
+                if op == call
+                    && name == of
+                    && let Some(hit) = hit.lock().unwrap().take()
+                {
+                    hit.send(()).unwrap();
+                    return Fault::Away;
+                }
+                Fault::No
+            });
+            let mut submission = Box::pin(fresh(&f, id(&old)));
+            tokio::select! {
+                result = &mut submission => panic!("answered before recovery: {result:?}"),
+                result = failed => result.unwrap(),
+            }
             assert_eq!(f.now(id(&f.old)).await["replaced"]["by"], taken);
             let row = f.now(id(&old)).await;
             assert!(row["replaced"].is_null());
             assert!(row["freshening"].is_string());
             assert!(f.rebuild(&run).await.unwrap());
-            let start = Site::new(&f.memory, LINUX).await;
-            start.worker.admit();
-            let _busy = start.worker.slots.acquire().await.unwrap();
-            start.worker.reconcile_runs(start.h.clone()).await.unwrap();
-            if how == "kept" {
-                // Its own record is there still, and is withdrawn before it can start.
-                assert!(f.now(id(&old)).await["replaced"].is_null());
-                continue;
+            if how == "not submitted" {
+                f.save(&other).await;
             }
+            f.clock.advance(
+                chrono::Duration::from_std(f.site.worker.lane.cfg.waits.get().result_retry)
+                    .unwrap(),
+            );
+            submission.await.unwrap();
         }
         let by = f.now(id(&f.old)).await["replaced"]["by"].clone();
         assert_ne!(by, taken);
@@ -1379,7 +1393,11 @@ async fn a_borrower_never_names_another_build_as_its_replacement() {
         assert_eq!(row["replaced"]["by"], by);
         assert!(row["freshening"].is_null());
         assert_eq!(f.now(by.as_str().unwrap()).await["replaces"], f.old["id"]);
-        assert_eq!(f.now(&taken).await, other);
+        if how == "kept" {
+            assert!(plain.doc_get(&key(&taken)).await.unwrap().is_none());
+        } else {
+            assert_eq!(f.now(&taken).await, other);
+        }
         assert!(f.rebuild(&run).await.unwrap());
     }
 }
