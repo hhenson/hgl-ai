@@ -28,9 +28,13 @@ impl Calls<'_> {
         self.scope.split('#').next().unwrap()
     }
 
-    fn constant(&mut self, id: &syn::Ident, ty: &syn::Type, expr: &Expr) {
+    fn constant(&mut self, id: &syn::Ident, ty: &syn::Type, expr: &Expr, associated: bool) {
         if let Some(key) = literal(expr) {
-            self.records.constant(&self.scope, id, key);
+            if associated {
+                self.records.associated_constant(&self.scope, id, key);
+            } else {
+                self.records.constant(&self.scope, id, key);
+            }
         }
         if let Some(name) = setting_name(expr)
             && (descriptor(ty)
@@ -175,11 +179,16 @@ impl<'ast> Visit<'ast> for Calls<'_> {
         use syn::Item;
         match item {
             Item::Struct(s) if !test_only(&s.attrs) => {
+                self.records.binding(&self.scope, &s.ident, &s.attrs);
                 self.records.add(&self.scope, &s.ident, item)
             }
-            Item::Enum(e) if !test_only(&e.attrs) => self.records.add(&self.scope, &e.ident, item),
-            Item::Use(u) if !test_only(&u.attrs) => self.records.import(&self.scope, &u.tree),
+            Item::Enum(e) if !test_only(&e.attrs) => {
+                self.records.binding(&self.scope, &e.ident, &e.attrs);
+                self.records.add(&self.scope, &e.ident, item)
+            }
+            Item::Use(u) if !test_only(&u.attrs) => self.records.import(&self.scope, u),
             Item::Mod(m) if !test_only(&m.attrs) => {
+                self.records.binding(&self.scope, &m.ident, &m.attrs);
                 self.enter('/', &m.ident, |v| syn::visit::visit_item_mod(v, m));
             }
             Item::Fn(f) if !test_only(&f.attrs) => {
@@ -195,7 +204,9 @@ impl<'ast> Visit<'ast> for Calls<'_> {
                 }
             }
             Item::Const(c) if !test_only(&c.attrs) => self.visit_item_const(c),
-            Item::Trait(t) if !test_only(&t.attrs) => syn::visit::visit_item_trait(self, t),
+            Item::Trait(t) if !test_only(&t.attrs) => {
+                self.enter('#', &t.ident, |v| syn::visit::visit_item_trait(v, t))
+            }
             Item::Static(s) if !test_only(&s.attrs) => syn::visit::visit_item_static(self, s),
             _ => (),
         }
@@ -207,7 +218,7 @@ impl<'ast> Visit<'ast> for Calls<'_> {
                 self.enter('#', &f.sig.ident, |v| syn::visit::visit_impl_item_fn(v, f))
             }
             syn::ImplItem::Const(c) if !test_only(&c.attrs) => {
-                self.constant(&c.ident, &c.ty, &c.expr);
+                self.constant(&c.ident, &c.ty, &c.expr, true);
                 syn::visit::visit_impl_item_const(self, c)
             }
             _ => (),
@@ -218,7 +229,7 @@ impl<'ast> Visit<'ast> for Calls<'_> {
         if !test_only(&c.attrs)
             && let Some((_, expr)) = &c.default
         {
-            self.constant(&c.ident, &c.ty, expr);
+            self.constant(&c.ident, &c.ty, expr, true);
             syn::visit::visit_trait_item_const(self, c);
         }
     }
@@ -283,7 +294,8 @@ impl<'ast> Visit<'ast> for Calls<'_> {
     }
 
     fn visit_item_const(&mut self, c: &'ast syn::ItemConst) {
-        self.constant(&c.ident, &c.ty, &c.expr);
+        self.records.binding(&self.scope, &c.ident, &c.attrs);
+        self.constant(&c.ident, &c.ty, &c.expr, false);
         syn::visit::visit_item_const(self, c);
     }
 }

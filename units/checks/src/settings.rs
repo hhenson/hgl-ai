@@ -953,4 +953,68 @@ mod tests {
         }
         assert_eq!(result.len(), 4);
     }
+
+    #[test]
+    fn conditional_child_leaves_the_glob_visible_elsewhere() {
+        let source = r#"
+            mod worker { pub struct Worker { parent: bool } }
+            mod service {
+                use super::*;
+                #[cfg(unix)] mod worker { pub struct Worker { child: bool } }
+                struct Root { #[serde(flatten)] worker: worker::Worker }
+            }
+        "#;
+        let child = ROW
+            .replace("poll_ms", "child")
+            .replace("main:Settings", "main/service/worker:Worker");
+        let parent = ROW
+            .replace("poll_ms", "parent")
+            .replace("main:Settings", "main/worker:Worker");
+        let roots = "demo/main/service:Root\t-";
+        let result = registered(roots, source, &child);
+        assert_eq!(result.len(), 1);
+        assert!(
+            result[0]
+                .message
+                .contains("main/worker:Worker field parent ")
+        );
+        assert!(registered(roots, source, &format!("{child}\n{parent}")).is_empty());
+        // With a local binding on every target, the parent is hidden.
+        let covered = source.replace(
+            "#[cfg(unix)]",
+            "#[cfg(windows)] mod worker { pub struct Worker { child: bool } }
+             #[cfg(unix)]",
+        );
+        assert!(registered(roots, &covered, &child).is_empty());
+    }
+
+    #[test]
+    fn bare_keys_and_associated_keys_use_separate_namespaces() {
+        let result = registered(
+            "",
+            r#"
+            const KEY: &str = "retry";
+            struct Limits;
+            impl Limits {
+                const KEY: &str = "other";
+                fn read() {
+                    Every::new(file, KEY, 1, 5);
+                    Count::new(file, Self::KEY, 1, 5);
+                }
+            }
+        "#,
+            "",
+        );
+        assert_eq!(result.len(), 2);
+        assert!(
+            result
+                .iter()
+                .any(|f| f.message.contains("Every field retry "))
+        );
+        assert!(
+            result
+                .iter()
+                .any(|f| f.message.contains("Count field other "))
+        );
+    }
 }

@@ -646,13 +646,13 @@ fn eval_cfg_with(
         return feature_enabled(&feature[1]);
     }
     if expr == "unix" {
-        return Some(true);
+        return Some(os != "windows");
     }
     if expr == "windows" {
-        return Some(false);
+        return Some(os == "windows");
     }
     if let Some(family) = re!(r#"^target_family\s*=\s*"([^"]*)"$"#).captures(expr) {
-        return Some(&family[1] == "unix");
+        return Some(&family[1] == if os == "windows" { "windows" } else { "unix" });
     }
     if let Some(target) = re!(r#"^target_os\s*=\s*"([^"]*)"$"#).captures(expr) {
         return Some(&target[1] == os);
@@ -691,6 +691,20 @@ fn eval_cfg_with(
             (!unknown).then_some(false)
         }
     }
+}
+
+// The settings inventory also covers Windows readers shared with Unix tests.
+// Unknown feature flags cannot prove that a binding hides a fallback.
+pub(crate) const ALL_PRODUCTION_TARGETS: u64 = (1 << (TARGETS.len() + 1)) - 1;
+
+pub(crate) fn production_targets(expr: &str) -> u64 {
+    TARGETS
+        .iter()
+        .copied()
+        .chain([("windows", "x86_64")])
+        .enumerate()
+        .filter(|(_, (os, arch))| eval_cfg_with(expr, false, &|_| None, os, arch) == Some(true))
+        .fold(0, |mask, (i, _)| mask | (1 << i))
 }
 
 fn eval_cfg(expr: &str, test: bool, features: &[&str], os: &str, arch: &str) -> Option<bool> {

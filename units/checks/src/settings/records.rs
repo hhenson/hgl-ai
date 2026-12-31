@@ -1,6 +1,7 @@
 //! Resolve service records from explicit entry points. Index declarations first
 //! so that a new child in a separate file needs no inventory row to be found.
 use super::{Readers, literal};
+use crate::test_code::ALL_PRODUCTION_TARGETS;
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{
     Attribute, Fields, GenericArgument, Item, Meta, PathArguments, Token, Type,
@@ -109,6 +110,9 @@ pub(super) struct Records {
     items: BTreeMap<String, Vec<Item>>,
     paths: Readers,
     constants: Readers,
+    associated: Readers,
+    // A conditional binding only hides outer names where it exists.
+    coverage: BTreeMap<(String, String), u64>,
     imports: BTreeMap<(String, String), BTreeSet<String>>,
     pub collisions: BTreeSet<String>,
     index: BTreeMap<(String, String), BTreeSet<String>>,
@@ -144,7 +148,42 @@ impl Kind {
     }
 }
 
+fn coverage(attrs: &[Attribute]) -> u64 {
+    attrs
+        .iter()
+        .fold(ALL_PRODUCTION_TARGETS, |mask, attr| match &attr.meta {
+            Meta::List(list) if list.path.is_ident("cfg") => {
+                mask & crate::test_code::production_targets(&list.tokens.to_string())
+            }
+            _ => mask,
+        })
+}
+
 impl Records {
+    pub fn binding(&mut self, scope: &str, name: &syn::Ident, attrs: &[Attribute]) {
+        self.cover(scope, &name.to_string(), coverage(attrs));
+    }
+
+    fn cover(&mut self, scope: &str, name: &str, targets: u64) {
+        *self
+            .coverage
+            .entry((scope.into(), name.into()))
+            .or_default() |= targets;
+    }
+
+    fn definite(&self, scope: &str, name: &str) -> bool {
+        self.coverage
+            .get(&(scope.into(), name.into()))
+            .is_none_or(|mask| *mask == ALL_PRODUCTION_TARGETS)
+    }
+
+    pub fn associated_constant(&mut self, scope: &str, id: &syn::Ident, key: String) {
+        self.associated
+            .entry(Kind::Constant.id(scope, &id.to_string()))
+            .or_default()
+            .insert(key);
+    }
+
     pub fn constant(&mut self, scope: &str, id: &syn::Ident, key: String) {
         let name = id.to_string();
         let binding = Kind::Constant.id(scope, &name);
@@ -158,6 +197,26 @@ impl Records {
     }
 
     pub fn keys(&mut self, scope: &str, path: &syn::Path) -> BTreeSet<String> {
+        // Associated constants are not visible as bare names in methods.
+        if path.segments.len() == 2 {
+            let owner = &path.segments[0].ident;
+            let name = path.segments[1].ident.to_string();
+            let mut current = scope;
+            loop {
+                let target = if owner == "Self" {
+                    current.to_string()
+                } else {
+                    format!("{current}#{owner}")
+                };
+                if let Some(values) = self.associated.get(&Kind::Constant.id(&target, &name)) {
+                    return values.clone();
+                }
+                let Some((outer, _)) = current.rsplit_once('#') else {
+                    break;
+                };
+                current = outer;
+            }
+        }
         self.lookup(scope, path, Kind::Constant)
             .into_iter()
             .flat_map(|id| self.constants.get(&id).into_iter().flatten().cloned())
@@ -182,11 +241,11 @@ impl Records {
 
     // Store import targets in Rust module coordinates. Keep the lexical
     // scope separately so a function's imports do not affect its siblings.
-    pub fn import(&mut self, scope: &str, tree: &syn::UseTree) {
-        self.use_tree(scope, None, tree);
+    pub fn import(&mut self, scope: &str, item: &syn::ItemUse) {
+        self.use_tree(scope, None, &item.tree, coverage(&item.attrs));
     }
 
-    fn use_tree(&mut self, scope: &str, prefix: Option<&str>, tree: &syn::UseTree) {
+    fn use_tree(&mut self, scope: &str, prefix: Option<&str>, tree: &syn::UseTree, targets: u64) {
         use syn::UseTree;
         let root = scope.split('/').next().unwrap();
         let base = prefix.unwrap_or(root);
@@ -203,11 +262,11 @@ impl Records {
                         .into(),
                     part => format!("{base}/{part}"),
                 };
-                return self.use_tree(scope, Some(&next), &p.tree);
+                return self.use_tree(scope, Some(&next), &p.tree, targets);
             }
             UseTree::Group(group) => {
                 for item in &group.items {
-                    self.use_tree(scope, prefix, item);
+                    self.use_tree(scope, prefix, item, targets);
                 }
                 return;
             }
@@ -225,6 +284,7 @@ impl Records {
             ),
             UseTree::Glob(_) => ("*".into(), base.into()),
         };
+        self.cover(scope, &alias, targets);
         self.imports
             .entry((scope.into(), alias))
             .or_default()
@@ -320,6 +380,7 @@ impl Records {
             }
             return self.select(module, &base, kind).into_iter().collect();
         }
+        let mut found = BTreeSet::new();
         loop {
             let mut direct = self.imported(scope, first, rest, kind);
             if rest.is_empty() {
@@ -337,25 +398,32 @@ impl Records {
                 }
             }
             if !direct.is_empty() {
-                return direct;
+                found.extend(direct);
+                if self.definite(scope, first) {
+                    return found;
+                }
             }
             let glob = self.imported(scope, "*", &parts, kind);
             if !glob.is_empty() {
-                return glob;
+                found.extend(glob);
+                if self.definite(scope, "*") {
+                    return found;
+                }
             }
             let Some((outer, _)) = scope.rsplit_once('#') else {
                 break;
             };
             scope = outer;
         }
-        if kind == Kind::Record
+        if found.is_empty()
+            && kind == Kind::Record
             && rest.is_empty()
             && let Some(targets) = self.index.get(&(unit.into(), first.clone()))
             && targets.len() == 1
         {
             return targets.clone();
         }
-        BTreeSet::new()
+        found
     }
 
     pub fn resolve(&mut self, module: &str, ty: &Type, prefix: &mut String) -> BTreeSet<String> {
