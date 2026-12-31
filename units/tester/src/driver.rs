@@ -358,7 +358,7 @@ pub(crate) fn plan<'a>(
         .collect();
     // A build's plan can leave out every step, and its run passes.
     let none = match by_plan {
-        Some(_) => planned.is_empty(),
+        Some(_) => false,
         None => planned
             .iter()
             .all(|(_, plan)| plan.trigger_skip.is_some() && plan.left_for.is_none()),
@@ -464,6 +464,17 @@ fn drive_at_width<const WIDTH: usize>(
         }
     };
     s.total_steps = Some(planned.len() as u32);
+    if planned.is_empty() {
+        s.status = BuildStatus::Pass;
+        if cancel.is_cancelled() {
+            s = cancelled(s, "ended");
+        }
+        s.ended_at = Some(utc_now_stamp());
+        return Driven {
+            summary: s,
+            unreachable: false,
+        };
+    }
     let indices: Vec<_> = planned
         .iter()
         .enumerate()

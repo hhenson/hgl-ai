@@ -490,6 +490,17 @@ fn check_owner(recipe: &Recipe, v: &Value) -> Result<()> {
     Ok(())
 }
 
+fn check_run_recipe(recipe: &Recipe, r: &Value) -> Result<()> {
+    check_owner(recipe, r)?;
+    #[cfg(windows)]
+    for step in &recipe.steps {
+        // Names also become step log and report filenames.
+        hgl_ai_kit::windows::validate(Path::new(&step.name))?;
+        hgl_ai_kit::windows::validate(Path::new(&step.cwd))?;
+    }
+    Ok(())
+}
+
 /// The builder may keep more than a tester takes: each has its own limit.
 fn oversized(path: &str, size: u64, most: u64, left: u64) -> String {
     let show = crate::cap::format_size;
@@ -627,6 +638,26 @@ fn run_scope(r: &Value, b: &Value, only: Option<Vec<String>>) -> Result<driver::
         trigger: trigger(r)?,
         ..Default::default()
     })
+}
+
+/// Fingerprint the selected steps and recipe-wide execution settings.
+pub(crate) fn timing_steps(recipe: &Recipe, r: &Value, b: &Value) -> Result<u64> {
+    let opts = run_scope(r, b, crate::plan::selectors(r)?)?;
+    let platform = crate::build::Platform::current().context("unknown tester platform")?;
+    let plan = driver::plan(recipe, platform, &opts)?;
+    let selected: Vec<_> = plan
+        .rows
+        .into_iter()
+        .filter_map(|(step, how)| (!how.is_skipped()).then_some(step))
+        .collect();
+    let scope = (
+        &recipe.env,
+        &recipe.sources,
+        &recipe.git_dependencies,
+        &recipe.generated,
+        selected,
+    );
+    Ok(digest(&serde_json::to_vec(&scope)?))
 }
 
 fn offers_recipe(b: &Value) -> bool {
@@ -1137,39 +1168,43 @@ impl Lane {
     pub async fn recipe(&self, h: &dyn Hub, b: &Value) -> Result<Recipe> {
         Ok(self.read_recipe(h, b, false).await?.0)
     }
-    /// The `recipe_rev` that a run of the build `b` will have.
-    pub(crate) async fn recipe_rev(&self, h: &dyn Hub, b: &Value) -> Result<u64> {
-        Ok(self.read_recipe(h, b, false).await?.1)
+    /// Read the packed recipe using the same placement constraint as execution.
+    pub(crate) async fn timing_recipe(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        b: &Value,
+    ) -> Result<(Recipe, u64)> {
+        self.read_recipe(h, b, crate::plan::placed_ready(r, b))
+            .await
     }
-    /// Settle a release whose packed recipe selects only skipped rows.
-    /// If the recipe cannot be read here, normal preparation still owns its verdict.
+
+    /// Verify an explicitly empty release plan without fetching the rest of the pack.
     pub(crate) async fn empty_release(
         &self,
         h: &dyn Hub,
         r: &Value,
         b: &Value,
     ) -> Result<Option<(Vec<crate::build::StepSummary>, u64)>> {
-        if r["kind"] != "release" || !offers_recipe(b) {
+        if r["kind"] != "release" {
             return Ok(None);
         }
         let opts = run_scope(r, b, crate::plan::selectors(r)?)?;
+        let Some(rows) = &opts.plan else {
+            return Ok(None);
+        };
         if opts.only.is_some()
-            || opts.plan.as_ref().is_some_and(|rows| {
-                rows.iter().any(|row| {
-                    row.trigger_skip.is_none()
-                        && row.selection != Some(crate::build::StepSelection::Unrelated)
-                })
+            || rows.iter().any(|row| {
+                row.trigger_skip.is_none()
+                    && row.selection != Some(crate::build::StepSelection::Unrelated)
             })
         {
             return Ok(None);
         }
-        let Ok((recipe, revision)) = self
+        let (recipe, revision) = self
             .read_recipe(h, b, crate::plan::placed_ready(r, b))
-            .await
-        else {
-            return Ok(None);
-        };
-        check_owner(&recipe, r)?;
+            .await?;
+        check_run_recipe(&recipe, r)?;
         self.check_jobs(&recipe)?;
         crate::plan::check_pack(r, b, &recipe, revision, &opts)?;
         let platform = crate::build::Platform::current().context("unknown tester platform")?;
@@ -1653,13 +1688,7 @@ impl Lane {
                 let recipe = Recipe::parse(&text)?;
                 (text, recipe)
             };
-        check_owner(&recipe, r)?;
-        #[cfg(windows)]
-        for step in &recipe.steps {
-            // Names also become step log and report filenames.
-            hgl_ai_kit::windows::validate(Path::new(&step.name))?;
-            hgl_ai_kit::windows::validate(Path::new(&step.cwd))?;
-        }
+        check_run_recipe(&recipe, r)?;
         let mut program_ids = BTreeMap::new();
         let only = if diagnostic {
             let names: Vec<String> = serde_json::from_value(r["programs"].clone())?;

@@ -2222,7 +2222,7 @@ mod flakes_and_resources {
             "pool_bytes":null},"refused":null,"unknown":[]});
         h.doc_create(&format!("{IN_FORCE}test-c"), c).await.unwrap();
         let reserved = ask(&h, "resources", &["test-c"]).await;
-        let line = format!("test-c 2 2 3 1/1 6 8 - - - - ok; in reserved short slots: {id}");
+        let line = format!("test-c 2 2 3 1/1 6 8 - - - - ok; in extra short slots: {id}");
         assert_eq!(cells(&reserved.text), [line]);
     }
 }

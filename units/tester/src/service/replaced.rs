@@ -220,7 +220,7 @@ mod tests {
             let p = Player::new(&e.roots()).unwrap();
             let h = p.connect("tester");
             let dir = tempfile::tempdir()?;
-            let cfg = json!({"host":"test-a","root":dir.path(),"resources":{"slots":slots,"short_slots":0}});
+            let cfg = json!({"host":"test-a","root":dir.path(),"resources":{"slots":slots}});
             let w = Worker::new(Lane::new(serde_json::from_value(cfg)?)?);
             let mut held = Vec::new();
             let mut started = 0;
@@ -271,7 +271,7 @@ mod tests {
         let builder = p.connect("builder");
         let dir = tempfile::tempdir()?;
         let cfg =
-            json!({"host":"test-a","root":dir.path(),"resources":{"slots":11,"short_slots":1}});
+            json!({"host":"test-a","root":dir.path(),"resources":{"slots":10,"short_slots":1}});
         let w = Worker::new(Lane::new(serde_json::from_value(cfg)?)?);
         let cancel = Cancel::default();
         let mut held = Vec::new();
@@ -280,48 +280,69 @@ mod tests {
             turn.acquire(&cancel).await?;
             held.push(turn);
         }
-        let build = "20261219-090500-aaaaaa";
-        let mut empty = run_unit(&p, OLD, build, "20261219T090000Z", "repository").await;
-        let plan = json!([{"name":"suite","trigger_skip":"main-only"}]);
-        empty["test_plan"] = plan.clone();
-        let doc = builder
-            .doc_get(&format!("{}{build}", lane::BUILDS))
-            .await?
-            .unwrap();
-        let mut b = doc.value;
-        b["test_plan"] = plan;
-        let path = "artifacts/pack/tests.toml";
-        b["steps"][0]["artifacts"] = json!([path]);
-        builder.doc_update(&doc.name, b, doc.revision).await?;
-        h.doc_create(&key(OLD), empty).await?;
-
-        let mut requests = builder.requests("builder").await?;
-        let answer_recipe = async {
-            let d = requests.next().await.unwrap()?;
-            let m = d.message.as_ref().unwrap();
-            assert_eq!(m.body["step"], path);
-            let recipe =
-                "repo='demo'\nunit='repository'\n[[step]]\nname='suite'\nrun='test'\non=['main']\n";
-            let value = json!({"size":recipe.len(),"mode":0o644,"data":STANDARD.encode(recipe)});
-            builder
-                .answer(m, Reply::value(value).body(&m.env.id))
-                .await?;
-            d.ack().await?;
-            Ok::<_, anyhow::Error>(())
-        };
-
         // Queue an older eligible Ready and leave the long work in place.
         let older = w.enter_run("older-ready", "demo", false);
         w.line
             .send_modify(|line| line.note_test_duration("older-ready", 1_000));
-        let begun = AtomicBool::new(false);
-        tokio::try_join!(w.run_job(h.clone(), OLD, &cancel, &begun), answer_recipe)?;
-        let result = get(h.as_ref(), OLD).await?.value;
-        assert_eq!(result["status"], "pass");
-        assert_eq!(result["published"], true);
-        assert_eq!(result["steps"][0]["status"], "skipped");
-        assert!(result["taking"].is_null());
-        assert_eq!(w.line.borrow().counts(), (10, 1));
+        let path = "artifacts/pack/tests.toml";
+        let mut requests = builder.requests("builder").await?;
+        for (run, build, plan, scope) in [
+            (
+                OLD,
+                "20261219-090500-aaaaaa",
+                json!([{"name":"suite","trigger_skip":"main-only"}]),
+                "on=['main']",
+            ),
+            (
+                "20261219-101502-bbbbbb",
+                "20261219-090500-bbbbbb",
+                json!([]),
+                if std::env::consts::ARCH == "aarch64" {
+                    "arch=['x86_64']"
+                } else {
+                    "arch=['aarch64']"
+                },
+            ),
+        ] {
+            let mut empty = run_unit(&p, run, build, "20261219T090000Z", "repository").await;
+            empty["test_plan"] = plan.clone();
+            let doc = builder
+                .doc_get(&format!("{}{build}", lane::BUILDS))
+                .await?
+                .unwrap();
+            let mut b = doc.value;
+            b["test_plan"] = plan.clone();
+            b["steps"][0]["artifacts"] = json!([path]);
+            builder.doc_update(&doc.name, b, doc.revision).await?;
+            h.doc_create(&key(run), empty).await?;
+
+            let answer_recipe = async {
+                let d = requests.next().await.unwrap()?;
+                let m = d.message.as_ref().unwrap();
+                assert_eq!(m.body["step"], path);
+                let recipe = format!(
+                    "repo='demo'\nunit='repository'\n[[step]]\nname='suite'\nrun='test'\n{scope}\n"
+                );
+                let value =
+                    json!({"size":recipe.len(),"mode":0o644,"data":STANDARD.encode(recipe)});
+                builder
+                    .answer(m, Reply::value(value).body(&m.env.id))
+                    .await?;
+                d.ack().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let begun = AtomicBool::new(false);
+            tokio::try_join!(w.run_job(h.clone(), run, &cancel, &begun), answer_recipe)?;
+            let result = get(h.as_ref(), run).await?.value;
+            assert_eq!(result["status"], "pass");
+            assert_eq!(result["published"], true);
+            assert_eq!(result["total_steps"], plan.as_array().unwrap().len());
+            if run == OLD {
+                assert_eq!(result["steps"][0]["status"], "skipped");
+            }
+            assert!(result["taking"].is_null());
+            assert_eq!(w.line.borrow().counts(), (10, 1));
+        }
 
         let short = w.enter_run("short-gate", "demo", true);
         w.line
@@ -333,7 +354,7 @@ mod tests {
         assert!(futures::poll!(std::pin::pin!(ready.acquire(&cancel))).is_pending());
         short.acquire(&cancel).await?;
         assert_eq!(w.line.borrow().running_short(), ["short-gate"]);
-        assert_eq!(w.line.borrow().counts(), (11, 2));
+        assert_eq!(w.line.borrow().counts(), (10, 2));
         drop(short);
         drop(older);
         assert!(futures::poll!(std::pin::pin!(ready.acquire(&cancel))).is_pending());

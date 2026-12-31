@@ -262,12 +262,12 @@ async fn visible_after(h: &dyn Hub, name: &str, previous: Option<Revision>) -> R
     }
 }
 fn next_id(m: &Message, part: &str) -> String {
-    let hash = crate::lane::digest(format!("{}:{part}", m.env.id).as_bytes());
-    format!(
-        "{}-{:06x}",
-        m.env.time.format("%Y%m%d-%H%M%S"),
-        hash & 0xffffff
-    )
+    run_id(&m.env.id, m.env.time, part)
+}
+
+fn run_id(event: &str, time: hgl_ai_kit::Time, part: &str) -> String {
+    let hash = crate::lane::digest(format!("{event}:{part}").as_bytes());
+    format!("{}-{:06x}", time.format("%Y%m%d-%H%M%S"), hash & 0xffffff)
 }
 
 pub struct Tester {
@@ -970,7 +970,7 @@ impl Worker {
                     watcher.watch_claims(&bus).await;
                 }
             };
-            tokio::join!(peers, watcher.watch_kept(&bus));
+            tokio::join!(peers, watcher.watch_builds(&bus));
         }));
         // A blocked queue write must not delay unrelated runs or startup.
         for (id, worker) in returns {
@@ -2464,42 +2464,8 @@ impl Worker {
                     && b["status"] == "pass"
                     && b["test"].is_object() =>
             {
-                // Even a peer on another platform must be able to record a
-                // placed Ready if the chosen tester never saw the event.
-                let claims = self.claims(h, b);
-                if !claims && b["purpose"] != "ready" {
-                    return Ok(());
-                }
-                let build = field(b, "id")?;
-                let mut id = next_id(m, build);
-                let mut r = plan::event(h, &self.lane.cfg.host, &id, m, b).map_err(refusal)?;
-                // No later try would make room for a result.
-                let (_, asker) = Self::check_submission(&r).map_err(refusal)?;
-                let placed = match &asker {
-                    Some(asker) => self.check_asked(h, &r, asker).await?,
-                    None => false,
-                };
-                if placed {
-                    r["host"] = r["builder"].clone();
-                    closing::date(h, &mut r).await?;
-                } else if !claims {
-                    return Ok(());
-                }
-                // `unskip` gives the event once, so a lost answer is no refusal.
-                retry_unreachable(h, &id, || self.note_gate(h, &r)).await?;
-                // An event that is published again has a later time. Its run keeps the first.
-                id = retry_unreachable(h, &id, || self.bind(h, m, build)).await?;
-                r["id"] = id.clone().into();
-                if !placed
-                    && h.host().is_some()
-                    && let Some(saved) = self.existing_or_peer_claim(h, &key(&id), b).await?
-                    && !self.owns(&saved.value)
-                {
-                    Self::check_replay(&saved.value, &r)?;
-                } else {
-                    self.queue_checked(h, &r, &id, true).await?;
-                }
-                retry_unreachable(h, &id, || self.drop_replaced(h, &r)).await?;
+                self.automatic(h, b, &m.env.id, m.env.time, m.env.about.as_ref())
+                    .await?;
             }
             "evt.scheduler.tick" if b["schedule"] == "nightly" => {
                 self.plan_night(h, m).await?;

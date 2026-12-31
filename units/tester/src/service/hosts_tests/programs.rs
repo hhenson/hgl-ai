@@ -151,7 +151,7 @@ async fn a_restart_never_launches_an_interrupted_request_again() {
 async fn two_members_can_use_two_places_together() {
     let two = Two::new();
     let dir = tempfile::tempdir().unwrap();
-    let cfg = json!({"host":"test-a","root":dir.path(),"resources":{"slots":2,"short_slots":0}});
+    let cfg = json!({"host":"test-a","root":dir.path(),"resources":{"slots":2}});
     let mut lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
     lane.here = linux();
     let worker = Worker::new(lane);

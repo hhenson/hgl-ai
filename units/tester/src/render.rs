@@ -662,7 +662,7 @@ pub fn resources(rows: &[Value]) -> String {
             notes.push(if good.is_null() { "none" } else { "ok" }.to_owned());
         }
         if !short.is_empty() {
-            notes.push(format!("in reserved short slots: {}", short.join(", ")));
+            notes.push(format!("in extra short slots: {}", short.join(", ")));
         }
         lines.push(vec![
             cell(&row["host"]),

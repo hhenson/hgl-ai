@@ -697,8 +697,7 @@ mod tests {
             let next = second.acquire(&cancel);
             tokio::pin!(next);
             assert!(futures::poll!(&mut next).is_pending());
-            site.set(json!({"slots":{"test-a":2},"short_slots":{"test-a":0}}))
-                .await;
+            site.set(json!({"slots":{"test-a":2}})).await;
             following
                 .take(
                     site.h.as_ref(),
@@ -721,11 +720,13 @@ mod tests {
     /// Builds with the recipe of the saved passes, with another and with none.
     const SAME: &str = "20261218-170000-00000a";
     const CHANGED: &str = "20261218-170000-00000b";
+    const DIFFERENT_STEP: &str = "20261218-170000-00000d";
     const UNREADABLE: &str = "20261218-170000-00000c";
 
     fn recipe_of(build: &str) -> String {
         match build {
             UNREADABLE => "no recipe".into(),
+            DIFFERENT_STEP => recipe_of(SAME).replace("run='test'", "run='other'"),
             _ => format!("# {build}\nrepo='demo'\n[[step]]\nname='suite'\nrun='test'\n"),
         }
     }
@@ -763,7 +764,6 @@ mod tests {
     impl Queue {
         async fn new(passes: &[(&str, u64)]) -> Self {
             let site = Site::new();
-            site.file("slots=2");
             serve_recipes(&site.memory).await;
             let w = site.start();
             let cancel = Cancel::default();
@@ -914,7 +914,7 @@ mod tests {
             .await
             .unwrap();
         let row = q.shown().await;
-        assert_eq!(row["used"], 2);
+        assert_eq!(row["used"], 1);
         assert_eq!(row["waiting"], 0);
         assert_eq!(row["running"], json!(["long", id]));
         assert_eq!(row["running_short"], json!([id]));
@@ -949,7 +949,7 @@ mod tests {
         assert!(q.starts(&slow));
         drop(std::mem::replace(&mut q.long, unknown));
         assert!(q.starts(&q.long));
-        assert_eq!(q.w.line.borrow().counts(), (2, 0));
+        assert_eq!(q.w.line.borrow().counts(), (1, 0));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1005,20 +1005,83 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn passes_by_another_recipe_say_nothing_about_a_run() {
+    async fn earlier_passes_count_when_the_selected_steps_stay_the_same() {
         let q = Queue::new(&[("quick", 2)]).await;
-        let (changed, turn) = q.enters(1, "quick", "ready");
-        q.learns(&changed, CHANGED).await;
-        assert!(!q.starts(&turn));
-        drop(turn);
-        q.passed(1, "quick", 3, CHANGED).await;
-        let (changed, turn) = q.enters(2, "quick", "ready");
+        let h = q.site.h.as_ref();
+        let builder = q.site.memory.connect("builder.test-a");
+        let mut build: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/builder/doc.builder.build.v2.examples/ok/artifact-files.json"
+        ))
+        .unwrap();
+        build["id"] = SAME.into();
+        build["repo"] = "demo".into();
+        build["host"] = "test-a".into();
+        builder
+            .doc_create(&format!("{}{SAME}", lane::BUILDS), build)
+            .await
+            .unwrap();
+        let pass_id = key("20261217-181500-000000");
+        let mut pass = h.doc_get(&pass_id).await.unwrap().unwrap();
+        pass.value["build"] = SAME.into();
+        h.doc_update(&pass_id, pass.value, pass.revision)
+            .await
+            .unwrap();
+
+        let (changed, turn) = q.enters(1, "quick", "gate");
         q.learns(&changed, CHANGED).await;
         assert!(q.starts(&turn));
+        drop(turn);
+
+        let (changed, turn) = q.enters(2, "quick", "gate");
+        q.learns(&changed, DIFFERENT_STEP).await;
+        assert!(!q.starts(&turn));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn turning_off_the_reservation_opens_it_to_long_runs() {
+    async fn a_waiting_gate_reports_the_full_short_lane_once_at_the_live_threshold() {
+        let mut q = Queue::new(&[("quick", 2)]).await;
+        let short = q.waits(1, "quick").await;
+        assert!(q.starts(&short));
+        let (gate, _gate_turn) = q.enters(2, "quick", "gate");
+        q.learns(&gate, SAME).await;
+        let h = q.site.h.as_ref();
+        let id = field(&gate, "id").unwrap().to_owned();
+        h.doc_create(&key(&id), gate).await.unwrap();
+        let wait = q.w.keep_stated(h, &id);
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        let before = get(h, &id).await.unwrap();
+        assert!(
+            !before.value["reason"]
+                .as_str()
+                .unwrap()
+                .contains("extra short places")
+        );
+
+        q.site.clock.advance(chrono::Duration::seconds(20));
+        assert!(futures::poll!(&mut wait).is_pending());
+        assert_eq!(get(h, &id).await.unwrap().revision, before.revision);
+        q.site.file("short_wait_seconds=21");
+        q.following.reread(h).await;
+        assert!(futures::poll!(&mut wait).is_pending());
+        assert_eq!(get(h, &id).await.unwrap().revision, before.revision);
+
+        q.site.clock.advance(chrono::Duration::seconds(1));
+        assert!(futures::poll!(&mut wait).is_pending());
+        let warned = get(h, &id).await.unwrap();
+        assert!(
+            warned.value["reason"]
+                .as_str()
+                .unwrap()
+                .contains("extra short places are full, occupied by 20261218-181500-000001")
+        );
+        q.site.clock.advance(chrono::Duration::seconds(180));
+        assert!(futures::poll!(&mut wait).is_pending());
+        assert_eq!(get(h, &id).await.unwrap().revision, warned.revision);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn turning_off_extra_places_leaves_existing_short_runs_in_place() {
         let mut q = Queue::new(&[("quick", 2)]).await;
         let first = q.waits(1, "quick").await;
         assert!(q.starts(&first));
@@ -1029,7 +1092,7 @@ mod tests {
         let second = q.waits(2, "unknown").await;
         assert!(!q.starts(&second));
         drop(first);
-        assert!(q.starts(&second));
+        assert!(!q.starts(&second));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1106,7 +1169,7 @@ mod tests {
 
     async fn stop_before_admission(first_read: bool) {
         let site = Site::new();
-        site.file("slots=2\nshort_slots=0");
+        site.file("slots=2");
         let w = site.start();
         let mut figures = Following::new(&w);
         let h = site.h.as_ref();
@@ -1183,7 +1246,7 @@ mod tests {
     async fn a_stop_during_reuse_counts_only_a_still_queued_run() {
         for ended in [false, true] {
             let site = Site::new();
-            site.file("slots=2\nshort_slots=0");
+            site.file("slots=2");
             let w = site.start();
             let h = site.h.as_ref();
             let mut figures = Following::new(&w);
@@ -1359,7 +1422,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_lost_return_is_counted_when_reads_resume_during_drain() {
         let mut site = Site::new();
-        site.file("slots=2\nshort_slots=0");
+        site.file("slots=2");
         let w = site.start();
         let mut figures = Following::new(&w);
         let h = site.h.as_ref();

@@ -529,6 +529,10 @@ does not name is unknown there: that host would end its artifacts as not run.
   A saved claim ends the wait.
   The saved owner keeps it through replays and short stops. If no known tester can
   run the artifact, one of them ends the run as not run.
+  Testers also watch published passing gate builds with tests. After an
+  event expires, a missing run uses the original request and the same
+  claim and cancellation records as live delivery. The build finish time
+  (or start time) supplies only the run ID prefix if publication time is lost.
 - A tick has one plan for each platform, `doc.tester.nightly.<tick>.<os>-<arch>`.
   The owner saves its claim before scanning the build history. Only that
   tester selects the builds, resuming an interrupted selection on restart.
@@ -741,32 +745,36 @@ existing work finish before filling a smaller limit. A free slot takes work
 regardless of processor use. Among eligible hosts with free slots, prefer
 the lowest one-minute load. Missing readings do not block work.
 
-A run whose packed recipe leaves every selected row skipped settles without a
-slot. Landing-group runs take eligible places before Ready, author and nightly
-runs. Within the gate queue, repositories with fewer active gate runs go first,
-then the oldest run.
+A release with an explicit plan that selects nothing settles without a slot
+after the tester verifies the packed recipe. Landing-group runs take eligible
+places before Ready, author and nightly runs. Within the gate queue,
+repositories with fewer active gate runs go first, then the oldest run.
 
-`short_slots` (default 1) reserves part of `slots` for runs that usually take at
-most `short_minutes` (default 6). At least one place stays open to long runs on
-each host. The former single extra slot could serve only one known-short run
-at a time. Empty runs also entered the queue, and no matching history meant
-they could wait behind long runs for an ordinary place.
+`short_slots` (default 1) adds places beside `slots` for runs that usually
+take at most `short_minutes` (default 6). The ordinary place count is independent
+of the short lane. The former single extra place could serve only one run at
+a time, and a recipe edit removed its earlier duration evidence.
 
-- The usual time is the median of this host's passes of the same tests with
-  the same packed `tests.toml`. It is looked up once when the run starts waiting.
+- Admission uses the median time of matching passes on this host. If there is
+  no pass for the current recipe revision, the tester checks available earlier
+  packs for the same selected steps and recipe-wide execution settings.
 - A run without matching history or a readable recipe counts as long.
-- A lookup can hold a reserved place for a higher-priority run until the
-  lookup finishes or reaches `artifact_wait_seconds` (default 300).
-- The reservation counts runs. Steps use the same memory admission as other
-  runs. Processors are not counted.
-- Set `short_slots` to 0 to open all places to long runs. Live changes leave
-  already admitted runs in place until they finish.
+- A higher-priority estimate can hold an extra place until the lookup ends
+  or reaches `artifact_wait_seconds` (default 300).
+- When a landing-group run has waited `short_wait_seconds` and all places
+  are full, its status records the runs occupying the extra places once.
+  Set this in `[tester.resources]`. It reloads live and defaults to 180 seconds.
+  Set it to 0 to disable the status update. The maximum is 86400 seconds.
+- Places count runs. Steps use the same memory admission in either lane.
+  Processors are not counted.
+- Set `short_slots` to 0 to disable the extra places. Admitted runs keep their
+  places until they finish.
 
-`hgl-ai test resources HOST` shows total places in `SLOTS` and their occupancy
-in `USED`. `SHORT SLOTS` shows occupied reserved places and the configured
-reservation. `SHORT MIN` shows the duration threshold. In JSON, `running_short`
-lists runs in reserved places and `running` lists all admitted runs.
-Set the figures in `[tester.resources]` or update them live:
+`hgl-ai test resources HOST` shows ordinary capacity in `SLOTS` and its
+occupancy in `USED`. `SHORT SLOTS` shows occupied and configured extra places.
+`SHORT MIN` shows the duration threshold. In JSON, `running_short` lists the
+runs in extra places and `running` lists all admitted runs.
+Set the figures in `[tester.resources]` or update the short lane in live rules:
 
     hgl-ai rules set tester.short_slots.HOST 2 --reason TEXT
     hgl-ai rules set tester.short_minutes.HOST 10 --reason TEXT
@@ -855,8 +863,8 @@ status` shows them as `reserved` and `peak`, the latter with the limit.
 | `step_reserve_gib` | 24 on Linux (at most a quarter of memory), an eighth of memory on macOS | 0 to 65536 | Memory that the host keeps outside the pool. |
 | `step_backfill_seconds` | 120 | 0 to 4294967295 | Backfill window for legacy requests. |
 | `slots` | `concurrency` (at least 1) | 1 to 4294967295 | Runs at a time. |
-| `short_slots` | 1 | 0 to 1024 | Places within `slots` reserved for short runs, capped at one less than `slots`. |
-| `short_minutes` | 6 | 0 to 1440 | Longest usual time, in minutes, of a run that may take a reserved slot. |
+| `short_slots` | 1 | 0 to 1024 | Extra places for short runs when all ordinary places are taken. |
+| `short_minutes` | 6 | 0 to 1440 | Longest usual time, in minutes, of a run that may take an extra place. |
 | `step_jobs` | 8 | 1 to 1024 | Default CPUs per step. |
 | `step_count_percent` | 100 | 1 to 100 | Percentage of the measured reservation. Estimates for extra jobs stay whole. |
 | `step_small_mib` | 1024 | 0 to 1048576 | A measured peak at or below this many MiB before margin and scaling skips the memory wait. The grant still counts. Zero disables this. |

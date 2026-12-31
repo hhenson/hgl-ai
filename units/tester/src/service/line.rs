@@ -21,9 +21,10 @@ pub(super) enum At {
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Limits {
     slots: u32,
-    /// Places within `slots` reserved for short runs.
+    /// Extra places for short runs.
     short_slots: u32,
     short_minutes: u32,
+    short_wait_seconds: u32,
 }
 
 impl Limits {
@@ -33,6 +34,9 @@ impl Limits {
             slots: cfg.slots.unwrap_or(cfg.concurrency.max(1)),
             short_slots: cfg.short_slots.unwrap_or(figures::SHORT_SLOTS),
             short_minutes: cfg.short_minutes.unwrap_or(figures::SHORT_MINUTES),
+            short_wait_seconds: cfg
+                .short_wait_seconds
+                .unwrap_or(figures::SHORT_WAIT_SECONDS),
         }
     }
 
@@ -43,6 +47,7 @@ impl Limits {
             slots: of("slots")?,
             short_slots: of("short_slots")?,
             short_minutes: of("short_minutes")?,
+            short_wait_seconds: of("short_wait_seconds").unwrap_or(figures::SHORT_WAIT_SECONDS),
         })
     }
 }
@@ -83,7 +88,7 @@ impl Line {
         }
     }
 
-    /// Total places, including the short reservation.
+    /// Ordinary places. Extra short places are counted separately.
     pub(super) fn limit(&self) -> u64 {
         self.limits.slots.into()
     }
@@ -96,12 +101,9 @@ impl Line {
         self.entries.iter().filter(|e| e.at == at).count()
     }
 
-    /// All admitted runs, and those that wait.
+    /// Runs in ordinary places, and those that wait.
     pub(super) fn counts(&self) -> (usize, usize) {
-        (
-            self.count(At::Runs) + self.count(At::Short),
-            self.count(At::Place),
-        )
+        (self.count(At::Runs), self.count(At::Place))
     }
 
     fn ids(&self, which: impl Fn(At) -> bool) -> Vec<&str> {
@@ -129,29 +131,22 @@ impl Line {
         }
     }
 
-    fn ordinary_limit(&self) -> usize {
-        // A one-place host must still be able to run long tests.
-        let reserved = self
-            .limits
-            .short_slots
-            .min(self.limits.slots.saturating_sub(1));
-        (self.limits.slots - reserved) as usize
-    }
-
-    fn has_ordinary_place(&self) -> bool {
-        self.count(At::Runs) < self.ordinary_limit()
+    fn free_place(&self) -> Option<At> {
+        if self.count(At::Runs) < self.limits.slots as usize {
+            Some(At::Runs)
+        } else if self.count(At::Short) < self.limits.short_slots as usize {
+            Some(At::Short)
+        } else {
+            None
+        }
     }
 
     pub(super) fn waiting_can_use_free_place(&self) -> bool {
-        let (used, waiting) = self.counts();
-        used < self.limits.slots as usize
-            && if self.has_ordinary_place() {
-                waiting > 0 || !self.returned.is_empty()
-            } else {
-                self.entries
-                    .iter()
-                    .any(|e| e.at == At::Place && e.usual != Usual::Pending && self.may_be_short(e))
-            }
+        match self.free_place() {
+            Some(At::Runs) => self.count(At::Place) > 0 || !self.returned.is_empty(),
+            Some(At::Short) => !self.draining && self.next(At::Short).is_some(),
+            _ => false,
+        }
     }
 
     // Builder's Held::order uses the same repository gate policy.
@@ -173,30 +168,33 @@ impl Line {
         (!entry.gate, load)
     }
 
-    /// Pick the highest-priority eligible run, using line order for ties.
-    /// A reserved place can only go to a run once its short duration is known.
-    fn take(&mut self, id: &str) -> bool {
-        let (used, _) = self.counts();
-        if self.draining || used >= self.limits.slots as usize {
-            return false;
-        }
-        let ordinary = self.has_ordinary_place();
-        let may = |e: &Entry| e.at == At::Place && (ordinary || self.may_be_short(e));
+    fn next(&self, at: At) -> Option<usize> {
         let running = self.running_gates();
-        let Some((next, _)) = self
-            .entries
+        self.entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| may(e))
+            .filter(|(_, e)| e.at == At::Place && (at == At::Runs || self.may_be_short(e)))
             .min_by_key(|(_, e)| Self::priority(e, &running))
-        else {
-            return false;
-        };
-        let next = &mut self.entries[next];
-        if next.id != id || (!ordinary && next.usual == Usual::Pending) {
+            .filter(|(_, e)| at == At::Runs || e.usual != Usual::Pending)
+            .map(|(index, _)| index)
+    }
+
+    /// Pick the highest-priority eligible run, using line order for ties.
+    fn take(&mut self, id: &str) -> bool {
+        if self.draining {
             return false;
         }
-        next.at = if ordinary { At::Runs } else { At::Short };
+        let Some(at) = self.free_place() else {
+            return false;
+        };
+        let Some(index) = self.next(at) else {
+            return false;
+        };
+        let next = &mut self.entries[index];
+        if next.id != id {
+            return false;
+        }
+        next.at = at;
         true
     }
 
@@ -431,27 +429,103 @@ impl Worker {
     /// any such pass, the builder is not asked for that recipe.
     async fn usual(&self, h: &dyn Hub, id: &str, r: &Value, b: &Value) -> Result<Option<u64>> {
         let runs = retry_unreachable(h, id, || self.history(h)).await?;
-        let passes = progress::passes(r, runs.values().map(|d| &d.value));
-        if passes.is_empty() {
+        let values = || runs.values().map(|d| &d.value);
+        let candidates = progress::comparable_passes(r, values(), false);
+        if candidates.is_empty() {
             return Ok(None);
         }
-        let recipe = self.lane.recipe_rev(h, b).await?;
-        Ok(progress::median_ms(&passes, Some(recipe)))
+        let (recipe, revision) = self.lane.timing_recipe(h, r, b).await?;
+        let exact = progress::passes(r, values());
+        if let Some(ms) = progress::median_ms(&exact, Some(revision)) {
+            return Ok(Some(ms));
+        }
+        let steps = lane::timing_steps(&recipe, r, b)?;
+        // Older passes carry the packed recipe revision. Verify the previous pack
+        // before using it as evidence, once per readable revision and selection.
+        let mut matches = HashMap::new();
+        let mut times = Vec::new();
+        for pass in candidates {
+            let (Some(rev), Some(build), Some(ms)) = (
+                pass["recipe_rev"].as_u64(),
+                pass["build"].as_str(),
+                pass["wall_ms"].as_u64(),
+            ) else {
+                continue;
+            };
+            let scope = (rev, pass["purpose"].as_str(), pass["test_plan"].to_string());
+            let same = if let Some(same) = matches.get(&scope) {
+                *same
+            } else {
+                let old = async {
+                    let build = self.lane.build(h, build).await?;
+                    let (recipe, actual) = self.lane.timing_recipe(h, pass, &build).await?;
+                    ensure!(actual == rev, "previous packed recipe changed");
+                    lane::timing_steps(&recipe, pass, &build)
+                };
+                let Ok(prior) = old.await else {
+                    continue;
+                };
+                let same = steps == prior;
+                matches.insert(scope, same);
+                same
+            };
+            if same {
+                times.push(ms);
+            }
+        }
+        times.sort_unstable();
+        Ok(times.get(times.len() / 2).copied())
     }
 
-    async fn keep_stated(&self, h: &dyn Hub, id: &str) {
+    pub(super) async fn keep_stated(&self, h: &dyn Hub, id: &str) {
         let mut line = self.line.subscribe();
         let mut stated = None;
-        let now = |line: &tokio::sync::watch::Receiver<Line>| {
-            let current = line.borrow();
-            current.of(id, &self.lane.cfg.host, current.limits.slots as usize)
+        let clock = h.clock();
+        let started = clock.now();
+        let mut full_warning = None;
+        let deadline = |line: &Line| {
+            (line.limits.short_wait_seconds > 0
+                && line.limits.short_slots > 0
+                && line.free_place().is_none()
+                && line
+                    .entries
+                    .iter()
+                    .any(|e| e.id == id && e.at == At::Place && e.gate))
+            .then(|| started + chrono::Duration::seconds(line.limits.short_wait_seconds.into()))
         };
         loop {
             line.mark_unchanged();
-            if now(&line) != stated {
+            let until = {
+                let current = line.borrow();
+                let until = if full_warning.is_none() {
+                    deadline(&current)
+                } else {
+                    None
+                };
+                if until.is_some_and(|end| clock.now() >= end) {
+                    full_warning = Some(format!(
+                        "extra short places are full, occupied by {}",
+                        current.running_short().join(", ")
+                    ));
+                }
+                until.filter(|_| full_warning.is_none())
+            };
+            let now = || {
+                let current = line.borrow();
+                current
+                    .of(id, &self.lane.cfg.host, current.limits.slots as usize)
+                    .map(|(at, mut why)| {
+                        if let Some(warning) = &full_warning {
+                            why.push_str(". ");
+                            why.push_str(warning);
+                        }
+                        (at, why)
+                    })
+            };
+            if now() != stated {
                 // A later attempt states what holds by then.
                 let write = || async {
-                    let said = now(&line);
+                    let said = now();
                     if let Some((at, why)) = &said {
                         state(h, id, self.claim(), Some(*at), why).await?;
                     }
@@ -462,7 +536,16 @@ impl Worker {
                     Err(e) => tracing::warn!(%id, %e, "could not state what the run waits for"),
                 }
             }
-            if line.changed().await.is_err() {
+            let changed = tokio::select! {
+                changed = line.changed() => changed,
+                () = async {
+                    match until {
+                        Some(end) => clock.until(end).await,
+                        None => std::future::pending().await,
+                    }
+                } => Ok(()),
+            };
+            if changed.is_err() {
                 return;
             }
         }
@@ -641,9 +724,10 @@ fn promoting_a_running_leader_keeps_its_place() {
 #[cfg(test)]
 fn short_line(short_slots: u32, runs: &[(&str, bool, Option<u64>)]) -> Line {
     let mut line = Line::with(Limits {
-        slots: 1 + short_slots,
+        slots: 1,
         short_slots,
         short_minutes: 6,
+        ..Limits::default()
     });
     for &(id, gate, usual_ms) in runs {
         line.insert(Entry {
@@ -683,7 +767,7 @@ fn a_landing_check_takes_the_extra_place_before_an_older_short_run() {
     assert!(!line.take("older"));
     assert_eq!(line.running(), ["gate", "long"]);
     assert_eq!(line.running_short(), ["gate"]);
-    assert_eq!(line.counts(), (2, 3));
+    assert_eq!(line.counts(), (1, 3));
     line.leave("gate");
     assert!(!line.take("newer"));
     assert!(line.take("older"));
