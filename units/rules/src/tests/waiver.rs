@@ -442,3 +442,41 @@ async fn revert_does_not_log_an_expired_waiver_absent_on_both_sides() {
     let log = store::log(ctx.hub.as_ref()).await.unwrap();
     assert_eq!(log.last().unwrap()["keys"], json!(["tasks_in_hand"]));
 }
+
+#[tokio::test]
+async fn no_waiver_history_when_no_service_reads_waivers() {
+    let (bus, ctx) = fixture();
+    let forge = bus.connect("forge");
+    for (id, body, issue) in [
+        ("open", json!({"kind":"pull-request-opened"}), Some(691)),
+        (
+            "push",
+            json!({"kind":"pull-request-synchronized","push":1}),
+            Some(691),
+        ),
+        (
+            "unlinked",
+            json!({"kind":"pull-request-synchronized","push":2}),
+            None,
+        ),
+    ] {
+        let sent = forge
+            .publish(
+                Draft::new("evt.forge.pr", body)
+                    .id(id)
+                    .about(hgl_ai_kit::hub::About {
+                        repo: Some("demo".into()),
+                        issue,
+                        pr: Some(12),
+                        head: Some("c".repeat(40)),
+                        ..Default::default()
+                    }),
+            )
+            .await
+            .unwrap();
+        let event = forge.read_at(&sent.place).await.unwrap().unwrap();
+        assert_eq!(Rules.handle(&ctx, &event).await, Handled::Done);
+    }
+    let keys: Vec<_> = bus.writes().into_iter().map(|w| w.name).collect();
+    assert!(keys.is_empty(), "{keys:?}");
+}

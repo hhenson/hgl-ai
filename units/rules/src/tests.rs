@@ -2402,3 +2402,18 @@ fn every_mix_example_is_accepted_but_the_one_without_models() {
     old.as_object_mut().unwrap().remove("seat").unwrap();
     assert_eq!(refused(&old), "unknown mix model");
 }
+
+#[tokio::test]
+async fn stuck_account_report_names_the_failed_read() {
+    let (_, mut ctx) = fixture();
+    let cut = fault::FailOnce::new(ctx.hub);
+    ctx.hub = cut.clone();
+    cut.arm("get:doc.rules.login.", 0, false);
+    let report = login("a", 1, true);
+    let Handled::Stuck(why) = Rules.handle(&ctx, &report).await else {
+        panic!("failed read must hold the report");
+    };
+    assert!(cut.fired());
+    assert!(why.contains("failed at get:doc.rules.login."), "{why}");
+    assert_eq!(Rules.handle(&ctx, &report).await, Handled::Done);
+}

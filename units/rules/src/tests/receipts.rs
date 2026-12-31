@@ -148,3 +148,58 @@ async fn genuine_results_still_replay_on_both_readers() {
     }
     assert_eq!(bus.stored().len(), 1);
 }
+
+#[tokio::test]
+async fn recent_publication_retries_without_a_history_lookup() {
+    for landed in [true, false] {
+        let (bus, ctx) = fixture();
+        let cut = fault::FailOnce::new(ctx.hub);
+        let edit = set("change", "tasks_in_hand", json!(2));
+        cut.arm("evt.rules.changed", 0, landed);
+        assert!(
+            store::apply(cut.as_ref(), store::Input::Request(&edit))
+                .await
+                .is_err()
+        );
+        assert!(cut.fired());
+        assert_eq!(bus.stored().len(), usize::from(landed));
+
+        cut.arm("fetch:rules-rev-", 0, false);
+        let reply = store::apply(cut.as_ref(), store::Input::Request(&edit))
+            .await
+            .unwrap();
+        assert!(reply.repeated);
+        assert!(!cut.fired());
+        assert_eq!(bus.stored().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn at_the_duplicate_window_recovery_checks_history_before_publishing() {
+    let (bus, clock) = MemoryHub::scripted();
+    let cut = fault::FailOnce::new(context(&bus).hub);
+    let edit = set("change", "tasks_in_hand", json!(2));
+    cut.arm("evt.rules.changed", 0, true);
+    assert!(
+        store::apply(cut.as_ref(), store::Input::Request(&edit))
+            .await
+            .is_err()
+    );
+    assert!(cut.fired());
+    assert_eq!(bus.stored().len(), 1);
+
+    clock.advance(
+        chrono::Duration::from_std(hgl_ai_kit::testing::layout::DUPLICATE_WINDOW).unwrap(),
+    );
+    cut.arm("fetch:rules-rev-", 0, false);
+    assert!(
+        store::apply(cut.as_ref(), store::Input::Initialize)
+            .await
+            .is_err()
+    );
+    assert!(cut.fired());
+    store::apply(cut.as_ref(), store::Input::Initialize)
+        .await
+        .unwrap();
+    assert_eq!(bus.stored().len(), 1);
+}
