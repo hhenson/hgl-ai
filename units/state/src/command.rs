@@ -492,18 +492,27 @@ fn override_request(args: &[&str]) -> Result<Draft> {
 // The hub takes this request from the operator's identity alone.
 async fn send_override(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
     let until = hub.clock().now() + chrono::Duration::minutes(5);
-    let reply = match hub.request(override_request(args)?, until).await? {
-        Answer::Reply(m) => m.body,
-        // State may still act. Only the same id asks about the same request.
-        Answer::NoAnswer { id } => {
+    let mut draft = override_request(args)?;
+    let id = draft.id.get_or_insert_with(hgl_ai_kit::hub::new_id).clone();
+    let unknown = |cause: anyhow::Error| {
+        let value = json!({"id":id, "outcome":"unknown", "cause":cause.to_string()});
+        let why = format!("the outcome is unknown; ask again with --id {id}");
+        WithValue::new(cause.context(why), value)
+    };
+    let reply = match hub.request(draft, until).await {
+        Ok(Answer::Reply(m)) => m.body,
+        Ok(Answer::NoAnswer { .. }) => {
             return Err(WithValue::new(
                 anyhow::anyhow!("no answer, so the outcome is unknown; ask again with --id {id}"),
-                json!({"id":id}),
+                json!({"id":id, "outcome":"unknown", "cause":"no answer"}),
             )
             .into());
         }
+        Err(e) => return Err(unknown(e.into()).into()),
     };
-    let (id, answer) = Reply::of(&reply).context("invalid reply")?;
+    let (_, answer) = Reply::of(&reply)
+        .filter(|(request, _)| request == &id)
+        .ok_or_else(|| unknown(anyhow::anyhow!("invalid reply")))?;
     if answer.state == State::Refused {
         let reason = answer.with_reason().reason.unwrap_or_default();
         let why = format!("refused {id}: {}", single_line(&reason, 1024));

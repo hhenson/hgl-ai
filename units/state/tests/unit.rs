@@ -10910,3 +10910,120 @@ async fn replay_steps(events: &[Value]) -> Vec<BTreeMap<String, Value>> {
     snapshots
 }
 include!("../../../ci/v3-unit.rs");
+
+#[tokio::test]
+async fn regression_copy_failure_defers_the_same_rebuild() {
+    let (bus, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, example("evt.forge.pr.v1", "read"), 1).await;
+    let key = "doc.state.pr.hgl-ai.2410";
+    saved::overwrite(&c, "pr.hgl-ai.2410", json!({"damaged":true})).await;
+    let req = msg(example("override.state.v1", "rebuild"), 2);
+    let ov = serde_json::from_value(req.body.clone()).unwrap();
+    // Existing unreadable copy forces an update, even for the first result.
+    let copy = "doc.state.rebuild-copy.event-2";
+    c.hub.doc_create(copy, json!({})).await.unwrap();
+    for _ in 0..9 {
+        bus.cut(copy, 0);
+    }
+    let result = p.way_or_later(&c, &req, &ov).await;
+    assert!(result.is_none(), "{result:?}");
+    let written = c.hub.doc_get(key).await.unwrap().unwrap();
+    assert_eq!(
+        get(&c, "rebuild.event-2").await["change"]["revision"],
+        written.revision.0
+    );
+    // The next projection also encounters the rejection while taking over.
+    apply(&p, &c, saved::issue(18), 3).await;
+    assert_eq!(
+        get(&c, "event.writer").await["repair"]["change"]["revision"],
+        written.revision.0
+    );
+    // Even losing the journal now must not repeat the target write.
+    let journal = "doc.state.rebuild.event-2";
+    let at = c.hub.doc_get(journal).await.unwrap().unwrap().revision;
+    c.hub.doc_delete(journal, at).await.unwrap();
+    let result = p.way_or_later(&c, &req, &ov).await;
+    assert!(matches!(result, Some(hgl_ai_kit::WayOutcome::Done(_))));
+    assert_eq!(
+        c.hub.doc_get(key).await.unwrap().unwrap().revision,
+        written.revision
+    );
+}
+
+#[tokio::test]
+async fn regression_request_error_keeps_the_sent_id() {
+    let (bus, clock) = MemoryHub::scripted();
+    bus.only("req.*.override", &["operator"]);
+    let hub = rejection::RejectOnce::new(Arc::new(bus.connect("operator")));
+    for explicit in [false, true] {
+        let mut line = args(&[
+            "state",
+            "override",
+            "rebuild",
+            "pr.hgl-ai.2410",
+            "--reason",
+            "repair",
+        ]);
+        if explicit {
+            line.extend(args(&["--id", "chosen"]));
+        }
+        hub.arm("reply reader");
+        let before = bus.stored().len();
+        let (result, ()) = tokio::join!(command::run(hub.as_ref(), &line), async {
+            bus.until(|h| h.stored().len() > before).await;
+            clock.advance(chrono::Duration::minutes(5));
+        });
+        let err = result.unwrap_err();
+        let sent = bus.stored()[before].decode().unwrap().env.id;
+        assert!(hgl_ai_kit::hub::is_id(&sent));
+        if explicit {
+            assert_eq!(sent, "chosen");
+        }
+        let value = &err
+            .downcast_ref::<hgl_ai_kit::command::WithValue>()
+            .unwrap()
+            .value;
+        assert_eq!(value["id"], sent);
+        assert_eq!(value["outcome"], "unknown");
+        assert!(value["cause"].as_str().unwrap().contains("reply reader"));
+        let text = err.to_string();
+        assert!(
+            text.contains("unknown")
+                && text.contains("reply reader")
+                && text.contains(&format!("--id {sent}"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn regression_index_error_names_the_entry() {
+    for missing in [false, true] {
+        let (bus, c) = context();
+        let key = format!("doc.state.event.{:020}", 42);
+        let rev = c
+            .hub
+            .doc_create(&key, json!({"env":{},"body":{"private":"secret"}}))
+            .await
+            .unwrap();
+        let gate = bus.gate("keys:doc.state.event.");
+        let (result, ()) = tokio::join!(hgl_ai_state::start(c.hub.clone()), async {
+            gate.reached().await;
+            if missing {
+                c.hub.doc_delete(&key, rev).await.unwrap();
+            }
+            gate.open();
+        });
+        let why = result.err().unwrap().to_string();
+        assert!(why.contains(&key) && why.contains("EVT 42"), "{why}");
+        assert!(
+            why.contains(if missing {
+                "missing event"
+            } else {
+                "missing field"
+            }),
+            "{why}"
+        );
+        assert!(!why.contains("secret"));
+    }
+}
