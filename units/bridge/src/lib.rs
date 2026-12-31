@@ -769,8 +769,12 @@ impl Bridge {
             let expiry = refreshed.max(bound::Leases::cutoff(beat));
             let leases = bound::Leases::new(beat, expiry);
             link.runs(self.runs_turn());
-            self.state.worker_until = Some(self.worker_deadline(beat, expiry));
             let give_turn = std::mem::take(&mut after_beat);
+            // An event immediately after a long refresh shares the
+            // remainder of that pass, even if the timer is already due.
+            if !give_turn {
+                self.state.worker_until = Some(self.worker_deadline(beat, expiry));
+            }
             let step = async {
                 tokio::select! {
                     biased;
@@ -789,7 +793,8 @@ impl Bridge {
                         beat = clock.now() + tuning::beat();
                         self.refresh_logins();
                         self.beat_seats(&bus).await?;
-                        let until = self.worker_deadline(beat, expiry);
+                        leases.renewed(beat);
+                        let until = self.after_refresh(beat, leases.expiry());
                         self.state.worker_until = Some(until);
                         // If maintenance used the whole allowance and proofs
                         // still wait, give them the next beat. Never defer

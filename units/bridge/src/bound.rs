@@ -407,6 +407,10 @@ impl Leases {
     pub(super) fn schedule(&self, beat: Time) {
         *self.next.lock().unwrap() = beat;
     }
+    pub(super) fn renewed(&self, beat: Time) {
+        self.schedule(beat);
+        *self.expiry.lock().unwrap() = Self::cutoff(beat);
+    }
     pub(super) fn expiry(&self) -> Time {
         *self.expiry.lock().unwrap()
     }
@@ -470,8 +474,7 @@ impl Admission {
                 renewed.map_err(|error| (name.clone(), error))?;
             }
             let beat = start + tuning::beat();
-            leases.schedule(beat);
-            *leases.expiry.lock().unwrap() = Leases::cutoff(beat);
+            leases.renewed(beat);
             // An overdue beat must not win every select against ready work.
             if clock.now() >= beat {
                 tokio::task::yield_now().await;
@@ -713,6 +716,22 @@ fn concerns(value: &Value, worker: bool, host: &str) -> bool {
 /// A worker whose inbox was closed after its clearing. Its document says so.
 fn drained(value: &Value) -> bool {
     value["cleared_by"]["drained"] == true
+}
+
+/// A cancelled begin can leave a durable end. Keep the delivery where
+/// recovery checks its document until a definite result comes back.
+async fn admitting(
+    pending: &mut VecDeque<Delivery>,
+    settling: &mut Vec<(Option<Value>, Delivery)>,
+    index: usize,
+    begin: impl Future<Output = Result<work::Begun>>,
+) -> Result<work::Begun> {
+    settling.push((None, pending.remove(index).unwrap()));
+    let begun = begin.await?;
+    if !matches!(begun, work::Begun::Over) {
+        pending.insert(index, settling.pop().unwrap().1);
+    }
+    Ok(begun)
 }
 
 impl Bound {
@@ -1749,19 +1768,14 @@ impl Bound {
                 return Ok(());
             }
             job.tree = held.tree.clone();
-            let begun =
-                work::begin(bus, &self.doc, &mut job, Some(msg), rules, None, admission).await;
+            let begun = admitting(
+                &mut self.pending,
+                &mut self.settling,
+                i,
+                work::begin(bus, &self.doc, &mut job, Some(msg), rules, None, admission),
+            )
+            .await?;
             drop(held);
-            let begun = match begun {
-                Ok(begun) => begun,
-                Err(error) => {
-                    // The note may have its end already. Its document says so,
-                    // also where a bind moves the seat before the next beat.
-                    let d = self.pending.remove(i).unwrap();
-                    self.settling.push((None, d));
-                    return Err(error);
-                }
-            };
             match begun {
                 work::Begun::Started => {
                     let (doc, name) = (self.doc.clone(), self.name.clone());
@@ -1775,8 +1789,6 @@ impl Bound {
                     // A bind decided the end of the turn this note began:
                     // acknowledged once that end is out. The next note waits
                     // for the next pass.
-                    let d = self.pending.remove(i).unwrap();
-                    self.settling.push((None, d));
                     self.look(bus).await?;
                     return self.ack_settled(bus).await;
                 }
@@ -2317,6 +2329,16 @@ impl Bridge {
             beat
         };
         end.min(expiry - retry)
+    }
+
+    /// The scheduled beat can already be past. Give the queues up to
+    /// one beat from completion, reserving the observed refresh cost
+    /// for the next pass and keeping the original lease cutoff.
+    pub(super) fn after_refresh(&self, beat: Time, expiry: Time) -> Time {
+        let now = self.bus.hub.clock().now();
+        let elapsed = now - (beat - tuning::beat());
+        let latest = Leases::cutoff(beat) - elapsed;
+        self.worker_deadline(now + tuning::beat(), expiry.min(latest))
     }
 
     /// One round may span several beats. Pop before waiting so even a
@@ -2879,6 +2901,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn workers_get_a_pass_after_control_renewal_overruns_a_beat() {
+        use kit::Clock;
+        let (mut bridge, p) = service::tests::maintenance().await;
+        let start = p.clock.now();
+        let beat = start + tuning::beat();
+        let expiry = Leases::cutoff(beat);
+        for _ in 0..4 {
+            p.clock.advance(chrono::Duration::seconds(8));
+        }
+        let until = bridge.after_refresh(beat, expiry);
+        assert!(until > p.clock.now());
+        assert!(until + (p.clock.now() - start) < expiry);
+        let name = "worker.impl.demo.1";
+        bridge.astray.insert(name.into());
+        bridge.beat_bound(until).await;
+        assert!(!bridge.state.discovering);
+        assert!(!bridge.astray.contains(name));
+        let mut worker = Bound::open(
+            &bridge.bus,
+            name,
+            json!({"asks":[{"kind":"build","id":"ask"}]}),
+            Revision(1),
+        );
+        worker
+            .pending
+            .push_back(Delivery::detached(note("pending")));
+        bridge.bound.insert(name.into(), worker);
+        bridge.state.worker_until = Some(until);
+        bridge.judge_bound().await;
+        assert!(bridge.state.proof_after.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_expired_sweep_cannot_reuse_an_old_proof() {
         let bus = Bus::test_bus();
         let mut worker = Bound::open(&bus, "worker.impl.demo.1", json!({}), Revision(1));
@@ -2921,6 +2976,36 @@ mod tests {
         other["number"] = json!(2);
         assert!(worker.statement(&bus, &other, &rules).await.is_err());
         assert_eq!(hub.stored().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_admission_settles_the_committed_note_without_readmission() {
+        let bus = Bus::test_bus();
+        let name = "worker.impl.demo.12";
+        let seat = seat::parts(name).unwrap();
+        let mut worker = Bound::open(&bus, name, json!({"seat":seat}), Revision(1));
+        let turn = "20261218T000000Z-one-impl-demo-12-1";
+        worker.pending.push_back(Delivery::detached(note("ran")));
+        let end = json!({"seat":seat,"note":"ran","seq":3,
+            "end":{"kind":"turn","turn":turn,"at":"20261218T000000Z"}});
+        let gate = tokio::sync::Notify::new();
+        {
+            let begin = async {
+                bus.hub.doc_create("doc.bridge.note.ran", end).await?;
+                gate.notify_one();
+                std::future::pending().await
+            };
+            tokio::select! {
+                ()=gate.notified()=>{},
+                _=admitting(&mut worker.pending,&mut worker.settling,0,begin)=>panic!("admission returned"),
+            }
+        }
+        assert!(worker.pending.is_empty());
+        worker.ack_settled(&bus).await.unwrap();
+        assert_eq!(worker.settling[0].0, Some(json!(turn)));
+        worker.seen["turns"] = json!([{"body":{"id":turn},"published":true}]);
+        worker.ack_settled(&bus).await.unwrap();
+        assert!(worker.settling.is_empty() && worker.pending.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

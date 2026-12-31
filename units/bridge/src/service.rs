@@ -1256,11 +1256,11 @@ impl RunningTurn {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use kit::Clock;
 
-    async fn maintenance() -> (Bridge, kit::testing::player::Player) {
+    pub(crate) async fn maintenance() -> (Bridge, kit::testing::player::Player) {
         use kit::testing::player::{PLAYED_HOST, Player};
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {

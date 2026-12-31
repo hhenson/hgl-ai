@@ -56,17 +56,20 @@ impl Reads {
         self.docs.entry(name).or_insert(Some(at));
     }
 
-    pub(super) async fn current(self, bus: &Bus) -> bool {
-        // Reads can span beats. Check membership after the reads and
-        // compare every watched group and revision without yielding.
-        let valid = futures::stream::iter(self.docs.clone())
+    async fn unchanged(&self, bus: &Bus) -> bool {
+        futures::stream::iter(self.docs.clone())
             .map(|(key, at)| async move {
                 matches!(bus.hub.doc_get(&key).await,Ok(doc) if doc.as_ref().map(|d|d.revision)==at)
             })
             .buffer_unordered(feed::AHEAD)
             .all(futures::future::ready)
-            .await;
-        if !valid {
+            .await
+    }
+
+    pub(super) async fn current(self, bus: &Bus) -> bool {
+        // Reads can span beats. Check membership after the reads and
+        // compare every watched group and revision without yielding.
+        if !self.unchanged(bus).await {
             return false;
         }
         let index = &bus.bound.kin;
@@ -84,6 +87,11 @@ impl Reads {
             } else if index.listed(bus, of, key).await.is_err() {
                 return false;
             }
+        }
+        // A list proves which names exist. The watch may still be behind
+        // on a replacement of an existing name, including a rebuild fence.
+        if !buckets.is_empty() && !self.unchanged(bus).await {
+            return false;
         }
         let known = index.known.lock().unwrap();
         self.groups.iter().all(|((of, key), names)| {
@@ -4149,6 +4157,43 @@ mod tests {
         });
         rig.put(RUNS, &other).await;
         gate.open();
+        assert!(!check.await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_list_grant_does_not_certify_an_old_competitor_revision() {
+        use kit::Clock;
+        let rig = Rig::new();
+        let run = direct(LATER, LATER);
+        let mut old = changed(&run, |r| {
+            r["id"] = json!(FIRST);
+            r["status"] = json!("stopped");
+        });
+        rig.put(RUNS, &old).await;
+        rig.put(RUNS, &run).await;
+        let (clear, reads) = tracked(sole(&rig.bus, RUNS, &run)).await;
+        assert!(clear.unwrap());
+        // Keep the original index while the update waits on the watch.
+        let kin = &rig.bus.bound.kin;
+        kin.known.lock().unwrap().followed = true;
+        let mut looks = kin.looks.subscribe();
+        let gate = rig.memory.gate(&format!("get:{RUNS}{LATER}"));
+        let check = reads.current(&rig.bus);
+        tokio::pin!(check);
+        tokio::select! {
+            ()=gate.reached()=>{},
+            _=&mut check=>panic!("missed the validation read"),
+        }
+        old["ready_rebuild"] = json!(true);
+        rig.put(RUNS, &old).await;
+        gate.open();
+        tokio::select! {
+            changed=looks.changed()=>changed.unwrap(),
+            _=&mut check=>panic!("missed the catch-up request"),
+        }
+        let state = rig.bus.hub.stream_state(&format!("{RUNS}>")).await.unwrap();
+        let asked = kin.change(RUNS, |index| index.asks);
+        kin.grant(RUNS, state.created, state.last, asked, rig.clock.now());
         assert!(!check.await);
     }
 
