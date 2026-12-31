@@ -252,8 +252,16 @@ mod tests {
         assert!(why.contains("more than 8 volumes"), "{why}");
         configure(&(set(8) + &list(8)), &host).unwrap();
         configure("[bridge.tuning]\nquiet_beats = 3\n", &host).unwrap();
-        // The bridge takes a table without the list for no volumes.
+        // The bridge takes an empty table for no volumes, and refuses these others.
         configure(&set(1), "[load]\n").unwrap();
+        for wrong in [
+            "load = 1\n",
+            "[load]\nvolume = []\n",
+            "[load]\nvolumes = 1\n",
+        ] {
+            let why = configure(&set(9), wrong).err().unwrap().to_string();
+            assert!(why.contains("invalid [load]"), "{wrong}: {why}");
+        }
         // Without the tables nothing changes.
         let none = configure("", &host).unwrap();
         assert!(none.load.is_none() && none.tuning.is_none());

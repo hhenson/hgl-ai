@@ -663,8 +663,9 @@ impl Stage {
         let load = self.load.as_ref().map(|l| l.table(set)).transpose()?;
         if load.is_none()
             && self.bridge.as_ref().is_some_and(|b| b.sets_volumes())
-            // The bridge takes a table without the list for no volumes.
-            && let Some(now) = tables.get("load").filter(|l| l.get("volumes").is_some())
+            // The bridge takes an empty table for no volumes, and refuses any other without them.
+            && let Some(now) = tables.get("load")
+            && !now.as_table().is_some_and(toml::Table::is_empty)
         {
             let now: load::Load = now
                 .clone()
