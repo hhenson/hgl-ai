@@ -85,10 +85,8 @@ enum Recheck {
         known_bugs: Option<Vec<Bug>>,
         missing: Vec<String>,
     },
-    /// The tag is on GitHub at the cut, and the unit had begun to make it: the checks held right
-    /// before that, and the cutoff has been crossed.
-    Tagged,
-    /// It is there and the unit had not come to it, so somebody made it by hand.
+    /// The tag is on GitHub at the cut. The unit has not recorded it as its own, also where it had
+    /// begun to make it, so who made it and when is not known.
     Found,
     Reopen {
         step: &'static str,
@@ -535,7 +533,6 @@ impl Preparer {
             return self.adopt(held, stands).await;
         }
         match checked {
-            Recheck::Tagged => self.adopt(held, true).await,
             Recheck::Found => self.adopt(held, false).await,
             Recheck::Wrong(reason) => {
                 // Let `Preparer::failed` persist both the withdrawal and the stop in one write,
@@ -763,7 +760,7 @@ impl Preparer {
         Ok(Decided::Done)
     }
 
-    /// `found`: the tag is there and was made by hand, so all else is looked at.
+    /// `found`: the tag is there, so all else is looked at.
     async fn recheck(
         &self,
         r: &Entry,
@@ -810,9 +807,6 @@ impl Preparer {
                 // The next look stops at it.
                 ensure!(!found, why);
                 return Ok(Recheck::Wrong(why));
-            }
-            if run.step(TAG).is_some() {
-                return Ok(Recheck::Tagged);
             }
             if !found {
                 return Ok(Recheck::Found);

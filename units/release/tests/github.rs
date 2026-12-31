@@ -679,9 +679,9 @@ async fn a_run_on_a_tag_is_not_one_of_a_branch_with_its_name() {
     assert_eq!(look().await.unwrap(), None);
 
     // The branch is gone, and a run that does not say what it is of can be its own.
-    let kept = |kind: &str, minute: u32| {
+    let kept = |of: &str, kind: &str, minute: u32| {
         json!({
-            "ref": "refs/heads/1.0", "activity_type": kind,
+            "ref": format!("refs/heads/{of}"), "activity_type": kind,
             "timestamp": format!("2026-12-24T06:{minute:02}:00Z"),
         })
     };
@@ -690,21 +690,47 @@ async fn a_run_on_a_tag_is_not_one_of_a_branch_with_its_name() {
         run["created_at"] = json!(format!("2026-12-24T06:{minute:02}:00Z"));
         run
     };
-    w.hub.state().activity = vec![kept("branch_deletion", 20), kept("branch_creation", 10)];
+    let (gone, new) = ("branch_deletion", "branch_creation");
+    let before = kept("main", "push", 1);
+    let on_record = |record: Vec<Value>| w.hub.state().activity = record;
+    on_record(vec![
+        kept("1.0", gone, 20),
+        kept("1.0", new, 10),
+        before.clone(),
+    ]);
     for (minute, is_its) in [(5, true), (10, false), (15, false), (20, false), (25, true)] {
         w.hub.state().run_rows = Some(vec![made(minute)]);
         assert_eq!(look().await.unwrap().is_some(), is_its, "{minute}");
     }
-    // Its start is not on record any more.
-    w.hub.state().activity = vec![kept("branch_deletion", 20)];
-    w.hub.state().run_rows = Some(vec![made(5)]);
-    assert_eq!(look().await.unwrap(), None);
+    w.hub.state().run_rows = Some(vec![made(15)]);
+    // It was made anew and taken away again in one second, in whatever order that is shown.
+    for (a, b) in [(gone, new), (new, gone)] {
+        on_record(vec![kept("1.0", a, 20), kept("1.0", b, 20), before.clone()]);
+        assert_eq!(look().await.unwrap(), None);
+    }
+    // Another branch says nothing of it, and shows that the record goes back far enough.
+    on_record(vec![kept("main", "push", 20), before.clone()]);
+    assert!(look().await.unwrap().is_some());
+    // Nothing on record, a record that begins later, one out of order, one that cannot be read, and
+    // a run without its time: none of them is evidence.
+    for record in [
+        vec![],
+        vec![kept("main", "push", 15)],
+        vec![
+            kept("main", "push", 16),
+            kept("main", "push", 20),
+            before.clone(),
+        ],
+        vec![json!({ "ref": "refs/heads/1.0" }), before.clone()],
+    ] {
+        on_record(record.clone());
+        let e = error(look().await);
+        assert!(e.to_string().contains("cannot be told"), "{record:?}: {e}");
+    }
+    on_record(vec![before.clone()]);
     w.hub.state().run_rows = Some(vec![row(7, "", "push", "1.0", &main)]);
-    assert_eq!(look().await.unwrap(), None);
-    // What cannot be read is no word for it.
-    w.hub.state().activity = vec![json!({ "ref": "refs/heads/1.0" })];
     assert!(look().await.is_err());
-    w.hub.state().activity.clear();
+    w.hub.state().run_rows = Some(vec![made(15)]);
     assert!(look().await.unwrap().is_some());
 
     // While there is such a branch no run counts, and none is started.

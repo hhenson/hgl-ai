@@ -312,18 +312,19 @@ asks nothing more. The recheck is made again right before the tag.
   one does. A branch can have the name of the tag, and GitHub shows a run by the name alone. While
   there is such a branch none counts and none is started, and the reason says to take it away. Once
   it is gone, a run counts only if it names the tag's whole ref, if a release page started it, or
-  if GitHub's record of the branch shows that there was none when the run was made.
+  if GitHub's record of the repository goes back beyond the run and has no such branch then. Where
+  that cannot be told, none counts, and the run stops with the reason.
 - **Its failed jobs run again** by themselves, `reruns` times. After that the run stops. `again`
   gives it a new limit and as many new tries. If GitHub refuses to, it is asked again for
-  `retry_for` from the first refusal. A wish that GitHub does not show within `start_wait` is
-  sent again, as the same try.
+  `retry_for` from the first refusal, and not after that. A wish that GitHub does not show within
+  `start_wait` is sent again, as the same try.
 - **It has `start_wait` to begin** and then `timeout.REPO` to end, from each new attempt on.
 - **A tag that was made by hand** at the cut is accepted at the recheck. An open question is
-  withdrawn. If the run was let out by then, the whole recheck is made for it, and only where all of
-  it holds, and the forge has no tag of that version, may it still change GitHub. Any other run
-  loses its yes and its `approval`. It changes nothing on GitHub: it reads and records each step,
-  and stops at one that is missing or failed there. The owner's own command
-  (hgl-ai#4340) does that step, and `again` goes on from it.
+  withdrawn. If the run was let out by then, the whole recheck is made for it, also where the unit
+  had begun to make the tag and not recorded it. Only where all of it holds, and the forge has no
+  tag of that version, may it still change GitHub. Any other run loses its yes and its `approval`.
+  It changes nothing on GitHub: it reads and records each step, and stops at one that is missing or
+  failed there. The owner's own command (hgl-ai#4340) does that step, and `again` goes on from it.
 - **What the workflow itself decides,** which files it builds, verifies and publishes, is in
   `src/assets.rs` with its tests. The workflow still uses the scripts in `ci/` (hgl-ai#7203).
 - **After the workflows** the run stays open for the version that does the rest, and the operator is

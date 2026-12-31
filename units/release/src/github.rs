@@ -193,29 +193,16 @@ pub struct Run {
     pub created_at: Option<Time>,
 }
 
-/// Whether there was a branch, or can have been, when a run was made: by what GitHub has recorded
-/// of that branch, each with its time.
-fn had_branch(activity: &[Value], made: Option<Time>) -> Result<bool> {
-    let read = |entry: &Value| {
-        let at = entry["timestamp"].as_str()?.parse::<Time>().ok()?;
-        Some((at, entry["activity_type"].as_str()?.to_owned()))
+/// Whether a branch that is not there now was there when a run was made, by all that GitHub has
+/// recorded of it from then on. It can only be gone if something ended it since. So with nothing on
+/// record it was not there, and else only if the first that came after was its creation. Times are
+/// of whole seconds, so nothing is read from the order within one, or from the run's own.
+fn had_branch(since: &[(Time, String)], made: Time) -> bool {
+    let Some(first) = since.iter().map(|(at, _)| *at).min() else {
+        return false;
     };
-    let all: Option<Vec<_>> = activity.iter().map(read).collect();
-    let mut all = all.context("GitHub gave an activity that cannot be read")?;
-    if all.is_empty() {
-        return Ok(false);
-    }
-    all.sort();
-    let Some(made) = made else { return Ok(true) };
-    // The times are of whole seconds, so one in the same second says nothing.
-    if all.iter().any(|(at, _)| *at == made) {
-        return Ok(true);
-    }
-    let before = all.iter().rfind(|(at, _)| *at < made);
-    Ok(match before {
-        Some((_, kind)) => kind != "branch_deletion",
-        None => all[0].1 != "branch_creation",
-    })
+    let mut firsts = since.iter().filter(|(at, _)| *at == first);
+    first == made || !firsts.all(|(_, kind)| kind == "branch_creation")
 }
 
 impl Run {
@@ -961,6 +948,35 @@ impl Session<'_> {
         }
     }
 
+    /// What GitHub has recorded of a branch from `from` on. An error too where its record of the
+    /// whole repository does not go back beyond that: an empty answer alone says nothing.
+    async fn activity(&self, branch: &str, from: Time) -> Result<Vec<(Time, String)>> {
+        let what = "activity";
+        let mut pages = self.pages(&[what], &[("direction", "desc")])?;
+        let (mut found, mut last): (Vec<_>, Option<Time>) = (Vec::new(), None);
+        while let Some(reply) = self.next(&mut pages, what).await? {
+            for entry in entries(&reply, what, None)? {
+                let at = entry["timestamp"].as_str().map(str::parse::<Time>);
+                let kind = entry["activity_type"].as_str();
+                let (Some(Ok(at)), Some(kind), Some(of)) = (at, kind, entry["ref"].as_str()) else {
+                    bail!("GitHub gave an activity that cannot be read");
+                };
+                ensure!(
+                    last.is_none_or(|last| at <= last),
+                    "GitHub's {what} is not in the order of its times"
+                );
+                last = Some(at);
+                if at < from {
+                    return Ok(found);
+                }
+                if of == branch {
+                    found.push((at, kind.to_owned()));
+                }
+            }
+        }
+        bail!("GitHub's {what} does not go back to {from}")
+    }
+
     /// The checks at a commit, by name, each with its conclusion once it is over.
     pub async fn checks(&self, commit: &str) -> Result<Vec<(String, Option<String>)>> {
         ensure!(is_head(commit), "not a commit");
@@ -1209,19 +1225,20 @@ impl Publisher for Client {
         let runs = watch.runs(commit).await?.into_iter().filter(its);
         let mut runs: Vec<_> = runs.collect();
         runs.sort_by_key(|run| std::cmp::Reverse(run.id));
-        let mut activity = None;
         for run in runs {
             let is_its = match run.is_of_tag(tag) {
                 Some(is_its) => is_its,
                 // A branch that is gone can have made it.
                 None => {
-                    if activity.is_none() {
-                        let read = self.step(repo, Step::Read).await?;
-                        let of = format!("refs/heads/{tag}");
-                        let all = read.all(&["activity"], &[("ref", of.as_str())], None).await;
-                        activity = Some(all.context("whether a branch had the tag's name")?);
-                    }
-                    !had_branch(activity.as_deref().unwrap_or_default(), run.created_at)?
+                    let made = run.created_at;
+                    let made = made.context("GitHub gave a run without its time")?;
+                    let read = self.step(repo, Step::Read).await?;
+                    let since = read.activity(&format!("refs/heads/{tag}"), made).await;
+                    let since = since.with_context(|| {
+                        let page = line(&run.html_url);
+                        format!("whether {page} is of the tag {tag} cannot be told")
+                    })?;
+                    !had_branch(&since, made)
                 }
             };
             if is_its {

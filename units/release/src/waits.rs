@@ -161,6 +161,13 @@ pub struct Flow {
     pub url: Option<String>,
 }
 
+/// What GitHub said last, and until when it is asked again, from the first refusal on.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Refusal {
+    pub why: String,
+    pub until: String,
+}
+
 /// One workflow on the tag of a release: its dry run there, or the one that publishes.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Awaited {
@@ -183,9 +190,9 @@ pub struct Awaited {
     /// How often the unit had its failed jobs run again, since `again` if there was one.
     #[serde(default)]
     pub reruns: u64,
-    /// GitHub refuses what the unit asks for, and it is asked again until then.
+    /// GitHub refuses what the unit asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refused_until: Option<String>,
+    pub refused: Option<Refusal>,
     /// The attempt whose failed jobs it asked for last. A later one is their run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerun_of: Option<u64>,

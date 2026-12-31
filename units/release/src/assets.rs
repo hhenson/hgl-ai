@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use hgl_ai_kit::hub::is_head;
+use hgl_ai_kit::{adaptor::stamp::sha256_hex, hub::is_head};
 use serde::Deserialize;
 
 use crate::redact::line;
@@ -183,44 +183,56 @@ pub struct Attested {
     /// The workflow that signed it, as `FILE@REF`.
     pub by: String,
     pub from: String,
+    /// The checksum of the bundle in which it was found.
+    pub bundle: String,
 }
 
 /// The checksum of each file, which binds the publication to what was verified.
 pub type Manifest = BTreeMap<String, String>;
 
-/// Check every archive before any of them is used. `actual`: the checksum of each file that is
-/// there. `sidecars`: the text of each checksum file. `workflow`: the file that signs.
+/// Check every archive before any of them is used. `archives`: the checksum of each that is there.
+/// `beside`: each checksum file and each bundle, as it is there. What is checked is what the
+/// manifest then names. `workflow`: the file that signs.
 pub fn verify(
     files: &Files,
     from: &str,
     workflow: &str,
-    actual: &Manifest,
-    sidecars: &BTreeMap<String, String>,
+    archives: &Manifest,
+    beside: &BTreeMap<String, Vec<u8>>,
     attested: &BTreeMap<String, Attested>,
 ) -> Result<Manifest> {
     let signer = format!("{workflow}@{from}");
+    let there = |name: &str| {
+        let bytes = beside.get(name).filter(|bytes| !bytes.is_empty());
+        bytes.with_context(|| format!("{name} is missing or empty"))
+    };
+    let mut manifest = Manifest::new();
     for archive in files.archives.values() {
-        let own = actual.get(archive);
-        let own = own.with_context(|| format!("{archive} is missing"))?;
-        let said = sidecars.get(&sidecar(archive));
-        let said = said.and_then(|text| checksum(text));
+        let own = archives.get(archive).filter(|own| **own != sha256_hex(b""));
+        let own = own.with_context(|| format!("{archive} is missing or empty"))?;
+        let (side, proof) = (sidecar(archive), bundle(archive));
+        let said = there(&side)?;
+        let said_sum = std::str::from_utf8(said).ok().and_then(checksum);
         ensure!(
-            said == Some(own.as_str()),
+            said_sum == Some(own.as_str()),
             "the checksum of {archive} is not the one in its file"
         );
-        let proof = attested.get(archive);
-        let proof = proof.with_context(|| format!("{archive} has no attestation"))?;
+        let bundle_sum = sha256_hex(there(&proof)?);
+        let its = attested.get(archive);
+        let its = its.with_context(|| format!("{archive} has no attestation"))?;
         ensure!(
-            proof.checksum == *own && proof.by == signer && proof.from == from,
-            "the attestation of {archive} is not for it, or not by {signer}"
+            its.bundle == bundle_sum
+                && its.checksum == *own
+                && its.by == signer
+                && its.from == from,
+            "the attestation of {archive} is not for it, not by {signer} or not the one in its file"
         );
+        manifest.insert(archive.clone(), own.clone());
+        manifest.insert(side, sha256_hex(said));
+        manifest.insert(proof, bundle_sum);
     }
-    let sum = |name: String| -> Result<(String, String)> {
-        let sum = actual.get(&name).cloned();
-        let sum = sum.with_context(|| format!("{name} is missing"))?;
-        Ok((name, sum))
-    };
-    files.names().into_iter().map(sum).collect()
+    ensure!(!manifest.is_empty(), "the release has no files");
+    Ok(manifest)
 }
 
 /// One change of the release at GitHub, in the order in which they are made.
@@ -231,7 +243,7 @@ pub enum Act {
     /// Take away what an upload that broke off has left.
     Delete(u64),
     Upload(String),
-    /// Publish the draft, once [`is_ready`] says so.
+    /// Publish the draft, once [`at_last`] says so.
     Publish,
 }
 
@@ -261,12 +273,13 @@ pub fn publish(
         acts.push(Act::Create);
     }
     let release = release.unwrap_or(&empty);
-    let (mut deleted, mut missing, mut others) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut deleted, mut missing) = (Vec::new(), Vec::new());
+    let mut others = unknown(now, release);
     for (name, sum) in now {
         match release.asset(name) {
             None => missing.push(name.clone()),
             Some(asset) if is_same(asset, sum) => {}
-            Some(asset) if release.draft && asset.state == "starter" => {
+            Some(asset) if release.draft && asset.state == "starter" && asset.size == 0 => {
                 deleted.push(Act::Delete(asset.id));
                 missing.push(name.clone());
             }
@@ -300,13 +313,35 @@ fn is_same(asset: &Asset, sum: &str) -> bool {
     asset.state == "uploaded" && digest == Some(sum)
 }
 
-/// Right before [`Act::Publish`], by what GitHub has then: the tag is where it was, and the draft
-/// has each file as it was verified.
-pub fn is_ready(verified: &Manifest, commit: &str, tag_at: Option<&str>, draft: &Release) -> bool {
+/// The names of the files that the release has and nobody verified.
+fn unknown(verified: &Manifest, release: &Release) -> Vec<String> {
+    let names = release.assets.iter().map(|asset| &asset.name);
+    let names = names.filter(|name| !verified.contains_key(*name));
+    names.map(|name| line(name)).collect()
+}
+
+/// Right before [`Act::Publish`], by what GitHub has then: whether the draft is to be published.
+/// `false`: somebody has published it since, and it is right. An error: it is not what was
+/// verified, or the tag was moved.
+pub fn at_last(
+    verified: &Manifest,
+    commit: &str,
+    tag_at: Option<&str>,
+    release: &Release,
+) -> Result<bool> {
+    ensure!(
+        tag_at == Some(commit),
+        "the tag is not at the verified commit any more"
+    );
     let has = |(name, sum): (&String, &String)| {
-        draft.asset(name).is_some_and(|asset| is_same(asset, sum))
+        let asset = release.asset(name);
+        asset.is_some_and(|asset| is_same(asset, sum))
     };
-    tag_at == Some(commit) && !verified.is_empty() && verified.iter().all(has)
+    ensure!(
+        !verified.is_empty() && verified.iter().all(has) && unknown(verified, release).is_empty(),
+        "the release does not have exactly the files that were verified"
+    );
+    Ok(release.draft)
 }
 
 #[cfg(test)]
@@ -350,6 +385,16 @@ mod tests {
         Release {
             draft,
             assets: names.iter().enumerate().map(asset).collect(),
+        }
+    }
+
+    fn extra() -> Asset {
+        Asset {
+            id: 900,
+            name: "extra.tar.gz".into(),
+            state: "uploaded".into(),
+            size: 7,
+            digest: Some(format!("sha256:{}", "e".repeat(64))),
         }
     }
 
@@ -427,36 +472,67 @@ mod tests {
 
     #[test]
     fn every_archive_is_verified_with_its_own_checksum_and_the_whole_ref() {
+        let archives: Manifest = files()
+            .archives
+            .into_values()
+            .map(|name| (name.clone(), sums()[&name].clone()))
+            .collect();
+        let mut beside: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for (name, text) in sidecars() {
+            beside.insert(name, text.into_bytes());
+        }
+        for name in archives.keys() {
+            let name = bundle(name);
+            beside.insert(name.clone(), name.into_bytes());
+        }
         let attested = |from: &str| -> BTreeMap<String, Attested> {
             let of = |archive: &String| {
                 let proof = Attested {
-                    checksum: sums()[archive].clone(),
+                    checksum: archives[archive].clone(),
                     by: format!("{SIGNER}@{from}"),
                     from: from.into(),
+                    bundle: sha256_hex(&beside[&bundle(archive)]),
                 };
                 (archive.clone(), proof)
             };
-            files().archives.values().map(of).collect()
-        };
-        let check = |actual: &Manifest, sidecars: &_, attested: &_| {
-            verify(&files(), TAG, SIGNER, actual, sidecars, attested)
+            archives.keys().map(of).collect()
         };
         let good = attested(TAG);
-        assert_eq!(check(&sums(), &sidecars(), &good).unwrap(), sums());
-        assert!(check(&sums(), &sidecars(), &attested(BRANCH)).is_err());
+        let check = |beside: &BTreeMap<String, Vec<u8>>, attested: &BTreeMap<String, Attested>| {
+            verify(&files(), TAG, SIGNER, &archives, beside, attested)
+        };
+        // The manifest names just what was looked at.
+        let mut whole = archives.clone();
+        for (name, bytes) in &beside {
+            whole.insert(name.clone(), sha256_hex(bytes));
+        }
+        assert_eq!(check(&beside, &good).unwrap(), whole);
+        assert!(check(&beside, &attested(BRANCH)).is_err());
 
         let (first, last) = ("linux.tar.gz", "macos.tar.gz");
-        let mut swapped = sidecars();
-        swapped.insert(sidecar(last), swapped[&sidecar(first)].clone());
-        assert!(check(&sums(), &swapped, &good).is_err());
+        for of in [sidecar, bundle] {
+            // Missing, empty, another text, and that of the other archive.
+            let other = beside[&of(first)].clone();
+            for bytes in [None, Some(Vec::new()), Some(b"other".to_vec()), Some(other)] {
+                let mut changed = beside.clone();
+                match bytes {
+                    None => changed.remove(&of(last)),
+                    Some(bytes) => changed.insert(of(last), bytes),
+                };
+                let why = check(&changed, &good).unwrap_err().to_string();
+                assert!(why.contains(last), "{why}");
+            }
+        }
         let mut others = good.clone();
         others.insert(last.into(), good[first].clone());
-        assert!(check(&sums(), &sidecars(), &others).is_err());
+        assert!(check(&beside, &others).is_err());
         others.remove(last);
-        assert!(check(&sums(), &sidecars(), &others).is_err());
-        let mut lacks = sums();
-        lacks.remove(&bundle(last));
-        assert!(check(&lacks, &sidecars(), &good).is_err());
+        assert!(check(&beside, &others).is_err());
+        let mut lacks = archives.clone();
+        lacks.insert(last.into(), sha256_hex(b""));
+        assert!(verify(&files(), TAG, SIGNER, &lacks, &beside, &good).is_err());
+        lacks.remove(last);
+        assert!(verify(&files(), TAG, SIGNER, &lacks, &beside, &good).is_err());
     }
 
     #[test]
@@ -472,7 +548,7 @@ mod tests {
         assert_eq!(acts(None).unwrap(), new);
         let mut part = release(true, &all[..2]);
         part.assets[1].state = "starter".into();
-        part.assets[1].digest = None;
+        (part.assets[1].digest, part.assets[1].size) = (None, 0);
         let rest = [
             vec![Act::Delete(101)],
             uploads(&all[1..]),
@@ -481,9 +557,14 @@ mod tests {
         assert_eq!(acts(Some(&part)).unwrap(), rest.concat());
         let whole = release(true, &all);
         assert_eq!(acts(Some(&whole)).unwrap(), [Act::Publish]);
-        assert!(is_ready(&sums, &at, Some(&at), &whole));
-        assert!(!is_ready(&sums, &at, None, &whole));
-        assert!(!is_ready(&sums, &at, Some(&at), &part));
+        let last = |tag: Option<&str>, release: &Release| at_last(&sums, &at, tag, release);
+        assert!(last(Some(&at), &whole).unwrap());
+        assert!(last(None, &whole).is_err() && last(Some(&at), &part).is_err());
+        // Somebody published it in between: that is no second write.
+        assert!(!last(Some(&at), &release(false, &all)).unwrap());
+        let mut more = whole.clone();
+        more.assets.push(extra());
+        assert!(last(Some(&at), &more).is_err());
         assert!(acts(Some(&release(false, &all))).unwrap().is_empty());
     }
 
@@ -493,13 +574,23 @@ mod tests {
         let acts = |release: &Release| publish(&sums, &sums, &at, Some(&at), Some(release));
         // The last one conflicts, an earlier one broke off and others are missing.
         let mut draft = release(true, &[all[0].clone(), all[5].clone()]);
-        draft.assets[0].state = "starter".into();
+        (draft.assets[0].state, draft.assets[0].size) = ("starter".into(), 0);
         draft.assets[1].digest = Some("sha256:0".into());
         let why = acts(&draft).unwrap_err().to_string();
         assert!(
             why.contains(&all[5]) && why.contains("nothing is changed"),
             "{why}"
         );
+        // One that nobody verified, and what an upload left that is not empty.
+        for is_draft in [true, false] {
+            let mut more = release(is_draft, &all);
+            more.assets.push(extra());
+            let why = acts(&more).unwrap_err().to_string();
+            assert!(why.contains("extra.tar.gz"), "{why}");
+        }
+        let mut left = release(true, &all[..1]);
+        left.assets[0].state = "starter".into();
+        assert!(acts(&left).is_err());
         for names in [&all[1..], &[]] {
             assert!(acts(&release(false, names)).is_err(), "{names:?}");
         }

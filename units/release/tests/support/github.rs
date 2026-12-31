@@ -147,7 +147,7 @@ pub struct State<S> {
     pub started: Vec<(String, String, String)>,
     /// Each run whose failed jobs were run again.
     pub rerun: Vec<u64>,
-    /// What GitHub has recorded of the branch that is asked for.
+    /// What GitHub has recorded of the whole repository, the newest first.
     pub activity: Vec<Value>,
     pub pages: BTreeMap<String, Value>,
     pub pulls: Vec<Pull>,
@@ -535,7 +535,8 @@ impl<S: Store> GitHub<S> {
                 self.part(repo, "tags", &tags, &asked)
             }
             ("GET", ["activity"]) => {
-                assert!(asked("ref").unwrap().contains("heads"));
+                // The next page's address is the fake's own.
+                assert!(asked("page").is_some() || asked("direction").as_deref() == Some("desc"));
                 let all = self.state().activity.clone();
                 self.part(repo, "activity", &all, &asked)
             }

@@ -364,6 +364,36 @@ async fn a_yes_lets_a_found_run_write_only_while_every_check_holds() {
     }
 }
 
+/// GitHub refused the tag, a blocker came, and somebody made the tag. That the unit had begun to
+/// make it is no word on who did.
+#[tokio::test]
+async fn a_tag_that_the_unit_had_only_begun_is_no_leave_to_write() {
+    for blocked in [false, true] {
+        let case = Case::new("none").await;
+        case.out(|out| out.refuses = Some("no route"));
+        let run = case.look().await;
+        assert_eq!(step(&run, "tag")["state"], "open");
+        let world = &case.bench.world;
+        world.publish("hgraph", NEXT, &case.cut, case.bench.now());
+        let its = on_tag(FLOW, "push", NEXT, &case.cut, "failure");
+        case.out(|out| {
+            out.refuses = None;
+            out.runs.push(its);
+        });
+        if blocked {
+            let row = (
+                "A key is lost".to_owned(),
+                vec!["release-blocker".to_owned()],
+            );
+            case.bench.board.lock().unwrap().open.insert(700, row);
+        }
+        let run = case.after(1).await;
+        assert_eq!(step(&run, "tag")["state"], "done", "{blocked}");
+        assert_eq!(run.get("approval").is_none(), blocked);
+        assert_eq!(case.calls().is_empty(), blocked);
+    }
+}
+
 // --- The end of the workflow -------------------------------------------------------------
 
 #[tokio::test]
@@ -461,12 +491,15 @@ async fn a_refusal_to_run_failed_jobs_again_comes_to_its_limit() {
     for _ in 0..3 {
         assert!(case.after(1).await.get("stop").is_none());
     }
-    let run = case.after(1).await;
+    // GitHub would take it by now, and the limit is past all the same.
+    case.out(|out| out.refuses = None);
+    let run = case.after(60).await;
     assert_eq!(run["stop"]["step"], "workflow");
     assert_eq!(run["stop"]["command"], "hgl-ai release again hgraph");
     assert!(why(&run).contains("no more today"), "{}", why(&run));
+    assert_eq!(case.calls(), [case.tagged()]);
     // Each refusal was the same try, so it is still there.
-    case.out(|out| (out.refuses, out.ends) = (None, vec!["success"]));
+    case.out(|out| out.ends = vec!["success"]);
     acts(&case.bench, "hgraph", Act::Again).await;
     case.look().await;
     let run = case.after(1).await;
@@ -504,6 +537,11 @@ async fn a_pass_is_read_again_until_the_step_is_done() {
     assert_eq!(step(&run, "workflow")["state"], "open");
     let waits = case.bench.unit().doc_get(WAITS).await.unwrap().unwrap();
     assert_eq!(waits.value["awaited"][0]["passed"], true);
+    // It is gone, and what was known of it is no pass.
+    let its = case.out(|out| out.runs.remove(0));
+    let run = case.after(1).await;
+    assert_eq!(step(&run, "workflow")["state"], "open");
+    case.out(|out| out.runs.push(its));
     case.out(|out| (out.runs[0].attempt, out.runs[0].ends) = (2, None));
     let run = case.after(1).await;
     assert_eq!(step(&run, "workflow")["state"], "open");

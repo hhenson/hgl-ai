@@ -716,7 +716,10 @@ async fn setting_changed_to_owner_before_tag_asks_and_after_tag_does_not() {
         case.set_approval(Some("owner"));
         let run = case.look().await;
         assert_eq!(run["state"], "publishing", "{tag_state}");
-        assert_eq!(run["approval"], "none", "{tag_state}");
+        // The unit has not recorded an open one as its own, so `approval` has to hold still.
+        let kept = if tag_state == "done" { "none" } else { "" };
+        let approval = run["approval"].as_str().unwrap_or_default();
+        assert_eq!(approval, kept, "{tag_state}");
         assert!(case.questions().is_empty(), "{tag_state}");
     }
 }

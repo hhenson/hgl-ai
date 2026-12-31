@@ -27,9 +27,10 @@ use crate::{
     figures::{Approval, Figures},
     list::Entry,
     plan,
+    redact::line,
     run::{Run, StepState},
     sources::{Publisher, Unanswered, Wrong, wrong},
-    waits::{self, Awaited, Waits},
+    waits::{self, Awaited, Refusal, Waits},
 };
 
 pub(super) const TAG: &str = "tag";
@@ -157,10 +158,14 @@ impl Preparer {
             return Ok(());
         }
         let mut w = waits::of(self.hub.as_ref(), &held.run).await?;
-        let its = |f: &&mut Awaited| f.step == step && !f.passed;
-        for f in w.waits.awaited.iter_mut().filter(its) {
-            (f.since, f.asked) = (utc_stamp(self.now()), None);
-            (f.reruns, f.rerun_of, f.refused_until) = (0, None, None);
+        for f in w.waits.awaited.iter_mut().filter(|f| f.step == step) {
+            // Its run is looked for anew: the one that was known can be gone.
+            *f = Awaited {
+                step: step.into(),
+                workflow: f.workflow.clone(),
+                since: utc_stamp(self.now()),
+                ..Awaited::default()
+            };
         }
         w.save(self.hub.as_ref()).await?;
         Ok(())
@@ -250,24 +255,24 @@ impl Preparer {
         let (mut next, mut until) = (None, None);
         let mut late: Option<String> = None;
         let mut wants = Vec::new();
-        // Also one that passed: until the step is done its jobs can run again.
+        // Also one that passed: until the step is done its jobs can run again, or it can be gone.
         for (i, f) in own.iter_mut().enumerate() {
             let name = f.workflow.clone();
             let seen = publisher.run_of(repo, &name, event, tag, cut).await;
             let seen = seen.with_context(|| format!("the workflow {name} cannot be read"))?;
             // A stale page has an earlier run, or an earlier attempt of this one.
             let seen = seen.filter(|run| (Some(run.id), run.attempt) >= (f.run, f.attempt));
-            if f.passed && seen.is_none() {
-                continue;
+            if std::mem::take(&mut f.passed) && seen.is_none() {
+                // It is waited for until it is shown once more.
+                f.since = utc_stamp(now);
             }
-            f.passed = false;
             if let Some(run) = &seen {
                 if f.run != Some(run.id) {
                     (f.run, f.attempt) = (Some(run.id), run.attempt);
-                    (f.asked, f.rerun_of, f.refused_until) = (None, None, None);
+                    (f.asked, f.rerun_of, f.refused) = (None, None, None);
                     f.since = utc_stamp(now);
                 } else if run.attempt > f.attempt {
-                    (f.attempt, f.refused_until) = (run.attempt, None);
+                    (f.attempt, f.refused) = (run.attempt, None);
                     f.since = utc_stamp(now);
                 }
                 f.url = Some(run.url.clone());
@@ -284,7 +289,7 @@ impl Preparer {
                 false => run_limit,
             };
             let limit = whole_second_up(since + limit);
-            let refused = f.refused_until.as_deref().and_then(parse_stamp);
+            let refused = f.refused.as_ref().and_then(|r| parse_stamp(&r.until));
             let page = f.url.as_deref().unwrap_or("GitHub shows no run of it");
             let mut wait = |want: Option<Want>| {
                 if now >= limit {
@@ -343,6 +348,18 @@ impl Preparer {
                 }
             }
         }
+        // Nothing is asked once the limit of a refusal is past, also where GitHub would take it now.
+        let expired = |(i, _): &(usize, Want)| {
+            let refused = own[*i].refused.as_ref()?;
+            let until = parse_stamp(&refused.until)?;
+            let (name, why) = (&own[*i].workflow, &refused.why);
+            (now >= until).then(|| {
+                format!(
+                    "GitHub takes no start of the workflow {name}: {why} (tried until the limit)"
+                )
+            })
+        };
+        let late = late.or_else(|| wants.iter().find_map(expired));
         keep(&mut w.waits, step, &own);
         w.save(hub).await?;
         if let Some(late) = late {
@@ -380,25 +397,28 @@ impl Preparer {
                     (again, "failed, and its failed jobs are not run again")
                 }
             };
-            let refused = asked.as_ref().is_err_and(|e| !e.is::<Unanswered>());
-            if refused {
-                // The first refusal sets the limit. A read that goes well between two of them, or
-                // the run's own limit, gives no other one.
-                let known = before.refused_until.as_deref().and_then(parse_stamp);
-                let last = known.unwrap_or_else(|| whole_second_up(now + figures.retry_for));
+            if let Err(e) = &asked
+                && !e.is::<Unanswered>()
+            {
+                // The first refusal sets the limit, whatever is read well between two of them.
+                let until = before.refused.as_ref().and_then(|r| parse_stamp(&r.until));
+                let until = until.unwrap_or_else(|| whole_second_up(now + figures.retry_for));
+                let why = line(&format!("{e:#}"));
+                tracing::warn!(%repo, workflow = %name, %why, "tried again later");
+                let refused = Some(Refusal {
+                    why,
+                    until: utc_stamp(until),
+                });
                 own[i] = Awaited {
-                    refused_until: Some(utc_stamp(last)),
+                    refused,
                     ..before.clone()
                 };
                 keep(&mut w.waits, step, &own);
                 w.save(hub).await?;
-                if let Err(e) = &asked
-                    && now >= last
-                {
-                    let why = format!("the workflow {name} {what}: {e:#} (tried until the limit)");
-                    return Err(Late(why).into());
-                }
-            } else if own[i].refused_until.take().is_some() {
+                earlier(&mut next, (now + figures.retry_every).min(until));
+                continue;
+            }
+            if own[i].refused.take().is_some() {
                 keep(&mut w.waits, step, &own);
                 w.save(hub).await?;
             }
