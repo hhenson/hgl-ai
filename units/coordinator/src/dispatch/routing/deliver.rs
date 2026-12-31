@@ -116,16 +116,15 @@ impl Handling<'_> {
         j: &mut Journal,
         order: &Order,
         rev: &mut Revision,
-        rules: Revision,
+        (rules, step): (Revision, &inputs::Step),
         retry: bool,
     ) -> Result<Delivery> {
         let decision = order.decision(&j.row.task);
+        let task = j.row.task.clone();
         let check = async |rev: Revision| {
+            inputs::check(hub, &task, rules, None, step).await?;
             ensure!(
-                hub.doc_get(RULES)
-                    .await?
-                    .is_some_and(|d| d.revision == rules)
-                    && hub.doc_get(KEY).await?.is_some_and(|d| d.revision == rev),
+                hub.doc_get(KEY).await?.is_some_and(|d| d.revision == rev),
                 "routing inputs changed"
             );
             Ok::<_, anyhow::Error>(())
