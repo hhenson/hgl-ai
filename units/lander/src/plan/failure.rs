@@ -209,12 +209,17 @@ fn reasons(prefix: &str, message: &str, room: usize) -> String {
 
 struct Step<'a> {
     head: String,
+    name: String,
     record: &'a Value,
     step: Option<&'a Value>,
     command: String,
 }
 
 impl Step<'_> {
+    fn required(&self) -> usize {
+        self.head.len() + self.name.len() + self.command.len()
+    }
+
     fn detail(&self, room: usize) -> String {
         match self.step {
             Some(step) => describe(self.record, step, room),
@@ -360,24 +365,38 @@ impl TrainFailure {
             )
         };
         if record["repo"] == ask.repo && issue == Some(ask.task()) && ask.task() > 0 {
-            format!(". hgl-ai {kind} log {}", self.failed_id())
+            format!("`hgl-ai {kind} log {}`", self.failed_id())
         } else {
             String::new()
         }
     }
 
-    /// Reserve the identifiers of every failure before sharing the rest of the
-    /// refusal between steps. A short explanation leaves more for the next one.
-    pub(crate) fn told(records: &[(&Self, Value)], ask: &LandAsk, context: &str) -> String {
+    /// A compact heading uses the command itself as the identifier. Keep it
+    /// separate from the step names so overflow can drop a name on its own.
+    fn steps<'a>(records: &'a [(&Self, Value)], ask: &LandAsk, compact: bool) -> Vec<Step<'a>> {
         let mut steps = Vec::new();
         for (index, (failure, record)) in records.iter().enumerate() {
-            let mut head = format!("{failure}: ");
+            let command = failure.command(record, ask);
+            let mut head = if compact {
+                let id = if command.is_empty() {
+                    failure.failed_id()
+                } else {
+                    &command
+                };
+                let target = failure.unit.as_deref().unwrap_or_default();
+                format!("{target} {} {id}: ", failure.platform)
+                    .trim_start()
+                    .to_owned()
+            } else {
+                format!("{failure}: ")
+            };
             let mut failed = rows(&record["steps"])
                 .filter(|step| step["status"] == "fail")
                 .peekable();
             if failed.peek().is_none() {
                 steps.push(Step {
                     head,
+                    name: String::new(),
                     record,
                     step: None,
                     command: String::new(),
@@ -385,8 +404,10 @@ impl TrainFailure {
             } else {
                 for step in failed {
                     let name = step["name"].as_str().unwrap_or_default();
+                    let label = if compact { "" } else { "step " };
                     steps.push(Step {
-                        head: standing::line(&format!("{head}step {name}: ")),
+                        head,
+                        name: format!("{label}{name}: "),
                         record,
                         step: Some(step),
                         command: String::new(),
@@ -395,22 +416,36 @@ impl TrainFailure {
                 }
             }
             let last = steps.last_mut().unwrap();
-            last.command = failure.command(record, ask);
+            if !compact && !command.is_empty() {
+                last.command = format!(". {command}");
+            }
             if index + 1 < records.len() {
                 last.command.push_str(". ");
             }
         }
-        let required: usize = steps.iter().map(|s| s.head.len() + s.command.len()).sum();
+        steps
+    }
+
+    /// Reserve the identifiers of every failure before sharing the rest of the
+    /// refusal between steps. A short explanation leaves more for the next one.
+    pub(crate) fn told(records: &[(&Self, Value)], ask: &LandAsk, context: &str) -> String {
+        let mut steps = Self::steps(records, ask, false);
+        let mut required: usize = steps.iter().map(Step::required).sum();
         if required > standing::LINE {
-            return Self::compact(records, ask);
+            steps = Self::steps(records, ask, true);
+            required = steps.iter().map(Step::required).sum();
+        }
+        if required > standing::LINE {
+            return Self::overflow(&steps);
         }
         let mut why = String::new();
         if context.len() + required <= standing::LINE {
             why.push_str(context);
         }
-        let mut spare = standing::LINE.saturating_sub(required + why.len());
+        let mut spare = standing::LINE - required - why.len();
         for (i, step) in steps.iter().enumerate() {
             why.push_str(&step.head);
+            why.push_str(&step.name);
             let detail = step.detail(spare / (steps.len() - i));
             spare -= detail.len();
             why.push_str(&detail);
@@ -419,36 +454,23 @@ impl TrainFailure {
         standing::line(&why)
     }
 
-    /// When even the headers fill the line, use the log command itself as the
-    /// identifier. Keep each command and step name whole, including on overflow.
-    fn compact(records: &[(&Self, Value)], ask: &LandAsk) -> String {
-        let mut parts = Vec::new();
-        for (failure, record) in records {
-            let command = failure.command(record, ask);
-            let id = command
-                .strip_prefix(". ")
-                .unwrap_or_else(|| failure.failed_id());
-            let target = failure.unit.as_deref().unwrap_or_default();
-            let head = format!("{target} {} {id}:", failure.platform);
-            parts.push(head.trim_start().to_owned());
-            for step in rows(&record["steps"]).filter(|s| s["status"] == "fail") {
-                parts.push(step["name"].as_str().unwrap_or_default().to_owned());
-            }
-        }
-        let line = parts.join(" ");
-        if line.len() <= standing::LINE {
-            return standing::line(&line);
-        }
+    /// An oversized name must not hide later names or commands.
+    fn overflow(steps: &[Step<'_>]) -> String {
         const OMITTED: &str = " [more failures omitted]";
         let mut line = String::new();
-        for part in parts {
-            if line.len() + 1 + part.len() + OMITTED.len() > standing::LINE {
-                break;
+        for step in steps {
+            for part in [&step.head, &step.name] {
+                let part = part.trim_end_matches(": ").trim();
+                if part.is_empty() || part == ";" {
+                    continue;
+                }
+                if line.len() + 1 + part.len() + OMITTED.len() <= standing::LINE {
+                    if !line.is_empty() {
+                        line.push(' ');
+                    }
+                    line.push_str(part);
+                }
             }
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(&part);
         }
         line.push_str(OMITTED);
         standing::line(&line)

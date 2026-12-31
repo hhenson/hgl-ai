@@ -444,7 +444,7 @@ mod tests {
         assert!(!why.contains("[the last lines]"), "{why}");
         assert!(!why.contains("executable  three"), "{why}");
         assert!(!why.contains("step fmt"), "{why}");
-        assert!(why.ends_with("hgl-ai test log run-1"), "{why}");
+        assert!(why.ends_with("`hgl-ai test log run-1`"), "{why}");
         ask.issue = Some(13);
         let other = plan::TrainFailure::told(&records, &ask, "");
         assert!(
@@ -467,35 +467,44 @@ mod tests {
         let names = ["unit", "contracts", "check", "fmt"];
         let steps: Vec<_> = names
             .iter()
-            .map(|name| json!({"name":name,"status":"fail"}))
+            .map(|name| json!({"name":name,"status":"fail","reason":"exit 1"}))
             .collect();
+        let message =
+            "bad\nwrong\nextra\n[reasons 3, shown 3; parser 0; block lines 1,1,1; output: LOG]";
         let mut records: Vec<_> = failures
             .iter()
             .map(|f| {
                 (
                     f,
-                    json!({"repo":"demo", "about":{"issue":12}, "steps":steps}),
+                    json!({"repo":"demo", "about":{"issue":12}, "steps":steps,
+                        "tests":{"failures":[{"step":"fmt","name":"t","message":message}]}}),
                 )
             })
             .collect();
         let why = plan::TrainFailure::told(&records, &ask, "");
         assert!(why.len() <= LINE && !why.contains("omitted"), "{why}");
-        for failure in &failures {
-            assert!(
-                why.contains(&format!("hgl-ai test log {}", failure.failed_id())),
-                "{why}"
-            );
-        }
+        let commands: Vec<_> = why.split('`').skip(1).step_by(2).collect();
+        let expected: Vec<_> = failures
+            .iter()
+            .map(|f| format!("hgl-ai test log {}", f.failed_id()))
+            .collect();
+        assert_eq!(commands, expected, "{why}");
+        assert_eq!(why.matches("bad; wrong (+1 more)").count(), 3, "{why}");
+        assert_eq!(why.matches("exit 1").count(), 9, "{why}");
         for name in names {
             assert_eq!(why.matches(name).count(), 3, "{why}");
         }
-        records[2].1["steps"][3]["name"] = json!("x".repeat(LINE));
+        records[0].1["steps"][0]["name"] = json!("x".repeat(LINE));
         let why = plan::TrainFailure::told(&records, &ask, "");
         assert!(
             why.len() <= LINE && why.ends_with("[more failures omitted]"),
             "{why}"
         );
         assert!(!why.contains("xxx"), "{why}");
+        assert_eq!(why.matches("fmt").count(), 3, "{why}");
+        for command in expected {
+            assert!(why.contains(&format!("`{command}`")), "{why}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
