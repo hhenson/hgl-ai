@@ -394,7 +394,6 @@ pub(crate) mod fixtures {
             "host='two'\nmachine='test'\nuser='worker'\nendpoint='nats://127.0.0.1:4222'\n",
         )?;
         let good = input("good", &manifest(platform()))?;
-        let foreign = input("foreign", &manifest("windows-x86_64"))?;
         let version = "a".repeat(40);
         let archive = |policy: &Policy| {
             BTreeMap::from([(
@@ -415,16 +414,10 @@ pub(crate) mod fixtures {
                 &mut settings,
             )
         };
-        // Neither a missing manifest nor one for another platform will do.
         let mut refused = |bundle: &mut Bundle, text: &str, reason: &str| {
             let e = stage(bundle, text).expect_err(text).to_string();
             assert!(e.contains(reason), "{reason}: {e}");
         };
-        refused(&mut Bundle::default(), profile, "manifest for tree");
-        let mut bundle = Bundle::default();
-        bundle.manifests(&host, &archive(&foreign))?;
-        refused(&mut bundle, profile, "manifest for tree");
-        // The archive holds this platform, which is not what deploy would report.
         let key = profile.split("install=['").nth(1).unwrap()[..56].to_owned();
         let other = agent_profile("linux-riscv");
         for (text, reason) in [
@@ -506,9 +499,6 @@ pub(crate) mod fixtures {
         };
         assert_eq!(read(&version)?, manifest(platform()));
         assert!(read(&"b".repeat(40)).is_err());
-        // A later stage finds versions already in place.
-        assert!(Bundle::default().archived(&host, &settings, "tree")?);
-        assert!(!Bundle::default().archived(&host, &settings, "cap")?);
         Ok(())
     }
 

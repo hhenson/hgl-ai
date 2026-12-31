@@ -1,6 +1,7 @@
 //! Adopt the account and paths prepared by the platform bootstrap. A
 //! reviewed entry point is an input, never a command line from the profile.
 pub(crate) mod build_home;
+pub(crate) mod deploy_setup;
 mod launch;
 mod load;
 pub(crate) mod mac;
@@ -1156,10 +1157,6 @@ impl Host {
     pub fn check_manifests(&self, settings: &Settings) -> Result<()> {
         let staged = launch::Bundle::default();
         staged.reconcile(self, settings)?;
-        ensure!(
-            staged.has_manifests(self, settings),
-            "no archived manifests"
-        );
         for app in launch::READERS {
             ensure!(
                 !settings.program.contains_key(app) || launch::located(self, app)?,
@@ -1346,7 +1343,6 @@ impl Host {
         for (name, policy) in &s.skills {
             bundle.skill(self, name, policy)?;
         }
-        // Agents check these when their launchers are added below.
         bundle.manifests(self, &s.manifests)?;
         bundle.reconcile(self, &settings)?;
         if self.role == Role::Hub {

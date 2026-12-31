@@ -149,7 +149,11 @@ the command line.
    qualified principal in the profile. The local worker launcher keeps
    its short name.
 
-   Supply deploy's reviewed manifests by landing commit under
+   `install deploy-setup` prints the tables of deploy and its agent, see
+   "Deploy on the hub's host". Deploy takes a version's `unit.toml` and
+   `release.toml` from its build record, so stage asks for none. Only a
+   version whose record has no `files` needs its reviewed manifests here,
+   by landing commit under
    `[manifests.<commit>]`. Each `"<unit>/unit.toml"` or
    `"release/release.toml"` key takes an absolute `path` and `sha256`.
    The release list and `"release/unit.toml"` go together. Staging keeps
@@ -161,8 +165,7 @@ the command line.
      Whenever the wanted set includes `release`, an ordinary order for
      any unit rechecks that whole set, so an agent with only `tree` also
      needs the wanted release pair. A signed or override order of
-     `release` needs its own. Each unit in `agent.units` needs a version
-     for this host's platform before the agent is staged.
+     `release` needs its own.
    - The service makes the same checks for the whole fleet, and checks
      compatibility between units. Supply the target's wanted version and
      the version it replaces on each host. For every other unit on any
@@ -185,8 +188,8 @@ the command line.
 
    A deploy role staged before this archive receives the location with
    the first versions, so supply every version it needs in that table
-   and restart the role afterwards. Until then repeating the service's
-   program leaves it unchanged, and the agent's is refused. If
+   and restart the role afterwards. Until then repeating its program
+   leaves it unchanged. If
    `manifests` was set by hand, stage the versions together with the
    program and without that setting. On a Mac the same holds for
    `program."deploy-agent.<host>"`, the one part of deploy there.
@@ -664,8 +667,7 @@ key (#2777). Nothing here starts it.
 1. On the hub's host name the Mac in `deploy_agents`, see "Host changes". Put its
    `deploy-agent.<host>.cred` in the seat home's `credentials/`, 0600, unchanged: stage
    refuses a key that was issued for another part of deploy.
-2. As the seat login stage `[program."deploy-agent.<host>"]` with the archived manifests of its
-   units. The entry point is the bootstrap's, `bin/deploy` without arguments, and it runs
+2. As the seat login stage `[program."deploy-agent.<host>"]`. The entry point is the bootstrap's, `bin/deploy` without arguments, and it runs
    `deploy agent`. Stage refuses the agent while `queue-deploy` holds a request, and the
    bridge while `queue-bridge` does, since launchd would start it. In `[….settings.agent]` `lock` is under this home,
    `reboot` is `UNITS/deploy/hgl-ai-reboot`, and `units` has `deploy` and any of the services
@@ -2133,7 +2135,36 @@ pair`, which also takes its own two, the last ones, from there. Doctor shows the
 
 Two things stay as they were staged: the commands that a unit has in `.local/bin/v3`, and
 the agent's `reboot` helper. On a Mac root's step places it, see "The deploy agent of a Mac"; on
-Linux nothing here supplies it.
+Linux nothing here supplies one, see below.
+
+### Deploy on the hub's host
+
+After root's step above, with `deploy` among its units, two commands of the login stage deploy
+and its agent. `DIR` is the unpacked release and `NAME` the repository whose landings deploy
+rolls:
+
+```sh
+DIR/units/install/bin/hgl-ai-install install deploy-setup --repo NAME > deploy.toml
+DIR/units/install/bin/hgl-ai-install install stage < deploy.toml
+```
+
+- The first makes the key that signs deploy's orders, `deploy/signer.cred` in the base, 0600, and
+  prints only its public half. One that is there stays. It changes nothing else, and a refusal
+  makes no key. Keep a backup of the key: a staged one that is gone is not made again.
+- The table has the program in `/opt/hgl-v3/units/deploy`, the manifest of the release, and for
+  the agent each unit that runs as its pair. A comment names each one left out, which the
+  agent must not roll yet, and what to do for it.
+- Deploy itself is left out the first time. Run `install pair deploy`, then both commands again,
+  and restart the agent. After each `install pair` of a further unit do the same. `--repo` and
+  the release are needed the first time only.
+- Once staged, the table says `replace = true` and names the staged programs. Other settings,
+  keys and units that are staged stay as they are. So take a unit out for its way back by hand.
+- `reboot` is `/usr/bin/systemctl`. The agent asks for `sudo -n -- /usr/bin/systemctl reboot`, which
+  sudo refuses until root allows just that, so a planned restart fails until then.
+- `--root DIR` names another release than the installer's own, `--units DIR` other directories
+  than `/opt/hgl-v3/units`.
+
+A Mac has no such command yet, see "The deploy agent of a Mac".
 
 ## Host changes
 

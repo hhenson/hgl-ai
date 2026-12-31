@@ -1022,10 +1022,6 @@ cat "$root/$VERSION/tree/unit.toml"
         let f = Fixture::new();
         let a = Archive(&f);
         let agent = profile(&f, "deploy-agent");
-        let e = a.stage(&agent).unwrap_err();
-        assert!(e.contains("manifest for tree"), "{e}");
-        assert!(!f.base.join("bin/deploy-agent").exists());
-
         let version = "a".repeat(40);
         let tree = a.entry("tree/unit.toml", &Archive::unit("tree"));
         let archive = format!("[manifests.{version}]\n{tree}");
@@ -1033,6 +1029,11 @@ cat "$root/$VERSION/tree/unit.toml"
             .stage(&(agent.replace("platform='linux-", "platform='windows-") + &archive))
             .unwrap_err();
         assert!(e.contains("agent platform"), "{e}");
+        assert!(!f.base.join("bin/deploy-agent").exists());
+        // Deploy takes the files from the build records, so none has to be staged.
+        a.stage(&agent).unwrap();
+        assert_eq!(doctor(&f), "ok");
+        assert!(!start(&f, "deploy-agent", &version).status.success());
         a.stage(&(agent.clone() + &archive)).unwrap();
         let out = start(&f, "deploy-agent", &version);
         ok(&out);
@@ -1060,6 +1061,72 @@ cat "$root/$VERSION/tree/unit.toml"
             "stray",
         );
         assert_eq!(doctor(&f), "fail");
+    }
+
+    // A printed table goes into stage as it is, also once more after the move of deploy.
+    #[test]
+    fn the_table_of_deploy_setup_passes_stage() {
+        let f = Fixture::new();
+        for app in ["deploy", "deploy-agent"] {
+            profile(&f, app);
+        }
+        let top = f.home.join("by-root");
+        let put = |path: PathBuf, text: &str, mode: u32| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            write(&path, text);
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let unit = top.join("units/deploy");
+        let at = unit.display();
+        let text = format!(
+            "deploy_user {}\nbinary {at}/bin/deploy\nstage {at}/stage\n",
+            f.user
+        );
+        put(unit.join("profile"), &text, 0o644);
+        put(unit.join("bin/deploy"), PLAYED, 0o755);
+        let release = top.join("release");
+        put(
+            release.join("units/deploy/unit.toml"),
+            &(Archive::unit("deploy") + "commands=['deploy']\n"),
+            0o644,
+        );
+        let units = top.join("units");
+        let print = |more: &[&str]| {
+            let mut args = vec![
+                "install",
+                "deploy-setup",
+                "--units",
+                units.to_str().unwrap(),
+            ];
+            args.extend(more);
+            let out = run(&f.home, &args, "");
+            ok(&out);
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let first = ["--repo", "example", "--root", release.to_str().unwrap()];
+        let table = print(&first);
+        let key = f.base.join("deploy/signer.cred");
+        let made = fs::read(&key).unwrap();
+        assert_eq!(key.metadata().unwrap().mode() & 0o7777, 0o600);
+        assert_eq!(print(&first), table);
+        ok(&run(&f.home, &["install", "stage"], &table));
+        assert_eq!(doctor(&f), "ok");
+
+        // As `install pair deploy` leaves it.
+        let wants = f.home.join(".config/systemd/user/default.target.wants");
+        fs::create_dir_all(&wants).unwrap();
+        for app in ["deploy", "deploy-agent"] {
+            symlink("x", wants.join(format!("hgl-v3-{app}-a.service"))).unwrap();
+        }
+        // What it needs besides is staged now.
+        let table = print(&[]);
+        assert!(table.contains("agent.units.deploy]"), "{table}");
+        ok(&run(&f.home, &["install", "stage"], &table));
+        assert_eq!(print(&[]), table);
+        assert_eq!(fs::read(&key).unwrap(), made);
+        let config = f.base.join("services/deploy-agent.toml");
+        let deploy: toml::Table = hgl_ai_kit::settings::load_from(&config, "deploy").unwrap();
+        assert!(deploy["agent"]["units"].get("deploy").is_some());
     }
 
     #[test]
@@ -1136,14 +1203,10 @@ cat "$root/$VERSION/tree/unit.toml"
             let host = fs::read_to_string(&f.file).unwrap();
             let result = a.stage(&program);
             match (app, location) {
-                ("deploy", None) => result.unwrap(),
-                ("deploy", _) => {
-                    let e = result.unwrap_err();
-                    assert!(e.contains("supply the reviewed manifests"), "{e}");
-                }
+                (_, None) => result.unwrap(),
                 _ => {
                     let e = result.unwrap_err();
-                    assert!(e.contains("manifest for tree"), "{e}");
+                    assert!(e.contains("supply the reviewed manifests"), "{e}");
                 }
             }
             assert_eq!(fs::read_to_string(&config).unwrap(), before);

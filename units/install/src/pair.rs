@@ -164,6 +164,11 @@ pub fn in_use(home: &Path, app: &str) -> bool {
     label(home, app) != single(app)
 }
 
+/// Whether `app` is over to its pair: a slot is enabled, and the single service no longer.
+pub fn moved(home: &Path, app: &str) -> bool {
+    SLOTS.iter().any(|s| enabled(home, &slot(app, s))) && !enabled(home, &single(app))
+}
+
 /// The slot of `app` that runs or is about to. A move that was cut off can have left one
 /// that is not enabled yet.
 fn live(
