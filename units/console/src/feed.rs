@@ -3,14 +3,15 @@
 //! was the first of a task ([`crate::first`]).
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
 };
 
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Check, Doc, Hub, HubError, Time,
+    Check, Doc, Hub, HubError, Place, Time,
     clock::{parse_stamp, utc_stamp},
+    hub::EVENTS,
     redact::{redact, single_line},
 };
 use hmac::{Hmac, Mac};
@@ -74,7 +75,7 @@ pub fn sources() -> impl Iterator<Item = Source> {
     SOURCES.into_iter().chain(alive)
 }
 
-const SOURCES: [Source; 18] = [
+const SOURCES: [Source; 19] = [
     all("doc.state.task.", "doc.state.task.v1", &[]),
     // The issue's title alone, of a task's whole text.
     all(
@@ -120,6 +121,8 @@ const SOURCES: [Source; 18] = [
         "doc.state.seat.v2",
         &["role", "state", "turn", "held", "activity"],
     ),
+    // Of a worker its present turn alone, which is there only while it runs.
+    all("doc.state.seat.worker.", "doc.state.seat.v2", &["turn"]),
     all("doc.state.host.", "doc.state.host.v1", &["host", "units"]),
     // How long each step of a task usually takes, by repository.
     all("doc.state.usual.", "doc.state.usual.v1", &["rows"]),
@@ -541,6 +544,7 @@ impl Feed {
                 "glide_ms": s.tuning.glide_ms,
                 "weekday_days": s.tuning.weekday_days,
                 "quiet_hours": s.tuning.quiet_hours,
+                "turn_minutes": s.tuning.turn_minutes,
             });
         }
         if let Some(firsts) = state.firsts.as_ref().filter(|_| state.firsts_at > from) {
@@ -736,6 +740,7 @@ pub async fn thread(hub: &dyn Hub, id: &str) -> Result<Option<(Value, Value)>, H
 /// Read when a page asks for one, and not followed.
 pub const TIMELINE: &str = "doc.state.timeline.v1";
 const THREAD: &str = "doc.state.thread.v2";
+const TURN: &str = "evt.bridge.turn";
 
 /// The rows of a task's timeline, all its parts, in the hub's order. `key` is the task's
 /// key as in `doc.state.task.<key>`. `None`: there is none.
@@ -752,6 +757,118 @@ pub async fn reviews(hub: &dyn Hub, key: &str) -> Result<Vec<Value>, HubError> {
     Ok((reviews.iter().flatten())
         .map(|r| pick(r, &shown))
         .collect())
+}
+
+/// How many events are asked of the hub at a time.
+const READS: usize = 16;
+
+/// How many events are kept as read. For one more, the one that was read first goes.
+const KEPT: usize = 20_000;
+
+/// What the events of turns say. An event does not change, so each is read once while kept.
+#[derive(Default)]
+pub struct Turns(Mutex<Kept>);
+
+/// An event's place and ID.
+type At = (u64, String);
+
+#[derive(Default)]
+struct Kept {
+    ends: HashMap<At, Option<Ended>>,
+    /// The keys of `ends`, in the order in which they came.
+    order: VecDeque<At>,
+}
+
+impl Kept {
+    /// Two pages can have read the same event at a time: it is kept once.
+    fn keep(&mut self, at: At, end: Option<Ended>, most: usize) {
+        if self.ends.insert(at.clone(), end).is_some() {
+            return;
+        }
+        self.order.push_back(at);
+        while self.order.len() > most {
+            let Some(first) = self.order.pop_front() else {
+                return;
+            };
+            self.ends.remove(&first);
+        }
+    }
+}
+
+/// The end of a turn in which a model ran.
+#[derive(Clone)]
+struct Ended {
+    turn: String,
+    /// The time limit ended it.
+    limited: bool,
+}
+
+impl Ended {
+    fn of(turn: &Value) -> Option<Self> {
+        let over = matches!(turn["phase"].as_str(), Some("ended" | "failed"));
+        let ending = &turn["ending"];
+        (over && turn["family"].is_string()).then(|| Self {
+            turn: turn["id"].as_str().unwrap_or_default().to_owned(),
+            limited: ending["kind"] == "limit" && ending["limit"] == "time",
+        })
+    }
+}
+
+impl Turns {
+    fn kept(&self) -> MutexGuard<'_, Kept> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many turns of the task with the timeline `rows` ended, and how many of them at
+    /// their time limit. Each is known by its ID, so an event that came twice counts once. A
+    /// turn in which no model ran is none. `unread`: the events that the hub does not give.
+    /// These are asked for again the next time, and so is what a failed read left over.
+    pub async fn count(&self, hub: &dyn Hub, rows: &[Value]) -> Result<Value, HubError> {
+        let named: BTreeSet<At> = (rows.iter())
+            .filter(|r| r["kind"] == TURN)
+            .map(|r| {
+                let id = r["id"].as_str().unwrap_or_default().to_owned();
+                (r["place"].as_u64().unwrap_or_default(), id)
+            })
+            .collect();
+        let (mut ends, mut new) = (Vec::new(), Vec::new());
+        {
+            let kept = self.kept();
+            for at in named {
+                match kept.ends.get(&at) {
+                    Some(end) => ends.push(end.clone()),
+                    None => new.push(at),
+                }
+            }
+        }
+        let events = new.into_iter().map(|(seq, id)| async move {
+            let found = hub.read_at(&Place::new(EVENTS, seq)).await?;
+            // The stream can have been made again, with another event at that place.
+            let found = found.filter(|m| {
+                m.env.id == id
+                    && m.env.kind == TURN
+                    && schema::accepts(&format!("{TURN}.v{}", m.env.v), &m.body)
+            });
+            Ok::<_, HubError>(found.map(|m| ((seq, id), Ended::of(&m.body))))
+        });
+        let mut events = futures::stream::iter(events).buffered(READS);
+        let mut unread = 0;
+        while let Some(event) = events.next().await {
+            let Some((at, end)) = event? else {
+                unread += 1;
+                continue;
+            };
+            ends.push(end.clone());
+            self.kept().keep(at, end, KEPT);
+        }
+        let ids = |limited: bool| -> BTreeSet<&str> {
+            (ends.iter().flatten())
+                .filter(|e| e.limited || !limited)
+                .map(|e| e.turn.as_str())
+                .collect()
+        };
+        Ok(json!({ "ended": ids(false).len(), "limited": ids(true).len(), "unread": unread }))
+    }
 }
 
 /// The list `field` of a document that can have several parts, over all of them.
@@ -796,4 +913,22 @@ pub async fn run(feed: Arc<Feed>, hub: Arc<dyn Hub>, live: Arc<Live>) {
         futures::future::join_all(sources),
         feed.check_hub(hub.as_ref(), &live)
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_store_of_events_gives_up_the_first_ones_alone() {
+        let at = |n: u64| (n, format!("e-{n}"));
+        let mut kept = Kept::default();
+        // The one that came twice takes one place.
+        for n in [1, 2, 2, 3, 4] {
+            kept.keep(at(n), None, 3);
+        }
+        let mut left: Vec<u64> = kept.ends.keys().map(|(n, _)| *n).collect();
+        left.sort_unstable();
+        assert_eq!((left, kept.order.len()), (vec![2, 3, 4], 3));
+    }
 }

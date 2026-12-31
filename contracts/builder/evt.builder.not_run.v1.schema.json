@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.builder.not_run: a build that could not run, or that `end` or a restart ended as not run (builder card, builder 8). No result and no note follow. The body is v2's `Summary` (`summary.v1`) as the `not-run` event carries it (`NotRunCause`; `not_run` in crates/build-client/src/summary.rs). Narrowed: `status`; `reason`, `purpose` and `unit` are required. The envelope carries the request's `about`, so a gate that did not run names the task where the request did.",
+  "description": "evt.builder.not_run: a build that could not run, or that `end` or a restart ended as not run (builder card, builder 8). No result follows, and no note but note.build.v2, to an implementor whose own `iterate` build ended as `not-run` (hgl-ai#7373). The body is v2's `Summary` (`summary.v1`) as the `not-run` event carries it (`NotRunCause`; `not_run` in crates/build-client/src/summary.rs). Narrowed: `status`; `reason`, `purpose` and `unit` are required. The envelope carries the request's `about`, so a gate that did not run names the task where the request did.",
   "$ref": "summary.v1.schema.json",
   "type": "object",
   "properties": {
@@ -53,7 +53,7 @@
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
     },
     "notify_parts": {
-      "description": "The asking worker or topic. Readers refuse both forms together, a target without a seat or a target that differs from the original ask. For a seat, carry the original request envelope id in `env.about.ask` for retry. No note follows.",
+      "description": "The asking worker or topic. Readers refuse both forms together, a target without a seat or a target that differs from the original ask. For a seat, carry the original request envelope id in `env.about.ask` for retry and for note.build.v2.",
       "$ref": "../bridge/seat-parts.v1.schema.json",
       "properties": {"kind": {"enum": ["worker", "topic"]}, "issue": {"maximum": 18446744073709551615}}
     },
