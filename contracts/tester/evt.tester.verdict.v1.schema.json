@@ -95,7 +95,42 @@
       "enum": ["pass", "fail"]
     },
     "steps": {
-      "items": {"properties": {"changed_paths": {"type": "null"}}}
+      "items": {
+        "properties": {
+          "changed_paths": {"type": "null"},
+          "tests": {
+            "description": "Added (hgl-ai#7201): the cases of this step alone, as its last attempt ended. The summary's `tests` stays the total of the run, and a reader never makes that total from the steps. Absent where the step reported no cases or the tester has no count for it, also on every older verdict: absent is unknown and never zero.",
+            "type": "object",
+            "properties": {
+              "passed": {"type": "integer", "minimum": 0},
+              "failed": {"type": "integer", "minimum": 0},
+              "skipped": {"type": "integer", "minimum": 0},
+              "cases": {
+                "description": "Some of the cases that ran in this step, by name, so that a reader can tell what the step covers. The tester chooses them. Absent where it names none. The schema has no word for three rules, so the tester holds them: at most 8 names for a step; at most 2048 bytes for all `names` lists of one verdict together, as JSON, so that they fit in the 4096 bytes of a review's record (hgl-ai#7199) beside the rest; and the number of `names` plus `omitted` is `passed` plus `failed`. A reader with less room shows fewer and adds those to `omitted`.",
+                "type": "object",
+                "properties": {
+                  "names": {
+                    "type": "array",
+                    "items": {
+                      "description": "A case's name as the step's report has it, whole. One that is longer, or that has a control character, is not cut but left out and counted in `omitted`. It is untrusted text: escape it before printing.",
+                      "type": "string",
+                      "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                      "maxLength": 160
+                    }
+                  },
+                  "omitted": {
+                    "description": "How many cases ran in this step and are not in `names`. 0 where all are named.",
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": ["names", "omitted"]
+              }
+            },
+            "required": ["passed", "failed", "skipped"]
+          }
+        }
+      }
     },
     "word": {
       "description": "v2 `VerdictWord` (`VerdictWord::of` the status), so it equals `status`: `pass` or `fail`. `not-run` is `evt.tester.not_run`; `running` is no event.",

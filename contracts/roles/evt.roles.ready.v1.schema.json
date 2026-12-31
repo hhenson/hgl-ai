@@ -61,6 +61,24 @@
       "pattern": "^[A-Za-z0-9_-]{1,160}$",
       "description": "Added (card, roles Way out): `hgl-ai bridge override ready`, the request. The tester's pass was set aside, and nothing states it."
     },
+    "tested": {
+      "type": "object",
+      "description": "Added (hgl-ai#7206): the passing release run that made this Ready and the build that it tested, copied by the bridge from the admitted note.test (`id`, `build`) and never from the author's words. It is a pointer and proves no pass: a reader takes the pass from the tester's own verdict (evt.tester.verdict) on this run, with the same `build` and with `head` equal to env.about.head, and only while that work is in force. Omit it where no pass made the Ready: by `override`, by a `rule` whose `needs` lacks `tested-alone`, and from the pin updater. Beside an `override` a reader ignores it. An older Ready has none, which says nothing of its tests: a reader then does as it did before this field.",
+      "properties": {
+        "run": {
+          "$ref": "../builder/summary.v1.schema.json#/properties/id",
+          "description": "The tester's run."
+        },
+        "build": {
+          "$ref": "../builder/summary.v1.schema.json#/properties/id",
+          "description": "The build that the run tested."
+        }
+      },
+      "required": [
+        "run",
+        "build"
+      ]
+    },
     "rule": {
       "type": "object",
       "description": "Added (hgl-ai#6694): the row of doc.rules.v2 `flow` that this Ready went by. An implementor omits it when no row matches and uses today's needs. A pin updater always omits it and waits for no proofs. The rule itself proves nothing. When `needs` omits `tested-alone`, the text names the row and says that no test pass is stated. An `override` can stand beside it.",
@@ -95,5 +113,5 @@
   "required": [
     "text"
   ],
-  "description": "evt.roles.ready: the role's Ready at one pushed head (env.about.head). Every writer sends it: the implementor, and the pin updater (role `pin-updater`, a worker of role `pin`), whose Ready brings a pin update to the gate as any other change (hgl-ai#3081). The pin updater runs no model, so its message names no account, model or family. From v2's `ready` note (crates/proto/src/note.rs Note: body, ready_authors) and Event kind `ready`. A v3 Ready carries text, its headline, the checked branch, any matching `rule` and any `override`. Only v2 carries ready_authors. The schema does not state one check of the forge adaptor: it takes a Ready only where `env.seat_parts` names the worker of the task in `env.about`, and refuses any other, also an older event without it. Read authors from the turn events (hgl-ai#2466)."
+  "description": "evt.roles.ready: the role's Ready at one pushed head (env.about.head). Every writer sends it: the implementor, and the pin updater (role `pin-updater`, a worker of role `pin`), whose Ready brings a pin update to the gate as any other change (hgl-ai#3081). The pin updater runs no model, so its message names no account, model or family. From v2's `ready` note (crates/proto/src/note.rs Note: body, ready_authors) and Event kind `ready`. A v3 Ready carries text, its headline, the checked branch, any matching `rule`, any `override` and, where a test pass made it, `tested`. Only v2 carries ready_authors. The schema does not state one check of the forge adaptor: it takes a Ready only where `env.seat_parts` names the worker of the task in `env.about`, and refuses any other, also an older event without it. Read authors from the turn events (hgl-ai#2466)."
 }
