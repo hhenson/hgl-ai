@@ -758,6 +758,21 @@ fn woken(j: &Job, relay: bool, s: &mut String) {
         ),
     };
     s.push_str(include_str!("../skills/wake.md"));
+    // An event of another thread than the note's has its message there, and so no proposal.
+    let own = crate::deputy::noted(j)
+        .filter(|own| crate::deputy::thread(j).is_none_or(|thread| thread == *own));
+    let _ = match own {
+        Some(own) => write!(
+            s,
+            "Propose an act in the thread {own}\n{}{}",
+            include_str!("../skills/wake-acts.md"),
+            include_str!("../skills/deputy-acts.md")
+        ),
+        None => writeln!(
+            s,
+            "- `hgl-ai act` is refused in this turn too, as it has no thread to propose in. Propose in words alone."
+        ),
+    };
 }
 
 /// The deputy's turn for the owner's words in a thread (hgl-ai#3961), or for an event that

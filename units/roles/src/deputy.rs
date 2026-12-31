@@ -3,7 +3,7 @@
 //! record and what was done since the seat's last turn. It has no tree, no round end and no
 //! handoff. It can only answer in that thread, and propose an act there ([`crate::act`]). An
 //! event that wakes it has a turn of the same kind (hgl-ai#3986), in which it writes in the
-//! thread of the event's subject.
+//! thread of the event's subject, and proposes only in the one that the note names.
 use crate::{
     Env, act,
     ask::{self, KIND},
@@ -47,6 +47,16 @@ pub fn thread(j: &Job) -> Option<&str> {
     ask::names_thread(id).then_some(id)
 }
 
+/// The thread of the turn's note, the only one in which it proposes an act. The bridge refuses
+/// a proposal in any other. `None`: a wake that names none.
+pub fn noted(j: &Job) -> Option<&str> {
+    if !j.woken() {
+        return crate::said::thread(j);
+    }
+    let id = j.items()[0].note["env"]["about"]["ask"].as_str()?;
+    ask::names_thread(id).then_some(id)
+}
+
 /// The thread that the wake names (`env.about.ask`), for an event whose link names none. The
 /// deputy writes there where it found no other thread of the subject, and its message opens
 /// the thread where it is not there yet (hgl-ai#5249).
@@ -54,8 +64,7 @@ pub fn fallback(j: &Job) -> Option<&str> {
     if !j.woken() || thread(j).is_some() {
         return None;
     }
-    let id = j.items()[0].note["env"]["about"]["ask"].as_str()?;
-    ask::names_thread(id).then_some(id)
+    noted(j)
 }
 
 /// Whether `body` is a wake's: an event with its link, at a stage that sends a note.
@@ -267,6 +276,36 @@ pub async fn look(
         out.borrow_mut().found.insert(id.into());
     }
     Ok(())
+}
+
+/// Why a woken run may not propose an act now, if it may not (hgl-ai#5249). The owner did not
+/// ask for it, so the message that says why comes first, in the same thread. That message also
+/// opens the thread where it is not there yet.
+pub fn unproposed(j: &Job, out: &Outbox) -> Option<String> {
+    if !j.woken() {
+        return None;
+    }
+    let Some(own) = noted(j) else {
+        return Some(
+            "the note of this event names no thread to propose in. Say in words what you propose"
+                .into(),
+        );
+    };
+    if ask::replied(&out.messages, own, false) {
+        return None;
+    }
+    let other = thread(j).is_some_and(|id| id != own);
+    Some(if other || out.messages.iter().any(ask::is_words) {
+        format!(
+            "this turn proposes in {own} alone, after a message there, and its one message is \
+             for another thread. What it proposes is said in that message, in words"
+        )
+    } else {
+        format!(
+            "this turn proposes in {own} alone, and only after its message there. If that is the \
+             thread to write in, send the message first and then propose again"
+        )
+    })
 }
 
 /// Why the deputy may not say `body` in `thread`, if it may not. `out`: what the run gave to

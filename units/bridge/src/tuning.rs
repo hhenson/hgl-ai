@@ -63,6 +63,13 @@ pub struct Tuning {
     pub load_history_every_s: u32,
     /// How far back the history goes.
     pub load_history_s: u32,
+    /// The most rows that it has. The oldest also go where the document would pass 1 MiB.
+    pub load_history_rows: u32,
+    /// The most volumes that the host file may name.
+    pub load_volumes: u32,
+    /// The machine is silent once its document is older than so many times
+    /// `load_every_s`. The document states it to its readers.
+    pub load_silent_after: u32,
     /// How long after one event of this host's free room and trees the next is
     /// made. Each walks every tree.
     pub host_every_s: u32,
@@ -96,6 +103,10 @@ const HOUR_S: u32 = 3600;
 const LEAST_LEASE_S: u32 = activity::GAP.num_seconds() as u32;
 /// The receipts share the seat's document, and its limit, with all else in it.
 const MOST_RECEIPTS: u32 = 64;
+/// Each look at a volume has a thread of its own.
+const MOST_VOLUMES: u32 = 64;
+/// As the kit has it for `[kit] silent_after`. At 1 each late sample would count as silence.
+const SILENT_AFTER: std::ops::RangeInclusive<u32> = 2..=100;
 
 impl Default for Tuning {
     fn default() -> Self {
@@ -116,6 +127,9 @@ impl Default for Tuning {
             load_every_s: 30,
             load_history_every_s: 600,
             load_history_s: 86400,
+            load_history_rows: 288,
+            load_volumes: 8,
+            load_silent_after: kit::Alive::SILENT_AFTER as u32,
             host_every_s: 600,
             hub_store_wait_s: 5,
             hub_store_answer_bytes: 1 << 20,
@@ -131,7 +145,7 @@ impl Default for Tuning {
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 25] {
+    fn rows(&self) -> [(&'static str, u32); 28] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
@@ -148,6 +162,9 @@ impl Tuning {
             ("load_every_s", self.load_every_s),
             ("load_history_every_s", self.load_history_every_s),
             ("load_history_s", self.load_history_s),
+            ("load_history_rows", self.load_history_rows),
+            ("load_volumes", self.load_volumes),
+            ("load_silent_after", self.load_silent_after),
             ("host_every_s", self.host_every_s),
             ("hub_store_wait_s", self.hub_store_wait_s),
             ("hub_store_answer_bytes", self.hub_store_answer_bytes),
@@ -177,10 +194,19 @@ impl Tuning {
             )
         } else if self.load_every_s > self.load_history_every_s {
             "load_every_s is over load_history_every_s, so a row would have no sample".into()
-        } else if self.load_history_s.div_ceil(self.load_history_every_s) > load::MOST_ROWS {
+        } else if self.load_history_s.div_ceil(self.load_history_every_s) > self.load_history_rows {
             format!(
-                "load_history_s is over {} times load_history_every_s, the most rows",
-                load::MOST_ROWS
+                "load_history_s is over {} times load_history_every_s, the most rows by \
+                 load_history_rows",
+                self.load_history_rows
+            )
+        } else if self.load_volumes > MOST_VOLUMES {
+            format!("load_volumes is over {MOST_VOLUMES}")
+        } else if !SILENT_AFTER.contains(&self.load_silent_after) {
+            format!(
+                "load_silent_after is not from {} to {}",
+                SILENT_AFTER.start(),
+                SILENT_AFTER.end()
             )
         } else if self.wait_receipts > MOST_RECEIPTS {
             format!("wait_receipts is over {MOST_RECEIPTS}")
@@ -504,6 +530,13 @@ mod tests {
         let most = "load_every_s=1\nload_history_every_s=60\nload_history_s=17280";
         let set = read(&format!("[bridge.tuning]\n{most}\n")).unwrap();
         assert_eq!(set.load_history_s, 288 * 60);
+        let more = "load_history_s=600000\nload_history_rows=1000\nload_volumes=64";
+        let set = read(&format!("[bridge.tuning]\n{more}\n")).unwrap();
+        assert_eq!((set.load_history_rows, set.load_volumes), (1000, 64));
+        for beats in [2, 100] {
+            let set = read(&format!("[bridge.tuning]\nload_silent_after={beats}\n")).unwrap();
+            assert_eq!(set.load_silent_after, beats);
+        }
         let set = read("[bridge.tuning]\nreturn_after_s=300\n").unwrap();
         assert_eq!(set.return_after_s, 300);
         let set = read("[bridge.tuning]\nwait_receipts=64\n").unwrap();
@@ -529,6 +562,13 @@ mod tests {
             "load_every_s=601",
             "load_history_every_s=299",
             "load_history_s=172801",
+            "load_history_rows=0",
+            "load_history_rows=143",
+            "load_volumes=0",
+            "load_volumes=65",
+            "load_silent_after=0",
+            "load_silent_after=1",
+            "load_silent_after=101",
             "host_every_s=0",
             "hub_store_wait_s=0",
             "hub_store_answer_bytes=0",
