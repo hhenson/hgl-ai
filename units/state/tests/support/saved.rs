@@ -2,11 +2,7 @@
 use super::*;
 use hgl_ai_kit::{Answer, Draft, Hub, Running};
 use hgl_ai_state::{Shown, start_with};
-use std::{
-    collections::BTreeSet,
-    io::Write as _,
-    time::{Duration, Instant},
-};
+use std::collections::BTreeSet;
 
 const HEAD: &str = "picture.head";
 const UP: &str = "evt.state.up";
@@ -464,7 +460,6 @@ async fn each_event_from_a_saved_picture_folds_as_in_one_run() {
     };
     let files: Vec<_> = inputs::CONTRACTS.keys().filter(ok).collect();
     assert!(files.len() > 40, "{}", files.len());
-    let [mut in_one, mut restarts, mut compared] = [Duration::ZERO; 3];
     for (i, file) in files.into_iter().enumerate() {
         let mut wire: Value = serde_json::from_str(&inputs::CONTRACTS[file]).unwrap();
         wire["env"]["id"] = json!(format!("event-{i}"));
@@ -473,29 +468,16 @@ async fn each_event_from_a_saved_picture_folds_as_in_one_run() {
         let Ok(m) = Message::decode(&serde_json::to_vec(&wire).unwrap(), place) else {
             continue;
         };
-        let start = Instant::now();
         let expected = one.handle(&warm, &m).await;
-        in_one += start.elapsed();
         // Each a restart: it has what was saved after the event before.
-        let start = Instant::now();
         let restarted = Projector::saving_every(1);
         assert_eq!(expected, restarted.handle(&cold, &m).await, "{file}");
-        restarts += start.elapsed();
-        let start = Instant::now();
         let (a, b) = (picture(&warm).await, picture(&cold).await);
         let keys: BTreeSet<_> = a.keys().chain(b.keys()).collect();
         let differ: Vec<_> = keys.iter().filter(|k| a.get(**k) != b.get(**k)).collect();
         assert!(differ.is_empty(), "{file}: {differ:?}");
-        compared += start.elapsed();
     }
     assert!(get(&cold, HEAD).await["entries"].is_u64());
-    // Past the capture of a test that passes, so that the log of each run has it.
-    writeln!(
-        std::io::stderr(),
-        "saved picture: folds in one run {in_one:.1?}, restarts that load and save \
-         {restarts:.1?}, documents read and compared {compared:.1?}"
-    )
-    .unwrap();
 }
 
 #[tokio::test]
