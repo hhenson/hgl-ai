@@ -1,0 +1,38 @@
+{
+  "builder": {
+    "source": {
+      "host-a": {"entries": 200000, "bytes": 4294967296, "depth": 32}
+    }
+  },
+  "lander": {
+    "hold_labels": {"demo": ["hold", "freeze"]},
+    "write_version_five": {"demo": false}
+  },
+  "roles": {
+    "run_grace": {"host-a": 15},
+    "run_kill_wait": {"host-a": 5},
+    "forge_answer": {"host-a": 600},
+    "child_grace": {"host-a": 5},
+    "child_kill_wait": {"host-a": 5},
+    "bridge_answer": {"host-a": 60},
+    "relay_answer": {"host-a": 75},
+    "format_answer": {"host-a": 10},
+    "checkout_git": {"host-a": 300},
+    "checkout_git_retry": {"host-a": 2},
+    "record_answer": {"host-a": 60},
+    "help_answer": {"host-a": 10},
+    "prepare_answer": {"host-a": 600},
+    "state_sweep": {"host-a": 86400},
+    "bundle_least": {"host-a": 4},
+    "bundle_most": {"host-a": 8},
+    "comment_bytes": {"host-a": 65536},
+    "since_bytes": {"host-a": 32768},
+    "run_poll_ms": {"host-a": 50},
+    "git_busy_tries": {"host-a": 200},
+    "diagnostic_bytes": {"host-a": 300},
+    "record_bytes": {"host-a": 24576},
+    "skill_bytes": {"host-a": 4096},
+    "ask_words": {"host-a": 150},
+    "merge_lost_lines": {"host-a": 20}
+  }
+}
