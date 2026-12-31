@@ -1438,6 +1438,9 @@ impl Hub for FaultHub {
         }
         self.inner.fetch(id).await
     }
+    async fn stream_state(&self, of: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::StreamState> {
+        self.inner.stream_state(of).await
+    }
     async fn settled(
         &self,
         identity: &str,

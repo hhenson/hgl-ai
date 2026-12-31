@@ -792,10 +792,63 @@ async fn one_held_past_the_window_leaves_the_recorded_figures_last() {
     }
 }
 
-/// A new instance states, takes a replay and mends without a read of the stream, whatever
+/// So does one that stops after the event is stored and before that is written down, where
+/// its event is given again only after the window.
+#[tokio::test]
+async fn a_late_replay_after_a_stop_leaves_the_recorded_figures_last() {
+    for (more, left) in [(false, vec![100, 100]), (true, vec![100, 300, 100, 300])] {
+        let (pair, [first, second], ctx) = two_runs().await;
+        let stored = pair.bus.gate(&format!("put:{SAID}"));
+        let one = handle(&ctx, &first);
+        stored.reached().await;
+        one.abort();
+        assert!(one.await.unwrap_err().is_cancelled());
+        assert_eq!(stated(&pair), [100]);
+        if more {
+            handle(&ctx, &second).await.unwrap();
+        }
+        pair.clock.advance(chrono::Duration::days(3));
+        for _ in 0..2 {
+            handle(&ctx, &first).await.unwrap();
+            assert_eq!(stated(&pair), left);
+        }
+    }
+}
+
+/// The stream is made again and the documents stay: the places that they name are of no use,
+/// and the new stream gets the figures, of a changed task and of one that is only replayed.
+#[tokio::test]
+async fn a_stream_made_again_gets_the_figures() {
+    for changed in [true, false] {
+        let (pair, [first, second], ctx) = two_runs().await;
+        handle(&ctx, &first).await.unwrap();
+        pair.bus.remake_stream(EVENTS);
+        let (next, left) = if changed {
+            (&second, 300)
+        } else {
+            (&first, 100)
+        };
+        for _ in 0..2 {
+            handle(&ctx, next).await.unwrap();
+            assert_eq!(stated(&pair), [left]);
+        }
+    }
+    // While a statement is under way.
+    let (pair, [first, second], ctx) = two_runs().await;
+    let late = pair.bus.gate(COST);
+    let one = handle(&ctx, &first);
+    late.reached().await;
+    handle(&ctx, &second).await.unwrap();
+    pair.bus.remake_stream(EVENTS);
+    late.open();
+    one.await.unwrap();
+    assert_eq!(stated(&pair), [100, 300]);
+}
+
+/// A new instance states, takes a replay and mends without a read of an event, whatever
 /// the hub keeps there.
 #[tokio::test]
-async fn a_statement_reads_nothing_of_the_stream() {
+async fn a_statement_reads_no_event() {
     let (pair, [first, second], _) = two_runs().await;
     let blind = Arc::new(super::FaultHub {
         inner: Arc::new(pair.bus.connect("usage")),

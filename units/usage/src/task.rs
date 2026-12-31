@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::hub::EVENTS;
-use hgl_ai_kit::{About, Doc, Draft, EventStep, Hub, HubError, Message, Place, Seat, key_token};
+use hgl_ai_kit::{
+    About, Doc, Draft, EventStep, Hub, HubError, Message, Place, Seat, Time, key_token,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -463,6 +465,9 @@ struct Said {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Statement {
     place: u64,
+    /// The stream that gave the place, by the time that it was made: a stream made again
+    /// counts from the start, and has none of the statements before.
+    stream: Time,
     /// [`figures_id`] of its body.
     figures: String,
 }
@@ -514,13 +519,15 @@ async fn say(hub: &dyn Hub, task: &Task, draught: &Draught) -> Result<u64> {
 /// its statement open, and its event, given again, publishes it under the same id: the hub's
 /// answer is its place, whether it was there or not.
 ///
-/// It reads nothing of the stream, and only a change of this task makes it try again.
+/// It reads no event of the stream, and only a change of this task, or a stream made again,
+/// makes it try again.
 async fn state(hub: &dyn Hub, task: &Task, event: &str) -> Result<()> {
     let name = task
         .doc_name()?
         .replacen("doc.usage.task.", "doc.usage.task-cost.", 1);
     // The figures whose statement is already there, before the last one at this place.
     let mut passed: Option<(String, u64)> = None;
+    let mut stream = hub.stream_state(COST).await?.created;
     loop {
         let doc = hub.doc_get(&name).await?;
         let mut said = read_said(&name, doc.as_ref());
@@ -531,7 +538,8 @@ async fn state(hub: &dyn Hub, task: &Task, event: &str) -> Result<()> {
                 return Ok(());
             };
             let figures = figures_id(&body);
-            if said.last.as_ref().is_some_and(|l| l.figures == figures) {
+            let is_said = |last: &Statement| last.stream == stream && last.figures == figures;
+            if said.last.as_ref().is_some_and(is_said) {
                 return Ok(());
             }
             let id = match &passed {
@@ -549,8 +557,14 @@ async fn state(hub: &dyn Hub, task: &Task, event: &str) -> Result<()> {
             draught
         };
         let place = say(hub, task, &draught).await?;
-        let figures = figures_id(&draught.body);
         passed = None;
+        let now = hub.stream_state(COST).await?.created;
+        if now != stream {
+            // Which of the two gave the place is not known. It is still open: asked again.
+            stream = now;
+            continue;
+        }
+        let figures = figures_id(&draught.body);
         store::update_cas(hub, &name, |doc| {
             let held = read_said(&name, doc);
             let mut next = held.clone();
@@ -558,12 +572,13 @@ async fn state(hub: &dyn Hub, task: &Task, event: &str) -> Result<()> {
                 next.open.remove(event);
             }
             match &next.last {
-                Some(last) if last.place > place => {
+                Some(last) if last.stream == stream && last.place > place => {
                     passed = Some((figures.clone(), last.place));
                 }
                 _ => {
                     next.last = Some(Statement {
                         place,
+                        stream,
                         figures: figures.clone(),
                     });
                 }

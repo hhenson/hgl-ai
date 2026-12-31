@@ -273,14 +273,17 @@ one instance alone would leave:
   stop, until its event is given again, the older ones are last. Should an instance do so with
   an event that another one has finished, and stop there, they are last until the task's next
   change.
-- A statement reads nothing of the stream, and only a change of the same task makes it try
+- A statement reads no event of the stream, and only a change of the same task makes it try
   again: neither a busy hub nor a long history holds it up. Runs that two instances count at
   the same time can share one.
 - An event given again states nothing again, however late, where the task's last statement is
-  written down. Two cases can state the same figures twice: an instance held for longer than
-  the hub's duplicate window of a day between writing a statement down and publishing it, and
-  a replay for a task whose last statement is from before `hgl-ai#7296`. The recorded figures
-  are last in both.
+  written down. Else the same figures can be stated twice, with the recorded ones last:
+  - past the hub's duplicate window of a day, where an instance was held for that long before
+    it published a statement, or stopped after it was stored and before that was written down,
+    and the event is given again only then;
+  - for a task whose last statement is from before `hgl-ai#7296`.
+- A place counts only in the stream that gave it. Where the hub's events are made again and
+  the documents stay, a task's figures are stated in the new stream at its next event.
 - A `rewrite` whose hold a later reading has ended is not made again from an unfinished
   journal.
 - A quota refusal counts by the account that is known when its turn is read. The hub gives
