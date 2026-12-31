@@ -131,6 +131,7 @@ fn a_make_that_tree_refuses_names_the_way_for_its_reason() {
     // No way gets past what only the request has wrong.
     refuse("bad-request", "invalid create");
     assert_eq!(f.turn(&assign())["why"], "invalid create");
+    assert!(f.free.runs().is_empty());
     assert!(f.run.runs().is_empty());
 
     fs::remove_file(f.root.join("make-answer")).unwrap();

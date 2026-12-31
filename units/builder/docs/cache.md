@@ -12,8 +12,8 @@ before setup. Aliases to supported directories work.
 
 The builder first tries private mounts in a child process. If the host
 refuses them, the builder warns once and remembers the refusal for the
-life of the process. Jobs then use host paths and share less of the C++
-cache. Other trial errors stop the step and leave the next job free to
+life of the process. Jobs then use host paths. The C++ cache does not
+depend on the mounts (see below). Other trial errors stop the step and leave the next job free to
 try again. After a successful trial, a failure setting up a step's mounts
 stops that step before the recipe runs.
 
@@ -30,7 +30,38 @@ setting and passes no `RUSTC_WRAPPER` or `SCCACHE_*` of its own environment to
 a step.
 
 A C++ step can opt into ccache. Each call is keyed on its preprocessed source, so a hit
-still runs the preprocessor. A build never waits for a lock of the store of seeds: while
+still runs the preprocessor. The key holds:
+
+- the preprocessed source, with the paths of its files, and the compiler's options;
+- the content of the compiler, and on Linux of its `cc1plus` and `as`;
+- the repository and the step's mode, on Linux the SDK's tag and commit and the installed
+  SDK directories, and on macOS the content of Apple's `clang++`.
+
+The job's folder carries the task's name, so the key has the paths below it in another form
+(#7522). `CCACHE_BASEDIR` is that folder, which holds the checkout and the build folder.
+ccache makes the source file, the include directories and the files that they lead to
+relative to the working directory, such as `../../src/a.cpp`. It does not change the value of
+a `-D`: a call that defines a path of the job as a macro has the task's name in its key, and
+misses in each new job. With private mounts the base folder matches no path, and the paths
+are the same in each job without it.
+
+On a miss ccache compiles with the relative paths, so `__FILE__`, the debug information and
+the dependency file have them. A hit returns the object and the dependency file of such a
+compile. A call that bypasses the cache, and a build without it, keeps the paths that the
+build system gave. A program that opens a file next to `__FILE__` from another directory
+than the one it was compiled in would so fail only with the cache. Compile such a source
+with `-DHGL_AI_ABSOLUTE_PATHS`, in one word, for example as a compile definition of its CMake
+target. The launcher then leaves the base folder out for that call, and the program has the
+paths that the build system gave, with and without the cache. Where these hold the job's
+folder, the call misses in each new job. With private mounts they do not, and it can hit.
+
+An unpacked source lies below the build folder at
+`hgl-ai-sources/b-<digest prefix>-<n>/<digest>`. `n` is 0 where no live claim in that folder
+has the name, as in a job, which has its build folder to itself. Another live build in the
+same folder gets the next number, and its calls miss. A profiled macOS builder has the
+sources at one place outside the job.
+
+A build never waits for a lock of the store of seeds: while
 another build has it, this one goes on without a seed, or keeps no candidate. A passing
 `gate`, `ready`, `artifact` or `release` build on the unmodified landed recipe publishes
 its cache as a candidate; the next build whose fetched `main` first-parent history holds
