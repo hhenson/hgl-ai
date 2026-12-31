@@ -353,9 +353,10 @@ async fn put_parts(
 /// a writer from before can be about to remove that, by its revision.
 async fn put_part(hub: &dyn Hub, key: &str, piece: &str) -> Result<()> {
     loop {
+        let value = json!({"text":piece});
         let written = match hub.doc_get(key).await? {
-            Some(doc) => hub.doc_update(key, doc.value, doc.revision).await,
-            None => hub.doc_create(key, json!({"text":piece})).await,
+            Some(doc) => hub.doc_update(key, value, doc.revision).await,
+            None => hub.doc_create(key, value).await,
         };
         match written {
             Err(HubError::Conflict { .. }) => {}

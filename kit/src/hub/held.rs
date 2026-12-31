@@ -17,23 +17,17 @@ pub type HeldDocs = Arc<BTreeMap<String, Arc<Doc>>>;
 pub struct Held(tokio::sync::Mutex<(Box<dyn Source>, HeldCopy)>);
 
 /// Live document names under one prefix, read through [`Self::newest`] only.
-pub struct HeldKeys(tokio::sync::Mutex<(Box<dyn Source>, HeldCopy)>);
+pub struct HeldKeys(Held);
 
 impl HeldKeys {
     pub(super) fn new(source: impl Source + 'static) -> Self {
-        Self(tokio::sync::Mutex::new((
-            Box::new(source),
-            HeldCopy::default(),
-        )))
+        Self(Held::new(source))
     }
 
     /// All changes through call start, possibly including later writes. Errors and
     /// cancelled reads give no snapshot. Later calls leave earlier snapshots intact.
     pub async fn newest(&self) -> Result<Arc<BTreeSet<String>>> {
-        let mut held = self.0.lock().await;
-        let (source, copy) = &mut *held;
-        source.catch_up(copy).await?;
-        Ok(copy.keys.clone())
+        self.0.snapshot(|copy| Ok(copy.keys.clone())).await
     }
 }
 
@@ -49,10 +43,15 @@ impl Held {
     /// called, and perhaps what was written since. An error gives no documents: the next
     /// call goes on from what the copy has. So does one after a call that was dropped.
     pub async fn newest(&self) -> Result<HeldDocs> {
+        self.snapshot(HeldCopy::whole).await
+    }
+
+    /// Keep the lock through selection so another refresh cannot change the answer.
+    async fn snapshot<T>(&self, select: impl FnOnce(&HeldCopy) -> Result<T>) -> Result<T> {
         let mut held = self.0.lock().await;
         let (source, copy) = &mut *held;
         source.catch_up(copy).await?;
-        copy.whole()
+        select(copy)
     }
 }
 

@@ -613,12 +613,21 @@ pub(super) fn run(
                         {
                             state.publish(progress);
                         }
+                        // Progress writes and running siblings still use the budget.
+                        let _idle = crate::service::suspend_budget();
+                        #[cfg(test)]
+                        if running == 0
+                            && let Some((policy, _)) = admission
+                        {
+                            policy.host.idle.notify_one();
+                        }
                         // Another builder process's release wakes nobody here: a shared
                         // pool looks again each `step_poll_ms` (hgl-ai#1530).
                         let event = if poll_ledger {
                             match rx.recv_timeout(poll()) {
                                 Ok(event) => event,
                                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    drop(_idle);
                                     if let Some((policy, _)) = admission {
                                         policy.host.retry_waiter();
                                     }
@@ -640,6 +649,7 @@ pub(super) fn run(
                 // A retry publishes progress while retaining its slot and permit.
                 if let WorkerEvent::Finished(index, result, permit) = event {
                     running -= 1;
+                    crate::service::running_steps(running);
                     let done = result.unwrap_or_else(|panic| resume_unwind(panic));
                     state.finished(index, *done, ctx, child);
                     drop(permit);
@@ -721,6 +731,7 @@ pub(super) fn run(
                     }
                 });
                 running += 1;
+                crate::service::running_steps(running);
             }
         }
     });
