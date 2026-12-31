@@ -133,6 +133,10 @@
       "pattern": "^[A-Za-z0-9_-]{1,160}$",
       "description": "Added (the ask's correlation; workflow 5 publishes a status for each req.lander.land and each req.lander.override merge): the id of the request whose standing this is."
     },
+    "minimum_tier": {
+      "enum": [2, 3],
+      "description": "The minimum landing tier when the PR is missing its tier label or the label is below that minimum."
+    },
     "queue": {
       "type": "object",
       "description": "Added (lander card; #2449): the ask's place in the lander's queue for its repository.",
