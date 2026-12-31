@@ -40,8 +40,10 @@ paths. The builder checks messages with the contracts that it was built with
 needs. `HGL_AI_CAP` selects the cap program. Optional `sdk`, `git_urls`,
 `resources`, `rust_default` and `remote` configure the executor.
 In `[builder]`, `source_cache_bytes` bounds retained source archives or
-profiled trees (8 GiB by default). Zero keeps only active trees. Cleanup
-retries after readers release them. `cxx_history_rows` sets the number of
+profiled trees (8 GiB by default). Legacy and current archives share the
+budget. Trees count file contents and one stat record per entry. Zero
+keeps only active trees. Cleanup waits its turn after readers release
+them. `cxx_history_rows` sets the number of
 first-parent commits per seed lookup page (1–65535, default 1024).
 
 ## Commands

@@ -513,10 +513,10 @@ impl Local {
         }
         // The job directories of this generation and older ones but those `keep` names;
         // older generations (and `jobs/` from before them) go as a whole once emptied,
-        // and their other roots with them when no older job directory is kept.
+        // and their other roots with them when that generation has no kept job.
         let mut jobs_dirs = Vec::new();
         if include_current {
-            jobs_dirs.push(current.clone());
+            jobs_dirs.push((None, current));
         }
         let mut old_roots = Vec::new();
         for (name, k, path) in older {
@@ -524,15 +524,15 @@ impl Local {
                 continue;
             }
             if name == "jobs" || name.starts_with("jobs.") {
-                jobs_dirs.push(path);
+                jobs_dirs.push((Some(k), path));
             } else {
-                old_roots.push(name);
+                old_roots.push((k, name));
             }
         }
         // What cannot be listed or removed stops none of the rest; all are reported.
         let mut unremoved = Unremoved::default();
-        let mut kept_old = false;
-        for jobs in &jobs_dirs {
+        let mut kept_old = std::collections::BTreeSet::new();
+        for (generation, jobs) in &jobs_dirs {
             if jobs.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
                 unremoved.note(self.remove(&jobs.display().to_string()))?;
                 continue;
@@ -544,43 +544,55 @@ impl Local {
                     let why = format!("listing {}: {e}", jobs.display());
                     unremoved.note(Err(HostError::Failed(why)))?;
                     // With nothing to keep, an older one goes whole.
-                    if *jobs != current {
+                    if let Some(k) = generation {
                         if keep.is_empty() {
                             unremoved.note(self.remove(&jobs.display().to_string()))?;
                         } else {
-                            kept_old = true;
+                            kept_old.insert(*k);
                         }
                     }
                     continue;
                 }
             };
             let (mut kept, mut stuck) = (false, false);
-            for e in rd.flatten() {
+            for entry in rd {
+                let e = match entry {
+                    Ok(e) => e,
+                    Err(error) => {
+                        kept = true;
+                        unremoved.note(Err(HostError::Failed(format!(
+                            "listing {}: {error}",
+                            jobs.display()
+                        ))))?;
+                        continue;
+                    }
+                };
                 if keep.contains(&*e.file_name().to_string_lossy()) {
                     kept = true;
                     continue;
                 }
                 stuck |= !unremoved.note(self.remove(&e.path().display().to_string()))?;
             }
-            if *jobs != current {
+            if let Some(k) = generation {
                 if kept {
-                    kept_old = true;
+                    kept_old.insert(*k);
                 } else if !stuck {
                     unremoved.note(self.remove(&jobs.display().to_string()))?;
                 }
             }
         }
-        if !kept_old {
-            // Through directory handles: a fetch's or an install's files may have left
-            // their modes as they made them (hgl-ai#863).
-            for name in &old_roots {
-                unremoved.note(remove_root(&self.root, name))?;
+        // Remove through directory handles even when a fetch changed modes.
+        for (k, name) in old_roots {
+            if !kept_old.contains(&k) {
+                unremoved.note(remove_root(&self.root, &name))?;
             }
-            for (k, hold) in held {
+        }
+        for (k, hold) in held {
+            if !kept_old.contains(&k) {
                 // Still held: nobody else has it open.
                 let _ = std::fs::remove_file(generation_lock(&self.root, k));
-                drop(hold);
             }
+            drop(hold);
         }
         // Worktrees of removed job directories, under each clone's lock: a cleanup retried
         // beside this process's builds (hgl-ai#1250) must not prune while a checkout adds a
@@ -3232,6 +3244,33 @@ mod tests {
         assert!(kept.remove(&partial));
         assert_eq!(names(), kept);
         assert_eq!(std::fs::read(&outside).unwrap(), b"archive");
+    }
+
+    #[test]
+    fn a_kept_job_only_preserves_its_own_generation() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("builder");
+        for k in [1, 2] {
+            for name in ["fetch", "toolchain", "jobs"] {
+                std::fs::create_dir_all(root.join(format!("{name}.{k}"))).unwrap();
+            }
+            std::fs::write(generation_lock(&root, k), []).unwrap();
+        }
+        std::fs::create_dir(root.join("jobs.1/held")).unwrap();
+        write_generation(&root, 3).unwrap();
+        let local = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Scope)
+            .unwrap();
+        local
+            .clean_older(&std::collections::BTreeSet::from(["held".into()]))
+            .unwrap();
+        for name in ["fetch", "toolchain", "jobs"] {
+            assert!(root.join(format!("{name}.1")).exists());
+            assert!(!root.join(format!("{name}.2")).exists());
+        }
+        assert!(root.join("jobs.1/held").exists());
+        assert!(generation_lock(&root, 1).exists());
+        assert!(!generation_lock(&root, 2).exists());
     }
 
     /// BUILD-19: cleanup removes this generation's job directories and older generations

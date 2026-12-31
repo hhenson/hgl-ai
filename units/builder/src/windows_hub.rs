@@ -20,6 +20,21 @@ use crate::service::replies;
 type Bus = Arc<dyn Hub>;
 const PREFIX: &str = "doc.builder.build.";
 
+fn checkpoint(host: &str) -> String {
+    format!("doc.builder.windows.indexed.{host}")
+}
+
+/// Called with intake locked and both services stopped. Older releases
+/// never write this marker, so the next upgrade must backfill again.
+pub(crate) async fn prepare_rollback(h: &dyn Hub, host: &str) -> Result<()> {
+    ensure!(h.host() == Some(host), "wrong builder identity");
+    let name = checkpoint(host);
+    if let Some(doc) = h.doc_get(&name).await? {
+        h.doc_delete(&name, doc.revision).await?;
+    }
+    Ok(())
+}
+
 pub trait Backend: Send + Sync + 'static {
     fn build(&self, id: &str, head: &str, repo: &str, unit: &str) -> Result<Value>;
     fn read(&self, row: &Value, path: &str) -> Result<std::fs::File>;
@@ -571,7 +586,7 @@ impl Worker {
     // local pending row is indexed, so an interrupted scan can start over.
     async fn recovery(&self) -> Result<Vec<String>> {
         let h = self.hub.as_ref();
-        let ready = format!("doc.builder.windows.indexed.{}", self.site.host);
+        let ready = checkpoint(&self.site.host);
         if h.doc_get(&ready).await?.is_none() {
             let rows = h.doc_hold(PREFIX).await?.newest().await?;
             for (key, doc) in rows.iter() {
@@ -789,7 +804,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn queued_artifact_restarts_once_and_only_its_inventory_is_readable() {
+    async fn rollback_then_upgrade_recovers_an_unindexed_artifact_once() {
         let (bus, _, h) = hub();
         let operator = bus.connect("operator");
         let dir = tempfile::tempdir().unwrap();
@@ -797,6 +812,15 @@ pub(crate) mod tests {
         fs::write(dir.path().join(TESTS), vec![42; 65537]).unwrap();
         fs::write(dir.path().join("step-0.log"), "hello").unwrap();
         let backend = Fixture(dir.path().into(), Default::default());
+        let (service, current) = backend.open(&h).await;
+        assert!(current.recovery().await.unwrap().is_empty());
+        service.stop().await.unwrap();
+        drop(current);
+        let marker = checkpoint(HOST);
+        assert!(h.doc_get(&marker).await.unwrap().is_some());
+        prepare_rollback(h.as_ref(), HOST).await.unwrap();
+        assert!(h.doc_get(&marker).await.unwrap().is_none());
+        // The older service has no recovery checkpoint.
         let (service, worker) = backend.open(&h).await;
         let body = request(ID);
         assert_eq!(ask(&operator, "health", json!({})).await.state, State::Done);
