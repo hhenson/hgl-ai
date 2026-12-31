@@ -7,7 +7,7 @@ impl Lane {
         cancel: &Cancel,
         progress: &mut dyn FnMut(&Summary),
     ) -> Result<Summary> {
-        self.execute_with_progress(job, cancel, &mut |s, _| progress(s))
+        self.execute_with_progress(job, cancel, &mut |s, _, _| progress(s))
     }
 
     /// The builder packs even when a recipe step already used the name `pack`.
@@ -15,7 +15,7 @@ impl Lane {
         &self,
         job: &Prepared,
         cancel: &Cancel,
-        progress: &mut dyn FnMut(&Summary, bool),
+        progress: &mut dyn FnMut(&Summary, bool, bool),
     ) -> Result<Summary> {
         let synthetic = !job.recipe.steps.iter().any(|s| s.name == "pack");
         let total = (job.recipe.steps.len() + usize::from(synthetic)) as u32;
@@ -45,14 +45,14 @@ impl Lane {
             &job.opts,
             Some(&mut resources),
             cancel,
-            &mut |s| progress(&counted(s), false),
+            &mut |s| progress(&counted(s), false, false),
         );
         let mut summary = driven.summary;
         let runs = counted(&summary).total_steps;
         if driven.unreachable {
             let last = counted(&summary);
             // For the readers of its logs. The record can miss this one: the error has it too.
-            progress(&last, false);
+            progress(&last, false, true);
             return Err(Unsupervised(Box::new(last)).into());
         }
         summary.total_steps = Some(total);
@@ -80,7 +80,7 @@ impl Lane {
                 .into(),
             );
             summary.steps.push(row);
-            progress(&running(&summary), false);
+            progress(&running(&summary), false, true);
         } else if summary.status == BuildStatus::Pass
             && !without
             && !summary
@@ -96,7 +96,7 @@ impl Lane {
                     crate::build::StepStatus::Running,
                 ));
             }
-            progress(&start, true);
+            progress(&start, true, false);
             if let Err(error) = crate::pack::pack(self, job, &mut summary, cancel, resources.staged)
             {
                 // Its own files and copies are the builder's, not the change's.
@@ -118,7 +118,7 @@ impl Lane {
                 summary.total_steps = Some(summary.steps.len() as u32);
             }
             if adds {
-                progress(&running(&summary), false);
+                progress(&running(&summary), false, true);
             }
         }
         if let Some(candidate) = cxx_candidate {

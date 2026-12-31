@@ -1,4 +1,6 @@
-//! The adaptor program with the kit's JetStream layout and a loopback API.
+//! The adaptor program with the kit's JetStream layout and a loopback API. A Mac has the
+//! client alone, which starts no adaptor.
+#![cfg(target_os = "linux")]
 #[path = "live/http.rs"]
 mod http;
 #[path = "live/ready.rs"]

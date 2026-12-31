@@ -700,11 +700,21 @@ impl Target<'_> {
     }
 
     /// An error: nothing was written.
-    pub async fn send(&self, plan: &Plan) -> std::result::Result<Sending, Stop> {
+    pub async fn send(
+        &self,
+        plan: &Plan,
+        end: hgl_ai_kit::Time,
+    ) -> std::result::Result<Sending, Stop> {
         let url = self.repo.url(&plan.path);
         let authorization = self.repo.read_authorization();
         let body = plan.body.as_ref();
         let write = Request::write(plan.method, &url, body, Some(&authorization), MAX_JSON);
+        if self.hub.clock().now() >= end {
+            return Err(Stop::Refused(format!(
+                "write not confirmed in time. {}",
+                super::AGAIN
+            )));
+        }
         // Only a 201 has a body that is read. The rest is read back.
         let reply = match self.repo.transport.send_create(write).await {
             Ok(reply) => reply,
