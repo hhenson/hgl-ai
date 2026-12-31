@@ -225,9 +225,8 @@ async fn rotating_index(current: bool) -> Result<()> {
         }
         Ok::<_, anyhow::Error>(())
     };
-    let ((), (mut standby, deferred)) =
-        tokio::try_join!(biased; writer, History::checked(own, &figures))?;
-    assert!(deferred && standby.verify_index);
+    let ((), mut standby) = tokio::try_join!(biased; writer, History::open(own, &figures))?;
+    assert!(standby.verify_index);
     assert_eq!(standby.recovery_pending(), !current);
     standby.maintain(&figures).await?;
     assert!(!standby.verify_index);
@@ -2174,7 +2173,16 @@ async fn a_control_turn_stays_archived_without_a_page_read_for_a_judgement() -> 
     legacy.root = root;
     h.save_head(legacy).await?;
     h.index.forget(old).await;
+    let mut standby = History::saved(Arc::new(hub.connect("lander")), &figures).await?;
     assert!(load(&hub).await.head.archived);
+    // One reader cached the retired node and loses the head write.
+    // The other has to read the node and finds it gone.
+    for reader in [&mut h, &mut standby] {
+        reader.maintain(&figures).await?;
+        assert!(reader.verify_index);
+        reader.maintain(&figures).await?;
+        assert!(reader.head.archived && !reader.verify_index);
+    }
     let mut reopened = load(&hub).await;
     assert_eq!(
         reopened
@@ -2212,5 +2220,42 @@ async fn a_losing_rollover_leaves_only_the_winners_index() -> Result<()> {
     ));
     assert_eq!(own.doc_keys(index::NODES).await?, nodes);
     assert_eq!(seen(&mut load(&hub).await, 1).await.0, [1, 2]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn deferred_check_survives_read_failure_and_reports_a_rebuild_once() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let own = hub.connect("lander");
+    let figures = Figures {
+        page_bytes: 1,
+        evidence_head_pages: 1,
+        ..Figures::default()
+    };
+    let mut active = load(&hub).await;
+    for _ in 0..2 {
+        active
+            .take(&event(&hub, "evt.forge.comment", 1).await, &figures)
+            .await?;
+    }
+    let key = own.doc_keys(index::NODES).await?.pop().unwrap();
+    hub.reads("reader", &[HEAD.into(), format!("{PAGES}>")]);
+    let mut standby = History::saved(Arc::new(hub.connect("reader")), &figures).await?;
+    standby.verify_index = true;
+    standby.maintain(&figures).await?;
+    assert!(standby.verify_index);
+    assert!(
+        hub.refused_reads()
+            .contains(&("reader".into(), key.clone()))
+    );
+    let rev = own.doc_get(&key).await?.unwrap().revision;
+    own.doc_delete(&key, rev).await?;
+    standby.hub = Arc::new(own);
+    standby.maintain(&figures).await?;
+    assert!(!standby.verify_index);
+    let registry = unread::Mended::default();
+    standby.report_mend(&registry);
+    assert!(standby.mended().is_none());
+    assert!(registry.lines().iter().any(|line| line.contains(HEAD)));
     Ok(())
 }

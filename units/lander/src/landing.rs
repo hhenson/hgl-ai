@@ -145,7 +145,10 @@ impl Remotes {
             self.ws.delete_ref(&self.forge, &name, &object).await?;
             anyhow::bail!("the forge has no receiver that checks a landing");
         }
-        Answer::read(&pushed.output, about.map(|(pr, _)| pr))
+        match Answer::read(&pushed.receiver, about.map(|(pr, _)| pr)) {
+            Err(e) if e.is::<crate::attempt::NoAnswer>() => Err(e.context(pushed.output)),
+            result => result,
+        }
     }
 
     /// The identity of the forge's receiver. A copy of the repository or a
@@ -527,11 +530,7 @@ impl Remotes {
         let (next, name) = (self.next_fence().await?, ahead_ref(base));
         let moves = [(next.as_str(), FENCE, fence), ("", name.as_str(), base)];
         let pushed = self.ws.push_together(&self.forge, &moves, &[]).await?;
-        ensure!(
-            pushed.taken,
-            "{name} is not deleted: {}",
-            pushed.output.trim()
-        );
+        ensure!(pushed.taken, "{name} is not deleted: {}", pushed.output);
         Ok(next)
     }
 

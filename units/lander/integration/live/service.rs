@@ -3654,3 +3654,19 @@ async fn an_unreachable_mirror_reports_role_and_exit_without_the_url() -> Result
     assert!(!error.contains(&remote.mirror.url));
     Ok(())
 }
+
+#[tokio::test]
+async fn an_atomic_push_to_a_missing_forge_reports_no_url() -> Result<()> {
+    let rig = Rig::new().await?;
+    let mut forge = rig.remote.forge;
+    forge.url.push_str("-private-missing");
+    let remote = Remotes::new(forge, rig.remote.mirror).await?;
+    let error = remote.identity().await.unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("git push failed on forge") && message.contains("exit status"),
+        "{message}"
+    );
+    assert!(!message.contains("private-missing"));
+    Ok(())
+}

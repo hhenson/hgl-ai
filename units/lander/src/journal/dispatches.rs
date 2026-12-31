@@ -435,7 +435,7 @@ impl Journal {
         if pushed.taken {
             return Ok(());
         }
-        let refusal = match attempt::Refusal::read(&pushed.output, &record.nonce) {
+        let refusal = match attempt::Refusal::read(&pushed.receiver, &record.nonce) {
             None if pushed.stale => Some(attempt::Refusal {
                 nonce: None,
                 reason: "main or the mark moved before the push".into(),
@@ -457,10 +457,7 @@ impl Journal {
                 }
                 message
             }
-            None => format!(
-                "the push of attempt {} failed, no reason given",
-                record.nonce
-            ),
+            None => format!("attempt {}: {}", record.nonce, pushed.output),
         };
         self.sent = Sent::Yes(refusal);
         Err(PushRefused(message).into())
@@ -595,6 +592,7 @@ impl Journal {
                 .await?;
         }
         let mut kept = self.kept.clone();
+        kept.remember_refs(&record);
         if let Some(over) = &record.over {
             // An ask for this head has what it asked for. One whose refusal is still to
             // be stated ends by that.
@@ -636,41 +634,95 @@ impl Journal {
             }
         }
         kept.fences.retain(|f| !record.asks().any(|a| a.pr == f.pr));
-        kept.remember_refs(&record);
         record.state = State::Finished;
         kept.attempt = Some(record);
         self.save(kept).await
     }
 
-    /// Retry across restarts. A lost reply leaves the pair for another conditional delete.
+    /// One conditional delete per settlement. Keep the lease through a slow mirror read.
     pub async fn unstage(&mut self, remote: &Remotes) -> Result<()> {
-        if self.kept.unstage.is_empty() {
+        self.clean_one(async |pr, merge: String| remote.unstage_pair(pr, &merge).await)
+            .await
+    }
+
+    async fn clean_one(
+        &mut self,
+        delete: impl AsyncFnOnce(u64, String) -> Result<()>,
+    ) -> Result<()> {
+        let Some((pr, merge)) = self.kept.unstage.front().cloned() else {
             return Ok(());
-        }
+        };
+        // Only a mirror failure can be deferred. Propagate a lost lease.
+        let result = self
+            .while_held(async { Ok(delete(pr, merge).await) })
+            .await?;
         let mut kept = self.kept.clone();
-        for pair @ (pr, merge) in &self.kept.unstage {
-            match remote.unstage_pair(*pr, merge).await {
-                Ok(()) => {
-                    kept.unstage.remove(pair);
-                }
-                Err(e) => {
-                    tracing::warn!(pr, why = %e, "staged ref not deleted");
-                    break;
-                }
+        if let Err(e) = result {
+            tracing::warn!(pr, why = %e, "staged ref not deleted");
+            if kept.unstage.len() == 1 {
+                return Ok(());
             }
+            kept.unstage.rotate_left(1);
+        } else {
+            kept.unstage.pop_front();
         }
-        if kept.unstage != self.kept.unstage {
-            self.save(kept).await?;
-        }
-        Ok(())
+        self.save(kept).await
     }
 }
 
 impl Kept {
     pub(super) fn remember_refs(&mut self, record: &Record) {
-        let prefix = record.prefix().map(|member| &member.staged);
-        for staged in prefix.chain([&record.staged]) {
-            self.unstage.insert((staged.pr, staged.merge.clone()));
+        // Train merges are local. A repository train of one uses a single
+        // mark, so check the gate before settle_tip releases it.
+        if record.train.is_none() && self.train_gate.is_none() {
+            let pair = (record.staged.pr, record.staged.merge.clone());
+            if !self.unstage.contains(&pair) {
+                self.unstage.push_back(pair);
+            }
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn slow_cleanup_renews_the_lease_and_a_rejected_ref_yields_across_takeover() -> Result<()> {
+    use crate::settings::seconds;
+    use hgl_ai_kit::{clock::Clock, hub::memory::MemoryHub};
+    let (memory, clock) = MemoryHub::scripted();
+    let hub = Arc::new(memory.connect("lander"));
+    let ttl = seconds(120);
+    let mut journal = Journal::acquire(hub.clone(), "demo", "one", ttl).await?;
+    let mut kept = journal.kept.clone();
+    kept.unstage
+        .extend([(1, "a".repeat(40)), (2, "b".repeat(40))]);
+    journal.save(kept).await?;
+    journal
+        .clean_one(async |pr, _| {
+            assert_eq!(pr, 1);
+            anyhow::bail!("rejected")
+        })
+        .await?;
+    journal.release().await?;
+    let mut next = Journal::acquire(hub.clone(), "demo", "two", ttl).await?;
+    {
+        let end = clock.now() + seconds(130);
+        let cleanup = next.clean_one(async |pr, merge| {
+            assert_eq!((pr, merge), (2, "b".repeat(40)));
+            clock.until(end).await;
+            Ok(())
+        });
+        tokio::pin!(cleanup);
+        assert!(futures::poll!(&mut cleanup).is_pending());
+        clock.advance(ttl / 2);
+        assert!(futures::poll!(&mut cleanup).is_pending());
+        clock.advance(seconds(70));
+        cleanup.await?;
+    }
+    next.release().await?;
+    let last = Journal::acquire(hub, "demo", "three", ttl).await?;
+    assert_eq!(
+        last.kept.unstage.into_iter().collect::<Vec<_>>(),
+        [(1, "a".repeat(40))]
+    );
+    Ok(())
 }

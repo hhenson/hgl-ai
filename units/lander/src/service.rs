@@ -774,9 +774,7 @@ impl Lander {
         let figures = settings.current().figures;
         let mut history = History::open(hub.clone(), &figures).await?;
         let mended = Arc::new(Mended::default());
-        if let Some((name, how)) = history.mended() {
-            mended.add(name, how);
-        }
+        history.report_mend(&mended);
         // It runs all the same: the health check says so too, and a push made
         // before can still be settled.
         if let Err(why) = crate::history::same_evt(hub.as_ref(), history.made()).await {
@@ -1268,11 +1266,10 @@ impl Unit for Front {
         let mut taken = history.take(msg, &figures).await;
         if taken.is_err() {
             // Another instance wrote first, or the write's outcome is lost.
-            if let Err(e) = lander.of_evt(history.refresh(&figures).await) {
+            let refreshed = history.refresh(&figures).await;
+            history.report_mend(&lander.mended);
+            if let Err(e) = lander.of_evt(refreshed) {
                 return Handled::Stuck(redact(&e.to_string()));
-            }
-            if let Some((name, how)) = history.mended() {
-                lander.mended.add(name, how);
             }
             taken = history.take(msg, &figures).await;
         }

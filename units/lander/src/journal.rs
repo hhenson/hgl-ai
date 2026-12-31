@@ -25,7 +25,7 @@ use hgl_ai_kit::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 /// A green gate's clock belongs to the exact gate. Exclusions outlive
@@ -811,7 +811,7 @@ struct Kept {
     queue: Queue,
     attempt: Option<Record>,
     /// Conditional mirror deletions still owed, even after the next attempt.
-    unstage: BTreeSet<(u64, String)>,
+    unstage: VecDeque<(u64, String)>,
     drops: Vec<Dropped>,
     /// By the request of each override whose answer the kit has not recorded.
     ends: BTreeMap<String, Ended>,
@@ -849,7 +849,7 @@ impl Kept {
             ahead: Default::default(),
             queue: Queue::new(repo)?,
             attempt: None,
-            unstage: BTreeSet::new(),
+            unstage: VecDeque::new(),
             drops: Vec::new(),
             ends: BTreeMap::new(),
             fences: Vec::new(),

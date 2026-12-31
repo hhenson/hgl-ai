@@ -108,8 +108,10 @@ pub struct Pushed {
     pub taken: bool,
     /// Git saw another old value and sent nothing.
     pub stale: bool,
-    /// The error output, with the lines of the remote's hooks.
+    /// Only a safe diagnostic may be displayed.
     pub output: String,
+    /// Untrusted stderr, for receiver protocol parsing only.
+    pub(crate) receiver: String,
 }
 
 pub(super) enum PushStatus {
@@ -604,7 +606,12 @@ impl GitWorkspace {
         Ok(Pushed {
             taken: out.status.success(),
             stale: String::from_utf8_lossy(&out.stdout).contains("\t[rejected] (stale info)"),
-            output: String::from_utf8_lossy(&out.stderr).into_owned(),
+            output: if out.status.success() {
+                String::new()
+            } else {
+                self.failure(endpoint, "push", &out).to_string()
+            },
+            receiver: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
     }
 

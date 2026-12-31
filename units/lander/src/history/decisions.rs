@@ -100,6 +100,9 @@ impl History {
         if saved.recovery_pending() {
             saved.recovery = std::mem::take(&mut self.recovery);
         }
+        if saved.mended.is_none() {
+            saved.mended = self.mended.take();
+        }
         saved.health = self.health.take();
         *self = saved;
         self.report_health();
@@ -114,6 +117,10 @@ impl History {
         {
             let why = crate::redact::redact(&e.to_string());
             tracing::warn!(%why, "control turn migration deferred");
+            // Another writer may have published a new root and retired this
+            // one. Recheck a fresh head on the next maintenance pass.
+            self.verify_index = true;
+            return Ok(());
         }
         match Box::pin(self.recover_decisions()).await {
             Err(e) if e.is::<NotNow>() && e.is::<HubError>() => {
@@ -144,7 +151,9 @@ impl History {
             if !conflict && !unread::is_unreadable(&error) {
                 return Err(error);
             }
-            let saved = Self::saved(self.hub.clone(), &self.figures).await?;
+            let mut saved = Self::saved(self.hub.clone(), &self.figures).await?;
+            // This reload did not verify the index.
+            saved.verify_index = self.verify_index;
             if !conflict && saved.head_revision == self.head_revision {
                 return Err(error);
             }

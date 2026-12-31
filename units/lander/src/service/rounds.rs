@@ -26,7 +26,9 @@ impl Lander {
             let figures = self.settings.current().figures;
             {
                 let mut history = self.history.lock().await;
-                if let Err(e) = history.maintain(&figures).await {
+                let result = history.maintain(&figures).await;
+                history.report_mend(&self.mended);
+                if let Err(e) = result {
                     if e.is::<Remade>() {
                         return Err(e);
                     }

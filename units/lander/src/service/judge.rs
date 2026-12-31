@@ -86,12 +86,11 @@ impl Lander {
                     e = err;
                 }
                 let refusal = e.downcast_ref::<NoAnswer>().filter(|no| no.lasts(pr));
-                let Some(NoAnswer(said)) = refusal else {
+                if refusal.is_none() {
                     unseen = Err(e.context(format!("the visit of #{pr} is not known")));
                     continue;
-                };
-                let said = cut(said, LINE);
-                tracing::warn!(repo, pr, %said, "the receiver does not answer about it");
+                }
+                tracing::warn!(repo, pr, "the receiver does not answer about it");
                 if let Err(e) = self.visits(seen, repo).await?.refuse(pr, told, &evt).await {
                     *seen = None;
                     return Err(e);

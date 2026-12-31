@@ -766,21 +766,22 @@ impl History {
     }
 
     /// [Self::saved], where each part of the index is there and unchanged too. Without one,
-    /// no later page can be put away. The flag defers recovery when repeated
-    /// index rotations have exhausted this startup's traversal budget.
-    async fn whole(hub: Arc<dyn Hub>, figures: &Figures) -> Result<(Self, bool)> {
+    /// no later page can be put away. A transient read error or repeated
+    /// rotation leaves verification pending for the next maintenance pass.
+    async fn whole(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
         let mut remaining = figures.decision_recovery_tries.max(1);
         loop {
             let mut history = Self::saved(hub.clone(), figures).await?;
             let root = history.head.root.clone();
             let Err(e) = history.index.check(root.as_ref()).await else {
-                return Ok((history, false));
+                return Ok(history);
             };
             if !unread::is_unreadable(&e) {
                 // It shows no fault of the index. What rests on that part fails by itself.
                 let why = crate::redact::redact(&e.to_string());
                 tracing::warn!(%why, "the evidence index is not checked");
-                return Ok((history, false));
+                history.verify_index = true;
+                return Ok(history);
             }
             // Another instance can have made a new root since, and taken the old parts away.
             let now = hub.doc_get(HEAD).await?;
@@ -794,7 +795,7 @@ impl History {
                 let mut latest = Self::saved(hub, figures).await?;
                 latest.verify_index = true;
                 tracing::warn!("evidence index keeps changing, verification deferred");
-                return Ok((latest, true));
+                return Ok(latest);
             }
         }
     }
@@ -802,14 +803,14 @@ impl History {
     /// [Self::load], where a head that cannot be read, or a page or a part of the index
     /// that it rests on, is made anew first.
     pub async fn reload(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
-        let (mut history, deferred) = Self::checked(hub, figures).await?;
-        if !deferred {
+        let mut history = Self::checked(hub, figures).await?;
+        if !history.verify_index {
             history.try_recovery().await?;
         }
         Ok(history)
     }
 
-    async fn checked(hub: Arc<dyn Hub>, figures: &Figures) -> Result<(Self, bool)> {
+    async fn checked(hub: Arc<dyn Hub>, figures: &Figures) -> Result<Self> {
         let why = match Self::whole(hub.clone(), figures).await {
             Err(e) if e.is::<Remade>() => return Err(e),
             Err(why) if unread::is_unreadable(&why) => why,
@@ -822,13 +823,22 @@ impl History {
             Err(e) => return Err(e.context(format!("{why:#}, and it is not rebuilt"))),
         };
         let mut history = Self::saved(hub, figures).await?;
+        // A competing write does not prove that its index was repaired.
+        history.verify_index = mended.is_none();
         history.mended = mended;
-        Ok((history, false))
+        Ok(history)
     }
 
     /// The document that was made anew for this one, and what the health check says of it.
     pub(crate) fn mended(&self) -> Option<(&'static str, &str)> {
         self.mended.as_deref().map(|how| (HEAD, how))
+    }
+
+    pub(crate) fn report_mend(&mut self, registry: &unread::Mended) {
+        if let Some((name, how)) = self.mended() {
+            registry.add(name, how);
+            self.mended = None;
+        }
     }
 
     /// A page is written before the head that counts it. A row the head does
@@ -843,9 +853,9 @@ impl History {
     /// A racing delivery also reloads the copy. Keep the retained read across
     /// that replacement, just as for a conflict on the marker itself.
     pub(crate) async fn refresh(&mut self, figures: &Figures) -> Result<()> {
-        let (saved, deferred) = Self::checked(self.hub.clone(), figures).await?;
+        let saved = Self::checked(self.hub.clone(), figures).await?;
         self.adopt(saved)?;
-        if !deferred {
+        if !self.verify_index {
             self.try_recovery().await?;
         }
         Ok(())
