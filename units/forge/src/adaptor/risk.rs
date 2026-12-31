@@ -4,7 +4,7 @@
 //! that makes every attempt: it writes `refreshing`, reads the forge, and commits
 //! what it read at that revision. A document is current only after that second write.
 use super::{ForgejoForge, Ingress, figures::Source, read::pause, read::transient_lookup, ready};
-use crate::{MAX_JSON, invalid};
+use crate::MAX_JSON;
 use chrono::SecondsFormat;
 pub(super) use evidence::closes;
 use evidence::{Evidence, IssueRef, Seen, Visit};
@@ -896,9 +896,7 @@ pub(super) fn see(doc: &mut Value, who: &Value, label: &str) {
 
 /// Before the first event is published: which issues each document has.
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
-    let hub = ingress.hub.as_ref();
-    let unread = |_| invalid("could not read the retained documents");
-    for (full, pr, issue) in ready::bindings(hub).await? {
+    for (full, pr, issue) in ready::indexed(ingress).await? {
         // Another owner's repository can have the same bare name.
         if let Some(repo) = ingress.repos.get(&full.to_ascii_lowercase()) {
             for queue in ingress.docs.all() {
@@ -908,8 +906,8 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
         }
     }
     for queue in ingress.docs.all() {
-        for key in hub.doc_keys(queue.kind.prefix()).await.map_err(unread)? {
-            let Some(doc) = hub.doc_get(&key).await.map_err(unread)? else {
+        for key in ingress.list(queue.kind.prefix()).await? {
+            let Some(doc) = ingress.get(&key).await? else {
                 continue;
             };
             // Also one of a repository that is no longer configured: it must not
@@ -928,8 +926,8 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
 /// Before the first request is answered: no document from before the stop is
 /// current any more. The worker then makes the attempts.
 pub(super) async fn start(ingress: &Ingress) -> crate::Result<()> {
-    let hub = ingress.hub.as_ref();
-    let unread = |_| invalid("could not begin the refreshes");
+    let hub = &super::later::ServiceHub::startup(ingress);
+    let unread = |_| hub.failure("could not begin the refreshes");
     let causes = BTreeSet::from([Cause::Start]);
     for queue in ingress.docs.all() {
         let targets = {

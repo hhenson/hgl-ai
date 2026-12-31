@@ -27,6 +27,7 @@ impl Unit for Reader {
         checks.push(self.0.docs.risk.check());
         checks.push(self.0.docs.review.check());
         checks.push(self.0.pulls.check());
+        checks.extend(self.0.snapshots.checks());
         checks.push(self.0.tiers.check());
         checks.push(self.0.landings.check());
         checks.push(self.0.decisions.check());
@@ -156,7 +157,91 @@ pub(super) async fn pause(hub: &dyn Hub, seconds: i64) {
 /// that always leaves another.
 pub(super) type Deferred = Turns<(String, u64)>;
 
+type Item = (String, u64);
+#[derive(Default)]
+pub(super) struct Snapshots(
+    std::sync::Mutex<std::collections::BTreeMap<Item, (String, hgl_ai_kit::Time)>>,
+);
+
+impl Snapshots {
+    pub(super) fn checks(&self) -> Vec<hgl_ai_kit::Check> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|((repo, number), (why, at))| {
+                hgl_ai_kit::Check::warn(
+                    format!("snapshot-{repo}-{number}"),
+                    format!("{repo}#{number}: {why}, retry at {at}"),
+                    "check forge access and the hub",
+                )
+            })
+            .collect()
+    }
+
+    fn failed(&self, item: Item, why: String, at: hgl_ai_kit::Time) {
+        let mut items = self.0.lock().unwrap();
+        if items.get(&item).is_none_or(|old| old.0 != why) {
+            tracing::warn!(repo=%item.0, number=item.1,%why,%at,"deferring forge snapshot");
+        }
+        items.insert(item, (why, at));
+    }
+}
+
+// A snapshot spans several helpers that normally return only a webhook status.
+// Scope the diagnostic to this attempt, including concurrent reads of the same item.
+tokio::task_local! {
+    static PROVIDER: std::cell::RefCell<Option<String>>;
+}
+
+pub(super) fn provider_error(error: Error) -> StatusCode {
+    remember(&error);
+    StatusCode::BAD_GATEWAY
+}
+
+pub(super) fn remember(error: &Error) {
+    let _ = PROVIDER
+        .try_with(|reason| reason.replace(Some(hgl_ai_kit::redact::redact(&error.to_string()))));
+}
+
 impl Ingress {
+    async fn snapshot_attempt(
+        &self,
+        hub: &dyn Hub,
+        repo: &ForgejoForge,
+        number: u64,
+        delay: i64,
+    ) -> std::result::Result<(), StatusCode> {
+        PROVIDER
+            .scope(Default::default(), async {
+                let result = self.read(hub, repo, number, None).await;
+                let item = (repo.repo.clone(), number);
+                match result {
+                    Err(status)
+                        if !matches!(
+                            status,
+                            StatusCode::NOT_FOUND | StatusCode::PAYLOAD_TOO_LARGE
+                        ) =>
+                    {
+                        let why = PROVIDER
+                            .with(|r| r.take())
+                            .unwrap_or_else(|| cause(status).to_owned());
+                        self.snapshots.failed(
+                            item,
+                            why,
+                            hub.clock().now() + chrono::Duration::seconds(delay),
+                        );
+                    }
+                    Err(StatusCode::NOT_FOUND) => (),
+                    _ => {
+                        self.snapshots.0.lock().unwrap().remove(&item);
+                    }
+                }
+                result
+            })
+            .await
+    }
+
     pub(super) fn defer(&self, repo: &ForgejoForge, number: u64) {
         self.deferred.put((repo.repo.clone(), number), ());
     }
@@ -211,23 +296,21 @@ impl Ingress {
 
     pub(super) async fn reconcile(&self) -> Result<Vec<(&ForgejoForge, u64)>> {
         let mut deferred = Vec::new();
-        let hub = self.hub.as_ref();
-        for key in hub
-            .doc_keys(record::PENDING)
-            .await
-            .map_err(|_| invalid("could not list pending forge records"))?
-        {
+        let hub = &super::later::ServiceHub::startup(self);
+        for key in self.outstanding(record::PENDING).await? {
             let _guard = self.lock(&key).await;
             // Start the kit even if a prior unskip lost its lease. Its
             // redelivered override must finish that PR on a fenced hub.
-            match record::resume(hub, &self.docs, &key).await {
+            let Some(doc) = self.get(&key).await?.filter(|d| !d.value.is_null()) else {
+                self.retire(&key).await?;
+                continue;
+            };
+            match record::resume_doc(hub, &self.docs, &key, doc).await {
                 Ok(_) | Err(StatusCode::LOCKED) => (),
-                Err(_) => return Err(invalid("could not replay pending forge records")),
+                Err(status) => return Err(hub.failure(format!("could not replay {key}: {status}"))),
             }
         }
-        let tracked = record::tracked(hub)
-            .await
-            .map_err(|_| invalid("could not list tracked forge records"))?;
+        let tracked = record::tracked(self).await?;
         for repo in self.repos.values() {
             let api = repo.repo_api(&repo.repo)?;
             // The issue endpoint includes pulls. Only take numbers from the list.
@@ -263,32 +346,35 @@ impl Ingress {
                 .filter(|(name, _)| *name == repo.repo)
                 .map(|(_, number)| *number)
                 .collect::<BTreeSet<_>>();
-            missed.extend(self.unpublished_bindings(hub, repo).await?);
+            missed.extend(
+                self.unpublished_bindings(hub, repo)
+                    .await
+                    .map_err(|err| hub.failure(err))?,
+            );
             missed.retain(|number| !listed.contains(number));
             for number in listed.into_iter().chain(missed) {
                 // One that is still to be closed after its landing is read then.
                 if self.landings.holds(&repo.repo, number) {
                     continue;
                 }
-                match self.read(hub, repo, number, None).await {
+                match self.snapshot_attempt(hub, repo, number, 0).await {
                     Ok(()) => (),
                     Err(StatusCode::NOT_FOUND) => {
                         self.untrack_gone(hub, repo, number)
                             .await
-                            .map_err(|_| invalid("could not drop a tracked forge record"))?;
+                            .map_err(|_| hub.failure("could not drop a tracked forge record"))?;
                     }
                     Err(StatusCode::LOCKED) => deferred.push((repo, number)),
                     // A provider read (including ref activity for a moved
                     // PR) can fail independently of the open list. Retry
                     // that item from scratch after the workers start.
                     Err(StatusCode::BAD_GATEWAY | sync::NO_PUSH) => {
-                        tracing::warn!(repo=%repo.repo, number, "deferring forge snapshot");
                         deferred.push((repo, number));
                     }
                     Err(StatusCode::PAYLOAD_TOO_LARGE) => {
                         tracing::error!(number, "forge snapshot exceeds the hub message limit")
                     }
-                    Err(_) => return Err(invalid("could not reconcile a forge record")),
+                    Err(_) => return Err(hub.failure("could not reconcile a forge record")),
                 }
             }
         }
@@ -337,7 +423,13 @@ impl Ingress {
         tracing::warn!(repo=%repo.repo, number, "tracked forge item is gone");
         self.landings.closed(&repo.repo, number);
         let _guard = self.lock(&record::key(&repo.repo, number)).await;
-        record::untrack(hub, &repo.repo, number).await
+        record::untrack(hub, &repo.repo, number).await?;
+        self.snapshots
+            .0
+            .lock()
+            .unwrap()
+            .remove(&(repo.repo.clone(), number));
+        Ok(())
     }
 
     // Only the identity is deferred. The startup snapshot can itself
@@ -346,16 +438,25 @@ impl Ingress {
         let hub = self.hub.as_ref();
         let key = record::key(&repo.repo, number);
         let item = (repo.repo.clone(), number);
+        let mut delay = 1;
         loop {
+            let failed = |why: &str| {
+                self.snapshots.failed(
+                    item.clone(),
+                    why.to_owned(),
+                    hub.clock().now() + chrono::Duration::seconds(delay),
+                )
+            };
             if record::wait_for_unskip(hub, &key).await.is_ok() {
                 self.deferred.items().remove(&item);
-                let result = self.read(hub, repo, number, None).await;
+                let result = self.snapshot_attempt(hub, repo, number, delay).await;
                 match result {
                     Ok(()) => return,
                     Err(StatusCode::NOT_FOUND) => {
                         if self.untrack_gone(hub, repo, number).await.is_ok() {
                             return;
                         }
+                        failed("could not untrack the deleted item on the hub");
                     }
                     Err(StatusCode::PAYLOAD_TOO_LARGE) => {
                         tracing::error!(number, "forge snapshot exceeds the hub message limit");
@@ -374,8 +475,11 @@ impl Ingress {
                 if result == Err(StatusCode::LOCKED) {
                     continue;
                 }
+            } else {
+                failed("could not check unskip progress on the hub");
             }
-            backoff(hub).await;
+            pause(hub, delay).await;
+            delay = (delay * 2).min(self.pulls.retry_cap());
         }
     }
 
@@ -406,7 +510,7 @@ impl Ingress {
         let fetch = async || -> std::result::Result<Value, StatusCode> {
             repo.get_opt("issue", &format!("{api}/issues/{number}"), MAX_JSON)
                 .await
-                .map_err(|_| fail)?
+                .map_err(provider_error)?
                 .ok_or(StatusCode::NOT_FOUND)
         };
         let revision = async || {
@@ -445,7 +549,7 @@ impl Ingress {
             && facts.iter().any(opened)
             && landings::left_open(self, repo, number)
                 .await
-                .map_err(|_| fail)?
+                .map_err(provider_error)?
         {
             facts.retain(|fact| !opened(fact));
         }
@@ -520,7 +624,7 @@ impl Ingress {
             let merged = repo
                 .read_merge_fact(number, &self.main_branch)
                 .await
-                .map_err(|_| fail)?
+                .map_err(provider_error)?
                 .ok_or(fail)?;
             return Ok((vec![merged], Value::Null));
         }
@@ -629,7 +733,10 @@ impl Ingress {
         let number = kind.number(payload)?;
         let api = repo.repo_api(&repo.repo).map_err(|_| fail)?;
         let path = format!("{api}/issues/{number}/comments");
-        let mut rows = repo.list("issue comments", &path).await.map_err(|_| fail)?;
+        let mut rows = repo
+            .list("issue comments", &path)
+            .await
+            .map_err(provider_error)?;
         rows.sort_by_key(|row| row["id"].as_u64());
         let mut events = Vec::new();
         for row in &rows {
@@ -661,7 +768,7 @@ impl Ingress {
         let item = repo
             .pr_value(&repo.repo, number, MAX_JSON)
             .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            .map_err(provider_error)?;
         if item["number"] == number
             && item["state"] == "open"
             && let Some(head) = crate::sha_at(&item, "/head/sha")
