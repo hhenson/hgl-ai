@@ -17,6 +17,62 @@ pub(super) struct Feed<'a> {
     pull: &'a Value,
     /// The most bytes that one walk reads.
     limit: usize,
+    pages: usize,
+}
+
+// Page numbers are offsets into a moving list. Remember the last complete
+// row so that a changed total cannot cause a gap or count a push twice.
+#[derive(Default)]
+struct Cursor {
+    last: Option<(u64, Value)>,
+    total: Option<usize>,
+    width: usize,
+    remaining: usize,
+    seeking: bool,
+    page: usize,
+}
+
+impl Cursor {
+    // None asks for another page before any row can be accepted.
+    fn resume(
+        &mut self,
+        total: usize,
+        rows: &[Value],
+        ids: &[u64],
+    ) -> Result<Option<usize>, &'static str> {
+        let changed = self.total.replace(total).is_some_and(|old| old != total);
+        let mut start = 0;
+        if let Some((id, cursor)) = &self.last {
+            if changed || self.seeking || ids.first().is_some_and(|first| first >= id) {
+                self.seeking = true;
+                let offset = ids.partition_point(|row| row > id);
+                if ids.get(offset) == Some(id) {
+                    if &rows[offset] != cursor {
+                        return Err("activity changed at page boundary");
+                    }
+                    start = offset + 1;
+                    self.seeking = false;
+                    self.remaining = total.saturating_sub((self.page - 1) * self.width + start);
+                } else if offset == 0 && self.page > 1 {
+                    self.page -= 1;
+                    return Ok(None);
+                } else if offset == rows.len() && !rows.is_empty() {
+                    self.page += 1;
+                    return Ok(None);
+                } else {
+                    return Err("missing activity at page boundary");
+                }
+            }
+        } else {
+            self.width = rows.len();
+            self.remaining = total;
+        }
+        let (&id, row) = ids.last().zip(rows.last()).ok_or("empty page")?;
+        self.last = Some((id, row.clone()));
+        self.remaining = self.remaining.saturating_sub(rows.len() - start);
+        self.page += 1;
+        Ok(Some(start))
+    }
 }
 
 struct History {
@@ -173,7 +229,7 @@ pub(in crate::adaptor) async fn opening_head(
     pr: u64,
     pull: &Value,
 ) -> Result<String, StatusCode> {
-    let feed = Feed::new(repo, pr, pull)?;
+    let mut feed = Feed::new(repo, pr, pull)?;
     Ok(feed.opened(None, &Origin::default()).await?.initial)
 }
 
@@ -189,7 +245,7 @@ pub(in crate::adaptor) async fn reopen_boundary(
     if !local_head(repo, pull) {
         return Ok(None);
     }
-    let feed = Feed::new(repo, pr, pull)?;
+    let mut feed = Feed::new(repo, pr, pull)?;
     let timeline = super::timeline(repo, &feed.api, pr).await?;
     let mut rows = timeline
         .as_array()
@@ -365,18 +421,22 @@ impl<'a> Feed<'a> {
             opener: super::actor(&pull["user"]).ok_or(UPSTREAM)?,
             pull,
             limit: MAX_LIST,
+            pages: 0,
         })
     }
 
     async fn opened(
-        &self,
+        &mut self,
         timeline: Option<&Value>,
         origin: &Origin,
     ) -> Result<Opened, StatusCode> {
         let history = self.history(origin.anchor.as_ref()).await?;
+        let failed = |status: &StatusCode| {
+            tracing::warn!(repo=%self.repo.repo, pr=self.pr, pages=self.pages, %status, "could not establish the opening head");
+        };
         let known = origin.empty.is_some() || origin.opening.is_some();
         if !history.cut && (history.before.is_some() || known) {
-            return history.reconcile(origin, None);
+            return history.reconcile(origin, None).inspect_err(failed);
         }
         let read;
         let timeline = if let Some(timeline) = timeline {
@@ -394,14 +454,16 @@ impl<'a> Feed<'a> {
                 row["type"] == "close" && row["id"].as_u64().is_none_or(|id| id > anchor.push)
             })
         {
-            return Err(UPSTREAM);
+            return Err(self.failed("read cut before closure"));
         }
         let opening = opening_row(timeline, self.pull, self.opener);
-        history.reconcile(origin, opening.as_deref())
+        history
+            .reconcile(origin, opening.as_deref())
+            .inspect_err(failed)
     }
 
     pub(super) async fn prove_first_push(
-        &self,
+        &mut self,
         timeline: &Value,
         mut origin: Origin,
         after_reopen: bool,
@@ -428,7 +490,7 @@ impl<'a> Feed<'a> {
     // an earlier B. Check the full chain of ref updates and match every
     // PR push in order before using the final ID for a binding.
     pub(super) async fn prove_current(
-        &self,
+        &mut self,
         timeline: &Value,
         targets: &[Target],
         progress: &super::Progress,
@@ -459,9 +521,10 @@ impl<'a> Feed<'a> {
         for (index, action) in updates.iter().enumerate() {
             let tip = tips.last().ok_or(UPSTREAM)?;
             // Every later history has this row too, so another push does not help.
-            edge(action).ok_or(UPSTREAM)?;
+            edge(action).ok_or_else(|| self.failed("invalid push range"))?;
             let next = transition(action, tip).map_err(|_| {
                 // Rows past the read limit are unread, not missing.
+                self.failed("disconnected push range");
                 let later = &updates[index + 1..];
                 let hole = (!feed.cut).then(|| hole(action, tip, later)).flatten();
                 hole.map_or(Unplaced::Unproved, Unplaced::Hole)
@@ -470,13 +533,17 @@ impl<'a> Feed<'a> {
         }
         let tip = tips.last().ok_or(UPSTREAM)?;
         if pull["head"]["sha"] != *tip {
+            self.failed("feed tip differs from live head");
             return Err(Unplaced::Unproved);
         }
         let (positions, lost_rows) = match positions(&tips, &feed, targets, progress) {
             Ok(positions) => (positions, false),
             Err(_) => positions_with_lost_rows(&tips, &feed, targets, progress)
                 .map(|positions| (positions, true))
-                .ok_or(Unplaced::Unproved)?,
+                .ok_or_else(|| {
+                    self.failed("timeline does not match activity");
+                    Unplaced::Unproved
+                })?,
         };
         let anchor = feed.anchor(&tips, targets, &positions, matched_push, lost_rows);
         let mut remaining = targets.iter().zip(positions).peekable();
@@ -560,17 +627,24 @@ impl<'a> Feed<'a> {
         Ok(issue.and_then(|issue| super::date(&issue["created_at"])))
     }
 
+    fn failed(&self, reason: &'static str) -> StatusCode {
+        tracing::warn!(repo=%self.repo.repo, pr=self.pr, pages=self.pages, reason, "branch activity read failed");
+        UPSTREAM
+    }
+
     // Read the newest-first feed through the last ref activity before
     // creation, or to the anchor. Rows that arrive during the read move the
     // older ones to later pages: go on after the last row that was taken, so
     // that no move is counted twice. The read shows the feed as its first page
     // found it.
-    async fn history(&self, anchor: Option<&Anchor>) -> Result<History, StatusCode> {
+    async fn history(&mut self, anchor: Option<&Anchor>) -> Result<History, StatusCode> {
         // The base repo token only reads the configured repository's own feed.
         if !local_head(self.repo, self.pull) {
-            return Err(UPSTREAM);
+            return Err(self.failed("head outside repository"));
         }
-        let branch = self.pull["head"]["ref"].as_str().ok_or(UPSTREAM)?;
+        let branch = self.pull["head"]["ref"]
+            .as_str()
+            .ok_or_else(|| self.failed("missing branch"))?;
         let reference = format!("refs/heads/{branch}");
         let number = self.pr.to_string();
         let mut found = History {
@@ -592,24 +666,24 @@ impl<'a> Feed<'a> {
         // The branch's own creation has an empty row. No push precedes it.
         let mut born = false;
         let mut passed = false;
-        let mut last_id: Option<u64> = None;
-        let mut count = 0;
+        let mut cursor = Cursor {
+            page: 1,
+            ..Default::default()
+        };
         let mut bytes = 0usize;
-        // The length of the feed at the first page and at the last one.
-        let mut size = None;
-        let mut newest = None;
-        // The last row taken, while a page can still repeat rows up to it.
-        let mut repeated = None;
-        // No row of the PR is from before it was made.
+        self.pages = 0;
+        let mut limit = "page limit";
         let made = super::date(&self.pull["created_at"]);
         let mut task = None;
         let mut opened_on = 0;
-        for page in 1..=http::MAX_PAGES {
-            // The branch's own rows are mostly just before the PR's. If a whole
-            // page has none, they can be missing: end at the task's creation.
-            if opened && page == opened_on + 2 {
-                task = self.task_made().await?;
+        while self.pages < http::MAX_PAGES {
+            self.pages += 1;
+            let pages = self.pages;
+            let failed = |reason| self.failed(reason);
+            if opened && pages == opened_on + 2 {
+                task = self.task_made().await.map_err(|_| failed("task lookup"))?;
             }
+            let page = cursor.page;
             let url = self.repo.url(&format!(
                 "{}/activities/feeds?page={page}&limit={PAGE_LIMIT}",
                 self.api
@@ -618,50 +692,34 @@ impl<'a> Feed<'a> {
                 .repo
                 .fetch(&url, http::JSON, MAX_JSON, "adaptor PR ref activity")
                 .await
-                .map_err(|_| UPSTREAM)?
-                .ok_or(UPSTREAM)?;
+                .map_err(|_| failed("page request"))?
+                .ok_or_else(|| failed("missing page"))?;
             let total = reply
                 .header("x-total-count")
                 .and_then(|count| count.parse::<usize>().ok())
-                .ok_or(UPSTREAM)?;
+                .ok_or_else(|| failed("invalid total"))?;
             bytes = bytes.saturating_add(reply.body.len());
-            let size = *size.get_or_insert(total);
-            match newest.replace(total) {
-                Some(old) if old > total => return Err(UPSTREAM),
-                Some(old) if old < total => repeated = last_id,
-                _ => (),
-            }
             if bytes > self.limit {
+                limit = "byte limit";
                 break;
             }
-            let rows: Vec<Value> = serde_json::from_str(&reply.body).map_err(|_| UPSTREAM)?;
-            if rows.is_empty() {
-                return Err(UPSTREAM);
+            let rows: Vec<Value> =
+                serde_json::from_str(&reply.body).map_err(|_| failed("invalid page"))?;
+            let ids = rows
+                .iter()
+                .map(|row| row["id"].as_u64().filter(|id| *id > 0))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| failed("invalid activity ID"))?;
+            if ids.windows(2).any(|pair| pair[0] <= pair[1]) {
+                return Err(failed("activity IDs out of order"));
             }
-            if page == 1 {
-                found.recent = rows
-                    .last()
-                    .and_then(|row| row["id"].as_u64())
-                    .ok_or(UPSTREAM)?;
+            let Some(start) = cursor.resume(total, &rows, &ids).map_err(failed)? else {
+                continue;
+            };
+            if pages == 1 {
+                found.recent = *ids.last().ok_or_else(|| failed("empty first page"))?;
             }
-            for row in rows {
-                let id = row["id"].as_u64().filter(|id| *id > 0).ok_or(UPSTREAM)?;
-                if let Some(last) = repeated {
-                    if id < last {
-                        return Err(UPSTREAM);
-                    }
-                    if id == last {
-                        repeated = None;
-                    }
-                    continue;
-                }
-                count += 1;
-                if count > size {
-                    return Err(UPSTREAM);
-                }
-                if last_id.replace(id).is_some_and(|last| last <= id) {
-                    return Err(UPSTREAM);
-                }
+            for (row, id) in rows.into_iter().zip(ids).skip(start) {
                 passed = anchor.is_some_and(|anchor| id <= anchor.activity);
                 // Only the close of a reopen above the anchor is still wanted.
                 if passed && pending_reopen.is_none() {
@@ -673,7 +731,7 @@ impl<'a> Feed<'a> {
                     && at < since
                 {
                     if !opened {
-                        return Err(UPSTREAM);
+                        return Err(failed("missing PR creation"));
                     }
                     found.whole = true;
                     return finish(found);
@@ -696,7 +754,7 @@ impl<'a> Feed<'a> {
                         && close < reopen
                         && found.reopens.insert((close, reopen), action).is_some()
                     {
-                        return Err(UPSTREAM);
+                        return Err(failed("duplicate reopen"));
                     }
                 } else if passed {
                     continue;
@@ -705,10 +763,10 @@ impl<'a> Feed<'a> {
                     && this_pr()
                 {
                     if opened {
-                        return Err(UPSTREAM);
+                        return Err(failed("duplicate PR creation"));
                     }
                     opened = true;
-                    opened_on = page;
+                    opened_on = pages;
                     found.settled = id;
                     if born {
                         return finish(found);
@@ -717,16 +775,20 @@ impl<'a> Feed<'a> {
                     // An older row now belongs to a branch that was deleted
                     // and made again. Its updates do not form one history.
                     if born {
-                        return Err(UPSTREAM);
+                        return Err(failed("recreated branch"));
                     }
                     if row["op_type"] == "commit_repo" && row["content"] == "" {
+                        if anchor.is_some() {
+                            return Err(failed("branch created after anchor"));
+                        }
                         born = true;
                         if opened {
                             return finish(found);
                         }
                     } else if opened {
-                        let prior = push(&row).ok_or(UPSTREAM)?;
-                        let initial = sha_at(&prior, "/HeadCommit/Sha1").ok_or(UPSTREAM)?;
+                        let prior = push(&row).ok_or_else(|| failed("invalid opening push"))?;
+                        let initial = sha_at(&prior, "/HeadCommit/Sha1")
+                            .ok_or_else(|| failed("invalid opening head"))?;
                         found.before = Some(initial.to_owned());
                         return finish(found);
                     } else {
@@ -734,16 +796,17 @@ impl<'a> Feed<'a> {
                     }
                 }
             }
-            if count == size {
+            if cursor.remaining == 0 {
                 if opened {
                     found.whole = true;
                     return finish(found);
                 }
+                limit = "end of feed before opening or anchor";
                 break;
             }
         }
-        if anchor.is_none() {
-            return Err(UPSTREAM);
+        if anchor.is_none() || cursor.seeking {
+            return Err(self.failed(limit));
         }
         found.cut = !passed;
         finish(found)
@@ -759,7 +822,7 @@ pub(in crate::adaptor) async fn activity_position(
     pull: &Value,
     origin: &Origin,
 ) -> Result<(u64, u64, Option<String>), StatusCode> {
-    let feed = Feed::new(repo, pr, pull)?;
+    let mut feed = Feed::new(repo, pr, pull)?;
     let opened = feed.opened(None, origin).await?;
     let mut tip = opened.initial;
     let mut position = if pull["head"]["sha"] == tip {
@@ -820,7 +883,7 @@ fn push(action: &Value) -> Option<Value> {
     serde_json::from_str(action["content"].as_str()?).ok()
 }
 
-fn local_head(repo: &ForgejoForge, pull: &Value) -> bool {
+pub(in crate::adaptor) fn local_head(repo: &ForgejoForge, pull: &Value) -> bool {
     pull["head"]["repo"]["full_name"]
         .as_str()
         .is_some_and(|name| name.eq_ignore_ascii_case(&repo.full(&repo.repo)))
@@ -915,6 +978,50 @@ mod tests {
         ] {
             assert_eq!(cut(updates, rows(&more), head).await, None, "{more:?}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shrinking_feed_resumes_at_the_same_row_or_rejects_a_changed_one() {
+        let path = |page| format!("repos/Owner/alpha/activities/feeds?page={page}&limit=50");
+        let pull = json!({"user":{"id":7},"head":{"sha":B,"ref":"work",
+            "repo":{"full_name":"Owner/alpha"}}});
+        let made = json!({"id":12, "op_type":"create_pull_request", "act_user_id":7,
+            "content":"[\"7\",\"Task\"]"});
+        for changed in [false, true] {
+            let update = action(13, A, B);
+            let repeated = if changed {
+                action(13, C, B)
+            } else {
+                update.clone()
+            };
+            let first = json!([{"id":14}, update]);
+            let second = json!([action(11, C, A)]);
+            let script = Scripted::new("https://forge.example.test/api/v1")
+                .page(&path(1), &first.to_string(), 4, None)
+                .page(&path(2), &second.to_string(), 3, None)
+                .page(&path(1), &json!([repeated, made]).to_string(), 3, None)
+                .page(&path(2), &second.to_string(), 3, None);
+            let repo = provider(Arc::new(script));
+            let read = opening_head(&repo, 7, &pull).await;
+            assert_eq!(read, if changed { Err(UPSTREAM) } else { Ok(A.into()) });
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_branch_created_again_after_the_anchor_is_not_a_continuation() {
+        let mut born = action(14, B, B);
+        born["content"] = json!("");
+        let (repo, pull, seen) = restart(
+            json!({"through":82,"updates":1,"moves":[],
+                   "anchor":{"activity":13,"head":B,"updates":1,"push":82}}),
+            C,
+            json!([push(82, B), push(83, C)]),
+            vec![action(15, B, C), born, action(13, A, B)],
+        );
+        assert_eq!(
+            current_position(&repo, 7, &pull, &seen, true, None).await,
+            Err(UPSTREAM)
+        );
     }
 
     // The pusher's rows are not shown, so nothing before the PR ends the read.

@@ -246,3 +246,54 @@ async fn a_start_goes_on_past_an_open_pull_request_with_an_unseen_pusher() {
     assert_eq!(read, Ok(()));
     assert_eq!(snapshots(&bus).len(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_scan_warms_a_moving_feed_before_ready_even_across_restart() {
+    let (bus, state, ingress) = opened().await;
+    let key = format!(
+        "doc.forge.last.{}",
+        crate::fact::digest(&("demo", None::<u64>, 40, "open"))
+    );
+    let hub = ingress.hub.as_ref();
+    let mut doc = hub.doc_get(&key).await.unwrap().unwrap();
+    doc.value["progress"]
+        .as_object_mut()
+        .unwrap()
+        .remove("anchor");
+    hub.doc_update(&key, doc.value, doc.revision).await.unwrap();
+    state.lock().unwrap().growing = Some(30_000);
+    let scan = start(&bus, &state);
+    assert!(scan.reconcile().await.unwrap().is_empty());
+    assert_eq!(state.lock().unwrap().growing, Some(30_000));
+    record::anchors::once(&scan).await;
+    assert!(state.lock().unwrap().growing.unwrap() > 30_600);
+    assert!(hub.doc_get(&key).await.unwrap().unwrap().value["progress"]["anchor"].is_object());
+    // A second pass covers the rows that arrived during the first.
+    record::anchors::once(&scan).await;
+    let before = state.lock().unwrap().growing.unwrap();
+    state.lock().unwrap().growing_push = Some(before);
+    push_and_bind(&bus, &state).await;
+    let pages = state.lock().unwrap().growing.unwrap() - before;
+    assert!((1..=2).contains(&pages), "{pages}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_sight_saves_history_without_claiming_the_pr_or_spending_a_push() {
+    let (bus, _) = MemoryHub::scripted();
+    let mut forge = Forge::default();
+    forge.pulls.push(pull(40, BRANCH));
+    forge.unrelated = 120;
+    let state = Arc::new(StdMutex::new(forge));
+    let scan = start(&bus, &state);
+    assert!(scan.reconcile().await.unwrap().is_empty());
+    record::anchors::once(&scan).await;
+    let restarted = start(&bus, &state);
+    let repo = restarted.repos.values().next().unwrap();
+    let hub = restarted.hub.as_ref();
+    let published = record::published(hub, repo, 40).await.unwrap().unwrap();
+    assert_eq!(published.push, 0);
+    assert!(published.progress.is_none());
+    let origin = record::saved_origin(hub, repo, 40).await.unwrap();
+    assert!(origin.anchor.is_some());
+    assert_eq!(snapshots(&bus).len(), 1);
+}

@@ -197,6 +197,7 @@ struct Ingress {
     order: [Mutex<()>; 64],
     docs: risk::Documents,
     deferred: read::Deferred,
+    anchors: read::Deferred,
     kept: resend::Kept,
     pulls: pulls::Pulls,
     tiers: tiers::Tiers,
@@ -358,6 +359,7 @@ impl Receiver {
                 hub,
                 stats: Arc::default(),
                 deferred: Default::default(),
+                anchors: Default::default(),
                 kept: Default::default(),
                 order: std::array::from_fn(|_| Mutex::new(())),
             }),
@@ -445,6 +447,8 @@ async fn work(
     ingress: Arc<Ingress>,
     mut stop: Pin<&mut impl Future<Output = ()>>,
 ) -> anyhow::Result<()> {
+    let mut histories = tokio::task::JoinSet::new();
+    histories.spawn(record::anchors::work(ingress.clone()));
     let read = async {
         // First what landed, so the scan does not report its issue as open.
         landings::once(&ingress).await;
@@ -506,6 +510,10 @@ async fn work(
     tokio::select! {
         result = &mut service => result?,
         () = &mut refreshes => anyhow::bail!("forge refresh stopped"),
+        Some(result) = histories.join_next() => {
+            result?;
+            anyhow::bail!("branch history worker stopped");
+        }
         Some(result) = workers.join_next() => {
             result?;
             anyhow::bail!("forge worker stopped");

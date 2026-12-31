@@ -44,6 +44,10 @@ impl<K: Ord + Clone, V> Turns<K, V> {
         self.wake.notify_one();
     }
 
+    pub(super) fn active(&self, key: &K) -> bool {
+        self.items().get(key).is_some_and(|turn| turn.taken)
+    }
+
     fn take(&self) -> Option<K> {
         let mut items = self.items();
         let (key, turn) = items.iter_mut().find(|(_, turn)| !turn.taken)?;

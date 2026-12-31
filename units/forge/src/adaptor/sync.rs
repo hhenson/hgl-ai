@@ -10,7 +10,7 @@ use super::super::{ForgejoForge, MAX_JSON};
 use super::normalize::id;
 
 mod creation;
-pub(super) use creation::{activity_position, opening_head, reopen_boundary};
+pub(super) use creation::{activity_position, local_head, opening_head, reopen_boundary};
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UPSTREAM: StatusCode = StatusCode::BAD_GATEWAY;
@@ -471,7 +471,7 @@ async fn pushes(
         {
             return Err(Unplaced::Unproved);
         }
-        let feed = creation::Feed::new(repo, pr, pull)?;
+        let mut feed = creation::Feed::new(repo, pr, pull)?;
         let proof = feed.prove_current(&timeline, &targets, progress).await?;
         let Some(proof) = proof.filter(|proof| {
             proof.updates > progress.updates || (!moved && proof.updates == progress.updates)
@@ -509,7 +509,7 @@ async fn pushes(
     {
         // Opening snapshots and genuine first pushes have the same timeline
         // shape. Corroborate a real ref update using the repository feed.
-        let feed = creation::Feed::new(repo, pr, pull)?;
+        let mut feed = creation::Feed::new(repo, pr, pull)?;
         feed.prove_first_push(&timeline, progress.origin(), after_reopen)
             .await?;
         exact.push((last, head.to_owned()));

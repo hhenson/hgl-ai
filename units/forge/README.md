@@ -352,8 +352,14 @@ later read stops there, so its cost does not grow with the age of the
 PR. The rows of the newest page are read again, since a row can appear
 late. If the read limit comes before the saved place, the timeline must
 show no closure since then and no push that the feed rows do not explain.
-A PR that was bound before this place was saved needs one full read.
-Rows that arrive during a read do not end it. A read with no saved place ends
+Scans and deliveries queue a background read for each open local PR.
+Periodic reads refresh it. The first walk catches up with a second pass
+and saves its place only if the PR cursor is unchanged. This spends no
+push receipt. Pending visits still need proof at publication.
+When a page moves, the reader finds the last row it took and continues
+after it. A changed row at that ID contradicts the read. The warning
+names the failure and the number of pages requested.
+A read with no saved place ends
 at the PR's creation if the PR's own row is missing, and at the creation of its
 task if the branch has no earlier row. A task's branch must not be older.
 

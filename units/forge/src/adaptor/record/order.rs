@@ -94,7 +94,14 @@ async fn legacy_head(
 pub(super) fn progress(cursor: &Value) -> Outcome<sync::Progress> {
     match cursor.get("progress") {
         Some(saved) => serde_json::from_value(saved.clone()).map_err(|_| BAD),
-        None => Ok(sync::Progress::default()),
+        None => Ok(sync::Progress {
+            anchor: cursor
+                .get("anchor")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+                .map_err(|_| BAD)?,
+            ..Default::default()
+        }),
     }
 }
 
@@ -219,6 +226,8 @@ pub(in crate::adaptor) async fn begin_claim(
         if seen.length_first.take().as_deref() == Some(head) {
             seen.activity_length = seen.activity_length.checked_sub(1).ok_or(BAD)?;
         }
+        // A scan may have counted this opening as an update.
+        seen.anchor = None;
         seen.empty_opening = Some(head.to_owned());
     }
     cursor["progress"] = json!(seen);
@@ -539,6 +548,9 @@ impl Record {
 
     pub(super) fn advance_progress(&self, previous: &Value, value: &mut Value) -> Outcome<()> {
         if self.about.issue.is_none() && previous.get("progress").is_none() {
+            if let Some(anchor) = previous.get("anchor") {
+                value["anchor"] = anchor.clone();
+            }
             return Ok(());
         }
         let mut seen = progress(previous)?;

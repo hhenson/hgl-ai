@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+pub(super) mod anchors;
 mod order;
 pub(super) use order::{Observation, begin_claim, observe_cursor, published, saved_origin};
 
