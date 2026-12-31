@@ -609,35 +609,6 @@ impl Trees {
         Ok(p.life()?.branch)
     }
 
-    /// The branch of a task that goes on at `head`, where neither the request nor this host
-    /// names it: the one that stands there on the forge. None where `main` has the head, so
-    /// the task has no work yet. Else its branch is not known, and no name is made up.
-    fn branch_at(&self, repo: &str, head: &str) -> Result<Option<String>> {
-        let _guard = self.lock_clone(repo)?;
-        let clone = self.ensure_clone(repo)?;
-        self.fetch_exact_head(&clone, self.layout.root(), repo, head)
-            .map_err(|error| TreeError::BranchBlocked(error.to_string()))?;
-        let (main, _) = self.pushed_heads(&clone, repo, "main")?;
-        if self.is_pushed(&clone, head, &[main])? {
-            return Ok(None);
-        }
-        let tips = self.remote_tips(&clone)?;
-        let mut there = tips.into_iter().filter(|(tip, _)| tip == head);
-        let found = match (there.next(), there.next()) {
-            (Some((_, branch)), None) => return Ok(Some(branch)),
-            (None, _) => "no branch",
-            _ => "more than one branch",
-        };
-        Err(TreeError::Refused(
-            "branch-unknown",
-            format!(
-                "the task's branch is not known on this host: the request names none, and {found} \
-                 on the forge stands at {head}. A turn on the task's last host records it, or \
-                 leave the task's branch alone at that commit"
-            ),
-        ))
-    }
-
     fn branch_for(
         &self,
         p: &Place,
@@ -650,19 +621,22 @@ impl Trees {
                 Some(b) => parse(b)?,
                 None => match self.own_branch(p, task)? {
                     Some(branch) => branch,
-                    None => {
-                        let at = match create["head"].as_str() {
-                            Some(head) => self.branch_at(&task.repo, head)?,
-                            None => None,
-                        };
-                        at.unwrap_or_else(|| {
-                            slug::branch_name(
-                                &self.remote.branch_prefix,
-                                task.issue,
-                                &slug::note_slug(title),
-                            )
-                        })
+                    // A resume head is of an earlier turn, which had a branch. No ref on the
+                    // forge proves whose it is, so no name is guessed or made up.
+                    None if create.get("head").is_some() => {
+                        return Err(TreeError::Refused(
+                            "branch-unknown",
+                            "the task goes on from an earlier turn, and neither the request nor \
+                             this host names its branch: the request must name it, or the task \
+                             goes back to the host that has its tree"
+                                .into(),
+                        ));
                     }
+                    None => slug::branch_name(
+                        &self.remote.branch_prefix,
+                        task.issue,
+                        &slug::note_slug(title),
+                    ),
                 },
             },
             Create::PullRequest { branch, .. } => branch.clone(),

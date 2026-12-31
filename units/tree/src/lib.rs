@@ -1963,17 +1963,12 @@ impl Trees {
     }
 
     fn remote_heads(&self, clone: &Path) -> Result<Vec<String>> {
-        let tips = self.remote_tips(clone)?;
-        Ok(tips.into_iter().map(|(_, branch)| branch).collect())
-    }
-
-    /// Each branch on origin, after the commit that it stands at.
-    fn remote_tips(&self, clone: &Path) -> Result<Vec<(String, String)>> {
         let out = self.git.run(clone, ["ls-remote", "--heads", "origin"])?;
         Ok(out
             .lines()
             .filter_map(|l| l.split_once('\t'))
-            .filter_map(|(tip, r)| Some((tip.to_string(), r.strip_prefix("refs/heads/")?.into())))
+            .filter_map(|(_, r)| r.strip_prefix("refs/heads/"))
+            .map(str::to_string)
             .collect())
     }
 

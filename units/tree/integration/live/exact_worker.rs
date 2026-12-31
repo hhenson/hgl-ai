@@ -133,39 +133,45 @@ fn exact_worker_starts_from_old_main_without_a_task_push() {
 
 /// hgl-ai#7381: the note of a failed turn gave the new place its branch name.
 #[test]
-fn a_moved_task_keeps_its_branch_or_is_refused_and_never_takes_a_name_from_the_title() {
+fn a_moved_task_needs_its_branch_named_whatever_the_forge_has_at_its_head() {
     let f = Fixture::new();
     f.topic();
     second_host(&f);
-    let mut ask = exact("topic", &f.head);
-    ask["create"].as_object_mut().unwrap().remove("branch");
-    ask["create"]["title"] = "a turn of yours failed, put this right".into();
-
+    let unnamed = |head: &str| {
+        let mut ask = exact("topic", head);
+        ask["create"].as_object_mut().unwrap().remove("branch");
+        ask["create"]["title"] = "a turn of yours failed, put this right".into();
+        ask
+    };
+    let refused = |ask| {
+        f.err(&["make"], ask, "branch-unknown");
+        assert!(!f.root.join("second/.tasks/demo-12/demo-12/src").exists());
+    };
+    // The task's own branch is alone at the head, which no one can tell from here.
+    refused(unnamed(&f.head));
+    // Its branch went on, and only another ref stays at the head.
     f.git
-        .run(&f.seed, ["push", "origin", "topic:refs/heads/other"])
+        .run(&f.seed, ["push", "origin", "topic:refs/heads/backup"])
         .unwrap();
-    f.err(&["make"], ask.clone(), "branch-unknown");
-    assert!(!f.root.join("second/.tasks/demo-12/demo-12/src").exists());
-    f.git
-        .run(&f.seed, ["push", "origin", ":refs/heads/other"])
-        .unwrap();
-    at(&f, &f.ok(&["make"], ask.clone()), "topic", &f.head);
-    f.free(SECOND_KEY, turn("impl"));
-
-    // The place stands: its own record names the branch, wherever the forge has it now.
     f.git.run(&f.seed, ["checkout", "topic"]).unwrap();
     commit(&f.git, &f.seed, "newer", "newer", "newer");
     f.git.run(&f.seed, ["push", "origin", "topic"]).unwrap();
-    at(&f, &f.ok(&["make"], ask), "topic", &f.head);
-}
+    refused(unnamed(&f.head));
+    // Its branch stands at a commit of main.
+    f.git
+        .run(&f.seed, ["push", "origin", "main:refs/heads/early"])
+        .unwrap();
+    refused(unnamed(&f.base));
 
-#[test]
-fn a_moved_task_without_work_takes_a_name_from_the_title() {
-    let f = Fixture::new();
-    second_host(&f);
-    let mut ask = exact("topic", &f.base);
-    ask["create"].as_object_mut().unwrap().remove("branch");
-    at(&f, &f.ok(&["make"], ask), "q12-fix", &f.base);
+    at(
+        &f,
+        &f.ok(&["make"], exact("topic", &f.head)),
+        "topic",
+        &f.head,
+    );
+    f.free(SECOND_KEY, turn("impl"));
+    // The place stands, and its record names the branch.
+    at(&f, &f.ok(&["make"], unnamed(&f.head)), "topic", &f.head);
 }
 
 #[test]
