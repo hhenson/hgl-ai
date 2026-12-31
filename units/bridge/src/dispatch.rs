@@ -768,6 +768,9 @@ impl SeatRt {
         } else if state.invalid {
             body["held"] = json!({"reason":passed::UNREAD,"queued":queued});
             "held"
+        } else if let Some(why) = self.barred(state) {
+            body["held"] = json!({"reason":why,"queued":queued});
+            "held"
         } else if deputy::is(&self.cfg) {
             let (status, held) = self.desk.status(state, &self.cfg, queued);
             if let Some(held) = held {
@@ -828,6 +831,10 @@ impl SeatRt {
             self.follow_ticks(bus, state).await?;
         }
         if self.retiring || self.running.is_some() || self.desk.forgetting {
+            return Ok(());
+        }
+        // No place has room. A `deliver` passes a hold, and gives no room.
+        if self.barred(state).is_some() {
             return Ok(());
         }
         if self.close_again(bus, state, opts, turns).await? {
@@ -1039,9 +1046,9 @@ impl SeatRt {
             return Ok(());
         }
         doc.save(bus, next.clone()).await?;
-        // A rule, the login's allowance or the reply's work changed during admission.
+        // A rule, the place, the login's allowance or the reply's work changed during admission.
         // Process it in watch order.
-        let changed = !current(bus, state.revision).await?
+        let changed = !state.basis(&self.cfg.name).stands(bus).await?
             || accounts::unheard(bus, &cfg.binding["account"]).await?
             || match &found {
                 Some(found) => {
@@ -1103,13 +1110,12 @@ impl SeatRt {
             topic: None,
             claims: None,
             login: cfg.binding["account"].clone(),
+            moved: false,
             decision,
             warning,
             ending: false,
         });
-        if deputy {
-            self.desk.started(&cfg.binding);
-        }
+        self.desk.started(&cfg.binding);
         let name = self.cfg.name.clone();
         let program = accounts::Program::roles(opts);
         if let Some(link) = &bus.link {

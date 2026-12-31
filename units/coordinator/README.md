@@ -1357,8 +1357,10 @@ Ready in the row. If the worker already has a note of the same cause at the
 same head, the next such refusal goes to the controller, whatever other causes
 came in between. The forge can state one refusal twice, to the operator and to the
 worker (#7278). Where both would go to the controller, it gets one note for that
-Ready and cause, and the other event makes no decision (#7358). A newer Ready
-at the same head is told anew. A refusal does not stop the review of a pull request that is
+Ready and cause, and the other event makes no decision, also when it is given
+again after a worker is bound (#7358). A row of an earlier version does not say what
+the controller has, so it is read once from the refusals in EVT and their notes. A
+newer Ready at the same head is told anew. A refusal does not stop the review of a pull request that is
 open at the same head.
 
 ### A worker that stands still
