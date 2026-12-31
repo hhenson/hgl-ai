@@ -111,19 +111,47 @@ fn a_fetch_retries_a_moved_ref_and_succeeds() {
     f.script.done();
 }
 
+/// The same case in the words of a newer Git (hgl-ai#7378).
+const OLD_VALUE: &str =
+    "error: fetching ref refs/remotes/origin/other failed: incorrect old value provided";
+
+#[test]
+fn a_clone_is_ready_after_its_fetch_met_another_one() {
+    for met in [1, 2] {
+        let f = fixture();
+        let clone = f.trees.layout.clone_dir(&f.file.repo).unwrap();
+        std::fs::create_dir_all(&clone).unwrap();
+        std::fs::write(clone.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        f.script.expect(&[
+            ("config --type=bool --get core.bare", 0, "true\n"),
+            ("remote get-url origin", 0, ""),
+            ("remote set-url origin", 0, ""),
+        ]);
+        for _ in 0..met {
+            f.script.expect_failure(FETCH, 1, OLD_VALUE);
+        }
+        f.script.expect(&[(FETCH, 0, "")]);
+        assert_eq!(f.trees.ensure_clone(&f.file.repo).unwrap(), clone);
+        f.script.done();
+    }
+}
+
 #[test]
 fn a_fetch_returns_the_fourth_lock_error() {
     let f = fixture();
     let clone = f.trees.layout.clone_dir(&f.file.repo).unwrap();
     let spec = "+refs/heads/topic:refs/remotes/origin/topic";
     let command = format!("{FETCH} {spec}");
-    for _ in 0..3 {
-        f.script.expect_failure(&command, 1, MOVED);
-    }
     let held = "error: cannot lock ref 'refs/remotes/origin/topic': File exists";
-    f.script.expect_failure(&command, 1, held);
-    let result = f.trees.fetch_origin(&clone, Some(spec));
-    assert!(matches!(result, Err(TreeError::Git { code: Some(1), stderr, .. }) if stderr == held));
+    for last in [held, OLD_VALUE] {
+        for met in [MOVED, OLD_VALUE, MOVED, last] {
+            f.script.expect_failure(&command, 1, met);
+        }
+        let result = f.trees.fetch_origin(&clone, Some(spec));
+        assert!(
+            matches!(result, Err(TreeError::Git { code: Some(1), stderr, .. }) if stderr == last)
+        );
+    }
     f.script.done();
 }
 
@@ -134,6 +162,8 @@ fn a_fetch_returns_other_errors_immediately() {
     for message in [
         "fatal: couldn't find remote ref refs/heads/topic",
         "remote: error: cannot lock ref 'refs/heads/topic'\nfatal: remote rejected fetch",
+        "remote: error: fetching ref refs/heads/topic failed: incorrect old value provided\nfatal: remote rejected fetch",
+        "error: fetching ref refs/remotes/origin/topic failed: refname conflict",
     ] {
         f.script.expect_failure(FETCH, 128, message);
         let result = f.trees.fetch_origin(&clone, None);
