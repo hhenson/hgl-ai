@@ -529,6 +529,8 @@ impl RunningTurn {
 }
 
 struct SeatRt {
+    // The last successful seat announcement, with the body used to detect changes.
+    announced: Option<(Time, Value)>,
     cfg: SeatConfig,
     _lock: Serving,
     activity: Activity,

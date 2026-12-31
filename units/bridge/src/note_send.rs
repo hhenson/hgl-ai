@@ -2864,6 +2864,7 @@ mod relay_tests {
                 // Private: SeatRt::beat strips it from evt.bridge.seat.
                 let dir = tempfile::tempdir().unwrap();
                 let mut seat_rt = SeatRt {
+                    announced: None,
                     unread: Default::default(),
                     ends: Default::default(),
                     held: None,
@@ -3251,6 +3252,7 @@ mod relay_tests {
             } else {
                 let dir = tempfile::tempdir().unwrap();
                 let mut seat_rt = SeatRt {
+                    announced: None,
                     unread: Default::default(),
                     ends: Default::default(),
                     held: None,
@@ -3927,6 +3929,7 @@ mod relay_tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut seat = SeatRt {
+            announced: None,
             unread: Default::default(),
             ends: Default::default(),
             held: None,
@@ -4045,6 +4048,7 @@ mod relay_tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let mut seat = SeatRt {
+            announced: None,
             unread: Default::default(),
             ends: Default::default(),
             held: None,
@@ -4256,6 +4260,7 @@ mod relay_tests {
                 let id = &attempted["asks"][0]["event_id"];
                 let dir = tempfile::tempdir().unwrap();
                 let mut seat = SeatRt {
+                    announced: None,
                     unread: Default::default(),
                     ends: Default::default(),
                     held: None,

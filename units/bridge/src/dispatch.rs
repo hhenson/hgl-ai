@@ -576,6 +576,7 @@ impl SeatRt {
         let gather = gather::Gather::open(bus.hub.clock().now(), inbox.opened_through);
         let inbox = inbox.deliveries;
         let mut seat = Self {
+            announced: None,
             cfg,
             _lock: lock,
             activity,
@@ -799,7 +800,19 @@ impl SeatRt {
         };
         body["state"] = json!(status);
         drop(record);
-        bus.hub.publish(Draft::new("evt.bridge.seat", body)).await?;
+        let clock = bus.hub.clock();
+        let interval = chrono::Duration::seconds(i64::from(state.tuning.seat_alive_s));
+        if self
+            .announced
+            .as_ref()
+            .is_some_and(|(at, previous)| previous == &body && clock.now() - *at < interval)
+        {
+            return Ok(());
+        }
+        bus.hub
+            .publish(Draft::new("evt.bridge.seat", body.clone()))
+            .await?;
+        self.announced = Some((clock.now(), body));
         Ok(())
     }
 
