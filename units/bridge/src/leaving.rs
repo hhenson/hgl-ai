@@ -47,12 +47,14 @@ impl Leaving {
         while !alone || bridge.has_work() {
             link.runs(bridge.runs_turn());
             let by = *expiry;
+            let progress = outage::Step::new(by);
             let step = async {
                 tokio::select! {
                     biased;
                     Some(stop) = stops.recv() => match stop {
                         Stop::Alone => alone = true,
                         Stop::Cut => {
+                            progress.at("giving back notes");
                             bridge.give_back().await;
                             bridge.cut_short().await;
                         }
@@ -63,23 +65,29 @@ impl Leaving {
                     () = clock.until(*beat) => {
                         *beat = clock.now() + chrono::Duration::seconds(30);
                         *expiry = *beat + chrono::Duration::seconds(60);
+                        progress.at("refreshing remaining seats");
                         bridge.beat_leaving(&bus).await?;
                     }
                     Some(completed) = bridge.turns.join_next() => {
+                        progress.at("finishing a turn");
                         bridge.turn_over(&bus, completed?).await?;
                     }
                     Some(done) = bridge.chores.join_next() => {
                         let (name, done) = done?;
+                        progress.at("finishing a chore");
                         bridge.finish_chore(&name, done).await;
                     }
                     next = mailbox.next() => {
+                        progress.at("handling forwarded mail");
                         bridge.forwarded(next.context("mailbox closed")??).await?;
                     }
                     (name, step) = bound::next(&mut bridge.bound) => {
+                        progress.at("handling a worker");
                         bridge.step_bound(&name, step).await;
                     }
                     // Its inbox is closed: only a replay ends here.
                     (name, done) = next_delivery(&mut bridge.seats) => {
+                        progress.at("finishing a replay");
                         if let Err(error) = done
                             && let Some(seat) = bridge.seats.get_mut(&name)
                         {
@@ -87,14 +95,15 @@ impl Leaving {
                         }
                     }
                 }
+                progress.at("releasing idle seats");
                 bridge.release_idle().await;
+                if progress.retake(&bus, &mut bridge.seats).await? {
+                    *beat = clock.now();
+                    *expiry = *beat + chrono::Duration::seconds(60);
+                }
                 Ok::<_, anyhow::Error>(())
             };
-            tokio::select! {
-                biased;
-                () = clock.until(by) => return Err(link.overdue().into()),
-                done = step => done?,
-            }
+            progress.run(&link, step).await?;
         }
         Ok(())
     }

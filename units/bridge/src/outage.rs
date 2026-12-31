@@ -1,7 +1,7 @@
 //! The hub as the seat loop has it for its control seats. A call that the hub
 //! does not answer is made again until it is answered: the loop's own lease
-//! deadline ends the wait. So no caller sees half of a step, and a finished
-//! turn, a delivery or an admission is never dropped for a short outage.
+//! deadline bounds the wait, with one extra lease for running turns. A short
+//! outage never drops a finished turn, a delivery or an admission.
 //!
 //! Work that has its own answer to a failure keeps the hub itself
 //! ([`Bus::direct`]): a worker's seat, a turn's relay, a chore, a replay.
@@ -12,6 +12,76 @@ use kit::{
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::watch;
+
+/// The step stays pinned across both warnings. Dropping it could lose a
+/// completed turn or leave a seat write with an unknown outcome.
+pub(super) struct Step {
+    phase: Mutex<&'static str>,
+    by: Time,
+}
+
+impl Step {
+    pub fn new(by: Time) -> Self {
+        Self {
+            phase: Mutex::new("waiting for an event"),
+            by,
+        }
+    }
+
+    pub fn at(&self, phase: &'static str) {
+        *self.phase.lock().unwrap() = phase;
+    }
+
+    pub async fn run<T>(
+        &self,
+        link: &Link,
+        step: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        let clock = link.hub.clock();
+        let phase = || *self.phase.lock().unwrap();
+        let half = self.by + tuning::beat() - activity::GAP / 2;
+        tokio::pin!(step);
+        let waiting = tokio::select! {
+            biased;
+            () = clock.until(half) => phase(),
+            done = &mut step => return done,
+        };
+        tracing::warn!(step = waiting, "half the seat lease has elapsed");
+        let deadline = if link.runs.load(Ordering::Relaxed) {
+            self.by + activity::GAP
+        } else {
+            self.by
+        };
+        tokio::select! {
+            biased;
+            () = clock.until(deadline) => {
+                tracing::error!(step = phase(), waiting, "seat lease refresh overdue");
+                Err(link.overdue().into())
+            }
+            done = &mut step => {
+                tracing::info!(step = phase(), waiting, "slow seat loop step ended");
+                done
+            }
+        }
+    }
+
+    /// A late answer can be for a write made before another host took over.
+    /// Compare every served desk's revision again before admitting more work.
+    pub async fn retake(
+        &self,
+        bus: &Bus,
+        seats: &mut BTreeMap<String, SeatRt>,
+    ) -> anyhow::Result<bool> {
+        if bus.hub.clock().now() < self.by {
+            return Ok(false);
+        }
+        self.at("retaking control seats");
+        for seat in seats.values_mut().filter(|seat| seat.held.is_none()) {
+            seat.renew(bus).await?;
+        }
+        Ok(true)
+    }
+}
 
 #[derive(Clone, Debug)]
 enum SeatLoop {

@@ -615,12 +615,16 @@ impl SeatRt {
         Ok(Some(seat))
     }
 
+    pub(super) async fn renew(&mut self, bus: &Bus) -> Result<()> {
+        let mut doc = bus.record(&self.doc).await?;
+        let next = doc.value.clone();
+        doc.save(bus, next).await
+    }
+
     pub async fn refresh(&mut self, bus: &Bus) -> Result<()> {
         let held = self.held.is_some();
         if !held {
-            let mut doc = bus.record(&self.doc).await?;
-            let next = doc.value.clone();
-            doc.save(bus, next).await?;
+            self.renew(bus).await?;
         }
         for d in self
             .pending

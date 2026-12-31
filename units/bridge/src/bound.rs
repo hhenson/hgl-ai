@@ -1613,6 +1613,7 @@ impl Bound {
             for msg in self.pending.iter().filter_map(|d| d.message.as_ref().ok()) {
                 let proven = match replies::prove(bus, value, ask, msg).await {
                     Ok(found) => found.is_some(),
+                    Err(error) if error.is::<replies::Pending>() => false,
                     Err(error) => {
                         tracing::warn!("a reply to {} is not proven: {error:#}", self.name);
                         false

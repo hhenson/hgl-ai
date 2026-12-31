@@ -1361,6 +1361,81 @@ mod tests {
         }
     }
 
+    /// Even a successful renewal can have lost its lease by the time the reply comes.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_renewal_keeps_the_turn_only_at_its_own_revision() {
+        for taken in [false, true] {
+            let id = "20261225T020000Z-first-architect-1";
+            let mut rig = Rig::new(json!({"turn":{"id":id,"started_at":"20261225T020000Z",
+                "notes":["one"],"end_id":"end","start":{"role":"architect",
+                "notes":[{"id":"one","kind":"distil"}]}}}))
+            .await;
+            let (decision, mut lines) = mpsc::channel(1);
+            rig.seat.running = Some(RunningTurn {
+                id: id.into(),
+                job: id.into(),
+                delivery: None,
+                more: Vec::new(),
+                topic: None,
+                claims: None,
+                login: Value::Null,
+                moved: false,
+                decision,
+                warning: Default::default(),
+                ending: false,
+            });
+            let link = outage::Link::new(rig.bus.hub.clone(), Default::default());
+            link.serves();
+            link.runs(rig.seat.running.is_some());
+            rig.bus.link = Some(link.clone());
+            let bus = rig.bus.waiting();
+            let name = seat::document("architect");
+            let gate = rig.hub.gate(&format!("wrote:{name}"));
+            let mut seats = BTreeMap::from([("architect".to_owned(), rig.seat)]);
+            let step = outage::Step::new(rig.clock.now() + tuning::beat() * 3);
+            let refresh = async {
+                step.at("refreshing control seats");
+                seats.get_mut("architect").unwrap().renew(&bus).await?;
+                step.retake(&bus, &mut seats).await
+            };
+            let delay = async {
+                gate.reached().await;
+                rig.clock
+                    .advance(activity::GAP + chrono::Duration::seconds(1));
+                let doc = rig.bus.hub.doc_get(&name).await.unwrap().unwrap();
+                if taken {
+                    let mut other = doc.value;
+                    other["serving"] = json!("other");
+                    rig.bus
+                        .hub
+                        .doc_update(&name, other, doc.revision)
+                        .await
+                        .unwrap();
+                }
+                gate.open();
+                doc.revision
+            };
+            let (result, before) = tokio::join!(step.run(&link, refresh), delay);
+            let live = rig.bus.hub.doc_get(&name).await.unwrap().unwrap();
+            if taken {
+                assert!(matches!(
+                    result.unwrap_err().downcast_ref::<kit::HubError>(),
+                    Some(kit::HubError::Conflict { .. })
+                ));
+                assert_eq!(live.value["serving"], "other");
+            } else {
+                assert!(result.unwrap());
+                assert!(live.revision > before);
+                assert_eq!(live.value["turn"]["id"], id);
+                assert_eq!(seats["architect"].running.as_ref().unwrap().id, id);
+                assert!(matches!(
+                    lines.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                ));
+            }
+        }
+    }
+
     /// The hub answers neither the write nor the look at what became of it, and did not make
     /// it. The turn hears of its end only once that is kept.
     #[tokio::test(start_paused = true)]
