@@ -250,6 +250,7 @@ pub struct Service {
     version: String,
     hub: Arc<dyn Hub>,
     filters: Vec<String>,
+    start_back: Option<crate::StartBack>,
     ways: Vec<String>,
     read_only: Vec<String>,
     addressed_only: bool,
@@ -271,6 +272,7 @@ impl Service {
             version: version.to_owned(),
             hub,
             filters: Vec::new(),
+            start_back: None,
             ways: Vec::new(),
             read_only: Vec::new(),
             addressed_only: false,
@@ -289,6 +291,13 @@ impl Service {
     /// The events and notes the unit reads, under the durable name of the unit.
     pub fn consume(mut self, filters: &[&str]) -> Self {
         self.filters = filters.iter().map(|f| (*f).to_owned()).collect();
+        self
+    }
+
+    /// Bound initial event replay when a configured peer on this platform
+    /// already has a reader. Without this setting a new name reads all events.
+    pub fn start_back(mut self, start: crate::StartBack) -> Self {
+        self.start_back = Some(start);
         self
     }
 
@@ -389,7 +398,11 @@ impl Service {
         let messages = match self.filters.is_empty() {
             true => futures::stream::pending().boxed(),
             false => {
-                let opened = self.hub.consume(&self.unit, &self.filters);
+                let opened = self.hub.consume_with_start(
+                    &self.unit,
+                    &self.filters,
+                    self.start_back.as_ref(),
+                );
                 former.of(opened).await?
             }
         };
@@ -1270,8 +1283,8 @@ impl<U: Unit> Runner<U> {
 
     /// Claim before acting or forwarding. Even the chosen host may get the
     /// original again after a pass. Only its addressed copy may then answer.
-    /// One that only reads (`read_only`) has no claim: the hub stores its pass once for
-    /// its kind and id, and an original given again may be answered too.
+    /// A read-only request has no claim. Within the duplicate window the hub stores
+    /// one pass per original request record. A redelivered original may also be answered.
     ///
     /// A host that went down before it took its copy would leave the request unanswered,
     /// and to ask again under the id stores nothing new at the hub. So the original is
@@ -2562,6 +2575,15 @@ impl Hub for Fence {
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
         self.hub.consume(durable, filters).await
+    }
+
+    async fn consume_with_start(
+        &self,
+        durable: &str,
+        filters: &[String],
+        start: Option<&crate::StartBack>,
+    ) -> Result<Deliveries> {
+        self.hub.consume_with_start(durable, filters, start).await
     }
 
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<crate::NoteInbox> {
