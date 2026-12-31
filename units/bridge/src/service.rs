@@ -423,7 +423,13 @@ pub(super) async fn start(
             .await;
         });
         // The forced stop must be heard outside the current step, also
-        // during startup, while leaving, and while joining the sweep.
+        // during startup and while leaving. Finish a reader update
+        // already sent by the loop before dropping its lock.
+        let documents = bridge.bus.bound.clone();
+        let cut = async {
+            shutdown.forced().await;
+            documents.retiring_reader.lock().await
+        };
         let serve = async {
             let served = tokio::select! {
                 served = bridge.serve_inbox(rules, rx, stopped) => served,
@@ -437,7 +443,7 @@ pub(super) async fn start(
         };
         let result = tokio::select! {
             biased;
-            () = shutdown.forced() => {
+            _guard = cut => {
                 // Give back what can be returned immediately. A blocked
                 // settlement is recovered from the hub after this exit.
                 let _ = futures::FutureExt::now_or_never(bridge.give_back());
@@ -446,17 +452,8 @@ pub(super) async fn start(
             result = serve => result,
         };
         bridge.cut_short().await;
-        let mut sweep = sweep;
-        tokio::select! {
-            swept = &mut sweep => {
-                if let Err(error) = swept {
-                    tracing::warn!(%error, "note reader sweep stopped");
-                }
-            }
-            () = shutdown.forced() => {
-                sweep.abort();
-                let _ = sweep.await;
-            }
+        if let Err(error) = sweep.await {
+            tracing::warn!(%error, "note reader sweep stopped");
         }
         if let Err(e) = result {
             tracing::error!("seat loop stopped: {e:#}");

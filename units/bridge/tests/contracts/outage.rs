@@ -27,6 +27,14 @@ pub(super) struct Away {
     reads: Arc<Mutex<usize>>,
     /// The kit's `up`: it goes through, is to be kept back, or is.
     up: Arc<watch::Sender<Up>>,
+    retirement: Option<Arc<Retirement>>,
+}
+
+#[derive(Default)]
+struct Retirement {
+    sent: tokio::sync::Notify,
+    apply: tokio::sync::Notify,
+    applied: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -51,6 +59,7 @@ impl Away {
             listed: Arc::new(watch::Sender::new(0)),
             reads: Default::default(),
             up: Arc::new(watch::Sender::new(Up::Goes)),
+            retirement: None,
         }
     }
     /// How often a build record was read since this was last asked.
@@ -210,6 +219,30 @@ impl Hub for Away {
     async fn consume(&self, durable: &str, filters: &[String]) -> hub::Result<Deliveries> {
         Ok(self.held(self.hub.consume(durable, filters).await?))
     }
+    async fn note_readers(&self) -> hub::Result<Vec<(String, Vec<String>)>> {
+        self.hub.note_readers().await
+    }
+
+    async fn retire_note_reader(
+        &self,
+        durable: &str,
+        after: std::time::Duration,
+        empty_only: bool,
+    ) -> hub::Result<bool> {
+        let update = self.hub.retire_note_reader(durable, after, empty_only);
+        if let Some(gate) = &self.retirement
+            && durable == "control-old"
+        {
+            gate.sent.notify_one();
+            gate.apply.notified().await;
+            let applied = update.await?;
+            gate.applied
+                .store(applied, std::sync::atomic::Ordering::Relaxed);
+            return Ok(applied);
+        }
+        update.await
+    }
+
     async fn expiring_note_inbox(
         &self,
         durable: &str,
@@ -408,6 +441,55 @@ async fn a_second_stop_interrupts_a_request_that_never_answers() {
     send.send(()).unwrap();
     send.send(()).unwrap();
     served.await.unwrap().unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forced_stop_keeps_the_lock_through_retirement_before_rebinding() {
+    use futures::StreamExt;
+    let mut h = H::new(json!([])).await;
+    let mut hub = Away::new(&h, false);
+    let gate = Arc::new(Retirement::default());
+    hub.retirement = Some(gate.clone());
+    let reader = "control-old";
+    drop(hub.control_inbox(reader, "old").await.unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (cut, cutting) = tokio::sync::oneshot::channel();
+    let signals = futures::stream::once(async { stopped.await.unwrap() })
+        .chain(futures::stream::once(async { cut.send(()).unwrap() }));
+    let served = tokio::spawn(Bridge::serve_signals(
+        Arc::new(hub.clone()),
+        h.opts.clone(),
+        h.p.clock.now(),
+        None,
+        signals,
+    ));
+    h.state("idle", None).await;
+    gate.sent.notified().await;
+    stop.send(()).unwrap();
+    cutting.await.unwrap();
+    let lock = std::fs::File::open(h.opts.data_dir.join("seats/old.lock")).unwrap();
+    assert!(matches!(
+        lock.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    gate.apply.notify_one();
+    served.await.unwrap().unwrap();
+    lock.try_lock().unwrap();
+    assert!(gate.applied.load(std::sync::atomic::Ordering::Relaxed));
+    let idle = std::time::Duration::from_secs(600);
+    let _rebound = hub
+        .expiring_control_inbox(reader, "old", idle)
+        .await
+        .unwrap();
+    h.p.clock.advance(chrono::Duration::seconds(11));
+    assert!(
+        hub.note_readers()
+            .await
+            .unwrap()
+            .iter()
+            .any(|(name, _)| name == reader)
+    );
     h.check();
 }
 

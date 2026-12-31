@@ -1414,6 +1414,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn two_slow_claims_leave_a_held_seat_for_the_next_pass() {
+        let mut rig = Rig::new(json!({})).await;
+        let error = seat::check(&rig.bus, "architect", None, &json!({})).unwrap_err();
+        rig.seat.held = Some(error.downcast().unwrap());
+        let point = format!("wrote:{}", seat::document("architect"));
+        let writes = [rig.hub.gate(&point), rig.hub.gate(&point)];
+        let delay = async {
+            for write in writes {
+                write.reached().await;
+                rig.clock.advance(chrono::Duration::seconds(61));
+                write.open();
+            }
+        };
+        let (result, ()) = tokio::join!(rig.seat.look_again(&rig.bus), delay);
+        assert!(result.unwrap());
+        assert!(rig.seat.held.is_some());
+        assert!(rig.seat.look_again(&rig.bus).await.unwrap());
+        assert!(rig.seat.held.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn replay_accepts_only_the_holders_renewals_during_both_journal_reads() {
         for replaced in [false, true] {
             let mut rig = Rig::new(json!({"events":[{"id":"pending"}]})).await;

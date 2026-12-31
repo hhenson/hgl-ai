@@ -21,6 +21,9 @@ pub(super) struct Documents {
     pub left: Mutex<Vec<claims::Claim>>,
     /// Which seats, control seats too, this process may write for.
     pub locks: lock::SeatLocks,
+    /// A forced stop must let the seat loop finish a reader update
+    /// before dropping its seat lock. The sweep is joined separately.
+    pub retiring_reader: tokio::sync::Mutex<()>,
     /// What the builder's and the tester's records are of, for the replies to asks.
     pub kin: replies::Kin,
     /// Refresh under the turn's tree reservation, including after restart.
@@ -532,20 +535,34 @@ async fn sweep_batch(
         let Some(parts) = reader_seat(&reader, &filters) else {
             continue;
         };
-        if let Err(error) = sweep_reader(bus, data, &parts, &reader).await {
+        if let Err(error) = sweep_reader(bus, data, &parts, &reader, stop.clone()).await {
             tracing::warn!(reader, %error, "could not inspect a note reader");
         }
     }
 }
 
-async fn sweep_reader(bus: &Bus, data: &std::path::Path, parts: &Seat, reader: &str) -> Result<()> {
+async fn sweep_reader(
+    bus: &Bus,
+    data: &std::path::Path,
+    parts: &Seat,
+    reader: &str,
+    mut stop: tokio::sync::watch::Receiver<()>,
+) -> Result<()> {
     let host = bus.host()?;
     let name = seat::key(parts)?;
     let Some(_lock) = lock::alone(data, &seat::lock(parts)?)? else {
         return Ok(());
     };
+    let key = seat::document(&name);
+    // A read can be cancelled. Once the update by name starts, keep
+    // the lock until the hub answers, even on a second signal.
+    let doc = tokio::select! {
+        biased;
+        _ = stop.changed() => return Ok(()),
+        doc = bus.hub.doc_get(&key) => doc?,
+    };
     let mut empty_only = true;
-    if let Some(doc) = bus.hub.doc_get(&seat::document(&name)).await? {
+    if let Some(doc) = doc {
         seat::check(bus, &name, Some(doc.revision), &doc.value)?;
         if seat::is_bound(&name) {
             let assigned = bindings::host(&doc.value);
@@ -568,6 +585,7 @@ async fn sweep_reader(bus: &Bus, data: &std::path::Path, parts: &Seat, reader: &
 }
 
 pub(super) async fn retire_reader(bus: &Bus, seat: &str, reader: &str, empty_only: bool) {
+    let _updating = bus.bound.retiring_reader.lock().await;
     match bus
         .direct()
         .hub
@@ -2830,7 +2848,8 @@ mod tests {
             };
             assert_eq!(present(bus.hub.note_readers().await.unwrap()), waiting);
             if waiting {
-                sweep_reader(&bus, dir.path(), &parts, &durable(&name))
+                let (_stop, stopped) = tokio::sync::watch::channel(());
+                sweep_reader(&bus, dir.path(), &parts, &durable(&name), stopped)
                     .await
                     .unwrap();
                 clock.advance(chrono::Duration::from_std(RETIRE_AFTER).unwrap());

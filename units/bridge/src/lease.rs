@@ -28,19 +28,14 @@ fn fresh(now: Time, began: Time) -> bool {
 
 impl Record {
     /// The first lease starts at the comparison, never at a preceding
-    /// read. Repeat a slow success at the revision it actually wrote.
-    pub(super) async fn claim(&mut self, bus: &Bus, mut value: Value) -> Result<Option<Time>> {
-        let clock = bus.hub.clock();
-        loop {
-            let began = clock.now();
-            if !self.save_if_current(bus, value).await? {
-                return Ok(None);
-            }
-            if fresh(clock.now(), began) {
-                return Ok(Some(began));
-            }
-            value = self.value.clone();
+    /// read. Retry a slow success once at the revision it wrote. If the
+    /// retry is slow too, leave the seat for the next pass.
+    pub(super) async fn claim(&mut self, bus: &Bus, value: Value) -> Result<Option<Time>> {
+        let began = bus.hub.clock().now();
+        if !self.save_if_current(bus, value).await? {
+            return Ok(None);
         }
+        self.revalidate(bus, began).await
     }
 
     /// Recovery and opening the inbox can themselves outlast the claim.
@@ -48,7 +43,9 @@ impl Record {
         if fresh(bus.hub.clock().now(), began) {
             Ok(Some(began))
         } else {
-            self.claim(bus, self.value.clone()).await
+            let retry = bus.hub.clock().now();
+            let saved = self.save_if_current(bus, self.value.clone()).await?;
+            Ok((saved && fresh(bus.hub.clock().now(), retry)).then_some(retry))
         }
     }
 
