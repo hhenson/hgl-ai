@@ -3,77 +3,33 @@
 //! evidence. So the adaptor keeps it and tries it again itself. The answer stays the
 //! failure: the notice is in memory only, and a restart loses it.
 use super::normalize::Delivery;
+use super::turns::{Turn, Turns};
 use super::{ForgejoForge, Ingress, read::pause, record_delivery};
+use crate::fact::digest;
 use axum::http::StatusCode;
 use futures::stream::{FuturesUnordered, StreamExt};
 use hgl_ai_kit::Time;
 use serde_json::Value;
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use tokio::sync::Notify;
+use std::sync::Arc;
 
-type Item = (String, u64);
+/// The repository, the pull request and the digest of the notice. The order in which
+/// notices come or end says nothing of the order of their pushes, so each is kept until
+/// it is taken itself or its time is over.
+type Item = (String, u64, String);
 
-/// The newest of each pull request: an older one proves nothing more.
-#[derive(Default)]
-pub(super) struct Kept {
-    rows: Mutex<BTreeMap<Item, Row>>,
-    wake: Notify,
-}
-
-struct Row {
+#[derive(Clone)]
+pub(super) struct Row {
     payload: Arc<Value>,
     until: Time,
-    taken: bool,
 }
+
+pub(super) type Kept = Turns<Item, Row>;
 
 fn passing(status: StatusCode) -> bool {
     matches!(
         status,
         StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::LOCKED
     )
-}
-
-impl Kept {
-    fn rows(&self) -> MutexGuard<'_, BTreeMap<Item, Row>> {
-        self.rows.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn take(&self) -> Option<Item> {
-        let mut rows = self.rows();
-        let (item, row) = rows.iter_mut().find(|(_, row)| !row.taken)?;
-        row.taken = true;
-        Some(item.clone())
-    }
-
-    async fn next(&self) -> Item {
-        loop {
-            if let Some(item) = self.take() {
-                return item;
-            }
-            self.wake.notified().await;
-        }
-    }
-
-    fn payload(&self, item: &Item, now: Time) -> Option<Arc<Value>> {
-        let mut rows = self.rows();
-        if rows.get(item).is_some_and(|row| now >= row.until) {
-            rows.remove(item);
-            tracing::warn!(repo=%item.0, number=item.1, "a kept push notice was given up");
-        }
-        rows.get(item).map(|row| row.payload.clone())
-    }
-
-    /// This one is done with, unless a newer one has come.
-    fn end(&self, item: &Item, payload: &Arc<Value>) {
-        let mut rows = self.rows();
-        if rows
-            .get(item)
-            .is_some_and(|row| Arc::ptr_eq(&row.payload, payload))
-        {
-            rows.remove(item);
-        }
-    }
 }
 
 impl Ingress {
@@ -85,10 +41,9 @@ impl Ingress {
         payload: Value,
         result: Result<(), StatusCode>,
     ) {
-        let item = (repo.repo.clone(), number);
-        let mut rows = self.kept.rows();
+        let item = (repo.repo.clone(), number, digest(&payload));
         let Err(status) = result else {
-            rows.remove(&item);
+            self.kept.items().remove(&item);
             return;
         };
         if !passing(status) {
@@ -98,33 +53,39 @@ impl Ingress {
             "a push notice is kept and tried again");
         let seconds = self.refusals.figures().unproved_s;
         let until = self.hub.clock().now() + chrono::Duration::seconds(seconds.into());
-        let taken = rows.get(&item).is_some_and(|row| row.taken);
         let payload = Arc::new(payload);
-        let row = Row {
-            payload,
-            until,
-            taken,
-        };
-        rows.insert(item, row);
-        self.kept.wake.notify_one();
+        self.kept.put(item, Row { payload, until });
     }
 
     async fn resend(&self, item: Item) {
-        let (name, number) = &item;
+        let (name, number, _) = &item;
         let Some(repo) = self.repos.values().find(|repo| repo.repo == *name) else {
             return;
         };
+        let row = self.kept.items().get(&item).map(|turn| turn.value.clone());
+        let Some(row) = row else { return };
+        // Not one that was taken meanwhile, and then failed when it was sent once more.
+        let own = |turn: &Turn<Row>| Arc::ptr_eq(&turn.value.payload, &row.payload);
         let mut failures = 0;
         loop {
             pause(self.hub.as_ref(), 1 << failures).await;
             failures = 5.min(failures + 1);
-            let Some(payload) = self.kept.payload(&item, self.hub.clock().now()) else {
+            if !self.kept.items().get(&item).is_some_and(own) {
                 return;
+            }
+            let result = if self.hub.clock().now() < row.until {
+                let notice = Value::clone(&row.payload);
+                record_delivery(self, repo, *number, Delivery::Sync, notice).await
+            } else {
+                tracing::warn!(repo=%name, number, "a kept push notice was given up");
+                Ok(())
             };
-            let notice = Value::clone(&payload);
-            let result = record_delivery(self, repo, *number, Delivery::Sync, notice).await;
             if !result.is_err_and(passing) {
-                self.kept.end(&item, &payload);
+                let mut items = self.kept.items();
+                if items.get(&item).is_some_and(own) {
+                    items.remove(&item);
+                }
+                return;
             }
         }
     }

@@ -424,9 +424,12 @@ async fn pushes(
             if author != sender || created > revision {
                 continue;
             }
-        } else if created > revision || ids.last() != Some(&row_id) {
+        } else if ids.last() != Some(&row_id) {
+            // Another push does not put an older row in its place.
+            return Err(UPSTREAM.into());
+        } else if created > revision {
             // Ready needs the latest push. Retry on a newer timeline
-            // than the live read or an out-of-order push history.
+            // than the live read.
             return Err(Unplaced::Unproved);
         }
         let body = row["body"].as_str().ok_or(UPSTREAM)?;

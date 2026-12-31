@@ -483,3 +483,54 @@ async fn worker_and_operator_are_told_once_of_a_ready_that_stays_unproved() {
     running.stop().await.unwrap();
     drop(workers);
 }
+
+// The bridge gives the same head again before the first Ready is refused. The
+// coordinator hears only of the newest, so that one is told at once (hgl-ai#7278).
+#[tokio::test(start_paused = true)]
+async fn a_repeated_ready_waits_no_second_time_for_an_unproved_head() {
+    use super::super::transitions::at;
+    let (bus, clock) = MemoryHub::scripted();
+    setup(&bus);
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    let mut running = serve(&ingress).await;
+    send(&bus, "opens").await;
+    running.wait(|s| s.handled.len() == 1).await;
+    at(&ingress, &state, NEXT);
+    send_at(&bus, "waits", NEXT).await;
+    running.wait(|s| s.handled.len() == 2).await;
+    clock.advance(chrono::Duration::seconds(299));
+    send_at(&bus, "repeats", NEXT).await;
+    running.wait(|s| s.handled.len() == 3).await;
+    assert!(super::super::refused::events(&bus).is_empty());
+    clock.advance(chrono::Duration::seconds(1));
+    let workers = ready::workers(&ingress);
+    for id in ["waits", "repeats"] {
+        past(&ingress.hub, id).await;
+    }
+    let told = || -> Vec<_> {
+        let events = super::super::refused::events(&bus).into_iter();
+        let told = events.map(|e| (e.body["ready"].clone(), e.body["to"].clone()));
+        told.collect()
+    };
+    let both = |id: &str| [(json!(id), json!("operator")), (json!(id), json!("worker"))];
+    assert_eq!(told(), [both("waits"), both("repeats")].concat());
+
+    // Who asks after the answer begins anew.
+    send_at(&bus, "later", NEXT).await;
+    running.wait(|s| s.handled.len() == 4).await;
+    let mut wait = waits(&ingress.hub).await;
+    while wait.next().await.unwrap().unwrap().value["ready"] != "later" {}
+    assert_eq!(told().len(), 4);
+    running.stop().await.unwrap();
+    drop(workers);
+}
+
+/// The saved waits of the one task here.
+async fn waits(hub: &Arc<dyn Hub>) -> hgl_ai_kit::Revisions {
+    let keys = hub.doc_keys("doc.forge.unproved.").await.unwrap();
+    let [key] = &keys[..] else {
+        panic!("not one: {keys:?}");
+    };
+    hub.doc_watch(key).await.unwrap()
+}

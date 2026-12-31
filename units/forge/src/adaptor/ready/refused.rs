@@ -107,7 +107,7 @@ fn key(id: &str) -> String {
     format!("doc.forge.refused.{id}")
 }
 
-fn event_id(id: &str) -> String {
+pub(super) fn event_id(id: &str) -> String {
     format!("refused-{}", digest(id))
 }
 

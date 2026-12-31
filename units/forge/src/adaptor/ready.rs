@@ -1517,10 +1517,12 @@ async fn publish(
         pr: number,
         verified_open: true,
     };
-    if ready.live(Some(tracking), &files).await?.base != base
-        || pull["base"]["sha"] != base
-        || indexed != head
-    {
+    let live = ready.live(Some(tracking), &files).await?.base;
+    // The branch itself is at the head: `live` refuses a Ready of another one.
+    if indexed != head && live == base {
+        return Err(unproved::behind(ingress, hub, work, number, indexed).await?);
+    }
+    if live != base || pull["base"]["sha"] != base || indexed != head {
         return Err(retry(
             "main, the branch and the pull request are not at one state yet",
         ));
@@ -1599,7 +1601,7 @@ async fn publish(
         push: position,
         updates,
         anchor,
-    } = unproved::place(ingress, hub, work, &progress, began, found)?;
+    } = unproved::place(ingress, hub, work, &progress, began, found).await?;
     let fact = if moved {
         ForgeFact::PullRequestSynchronized {
             push: position.ok_or_else(|| retry("the timeline has no push to the new head yet"))?,

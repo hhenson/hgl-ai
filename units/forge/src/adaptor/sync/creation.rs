@@ -451,6 +451,8 @@ impl<'a> Feed<'a> {
         let mut tips = vec![feed.initial.clone()];
         for (index, action) in updates.iter().enumerate() {
             let tip = tips.last().ok_or(UPSTREAM)?;
+            // Every later history has this row too, so another push does not help.
+            edge(action).ok_or(UPSTREAM)?;
             let next = transition(action, tip).map_err(|_| {
                 // Rows past the read limit are unread, not missing.
                 let later = &updates[index + 1..];
@@ -989,6 +991,21 @@ mod tests {
             pull,
             serde_json::from_value(saved).unwrap(),
         )
+    }
+
+    // Another push leaves the row where it is.
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_activity_is_an_answer_that_is_not_usable() {
+        let mut bad = action(14, B, C);
+        bad["content"] = json!(json!({"HeadCommit":{"Sha1":C}}).to_string());
+        let (repo, pull, seen) = restart(
+            json!({"through":0,"moves":[],"empty_opening":B}),
+            C,
+            json!([push(82, C)]),
+            vec![bad, action(13, A, B)],
+        );
+        let found = super::super::current_position(&repo, 7, &pull, &seen, true, None).await;
+        assert_eq!(found, Err(Unplaced::Status(UPSTREAM)));
     }
 
     #[tokio::test(start_paused = true)]

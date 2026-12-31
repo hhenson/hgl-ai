@@ -424,7 +424,8 @@ Its timeline ID must be the latest across all authors, and both histories must c
 the observed visits in order before Ready supplies the comparison.
 
 **A lost webhook** (hgl-ai#7278).
-A webhook of a push that is answered 502 or 503 is kept in memory and tried again for `unproved_s`; the newest of each PR counts.
+A webhook of a push that is answered 502 or 503 is kept in memory and tried again for `unproved_s`.
+Each is kept until it is taken itself or its time is over, since webhooks do not come in the order of their pushes.
 Forgejo does not send it again by itself, and its delivery page shows the first answer.
 A common cause of the 502 is a PR that is not at its branch's tip yet; the log says so.
 Where no webhook comes, a second read settles the head if all of this holds:
@@ -432,13 +433,18 @@ Where no webhook comes, a second read settles the head if all of this holds:
 - the first read showed the same push, count and observations, and ended at least `settle_s` before the second began.
 
 So a return to an earlier head is missed only if both histories lag for longer than the pause.
-The files are those of the exact live head in any case.
+The event is of the exact live head and its files in any case, and the next webhook or Ready goes on from the later push.
 A restart begins the pause again.
 
 A Ready whose head stays unproved for `unproved_s` is refused once, with the cause `comparison`.
+The time counts from the first attempt that found it so, also across restarts: `doc.forge.unproved.*` has it, one for each task.
+Another Ready of the same head that was sent before the refusal was told has waited as long, and is refused at once too.
+One that is sent after it begins anew.
 The worker and the operator are both told, each by an event of its own, with the reason and what helps: mostly a distinct commit and a new Ready.
 Where the feed lacks a push or shows none of the branch, another commit does not help, and the line says so.
+A PR that the forge still shows at another head than its branch counts as unproved too, and the line names both heads.
 The same holds where only the reads of the histories fail for `unproved_s`.
+A row that is not readable and timeline rows out of order are such failures: each later read has them too.
 A forge that is away as a whole refuses no Ready.
 
 **A push with no timeline row** (hgl-ai#7278).
