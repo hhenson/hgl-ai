@@ -145,8 +145,22 @@ impl Hub for Standby {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hgl_ai_kit::{hub::memory::MemoryHub, testing::hub_suite::stuck_service};
+    use hgl_ai_kit::{Ctx, Handled, Service, Unit, hub::memory::MemoryHub};
     use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Recovers(AtomicBool);
+
+    #[async_trait]
+    impl Unit for Recovers {
+        async fn handle(&self, _: &Ctx, _: &Message) -> Handled {
+            if self.0.swap(false, Ordering::Relaxed) {
+                Handled::Stuck("waiting to recover".into())
+            } else {
+                Handled::Done
+            }
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn standby_trims_recovered_history_after_ack() {
@@ -159,9 +173,24 @@ mod tests {
         let (standby, open) = worker.standby(hub.clone()).unwrap();
         open.send(true).unwrap();
 
-        let (mut service, place, stuck) = stuck_service("tester", hub.as_ref(), standby).await;
+        let subject = "evt.tester.recovery";
+        let sent = hub.publish(Draft::new(subject, json!({}))).await.unwrap();
+        let now = clock.now();
+        let mut service = Service::new("tester", "v1", standby)
+            .boot(now, None)
+            .started(now)
+            .consume(&[subject])
+            .start(Recovers(true.into()))
+            .await
+            .unwrap();
+        service.wait(|s| s.stuck.is_some()).await;
+        let stuck = hub
+            .doc_get(&format!("doc.tester.stuck.{}", sent.id))
+            .await
+            .unwrap()
+            .unwrap();
         let name = &stuck.name;
-        let ack = memory.gate(&format!("ack:{place}"));
+        let ack = memory.gate(&format!("ack:{}", sent.place));
         clock.advance(chrono::Duration::seconds(30));
         ack.reached().await;
 

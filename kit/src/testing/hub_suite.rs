@@ -412,16 +412,14 @@ pub async fn gives_again_what_is_not_acknowledged(f: &dyn Fixture) {
 /// Stuck on what it is first given, and has it when it is given again: the times at which
 /// the hub took each.
 struct Jams(
-    Option<tokio::sync::mpsc::UnboundedSender<Option<crate::Time>>>,
+    tokio::sync::mpsc::UnboundedSender<Option<crate::Time>>,
     std::sync::atomic::AtomicBool,
 );
 
 #[async_trait]
 impl Unit for Jams {
     async fn handle(&self, _: &Ctx, m: &Message) -> crate::Handled {
-        if let Some(given) = &self.0 {
-            given.send(m.accepted_at()).unwrap();
-        }
+        self.0.send(m.accepted_at()).unwrap();
         match self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
             true => crate::Handled::Stuck("jammed".into()),
             false => crate::Handled::Done,
@@ -444,7 +442,7 @@ pub async fn keeps_the_time_of_a_message_set_aside(f: &dyn Fixture) {
         .boot(clock.now(), None)
         .started(clock.now())
         .consume(&["evt.aside.jam"])
-        .start(Jams(Some(tx), true.into()))
+        .start(Jams(tx, true.into()))
         .await
         .unwrap();
     service.wait(|s| s.stuck.is_some()).await;
@@ -3287,29 +3285,6 @@ async fn a_purge_cannot_cross_bucket_replacement(f: &dyn Fixture) {
     );
 }
 
-/// Start a service through a hub wrapper and wait for its first event to get stuck.
-/// The next try succeeds when the caller advances the hub's clock by 30 seconds.
-pub async fn stuck_service(
-    unit: &str,
-    hub: &dyn Hub,
-    wrapped: Arc<dyn Hub>,
-) -> (Running, Place, Doc) {
-    let subject = format!("evt.{unit}.jam");
-    let sent = hub.publish(event(&subject, 1)).await.unwrap();
-    let name = format!("doc.{unit}.stuck.{}", sent.id);
-    let now = hub.clock().now();
-    let mut service = Service::new(unit, "v1", wrapped)
-        .boot(now, None)
-        .started(now)
-        .consume(&[&subject])
-        .start(Jams(None, true.into()))
-        .await
-        .unwrap();
-    service.wait(|s| s.stuck.is_some()).await;
-    let stuck = hub.doc_get(&name).await.unwrap().unwrap();
-    (service, sent.place, stuck)
-}
-
 #[cfg(test)]
 #[tokio::test]
 async fn a_wrapped_service_trims_after_recovery() {
@@ -3320,16 +3295,26 @@ async fn a_wrapped_service_trims_after_recovery() {
         made: Default::default(),
         apply: Default::default(),
     });
-    let (mut service, _, stuck) = stuck_service("aside", hub.as_ref(), wrapped).await;
-    let name = &stuck.name;
+    let sent = hub.publish(event("evt.aside.jam", 1)).await.unwrap();
+    let name = format!("doc.aside.stuck.{}", sent.id);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut service = Service::new("aside", "v1", wrapped)
+        .boot(f.clock.now(), None)
+        .started(f.clock.now())
+        .consume(&["evt.aside.jam"])
+        .start(Jams(tx, true.into()))
+        .await
+        .unwrap();
+    service.wait(|s| s.stuck.is_some()).await;
+    let stuck = hub.doc_get(&name).await.unwrap().unwrap();
     f.clock.advance(chrono::Duration::seconds(30));
     service.wait(|s| !s.handled.is_empty()).await;
     assert_eq!(
-        hub.doc_get(name).await.unwrap().unwrap().value["hold"],
+        hub.doc_get(&name).await.unwrap().unwrap().value["hold"],
         "past"
     );
     assert!(
-        hub.doc_get_at(name, stuck.revision)
+        hub.doc_get_at(&name, stuck.revision)
             .await
             .unwrap()
             .is_none()
