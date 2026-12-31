@@ -406,6 +406,58 @@ async fn the_plans_of_many_units_are_read_in_groups_that_fit() -> Result<()> {
     Ok(())
 }
 
+/// hgl-ai#7195
+#[test]
+fn a_member_that_was_passed_over_says_why_behind_the_next_gate() -> Result<()> {
+    let (mut train, _, _) = gated(&["bravo", "alpha"])?;
+    train.active = 1;
+    let line = |train: &Train, pr| -> Result<String> {
+        let (_, mut judged) = member(pr, "bravo");
+        train.describe(pr, &mut judged);
+        let unmet = judged.standing.unmet();
+        let row = unmet.iter().find(|row| row["item"] == 5);
+        let record = row.and_then(|row| row["record"].as_str());
+        Ok(record.context("no line 5")?.to_owned())
+    };
+    let waits = "waiting for the preceding train to land";
+    assert_eq!(line(&train, 2)?, waits);
+    let asks = [1, 2].map(|pr| member(pr, "bravo").0);
+    let mut saved = BTreeMap::from([
+        (asks[0].request.clone(), "stale".to_owned()),
+        (asks[1].request.clone(), "omits src/x".to_owned()),
+    ]);
+    train.see_passed_over(asks.iter(), &saved);
+    assert_eq!(
+        line(&train, 2)?,
+        format!("passed over: omits src/x. Now {waits}")
+    );
+    // This one is in the gate now.
+    assert_eq!(line(&train, 1)?, "waiting for the train gate");
+    train.isolating = Some("isolating a failure".into());
+    assert_eq!(
+        line(&train, 2)?,
+        "passed over: omits src/x. Now isolating a failure"
+    );
+    assert_eq!(line(&train, 1)?, "isolating a failure");
+    train.draining = Some("the old tip".into());
+    assert_eq!(
+        line(&train, 2)?,
+        "passed over: omits src/x. Now waiting for the earlier gate on the old tip to finish"
+    );
+    // The same look can find in its second pass that the next gate takes it.
+    (train.draining, train.isolating) = (None, None);
+    saved.remove(&asks[1].request);
+    train.start_formation();
+    let (ask, mut judged) = member(1, "bravo");
+    train.admit(&ask, "visit-1".into(), &mut judged)?;
+    let (ask, mut judged) = member(2, "alpha");
+    train.admit(&ask, "visit-2".into(), &mut judged)?;
+    train.active = 1;
+    train.see_passed_over(asks.iter(), &saved);
+    assert_eq!(line(&train, 2)?, waits);
+    Ok(())
+}
+
 #[test]
 fn root_triggers_are_checked_on_both_sides_and_at_the_tip() -> Result<()> {
     let tests = "[[step]]\nname='cut'\n[release]\npaths=['release']\nsteps=['cut']";

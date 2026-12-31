@@ -72,6 +72,8 @@ pub(super) struct Train {
     live: Option<Batch>,
     pub(super) compiling: bool,
     notes: BTreeMap<u64, String>,
+    /// Why an earlier formation left out a member of the next train.
+    passed_over: BTreeMap<u64, String>,
     failed_compile: Option<(usize, plan::TrainFailure)>,
     members: Vec<Staged>,
     paths: Vec<BTreeSet<String>>,
@@ -132,13 +134,14 @@ impl Train {
             .filter(|(_, other)| !other.is_disjoint(&paths))
             .map(|(m, _)| m.pr)
             .collect();
-        let targets = match judged.member_paths.take() {
-            Some(member) => {
-                self.member_paths.push(member);
-                judged.targets.clone()
+        let mut targets = Vec::new();
+        if let Some(member) = judged.member_paths.take() {
+            self.member_paths.push(member);
+            // Without units the gate itself names the platforms.
+            if !plan::whole(&judged.rows) {
+                targets.clone_from(&judged.targets);
             }
-            None => Vec::new(),
-        };
+        }
         self.paths.push(paths);
         self.members.push(staged.clone());
         Ok(Admission {
@@ -291,6 +294,18 @@ impl Train {
         self.isolating = Some(why);
     }
 
+    /// Take the saved reasons as they are now. The pass for the pinned gate can have left
+    /// one here that the pass for the later asks has ended.
+    fn see_passed_over<'a>(
+        &mut self,
+        asks: impl Iterator<Item = &'a LandAsk>,
+        saved: &BTreeMap<String, String>,
+    ) {
+        self.passed_over = asks
+            .filter_map(|ask| Some((ask.pr, saved.get(&ask.request)?.clone())))
+            .collect();
+    }
+
     fn describe(&self, pr: u64, judged: &mut Judged) {
         let standing = &mut judged.standing;
         let Some(index) = self.members.iter().position(|m| m.pr == pr) else {
@@ -313,16 +328,10 @@ impl Train {
             ("next train", self.active, self.members.len())
         };
         let tip = &self.members[end - 1].merge;
-        if let Some(old) = &self.draining {
-            standing.replace(
-                5,
-                on(
-                    5,
-                    format!("waiting for the earlier gate on {old} to finish"),
-                ),
-            );
+        let mut waits = if let Some(old) = &self.draining {
+            Some(format!("waiting for the earlier gate on {old} to finish"))
         } else if let Some(why) = &self.isolating {
-            standing.replace(5, on(5, why));
+            Some(why.clone())
         } else if self.active > 0 && standing.needs(5) {
             let why = if index >= self.active {
                 "waiting for the preceding train to land"
@@ -334,7 +343,17 @@ impl Train {
                 "waiting for the train gate"
             };
             let refused = self.refused.iter().filter(|_| index < self.active);
-            let why = refused.fold(why.to_owned(), |why, refused| format!("{why}: {refused}"));
+            Some(refused.fold(why.to_owned(), |why, refused| format!("{why}: {refused}")))
+        } else {
+            None
+        };
+        // First, because a long line loses its end.
+        if index >= self.active
+            && let Some(over) = self.passed_over.get(&pr)
+        {
+            waits = waits.map(|why| format!("passed over: {over}. Now {why}"));
+        }
+        if let Some(why) = waits {
             standing.replace(5, on(5, why));
         }
         let mut line = format!("{name} member {} of {}", index + 1 - start, end - start);
@@ -1038,6 +1057,7 @@ impl Lander {
                         };
                     match plan {
                         Ok(next) => {
+                            lane.passed_over.remove(&ask.request);
                             let candidate =
                                 Candidate::new(ask, answered, view, &judged, alone, flow);
                             let member = train.admit(ask, visit, &mut judged)?;
@@ -1068,7 +1088,11 @@ impl Lander {
                         Err(e) if units && e.is::<Unmet>() && !plans.is_empty() => {
                             ready.push(train.admit(ask, visit, &mut judged)?);
                         }
-                        Err(e) if e.is::<Unmet>() => judged.standing.replace(5, e),
+                        Err(e) if e.is::<Unmet>() => {
+                            // The next look finds it behind the gate of the others.
+                            lane.passed_over.insert(ask.request.clone(), e.to_string());
+                            judged.standing.replace(5, e);
+                        }
                         Err(e) => return Err(e),
                     }
                 } else {
@@ -1094,6 +1118,7 @@ impl Lander {
                         judged.main = published;
                         match next {
                             Ok(tip) if tip.platforms == plans[0].platforms => {
+                                lane.passed_over.remove(&ask.request);
                                 following.push(Candidate::new(
                                     ask, answered, view, &judged, alone, flow,
                                 ));
@@ -1110,6 +1135,10 @@ impl Lander {
                                     .extend(judged.member_paths.iter().cloned());
                             }
                             Ok(_) => (),
+                            // The next gate will go without it, as this look sees it.
+                            Err(e) if e.is::<Unmet>() && !units => {
+                                lane.passed_over.insert(ask.request.clone(), e.to_string());
+                            }
                             Err(e) if e.is::<Unmet>() || !judged.standing.needs(5) => (),
                             Err(e) => return Err(e),
                         }
@@ -1643,6 +1672,8 @@ impl Lander {
                 train.proofs = work.passes;
             }
         }
+        let train = lane.train.as_mut().expect("preview");
+        train.see_passed_over(asks.iter().map(|(ask, _)| ask), &lane.passed_over);
         let train = lane.train.as_ref().expect("preview");
         for (ask, place, mut judged) in statuses {
             train.describe(ask.pr, &mut judged);
