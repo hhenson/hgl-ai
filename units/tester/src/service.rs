@@ -81,6 +81,12 @@ fn shorten_failures(run: &mut Value) -> bool {
     more
 }
 
+/// The longest reason that the ended run `r` has room for.
+fn reason_room(r: &Value) -> Result<usize> {
+    let rest = serde_json::to_vec(r)?.len() + (1 << 10);
+    Ok(RUN_LIMIT.saturating_sub(rest).max(HUB_MESSAGE))
+}
+
 fn fit_result(run: &mut Value) -> Result<()> {
     // The output is also in the log. A verdict and its rows are only here.
     while serde_json::to_vec(run)?.len() > RUN_LIMIT && shorten_failures(run) {}
@@ -505,7 +511,7 @@ pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
 }
 use crate::client::summary::HUB_MESSAGE;
 use crate::{
-    build::{BuildStatus, ReuseKind, StepStatus, Summary},
+    build::{BuildStatus, NotRunCause, ReuseKind, StepStatus, Summary},
     exec::{Cancel, launch::RECOVERY},
     lane::{self, Lane, field, task},
     plan,
@@ -1144,6 +1150,31 @@ impl Worker {
     fn shared(&self, text: &str, max: usize) -> String {
         self.lane
             .with_roots(|roots| crate::redact::shared(text, roots, max))
+    }
+    /// The reason that refuses the named tests of `r`. The asker corrects the request from
+    /// it, so where the record has no room for all of `why`, the run's log has it.
+    fn refusal(&self, r: &Value, why: &str) -> Result<String> {
+        let room = reason_room(r)?;
+        let whole = self.shared(why, usize::MAX);
+        if whole.len() <= room {
+            return Ok(whole);
+        }
+        let id = field(r, "id")?;
+        let rest = match self.lane.keep_refusal(r, why) {
+            Ok(bytes) => {
+                let part = crate::log::MAX;
+                format!(
+                    "; the whole reason has {bytes} bytes, read {part} at a time: \
+                     `hgl-ai test log {id} --bytes 0-{part}`, then {part}-{} and so on",
+                    2 * part
+                )
+            }
+            Err(e) => {
+                tracing::warn!(%id, %e, "could not keep the whole reason");
+                "; the rest of the reason could not be saved".into()
+            }
+        };
+        Ok(self.shared(why, room.saturating_sub(rest.len())) + &rest)
     }
     fn check_submission(r: &Value) -> Result<(&str, Option<crate::asker::Asker>)> {
         let id = field(r, "id")?;
@@ -1918,7 +1949,11 @@ impl Worker {
                 if s.status == BuildStatus::Fail {
                     r["kept"] = true.into()
                 }
-                if !judged(&r) {
+                if s.not_run_cause == Some(NotRunCause::InvalidRequest)
+                    && let Some(why) = &s.reason
+                {
+                    r["reason"] = self.refusal(&r, why)?.into()
+                } else if !judged(&r) {
                     r["reason"] = self
                         .shared(
                             &bounded
@@ -1934,8 +1969,14 @@ impl Worker {
                 tracing::warn!(%id, %error, %cause, "run ends without a result");
                 // The error itself tells the cause, not what is left to share.
                 let whole = e.to_string();
-                let reason = self.shared(&crate::recipe::told(e), 240);
+                let refused = e.downcast_ref::<crate::driver::NoPlan>();
+                let refused = refused.is_some_and(|e| e.invalid);
+                let reason = match refused {
+                    true => self.refusal(&r, &whole)?,
+                    false => self.shared(&crate::recipe::told(e), 240),
+                };
                 let cause = match whole.as_str() {
+                    _ if refused => Some("invalid-request"),
                     "ended" | "tester restarted" => Some("ended"),
                     "no tester for this platform" => Some("no-tester"),
                     _ => None,
@@ -2466,6 +2507,22 @@ mod tests {
             doc = writes.next() => assert_eq!(doc.unwrap().unwrap().value["id"], ask.body["id"]),
         }
         assert_eq!(DERIVATIONS.with(|count| count.get()), 1);
+    }
+
+    /// hgl-ai#7431
+    #[test]
+    fn a_refusal_whose_rest_cannot_be_saved_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = serde_json::from_value(json!({"host":"test-a","root":dir.path()})).unwrap();
+        let w = Worker::new(Lane::new(cfg).unwrap());
+        // The run has no directory for a log.
+        let r = json!({"id":"20261218-181500-6e7f80"});
+        assert_eq!(w.refusal(&r, "no step a").unwrap(), "no step a");
+        let why = format!("no step {}", "a, ".repeat(RUN_LIMIT / 3));
+        let told = w.refusal(&r, &why).unwrap();
+        assert!(told.starts_with("no step a, a, "));
+        assert!(told.ends_with("…; the rest of the reason could not be saved"));
+        assert!(told.len() <= reason_room(&r).unwrap());
     }
 
     #[tokio::test(start_paused = true)]

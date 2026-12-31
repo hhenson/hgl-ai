@@ -79,7 +79,8 @@ pub async fn run_check_with_placements(hub: &dyn Hub, placements: &Placements) -
         picture.readers.incomplete()
     };
     let mut text = String::new();
-    if stalls.is_empty() && incomplete.is_none() {
+    let warnings: Vec<_> = picture.warnings().collect();
+    if stalls.is_empty() && incomplete.is_none() && warnings.is_empty() {
         text.push_str("fleet healthy\n");
     }
     for stall in &stalls {
@@ -108,6 +109,18 @@ pub async fn run_check_with_placements(hub: &dyn Hub, placements: &Placements) -
             .map(|(name, bytes)| format!("{name} {}", disk::human_bytes(*bytes)))
             .collect();
         writeln!(text, "largest trees: {}", list.join(", ")).expect("string write");
+    }
+    if !warnings.is_empty() {
+        let mut value = json!({"stalls": bodies, "state_errors": warnings});
+        if let Some(reason) = incomplete {
+            value["reader_check_error"] = json!(reason);
+            writeln!(text, "reader stall check incomplete: {reason}").expect("string write");
+        }
+        return Err(
+            WithValue::new(anyhow!("incomplete state: {}", warnings.join(", ")), value)
+                .text(text)
+                .into(),
+        );
     }
     if let Some(reason) = incomplete {
         let err = anyhow!("reader stall check incomplete: {reason}");
