@@ -7,7 +7,7 @@ async fn past_errors(
     fleet: &Fleet,
     hub: &MemoryHub,
     idle: &tokio::sync::Notify,
-    lander: &Lander,
+    lander: &Arc<Lander>,
     done: impl Fn(&MemoryHub) -> bool,
 ) {
     let act = async {

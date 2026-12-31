@@ -84,6 +84,8 @@ pub struct Figures {
     pub recheck_seconds: u32,
     /// How long a builder has to answer a gate request.
     pub ask_seconds: u32,
+    /// Maximum number of repository rounds running together.
+    pub repository_rounds: u32,
     /// How many asks have a gate under way at once. 1: only the first in line.
     pub gates_ahead: u32,
     /// Maximum changes in a shared train. Zero pauses admission and drains shared trains.
@@ -177,6 +179,7 @@ impl Default for Figures {
             refusal_retry_seconds: 3,
             recheck_seconds: 60,
             ask_seconds: 30,
+            repository_rounds: 4,
             gates_ahead: 6,
             batch: 16,
             trains: 4,
@@ -257,6 +260,7 @@ impl Figures {
             ("refusal_retry_seconds", self.refusal_retry_seconds),
             ("recheck_seconds", self.recheck_seconds),
             ("ask_seconds", self.ask_seconds),
+            ("repository_rounds", self.repository_rounds),
             ("gates_ahead", self.gates_ahead),
             ("risk_seconds", self.risk_seconds),
             ("git_seconds", self.git_seconds),
@@ -360,7 +364,7 @@ impl Figures {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
              refusal_retry_seconds {}, \
-             recheck_seconds {}, ask_seconds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
+             recheck_seconds {}, ask_seconds {}, repository_rounds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
              recipe_min_others {}, recipe_max_trains {}, train_recheck_seconds {}, stack_ahead {}, \
              risk_seconds {}, \
              git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, \
@@ -379,6 +383,7 @@ impl Figures {
             self.refusal_retry_seconds,
             self.recheck_seconds,
             self.ask_seconds,
+            self.repository_rounds,
             self.gates_ahead,
             self.batch,
             self.trains,
@@ -817,6 +822,7 @@ mod tests {
             "retry=5",
             "page_bytes=0",
             "risk_seconds=0",
+            "repository_rounds=0",
             "gates_ahead=0",
             "batch=-1",
             "trains=-1",

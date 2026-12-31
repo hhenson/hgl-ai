@@ -1,6 +1,7 @@
 use super::*;
 use hgl_ai_kit::Clock;
 use hgl_ai_kit::hub::memory::MemoryHub;
+use std::cell::Cell;
 
 #[tokio::test(start_paused = true)]
 async fn health_answers_while_the_watch_reads_retained_decisions() -> Result<()> {
@@ -593,5 +594,55 @@ async fn a_failure_is_told_also_where_the_release_is_ready_with_it() -> Result<(
     let stopped = roll.old.work_until(work, async { Ok(()) }).await;
     assert_eq!(stopped.unwrap_err().to_string(), "failed at the end");
     assert_eq!(roll.until().await?, None);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacing_evt_joins_every_repository_even_during_a_round() -> Result<()> {
+    struct Held(mpsc::UnboundedSender<(String, Arc<()>)>);
+    #[async_trait]
+    impl Site for Held {
+        async fn remotes(
+            &self,
+            repo: &str,
+            _: &Settings,
+            _: Option<&Remotes>,
+        ) -> Result<Option<Remotes>> {
+            let active = Arc::new(());
+            self.0.send((repo.to_owned(), active.clone())).unwrap();
+            let result = std::future::pending().await;
+            drop(active);
+            result
+        }
+    }
+
+    let mut roll = Roll::begin().await?;
+    let landing = tempfile::NamedTempFile::new()?;
+    std::fs::write(
+        landing.path(),
+        "[landing]\noverriders=['operator']\n[github.gate.one]\n[github.gate.two]\n",
+    )?;
+    let host = std::fs::read_to_string(roll._file.path())?;
+    let host = host.replace("landing.toml", landing.path().to_str().unwrap());
+    std::fs::write(roll._file.path(), host)?;
+    let (tx, mut started) = mpsc::unbounded_channel();
+    Arc::get_mut(&mut roll.new).unwrap().site = Box::new(Held(tx));
+    // The EVT check must also run while maintenance waits on the writer.
+    let _writer = roll.new.history.lock().await;
+    let work = roll.new.work();
+    tokio::pin!(work);
+    let mut active = BTreeMap::new();
+    for _ in 0..2 {
+        tokio::select! {
+            Some((repo, held)) = started.recv() => { active.insert(repo, held); }
+            result = &mut work => panic!("{result:?}"),
+        }
+    }
+    assert!(active.contains_key("one") && active.contains_key("two"));
+    roll.clock.advance(seconds(1));
+    roll.memory.remake_stream("EVT");
+    assert!(roll.new.same_evt().await.unwrap_err().is::<Remade>());
+    assert!(work.await.unwrap_err().is::<Remade>());
+    assert!(active.values().all(|held| Arc::strong_count(held) == 1));
     Ok(())
 }

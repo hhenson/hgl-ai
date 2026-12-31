@@ -104,6 +104,8 @@ impl History {
             saved.mended = self.mended.take();
         }
         saved.health = self.health.take();
+        saved.readers = std::mem::take(&mut self.readers);
+        saved.replace(Vec::new());
         *self = saved;
         self.report_health();
         Ok(())
@@ -151,7 +153,7 @@ impl History {
             if !conflict && !unread::is_unreadable(&error) {
                 return Err(error);
             }
-            let mut saved = Self::saved(self.hub.clone(), &self.figures).await?;
+            let mut saved = Self::saved(self.data.hub.clone(), &self.figures).await?;
             // This reload did not verify the index.
             saved.verify_index = self.verify_index;
             if !conflict && saved.head_revision == self.head_revision {
@@ -174,8 +176,8 @@ impl History {
     }
 
     async fn retained_decisions(&mut self) -> Result<()> {
-        same_evt(self.hub.as_ref(), self.made()).await?;
-        let mut tail = self.hub.events_tail().await?;
+        same_evt(self.data.hub.as_ref(), self.made()).await?;
+        let mut tail = self.data.hub.events_tail().await?;
         tail.seq = tail.seq.min(self.head.through);
         let read = &mut self.recovery;
         if read.through >= tail.seq {
@@ -192,7 +194,7 @@ impl History {
         );
         let result = async {
             while at.seq < tail.seq {
-                let step = self.hub.event_next(&filters, &at, &tail).await?;
+                let step = self.data.hub.event_next(&filters, &at, &tail).await?;
                 #[cfg(test)]
                 super::tests::decision_read(at.seq).await;
                 let Some(place) = step.place() else { break };
@@ -207,7 +209,7 @@ impl History {
                 }
                 read.through = at.seq;
             }
-            same_evt(self.hub.as_ref(), self.head.made).await
+            same_evt(self.data.hub.as_ref(), self.data.head.made).await
         }
         .await;
         tracing::warn!(
@@ -233,6 +235,7 @@ impl History {
             let key = fact_key(&subjects(m)[0], seq);
             if self.recent.contains_key(&seq)
                 || self
+                    .data
                     .index
                     .get(head.root.as_ref(), &key)
                     .await
@@ -248,7 +251,7 @@ impl History {
         let mut created = Nodes::new();
         if !found.is_empty() {
             let changes = stage_pages(
-                self.hub.as_ref(),
+                self.data.hub.as_ref(),
                 head.made,
                 &found,
                 self.figures.page_bytes,
@@ -266,7 +269,7 @@ impl History {
         head.writer_decisions = true;
         self.publish_index(head, created).await?;
         self.recovery = Recovery::default();
-        self.index.forget(old).await;
+        self.retire(old).await;
         Ok(())
     }
 }

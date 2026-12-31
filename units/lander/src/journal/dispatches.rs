@@ -171,14 +171,14 @@ impl Journal {
     /// `proof`: of [Self::proving], for this one attempt.
     /// `read`: how far EVT was read, after the last call of `current_evt`.
     #[allow(clippy::too_many_arguments)]
-    pub async fn dispatch(
+    pub async fn dispatch<F: Future<Output = Result<u64>>>(
         &mut self,
         remote: &Remotes,
         staged: Staged,
         mark: String,
         gate: &Gate<'_>,
         proof: &Proof,
-        current_evt: impl AsyncFn() -> Result<u64>,
+        current_evt: impl Fn() -> F,
         read: impl Fn() -> u64,
     ) -> Result<()> {
         self.sent = Sent::No;
@@ -200,7 +200,7 @@ impl Journal {
                 proof,
                 None,
                 &owners,
-                &current_evt,
+                current_evt(),
             )
             .await?;
         let asked = gate.asked.map_err(|why| anyhow::anyhow!("{why}"))?;
@@ -240,7 +240,7 @@ impl Journal {
                 proof,
                 None,
                 &owners,
-                &current_evt,
+                current_evt(),
             )
             .await?;
         ensure!(current == decision, "landing decision changed");

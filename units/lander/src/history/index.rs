@@ -35,50 +35,63 @@ enum Node {
 }
 
 /// What was used last, up to a fixed number.
-pub(super) struct Lately<T> {
+#[derive(Clone)]
+pub(super) struct Lately<T>(Arc<std::sync::Mutex<Cache<T>>>);
+
+struct Cache<T> {
     most: usize,
     all: VecDeque<(String, T)>,
 }
 
 impl<T: Clone> Lately<T> {
     pub fn new(most: usize) -> Self {
-        Self {
+        Self(Arc::new(std::sync::Mutex::new(Cache {
             most,
             all: VecDeque::new(),
-        }
+        })))
     }
 
-    pub fn get(&mut self, id: &str) -> Option<T> {
-        let at = self.all.iter().position(|(known, _)| known == id)?;
-        let found = self.all.remove(at)?;
+    pub fn get(&self, id: &str) -> Option<T> {
+        self.entry(id, || None)
+    }
+
+    // Install a page's shared read before starting I/O. Concurrent misses
+    // for the same page then wait on that page alone.
+    pub fn entry(&self, id: &str, new: impl FnOnce() -> Option<T>) -> Option<T> {
+        let mut cache = self.0.lock().expect("cache");
+        let found = match cache.all.iter().position(|(known, _)| known == id) {
+            Some(at) => cache.all.remove(at)?,
+            None => (id.to_owned(), new()?),
+        };
         let value = found.1.clone();
-        self.all.push_back(found);
+        if cache.most > 0 {
+            cache.all.push_back(found);
+            if cache.all.len() > cache.most {
+                cache.all.pop_front();
+            }
+        }
         Some(value)
     }
 
-    pub fn put(&mut self, id: &str, value: T) {
-        if self.most == 0 {
-            return;
-        }
-        self.all.push_back((id.into(), value));
-        while self.all.len() > self.most {
-            self.all.pop_front();
-        }
+    pub fn put(&self, id: &str, value: T) {
+        self.entry(id, || Some(value));
     }
 
-    pub fn resize(&mut self, most: usize) {
-        self.most = most;
-        while self.all.len() > self.most {
-            self.all.pop_front();
+    pub fn resize(&self, most: usize) {
+        let mut cache = self.0.lock().expect("cache");
+        cache.most = most;
+        while cache.all.len() > cache.most {
+            cache.all.pop_front();
         }
     }
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.all.len()
+        self.0.lock().expect("cache").all.len()
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Index {
     hub: Arc<dyn Hub>,
     wide: usize,

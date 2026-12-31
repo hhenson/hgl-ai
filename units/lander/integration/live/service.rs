@@ -465,7 +465,11 @@ pub(super) fn saved(hub: &MemoryHub) -> bool {
 }
 
 /// Run the landing loops until `done`, then drop them as a crash would.
-pub(super) async fn until(lander: &Lander, hub: &MemoryHub, done: impl Fn(&MemoryHub) -> bool) {
+pub(super) async fn until(
+    lander: &Arc<Lander>,
+    hub: &MemoryHub,
+    done: impl Fn(&MemoryHub) -> bool,
+) {
     tokio::select! {
         biased;
         () = hub.until(done) => {}
@@ -476,7 +480,7 @@ pub(super) async fn until(lander: &Lander, hub: &MemoryHub, done: impl Fn(&Memor
 /// [until], where each wait after an error is over at once.
 async fn retried(
     fleet: &Fleet,
-    lander: &Lander,
+    lander: &Arc<Lander>,
     hub: &MemoryHub,
     idle: &tokio::sync::Notify,
     done: impl Fn(&MemoryHub) -> bool,
@@ -3668,5 +3672,84 @@ async fn an_atomic_push_to_a_missing_forge_reports_no_url() -> Result<()> {
         "{message}"
     );
     assert!(!message.contains("private-missing"));
+    Ok(())
+}
+
+/// The first repository needs a cold page for its visit. Keep that read
+/// suspended through the other repository's gate, dispatch and atomic push.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_repository_does_not_delay_a_push_and_restart_settles_it_once() -> Result<()> {
+    use hgl_ai_lander::{history::History, settings::Figures};
+
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    Fleet::rows(
+        fleet.dir.path(),
+        "[github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n[github.gate.cold]\ntier3_paths=[]\n",
+    )?;
+    fleet.figures("repository_rounds=2")?;
+    let own = fleet.hub("lander");
+    let figures = Figures {
+        page_bytes: 1,
+        evidence_head_pages: 1,
+        evidence_batch: 1,
+        ..Figures::default()
+    };
+    let mut history = History::open(own.clone(), &figures).await?;
+    let forge = fleet.hub("forge");
+    let open = Draft::new("evt.forge.pr", json!({"kind":"pull-request-opened"})).about(About {
+        repo: Some("cold".into()),
+        pr: Some(34),
+        ..Default::default()
+    });
+    let place = forge.publish(open).await?.place;
+    history
+        .take(&own.read_at(&place).await?.unwrap(), &figures)
+        .await?;
+    let head = own.doc_get(EVIDENCE).await?.unwrap().value;
+    let id = head["pages"][0].as_str().unwrap();
+    let next = forge
+        .publish(Draft::new("evt.forge.comment", json!({})).about(About {
+            repo: Some("cold".into()),
+            issue: Some(12),
+            ..Default::default()
+        }))
+        .await?
+        .place;
+    history
+        .take(&own.read_at(&next).await?.unwrap(), &figures)
+        .await?;
+    drop(history);
+
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let cold = hub.gate(&format!("get:doc.lander.evidence.page.{id}"));
+    let pushed = hub.gate(&format!("publish:{LANDED}"));
+    let act = async {
+        cold.reached().await;
+        let reply = fleet.ask("coordinator", fleet.landing()).await?;
+        assert_eq!(reply.state, Said::Accepted);
+        pushed.reached().await;
+        assert!(saved(&hub));
+        assert_eq!(attempts(&fleet.rig.primary).len(), 1);
+        assert!(stated(&hub, LANDED).is_empty());
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = act => result?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    running.stop().await?;
+    drop(lander);
+    fleet.clock.advance(seconds(600));
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, landed).await;
+    running.stop().await?;
+    assert_eq!(attempts(&fleet.rig.primary).len(), 1);
+    let events = stated(&hub, LANDED);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        fleet.on(MAIN).await?,
+        events[0].body["merge"]["merge_commit"]
+    );
     Ok(())
 }

@@ -203,51 +203,53 @@ impl command::Command for Land {
         if let Some(why) = bad.filter(|_| !serve) {
             tracing::warn!(%why, "invalid figures, the defaults are in force for this command");
         }
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async {
-                let hub = NatsHub::connect(
-                    &cfg.hub.url,
-                    &cfg.hub.credential_path()?,
-                    Arc::new(UtcClock),
-                )
-                .await?;
-                match action {
-                    Action::Serve => {
-                        let live = Live::open(&ctx.host_file()?)?;
-                        let lander = Lander::open(Arc::new(hub), Box::new(Hosts), live).await?;
-                        lander.run(self.version()).await?;
-                        Ok(command::Done::new(serde_json::Value::Null, ""))
-                    }
-                    Action::UpgradeDecisions => {
-                        History::upgrade_decisions(Arc::new(hub), &figures).await?;
-                        Ok(command::Done::new(
-                            serde_json::json!({"writer_decisions": true}),
-                            "Writer decisions are up to date.",
-                        ))
-                    }
-                    Action::Override(draft) => {
-                        let wait = seconds(figures.override_request_seconds);
-                        overrides::send(&hub, *draft, wait).await
-                    }
-                    Action::Status(repo) => {
-                        let rows = Journal::train_status(&hub, repo.as_deref()).await?;
-                        let text = if rows.is_empty() {
-                            "No running trains.".into()
-                        } else {
-                            rows.iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        };
-                        Ok(command::Done::new(serde_json::to_value(rows)?, text))
-                    }
-                    Action::Pending(filter) => {
-                        run_pending(&hub, &filter, figures.overdue_seconds).await
-                    }
+        let mut runtime = if serve {
+            tokio::runtime::Builder::new_multi_thread()
+        } else {
+            tokio::runtime::Builder::new_current_thread()
+        };
+        runtime.enable_all().build()?.block_on(async {
+            let hub = NatsHub::connect(
+                &cfg.hub.url,
+                &cfg.hub.credential_path()?,
+                Arc::new(UtcClock),
+            )
+            .await?;
+            match action {
+                Action::Serve => {
+                    let live = Live::open(&ctx.host_file()?)?;
+                    let lander = Lander::open(Arc::new(hub), Box::new(Hosts), live).await?;
+                    lander.run(self.version()).await?;
+                    Ok(command::Done::new(serde_json::Value::Null, ""))
                 }
-            })
+                Action::UpgradeDecisions => {
+                    History::upgrade_decisions(Arc::new(hub), &figures).await?;
+                    Ok(command::Done::new(
+                        serde_json::json!({"writer_decisions": true}),
+                        "Writer decisions are up to date.",
+                    ))
+                }
+                Action::Override(draft) => {
+                    let wait = seconds(figures.override_request_seconds);
+                    overrides::send(&hub, *draft, wait).await
+                }
+                Action::Status(repo) => {
+                    let rows = Journal::train_status(&hub, repo.as_deref()).await?;
+                    let text = if rows.is_empty() {
+                        "No running trains.".into()
+                    } else {
+                        rows.iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    Ok(command::Done::new(serde_json::to_value(rows)?, text))
+                }
+                Action::Pending(filter) => {
+                    run_pending(&hub, &filter, figures.overdue_seconds).await
+                }
+            }
+        })
     }
 }
 

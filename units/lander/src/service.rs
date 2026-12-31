@@ -32,14 +32,15 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use futures::{StreamExt, future::LocalBoxFuture, future::join_all, stream::FuturesUnordered};
+#[cfg(test)]
+use futures::StreamExt;
+use futures::{future::BoxFuture, future::join_all};
 use hgl_ai_kit::{
     Answer, Changed, Ctx, Draft, Handled, Hub, HubError, LeaseError, Message, Override, Place,
     Reply, Revision, Running, Service, State as Said, Time, Unit, WayOutcome, hub,
     way::{At, Check},
 };
 use serde_json::{Value, json};
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -632,6 +633,7 @@ pub struct Lander {
     settings: Live,
     holder: String,
     history: Mutex<History>,
+    evidence: history::Published,
     evidence_health: watch::Receiver<history::EvidenceHealth>,
     /// EVT was made again. The next start begins a copy of the new one.
     remade: Notify,
@@ -787,6 +789,7 @@ impl Lander {
             merging: Mutex::new(merging),
             late: Default::default(),
             evidence_health: history.observe(),
+            evidence: history.publish(),
             history: Mutex::new(history),
             remade: Notify::new(),
             // Envelopes carry whole seconds.
@@ -1042,11 +1045,11 @@ impl Lander {
         let unit = &judged.targets.first().context("no gate target")?.unit;
         let scope: Vec<_> = judged.scope.iter().map(String::as_str).collect();
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
-        let told = Cell::new(false);
-        let held = || -> LocalBoxFuture<'_, Result<()>> {
+        let told = AtomicBool::new(false);
+        let held = || -> BoxFuture<'_, Result<()>> {
             Box::pin(async {
                 self.tell(ask, &ready).await?;
-                told.set(true);
+                told.store(true, Ordering::Relaxed);
                 Ok(())
             })
         };
@@ -1124,31 +1127,34 @@ impl Lander {
         }
         // Used once, whatever comes of it.
         let mark = lane.mark.take().context("no mark")?;
-        let last = Cell::new(view.through);
+        let last = AtomicU64::new(view.through);
         // Each check reads the tail once, so a second read follows a first
         // check that held.
-        let reads = Cell::new(0);
-        let tail = async || {
-            reads.set(reads.get() + 1);
+        let reads = AtomicU64::new(0);
+        let tail = || async {
+            reads.fetch_add(1, Ordering::Relaxed);
             let place = self.newest().await?;
-            ensure!(place >= last.get(), "event history moved back");
-            for seq in last.get() + 1..=place {
+            ensure!(
+                place >= last.load(Ordering::Relaxed),
+                "event history moved back"
+            );
+            for seq in last.load(Ordering::Relaxed) + 1..=place {
                 let m = self.attempt_event(seq).await?;
                 if view.concerns(&m) {
                     return Ok(place);
                 }
             }
-            last.set(place);
+            last.store(place, Ordering::Relaxed);
             Ok(view.through)
         };
-        let read = || last.get();
+        let read = || last.load(Ordering::Relaxed);
         *r.heard.lock().expect("heard") = Some(Vec::new());
         let sent = journal
             .dispatch(remotes, staged, mark, &gate, &proof, tail, read)
             .await;
         *r.heard.lock().expect("heard") = None;
-        let proven = reads.get() > 1;
-        if told.get() {
+        let proven = reads.load(Ordering::Relaxed) > 1;
+        if told.load(Ordering::Relaxed) {
             lane.told.insert(ask.request.clone(), ready.clone());
         }
         // A lost answer is settled now, and never sent again.

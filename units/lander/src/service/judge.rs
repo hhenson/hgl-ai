@@ -28,7 +28,6 @@ impl Lander {
         repo: &str,
         remotes: &Remotes,
         asks: &[(LandAsk, (usize, usize))],
-        figures: &Figures,
         own: Own<'_>,
         unanswered: &mut BTreeSet<u64>,
         conflicts: &BTreeSet<u64>,
@@ -36,8 +35,7 @@ impl Lander {
     ) -> Result<()> {
         let known = self.visits(seen, repo).await?.pulls();
         let (pulls, through) = {
-            let mut history = self.history.lock().await;
-            history.configure(figures);
+            let mut history = self.evidence.read();
             (history.told(repo, &known).await?, history.whole_through())
         };
         let known = self.visits(seen, repo).await?;
@@ -144,7 +142,7 @@ impl Lander {
         // Use the receiver's live head, never an old push delivered again.
         // Save the visit only once all pending owners have been told.
         if !known.same_visit(about.0, &source.visit) || told > 0 {
-            let facts = self.history.lock().await.of_pull(repo, about.0).await?;
+            let facts = self.evidence.read().of_pull(repo, about.0).await?;
             self.cancellations
                 .replaced(
                     self.hub.as_ref(),
@@ -215,7 +213,7 @@ impl Lander {
             Err(e) => Err(format!("{e:#}")),
         };
         let timed = asked.as_ref().is_ok_and(|a| a.moved.is_some());
-        let (view, task) = self.read_change(lane, s, ask, issues, timed).await?;
+        let (view, task) = self.read_change(lane, ask, issues, timed).await?;
         let said = asked.as_ref().map_err(String::as_str);
         // Leave stack space for dispatch in the same round.
         let mut judged =
@@ -227,7 +225,6 @@ impl Lander {
     pub(super) async fn read_change(
         &self,
         lane: &mut Lane,
-        s: &Settings,
         ask: &LandAsk,
         issues: risk::Issues,
         timed: bool,
@@ -239,7 +236,7 @@ impl Lander {
             head: &ask.head,
             main: "",
         };
-        let lost = self.history.lock().await.lost();
+        let lost = self.evidence.read().lost();
         let turns = match lost {
             Some(lost) => {
                 let turns = loss::turns(self.hub.as_ref(), &lost, &ask.repo, ask.task()).await?;
@@ -248,8 +245,7 @@ impl Lander {
             None => None,
         };
         let (mut view, task, made) = {
-            let mut history = self.history.lock().await;
-            history.configure(&s.figures);
+            let mut history = self.evidence.read();
             let view = history.view_past(target, issues, turns.as_ref()).await?;
             (
                 view,
@@ -580,7 +576,7 @@ impl Lander {
 
     /// The copy of the events is of the EVT that the hub has now.
     pub(super) async fn same_evt(&self) -> Result<()> {
-        let made = self.history.lock().await.made();
+        let made = self.evidence.read().made();
         self.of_evt(crate::history::same_evt(self.hub.as_ref(), made).await)
     }
 

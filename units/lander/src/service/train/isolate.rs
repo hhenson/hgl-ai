@@ -160,7 +160,7 @@ impl Lander {
                 "train visit changed during isolation"
             );
         }
-        let made = self.history.lock().await.made();
+        let made = self.evidence.read().made();
         let main = &gate.members[0].staged.main;
         ensure!(
             remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() == Some(main),

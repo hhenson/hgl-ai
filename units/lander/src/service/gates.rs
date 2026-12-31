@@ -108,8 +108,7 @@ impl Lander {
                 main,
             };
             let (mut view, made) = {
-                let mut history = self.history.lock().await;
-                history.configure(&s.figures);
+                let mut history = self.evidence.read();
                 let view = history.view_past(target, Default::default(), None).await?;
                 (view, history.made())
             };
@@ -193,9 +192,9 @@ impl Lander {
         unit: &'a str,
         rows: &'a Value,
         work: &'a Works,
-        hold_labels: &'a dyn Fn() -> Vec<String>,
-        news: &'a dyn Fn() -> bool,
-        held: &'a dyn Fn() -> LocalBoxFuture<'a, Result<()>>,
+        hold_labels: &'a (dyn Fn() -> Vec<String> + Sync),
+        news: &'a (dyn Fn() -> bool + Sync),
+        held: &'a (dyn Fn() -> BoxFuture<'a, Result<()>> + Sync),
     ) -> Gate<'a> {
         Gate {
             write_v5: s.write_v5,

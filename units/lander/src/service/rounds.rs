@@ -1,27 +1,49 @@
 use super::*;
 
 impl Lander {
-    /// It ends only with an error, as where EVT was made again: this run holds
-    /// places of the old one in many hands. The two are polled side by side: a
-    /// loop can be next in line for the history that the watch waits for.
-    pub async fn work(&self) -> Result<()> {
-        tokio::select! {
+    /// No worker may outlive the run whose EVT places it holds.
+    pub async fn work(self: &Arc<Self>) -> Result<()> {
+        let mut workers = tokio::task::JoinSet::new();
+        let result = tokio::select! {
             biased;
             ended = self.watch_evt() => ended,
             ended = self.merges() => ended,
-            ended = self.serve() => ended,
-        }
+            ended = self.serve(&mut workers) => ended,
+        };
+        workers.shutdown().await;
+        result
     }
 
     /// Ends once EVT was made again. What a start could not save of the
     /// bridge's stream is tried again here, before there is a loss.
     pub(super) async fn watch_evt(&self) -> Result<()> {
+        // A writer waiting for I/O must not delay cancellation on a remake.
+        tokio::select! {
+            biased;
+            ended = self.check_evt() => ended,
+            ended = self.maintain_history() => ended,
+        }
+    }
+
+    async fn check_evt(&self) -> Result<()> {
         loop {
             if let Err(e) = self.same_evt().await
                 && e.is::<Remade>()
             {
                 return Err(e);
             }
+            let figures = self.settings.current().figures;
+            let again = self.now() + seconds(figures.recheck_seconds);
+            let clock = self.hub.clock();
+            tokio::select! {
+                () = self.remade.notified() => {}
+                () = clock.until(again) => {}
+            }
+        }
+    }
+
+    async fn maintain_history(&self) -> Result<()> {
+        loop {
             self.save_seats().await;
             let figures = self.settings.current().figures;
             {
@@ -36,11 +58,7 @@ impl Lander {
                 }
             }
             let again = self.now() + seconds(figures.recheck_seconds);
-            let clock = self.hub.clock();
-            tokio::select! {
-                () = self.remade.notified() => {}
-                () = clock.until(again) => {}
-            }
+            self.hub.clock().until(again).await;
         }
     }
 
@@ -57,17 +75,22 @@ impl Lander {
     }
 
     /// One loop for each repository.
-    pub(super) async fn serve(&self) -> Result<()> {
-        let mut loops = FuturesUnordered::new();
+    async fn serve(self: &Arc<Self>, loops: &mut tokio::task::JoinSet<()>) -> Result<()> {
+        let rounds = Arc::new(Rounds::default());
         let mut known = BTreeSet::new();
         loop {
             let s = self.settings.current();
+            rounds
+                .state
+                .send_modify(|(_, max)| *max = s.figures.repository_rounds);
             match self.served(&s).await {
                 Ok(names) => {
                     self.note("", None);
                     for name in names {
                         if known.insert(name.clone()) {
-                            loops.push(Box::pin(self.keep(name)));
+                            let lander = self.clone();
+                            let rounds = rounds.clone();
+                            loops.spawn(async move { lander.keep(name, rounds).await });
                         }
                     }
                 }
@@ -76,19 +99,21 @@ impl Lander {
             let again = self.now() + seconds(s.figures.recheck_seconds);
             let clock = self.hub.clock();
             tokio::select! {
-                Some(()) = loops.next() => anyhow::bail!("a landing loop ended"),
+                Some(_) = loops.join_next() => anyhow::bail!("a landing loop ended"),
                 () = clock.until(again) => {}
             }
         }
     }
 
-    pub(super) async fn keep(&self, name: String) {
+    async fn keep(&self, name: String, rounds: Arc<Rounds>) {
         let mut news = self.repo(&name).news.subscribe();
         let mut lane = Lane::new(name);
         loop {
+            let permit = rounds.enter().await;
             news.borrow_and_update();
             let figures = self.settings.current().figures;
             let result = self.round(&mut lane).await;
+            drop(permit);
             let retry = lane.retry_delay(&figures);
             let held = result.as_ref().is_err_and(held_elsewhere);
             let (wait, why) = match result {
@@ -290,7 +315,6 @@ impl Lander {
                                 &lane.repo,
                                 remotes,
                                 &asks,
-                                &s.figures,
                                 own,
                                 &mut BTreeSet::new(),
                                 &BTreeSet::new(),
@@ -423,7 +447,6 @@ impl Lander {
                 &lane.repo,
                 remotes,
                 &asks,
-                &s.figures,
                 own,
                 &mut refused_visits,
                 &conflicts,
@@ -533,7 +556,6 @@ impl Lander {
                             &lane.repo,
                             remotes,
                             &asks,
-                            &s.figures,
                             own,
                             &mut refused_visits,
                             &conflicts,
@@ -926,4 +948,64 @@ impl Lander {
         }
         Ok(false)
     }
+}
+
+// Serialize admission in FIFO order, including immediate retries. The next
+// waiter wakes on either a release or a live change of the limit.
+#[derive(Default)]
+struct Rounds {
+    queue: Mutex<()>,
+    state: watch::Sender<(u32, u32)>,
+}
+
+struct Permit<'a>(&'a Rounds);
+
+impl Rounds {
+    async fn enter(&self) -> Permit<'_> {
+        let _turn = self.queue.lock().await;
+        let mut changes = self.state.subscribe();
+        loop {
+            changes
+                .wait_for(|(used, max)| used < max)
+                .await
+                .expect("sender held");
+            if self.state.send_if_modified(|(used, max)| {
+                if *used >= *max {
+                    return false;
+                }
+                *used += 1;
+                true
+            }) {
+                return Permit(self);
+            }
+        }
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.0.state.send_modify(|(used, _)| *used -= 1);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn a_live_limit_admits_waiters_in_order_and_drains_excess_rounds() {
+    let rounds = Rounds::default();
+    rounds.state.send_modify(|(_, max)| *max = 1);
+    let first = rounds.enter().await;
+    let mut second = std::pin::pin!(rounds.enter());
+    assert!(futures::poll!(&mut second).is_pending());
+    rounds.state.send_modify(|(_, max)| *max = 2);
+    let second = second.await;
+    rounds.state.send_modify(|(_, max)| *max = 1);
+    let mut third = std::pin::pin!(rounds.enter());
+    let mut fourth = std::pin::pin!(rounds.enter());
+    drop(first);
+    assert!(futures::poll!(&mut third).is_pending());
+    assert!(futures::poll!(&mut fourth).is_pending());
+    drop(second);
+    assert!(futures::poll!(&mut fourth).is_pending());
+    drop(third.await);
+    drop(fourth.await);
 }

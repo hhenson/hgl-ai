@@ -2,14 +2,15 @@
 
 ## Integration tests
 
-`tests/integration/service.rs` runs the service against a played coordinator,
+`integration/live/service.rs` runs the service against a played coordinator,
 builder, tester, bridge and a bare Git forge: one landing on JetStream, the
 rest on the memory hub. `receiver.sh`, a hook of the bare forge, plays the
 receiver: it answers questions and checks the identity, base, head, visit and facts
 of each attempt. It does not read the hub, so the tests check the bound places
 against the hub themselves. The lander is stopped at each write of a landing in
 turn: the dispatch journal, the public queue, the status, the landed event
-and the gate request. Each write of a refusal fails in turn. Interrupted
+and the gate request. A cold evidence page holds one repository while another
+pushes. A restart before the landed event checks that it lands once. Each write of a refusal fails in turn. Interrupted
 evidence writes are unit tests of `history.rs`. `loss.rs` has the changes that land
 past a loss and those that wait.
 

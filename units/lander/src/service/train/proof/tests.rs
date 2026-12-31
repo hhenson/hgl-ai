@@ -289,7 +289,7 @@ async fn an_oversized_late_arrival_leaves_an_independent_green_gate_intact() -> 
     let mut cache = BTreeMap::new();
     let mut scan = Scan::new(&mut cache, &queued);
     let failures = scan
-        .paths(&mut merges, &async || Ok(()), async |merge: &Merges| {
+        .paths(&mut merges, &|| async { Ok(()) }, async |merge: &Merges| {
             if merge.head == oversized.head {
                 return Err(crate::standing::fails(
                     1,
@@ -311,8 +311,8 @@ async fn an_oversized_late_arrival_leaves_an_independent_green_gate_intact() -> 
         &scene.gate.members,
         &[],
         &mut scan,
-        async || Ok(()),
-        async |_, _, _| Ok(false),
+        || async { Ok(()) },
+        async |_: &str, _: &str, _: bool| Ok(false),
     )
     .await?;
     assert!(wait.excluded.contains_key(&later.request));

@@ -91,31 +91,11 @@ impl Lander {
                             queued: &[&LandAsk]| {
             let ws = &lane.remotes.as_ref().context("no Git remotes")?.ws;
             let repo = &lane.repo;
-            let renew = async || self.keep_lease(repo, r, s).await;
+            let renew = || self.keep_lease(repo, r, s);
             let mut scan = review::Scan::new(&mut lane.review_ancestry, queued);
-            let failures = scan
-                .paths(&mut lane.merges, &renew, async |merge: &Merges| {
-                    use crate::evidence::carry;
-                    let (_, mut paths) = carry::comparison(ws, &merge.main, &merge.head).await?;
-                    paths.extend(carry::files(ws, &merge.main, &merge.tree, false).await?);
-                    Ok(paths)
-                })
-                .await?;
+            let failures = scan.paths(&mut lane.merges, &renew, ws).await?;
             reviews
-                .extend(
-                    queued,
-                    &order,
-                    &lane.gates,
-                    &mut scan,
-                    renew,
-                    async |a, b, known| {
-                        if known {
-                            ws.known_ancestor(a, b).await
-                        } else {
-                            ws.is_ancestor(a, b).await
-                        }
-                    },
-                )
+                .extend(queued, &order, &lane.gates, &mut scan, renew, ws)
                 .await?;
             Ok::<_, anyhow::Error>(failures)
         };
@@ -709,9 +689,7 @@ impl Lander {
             // reviewed plan of a unit absent from the comparison base.
             if cfg.is_none() || gate.search.is_some() {
                 let remote = lane.remotes.as_ref().context("no Git remotes")?;
-                (_, train.planned) = tip
-                    .unit_plan(gate, async |files| remote.ws.texts(files).await)
-                    .await?;
+                (_, train.planned) = tip.unit_plan(gate, &remote.ws).await?;
             }
             train.targets = gate.whole()?;
         }
@@ -955,7 +933,7 @@ impl Lander {
             if remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() != Some(main) {
                 return Ok(());
             }
-            let made = self.history.lock().await.made();
+            let made = self.evidence.read().made();
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
             let record = failure.evidence(self.hub.as_ref()).await?;

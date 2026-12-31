@@ -585,7 +585,8 @@ async fn the_events_of_a_named_issue_are_kept_in_view_in_any_repository() {
 async fn train_task_needs_a_binding_in_this_visit_and_no_gap_through_the_mark() {
     let (hub, _) = MemoryHub::scripted();
     let lander = hub.connect("lander");
-    let history = Mutex::new(load(&hub).await);
+    let mut writer = load(&hub).await;
+    let history = writer.publish();
     let forge = hub.connect("forge");
     let tell = |kind: &str, issue| {
         Draft::new("evt.forge.pr", json!({"kind":kind})).about(About {
@@ -619,7 +620,7 @@ async fn train_task_needs_a_binding_in_this_visit_and_no_gap_through_the_mark() 
     let mut bound = crate::attempt::Bound {
         stream: hub::EVENTS.into(),
         subject: "evt.forge.pr".into(),
-        created: history.lock().await.made(),
+        created: history.read().made(),
         after: sync.seq,
     };
     let facts = train_pulls(&lander, &history, "demo", 35, &bound)
@@ -642,7 +643,7 @@ async fn train_task_needs_a_binding_in_this_visit_and_no_gap_through_the_mark() 
     );
     for place in [open, sync, read] {
         let fact = lander.read_at(&place).await.unwrap().unwrap();
-        history.lock().await.take(&fact, &page(BIG)).await.unwrap();
+        writer.take(&fact, &page(BIG)).await.unwrap();
     }
     assert!(
         train_pulls(&lander, &history, "demo", 35, &bound)
@@ -1114,7 +1115,8 @@ async fn a_lost_page_does_not_hide_that_evt_was_made_again() {
     let own = hub.connect("lander");
     let doc = own.doc_get(&first).await.unwrap().unwrap();
     own.doc_delete(&first, doc.revision).await.unwrap();
-    let history = Mutex::new(load(&hub).await);
+    let mut writer = load(&hub).await;
+    let history = writer.publish();
     let e = task_now(&own, &history, "demo", 1).await.unwrap_err();
     assert!(!e.is::<Remade>(), "{e:#}");
     assert!(format!("{e:#}").contains("lost evidence page"), "{e:#}");
@@ -2232,8 +2234,9 @@ async fn a_control_turn_stays_archived_without_a_page_read_for_a_judgement() -> 
     let mut reopened = load(&hub).await;
     assert_eq!(
         reopened
+            .data
             .index
-            .get(reopened.head.root.as_ref(), &archive)
+            .get(reopened.data.head.root.as_ref(), &archive)
             .await?,
         Some(page)
     );
@@ -2398,5 +2401,64 @@ async fn control_migration_preserves_an_append_on_the_same_index() -> Result<()>
     let mut reopened = load(&hub).await;
     assert_eq!(seen(&mut reopened, 2).await.0, [2]);
     assert_eq!(seen(&mut reopened, 1).await.0, [1]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cold_page_pins_the_old_root_while_the_writer_and_other_readers_advance() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let own = hub.connect("lander");
+    let mut writer = load(&hub).await;
+    let figures = Figures {
+        evidence_head_pages: 1,
+        evidence_index_cache: 0,
+        ..page(1)
+    };
+    let first = event(&hub, "evt.forge.pr", 1).await;
+    writer.take(&first, &figures).await?;
+    let id = &writer.head.pages[0];
+    let cold = hub.gate(&format!("get:{PAGES}{id}"));
+    writer
+        .take(&event(&hub, "evt.forge.pr", 2).await, &figures)
+        .await?;
+    let published = writer.publish();
+    let mut old = published.read();
+    let root = serde_json::to_value(&old.head.root)?;
+    let name = format!("{}{}", index::NODES, root["id"].as_str().unwrap());
+    let mut another = old.clone();
+    let read = async move {
+        assert_eq!(old.of_pull("demo", 1).await?, [first]);
+        assert_eq!(old.through(), 2);
+        Ok::<_, anyhow::Error>(())
+    };
+    let advance = async {
+        cold.reached().await;
+        let mut same = published.read();
+        {
+            let mut pending = std::pin::pin!(same.of_pull("demo", 1));
+            assert!(futures::poll!(&mut pending).is_pending());
+        }
+        assert_eq!(same.page_reads, 0);
+        for pr in [3, 4] {
+            writer
+                .take(&event(&hub, "evt.forge.pr", pr).await, &figures)
+                .await?;
+        }
+        let mut latest = published.read();
+        assert_eq!(latest.through(), 4);
+        assert_eq!(latest.of_pull("demo", 2).await?.len(), 1);
+        assert!(own.doc_get(&name).await?.is_some());
+        cold.open();
+        Ok(())
+    };
+    tokio::try_join!(read, advance)?;
+    writer.maintain(&figures).await?;
+    assert!(own.doc_get(&name).await?.is_some());
+    assert!(another.of_pull("demo", 3).await?.is_empty());
+    assert_eq!(another.of_pull("demo", 1).await?.len(), 1);
+    assert_eq!(another.page_reads, 0);
+    drop(another);
+    writer.maintain(&figures).await?;
+    assert!(own.doc_get(&name).await?.is_none());
     Ok(())
 }
