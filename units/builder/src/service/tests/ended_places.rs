@@ -1732,3 +1732,37 @@ async fn a_listed_place_gets_another_id_only_after_a_refusal() {
     assert!(none.is_null());
     assert!(hold.as_str().unwrap().contains(&second), "{hold}");
 }
+
+/// The records of two places that stood on a full host (hgl-ai#7349): one has no event of its
+/// end, and one was not known to be open before it. Both are told, with the reason on record.
+#[tokio::test(start_paused = true)]
+async fn the_places_that_filled_a_host_are_told_with_the_reason_on_record() {
+    let site = Ended::new().await;
+    let places = tempfile::tempdir().unwrap();
+    let undated = "an earlier builder recorded the end, without the event of it";
+    let unopened = "no build has on record that the place was opened before the end";
+    let rows = [
+        (12, json!({"ended":true,"left":undated})),
+        (
+            13,
+            json!({"ended":true,"ended_at":"2026-12-28T13:09:24Z","ended_by":"end-1","left":unopened}),
+        ),
+    ];
+    let list: Vec<_> = rows.iter().map(|r| standing(places.path(), r.0)).collect();
+    site.script.tree.lock().unwrap().list = Some(list.into());
+    for (n, mut row) in rows {
+        row["repo"] = "demo".into();
+        row["issue"] = n.into();
+        let name = landing::landing(site.h.as_ref(), "demo", n);
+        site.h.doc_create(&name, row).await.unwrap();
+        state_says(&site, n, true).await;
+    }
+    let told = left_doc(&site).await;
+    assert_eq!(told["reasons"], json!({(undated):1,(unopened):1}));
+    let places = told["places"].as_array().unwrap();
+    assert!(places.iter().all(|p| p["ask"].is_string()), "{told}");
+    // Without a time of its end on record, a place has that of its closure in State.
+    let since = |n: usize| (places[n]["issue"].as_u64(), places[n]["since"].as_str());
+    assert_eq!(since(0), (Some(12), Some("20261228T100000Z")));
+    assert_eq!(since(1), (Some(13), Some("20261228T130924Z")));
+}

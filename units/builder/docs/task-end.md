@@ -91,6 +91,12 @@ A place is on the list if State does not have its task open, no build of the tas
 A place whose removal is still owed is not on it.
 This list proves no end, and the builder removes nothing by it.
 
+35 places of finished tasks once held 175 GB on one host.
+The records of six of them were read.
+The builder had left each on purpose: five as an earlier builder had recorded the end without its event, one as no build had on record that the place was opened before the end.
+Nothing had failed, and neither reason comes from the spelling of the place's name.
+The records of the other 29 were not read.
+
 The size is the length of the files, a file with several names once.
 Where files are compressed or share blocks as clones, as on APFS, a removal frees less.
 The size of an idle place counts for `waits.left_measure`, and one in use is measured at each look.
