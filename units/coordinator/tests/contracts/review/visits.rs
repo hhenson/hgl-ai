@@ -1,7 +1,7 @@
 //! Round 7. A new snapshot must be distinguished from an actual replay
 //! before it can invalidate a read or require another push.
 use super::{
-    reconciliation::{bound_push, read_a, tier_two},
+    reconciliation::{bound_push, play_returned, read_a, returned, tier_two},
     regressions::{index, joined, sync},
     *,
 };
@@ -371,20 +371,9 @@ fn routing_fits_in_three_quarters_of_a_test_stack() {
             .unwrap();
         runtime.block_on(Box::pin(async {
             let (p, ctx, _a) = joined().await;
-            let mut events = vec![
-                bound_push(7, HEAD, 71),
-                read_a(8),
-                bound_push(9, NEXT, 72),
-                bound_push(10, HEAD, 73),
-                read_a(11),
-                tier_two(12, HEAD),
-                ready(13, HEAD, None),
-            ];
+            let mut events = returned();
             index(&p, &mut events);
-            for m in &events {
-                play(&ctx, m).await;
-            }
-            assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 13);
+            play_returned(&ctx, &events).await;
             labels(&p, &ctx, 14, "other", 13, "ordinary").await;
             play(&ctx, &events[6]).await;
         }));
