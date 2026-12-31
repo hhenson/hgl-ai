@@ -605,7 +605,17 @@ async fn twenty_known_members_do_not_reread_evidence() -> Result<()> {
         gate.request()?;
         Ok(())
     };
+    // This paused test runs on one thread. Count inside subjects and
+    // Pull::of so a full scan that hits no hub documents is visible too.
+    let calls = || {
+        (
+            history::SUBJECT_CALLS.get(),
+            crate::visits::PULL_CALLS.get(),
+        )
+    };
+    let (subjects, pulls) = calls();
     group(&mut h).await?;
+    assert_eq!(calls(), (subjects, pulls));
     let reads = h.read_counts();
     assert!(reads.0 > 0 && reads.0 <= 20);
     let before = hub.writes().len();
@@ -615,7 +625,9 @@ async fn twenty_known_members_do_not_reread_evidence() -> Result<()> {
         .place;
     let other = forge.read_at(&at).await?.unwrap();
     h.take(&other, &figures).await?;
+    assert_eq!(calls(), (subjects + 1, pulls + 1));
     group(&mut h).await?;
+    assert_eq!(calls(), (subjects + 1, pulls + 1));
     assert_eq!(h.read_counts(), reads);
     assert_eq!(hub.writes().len(), before + 2);
     eprintln!(

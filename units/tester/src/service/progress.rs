@@ -1,4 +1,6 @@
 use super::*;
+use std::{collections::VecDeque, time::Duration};
+use tokio::{sync::watch, time::Instant};
 
 /// Dropping preparation interrupts hub retries. A blocking local copy keeps
 /// its progress sender until it stops using the files that cleanup removes.
@@ -58,6 +60,261 @@ pub(super) struct Change {
     pub failed: u64,
     pub left: u64,
     pub suite: Option<String>,
+}
+
+/// Keep every boundary in order, with room for one trailing ordinary update.
+pub(super) type Changes = Mutex<VecDeque<(Change, bool)>>;
+
+pub(super) fn enqueue(send: &watch::Sender<Changes>, change: Change, immediate: bool) {
+    send.send_modify(|queue| {
+        let queue = queue.get_mut().unwrap();
+        if queue.back().is_some_and(|(_, immediate)| !immediate) {
+            queue.pop_back();
+        }
+        queue.push_back((change, immediate));
+    });
+}
+
+/// Turn driver snapshots into progress, preserving suite boundaries.
+struct Snapshots {
+    send: watch::Sender<Changes>,
+    running: BTreeSet<String>,
+    previous_left: Option<u64>,
+    times: u64,
+}
+
+impl Snapshots {
+    fn new(send: watch::Sender<Changes>, times: u32) -> Self {
+        Self {
+            send,
+            running: BTreeSet::new(),
+            previous_left: None,
+            times: u64::from(times),
+        }
+    }
+
+    fn update(&mut self, summary: &Summary) -> bool {
+        let running: BTreeSet<_> = summary
+            .steps
+            .iter()
+            .filter(|row| row.status == StepStatus::Running)
+            .map(|row| row.name.clone())
+            .collect();
+        let done = summary
+            .steps
+            .iter()
+            .filter(|row| row.status != StepStatus::Running)
+            .count();
+        let left = (summary.total_steps.unwrap_or_default() as usize).saturating_sub(done) as u64
+            * self.times;
+        let mut suites = Vec::new();
+        if self.previous_left.is_none() {
+            suites.push(None);
+        }
+        suites.extend(
+            self.running
+                .difference(&running)
+                .map(|_| running.first().cloned()),
+        );
+        let started = running.difference(&self.running).next().is_some();
+        suites.extend(
+            running
+                .difference(&self.running)
+                .map(|name| Some(name.clone())),
+        );
+        // A suite can end without starting and change only the count.
+        let immediate = !suites.is_empty() || self.previous_left != Some(left);
+        if suites.is_empty() {
+            suites.push(running.first().cloned());
+        }
+        for suite in suites {
+            self.push(summary, left, suite, immediate);
+        }
+        self.previous_left = Some(left);
+        self.running = running;
+        started
+    }
+
+    fn finish(&self, summary: &Summary) {
+        self.push(summary, 0, None, true);
+    }
+
+    fn push(&self, summary: &Summary, left: u64, suite: Option<String>, immediate: bool) {
+        enqueue(
+            &self.send,
+            Change {
+                passed: summary.tests.passed,
+                failed: summary.tests.failed,
+                left,
+                suite,
+            },
+            immediate,
+        );
+    }
+}
+
+pub(super) async fn next_change(
+    queued: &mut watch::Receiver<Changes>,
+    last: Option<Instant>,
+    rate: &mut watch::Receiver<u32>,
+) -> Option<Change> {
+    loop {
+        let per_minute = *rate.borrow_and_update();
+        let due = last.map(|last| {
+            last + Duration::from_nanos(60_000_000_000_u64.div_ceil(u64::from(per_minute)))
+        });
+        let wait = {
+            let state = queued.borrow_and_update();
+            let mut queue = state.lock().unwrap();
+            match (queue.front(), due) {
+                (Some((_, false)), Some(due)) if due > Instant::now() => Some(due),
+                (Some(_), _) => return queue.pop_front().map(|(change, _)| change),
+                (None, _) => None,
+            }
+        };
+        tokio::select! {
+            biased;
+            updated = queued.changed() => {
+                if updated.is_err() {
+                    return None;
+                }
+            }
+            Ok(()) = rate.changed(), if wait.is_some() => {}
+            () = async {
+                match wait {
+                    Some(due) => tokio::time::sleep_until(due).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod cadence {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn ordinary_progress_folds_and_follows_the_live_rate() {
+        let (send, mut queued) = watch::channel(Changes::default());
+        let (set_rate, mut rate) =
+            watch::channel(crate::config::Figures::default().progress_per_minute);
+        assert_eq!(*rate.borrow(), 4);
+        let update = |passed, immediate| {
+            enqueue(
+                &send,
+                Change {
+                    passed,
+                    failed: 0,
+                    left: 1,
+                    suite: None,
+                },
+                immediate,
+            );
+        };
+        update(1, true);
+        assert_eq!(
+            next_change(&mut queued, None, &mut rate)
+                .await
+                .unwrap()
+                .passed,
+            1
+        );
+        {
+            let last = Some(Instant::now());
+            update(2, false);
+            let pending = next_change(&mut queued, last, &mut rate);
+            tokio::pin!(pending);
+            assert!(futures::poll!(&mut pending).is_pending());
+            tokio::time::advance(Duration::from_secs(14)).await;
+            update(3, false);
+            assert!(futures::poll!(&mut pending).is_pending());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert_eq!(pending.await.unwrap().passed, 3);
+        }
+
+        let last = Some(Instant::now());
+        update(4, false);
+        let pending = next_change(&mut queued, last, &mut rate);
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        set_rate.send_replace(12);
+        let std::task::Poll::Ready(Some(change)) = futures::poll!(&mut pending) else {
+            panic!("the new rate should make the latest update eligible");
+        };
+        assert_eq!(change.passed, 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn suite_changes_and_final_counts_replace_pending_ordinary_progress() {
+        let (send, mut queued) = watch::channel(Changes::default());
+        let (_set_rate, mut rate) = watch::channel(4);
+        let mut snapshots = Snapshots::new(send, 1);
+        let mut summary: Summary = serde_json::from_value(json!({
+            "v":1, "id":"20261218-000000-001102", "repo":"demo", "host":"lab1",
+            "platform":"linux", "executor":"local", "status":"running",
+            "started_at":"20261218T000000Z", "log_dir":"logs", "total_steps":2,
+            "steps":[]
+        }))
+        .unwrap();
+
+        snapshots.update(&summary);
+        let first = next_change(&mut queued, None, &mut rate).await.unwrap();
+        assert_eq!(
+            (first.passed, first.failed, first.left, first.suite),
+            (0, 0, 2, None)
+        );
+        let now = Instant::now();
+
+        summary
+            .steps
+            .push(crate::build::StepSummary::new("first", StepStatus::Running));
+        snapshots.update(&summary);
+        let started = next_change(&mut queued, Some(now), &mut rate)
+            .await
+            .unwrap();
+        assert_eq!(started.suite.as_deref(), Some("first"));
+        summary.tests.passed = 1;
+        snapshots.update(&summary);
+        {
+            let pending = next_change(&mut queued, Some(now), &mut rate);
+            tokio::pin!(pending);
+            assert!(futures::poll!(&mut pending).is_pending());
+
+            summary.tests.passed = 3;
+            summary.tests.failed = 1;
+            summary.steps[0].status = StepStatus::Fail;
+            snapshots.update(&summary);
+            let ended = pending.await.unwrap();
+            assert_eq!(
+                (ended.passed, ended.failed, ended.left, ended.suite),
+                (3, 1, 1, None)
+            );
+        }
+
+        summary.tests.passed = 4;
+        snapshots.update(&summary);
+        let pending = next_change(&mut queued, Some(now), &mut rate);
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        summary.tests.passed = 5;
+        summary.tests.failed = 2;
+        summary.status = crate::build::BuildStatus::Fail;
+        snapshots.finish(&summary);
+        drop(snapshots);
+        let final_state = pending.await.unwrap();
+        assert_eq!(
+            (
+                final_state.passed,
+                final_state.failed,
+                final_state.left,
+                final_state.suite
+            ),
+            (5, 2, 0, None)
+        );
+        assert_eq!(Instant::now(), now);
+    }
 }
 
 /// The rows of a run that goes on, as its record states them.
@@ -250,7 +507,7 @@ impl Worker {
         job: lane::Prepared,
         cancel: Cancel,
     ) -> Result<Summary> {
-        let (send, queued) = tokio::sync::mpsc::unbounded_channel();
+        let (send, queued) = watch::channel(Changes::default());
         let (over, stop) = tokio::sync::watch::channel(false);
         let id = field(r, "id")?;
         let record = h.clone();
@@ -268,51 +525,13 @@ impl Worker {
         let own = self.lane.clone();
         let line = self.line.clone();
         let running = tokio::task::spawn_blocking(move || {
-            let mut running = BTreeSet::<String>::new();
-            let mut first = true;
-            let mut stated = 0;
-            let times = u64::from(job.opts.times);
+            let mut snapshots = Snapshots::new(send, job.opts.times);
             let mut progress = |s: &Summary| {
                 let _ = crate::store::write_status(&job.opts.log_dir, s);
                 rows.send_replace(Some(own.with_roots(|roots| Rows::of(s, roots))));
-                let done = s
-                    .steps
-                    .iter()
-                    .filter(|row| row.status != StepStatus::Running)
-                    .count();
-                let now: BTreeSet<_> = s
-                    .steps
-                    .iter()
-                    .filter(|row| row.status == StepStatus::Running)
-                    .map(|row| row.name.clone())
-                    .collect();
-                let left = (s.total_steps.unwrap_or_default() as usize).saturating_sub(done) as u64
-                    * times;
-                let mut changes = Vec::new();
-                if first {
-                    changes.push(None)
-                }
-                changes.extend(running.difference(&now).map(|_| now.first().cloned()));
-                if now.difference(&running).next().is_some() {
+                if snapshots.update(s) {
                     line.send_modify(|line| line.starts += 1);
                 }
-                changes.extend(now.difference(&running).map(|v| Some(v.clone())));
-                // Suites that end without a start change the count alone.
-                if changes.is_empty() && left != stated {
-                    changes.push(now.first().cloned());
-                }
-                stated = left;
-                for suite in changes {
-                    first = false;
-                    // Only an end or a closure stops the program.
-                    let _ = send.send(Change {
-                        passed: s.tests.passed,
-                        failed: s.tests.failed,
-                        left,
-                        suite,
-                    });
-                }
-                running = now;
             };
             let d = crate::driver::drive(
                 &job.exec,
@@ -332,6 +551,7 @@ impl Worker {
                 }
                 bail!("test supervision failed");
             }
+            snapshots.finish(&d.summary);
             if let Err(e) = crate::store::write_final(&job.opts.log_dir, &d.summary) {
                 // A local storage failure must not replace a completed outcome
                 // while the hub can still accept it.
@@ -359,7 +579,7 @@ impl Worker {
 pub(super) async fn tell(
     h: Bus,
     r: Value,
-    mut queued: tokio::sync::mpsc::UnboundedReceiver<Change>,
+    mut queued: watch::Receiver<Changes>,
     over: tokio::sync::watch::Receiver<bool>,
     lane: Arc<Lane>,
 ) {
@@ -376,7 +596,9 @@ pub(super) async fn tell(
     };
     let send_all = async {
         let mut seq = 0;
-        while let Some(change) = queued.recv().await {
+        let mut last = None;
+        let mut rate = lane.progress_rate();
+        while let Some(change) = next_change(&mut queued, last, &mut rate).await {
             let draft = publish::progress(&r, seq, &change);
             seq += 1;
             let send = || async {
@@ -398,6 +620,7 @@ pub(super) async fn tell(
                 Some(sent) => sent,
                 None => send().await,
             };
+            last = Some(Instant::now());
             if matches!(sent, Ok(false)) {
                 return;
             }

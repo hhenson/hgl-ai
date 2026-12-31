@@ -197,9 +197,16 @@ fn number(key: &str, before: char) -> Result<u64> {
     last.context("invalid evidence index")
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SUBJECT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Where a fact is found: under one of these for each change that it
 /// [concerns], and for an issue's event under that issue.
 fn subjects(m: &Message) -> Vec<String> {
+    #[cfg(test)]
+    SUBJECT_CALLS.set(SUBJECT_CALLS.get() + 1);
     let (home, named) = names(m);
     if named.is_empty() {
         return if UNNAMED.contains(&m.env.kind.as_str()) {
@@ -636,7 +643,7 @@ pub struct History {
     page_size: usize,
     #[cfg(test)]
     page_reads: usize,
-    /// The last page: its revision and its rows.
+    /// The appendable tail. A page with unpublished rows is sealed.
     page_revision: Option<Revision>,
     page: Vec<Value>,
     /// Earlier pages read lately.
@@ -913,9 +920,11 @@ impl History {
         let mut lookup = RecentLookup::default();
         for id in &head.pages {
             let (rows, revision) = rows(hub.as_ref(), id).await?;
+            let mut appendable = true;
             for row in &rows {
                 let seq = place(row)?;
                 if head.lacks(seq) {
+                    appendable = false;
                     continue;
                 }
                 let m = fact(row)?;
@@ -923,11 +932,14 @@ impl History {
                     ensure!(old == m, "conflicting evidence at EVT {seq}");
                 }
             }
-            (page_revision, page) = (Some(revision), rows);
+            // Another writer can publish these extra rows without changing
+            // the page revision. Never overwrite them under a stale head.
+            (page_revision, page) = if appendable {
+                (Some(revision), rows)
+            } else {
+                (None, Vec::new())
+            };
         }
-        // Discard uncommitted rows from the append buffer. Their deliveries
-        // will add them again, even after an interrupted multi-row write.
-        page.retain(|row| !head.lacks(row["seq"].as_u64().expect("checked place")));
         for (_, m) in recent.values() {
             lookup.add(m);
         }

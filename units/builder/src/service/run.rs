@@ -280,7 +280,12 @@ impl Worker {
         let history = self.history(h).await?;
         let rows = values(&history);
         let here = self.package(&rows, &d.value, &missing.unit, &missing.version);
-        if here.is_none() && self.replaced_among(h, &d.value, &rows).await?.is_none() {
+        if here.is_none()
+            && self
+                .replaced_among(h, &d.value, rows.iter().copied())
+                .await?
+                .is_none()
+        {
             self.save_openings(h, d).await;
             return Ok(error);
         }
@@ -313,7 +318,11 @@ impl Worker {
             }
             replaced = true;
         }
-        Ok(replaced && self.replaced_among(h, r, &rows).await?.is_some())
+        Ok(replaced
+            && self
+                .replaced_among(h, r, rows.iter().copied())
+                .await?
+                .is_some())
     }
 
     /// Free the checkout of the build `d` and queue it again as `waiting`, its record from

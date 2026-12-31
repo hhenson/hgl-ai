@@ -210,6 +210,26 @@ impl Hub for Away {
     async fn consume(&self, durable: &str, filters: &[String]) -> hub::Result<Deliveries> {
         Ok(self.held(self.hub.consume(durable, filters).await?))
     }
+    async fn expiring_note_inbox(
+        &self,
+        durable: &str,
+        seat: &Seat,
+        idle: std::time::Duration,
+    ) -> hub::Result<hub::NoteInbox> {
+        self.hub.expiring_note_inbox(durable, seat, idle).await
+    }
+
+    async fn expiring_control_inbox(
+        &self,
+        durable: &str,
+        name: &str,
+        idle: std::time::Duration,
+    ) -> hub::Result<hub::NoteInbox> {
+        let mut inbox = self.hub.expiring_control_inbox(durable, name, idle).await?;
+        inbox.deliveries = self.held(inbox.deliveries);
+        Ok(inbox)
+    }
+
     async fn control_inbox(&self, durable: &str, name: &str) -> hub::Result<hub::NoteInbox> {
         let mut inbox = self.hub.control_inbox(durable, name).await?;
         inbox.deliveries = self.held(inbox.deliveries);

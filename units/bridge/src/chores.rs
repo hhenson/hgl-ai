@@ -138,7 +138,9 @@ pub(super) async fn request_json(
 ) -> Result<Value> {
     let file = tempfile::NamedTempFile::new().context(NotStarted)?;
     serde_json::to_writer(file.as_file(), request).context(NotStarted)?;
-    let out = Command::new(program)
+    let mut command = Command::new(program);
+    nofile::keep(&mut command);
+    let out = command
         .args(args)
         .arg("--request")
         .arg(file.path())

@@ -2141,7 +2141,8 @@ mod tests {
         let out = runs(&m).await;
         let wrote = m.hub.gate(&format!("wrote:{}", work::handoff_doc(NAME)));
         let (bus, doc) = (m.ways[0].bus.clone(), m.document());
-        let ending = tokio::spawn(async move { work::finish(&bus, &doc, TURN, &out, true).await });
+        let ending =
+            tokio::spawn(async move { work::finish(&bus, &doc, (TURN, TURN), &out, true).await });
         wrote.reached().await;
         for n in 0..5 {
             assert!(m.moves(n).await);
@@ -2162,10 +2163,18 @@ mod tests {
         let (bus, doc) = (&m.ways[0].bus, m.document());
         for _ in 0..5 {
             m.hub.cut(&seat::document(NAME), 0);
-            assert!(work::finish(bus, &doc, TURN, &out, true).await.is_err());
+            assert!(
+                work::finish(bus, &doc, (TURN, TURN), &out, true)
+                    .await
+                    .is_err()
+            );
             assert_eq!(m.since().await, 1);
         }
-        assert!(work::finish(bus, &doc, TURN, &out, true).await.unwrap());
+        assert!(
+            work::finish(bus, &doc, (TURN, TURN), &out, true)
+                .await
+                .unwrap()
+        );
         wrote_one(&m, &first).await;
     }
 
