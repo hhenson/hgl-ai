@@ -10,7 +10,7 @@ use kit::{
     Answer, Clock, Deliveries, HubError, Place,
     hub::{Acker, EventStep, NoteInbox, Result, Revisions, Seat, SendReceipt, StreamState},
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::watch;
 
 #[derive(Clone, Debug)]
@@ -41,6 +41,17 @@ pub(super) struct Link {
     fault: Arc<Mutex<Option<HubError>>>,
     /// The service is a standby's, which takes no request but health.
     standby: bool,
+    /// How many turns wait for an open file or a process, to start their command.
+    no_room: Arc<AtomicUsize>,
+}
+
+/// Held by a turn while its command waits for an open file or a process.
+pub(super) struct NoRoom(Arc<AtomicUsize>);
+
+impl Drop for NoRoom {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Whether the hub did not answer, so that nothing is known against the call.
@@ -110,7 +121,27 @@ impl Link {
             gave_up: Default::default(),
             fault: Default::default(),
             standby: false,
+            no_room: Default::default(),
         }
+    }
+
+    pub fn no_room(&self) -> NoRoom {
+        self.no_room.fetch_add(1, Ordering::Relaxed);
+        NoRoom(self.no_room.clone())
+    }
+
+    /// What health says while turns wait to start.
+    pub fn room_check(&self) -> Option<kit::Check> {
+        let turns = self.no_room.load(Ordering::Relaxed);
+        (turns > 0).then(|| {
+            kit::Check::warn(
+                "starts",
+                format!(
+                    "{turns} turn(s) wait to start: this host has no open file or process left"
+                ),
+                "raise the host's limits on open files and processes, or place fewer workers here",
+            )
+        })
     }
 
     pub fn logins(&self) -> &accounts::Shown {

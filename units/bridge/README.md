@@ -28,10 +28,13 @@ writes for an older bridge, is accepted and not read.
 
 At its start the bridge raises its own soft limit on open files to what the host allows (`src/nofile.rs`, hgl-ai#7576), since it holds a lock file for each worker in hand.
 Its first line on standard error names the limit in force, and says so where the raise failed; the service goes on.
-The commands of the turns, the adaptors and `hgl-ai tree` keep the limit that the bridge was given.
-A worker's turn whose command does not start because the host has no open file or process left (`EMFILE`, `ENFILE`, `EAGAIN`) ends `busy` with the reason in `error`.
-The coordinator asks for it again after a wait, and does not count it as a failure of the task.
-A control seat's turn, which nobody repeats for `busy`, still ends `failed`.
+Every program that the bridge starts keeps the limit that the bridge was given.
+
+Where the host has no open file or process left (`EMFILE`, `ENFILE`, `EAGAIN`), a turn whose command cannot start waits and tries again every 10 s, in every kind of seat.
+It keeps its notes and its tree, and nothing counts as a failure of the task.
+`bridge end turn` ends such a turn too.
+The health check `starts` warns while a turn waits so.
+Any other cause ends the turn as `failed`, with the reason in `error`.
 
 One bridge serves from a data directory: it holds `bridge.lock` there. One that
 starts while another has the lock is a standby (`src/standby.rs`, hgl-ai#4952): it

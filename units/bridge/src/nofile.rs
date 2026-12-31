@@ -3,7 +3,7 @@
 //! service gets, 256 from launchd, runs out long before the host's hard one.
 //!
 //! The limits and the clamp are those of `units/cap/src/nofile.rs`. The programs that the
-//! bridge starts for a turn keep the soft limit that the bridge was given ([`keep`]).
+//! bridge starts keep the soft limit that the bridge was given ([`keep`]).
 use std::{io, sync::OnceLock};
 
 /// The limits that this process was given, once [`raise`] has changed them.

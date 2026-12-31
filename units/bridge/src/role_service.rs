@@ -75,23 +75,11 @@ impl TurnOut {
         out
     }
 
-    /// The end of a worker's turn that this host had no file or process left to start
-    /// (hgl-ai#7576). That is no fault of the task: it ends `busy`, as one that found its
-    /// tree in use, so the coordinator asks again after a wait and counts no failure. Only
-    /// a turn that had prepared nothing is asked again by that outcome, and only a worker's.
-    fn no_room(turn: &Value, error: &anyhow::Error) -> Option<Self> {
-        let start = &turn["start"];
-        let why = error.downcast_ref::<NotStarted>()?;
-        let unprepared = start["start_head"].is_null()
-            && start["family"].is_null()
-            && start["can_write"] != true;
-        if !why.no_room() || start["seat"]["kind"] != "worker" || !unprepared {
-            return None;
-        }
-        let mut out = Self::failed("crashed");
-        (out.outcome, out.ending) = ("busy".into(), None);
-        out.diagnostics.insert("error".into(), why.stated());
-        Some(out)
+    /// The end of a turn that a person or the controller ended before its command ran.
+    fn ended_first(reason: &str) -> Self {
+        let mut out = Self::failed("controller-ended");
+        out.ending = Some(json!({"kind":"controller-ended","reason":reason}));
+        out
     }
 }
 
@@ -163,6 +151,74 @@ impl std::fmt::Display for NotStarted {
 
 impl std::error::Error for NotStarted {}
 
+/// A turn that waited for its command to start was ended, for this reason.
+#[derive(Debug)]
+struct EndedFirst(String);
+
+impl std::fmt::Display for EndedFirst {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ended before its command ran: {}", self.0)
+    }
+}
+
+impl std::error::Error for EndedFirst {}
+
+/// Seconds between two tries of a start that found no open file or process left.
+const START_AGAIN_S: i64 = 10;
+
+/// The start of a turn's command. Where the host has no open file or process left, that is
+/// no fault of the task (hgl-ai#7576): the turn keeps its notes and its place, and what
+/// failed is tried again until it works or the turn is ended.
+struct Starts {
+    clock: Arc<dyn kit::Clock>,
+    link: Option<outage::Link>,
+    id: String,
+    control: mpsc::Receiver<Value>,
+    /// What came for the command before it ran.
+    early: Vec<Value>,
+    waits: Option<outage::NoRoom>,
+}
+
+impl Starts {
+    fn new(bus: &Bus, id: &str, control: mpsc::Receiver<Value>) -> Self {
+        Self {
+            clock: bus.hub.clock(),
+            link: bus.link.clone(),
+            id: id.into(),
+            control,
+            early: Vec::new(),
+            waits: None,
+        }
+    }
+
+    /// Return when `step`, which failed with `error`, is to be tried again. The error is
+    /// that it is not.
+    async fn again(&mut self, step: &'static str, error: std::io::Error) -> Result<()> {
+        let why = NotStarted::new(step, error);
+        if !why.no_room() {
+            return Err(why.into());
+        }
+        if self.waits.is_none() {
+            tracing::warn!("{} is tried again every {START_AGAIN_S} s: {why}", self.id);
+            self.waits = self.link.as_ref().map(outage::Link::no_room);
+        }
+        let next = self.clock.now() + chrono::Duration::seconds(START_AGAIN_S);
+        loop {
+            tokio::select! {
+                biased;
+                Some(line) = self.control.recv() => {
+                    if line["decision"]["action"] == "end" {
+                        let reason = line["reason"].as_str().filter(|r| !r.is_empty());
+                        return Err(EndedFirst(reason.unwrap_or("no reason given").into()).into());
+                    }
+                    self.early.push(line);
+                }
+                () = self.clock.until(next) => return Ok(()),
+            }
+        }
+    }
+}
+
 pub(super) async fn turn(
     program: Command,
     job: Job,
@@ -171,10 +227,9 @@ pub(super) async fn turn(
 ) -> Result<TurnOut> {
     let ended = run_turn(program, &job, handler, rx).await;
     if let Err(error) = &ended
-        && let Some(out) = TurnOut::no_room(&job.turn, error)
+        && let Some(EndedFirst(reason)) = error.downcast_ref()
     {
-        tracing::warn!("{} is to be asked again: {error}", job.id);
-        return Ok(out);
+        return Ok(TurnOut::ended_first(reason));
     }
     ended
 }
@@ -185,12 +240,16 @@ async fn run_turn(
     handler: Handler,
     rx: mpsc::Receiver<Value>,
 ) -> Result<TurnOut> {
-    let endpoint = Endpoint::bind()
-        .await
-        .map_err(|e| NotStarted::new("endpoint", e))?;
+    let mut starts = Starts::new(&handler.bus, &job.id, rx);
+    let endpoint = loop {
+        match Endpoint::bind().await {
+            Ok(endpoint) => break endpoint,
+            Err(error) => starts.again("endpoint", error).await?,
+        }
+    };
     let (stop, stopped) = watch::channel(false);
     let run = async {
-        let result = run_command(program, job, &endpoint, &handler, rx).await;
+        let result = run_command(program, job, &endpoint, &handler, starts).await;
         stop.send_replace(true);
         result
     };
@@ -404,7 +463,7 @@ async fn run_command(
     job: &Job,
     endpoint: &Endpoint,
     handler: &Handler,
-    mut control: mpsc::Receiver<Value>,
+    mut starts: Starts,
 ) -> Result<(Value, Option<tokio::fs::File>)> {
     // An older roles refuses a flag it does not know, and so cannot run a
     // bound turn that it would not prepare.
@@ -413,10 +472,15 @@ async fn run_command(
     } else {
         &["--json"]
     };
-    let file = tempfile::NamedTempFile::new().map_err(|e| NotStarted::new("request file", e))?;
+    let file = loop {
+        match tempfile::NamedTempFile::new() {
+            Ok(file) => break file,
+            Err(error) => starts.again("request file", error).await?,
+        }
+    };
     serde_json::to_writer(file.as_file(), &job.request)
         .map_err(|e| NotStarted::new("write request", e.into()))?;
-    let mut child = program
+    program
         .args(["turn", "--request"])
         .arg(file.path())
         .args(flags)
@@ -425,10 +489,24 @@ async fn run_command(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| NotStarted::new("spawn", e))?;
+        .kill_on_drop(true);
+    let mut child = loop {
+        match program.spawn() {
+            Ok(child) => break child,
+            Err(error) => starts.again("spawn", error).await?,
+        }
+    };
+    let Starts {
+        mut control,
+        early,
+        waits,
+        ..
+    } = starts;
+    drop(waits);
     let mut input = child.stdin.take().unwrap();
+    for line in &early {
+        write_control(&mut input, line).await?;
+    }
     let mut output = BufReader::new(child.stdout.take().unwrap());
     let mut decoder = output::Output::default();
     let mut result = None;
@@ -659,55 +737,69 @@ mod tests {
         assert!(!text.contains(&secret), "{text}");
     }
 
-    /// hgl-ai#7576: the coordinator repeats a `busy` turn that names no head, no family
-    /// and no writing, and does not count it as a failure.
-    #[test]
-    fn a_worker_whose_host_has_no_file_or_process_left_ends_busy() {
+    /// hgl-ai#7576: a start that finds no file or process left waits, in whatever seat, and
+    /// health says so meanwhile.
+    #[tokio::test]
+    async fn a_start_without_a_file_or_process_left_is_tried_again() {
+        let mut bus = Bus::test_bus();
+        let link = outage::Link::new(bus.hub.clone(), Default::default());
+        bus.link = Some(link.clone());
+        let clock = kit::ScriptedClock::at_epoch();
+        let (_control, rx) = mpsc::channel(4);
+        let mut starts = Starts::new(&bus, "turn-1", rx);
+        starts.clock = Arc::new(clock.clone());
+        assert!(link.room_check().is_none());
+        for code in [libc::EMFILE, libc::ENFILE, libc::EAGAIN] {
+            let error = std::io::Error::from_raw_os_error(code);
+            let mut again = std::pin::pin!(starts.again("spawn", error));
+            assert!(futures::poll!(&mut again).is_pending(), "{code}");
+            let line = link.room_check().unwrap().line();
+            assert!(
+                line.starts_with("warn") && line.contains("1 turn"),
+                "{line}"
+            );
+            clock.advance(chrono::Duration::seconds(START_AGAIN_S));
+            again.await.unwrap();
+        }
+        // Another cause ends the turn, with the reason.
+        let error = std::io::Error::from_raw_os_error(libc::ENOENT);
+        let error = starts.again("spawn", error).await.unwrap_err();
+        let out = TurnOut::crashed(&error);
+        assert!(
+            out.diagnostics["error"]
+                .as_str()
+                .unwrap()
+                .contains("os error 2")
+        );
+        drop(starts);
+        assert!(link.room_check().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_waits_to_start_can_be_ended() {
         let bus = Bus::test_bus();
-        let now = bus.hub.clock().now();
-        let worker = json!({"id":"20261231T183000Z-host-a-review-1",
-            "started_at":"20261231T183000Z",
+        let (control, rx) = mpsc::channel(4);
+        let mut starts = Starts::new(&bus, "turn-1", rx);
+        starts.clock = Arc::new(kit::ScriptedClock::at_epoch());
+        let go_on = json!({"decision":{"action":"go-on","after_secs":60},"reason":"wait"});
+        let end = json!({"decision":{"action":"end"},"reason":"the seat moved"});
+        control.send(go_on.clone()).await.unwrap();
+        control.send(end).await.unwrap();
+        let error = std::io::Error::from_raw_os_error(libc::EMFILE);
+        let error = starts.again("spawn", error).await.unwrap_err();
+        // What is not an end is for the command, once it runs.
+        assert_eq!(starts.early, [go_on]);
+        let EndedFirst(reason) = error.downcast_ref().unwrap();
+
+        let turn = json!({"started_at":"20261231T183000Z",
             "start":{"phase":"started","id":"20261231T183000Z-host-a-review-1","host":"host-a",
                 "seat":{"kind":"worker","role":"review","repo":"demo","issue":12},
                 "task":{"repo":"demo","issue":12},"binding":1,"family":null,"can_write":false,
                 "started_at":"20261231T183000Z","notes":[{"id":"note-1","seq":1}]}});
-        let failed = |step, code| -> anyhow::Error {
-            NotStarted::new(step, std::io::Error::from_raw_os_error(code)).into()
-        };
-        for (step, code) in [
-            ("spawn", libc::EMFILE),
-            ("spawn", libc::EAGAIN),
-            ("endpoint", libc::ENFILE),
-        ] {
-            let out = TurnOut::no_room(&worker, &failed(step, code)).unwrap();
-            let end = out.end_event(&worker, now).unwrap();
-            bus.check("evt.bridge.turn.v3", &end).unwrap();
-            assert_eq!(
-                (&end["phase"], &end["outcome"]),
-                (&json!("ended"), &json!("busy"))
-            );
-            let error = end["error"].as_str().unwrap();
-            assert!(error.contains(&format!("({step})")), "{error}");
-            assert!(error.contains(&format!("os error {code}")), "{error}");
-        }
-
-        // Another cause is the turn's own failure, as before.
-        assert!(TurnOut::no_room(&worker, &failed("spawn", libc::ENOENT)).is_none());
-        assert!(TurnOut::no_room(&worker, &anyhow::anyhow!("no result")).is_none());
-        // Nobody repeats a control seat's turn, or one that was prepared, for `busy`.
-        let short = failed("spawn", libc::EMFILE);
-        for (key, value) in [
-            ("seat", json!({"kind":"control","name":"desk"})),
-            (
-                "start_head",
-                json!("4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"),
-            ),
-            ("family", json!("gpt")),
-            ("can_write", json!(true)),
-        ] {
-            let mut other = worker.clone();
-            other["start"][key] = value;
-            assert!(TurnOut::no_room(&other, &short).is_none(), "{key}");
-        }
+        let end = TurnOut::ended_first(reason);
+        let end = end.end_event(&turn, bus.hub.clock().now()).unwrap();
+        bus.check("evt.bridge.turn.v3", &end).unwrap();
+        let ending = json!({"kind":"controller-ended","reason":"the seat moved"});
+        assert_eq!(end["ending"], ending);
     }
 }
