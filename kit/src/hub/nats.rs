@@ -208,6 +208,8 @@ struct Ids {
     places: HashMap<String, (u64, u64)>,
     /// Only repeated ids need links from one copy to the next.
     next: HashMap<u64, u64>,
+    #[cfg(test)]
+    expiry_visits: usize,
 }
 
 impl Ids {
@@ -240,6 +242,10 @@ impl Ids {
     fn drop_below(&mut self, from: u64) {
         if self.from < from {
             self.places.retain(|_, (first, _)| {
+                #[cfg(test)]
+                {
+                    self.expiry_visits += 1;
+                }
                 while *first < from {
                     let Some(next) = self.next.remove(first) else {
                         return false;
@@ -2498,6 +2504,18 @@ mod tests {
     }
 
     #[test]
+    fn expiring_one_header_does_not_visit_the_whole_index() {
+        let mut ids = Ids::default();
+        for (seq, id) in [(1, "a"), (2, "b"), (3, "a"), (4, "c"), (5, "d")] {
+            ids.add(Some(id), seq);
+        }
+        ids.drop_below(2);
+        assert_eq!(ids.first("a"), Some(3));
+        // The expired entry and at most the first survivor.
+        assert!(ids.expiry_visits <= 2, "visited {}", ids.expiry_visits);
+    }
+
+    #[test]
     fn an_id_is_kept_while_the_stream_may_have_a_message_of_it() {
         let mut ids = Ids::default();
         for (seq, id) in [(1, "a"), (2, "b"), (3, "a"), (4, "c")] {
@@ -3055,6 +3073,16 @@ mod tests {
     /// The next item of `s`, or `None` where it has ended; one still waiting fails.
     async fn next(s: &mut BoxStream<'static, Result<u32>>) -> Option<Result<u32>> {
         s.next().await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_reopen_must_be_validated_before_another_pull() {
+        let mut p = Scripted::new(vec![Err(lost()), Ok(Some(7))]);
+        let replaced = bucket_made_again("doc.watch.back");
+        p.reopens = [Err(away()), Err(replaced.clone())].into();
+        let mut s = pulled(p);
+        assert_eq!(next(&mut s).await, Some(Err(replaced)));
+        assert_eq!(next(&mut s).await, None);
     }
 
     #[tokio::test(start_paused = true)]

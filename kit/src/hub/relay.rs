@@ -727,6 +727,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_read_ends_even_if_the_relay_keeps_the_line_open() {
+        stalled_line("read").await;
+    }
+
+    #[tokio::test]
+    async fn a_list_ends_even_if_the_relay_keeps_the_line_open() {
+        stalled_line("list").await;
+    }
+
+    async fn stalled_line(operation: &str) {
+        let clock = ScriptedClock::at_epoch();
+        let (dial, mut taken) = in_memory();
+        let relay = relay_at(&(NOWHERE.to_owned(), Some(dial)), &clock);
+        let call = async {
+            match operation {
+                "read" => relay.doc_get("doc.rules.a").await.map(drop),
+                _ => relay.doc_keys("doc.rules.").await.map(drop),
+            }
+        };
+        tokio::pin!(call);
+        assert!(futures::poll!(&mut call).is_pending());
+        let mut peer = taken.next().await.unwrap();
+        let line = read_line(&mut peer).await.unwrap();
+        assert!(
+            serde_json::from_slice::<Value>(&line)
+                .unwrap()
+                .get(operation)
+                .is_some()
+        );
+        peer.write_all(b"{").await.unwrap();
+        assert!(futures::poll!(&mut call).is_pending());
+        clock.advance(chrono::Duration::minutes(5));
+        let result = futures::poll!(&mut call);
+        assert!(
+            matches!(&result, std::task::Poll::Ready(Err(HubError::Unreachable { reason, .. }))
+                if reason.contains(operation)),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_relay_line_is_bounded_even_without_a_newline() {
         let bytes = vec![b' '; MAX_LINE + 1];
         assert_eq!(read_line(&bytes[..MAX_LINE]).await.unwrap().len(), MAX_LINE);
