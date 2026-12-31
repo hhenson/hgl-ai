@@ -1062,7 +1062,7 @@ impl Local {
             },
         };
         let mut holds = Vec::new();
-        let staged = super::source::per_digest(sources, |source| {
+        let staged = super::source::per_digest(sources, log_dir, |source| {
             // This build's own directory, beside any other build sharing the build
             // directory. One for each digest, so that its path does not depend on what
             // else the build stages.

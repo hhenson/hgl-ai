@@ -751,20 +751,30 @@ pub(crate) fn stage(
 }
 
 /// Each source's variable and directory, from `stage_one` for the first of each digest.
-/// Sources that pin one archive share its tree.
+/// Sources that pin one archive share its tree, and the log of each later one names the
+/// first.
 pub(crate) fn per_digest(
     sources: &[Source],
+    log_dir: &Path,
     mut stage_one: impl FnMut(&Source) -> Result<Vec<(String, String)>, String>,
 ) -> Result<Vec<(String, String)>, String> {
     let mut trees = std::collections::BTreeMap::new();
     let mut out = Vec::new();
     for s in sources {
-        if let Some(tree) = trees.get(&s.sha256) {
+        if let Some((first, tree)) = trees.get(&s.sha256) {
+            note(
+                &log_dir.join(download_log(&s.name)),
+                &format!(
+                    "{}: shares the tree of {first}, sha256 {}",
+                    s.name, s.sha256
+                ),
+            );
             out.push((source_var(&s.name), String::clone(tree)));
             continue;
         }
         let staged = stage_one(s)?;
-        trees.extend(staged.first().map(|(_, tree)| (&s.sha256, tree.clone())));
+        let tree = staged.first().map(|(_, tree)| tree.clone());
+        trees.extend(tree.map(|tree| (&s.sha256, (&s.name, tree))));
         out.extend(staged);
     }
     Ok(out)
@@ -1369,7 +1379,7 @@ mod tests {
         let stage = |build: &str, sources: &[Source]| {
             let base = dir.path().join(build);
             let mut claims = Vec::new();
-            let staged = per_digest(sources, |s| {
+            let staged = per_digest(sources, dir.path(), |s| {
                 let c = claim(&base, &s.sha256)?;
                 let tree = c.dir.strip_prefix(&base).unwrap().display().to_string();
                 claims.push(c);
@@ -1390,6 +1400,11 @@ mod tests {
             ]
         );
         assert_eq!(both[0].1, both[2].1);
+        let log = fs::read_to_string(dir.path().join(download_log("alias"))).unwrap();
+        assert!(
+            log.contains("alias: shares the tree of date, sha256 1111"),
+            "{log}"
+        );
         assert_ne!(both[0].1, both[1].1);
         assert_eq!(stage("b", &[alias.clone(), date])[1], both[0]);
         assert_eq!(stage("c", &[alias])[0], both[2]);

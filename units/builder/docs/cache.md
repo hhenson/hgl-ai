@@ -45,11 +45,14 @@ a `-D`: a call that defines a path of the job as a macro has the task's name in 
 misses in each new job. With private mounts the base folder matches no path, and the paths
 are the same in each job without it.
 
-ccache compiles with the relative paths too, on a hit and on a miss. So `__FILE__`, the debug
-information and the dependency file of a cached call have them. A call that bypasses the
-cache, and a build without it, keeps the paths that the build system gave. A program must
-therefore not open a file next to `__FILE__`, unless it runs in the directory where it was
-compiled. Give it the path in a `-D` or in its environment.
+On a miss ccache compiles with the relative paths, so `__FILE__`, the debug information and
+the dependency file have them. A hit returns the object and the dependency file of such a
+compile. A call that bypasses the cache, and a build without it, keeps the paths that the
+build system gave. A program that opens a file next to `__FILE__` from another directory
+than the one it was compiled in would so fail only with the cache. Compile such a source
+with `-DHGL_AI_ABSOLUTE_PATHS`, in one word, for example as a compile definition of its CMake
+target. The launcher then leaves the base folder out for that call: the program has its
+absolute paths with and without the cache, and the call misses in each new job.
 
 An unpacked source lies below the build folder at
 `hgl-ai-sources/b-<digest prefix>-<n>/<digest>`. `n` is 0 where no live claim in that folder

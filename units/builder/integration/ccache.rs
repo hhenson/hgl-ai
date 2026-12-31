@@ -267,6 +267,39 @@ fn every_cached_compile_is_keyed_on_its_preprocessed_source() {
     }
 }
 
+/// hgl-ai#7522: a program that needs its absolute `__FILE__` says so in its own calls.
+#[test]
+fn a_call_can_keep_its_absolute_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    executable(
+        &root.join("clang++"),
+        "#!/bin/sh\necho \"${CCACHE_BASEDIR-none}\"\n",
+    );
+    for (flag, base) in [
+        ("-DOTHER", "job"),
+        ("-DHGL_AI_ABSOLUTE_PATHS_NOT", "job"),
+        ("-DHGL_AI_ABSOLUTE_PATHS", "none"),
+        ("-DHGL_AI_ABSOLUTE_PATHS=1", "none"),
+    ] {
+        // env stands in for ccache and runs the compiler with what it was given.
+        let out = Command::new("/bin/bash")
+            .arg(publish(&root).unwrap())
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env("HGL_AI_CXX_HOST", "macos")
+            .env("HGL_AI_CXX_APPLE", &root)
+            .env("HGL_AI_CCACHE", "/usr/bin/env")
+            .env("CCACHE_BASEDIR", "job")
+            .args(["clang++", flag, "-c", "unit.cpp"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flag}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(text.trim_end(), base, "{flag}");
+    }
+}
+
 // Each source stays as it is. Only the header that the compiler reads for it changes.
 fn changed_headers(work: &Path, env: &[(String, String)]) {
     let work = work.join("headers");
@@ -980,7 +1013,7 @@ fn renamed_jobs(local: &Local, root: &Path, tool: &Source, config: &CxxCache, cx
         env.push(("DEP".into(), staged[0].1.clone()));
         launch(
             &build.join("cpp"),
-            env,
+            env.clone(),
             r#"
                 "$CXX" -g -I"$SRC/include" -isystem "$DEP/dep-1" -MD -MF unit.d \
                     -c "$SRC/unit.cpp" -o unit.o
@@ -992,6 +1025,27 @@ fn renamed_jobs(local: &Local, root: &Path, tool: &Source, config: &CxxCache, cx
             (hits, 1 - hits, 0),
             "{task}"
         );
+        // A program that finds its source by __FILE__ from another directory.
+        fs::write(
+            src.join("fixture.cpp"),
+            "#include <stdio.h>\nint main() { return fopen(__FILE__, \"r\") ? 0 : 1; }\n",
+        )
+        .unwrap();
+        let log = build.join("absolute.stats");
+        env.push(("CCACHE_STATSLOG".into(), log.display().to_string()));
+        launch(
+            &build.join("cpp"),
+            env,
+            r#"
+                "$CXX" -DHGL_AI_ABSOLUTE_PATHS -c "$SRC/fixture.cpp" -o fixture.o
+                "$CXX" fixture.o -o fixture
+                program=$PWD/fixture
+                cd /
+                "$program"
+            "#,
+        );
+        let counts = parse(&fs::read(log).unwrap());
+        assert_eq!((counts.hits, counts.misses), (0, 1), "{task}");
         let bytes = fs::read(build.join("cpp/unit.o")).unwrap();
         if object.is_empty() {
             object = bytes;
