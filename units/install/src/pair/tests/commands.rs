@@ -1,6 +1,6 @@
 //! A unit without a service in its place: install, replace and back (hgl-ai#7287).
 use super::*;
-use crate::{managed::CUT, sys::Output};
+use crate::{client::launch::worker_cap, managed::CUT, requests::WORKERS, sys::Output};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -13,6 +13,8 @@ struct Played {
     journal: RefCell<String>,
     health: RefCell<Output>,
     confined: Cell<bool>,
+    /// How often cap was asked.
+    asked: Cell<usize>,
 }
 
 impl std::ops::Deref for Played {
@@ -72,9 +74,15 @@ impl Io for Played {
     fn confined(&self, host: &Host, program: &Path) -> Result<bool> {
         assert_eq!(program, self.protected());
         assert_eq!(command::staged_cap(host)?.is_some(), self.name == "cap");
-        // Cap reads the host file itself.
-        let file: toml::Table = toml::from_str(&fs::read_to_string(&host.file)?)?;
-        assert_eq!(file["cap"]["unit_places"].as_str(), self.root().to_str());
+        // Cap reads these files itself.
+        let runs = command::confined_runs(host)?;
+        let profiles: Vec<_> = runs.iter().map(|(profile, _)| *profile).collect();
+        assert_eq!(profiles, ["seat", "build", "test"]);
+        for (_, file) in runs {
+            let file: toml::Table = toml::from_str(&fs::read_to_string(file)?)?;
+            assert_eq!(file["cap"]["unit_places"].as_str(), self.root().to_str());
+        }
+        self.asked.set(self.asked.get() + 1);
         Ok(self.confined.get())
     }
 }
@@ -93,6 +101,7 @@ impl Played {
             journal: RefCell::new(format!("installed {OLD}")),
             health: RefCell::new(report(name, "ok")),
             confined: Cell::new(true),
+            asked: Cell::new(0),
         };
         let mut host = new.open();
         if shared {
@@ -100,8 +109,15 @@ impl Played {
             host.tables
                 .insert("tree".into(), table.parse::<toml::Table>().unwrap().into());
         }
-        let settings = crate::client::Settings::bootstrap("one", USER, "nats://x:1");
+        let mut settings = crate::client::Settings::bootstrap("one", USER, "nats://x:1");
+        for worker in WORKERS {
+            settings.program.insert(worker.into(), digest(b"launcher"));
+        }
         host.save(&settings).unwrap();
+        let files = host.worker_files(&settings).into_iter();
+        let files = files.map(|file| (file, "[hub]\nurl = \"nats://x:1\"\n".into()));
+        host.put_settings(host.tables.clone(), files.collect())
+            .unwrap();
         drop(host);
         new.stage("one").unwrap();
         new
@@ -410,10 +426,28 @@ fn the_first_place_is_written_into_the_host_file_once() {
     assert_eq!(cap(&host), wanted(&host, own));
     assert_eq!(others(&host), rest);
 
-    // A unit that is in its place already gets the setting too.
+    // Each worker's file has what a stage of that worker would give it, and its own tables.
+    let open = host.open();
+    let places = worker_cap(&open.tables).unwrap();
+    for file in open.worker_files(&open.settings().unwrap()) {
+        let file: toml::Table = toml::from_str(&fs::read_to_string(file).unwrap()).unwrap();
+        assert_eq!(file["cap"], places.clone().into());
+        assert_eq!(file["hub"]["url"].as_str(), Some("nats://x:1"));
+    }
+    drop(open);
+
+    // A unit that is in its place already gets the setting too, if cap then starts it.
     set(&host, own);
-    let copies = host.launchers();
+    let (copies, before) = (host.launchers(), host.files());
+    host.confined.set(false);
+    let why = host.go(None).unwrap_err().to_string();
+    assert!(why.contains("does not let a confined turn"), "{why}");
+    assert!(host.files() == before);
+    host.confined.set(true);
     host.go(None).unwrap();
+    let asked = host.asked.get();
+    host.go(None).unwrap();
+    assert_eq!(host.asked.get(), asked);
     assert_eq!(cap(&host), wanted(&host, own));
     assert_eq!(host.launchers(), copies);
 }

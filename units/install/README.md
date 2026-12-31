@@ -2209,15 +2209,17 @@ and nothing to stop. The steps are those above, with these differences:
 
 - `install pair UNIT` also writes `unit_places` into `[cap]` of `bridge/host.toml`, the directory
   of the places, if it is not there (#7341). By it cap lets a confined run start what is in them.
-  The other keys stay, and so does this one after `--back`. A value that names another directory
-  is refused before anything changes.
+  The steps of a staged builder or tester have a cap that reads `services/builder.toml` or
+  `services/tester.toml`, so these get it too, and a later stage of one keeps it. The other keys
+  stay, and so does this one after `--back`. A value that names another directory is refused
+  before anything changes.
 
 It checks two things before it changes a launcher, and a refusal leaves the login as it was:
 
 | Check | Why | Refused today |
 | --- | --- | --- |
 | The program in its place answers `--json health` without a failure and in less than 128 KiB, with the agent's host file | The agent asks just that after a roll, and else puts the version back | `cli`, which has no `health` yet (#7334). `tree`, if the agent was staged before #7287: its file lacks `[tree]`. Run `install deploy-setup` and stage its table |
-| The staged cap lets a confined run start the program, with the profiles `seat` and `build` | A turn and a step start these commands inside the sandbox | All of them, until a cap with #7333 is staged |
+| The staged cap lets a confined run start the program, with the profile `seat` and the host file, with `build` and the file of a staged builder, and with `test` and that of a staged tester. Without either, `build` has the host file | A turn and a step start these commands inside the sandbox | All of them, until a cap with #7333 is staged |
 
 ### Deploy on the hub's host
 

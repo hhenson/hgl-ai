@@ -89,7 +89,20 @@ pub(super) fn staged_cap(host: &Host) -> Result<Option<Cmd>> {
         .transpose()
 }
 
-/// By the staged cap, for a turn of a seat and for a step of the builder. A shell says 126 of a
+/// The profiles of a turn and of a worker's step, each with the host file that its cap has.
+pub(super) fn confined_runs(host: &Host) -> Result<Vec<(&'static str, PathBuf)>> {
+    let mut runs = vec![("seat", host.file.clone())];
+    for file in host.worker_files(&host.settings()?) {
+        let tests = file.ends_with("tester.toml");
+        runs.push((if tests { "test" } else { "build" }, file));
+    }
+    if runs.len() == 1 {
+        runs.push(("build", host.file.clone()));
+    }
+    Ok(runs)
+}
+
+/// By the staged cap, for a turn of a seat and for a step of each worker. A shell says 126 of a
 /// program that it may not start.
 pub(super) fn start_confined(host: &Host, program: &Path) -> Result<bool> {
     let Some(cap) = staged_cap(host)? else {
@@ -98,8 +111,9 @@ pub(super) fn start_confined(host: &Host, program: &Path) -> Result<bool> {
     let dir = host.base.join(format!(".check-{}", new_id()));
     host.managed.mkdir(&dir)?;
     let run = || -> Result<bool> {
-        for profile in ["seat", "build"] {
-            let cmd = cap.clone().args([
+        for (profile, file) in confined_runs(host)? {
+            let file = file.to_str().context("host file path")?;
+            let cmd = cap.clone().env("HGL_AI_HOST_FILE", file).args([
                 "cap",
                 "2G",
                 "--time",
@@ -119,7 +133,9 @@ pub(super) fn start_confined(host: &Host, program: &Path) -> Result<bool> {
             match out.stdout.as_str() {
                 "yes\n" if out.ok() => (),
                 "no\n" if out.ok() => return Ok(false),
-                _ => anyhow::bail!("the staged cap cannot run a check with the profile {profile}"),
+                _ => anyhow::bail!(
+                    "the staged cap cannot run a check with the profile {profile} and {file}"
+                ),
             }
         }
         Ok(true)
@@ -145,44 +161,121 @@ fn healthy(name: &str, out: &Output) -> Result<()> {
     Ok(())
 }
 
-/// Whether the host file still lacks `cap.unit_places`, by which cap lets a confined run start
-/// what is in the places. One that names another directory than that of `unit` is refused.
-fn lacks_places(unit: &Unit, host: &Host) -> Result<bool> {
-    let root = unit.dir.parent().context("unit directory")?;
-    let Some(cap) = host.tables.get("cap") else {
-        return Ok(true);
-    };
-    let file = host.file.display();
-    let cap = cap.as_table();
-    let cap = cap.with_context(|| format!("[cap] in {file} is no table"))?;
-    let Some(set) = cap.get("unit_places") else {
-        return Ok(true);
-    };
-    ensure!(
-        set.as_str().is_some_and(|set| Path::new(set) == root),
-        "cap.unit_places in {file} is {set}, and the places are in {}. {} stays as it is",
-        root.display(),
-        unit.name
-    );
-    Ok(false)
+/// The files that a staged cap reads: the host file for a turn, and for a step of a worker the
+/// settings of that service.
+fn cap_files(host: &Host) -> Result<Vec<(PathBuf, toml::Table)>> {
+    let mut all = vec![(host.file.clone(), host.tables.clone())];
+    for file in host.worker_files(&host.settings()?) {
+        let text = host.managed.read(&file)?;
+        let text = text.with_context(|| format!("{} is gone", file.display()))?;
+        let table = toml::from_str(&text);
+        let table = table.map_err(|_| anyhow::anyhow!("invalid {}", file.display()))?;
+        all.push((file, table));
+    }
+    Ok(all)
 }
 
-/// Write `cap.unit_places` for the directory of `unit`, and keep the rest of the host file.
-fn set_places(unit: &Unit, host: &mut Host) -> Result<()> {
+fn root_of(unit: &Unit) -> Result<&str> {
     let root = unit.dir.parent().and_then(Path::to_str);
-    let root = root.context("unit directory")?;
-    let settings = host.settings()?;
-    let cap = host.tables.entry("cap");
+    root.context("unit directory")
+}
+
+/// `table` with `cap.unit_places`, by which cap lets a confined run start what is in the places.
+fn with_places(mut table: toml::Table, root: &str) -> Result<toml::Table> {
+    let cap = table.entry("cap");
     let cap = cap.or_insert_with(|| toml::Table::new().into());
     let cap = cap.as_table_mut().context("invalid cap settings")?;
     cap.insert("unit_places".into(), root.into());
-    host.save(&settings)?;
-    report!("cap.unit_places is {root} in {}", host.file.display());
-    Ok(())
+    Ok(table)
+}
+
+/// Whether a file that a staged cap reads still lacks `cap.unit_places`. One that names another
+/// directory than that of `unit` is refused.
+fn lacks_places(unit: &Unit, host: &Host) -> Result<bool> {
+    let root = root_of(unit)?;
+    let mut lacks = false;
+    for (file, table) in cap_files(host)? {
+        let file = file.display();
+        let Some(cap) = table.get("cap") else {
+            lacks = true;
+            continue;
+        };
+        let cap = cap.as_table();
+        let cap = cap.with_context(|| format!("[cap] in {file} is no table"))?;
+        let Some(set) = cap.get("unit_places") else {
+            lacks = true;
+            continue;
+        };
+        ensure!(
+            set.as_str()
+                .is_some_and(|set| Path::new(set) == Path::new(root)),
+            "cap.unit_places in {file} is {set}, and the places are in {root}. {} stays as it is",
+            unit.name
+        );
+    }
+    Ok(lacks)
+}
+
+/// End a change of the workers' settings by [`with_confined_places`] that was cut off.
+fn settle_places(unit: &Unit, host: &mut Host) -> Result<()> {
+    let mut known = vec![];
+    for (file, table) in cap_files(host)?.into_iter().skip(1) {
+        let mut without = table.clone();
+        if let Some(cap) = without.get_mut("cap").and_then(|cap| cap.as_table_mut()) {
+            cap.remove("unit_places");
+            if cap.is_empty() {
+                without.remove("cap");
+            }
+        }
+        let with = with_places(table, root_of(unit)?)?;
+        let sha = |table| Ok::<_, anyhow::Error>(digest(toml::to_string(table)?.as_bytes()));
+        known.push((file, [sha(&without)?, sha(&with)?]));
+    }
+    host.settle_settings(&known)
+}
+
+/// Ask the staged cap whether a confined run can start `unit` in its place, with
+/// `cap.unit_places` in each file that it reads. A refusal takes out again what this added.
+fn with_confined_places(unit: &Unit, host: &mut Host, io: &impl Io) -> Result<()> {
+    let root = root_of(unit)?;
+    let texts = |files: &[(PathBuf, toml::Table)]| {
+        let texts = files[1..].iter();
+        let texts = texts.map(|(file, table)| Ok((file.clone(), toml::to_string(table)?)));
+        texts.collect::<Result<Vec<_>>>()
+    };
+    let before = match lacks_places(unit, host)? {
+        true => Some(cap_files(host)?),
+        false => None,
+    };
+    if let Some(before) = &before {
+        let after = before.iter().cloned();
+        let after = after.map(|(file, table)| Ok((file, with_places(table, root)?)));
+        let after = after.collect::<Result<Vec<_>>>()?;
+        host.put_settings(after[0].1.clone(), texts(&after)?)?;
+        for (file, _) in &after {
+            report!("cap.unit_places is {root} in {}", file.display());
+        }
+    }
+    let confined = io.confined(host, &unit.program).and_then(|starts| {
+        ensure!(
+            starts,
+            "the staged cap does not let a confined turn or step start {}, so {} stays where it \
+             is. Stage a cap that does first",
+            unit.program.display(),
+            unit.name
+        );
+        Ok(())
+    });
+    if let (Err(why), Some(before)) = (&confined, before) {
+        host.put_settings(before[0].1.clone(), texts(&before)?)
+            .with_context(|| format!("{why:#}. cap.unit_places could not be taken out again"))?;
+        report!("cap.unit_places is taken out again");
+    }
+    confined
 }
 
 /// The program in its place does what a roll and a turn will ask of it. The staged cap is
-/// asked with the places in its host file. A refusal leaves that file as it was.
+/// asked with the places in the files that it reads. A refusal leaves those as they were.
 fn works(unit: &Unit, host: &mut Host, io: &impl Io) -> Result<()> {
     let name = &unit.name;
     ready(unit, io, |_| String::new())?;
@@ -195,27 +288,7 @@ fn works(unit: &Unit, host: &mut Host, io: &impl Io) -> Result<()> {
             host_file(host).display()
         )
     })?;
-    let before = lacks_places(unit, host)?.then(|| host.tables.clone());
-    if before.is_some() {
-        set_places(unit, host)?;
-    }
-    let confined = io.confined(host, &unit.program).and_then(|starts| {
-        ensure!(
-            starts,
-            "the staged cap does not let a confined turn or step start {}, so {name} stays where \
-             it is. Stage a cap that does first",
-            unit.program.display()
-        );
-        Ok(())
-    });
-    if let (Err(why), Some(before)) = (&confined, before) {
-        let settings = host.settings()?;
-        host.tables = before;
-        host.save(&settings)
-            .with_context(|| format!("{why:#}. cap.unit_places stays in the host file"))?;
-        report!("cap.unit_places is taken out again");
-    }
-    confined
+    with_confined_places(unit, host, io)
 }
 
 /// A pending sign-in has asked the adaptor that is there now what it can do.
@@ -233,6 +306,7 @@ pub(super) fn switch(
     release: Option<&str>,
     io: &impl Io,
 ) -> Result<()> {
+    settle_places(unit, host)?;
     let name = &unit.name;
     let text = text(host, name, &unit.program)?;
     let settings = host.settings()?;
@@ -255,7 +329,7 @@ pub(super) fn switch(
         ready(unit, io, |_| String::new())?;
         // Such as one that moved while no cap was staged.
         if lacks {
-            set_places(unit, host)?;
+            with_confined_places(unit, host, io)?;
         }
         return Ok(());
     }
@@ -284,6 +358,7 @@ pub(super) fn switch(
 
 /// Give the login the program that `unit` has now, in the place of its launchers.
 pub(super) fn back(unit: &Unit, host: &mut Host, io: &impl Io) -> Result<()> {
+    settle_places(unit, host)?;
     let name = &unit.name;
     let settings = host.settings()?;
     // Without a launcher only a move that was cut off is one of ours. A stage that was is not.

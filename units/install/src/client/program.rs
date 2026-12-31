@@ -81,6 +81,44 @@ impl Host {
         })
     }
 
+    /// The settings files of the builder and the tester that are staged here. The cap that runs
+    /// their steps has them as its host file.
+    pub fn worker_files(&self, settings: &Settings) -> Vec<PathBuf> {
+        let staged = crate::requests::WORKERS
+            .into_iter()
+            .filter(|app| settings.program.contains_key(*app));
+        let dir = self.base.join("services");
+        staged.map(|app| dir.join(format!("{app}.toml"))).collect()
+    }
+
+    /// Put `tables` into the host file and each text into its staged settings file. If it is cut
+    /// off, [`Host::settle_settings`] has to come before the next change.
+    pub fn put_settings(
+        &mut self,
+        tables: toml::Table,
+        files: Vec<(PathBuf, String)>,
+    ) -> Result<()> {
+        let mut settings = self.settings()?;
+        let mut prior = settings.clone();
+        let ready = launch::Bundle::settings(files.into_iter())?.check(self, &mut settings)?;
+        // The host file goes last, with the new pins.
+        if ready.expect(&mut prior) {
+            self.save(&prior)?;
+        }
+        ready.publish(self)?;
+        self.tables = tables;
+        self.save(&settings)
+    }
+
+    /// End each of the `known` changes of settings files, by digest, that was cut off.
+    pub fn settle_settings(&mut self, known: &[(PathBuf, [String; 2])]) -> Result<()> {
+        let mut settings = self.settings()?;
+        if launch::settle_known(self, &mut settings, known)? {
+            self.save(&settings)?;
+        }
+        Ok(())
+    }
+
     fn put_programs(
         &mut self,
         places: &[PathBuf],
