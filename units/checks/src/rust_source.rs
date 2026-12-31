@@ -302,7 +302,7 @@ pub fn predicate_args<'a>(expression: &'a str, call: &Captures<'_>) -> Option<&'
     (end + 1 == expression.len()).then(|| &expression[start..end])
 }
 
-fn test_only_cfg(expression: &str) -> bool {
+pub(crate) fn test_only_cfg(expression: &str) -> bool {
     let expression = expression.trim();
     if expression == "test" {
         return true;

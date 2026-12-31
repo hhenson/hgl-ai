@@ -33,15 +33,14 @@ bridge	hub_store.warn_percent	required	service	file	move: service policy #7613	b
 bridge	load.volumes	empty	service	file	move: service policy #7613	bridge/load/volumes:Table
 bridge	load.volumes.*.name	required	service	file	move: service policy #7613	bridge/load/volumes:Named
 bridge	load.volumes.*.path	required	service	file	rights: local account or filesystem access	bridge/load/volumes:Named
-bridge	load/system/macos.UP	1 | 2	constant	no	move: operating limit #7613	bridge/load/system/macos:UP
 bridge	login.login_dir	none	service	file	keys: login or signing material	bridge/logins:Entry
 bridge	login.removed	false	service	file	rights: local login registration	bridge/logins:Entry
 bridge	login.runtime	none	service	file	rights: local login registration	bridge/logins:Entry
 bridge	login.user	none	service	file	rights: local account or filesystem access	bridge/logins:Entry
-bridge	logins	empty	service	no	keys: login or signing material	bridge/lib:Options
-bridge	logins.*.login_dir	required	service	no	rights: local account or filesystem access	bridge/lib:Login
-bridge	logins.*.runtime	required	service	no	rights: local account or filesystem access	bridge/lib:Login
-bridge	logins.*.user	required	service	no	rights: local account or filesystem access	bridge/lib:Login
+bridge	logins	empty	service	file	keys: login or signing material	bridge/lib:Options
+bridge	logins.*.login_dir	required	service	file	rights: local account or filesystem access	bridge/lib:Login
+bridge	logins.*.runtime	required	service	file	rights: local account or filesystem access	bridge/lib:Login
+bridge	logins.*.user	required	service	file	rights: local account or filesystem access	bridge/lib:Login
 bridge	logins.MAX_FILE_BYTES	16 * 1024	constant	no	rights: input or resource ceiling	bridge/logins:MAX_FILE_BYTES
 bridge	mix	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#mix
 bridge	mix.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#mix.*
@@ -67,6 +66,8 @@ bridge	role_service/output.OUTPUT_LIMIT	4 * 1024 * 1024	constant	no	move: operat
 bridge	role_service/output.SPOOL_LIMIT	64 * 1024 * 1024	constant	no	move: operating limit #7613	bridge/role_service/output:SPOOL_LIMIT
 bridge	role_service/output.TEXT_BLOCK	64 * 1024	constant	no	move: operating limit #7613	bridge/role_service/output:TEXT_BLOCK
 bridge	roles	required	service	no	rights: trusted code or destination	bridge/lib:Options
+bridge	roles.clone_url	tree.clone_url	service	file	rights: destination for authenticated Git	bridge/repositories:Roles
+bridge	roles.record_repos	empty	service	file	rights: repository read allowlist	bridge/repositories:Roles
 bridge	seat	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#seat
 bridge	seat.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#seat.*
 bridge	seat.*.account	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#seat.*.account
@@ -102,11 +103,14 @@ bridge	standing	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#standing
 bridge	standing.leave_pct	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#standing.leave_pct
 bridge	standing.return_pct	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#standing.return_pct
 bridge	status.AHEAD	32	constant	no	move: operating limit #7613	bridge/status:AHEAD
-bridge	tuning	type default	service	no	move: service policy #7613	bridge/lib:Options
+bridge	tree.clone_url	required without roles.clone_url	service	file	rights: destination for authenticated Git	bridge/repositories:Tree
+bridge	tree.work_root	none	service	file	rights: local filesystem access	bridge/load:Tree
+bridge	tuning	type default	service	file	move: service policy #7613	bridge/lib:Options
+bridge	tuning	type default	service	file	move: service policy #7613	bridge/tuning:Table
 bridge	tuning.BEAT_S	30	constant	no	move: heartbeat interval #7613	kit/tuning:BEAT_S
 bridge	tuning.close_again_s	30	service	file	move: service policy #7613	kit/tuning:Tuning
 bridge	tuning.debt_retry_s	3600	service	file	move: service policy #7613	kit/tuning:Tuning
-bridge	tuning.held_notes	ignored	service	no	retired: compatibility only	kit/tuning:Tuning
+bridge	tuning.held_notes	ignored	service	file	retired: compatibility only	kit/tuning:Tuning
 bridge	tuning.helper_report_s	3600	service	file	move: service policy #7613	kit/tuning:Tuning
 bridge	tuning.host_every_s	600	service	file	move: service policy #7613	kit/tuning:Tuning
 bridge	tuning.hub_retry_s	2	service	file	move: service policy #7613	kit/tuning:Tuning
@@ -141,38 +145,64 @@ builder	build.MAX_TRAIN_BASE	64	constant	no	rights: input or resource ceiling	bu
 builder	build.MAX_WORKTREE_SOURCE	1024	constant	no	rights: input or resource ceiling	builder/build:MAX_WORKTREE_SOURCE
 builder	builder	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder
 builder	builder.build_cpu_weight	100	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.build_cpu_weight
+builder	builder.build_cpu_weight.*	100	rules	yes	rules: by host	doc.rules.v2#builder.build_cpu_weight.*
 builder	builder.gate_cpu_weight	400	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.gate_cpu_weight
+builder	builder.gate_cpu_weight.*	400	rules	yes	rules: by host	doc.rules.v2#builder.gate_cpu_weight.*
 builder	builder.jobs_by_step	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.jobs_by_step
-builder	builder.jobs_by_step.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.jobs_by_step.*
+builder	builder.jobs_by_step.*	empty	rules	yes	rules: by host	doc.rules.v2#builder.jobs_by_step.*
+builder	builder.jobs_by_step.*.*	step_jobs	rules	yes	rules: by host and step	doc.rules.v2#builder.jobs_by_step.*.*
+builder	builder.resource_store_mib	absent	rules	no	retired: schema only, no service reader	doc.rules.v2#builder.resource_store_mib
 builder	builder.slots	max(1,concurrency)	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.slots
+builder	builder.slots.*	max(1,concurrency)	rules	yes	rules: by host	doc.rules.v2#builder.slots.*
 builder	builder.step_artifacts_mib	256	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_artifacts_mib
+builder	builder.step_artifacts_mib.*	256	rules	yes	rules: by host	doc.rules.v2#builder.step_artifacts_mib.*
 builder	builder.step_backfill_seconds	120	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_backfill_seconds
+builder	builder.step_backfill_seconds.*	120	rules	yes	rules: by host	doc.rules.v2#builder.step_backfill_seconds.*
 builder	builder.step_count_percent	100	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_count_percent
+builder	builder.step_count_percent.*	100	rules	yes	rules: by host	doc.rules.v2#builder.step_count_percent.*
 builder	builder.step_cpu_burst_ms	ignored	rules	no	retired: compatibility only	doc.rules.v2#builder.step_cpu_burst_ms
 builder	builder.step_cpu_sample_ms	ignored	rules	no	retired: compatibility only	doc.rules.v2#builder.step_cpu_sample_ms
 builder	builder.step_growth_largest_percent	100	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_growth_largest_percent
+builder	builder.step_growth_largest_percent.*	100	rules	yes	rules: by host	doc.rules.v2#builder.step_growth_largest_percent.*
 builder	builder.step_growth_percent	25	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_growth_percent
+builder	builder.step_growth_percent.*	25	rules	yes	rules: by host	doc.rules.v2#builder.step_growth_percent.*
 builder	builder.step_idle_min_percent	50	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_idle_min_percent
+builder	builder.step_idle_min_percent.*	50	rules	yes	rules: by host	doc.rules.v2#builder.step_idle_min_percent.*
 builder	builder.step_idle_wait_seconds	1800	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_idle_wait_seconds
+builder	builder.step_idle_wait_seconds.*	1800	rules	yes	rules: by host	doc.rules.v2#builder.step_idle_wait_seconds.*
 builder	builder.step_jobs	8	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_jobs
+builder	builder.step_jobs.*	8	rules	yes	rules: by host	doc.rules.v2#builder.step_jobs.*
 builder	builder.step_max_parallel	8	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_max_parallel
+builder	builder.step_max_parallel.*	8	rules	yes	rules: by host	doc.rules.v2#builder.step_max_parallel.*
 builder	builder.step_min_jobs	ignored	rules	no	retired: compatibility only	doc.rules.v2#builder.step_min_jobs
 builder	builder.step_peak_margin_mib	256	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_peak_margin_mib
+builder	builder.step_peak_margin_mib.*	256	rules	yes	rules: by host	doc.rules.v2#builder.step_peak_margin_mib.*
 builder	builder.step_peak_margin_percent	10	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_peak_margin_percent
+builder	builder.step_peak_margin_percent.*	10	rules	yes	rules: by host	doc.rules.v2#builder.step_peak_margin_percent.*
 builder	builder.step_peak_runs	10	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_peak_runs
+builder	builder.step_peak_runs.*	10	rules	yes	rules: by host	doc.rules.v2#builder.step_peak_runs.*
 builder	builder.step_peaks_kept	50	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_peaks_kept
+builder	builder.step_peaks_kept.*	50	rules	yes	rules: by host	doc.rules.v2#builder.step_peaks_kept.*
 builder	builder.step_poll_ms	1000	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_poll_ms
+builder	builder.step_poll_ms.*	1000	rules	yes	rules: by host	doc.rules.v2#builder.step_poll_ms.*
 builder	builder.step_pool_gib	0	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_pool_gib
-builder	builder.step_reprobe_heartbeats	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_reprobe_heartbeats
+builder	builder.step_pool_gib.*	0	rules	yes	rules: by host	doc.rules.v2#builder.step_pool_gib.*
+builder	builder.step_reprobe_heartbeats	absent	rules	no	retired: schema only, no service reader	doc.rules.v2#builder.step_reprobe_heartbeats
 builder	builder.step_reserve_gib	Linux min(24 GiB,RAM/4), else RAM/8	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_reserve_gib
+builder	builder.step_reserve_gib.*	Linux min(24 GiB,RAM/4), else RAM/8	rules	yes	rules: by host	doc.rules.v2#builder.step_reserve_gib.*
 builder	builder.step_sdk_jobs	ignored	rules	no	retired: compatibility only	doc.rules.v2#builder.step_sdk_jobs
 builder	builder.step_small_mib	1024	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_small_mib
+builder	builder.step_small_mib.*	1024	rules	yes	rules: by host	doc.rules.v2#builder.step_small_mib.*
 builder	builder.step_small_total_mib	4096	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_small_total_mib
+builder	builder.step_small_total_mib.*	4096	rules	yes	rules: by host	doc.rules.v2#builder.step_small_total_mib.*
 builder	builder.step_unmeasured_gib	32	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_unmeasured_gib
+builder	builder.step_unmeasured_gib.*	32	rules	yes	rules: by host	doc.rules.v2#builder.step_unmeasured_gib.*
 builder	builder.step_wait_report_cores	ignored	rules	no	retired: compatibility only	doc.rules.v2#builder.step_wait_report_cores
 builder	builder.step_wait_report_gib	4	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_wait_report_gib
-builder	builder.test_slots	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.test_slots
-builder	builder.test_slots.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.test_slots.*
+builder	builder.step_wait_report_gib.*	4	rules	yes	rules: by host	doc.rules.v2#builder.step_wait_report_gib.*
+builder	builder.test_slots	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.test_slots
+builder	builder.test_slots.*	empty	rules	yes	rules: by host	doc.rules.v2#builder.test_slots.*
+builder	builder.test_slots.*.*	0	rules	yes	rules: by host and repository	doc.rules.v2#builder.test_slots.*.*
 builder	cache/apple.LIMIT	Duration::from_secs(30)	constant	no	move: operating limit #7614	builder/cache/apple:LIMIT
 builder	cache/at.ENTRIES	20_000	constant	no	move: operating limit #7614	builder/cache/at:ENTRIES
 builder	cache/deps.ARCHIVE_BYTES	512 << 20	constant	no	rights: input or resource ceiling	builder/cache/deps:ARCHIVE_BYTES
@@ -238,9 +268,9 @@ builder	exec/toolchain.PIN_BYTES	64 << 10	constant	no	move: operating limit #761
 builder	exec/toolchain.QUERY_TIME	Duration::from_secs(2 * 60)	constant	no	move: operating limit #7614	builder/exec/toolchain:QUERY_TIME
 builder	git_urls	empty	service	no	rights: trusted code or destination	builder/lane:Settings
 builder	host	required	service	no	rights: local account or filesystem access	builder/lane:Settings
+builder	host	required	service	no	rights: local account or filesystem access	builder/windows/prepared/hub:Settings
 builder	lan/mod.FALLBACK_TTL	Duration::from_secs(60)	constant	no	move: operating limit #7614	builder/lan/mod:FALLBACK_TTL
 builder	lan/mod.LAN_TTL	Duration::from_secs(600)	constant	no	move: operating limit #7614	builder/lan/mod:LAN_TTL
-builder	lane.FIRST_POOL_TREE	9_300_000_000_000_000_000	constant	no	move: operating limit #7614	builder/lane:FIRST_POOL_TREE
 builder	lane/faults.MESSAGE	hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES / 64	constant	no	move: operating limit #7614	builder/lane/faults:MESSAGE
 builder	lib.POLL	Duration::from_millis(50)	constant	no	move: operating limit #7614	builder/lib:POLL
 builder	lib.SHELL_GRACE	Duration::from_secs(2)	constant	no	move: operating limit #7614	builder/lib:SHELL_GRACE
@@ -342,6 +372,7 @@ builder	remote.ssh	required	service	no	rights: trusted code or destination	build
 builder	remote.tree	none	service	no	rights: trusted code or destination	builder/lane:Remote
 builder	render.SHOWN	20	constant	no	move: operating limit #7614	builder/render:SHOWN
 builder	render.TEXT_LIMIT	4096	constant	no	move: operating limit #7614	builder/render:TEXT_LIMIT
+builder	repo	required	service	no	rights: trusted code or destination	builder/windows/prepared/hub:Settings
 builder	resources	type default	service	no	rules: defaults for builder admission	builder/lane:Settings
 builder	resources.build_cpu_weight	100	service	no	rules: fallback for builder.build_cpu_weight	builder/config:Builder
 builder	resources.concurrency	0	service	no	rules: fallback for builder.slots	builder/config:Builder
@@ -374,16 +405,20 @@ builder	resources.step_unmeasured_gib	32	service	no	rules: fallback for builder.
 builder	resources.step_wait_report_cores	ignored	service	no	retired: compatibility only	builder/config:Builder
 builder	resources.step_wait_report_gib	4	service	no	rules: fallback for builder.step_wait_report_gib	builder/config:Builder
 builder	root	required	service	no	rights: local account or filesystem access	builder/lane:Settings
+builder	root	required	service	no	rights: local account or filesystem access	builder/windows/prepared/hub:Settings
 builder	rust_default	none	service	no	rights: trusted code or destination	builder/lane:Settings
 builder	sdk	empty	service	no	rights: trusted code or destination	builder/lane:Settings
 builder	selection.CHANGED_MAX	2_000	constant	no	move: operating limit #7614	builder/selection:CHANGED_MAX
 builder	selection.CHANGED_MAX_BYTES	64 * 1024	constant	no	rights: input or resource ceiling	builder/selection:CHANGED_MAX_BYTES
 builder	service/fault.KNOWN	(MAX_DOC_BYTES - LISTED - (16 << 10)) / 40	constant	no	move: operating limit #7614	builder/service/fault:KNOWN
 builder	service/fault.LISTED	MAX_MESSAGE_BYTES / 4	constant	no	move: operating limit #7614	builder/service/fault:LISTED
+builder	source	required	service	no	rights: trusted code or destination	builder/windows/prepared/hub:Settings
+builder	step_jobs	8	service	file	move: service policy #7614	builder/windows/prepared/hub:StepWidth
 builder	store.RECEIPT_LIMIT	512 << 10	constant	no	move: operating limit #7614	builder/store:RECEIPT_LIMIT
 builder	summary.KEEP	200	constant	no	move: operating limit #7614	builder/summary:KEEP
 builder	toolchain	required	service	no	rights: trusted code or destination	builder/lane:Settings
 builder	tree	required	service	no	rights: trusted code or destination	builder/lane:Settings
+builder	unit	required	service	no	rights: trusted code or destination	builder/windows/prepared/hub:Settings
 builder	waits.MOST_ALIVE_FOR	Duration::from_secs(3600)	constant	no	rights: input or resource ceiling	builder/waits:MOST_ALIVE_FOR
 builder	waits.absent_for	45 * 60s	service	file	move: service policy #7614	builder/waits:Waits
 builder	waits.alive_every	30s	service	file	move: service policy #7614	builder/waits:Waits
@@ -418,13 +453,6 @@ builder	waits.rules_retry	30s	service	file	move: service policy #7614	builder/wa
 builder	waits.standby_return	2s	service	file	move: service policy #7614	builder/waits:Waits
 builder	waits.step_output	5s	service	file	move: service policy #7614	builder/waits:Waits
 builder	waits.transfer_idle	300s	service	file	move: service policy #7614	builder/waits:Waits
-builder	windows.host	required	service	no	rights: local account or filesystem access	builder/windows/prepared/hub:Settings
-builder	windows.repo	required	service	no	rights: trusted code or destination	builder/windows/prepared/hub:Settings
-builder	windows.root	required	service	no	rights: local account or filesystem access	builder/windows/prepared/hub:Settings
-builder	windows.source	required	service	no	rights: trusted code or destination	builder/windows/prepared/hub:Settings
-builder	windows.step_jobs	8	service	file	move: service policy #7614	builder/windows/prepared/hub:StepWidth
-builder	windows.unit	required	service	no	rights: trusted code or destination	builder/windows/prepared/hub:Settings
-builder	windows.width	inline	service	no	inline: see member rows	builder/windows/prepared/hub:Settings
 cap	author_cpu_weight	25	service	file	move: service policy #7615	cap/settings:RawCapSettings
 cap	author_weight_recheck	30s	service	file	move: service policy #7615	cap/settings:RawCapSettings
 cap	block_for	300s	service	file	move: service policy #7615	cap/settings:RawCapSettings
@@ -444,7 +472,7 @@ cap	recheck	2s	service	file	move: service policy #7615	cap/settings:RawCapSettin
 cap	report_every	60s	service	file	move: service policy #7615	cap/settings:RawCapSettings
 cap	reserve_gib	20	service	file	move: service policy #7615	cap/settings:RawCapSettings
 cap	sandbox/git.CONFIG_MAX	64 << 10	constant	no	rights: input or resource ceiling	cap/sandbox/git:CONFIG_MAX
-cap	sandbox/linux.ALL	(LANDLOCK_ACCESS_FS_TRUNCATE << 1) - 1	constant	no	move: operating limit #7615	cap/sandbox/linux:ALL
+cap	sandbox/linux.ALL	(LANDLOCK_ACCESS_FS_TRUNCATE << 1) - 1	constant	no	rights: Landlock access mask	cap/sandbox/linux:ALL
 cap	sandbox/linux.HOST_FILE_MAX	4 << 20	constant	no	rights: input or resource ceiling	cap/sandbox/linux:HOST_FILE_MAX
 cap	sandbox/linux.REFUSAL_MAX	4096	constant	no	move: operating limit #7615	cap/sandbox/linux:REFUSAL_MAX
 cap	slice_wait	1s	service	file	move: service policy #7615	cap/settings:RawCapSettings
@@ -547,7 +575,7 @@ console	find.AT_ONCE	8	constant	no	move: operating limit #7616	console/find:AT_O
 console	find.MOST	20	constant	no	move: operating limit #7616	console/find:MOST
 console	hub	required	service	no	hub: bootstrap address and credential	console/program:Settings
 console	issue_url	none	service	file	rights: link destination	console/settings:Settings
-console	port	none	service	file	rights: network listener	console/settings:Settings
+console	port	required	service	no	rights: network listener	console/settings:Settings
 console	pr_url	none	service	file	rights: link destination	console/settings:Settings
 console	sign_in	type default	service	file	rights: sign-in authority	console/settings:Settings
 console	sign_in.apple	none	service	file	rights: sign-in authority	console/signin/settings:SignIn
@@ -640,7 +668,7 @@ coordinator	dispatch/routing/unbuilt.BACK	2	constant	no	move: operating limit #7
 coordinator	dispatch/routing/unserved.ESCALATION	8192	constant	no	move: operating limit #7617	coordinator/dispatch/routing/unserved:ESCALATION
 coordinator	dispatch/triage.PART	1000	constant	no	move: operating limit #7617	coordinator/dispatch/triage:PART
 coordinator	expected_work	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#expected_work
-coordinator	expected_work.check_seconds	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#expected_work.check_seconds
+coordinator	expected_work.check_seconds	60	rules	yes	rules: doc.rules.v2	doc.rules.v2#expected_work.check_seconds
 coordinator	expected_work.jobs	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#expected_work.jobs
 coordinator	expected_work.jobs.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#expected_work.jobs.*
 coordinator	expected_work.jobs.*.enabled	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#expected_work.jobs.*.enabled
@@ -651,7 +679,7 @@ coordinator	expected_work.jobs.*.repo	required in row	rules	yes	rules: doc.rules
 coordinator	expected_work.jobs.*.schedule	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#expected_work.jobs.*.schedule
 coordinator	expected_work.jobs.*.source	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#expected_work.jobs.*.source
 coordinator	expected_work.jobs.*.unit	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#expected_work.jobs.*.unit
-coordinator	expected_work.progress_seconds	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#expected_work.progress_seconds
+coordinator	expected_work.progress_seconds	300	rules	yes	rules: doc.rules.v2	doc.rules.v2#expected_work.progress_seconds
 coordinator	flow	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#flow
 coordinator	flow.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#flow.*
 coordinator	flow.*.id	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#flow.*.id
@@ -678,6 +706,25 @@ coordinator	flow.*.when.risk	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#f
 coordinator	follow	empty	service	file	move: service policy #7617	coordinator/dispatch:Settings
 coordinator	follow.*.enabled	false	service	file	move: service policy #7617	coordinator/dispatch/follow:Follow
 coordinator	follow.*.interval_seconds	600	service	file	move: service policy #7617	coordinator/dispatch/follow:Follow
+coordinator	github	required	service	no	rights: reviewed landing requirements	coordinator/tier:LandingSettings
+coordinator	github.gate	required	service	no	rights: reviewed landing requirements	coordinator/tier:Github
+coordinator	github.gate.*.bar	architect	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
+coordinator	github.gate.*.followed	false	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
+coordinator	github.gate.*.gpt_review_waiver	none	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
+coordinator	github.gate.*.hosted	none	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
+coordinator	github.gate.*.owner_bar	false	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
+coordinator	github.gate.*.read_paths	empty	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
+coordinator	github.gate.*.review_receipt	none	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
+coordinator	github.gate.*.signoff_paths	empty	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
+coordinator	github.gate.*.tier3_paths	none	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
+coordinator	github.gate.*.tiers	empty	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
+coordinator	github.gate.*.tiers.*.review_receipt	none	service	no	rights: reviewed landing requirements	coordinator/tier:Tier
+coordinator	github.gate.*.train_wait_minutes	none	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
+coordinator	github.gate.*.units	empty	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
+coordinator	github.gate.*.units.*.left_out	empty	service	no	rights: reviewed landing requirements	coordinator/tier:Unit
+coordinator	github.gate.*.units.*.paths	none	service	no	rights: reviewed landing requirements	coordinator/tier:Unit
+coordinator	github.gate.*.units.*.verdicts	required	service	no	rights: reviewed landing requirements	coordinator/tier:Unit
+coordinator	hub	common hub table	service	file	hub: command connection	coordinator/main:Reader
 coordinator	hub	required	service	no	hub: bootstrap address and credential	coordinator/dispatch:Settings
 coordinator	implementor_pool	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#implementor_pool
 coordinator	implementor_pool.balanced_models	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#implementor_pool.balanced_models
@@ -687,30 +734,12 @@ coordinator	implementor_pool.frontier_models	absent	rules	yes	rules: doc.rules.v
 coordinator	implementor_pool.max_active	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#implementor_pool.max_active
 coordinator	implementor_pool.prefer_balanced	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#implementor_pool.prefer_balanced
 coordinator	implementor_pool.seats	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#implementor_pool.seats
+coordinator	landing	required	service	no	rights: reviewed landing requirements	coordinator/tier:LandingSettings
 coordinator	landing	required	service	no	rights: trusted code or destination	coordinator/dispatch:Settings
-coordinator	landing.github	required	service	no	rights: reviewed landing requirements	coordinator/tier:LandingSettings
-coordinator	landing.github.gate	required	service	no	rights: reviewed landing requirements	coordinator/tier:Github
-coordinator	landing.github.gate.*.bar	architect	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
-coordinator	landing.github.gate.*.followed	false	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
-coordinator	landing.github.gate.*.gpt_review_waiver	none	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
-coordinator	landing.github.gate.*.hosted	none	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
-coordinator	landing.github.gate.*.owner_bar	false	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
-coordinator	landing.github.gate.*.read_paths	empty	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
-coordinator	landing.github.gate.*.review_receipt	none	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
-coordinator	landing.github.gate.*.signoff_paths	empty	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
-coordinator	landing.github.gate.*.tier3_paths	none	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
-coordinator	landing.github.gate.*.tiers	empty	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
-coordinator	landing.github.gate.*.tiers.*.review_receipt	none	service	no	rights: reviewed landing requirements	coordinator/tier:Tier
-coordinator	landing.github.gate.*.train_wait_minutes	none	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
-coordinator	landing.github.gate.*.units	empty	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
-coordinator	landing.github.gate.*.units.*.left_out	empty	service	no	rights: reviewed landing requirements	coordinator/tier:Unit
-coordinator	landing.github.gate.*.units.*.paths	none	service	no	rights: reviewed landing requirements	coordinator/tier:Unit
-coordinator	landing.github.gate.*.units.*.verdicts	required	service	no	rights: reviewed landing requirements	coordinator/tier:Unit
-coordinator	landing.landing	required	service	no	rights: reviewed landing requirements	coordinator/tier:LandingSettings
-coordinator	landing.landing.overriders	required	service	no	rights: reviewed landing requirements	coordinator/tier:Landing
-coordinator	landing.landing.revoked	empty	service	no	rights: reviewed landing requirements	coordinator/tier:Landing
-coordinator	landing.landing.revoked.*.identity	required	service	no	rights: reviewed landing requirements	coordinator/tier:Revocation
-coordinator	landing.landing.revoked.*.through_seq	none	service	no	rights: reviewed landing requirements	coordinator/tier:Revocation
+coordinator	landing.overriders	required	service	no	rights: reviewed landing requirements	coordinator/tier:Landing
+coordinator	landing.revoked	empty	service	no	rights: reviewed landing requirements	coordinator/tier:Landing
+coordinator	landing.revoked.*.identity	required	service	no	rights: reviewed landing requirements	coordinator/tier:Revocation
+coordinator	landing.revoked.*.through_seq	none	service	no	rights: reviewed landing requirements	coordinator/tier:Revocation
 coordinator	place.REASON	200	constant	no	move: operating limit #7617	coordinator/place:REASON
 coordinator	place/asks.REFUSAL	1024	constant	no	move: operating limit #7617	coordinator/place/asks:REFUSAL
 coordinator	place/serve.WRITES	4	constant	no	move: operating limit #7617	coordinator/place/serve:WRITES
@@ -790,6 +819,7 @@ coordinator	triage.new_issues	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#
 coordinator	triage.repos	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#triage.repos
 coordinator	triage.schedule	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#triage.schedule
 coordinator	tuning	type default	service	file	move: service policy #7617	coordinator/dispatch:Settings
+coordinator	tuning	type default	service	file	move: service policy #7617	coordinator/tuning:Own
 coordinator	tuning.account_wait_seconds	1800	service	file	move: service policy #7617	coordinator/tuning:Tuning
 coordinator	tuning.accounts_look_seconds	5	service	file	move: service policy #7617	coordinator/tuning:Tuning
 coordinator	tuning.again_request_seconds	70	service	file	move: service policy #7617	coordinator/tuning:Tuning
@@ -856,20 +886,27 @@ coordinator	usage_dispatch.reservations.*.until	absent	rules	yes	rules: doc.rule
 coordinator	why.PART_BYTES	65_536	constant	no	move: operating limit #7617	coordinator/why:PART_BYTES
 deploy	agent	none	service	no	rights: trusted code or destination	deploy/service:Options
 deploy	agent.lock	required	service	no	rights: privileged service management	deploy/local:Config
-deploy	agent.observed	type default	service	no	rights: privileged service management	deploy/local:Config
+deploy	agent.observed	empty	service	no	rights: privileged service management	deploy/local:Config
+deploy	agent.observed.*.binary	required	service	no	rights: privileged service management	deploy/local:Watched
 deploy	agent.platform	required	service	no	rights: privileged service management	deploy/local:Config
 deploy	agent.reboot	required	service	no	rights: privileged service management	deploy/local:Config
 deploy	agent.units	required	service	no	rights: privileged service management	deploy/local:Config
+deploy	agent.units.*.artifact	required	service	no	rights: privileged service management	deploy/local:Local
+deploy	agent.units.*.binary	required	service	no	rights: privileged service management	deploy/local:Local
+deploy	agent.units.*.helper	required	service	no	rights: privileged service management	deploy/local:Local
+deploy	agent.units.*.service	required	service	no	rights: privileged service management	deploy/local:Local
+deploy	agent.units.*.stage	required	service	no	rights: privileged service management	deploy/local:Local
 deploy	credential	required	service	no	hub: bootstrap address and credential	deploy/service:Options
 deploy	credential	required	service	no	hub: bootstrap address and credential	deploy/windows:Settings
+deploy	held	false	service	file	move: automatic deployment hold #7618	deploy/service:Options
 deploy	host	required	service	no	rights: local account or filesystem access	deploy/service:Options
 deploy	host	required	service	no	rights: local account or filesystem access	deploy/windows:Settings
 deploy	hub	required	service	no	hub: bootstrap address and credential	deploy/service:Options
 deploy	hub	required	service	no	hub: bootstrap address and credential	deploy/windows:Settings
-deploy	installer	none	service	no	rights: trusted code or destination	deploy/service:Options
+deploy	installer	staged installer under HOME if available	service	no	rights: trusted code or destination	deploy/service:Options
 deploy	keys	type default	service	no	keys: login or signing material	deploy/service:Options
-deploy	keys.install	required	service	no	keys: login or signing material	deploy/proto:HostKeys
-deploy	keys.restart	required	service	no	keys: login or signing material	deploy/proto:HostKeys
+deploy	keys.install	empty	service	no	keys: login or signing material	deploy/proto:HostKeys
+deploy	keys.restart	empty	service	no	keys: login or signing material	deploy/proto:HostKeys
 deploy	limits.MISSING_MARGIN	Duration::from_secs(120)	constant	no	move: operating limit #7618	deploy/limits:MISSING_MARGIN
 deploy	limits.MISSING_MOST	Duration::from_secs(86_400)	constant	no	move: operating limit #7618	deploy/limits:MISSING_MOST
 deploy	limits.REQUEST_BYTES	192.0	constant	no	rights: input or resource ceiling	deploy/limits:REQUEST_BYTES
@@ -925,18 +962,18 @@ deploy	rights.SHOWN	400	constant	no	move: operating limit #7618	deploy/rights:SH
 deploy	round.ADMIT_LIMIT	1024 * 1024 - 16384	constant	no	move: operating limit #7618	deploy/round:ADMIT_LIMIT
 deploy	service.MAX_REASON_CHARS	4096	constant	no	rights: input or resource ceiling	deploy/service:MAX_REASON_CHARS
 deploy	signer	none	service	no	keys: login or signing material	deploy/service:Options
-deploy	taken	none	service	no	rights: local account or filesystem access	deploy/service:Options
+deploy	taken	manifests-taken beside manifests or host file	service	no	rights: local account or filesystem access	deploy/service:Options
 deploy	windows	empty	service	no	rights: trusted code or destination	deploy/windows:Settings
+deploy	windows.*.a	required	service	no	rights: privileged service management	deploy/windows:Config
+deploy	windows.*.ask_seconds	10	service	no	move: service policy #7618	deploy/windows:Config
+deploy	windows.*.b	required	service	no	rights: privileged service management	deploy/windows:Config
+deploy	windows.*.healthy_seconds	300	service	no	move: service policy #7618	deploy/windows:Config
+deploy	windows.*.program	required	service	no	rights: privileged service management	deploy/windows:Config
+deploy	windows.*.root	required	service	no	rights: privileged service management	deploy/windows:Config
 deploy	windows.ASKS	10	constant	no	move: operating limit #7618	deploy/windows:ASKS
 deploy	windows.GRACE	Duration::from_secs(2)	constant	no	move: operating limit #7618	deploy/windows:GRACE
 deploy	windows.LOOK	Duration::from_secs(1)	constant	no	move: operating limit #7618	deploy/windows:LOOK
 deploy	windows.SOON	Duration::from_secs(60)	constant	no	move: operating limit #7618	deploy/windows:SOON
-deploy	windows.a	required	service	no	rights: privileged service management	deploy/windows:Config
-deploy	windows.ask_seconds	10	service	no	move: service policy #7618	deploy/windows:Config
-deploy	windows.b	required	service	no	rights: privileged service management	deploy/windows:Config
-deploy	windows.healthy_seconds	300	service	no	move: service policy #7618	deploy/windows:Config
-deploy	windows.program	required	service	no	rights: privileged service management	deploy/windows:Config
-deploy	windows.root	required	service	no	rights: privileged service management	deploy/windows:Config
 deploy	windows/native.CONFIG_BYTES	8192	constant	no	rights: input or resource ceiling	deploy/windows/native:CONFIG_BYTES
 forge	adaptor.BODY_TIMEOUT	Duration::from_secs(10)	constant	no	move: operating limit #7619	forge/adaptor:BODY_TIMEOUT
 forge	adaptor.MAX_BODY	4 * 1024 * 1024	constant	no	rights: input or resource ceiling	forge/adaptor:MAX_BODY
@@ -978,6 +1015,19 @@ forge	find.skew_s	3600	service	file	move: service policy #7619	forge/adaptor/fin
 forge	find.slow_ms	500	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
 forge	find.visibility_looks	3	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
 forge	find.visibility_s	60	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
+forge	github.gate	required	service	file	rights: repositories served by the adaptor	forge/adaptor/followed:Github
+forge	github.gate.*.bar	none	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
+forge	github.gate.*.followed	false	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
+forge	github.gate.*.followed	false	service	file	rights: repositories served by the adaptor	forge/adaptor/followed:Gate
+forge	github.gate.*.owner_bar	false	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
+forge	github.gate.*.owner_question_labels	none	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
+forge	github.gate.*.read_paths	empty	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
+forge	github.gate.*.signoff_paths	empty	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
+forge	github.gate.*.units	empty	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
+forge	github.gate.*.units.*.left_out	empty	service	file	receiver: independent push verification	forge/receiver/train/scope:Row
+forge	github.gate.*.units.*.paths	none	service	file	receiver: independent push verification	forge/receiver/train/scope:Row
+forge	github.gate.*.units.*.verdicts	required	service	file	receiver: independent push verification	forge/receiver/train/scope:Row
+forge	github.gate.*.verdicts	empty	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
 forge	http	type default	service	file	move: service policy #7619	forge/adaptor:Settings
 forge	http.MAX_PAGES	1000	constant	no	move: operating limit #7619	forge/http:MAX_PAGES
 forge	http.timeout_s	30	service	file	move: service policy #7619	forge/adaptor:HttpFigures
@@ -986,17 +1036,6 @@ forge	hub	required	service	no	hub: bootstrap address and credential	forge/adapto
 forge	landed	type default	service	file	move: service policy #7619	forge/adaptor:Settings
 forge	landed.retry_s	30	service	file	move: service policy #7619	forge/adaptor/landings:Figures
 forge	landed.shown	5	service	file	move: service policy #7619	forge/adaptor/landings:Figures
-forge	landing.gate.bar	none	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
-forge	landing.gate.followed	false	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
-forge	landing.gate.owner_bar	false	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
-forge	landing.gate.owner_question_labels	none	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
-forge	landing.gate.read_paths	empty	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
-forge	landing.gate.signoff_paths	empty	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
-forge	landing.gate.units	empty	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
-forge	landing.gate.units.*.left_out	empty	service	file	receiver: independent push verification	forge/receiver/train/scope:Row
-forge	landing.gate.units.*.paths	none	service	file	receiver: independent push verification	forge/receiver/train/scope:Row
-forge	landing.gate.units.*.verdicts	required	service	file	receiver: independent push verification	forge/receiver/train/scope:Row
-forge	landing.gate.verdicts	empty	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
 forge	landing_settings	none	service	no	rights: trusted code or destination	forge/adaptor:Settings
 forge	lib.MAX_JSON	8 << 20	constant	no	rights: input or resource ceiling	forge/lib:MAX_JSON
 forge	lib.MAX_LIST	64 << 20	constant	no	rights: input or resource ceiling	forge/lib:MAX_LIST
@@ -1011,8 +1050,8 @@ forge	read.retry_s	30	service	file	move: service policy #7619	forge/adaptor/pull
 forge	ready	empty	service	file	rights: writer authorization scope	forge/adaptor:Settings
 forge	ready.*.repo	required	service	file	rights: writer authorization scope	forge/adaptor/ready/rows:Row
 forge	ready.*.scope	empty	service	file	rights: writer authorization scope	forge/adaptor/ready/rows:Row
-forge	ready.*.scope.label	none	service	file	rights: writer authorization scope	forge/adaptor/ready/rows:Scope
-forge	ready.*.scope.paths	required	service	file	rights: writer authorization scope	forge/adaptor/ready/rows:Scope
+forge	ready.*.scope.*.label	none	service	file	rights: writer authorization scope	forge/adaptor/ready/rows:Scope
+forge	ready.*.scope.*.paths	required	service	file	rights: writer authorization scope	forge/adaptor/ready/rows:Scope
 forge	ready.*.writer_id	required	service	file	rights: writer authorization scope	forge/adaptor/ready/rows:Row
 forge	receipt	type default	service	file	move: service policy #7619	forge/adaptor:Settings
 forge	receipt.retry_s	30	service	file	move: service policy #7619	forge/adaptor/receipts:Figures
@@ -1064,7 +1103,6 @@ forge	write.retry_s	5	service	file	move: service policy #7619	forge/adaptor/writ
 forge	write.settle_s	120	service	file	move: service policy #7619	forge/adaptor/write:Figures
 forge	write.skew_s	600	service	file	move: service policy #7619	forge/adaptor/write:Figures
 install	client.COMMAND_SECONDS_LEAST	10	constant	no	rights: input or resource ceiling	install/client:COMMAND_SECONDS_LEAST
-install	client.bridge.tuning	required	service	no	rights: administrator provisioning	install/client/tuning:Bridge
 install	client.build_home	type default	service	no	rights: administrator provisioning	install/client:Settings
 install	client.build_home.read_seconds	30	service	no	move: installation limits #7620	install/client/build_home:BuildHome
 install	client.build_home.repository	none	service	no	rights: administrator provisioning	install/client/build_home:BuildHome
@@ -1072,6 +1110,9 @@ install	client.build_home.tools	none	service	no	rights: administrator provisioni
 install	client.contracts	empty	service	no	rights: administrator provisioning	install/client:Settings
 install	client.endpoint	required	service	no	rights: trusted code or destination	install/client:Settings
 install	client.files	required	service	no	rights: administrator provisioning	install/client:Settings
+install	client.files.*.executable	required	service	no	rights: staged program identity	install/client/launch:Pin
+install	client.files.*.next	none	service	no	rights: staged program identity	install/client/launch:Pin
+install	client.files.*.sha	required	service	no	rights: staged program identity	install/client/launch:Pin
 install	client.host	required	service	no	rights: local account or filesystem access	install/client:Settings
 install	client.includes	empty	service	no	rights: administrator provisioning	install/client:Settings
 install	client.intermittent_hosts	empty	service	no	rights: administrator provisioning	install/client:Settings
@@ -1094,25 +1135,19 @@ install	client.limits.start_health_seconds	90	service	no	move: installation limi
 install	client.limits.store_fail_percent	85	service	no	move: installation limits #7620	install/client:Limits
 install	client.limits.store_warn_percent	60	service	no	move: installation limits #7620	install/client:Limits
 install	client.limits.usage_age_seconds	300	service	no	move: installation limits #7620	install/client:Limits
-install	client.load.volumes	required	service	no	rights: administrator provisioning	install/client/load:Load
-install	client.load.volumes.*.name	required	service	no	rights: administrator provisioning	install/client/load:Volume
-install	client.load.volumes.*.path	required	service	no	rights: local account or filesystem access	install/client/load:Volume
 install	client.logins	empty	service	no	keys: login or signing material	install/client:Settings
 install	client.logins.*.login_dir	required	service	no	keys: login or signing material	install/client:Login
 install	client.logins.*.runtime	required	service	no	rights: administrator provisioning	install/client:Login
 install	client.logins.*.user	required	service	no	rights: local account or filesystem access	install/client:Login
 install	client.program	required	service	no	rights: trusted code or destination	install/client:Settings
-install	client.program.includes	empty	service	no	rights: administrator provisioning	install/client:Program
-install	client.program.manifest	required	service	no	rights: administrator provisioning	install/client:Program
-install	client.program.path	required	service	no	rights: local account or filesystem access	install/client:Program
-install	client.program.replace	false	service	no	rights: administrator provisioning	install/client:Program
-install	client.program.settings	type default	service	no	rights: administrator provisioning	install/client:Program
-install	client.program.sha256	required	service	no	rights: administrator provisioning	install/client:Program
-install	client.tree.branch_prefix	none	service	no	rights: trusted code or destination	install/client:Tree
-install	client.tree.clone_url	required	service	no	rights: destination for authenticated Git	install/client:Tree
-install	client.tree.shared_places	false	service	no	rights: administrator provisioning	install/client:Tree
 install	client.user	required	service	no	rights: local account or filesystem access	install/client:Settings
 install	client.worker	none	service	no	rights: administrator provisioning	install/client:Settings
+install	client.worker.api	required	service	no	rights: forge access	install/worker:Worker
+install	client.worker.file	required	service	no	keys: forge login file	install/worker:Worker
+install	client.worker.main	required	service	no	rights: forge access	install/worker:Worker
+install	client.worker.reads	required	service	no	rights: forge access	install/worker:Worker
+install	client.worker.user	required	service	no	rights: forge access	install/worker:Worker
+install	client.worker.writes	required	service	no	rights: forge access	install/worker:Worker
 install	client/build_home.READ_SECONDS	30	constant	no	move: operating limit #7620	install/client/build_home:READ_SECONDS
 install	client/single_user.BRIDGE_EXIT_SECONDS	86400	constant	no	move: operating limit #7620	install/client/single_user:BRIDGE_EXIT_SECONDS
 install	console.account	required	service	no	rights: local account or filesystem access	install/owner/console:Plan
@@ -1150,7 +1185,14 @@ install	owner.forge.worker_file	none	service	no	rights: administrator provisioni
 install	owner.forge.worker_reads	empty	service	no	rights: administrator provisioning	install/owner:Forges
 install	owner.health_wait	60s	service	no	move: installation limits #7620	install/owner:Plan
 install	owner.landing	required	service	no	rights: trusted code or destination	install/owner:Plan
+install	owner.landing.path	required	service	no	rights: local account or filesystem access	install/client:Policy
+install	owner.landing.sha256	required	service	no	rights: administrator provisioning	install/client:Policy
 install	owner.limits	type default	service	no	rights: administrator provisioning	install/owner:Plan
+install	owner.limits.answer_mib	4	service	no	move: installation limits #7620	install/limits:Limits
+install	owner.limits.call_seconds	30	service	no	move: installation limits #7620	install/limits:Limits
+install	owner.limits.command_seconds	60	service	no	move: installation limits #7620	install/limits:Limits
+install	owner.limits.lock_seconds	30	service	no	move: installation limits #7620	install/limits:Limits
+install	owner.limits.retry_seconds	1	service	no	move: installation limits #7620	install/limits:Limits
 install	owner.policy	type default	service	no	rights: administrator provisioning	install/owner:Plan
 install	owner.program	required	service	no	rights: trusted code or destination	install/owner:Plan
 install	owner.receiver	required	service	no	rights: administrator provisioning	install/owner:Plan
@@ -1205,42 +1247,124 @@ install	release.github.app_id	required	service	no	rights: administrator provisio
 install	release.github.key_file	type default	service	no	keys: login or signing material	install/owner/release:App
 install	release.health_wait	60s	service	no	move: installation limits #7620	install/owner/release:Plan
 install	release.limits	type default	service	no	rights: administrator provisioning	install/owner/release:Plan
+install	release.limits.answer_mib	4	service	no	move: installation limits #7620	install/limits:Limits
+install	release.limits.call_seconds	30	service	no	move: installation limits #7620	install/limits:Limits
+install	release.limits.command_seconds	60	service	no	move: installation limits #7620	install/limits:Limits
+install	release.limits.lock_seconds	30	service	no	move: installation limits #7620	install/limits:Limits
+install	release.limits.retry_seconds	1	service	no	move: installation limits #7620	install/limits:Limits
 install	release.list	required	service	no	rights: administrator provisioning	install/owner/release:Plan
+install	release.list.path	required	service	no	rights: local account or filesystem access	install/client:Policy
+install	release.list.sha256	required	service	no	rights: administrator provisioning	install/client:Policy
 install	release.login	type default	service	no	rights: administrator provisioning	install/owner/release:Plan
 install	release.program	required	service	no	rights: trusted code or destination	install/owner/release:Plan
+install	release.program.manifest	required	service	no	rights: administrator provisioning	install/owner/console:Program
+install	release.program.path	required	service	no	rights: local account or filesystem access	install/owner/console:Program
+install	release.program.sha256	required	service	no	rights: administrator provisioning	install/owner/console:Program
 install	release.reload_check_ms	100	service	no	move: installation limits #7620	install/owner/release:Plan
 install	release.reload_seconds	30	service	no	move: installation limits #7620	install/owner/release:Plan
 install	release.restart_wait	10s	service	no	move: installation limits #7620	install/owner/release:Plan
 install	release.settings	type default	service	no	rights: administrator provisioning	install/owner/release:Plan
 install	release.step_wait	10m	service	no	move: installation limits #7620	install/owner/release:Plan
+install	stage.bridge	none	service	no	rights: administrator provisioning	install/client:Stage
+install	stage.bridge.tuning	required	service	no	rights: administrator provisioning	install/client/tuning:Bridge
+install	stage.build_home	none	service	no	rights: administrator provisioning	install/client:Stage
+install	stage.build_home.read_seconds	30	service	no	move: installation limits #7620	install/client/build_home:BuildHome
+install	stage.build_home.repository	none	service	no	rights: administrator provisioning	install/client/build_home:BuildHome
+install	stage.build_home.tools	none	service	no	rights: administrator provisioning	install/client/build_home:BuildHome
+install	stage.contracts	none	service	no	rights: administrator provisioning	install/client:Stage
+install	stage.contracts.path	required	service	no	rights: local account or filesystem access	install/client:Policy
+install	stage.contracts.sha256	required	service	no	rights: administrator provisioning	install/client:Policy
+install	stage.endpoint	required	service	no	rights: administrator provisioning	install/client:Stage
+install	stage.host	required	service	no	rights: administrator provisioning	install/client:Stage
+install	stage.intermittent_hosts	none	service	no	rights: administrator provisioning	install/client:Stage
+install	stage.landing	none	service	no	rights: administrator provisioning	install/client:Stage
+install	stage.landing.path	required	service	no	rights: local account or filesystem access	install/client:Policy
+install	stage.landing.sha256	required	service	no	rights: administrator provisioning	install/client:Policy
+install	stage.limits	none	service	no	rights: administrator provisioning	install/client:Stage
+install	stage.limits.adaptor_seconds	retain current value	service	no	move: installation limits #7620	install/client:Figures
+install	stage.limits.command_seconds	retain current value	service	no	move: installation limits #7620	install/client:Figures
+install	stage.limits.health_seconds	retain current value	service	no	move: installation limits #7620	install/client:Figures
+install	stage.limits.pair	retain current value	service	no	move: installation limits #7620	install/client:Figures
+install	stage.limits.pair.agent_back_seconds	retain current value	service	no	move: installation limits #7620	install/pair:Figures
+install	stage.limits.pair.agent_start_seconds	retain current value	service	no	move: installation limits #7620	install/pair:Figures
+install	stage.limits.pair.start_seconds	retain current value	service	no	move: installation limits #7620	install/pair:Figures
+install	stage.limits.pair.stop_seconds	retain current value	service	no	move: installation limits #7620	install/pair:Figures
+install	stage.limits.pair.unready_seconds	retain current value	service	no	move: installation limits #7620	install/pair:Figures
+install	stage.limits.pair.wait_seconds	retain current value	service	no	move: installation limits #7620	install/pair:Figures
+install	stage.limits.program_mib	retain current value	service	no	move: installation limits #7620	install/client:Figures
+install	stage.limits.start_health_seconds	retain current value	service	no	move: installation limits #7620	install/client:Figures
+install	stage.limits.store_fail_percent	retain current value	service	no	move: installation limits #7620	install/client:Figures
+install	stage.limits.store_warn_percent	retain current value	service	no	move: installation limits #7620	install/client:Figures
+install	stage.limits.usage_age_seconds	retain current value	service	no	move: installation limits #7620	install/client:Figures
+install	stage.load	none	service	no	rights: administrator provisioning	install/client:Stage
+install	stage.load.volumes	required	service	no	rights: administrator provisioning	install/client/load:Load
+install	stage.load.volumes.*.name	required	service	no	rights: administrator provisioning	install/client/load:Volume
+install	stage.load.volumes.*.path	required	service	no	rights: local account or filesystem access	install/client/load:Volume
+install	stage.machine	required	service	no	rights: administrator provisioning	install/client:Stage
+install	stage.manifests	empty	service	no	rights: administrator provisioning	install/client:Stage
+install	stage.manifests.*.*.path	required	service	no	rights: local account or filesystem access	install/client:Policy
+install	stage.manifests.*.*.sha256	required	service	no	rights: administrator provisioning	install/client:Policy
+install	stage.program	empty	service	no	rights: administrator provisioning	install/client:Stage
+install	stage.program.*.includes	empty	service	no	rights: administrator provisioning	install/client:Program
+install	stage.program.*.manifest	required	service	no	rights: administrator provisioning	install/client:Program
+install	stage.program.*.path	required	service	no	rights: local account or filesystem access	install/client:Program
+install	stage.program.*.replace	false	service	no	rights: administrator provisioning	install/client:Program
+install	stage.program.*.settings	type default	service	no	rights: administrator provisioning	install/client:Program
+install	stage.program.*.sha256	required	service	no	rights: administrator provisioning	install/client:Program
+install	stage.skills	empty	service	no	rights: administrator provisioning	install/client:Stage
+install	stage.skills.*.path	required	service	no	rights: local account or filesystem access	install/client:Policy
+install	stage.skills.*.sha256	required	service	no	rights: administrator provisioning	install/client:Policy
+install	stage.tree	none	service	no	rights: administrator provisioning	install/client:Stage
+install	stage.tree.branch_prefix	none	service	no	rights: trusted code or destination	install/client:Tree
+install	stage.tree.clone_url	required	service	no	rights: destination for authenticated Git	install/client:Tree
+install	stage.tree.shared_places	false	service	no	rights: administrator provisioning	install/client:Tree
+install	stage.user	required	service	no	rights: administrator provisioning	install/client:Stage
+install	stage.worker	none	service	no	rights: administrator provisioning	install/client:Stage
+install	stage.worker.api	required	service	no	rights: forge access	install/worker:Worker
+install	stage.worker.file	required	service	no	keys: forge login file	install/worker:Worker
+install	stage.worker.main	required	service	no	rights: forge access	install/worker:Worker
+install	stage.worker.reads	required	service	no	rights: forge access	install/worker:Worker
+install	stage.worker.user	required	service	no	rights: forge access	install/worker:Worker
+install	stage.worker.writes	required	service	no	rights: forge access	install/worker:Worker
 install	sys.TIME_LIMIT	Duration::from_secs(60)	constant	no	move: operating limit #7620	install/sys:TIME_LIMIT
 install	weight.LIMIT	16 * 1024	constant	no	move: operating limit #7620	install/weight:LIMIT
 install	window.WINDOWS	50	constant	no	move: operating limit #7620	install/window:WINDOWS
 install	window.keep	empty	service	no	rights: administrator provisioning	install/owner/window:File
 install	window.landing	required	service	no	rights: trusted code or destination	install/owner/window:File
 install	window.repository	required	service	no	rights: administrator provisioning	install/owner/window:File
-install	window.unit.*.starts	none	service	no	rights: administrator provisioning	install/owner/window:Unit
-install	window.unit.*.unit	required	service	no	rights: administrator provisioning	install/owner/window:Unit
-install	window.unit.*.user	none	service	no	rights: local account or filesystem access	install/owner/window:Unit
 install	window.v2	required	service	no	rights: administrator provisioning	install/owner/window:File
 install	window.v2.api_base	none	service	no	rights: trusted code or destination	install/owner/window:V2
 install	window.v2.check	required	service	no	rights: administrator provisioning	install/owner/window:V2
 install	window.v2.hub	required	service	no	hub: bootstrap address and credential	install/owner/window:V2
 install	window.v2.principal	required	service	no	rights: administrator provisioning	install/owner/window:V2
 install	window.v2.runners	required	service	no	rights: administrator provisioning	install/owner/window:V2
+install	window.v2.runners.*.starts	none	service	no	rights: administrator provisioning	install/owner/window:Unit
+install	window.v2.runners.*.unit	required	service	no	rights: administrator provisioning	install/owner/window:Unit
+install	window.v2.runners.*.user	none	service	no	rights: local account or filesystem access	install/owner/window:Unit
 install	window.v2.scripts	required	service	no	rights: administrator provisioning	install/owner/window:V2
 install	window.v2.settings	required	service	no	rights: administrator provisioning	install/owner/window:V2
 install	window.v2.status_head	none	service	no	rights: administrator provisioning	install/owner/window:V2
 install	window.v2.status_writer	type default	service	no	rights: administrator provisioning	install/owner/window:V2
 install	window.v2.statuses	empty	service	no	rights: administrator provisioning	install/owner/window:V2
 install	window.v2.stopped	required	service	no	rights: administrator provisioning	install/owner/window:V2
+install	window.v2.stopped.*.starts	none	service	no	rights: administrator provisioning	install/owner/window:Unit
+install	window.v2.stopped.*.unit	required	service	no	rights: administrator provisioning	install/owner/window:Unit
+install	window.v2.stopped.*.user	none	service	no	rights: local account or filesystem access	install/owner/window:Unit
 install	window.v2.user	required	service	no	rights: local account or filesystem access	install/owner/window:V2
 install	window.v3	type default	service	no	rights: administrator provisioning	install/owner/window:File
 install	window.v3.status_head	none	service	no	rights: administrator provisioning	install/owner/window:V3
 install	window.v3.status_writer	type default	service	no	rights: administrator provisioning	install/owner/window:V3
 install	window.v3.statuses	empty	service	no	rights: administrator provisioning	install/owner/window:V3
+kit	alive_every	60s	service	file	move: shared timing #7665	kit/service/alive:Every
 kit	hub.credential	required	service	no	hub: bootstrap address and credential	kit/settings:HubSettings
 kit	hub.url	required	service	no	hub: bootstrap address and credential	kit/settings:HubSettings
+kit	job_look_again	1s	service	file	move: shared timing #7665	kit/drain:Every
+kit	pull_for	2s	service	file	move: shared timing #7665	kit/hub/nats:Every
+kit	ready_every	5s	service	file	move: shared timing #7665	kit/service/ready:Every
+kit	scm_start_hint	90s	service	no	move: shared timing #7665	kit/service/scm:hint
+kit	scm_stop_hint	60s	service	no	move: shared timing #7665	kit/service/scm:hint
+kit	silent_after	3	service	file	move: shared timing #7665	kit/service/alive:Count
+kit	stop_for	60s	service	file	move: shared timing #7665	kit/service/stopping:Every
 lander	checks	none	service	file	rights: gate executable	lander/settings:Settings
 lander	compile_ahead	empty	service	file	move: landing modes #7597	lander/settings:Settings
 lander	compile_ahead.*.at_once	1	service	file	move: landing modes #7597	lander/settings:CompileAhead
@@ -1297,7 +1421,7 @@ lander	follow.MAINS	32	constant	no	move: operating limit #7621	lander/follow:MAI
 lander	follow.STEPS	1000	constant	no	move: operating limit #7621	lander/follow:STEPS
 lander	follow.TOLD	256	constant	no	move: operating limit #7621	lander/follow:TOLD
 lander	forge	required	service	file	rights: trusted code or destination	lander/settings:Settings
-lander	forge.credential	none	service	no	hub: bootstrap address and credential	lander/settings:Remote
+lander	forge.credential	none	service	file	keys: Git HTTP authorization	lander/settings:Remote
 lander	forge.url	required	service	file	rights: trusted code or destination	lander/settings:Remote
 lander	full_name	required	service	file	rights: trusted code or destination	lander/settings:Settings
 lander	gate	type default	service	file	move: service policy #7621	lander/settings:Settings
@@ -1312,6 +1436,16 @@ lander	git.MOST_STDERR	MOST_BYTES	constant	no	move: operating limit #7621	lander
 lander	git.MOST_STDOUT	64 << 20	constant	no	move: operating limit #7621	lander/git:MOST_STDOUT
 lander	git.MOST_TREE	4 << 20	constant	no	move: operating limit #7621	lander/git:MOST_TREE
 lander	git.SURE_BATCH	MOST_BATCH / MOST_BYTES as usize - 1	constant	no	rights: input or resource ceiling	lander/git:SURE_BATCH
+lander	github.gate.*.bar	architect	service	file	rights: reviewed landing requirements	lander/tier:Gate
+lander	github.gate.*.global_paths	empty	service	file	rights: reviewed landing requirements	lander/tier:Gate
+lander	github.gate.*.owner_bar	false	service	file	rights: reviewed landing requirements	lander/tier:Gate
+lander	github.gate.*.owner_question_labels	none	service	file	rights: reviewed landing requirements	lander/tier:Gate
+lander	github.gate.*.read_paths	empty	service	file	rights: reviewed landing requirements	lander/tier:Gate
+lander	github.gate.*.review_receipt	none	service	file	rights: reviewed landing requirements	lander/tier:Gate
+lander	github.gate.*.signoff_paths	empty	service	file	rights: reviewed landing requirements	lander/tier:Gate
+lander	github.gate.*.tier3_paths	none	service	file	rights: reviewed landing requirements	lander/tier:Gate
+lander	github.gate.*.tiers	empty	service	file	rights: reviewed landing requirements	lander/tier:Gate
+lander	github.gate.*.tiers.*.review_receipt	none	service	file	rights: reviewed landing requirements	lander/tier:Tier
 lander	history/mend.NAMED	4096	constant	no	move: operating limit #7621	lander/history/mend:NAMED
 lander	hold_labels	hold,freeze	service	file	move: service policy #7621	lander/settings:Settings
 lander	hub	required	service	no	hub: bootstrap address and credential	lander/main:Settings
@@ -1324,20 +1458,12 @@ lander	journal/renew.ENTRY	256	constant	no	move: operating limit #7621	lander/jo
 lander	journal/renew.MAX_DIR_DEPTH	8	constant	no	move: operating limit #7621	lander/journal/renew:MAX_DIR_DEPTH
 lander	lander	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander
 lander	lander.batch	16	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.batch
-lander	lander.review_wait	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.review_wait
+lander	lander.batch.*	16	rules	yes	rules: by repository	doc.rules.v2#lander.batch.*
+lander	lander.review_wait	20 minutes per repository	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.review_wait
+lander	lander.review_wait.*	20 minutes per repository	rules	yes	rules: by repository	doc.rules.v2#lander.review_wait.*
 lander	landing	required	service	file	rights: trusted code or destination	lander/settings:Settings
-lander	landing.gate.bar	architect	service	file	rights: reviewed landing requirements	lander/tier:Gate
-lander	landing.gate.global_paths	empty	service	file	rights: reviewed landing requirements	lander/tier:Gate
-lander	landing.gate.owner_bar	false	service	file	rights: reviewed landing requirements	lander/tier:Gate
-lander	landing.gate.owner_question_labels	none	service	file	rights: reviewed landing requirements	lander/tier:Gate
-lander	landing.gate.read_paths	empty	service	file	rights: reviewed landing requirements	lander/tier:Gate
-lander	landing.gate.review_receipt	none	service	file	rights: reviewed landing requirements	lander/tier:Gate
-lander	landing.gate.signoff_paths	empty	service	file	rights: reviewed landing requirements	lander/tier:Gate
-lander	landing.gate.tier3_paths	none	service	file	rights: reviewed landing requirements	lander/tier:Gate
-lander	landing.gate.tiers	empty	service	file	rights: reviewed landing requirements	lander/tier:Gate
-lander	landing.gate.tiers.*.review_receipt	none	service	file	rights: reviewed landing requirements	lander/tier:Tier
 lander	mirror	required	service	file	rights: trusted code or destination	lander/settings:Settings
-lander	mirror.credential	none	service	no	hub: bootstrap address and credential	lander/settings:Remote
+lander	mirror.credential	none	service	file	keys: Git HTTP authorization	lander/settings:Remote
 lander	mirror.url	required	service	file	rights: trusted code or destination	lander/settings:Remote
 lander	plan.LEGACY_RETRY_CHAIN	1024	constant	no	move: operating limit #7621	lander/plan:LEGACY_RETRY_CHAIN
 lander	queue.SPARES	100	constant	no	move: operating limit #7621	lander/queue:SPARES
@@ -1381,21 +1507,23 @@ notifier	digest.SUMMARY_BYTES	512 * 1024	constant	no	move: operating limit #7622
 notifier	gate_speed	empty	service	file	move: service policy #7622	notifier/settings:Settings
 notifier	gate_speed.KEPT	24	constant	no	move: operating limit #7622	notifier/gate_speed:KEPT
 notifier	gate_speed.RETRY	Duration::seconds(60)	constant	no	move: operating limit #7622	notifier/gate_speed:RETRY
+notifier	hub	common hub table	service	file	hub: command connection	notifier/program:Reader
 notifier	hub	required	service	no	hub: bootstrap address and credential	notifier/program:Settings
 notifier	issue_url	none	service	file	rights: link destination	notifier/settings:Settings
 notifier	item.LONG	1024	constant	no	move: operating limit #7622	notifier/item:LONG
 notifier	item.SAID_BYTES	1500	constant	no	move: operating limit #7622	notifier/item:SAID_BYTES
 notifier	item.SAID_LEAST	100	constant	no	move: operating limit #7622	notifier/item:SAID_LEAST
 notifier	notify	empty	service	file	rights: message recipients and secrets	notifier/settings:Settings
-notifier	notify.*.from	required	service	file	rights: message recipients and secrets	notifier/channel:Notify
-notifier	notify.*.password_file	none	service	file	rights: message recipients and secrets	notifier/channel:Notify
-notifier	notify.*.smtp	required	service	file	rights: message recipients and secrets	notifier/channel:Notify
-notifier	notify.*.tls	starttls	service	file	rights: message recipients and secrets	notifier/channel:Notify
-notifier	notify.*.to	required	service	file	rights: message recipients and secrets	notifier/channel:Notify
-notifier	notify.*.token_file	none	service	file	rights: message recipients and secrets	notifier/channel:Notify
-notifier	notify.*.url	required	service	file	rights: message recipients and secrets	notifier/channel:Notify
-notifier	notify.*.user	none	service	file	rights: message recipients and secrets	notifier/channel:Notify
-notifier	notify.*.webhook_file	required	service	file	rights: message recipients and secrets	notifier/channel:Notify
+notifier	notify.*.from	required	service	file	rights: message recipients and secrets	notifier/channel:Notify[kind=email]
+notifier	notify.*.kind	required (ntfy, slack or email)	service	file	rights: message recipients and secrets	notifier/channel:Notify
+notifier	notify.*.password_file	none	service	file	rights: message recipients and secrets	notifier/channel:Notify[kind=email]
+notifier	notify.*.smtp	required	service	file	rights: message recipients and secrets	notifier/channel:Notify[kind=email]
+notifier	notify.*.tls	starttls	service	file	rights: message recipients and secrets	notifier/channel:Notify[kind=email]
+notifier	notify.*.to	required	service	file	rights: message recipients and secrets	notifier/channel:Notify[kind=email]
+notifier	notify.*.token_file	none	service	file	rights: message recipients and secrets	notifier/channel:Notify[kind=ntfy]
+notifier	notify.*.url	required	service	file	rights: message recipients and secrets	notifier/channel:Notify[kind=ntfy]
+notifier	notify.*.user	none	service	file	rights: message recipients and secrets	notifier/channel:Notify[kind=email]
+notifier	notify.*.webhook_file	required	service	file	rights: message recipients and secrets	notifier/channel:Notify[kind=slack]
 notifier	notify/http.REASON_TEXT	200	constant	no	move: operating limit #7622	notifier/notify/http:REASON_TEXT
 notifier	notify/secret.MAX	64 << 10	constant	no	move: operating limit #7622	notifier/notify/secret:MAX
 notifier	release.LEAST_CHARS	100	constant	no	move: operating limit #7622	notifier/release:LEAST_CHARS
@@ -1477,6 +1605,7 @@ owner	since.MAX_NEXT_BYTES	3 << 20	constant	no	rights: input or resource ceiling
 owner	store.ENVELOPE_ROOM	4096	constant	no	rights: input or resource ceiling	owner/store:ENVELOPE_ROOM
 owner	store.NEAR	32	constant	no	move: operating limit #7623	owner/store:NEAR
 owner	store.READS	4	constant	no	move: operating limit #7623	owner/store:READS
+owner	tuning	type default	service	file	move: service tuning #7623	owner/settings:get
 owner	tuning.act_wait_seconds	60	service	file	move: service policy #7623	owner/settings:Tuning
 owner	tuning.acts_cards	20	service	file	move: service policy #7623	owner/settings:Tuning
 owner	tuning.answer_wait_seconds	300	service	file	move: service policy #7623	owner/settings:Tuning
@@ -1496,7 +1625,6 @@ owner	tuning.since_lines	20	service	file	move: service policy #7623	owner/settin
 owner	tuning.text_kib	16	service	file	move: service policy #7623	owner/settings:Tuning
 owner	tuning.touch_seconds	60	service	file	move: service policy #7623	owner/settings:Tuning
 owner	tuning.waiting_kib	4096	service	file	move: service policy #7623	owner/settings:Tuning
-release	copies	inline	service	no	inline: see member rows	release/main:Settings
 release	copies	release-copies beside host file	service	no	rights: local account or filesystem access	release/main:Copied
 release	forge	none	service	no	rights: trusted code or destination	release/main:Settings
 release	forge.api_base	required	service	no	rights: trusted code or destination	release/forge:Settings
@@ -1527,7 +1655,14 @@ release	list.release.*.needs.*.path	required	repository	no	rights: reviewed rele
 release	list.release.*.needs.*.repo	required	repository	no	rights: reviewed release inputs	release/list:Need
 release	list.release.*.note	none	repository	no	rights: reviewed release inputs	release/list:Added
 release	list.release.*.package	empty	repository	no	rights: reviewed release inputs	release/list:Added
+release	list.release.*.package.*.made_on	required	repository	no	rights: reviewed release inputs	checks/units:ReleasePackage
+release	list.release.*.package.*.name	required	repository	no	rights: reviewed release inputs	checks/units:ReleasePackage
+release	list.release.*.package.*.platforms	optional	repository	no	rights: reviewed release inputs	checks/units:ReleasePackage
 release	list.release.*.platform	empty	repository	no	rights: reviewed release inputs	release/list:Added
+release	list.release.*.platform.*.name	required	repository	no	rights: reviewed release inputs	checks/units:ReleasePlatform
+release	list.release.*.platform.*.options	empty	repository	no	rights: reviewed release inputs	checks/units:ReleasePlatform
+release	list.release.*.platform.*.target	required	repository	no	rights: reviewed release inputs	checks/units:ReleasePlatform
+release	list.release.*.platform.*.units	required	repository	no	rights: reviewed release inputs	checks/units:ReleasePlatform
 release	list.release.*.prepare	none	repository	no	rights: reviewed release inputs	release/list:Added
 release	list.release.*.proof	empty	repository	no	rights: reviewed release inputs	release/list:Added
 release	list.release.*.proof.*.integration	none	repository	no	rights: reviewed release inputs	release/list:Proof
@@ -1582,23 +1717,67 @@ release	public.poll_every	10s	service	file	move: service policy #7624	release/gi
 release	public.renew_before	5m	service	file	move: service policy #7624	release/github/figures:Table
 release	public.run_wait	15m	service	file	move: service policy #7624	release/github/figures:Table
 release	public.web_base	none	service	file	rights: trusted code or destination	release/github/figures:Table
-release	release.archive.beside	required	repository	no	rights: reviewed release inputs	release/list:Archive
-release	release.archive.name	required	repository	no	rights: reviewed release inputs	release/list:Archive
-release	release.bottle.anchor	required	repository	no	rights: reviewed release inputs	release/list:Bottle
-release	release.bottle.tag	required	repository	no	rights: reviewed release inputs	release/list:Bottle
-release	release.bottle.workflow	required	repository	no	rights: reviewed release inputs	release/list:Bottle
+release	release.name	none	repository	no	rights: reviewed release inputs	release/list:AdapterRelease
 release	release.name	none	repository	no	rights: reviewed release inputs	release/list:Release
+release	release.target	empty	repository	no	rights: reviewed release inputs	release/list:AdapterRelease
 release	release.target	empty	repository	no	rights: reviewed release inputs	release/list:Release
+release	release.target.*.*	adapter specific	repository	no	rights: reviewed release inputs	release/list:AdapterTarget
+release	release.target.*.assets	all release files	repository	no	rights: reviewed release inputs	release/list:AdapterTarget
+release	release.target.*.assets	required	repository	no	rights: reviewed release inputs	release/list:Target[kind=github-release]
+release	release.target.*.bottle	none	repository	no	rights: reviewed release inputs	release/list:Target[kind=homebrew-tap]
+release	release.target.*.bottle.anchor	required	repository	no	rights: reviewed release inputs	release/list:Bottle[kind=homebrew-tap]
+release	release.target.*.bottle.tag	required	repository	no	rights: reviewed release inputs	release/list:Bottle[kind=homebrew-tap]
+release	release.target.*.bottle.workflow	required	repository	no	rights: reviewed release inputs	release/list:Bottle[kind=homebrew-tap]
+release	release.target.*.bottles	empty	repository	no	rights: reviewed release inputs	release/list:Target[kind=homebrew-tap]
+release	release.target.*.branch	none	repository	no	rights: reviewed release inputs	release/list:Target[kind=homebrew-tap]
+release	release.target.*.checks	empty	repository	no	rights: reviewed release inputs	release/list:Target[kind=homebrew-tap]
+release	release.target.*.checksums	required	repository	no	rights: reviewed release inputs	release/list:Target[kind=github-release]
+release	release.target.*.companions	empty	repository	no	rights: reviewed release inputs	release/list:Target[kind=github-release]
+release	release.target.*.flow	required	repository	no	rights: reviewed release inputs	release/list:Target[kind=homebrew-tap]
+release	release.target.*.formula	required	repository	no	rights: reviewed release inputs	release/list:Target[kind=homebrew-tap]
+release	release.target.*.formula	target name	repository	no	rights: reviewed release inputs	release/list:AdapterTarget
+release	release.target.*.kind	required	repository	no	rights: reviewed release inputs	release/list:AdapterTarget
+release	release.target.*.kind	required	repository	no	rights: reviewed release inputs	release/list:Target
+release	release.target.*.merge	false	repository	no	rights: reviewed release inputs	release/list:Target[kind=homebrew-tap]
+release	release.target.*.name	required	repository	no	rights: reviewed release inputs	release/list:AdapterTarget
+release	release.target.*.name	required	repository	no	rights: reviewed release inputs	release/list:Target
+release	release.target.*.optional_bottles	empty	repository	no	rights: reviewed release inputs	release/list:Target[kind=homebrew-tap]
+release	release.target.*.plugin	adapter specific	repository	no	rights: reviewed release inputs	release/list:AdapterTarget
+release	release.target.*.repo	adapter specific	repository	no	rights: reviewed release inputs	release/list:AdapterTarget
+release	release.target.*.repo	required	repository	no	rights: reviewed release inputs	release/list:Target[kind=homebrew-tap]
+release	release.target.*.targets	empty	repository	no	rights: reviewed release inputs	release/list:Target[kind=github-release]
+release	release.target.*.template	none	repository	no	rights: reviewed release inputs	release/list:Target[kind=homebrew-tap]
+release	release.trigger	required	repository	no	rights: reviewed release inputs	release/list:AdapterRelease
 release	release.trigger	required	repository	no	rights: reviewed release inputs	release/list:Release
+release	release.trigger.*	adapter specific	repository	no	rights: reviewed release inputs	release/list:AdapterTrigger
 release	release.trigger.kind	required	repository	no	move: repository policy #7624	release/list:Trigger
+release	release.trigger.kind	required	repository	no	rights: reviewed release inputs	release/list:AdapterTrigger
+release	release.trigger.timeout	none	repository	no	rights: reviewed release inputs	release/list:AdapterTrigger
 release	release.trigger.timeout	required	repository	no	move: repository policy #7624	release/list:Trigger
+release	release.trigger.workflow	none	repository	no	rights: reviewed release inputs	release/list:AdapterTrigger
 release	release.trigger.workflow	none	repository	no	rights: reviewed release inputs	release/list:Trigger
+release	release.trigger.workflows	empty	repository	no	rights: reviewed release inputs	release/list:AdapterTrigger
 release	release.trigger.workflows	empty	repository	no	rights: reviewed release inputs	release/list:Trigger
+release	release.version	required	repository	no	rights: reviewed release inputs	release/list:AdapterRelease
 release	release.version	required	repository	no	rights: reviewed release inputs	release/list:Release
-release	release.version.next	type default	repository	no	rights: reviewed release inputs	release/list:VersionConfig
+release	release.version.*	adapter specific	repository	no	rights: reviewed release inputs	release/list:AdapterVersion
+release	release.version.key	required for gradle-properties	repository	no	rights: reviewed release inputs	release/list:AdapterVersion
+release	release.version.next	file	repository	no	rights: reviewed release inputs	release/list:AdapterVersion
+release	release.version.next	file	repository	no	rights: reviewed release inputs	release/list:VersionConfig
+release	release.version.path	none	repository	no	rights: reviewed release inputs	release/list:AdapterVersion
 release	release.version.scheme	required	repository	no	move: repository policy #7624	release/list:VersionConfig
+release	release.version.scheme	required	repository	no	rights: reviewed release inputs	release/list:AdapterVersion
 release	release.version.source	none	repository	no	rights: reviewed release inputs	release/list:VersionConfig
+release	release.version.source	required	repository	no	rights: reviewed release inputs	release/list:AdapterVersion
 release	release.version.sources	required	repository	no	rights: reviewed release inputs	release/list:VersionConfig
+release	release.version.sources.*.key	required	repository	no	rights: reviewed release inputs	release/list:Source[kind=toml-key]
+release	release.version.sources.*.kind	required	repository	no	rights: reviewed release inputs	release/list:Source
+release	release.version.sources.*.packages	required	repository	no	rights: reviewed release inputs	release/list:Source[kind=cargo-lock]
+release	release.version.sources.*.path	required	repository	no	rights: reviewed release inputs	release/list:Source[kind=cargo-lock]
+release	release.version.sources.*.path	required	repository	no	rights: reviewed release inputs	release/list:Source[kind=cargo-workspace]
+release	release.version.sources.*.path	required	repository	no	rights: reviewed release inputs	release/list:Source[kind=file]
+release	release.version.sources.*.path	required	repository	no	rights: reviewed release inputs	release/list:Source[kind=toml-key]
+release	release.version.tag	required	repository	no	rights: reviewed release inputs	release/list:AdapterVersion
 release	release.version.tag	required	repository	no	rights: reviewed release inputs	release/list:VersionConfig
 release	reviews/renew.MAX_ID	100	constant	no	rights: input or resource ceiling	release/reviews/renew:MAX_ID
 release	sync.ask_wait	1m	service	file	move: service policy #7624	release/sync:Table
@@ -1676,9 +1855,12 @@ roles	relay.MAX_REPLY	MAX_REQUEST_BYTES as u64 * 7 + 128 * 1024	constant	no	righ
 roles	relay_answer	75	service	file	move: service policy #7625	roles/limits:@RELAY_ANSWER
 roles	roles	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles
 roles	roles.author_cargo	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles.author_cargo
-roles	roles.author_cargo.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles.author_cargo.*
+roles	roles.author_cargo.*	empty	rules	yes	rules: by host	doc.rules.v2#roles.author_cargo.*
+roles	roles.author_cargo.*.*	true	rules	yes	rules: by host and repository	doc.rules.v2#roles.author_cargo.*.*
 roles	roles.cargo_build_jobs	4	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles.cargo_build_jobs
+roles	roles.cargo_build_jobs.*	4	rules	yes	rules: by host	doc.rules.v2#roles.cargo_build_jobs.*
 roles	roles.rust_test_threads	4	rules	yes	rules: doc.rules.v2	doc.rules.v2#roles.rust_test_threads
+roles	roles.rust_test_threads.*	4	rules	yes	rules: by host	doc.rules.v2#roles.rust_test_threads.*
 roles	run_grace	15	service	file	move: service policy #7625	roles/limits:@RUN_GRACE
 roles	run_kill_wait	5	service	file	move: service policy #7625	roles/limits:@RUN_KILL_WAIT
 roles	run_poll_ms	50	service	file	move: service policy #7625	roles/limits:@RUN_POLL_MS
@@ -1836,6 +2018,8 @@ rules	ways.MAX_CHARS	200	constant	no	move: operating limit #7612	rules/ways:MAX_
 rules	ways.MAX_WAYS	60	constant	no	move: operating limit #7612	rules/ways:MAX_WAYS
 scheduler	engine.SLOT_CAP	100_000	constant	no	move: operating limit #7626	scheduler/engine:SLOT_CAP
 scheduler	hub	required	service	no	hub: bootstrap address and credential	scheduler/main:Settings
+scheduler	hub.credential	scheduler.hub when both absent	service	file	hub: command connection	scheduler/main:OptionalHub
+scheduler	hub.url	scheduler.hub when both absent	service	file	hub: command connection	scheduler/main:OptionalHub
 scheduler	schedule.SEARCH_DAYS	8 * 366 + 1	constant	no	move: operating limit #7626	scheduler/schedule:SEARCH_DAYS
 scheduler	schedules	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules
 scheduler	schedules.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*
@@ -1846,22 +2030,22 @@ scheduler	schedules.*.spec	required in row	rules	yes	rules: doc.rules.v2	doc.rul
 scheduler	schedules.*.spec.grace	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.grace
 scheduler	schedules.*.spec.not_after	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.not_after
 scheduler	schedules.*.spec.schedule	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule
-scheduler	schedules.*.spec.schedule.at	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.at
-scheduler	schedules.*.spec.schedule.at.at	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.at.at
-scheduler	schedules.*.spec.schedule.cron	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.cron
-scheduler	schedules.*.spec.schedule.cron.expr	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.cron.expr
-scheduler	schedules.*.spec.schedule.cron.tz	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.cron.tz
-scheduler	schedules.*.spec.schedule.every	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.every
-scheduler	schedules.*.spec.schedule.every.offset	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.every.offset
-scheduler	schedules.*.spec.schedule.every.period	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.every.period
-scheduler	schedules.*.spec.schedule.window	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.window
+scheduler	schedules.*.spec.schedule.at	exactly one of at, cron, every, window	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.at
+scheduler	schedules.*.spec.schedule.at.at	required in selected branch	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.at.at
+scheduler	schedules.*.spec.schedule.cron	exactly one of at, cron, every, window	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.cron
+scheduler	schedules.*.spec.schedule.cron.expr	required in selected branch	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.cron.expr
+scheduler	schedules.*.spec.schedule.cron.tz	required in selected branch	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.cron.tz
+scheduler	schedules.*.spec.schedule.every	exactly one of at, cron, every, window	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.every
+scheduler	schedules.*.spec.schedule.every.offset	required in selected branch	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.every.offset
+scheduler	schedules.*.spec.schedule.every.period	required in selected branch	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.every.period
+scheduler	schedules.*.spec.schedule.window	exactly one of at, cron, every, window	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.window
 scheduler	schedules.*.spec.schedule.window.except	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.window.except
-scheduler	schedules.*.spec.schedule.window.spans	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.window.spans
+scheduler	schedules.*.spec.schedule.window.spans	required in selected branch	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.window.spans
 scheduler	schedules.*.spec.schedule.window.spans.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.window.spans.*
-scheduler	schedules.*.spec.schedule.window.spans.*.days	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.window.spans.*.days
-scheduler	schedules.*.spec.schedule.window.spans.*.end	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.window.spans.*.end
-scheduler	schedules.*.spec.schedule.window.spans.*.start	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.window.spans.*.start
-scheduler	schedules.*.spec.schedule.window.tz	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.window.tz
+scheduler	schedules.*.spec.schedule.window.spans.*.days	required in selected branch	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.window.spans.*.days
+scheduler	schedules.*.spec.schedule.window.spans.*.end	required in selected branch	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.window.spans.*.end
+scheduler	schedules.*.spec.schedule.window.spans.*.start	required in selected branch	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.window.spans.*.start
+scheduler	schedules.*.spec.schedule.window.tz	required in selected branch	rules	yes	rules: doc.rules.v2	doc.rules.v2#schedules.*.spec.schedule.window.tz
 scheduler	store.GENERATOR_POLL	Duration::seconds(1)	constant	no	move: operating limit #7626	scheduler/store:GENERATOR_POLL
 scheduler	wire.DEFAULT_GRACE	300	constant	no	rules: schedule grace fallback	scheduler/wire:DEFAULT_GRACE
 scheduler	wire.DEFAULT_NOT_AFTER	300	constant	no	rules: trigger expiry fallback	scheduler/wire:DEFAULT_NOT_AFTER
@@ -1948,17 +2132,17 @@ seat-codex	logins	account configuration directory	service	file	keys: login or si
 seat-codex	max_line	16777216	service	file	move: service policy #7635	seat-codex/codex/mod:Settings
 seat-codex	program	codex on PATH	service	file	rights: trusted code or destination	seat-codex/codex/mod:Settings
 seat-codex	usage_timeout	120s	service	file	move: service policy #7635	seat-codex/codex/mod:Settings
-slack	answer_seconds	15	service	file	move: service policy #7627	slack/settings:Slack
-slack	api_base	none	service	file	rights: workspace identity and recipients	slack/settings:Slack
-slack	channel	required	service	file	rights: workspace identity and recipients	slack/settings:Slack
-slack	console_url	none	service	file	rights: link destination	slack/settings:Slack
-slack	design_channel	none	service	file	rights: workspace identity and recipients	slack/settings:Slack
+slack	answer_seconds	15	service	no	move: service policy #7627	slack/settings:Slack
+slack	api_base	required	service	no	rights: workspace identity and recipients	slack/settings:Slack
+slack	channel	required	service	no	rights: workspace identity and recipients	slack/settings:Slack
+slack	console_url	none	service	no	rights: link destination	slack/settings:Slack
+slack	design_channel	none	service	no	rights: workspace identity and recipients	slack/settings:Slack
 slack	digest.DECISIONS	6	constant	no	move: operating limit #7627	slack/digest:DECISIONS
 slack	digest.MARKDOWN_LIMIT	12_000	constant	no	move: operating limit #7627	slack/digest:MARKDOWN_LIMIT
 slack	digest.QUESTIONS	8	constant	no	move: operating limit #7627	slack/digest:QUESTIONS
 slack	digest.REPORTS	6	constant	no	move: operating limit #7627	slack/digest:REPORTS
 slack	digest.SLACK_BLOCKS	50	constant	no	move: operating limit #7627	slack/digest:SLACK_BLOCKS
-slack	handle	required	service	file	rights: workspace identity and recipients	slack/settings:Slack
+slack	handle	required	service	no	rights: workspace identity and recipients	slack/settings:Slack
 slack	interaction.MAX_OPTION_BUTTONS	100	constant	no	move: operating limit #7627	slack/interaction:MAX_OPTION_BUTTONS
 slack	lib.CLOCK_SKEW	5 * 60	constant	no	move: operating limit #7627	slack/lib:CLOCK_SKEW
 slack	lib.DELIVERY_TIMEOUT	Duration::from_secs(45)	constant	no	move: operating limit #7627	slack/lib:DELIVERY_TIMEOUT
@@ -1966,13 +2150,13 @@ slack	lib.HEALTHY	Duration::from_secs(60)	constant	no	move: operating limit #762
 slack	lib.RETRY_AFTER	30	constant	no	move: operating limit #7627	slack/lib:RETRY_AFTER
 slack	lib.SLACK_TEXT_LIMIT	40_000	constant	no	move: operating limit #7627	slack/lib:SLACK_TEXT_LIMIT
 slack	model.QUOTE_MAX	256 << 10	constant	no	move: operating limit #7627	slack/model:QUOTE_MAX
-slack	permalink_origins	empty	service	file	rights: workspace identity and recipients	slack/settings:Slack
+slack	permalink_origins	empty	service	no	rights: workspace identity and recipients	slack/settings:Slack
 slack	retry.CAP	Duration::from_secs(120)	constant	no	move: operating limit #7627	slack/retry:CAP
-slack	secret_dir	none	service	file	rights: workspace identity and recipients	slack/settings:Slack
-slack	status_channel	none	service	file	rights: workspace identity and recipients	slack/settings:Slack
-slack	team	required	service	file	rights: workspace identity and recipients	slack/settings:Slack
-slack	timezone	UTC	service	file	move: service policy #7627	slack/settings:Slack
-slack	user	required	service	file	rights: workspace identity and recipients	slack/settings:Slack
+slack	secret_dir	host file directory	service	no	rights: workspace identity and recipients	slack/settings:Slack
+slack	status_channel	none	service	no	rights: workspace identity and recipients	slack/settings:Slack
+slack	team	required	service	no	rights: workspace identity and recipients	slack/settings:Slack
+slack	timezone	UTC	service	no	move: service policy #7627	slack/settings:Slack
+slack	user	required	service	no	rights: workspace identity and recipients	slack/settings:Slack
 slack	way.WAIT	Duration::minutes(5)	constant	no	move: operating limit #7627	slack/way:WAIT
 slack	web.TIMEOUT	Duration::from_secs(10)	constant	no	move: operating limit #7627	slack/web:TIMEOUT
 state	beside_reads_per_second	250	service	no	move: service policy #7628	state/program:Settings
@@ -2021,11 +2205,9 @@ tester	exec/diagnostic.PIPED_LOG_BYTES	64 << 20	constant	no	move: operating limi
 tester	exec/launch.GRACE	Duration::from_secs(5)	constant	no	move: operating limit #7629	tester/exec/launch:GRACE
 tester	exec/mod.ARTIFACT_FILES	100	constant	no	rights: input or resource ceiling	tester/exec/mod:ARTIFACT_FILES
 tester	exec/record.RECORD_BYTES	64 << 10	constant	no	rights: input or resource ceiling	tester/exec/record:RECORD_BYTES
-tester	failed	inline	service	no	inline: see member rows	tester/config:Figures
 tester	failed_line_bytes	300	service	file	move: service policy #7629	tester/config:Failed
 tester	failed_lines	40	service	file	move: service policy #7629	tester/config:Failed
 tester	failed_tests	10	service	file	move: service policy #7629	tester/config:Failed
-tester	figures	inline	service	no	inline: see member rows	tester/lane:Settings
 tester	host	required	service	no	rights: local account or filesystem access	tester/lane:Settings
 tester	lane.CHUNK	64 << 10	constant	no	move: operating limit #7629	tester/lane:CHUNK
 tester	lane.KEPT	100	constant	no	move: operating limit #7629	tester/lane:KEPT
@@ -2153,23 +2335,39 @@ tester	store.RECEIPT_LIMIT	512 << 10	constant	no	move: operating limit #7629	tes
 tester	summary.KEEP	200	constant	no	move: operating limit #7629	tester/summary:KEEP
 tester	tester	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester
 tester	tester.after_failure	finish-running	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.after_failure
+tester	tester.after_failure.*	finish-running	rules	yes	rules: by host	doc.rules.v2#tester.after_failure.*
 tester	tester.after_failure_minutes	5	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.after_failure_minutes
+tester	tester.after_failure_minutes.*	5	rules	yes	rules: by host	doc.rules.v2#tester.after_failure_minutes.*
 tester	tester.jobs_by_step	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.jobs_by_step
-tester	tester.jobs_by_step.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.jobs_by_step.*
+tester	tester.jobs_by_step.*	empty	rules	yes	rules: by host	doc.rules.v2#tester.jobs_by_step.*
+tester	tester.jobs_by_step.*.*	step_jobs	rules	yes	rules: by host and step	doc.rules.v2#tester.jobs_by_step.*.*
 tester	tester.short_minutes	6	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.short_minutes
+tester	tester.short_minutes.*	6	rules	yes	rules: by host	doc.rules.v2#tester.short_minutes.*
 tester	tester.short_slots	1	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.short_slots
+tester	tester.short_slots.*	1	rules	yes	rules: by host	doc.rules.v2#tester.short_slots.*
 tester	tester.slots	max(1,concurrency)	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.slots
+tester	tester.slots.*	max(1,concurrency)	rules	yes	rules: by host	doc.rules.v2#tester.slots.*
 tester	tester.step_backfill_seconds	120	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.step_backfill_seconds
+tester	tester.step_backfill_seconds.*	120	rules	yes	rules: by host	doc.rules.v2#tester.step_backfill_seconds.*
 tester	tester.step_count_percent	100	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.step_count_percent
+tester	tester.step_count_percent.*	100	rules	yes	rules: by host	doc.rules.v2#tester.step_count_percent.*
 tester	tester.step_jobs	8	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.step_jobs
+tester	tester.step_jobs.*	8	rules	yes	rules: by host	doc.rules.v2#tester.step_jobs.*
 tester	tester.step_min_jobs	ignored	rules	no	retired: compatibility only	doc.rules.v2#tester.step_min_jobs
 tester	tester.step_peak_margin_mib	256	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.step_peak_margin_mib
+tester	tester.step_peak_margin_mib.*	256	rules	yes	rules: by host	doc.rules.v2#tester.step_peak_margin_mib.*
 tester	tester.step_peak_margin_percent	10	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.step_peak_margin_percent
+tester	tester.step_peak_margin_percent.*	10	rules	yes	rules: by host	doc.rules.v2#tester.step_peak_margin_percent.*
 tester	tester.step_peak_runs	10	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.step_peak_runs
+tester	tester.step_peak_runs.*	10	rules	yes	rules: by host	doc.rules.v2#tester.step_peak_runs.*
 tester	tester.step_pool_gib	0	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.step_pool_gib
+tester	tester.step_pool_gib.*	0	rules	yes	rules: by host	doc.rules.v2#tester.step_pool_gib.*
 tester	tester.step_reserve_gib	Linux min(24 GiB,RAM/4), else RAM/8	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.step_reserve_gib
+tester	tester.step_reserve_gib.*	Linux min(24 GiB,RAM/4), else RAM/8	rules	yes	rules: by host	doc.rules.v2#tester.step_reserve_gib.*
 tester	tester.step_small_mib	1024	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.step_small_mib
+tester	tester.step_small_mib.*	1024	rules	yes	rules: by host	doc.rules.v2#tester.step_small_mib.*
 tester	tester.step_unmeasured_gib	32	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.step_unmeasured_gib
+tester	tester.step_unmeasured_gib.*	32	rules	yes	rules: by host	doc.rules.v2#tester.step_unmeasured_gib.*
 tree	branch_prefix	empty	service	file	rights: trusted code or destination	tree/model:Remote
 tree	clone_url	required	service	file	rights: destination for authenticated Git	tree/model:Remote
 tree	command.CELL_MAX_BYTES	384	constant	no	rights: input or resource ceiling	tree/command:CELL_MAX_BYTES
@@ -2186,7 +2384,6 @@ tree	host	required	service	file	rights: local account or filesystem access	tree/
 tree	lib.GIT_LOCK_AGE_GUARD	std::time::Duration::from_secs(3600)	constant	no	rights: input or resource ceiling	tree/lib:GIT_LOCK_AGE_GUARD
 tree	lib.MAX_FILES	8	constant	no	rights: input or resource ceiling	tree/lib:MAX_FILES
 tree	lib.RECORD_BYTES	64 << 20	constant	no	rights: input or resource ceiling	tree/lib:RECORD_BYTES
-tree	remote	inline	service	no	inline: see member rows	tree/command:Settings
 tree	reopen.REASON_CHARS	4096	constant	no	move: operating limit #7630	tree/reopen:REASON_CHARS
 tree	restore.TIPS_PER_COMMAND	1024	constant	no	move: operating limit #7630	tree/restore:TIPS_PER_COMMAND
 tree	retire.TOLD_BYTES	64 << 10	constant	no	move: operating limit #7630	tree/retire:TOLD_BYTES
@@ -2207,8 +2404,10 @@ usage	seat_days	92	service	no	move: service policy #7631	usage/program:Settings
 usage	way.WAIT	Duration::minutes(5)	constant	no	move: operating limit #7631	usage/way:WAIT
 watcher	disk.LARGEST	5	constant	no	move: operating limit #7632	watcher/disk:LARGEST
 watcher	heartbeat.REOPEN_AFTER	TimeDelta::seconds(30)	constant	no	move: operating limit #7632	watcher/heartbeat:REOPEN_AFTER
+watcher	hub	common hub table	service	file	hub: command connection	watcher/main:Reader
 watcher	hub	required	service	no	hub: bootstrap address and credential	watcher/main:Settings
 watcher	ledger.DOC_ROOM	MAX_DOC_BYTES - 128	constant	no	rights: input or resource ceiling	watcher/ledger:DOC_ROOM
+watcher	placements	empty	service	file	move: service policy #7632	watcher/main:Reader
 watcher	placements	empty	service	no	move: service policy #7632	watcher/main:Settings
 watcher	stall_limits	seed table	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits
 watcher	stall_limits.backlog_max_age	20m	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.backlog_max_age

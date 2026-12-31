@@ -164,7 +164,9 @@ unit, name, default, source, live status, reason and reader.
   file or table. `*` stands for a map key or list member. A shared hub table
   uses the kit's two fields. A reader such as `builder/waits:Waits` names
   `units/builder/src/waits.rs` and the type. `@` names a constant key.
-  An inline row names a flattened Rust field. Its children supply the keys.
+  Flattened fields contribute their children directly. A suffix such as
+  `[kind=email]` limits a reader's requirements to that tagged alternative.
+  Installer `stage` names the staging input and `client` the saved settings.
 * Rules paths start at the root of `doc.rules.v2`. Defaults come from
   `rules/src/defaults.json` under `units/` and service fallbacks. `absent` means
   the seed omits the key. `required` applies within the containing row.
@@ -181,10 +183,18 @@ duplicates fail. Stale rows are advisory so a unit may retire a setting.
 Add new rows in the unit's own `settings.tsv` (or `kit/settings.tsv`) to
 keep the change within one area.
 
-The check discovers top-level deserialized `Settings`, `Config`, `Options` and
-`Tuning` types and named wait, count and switch descriptors. Register other
-readers, including nested tables, with their first row. Review must still
-check dynamic keys, effective defaults, refresh behavior and the reason.
+The check follows typed `settings::load_from` calls with a local record and
+literal table, named wait, count and switch descriptors, and literal keys in
+`Every::new` and `Count::new`. [Service readers](service-readers.tsv) lists
+entry points independently of the settings rows. Register indirect readers
+and ambiguous imports there or in the unit's own `service-readers.tsv`.
+Give the reader and its table prefix separated by a tab. Use `-` for the
+root and `module:@` for manual tables with constant keys or literal lookups.
+
+Each use of a record contributes its full paths, including nested records
+in maps and lists. Resolution uses the local module, a module qualifier or
+a unique type name in the unit. Review aliases of Rust types, dynamic keys,
+effective defaults, refresh behavior and reasons separately.
 
 ## Context layers
 
