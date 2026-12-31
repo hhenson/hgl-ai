@@ -118,9 +118,18 @@ fn both(jobs: &str, threads: &str) -> [Option<String>; 2] {
 /// The command of a new turn of `role` on `host`, which was given `rules` for its base.
 async fn planned(
     p: &Place,
-    (role, host): (&str, &str),
+    seat: (&str, &str),
     rules: std::result::Result<Value, String>,
 ) -> Command {
+    p.plan_of(&started(p, seat, rules).await).unwrap()
+}
+
+/// The job of that turn, once it has read the rules.
+async fn started(
+    p: &Place,
+    (role, host): (&str, &str),
+    rules: std::result::Result<Value, String>,
+) -> Job {
     let mut job = Job::parse(&example("assign")).unwrap();
     job.role = role.into();
     job.binding.host = host.into();
@@ -128,7 +137,8 @@ async fn planned(
     let mut control = Control::new(&job, rx);
     // The host file has no address of a forge, so no layer is fetched.
     base::load(&p.env, &job, rules, &[], &mut control).await;
-    p.plan_of(&job).unwrap()
+    drop(control);
+    job
 }
 
 #[tokio::test]
@@ -236,6 +246,57 @@ fn a_switch_during_the_turn_leaves_the_sandbox_as_the_prompt_said() {
     let cmd = p.plan_of(&job).unwrap();
     assert!(counted(&cmd).iter().all(Option::is_some));
     assert_eq!(counted(&p.plan("implementor").unwrap()), [None, None]);
+}
+
+/// Whether the sandbox of the turn has the Cargo directories, which has to be its one answer.
+fn compiles(p: &Place, job: &Job) -> bool {
+    let cmd = p.plan_of(job).unwrap();
+    let has = cmd.as_std().get_envs().any(|(k, _)| k == "CARGO_HOME");
+    assert_eq!(job.author_cargo(&Limits::read(&p.env)), has);
+    has
+}
+
+#[tokio::test]
+async fn the_rule_for_the_host_and_repository_goes_before_the_host_file() {
+    let p = Place::new();
+    let host = p.task.parent().unwrap().join("host.toml");
+    let author = ("implementor", "linux192");
+    let rule = |rows: Value| Ok(json!({"roles":{"author_cargo":rows}}));
+    for own in [None, Some(true), Some(false)] {
+        if let Some(own) = own {
+            let table = format!("[roles]\nauthor_cargo = {{ demo = {own} }}\n");
+            fs::write(&host, table).unwrap();
+        }
+        let own = own.unwrap_or(true);
+        for (rules, expected) in [
+            (rule(json!({"linux192":{"demo":true}})), true),
+            (rule(json!({"linux192":{"demo":false}})), false),
+            // One for another host or repository says nothing here.
+            (rule(json!({"mac192":{"demo":!own}})), own),
+            (rule(json!({"linux192":{"other":!own}})), own),
+            (rule(json!({"linux192":{"demo":"no"}})), own),
+            (Ok(json!({})), own),
+            (Ok(Value::Null), own),
+            (Err("denied".to_owned()), own),
+        ] {
+            let job = started(&p, author, rules.clone()).await;
+            assert_eq!(compiles(&p, &job), expected, "{own}: {rules:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rule_that_changes_during_a_turn_holds_from_the_next() {
+    let p = Place::new();
+    let author = ("implementor", "linux192");
+    let rule = |on: bool| Ok(json!({"roles":{"author_cargo":{"linux192":{"demo":on}}}}));
+    for before in [true, false] {
+        let runs = started(&p, author, rule(before)).await;
+        assert_eq!(compiles(&p, &runs), before);
+        let next = started(&p, author, rule(!before)).await;
+        assert_eq!(compiles(&p, &next), !before);
+        assert_eq!(compiles(&p, &runs), before);
+    }
 }
 
 #[tokio::test]
