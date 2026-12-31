@@ -48,23 +48,22 @@ pub async fn show(hub: &dyn Hub, seat: &str) -> Result<Done> {
     let (record, revision) =
         at.with_context(|| format!("no standing role {seat} has a place on record"))?;
     let mut out = String::new();
-    let verb = match record.waits {
-        Some(_) => "waits",
-        None => "serves",
+    let (verb, since) = match &record.waits {
+        Some(waits) => ("waits", &waits.since),
+        None => ("serves", &record.since),
     };
     writeln!(
         out,
         "{seat} {verb} at {} since {}",
         place(&record.place),
-        line(&record.since)
+        line(since)
     )?;
     writeln!(out, "  {}: {}", line(&record.cause), line(&record.reason))?;
     if let Some(from) = &record.from {
         writeln!(out, "  before: {}", place(from))?;
     }
     if let Some(waits) = &record.waits {
-        let since = line(&waits.since);
-        writeln!(out, "  no room since {since}: {}", line(&waits.reason))?;
+        writeln!(out, "  no room: {}", line(&waits.reason))?;
         let first = format!("{} ({})", waits.first.account, waits.first.model);
         match &waits.first.until {
             Some(until) => writeln!(out, "  first room: {} at {}", line(&first), line(until))?,

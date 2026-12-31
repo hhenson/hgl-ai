@@ -122,7 +122,7 @@ impl Against {
 
     /// The order in which causes end: a place comes free, then by the known
     /// end, then what has none. A time that has passed counts as now.
-    fn rank(&self, now: Time) -> (u8, Option<Time>, Option<Cause>) {
+    pub(crate) fn rank(&self, now: Time) -> (u8, Option<Time>, Option<Cause>) {
         let cause = self.refusal.cause;
         match self.until {
             _ if cause == Some(Cause::Full) => (0, None, cause),

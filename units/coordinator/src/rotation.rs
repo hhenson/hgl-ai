@@ -280,6 +280,9 @@ pub(crate) struct Used {
 }
 
 impl Used {
+    /// Far below the figures of a vendor, and far above the error of a float.
+    const EXACT: f64 = 1e-9;
+
     /// What is left, as a share of the stop in percent.
     pub fn left(&self) -> f64 {
         if self.stop > 0.0 {
@@ -289,15 +292,20 @@ impl Used {
         }
     }
 
-    /// Whether more than this share is left. It multiplies only, so a figure that is
-    /// exactly at the margin is.
+    /// What is used where just this share is left.
+    fn used_at(&self, share: f64) -> f64 {
+        self.stop * (100.0 - share) / 100.0
+    }
+
+    /// Whether more than this share is left. A figure within `EXACT` of the margin is at
+    /// it: 75.05 of 79 has just 5% left, and no float says so.
     pub fn over(&self, share: f64) -> bool {
-        (self.stop - self.pct) * 100.0 > share * self.stop
+        self.pct < self.used_at(share) - Self::EXACT
     }
 
     /// Whether at least this share is left.
     pub fn at_least(&self, share: f64) -> bool {
-        self.stop > 0.0 && (self.stop - self.pct) * 100.0 >= share * self.stop
+        self.stop > 0.0 && self.pct <= self.used_at(share) + Self::EXACT
     }
 }
 
@@ -532,6 +540,20 @@ impl Rules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_margin_is_met_at_its_exact_decimal() {
+        for (stop, pct, share) in [(79.0, 75.05, 5.0), (79.0, 63.2, 20.0), (80.0, 76.0, 5.0)] {
+            let used = |pct| Used {
+                window: "all week".into(),
+                pct,
+                stop,
+            };
+            assert!(!used(pct).over(share) && used(pct).at_least(share), "{pct}");
+            assert!(used(pct - 0.01).over(share), "{pct}");
+            assert!(!used(pct + 0.01).at_least(share), "{pct}");
+        }
+    }
 
     #[test]
     fn a_future_collection_is_due_once() {

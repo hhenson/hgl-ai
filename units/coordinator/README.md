@@ -703,14 +703,19 @@ no role, so it moves the controller while that cannot run.
   waiting note again: a note is addressed to the role, and the bridge of the new place
   takes it. That the bridge reads the document is its own part.
 - A reading that is missing or too old is no room to go to, and no reason to leave.
+- A pin or the controller's ask is one write, also where the rule had a move to make: no
+  bridge sees a place in between. A pin to a place with no room, or with no reading, waits.
+- A document that newer rules decided is not judged by older ones. They are read again.
 - Each role counts in the limits of `accounts` where it serves, also for the workers. Its
   own place is not counted against it.
 - Of the holds, one on the account or its host takes the room. Any other holds the role at
   each of its places, so it moves nothing.
 - Each move, each wait and each end of a wait is one `evt.coordinator.place` and, but for
   the controller's own, one `note.place` to the controller. `untold` in the document names
-  those that may not be out yet. After a restart they are looked up by their IDs.
-- A list with a fault holds up its own role alone. The log names it.
+  those that may not be out yet. After a restart they are looked up by their IDs, also of a role whose row is gone. Without one controller in
+  the rules its note stays owed, and the role does not move until it is out.
+- A list with a fault (an account or a model with no row, a place that stands twice) holds
+  up its own role alone, where it is. The log names it.
 
 `hgl-ai coordinator why --seat SEAT [--json]` shows where a role serves and why, its wait
 and its pin, with the document's revision. No contract has its JSON yet: it is
@@ -725,7 +730,7 @@ The operator pins a role to one of its places, with room or without, and release
 `REVISION` is the one that `why --seat` shows. A release for another is refused, so a late
 one cannot end a newer pin. While the outcome of either is not known the kit asks again, and
 no refusal is given for it. The controller asks for a place by `req.coordinator.move`. Its
-answer is kept in `doc.coordinator.move.<id>`, so the same request moves the role once.
+answer is kept in `doc.coordinator.move.<id>`, so the same request moves the role once. It too gets no answer while its outcome is not known.
 
 ## Live figures
 

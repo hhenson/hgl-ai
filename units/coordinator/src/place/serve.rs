@@ -7,8 +7,8 @@ use crate::{
     Kept, Live, Login, Pool, Rules, Snapshot, UsageRecord, accounts, allowance, dispatch,
     watcher::{Look, Watcher},
 };
-use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Draft, Hub, Revision, Seat, Time};
+use anyhow::{Context, Error, Result, bail, ensure};
+use hgl_ai_kit::{Draft, Hub, HubError, Revision, Seat, Time};
 use serde_json::json;
 use std::{collections::BTreeSet, convert::Infallible, sync::Arc};
 
@@ -27,7 +27,7 @@ pub async fn watch_places(hub: Arc<dyn Hub>, tuning: Live, kept: Kept) -> Infall
         prefixes: &[allowance::ACCOUNTS, accounts::SEATS, PREFIX],
         failed: "the place of a standing role is not up to date",
     };
-    let look = || -> Look<'_> { Box::pin(look(hub, dispatch::Reading::new(kept, tuning.get()))) };
+    let look = || -> Look<'_> { Box::pin(look(hub, kept, tuning)) };
     watcher.run(look).await
 }
 
@@ -45,9 +45,10 @@ impl Facts {
     pub async fn read(hub: &dyn Hub, reading: dispatch::Reading) -> Result<Self> {
         let doc = hub.doc_get(dispatch::RULES).await?;
         let doc = doc.context("no rules document")?;
+        let rules = serde_json::from_value(doc.value.clone())?;
         Ok(Self {
-            roles: Roles::read(&doc.value, doc.revision.0),
-            rules: serde_json::from_value(doc.value)?,
+            roles: Roles::read(&doc.value, &rules, doc.revision.0),
+            rules,
             snapshot: dispatch::places(hub, reading.clone()).await?,
             usage: reading.usage(hub).await?,
             signed_out: allowance::signed_out(hub).await?,
@@ -65,23 +66,30 @@ impl Facts {
         }
     }
 
-    /// The places of the role. There is at least one.
-    pub fn spots(&self, row: &Row) -> Result<Vec<Spot>> {
-        let spots = spots(&self.pool(), row);
-        ensure!(
-            !spots.is_empty(),
-            "no place of its list has an account in the rules"
-        );
-        Ok(spots)
+    /// The places of the role, each with its account: `Roles` has checked the list.
+    pub fn spots(&self, row: &Row) -> Vec<Spot> {
+        spots(&self.pool(), row)
     }
 
-    pub fn now<'a>(&self, spots: &'a [Spot]) -> Now<'a> {
+    pub fn now<'a>(&self, row: &'a Row, spots: &'a [Spot]) -> Now<'a> {
         Now {
             spots,
             margins: self.roles.margins,
             at: self.now,
             rules: self.roles.revision,
+            role: &row.role,
         }
+    }
+
+    /// A document that newer rules decided is not judged by these: they may lack the place
+    /// that it was pinned to. Then the rules are read again, as after any other conflict.
+    pub fn judge(&self, record: &Record) -> Result<()> {
+        let expected = self.roles.revision;
+        if record.rules > expected {
+            let key = dispatch::RULES.into();
+            return Err(HubError::Conflict { key, expected }.into());
+        }
+        Ok(())
     }
 
     /// The role takes its place there from now on, also for the limits of the others.
@@ -100,8 +108,11 @@ fn key(seat: &str) -> Result<String> {
 }
 
 pub(super) async fn load(hub: &dyn Hub, seat: &str) -> Result<Option<At>> {
-    let key = key(seat)?;
-    let Some(doc) = hub.doc_get(&key).await? else {
+    load_key(hub, &key(seat)?).await
+}
+
+async fn load_key(hub: &dyn Hub, key: &str) -> Result<Option<At>> {
+    let Some(doc) = hub.doc_get(key).await? else {
         return Ok(None);
     };
     let record = serde_json::from_value(doc.value);
@@ -114,8 +125,8 @@ pub(super) async fn current(hub: &dyn Hub, facts: &Facts, row: &Row) -> Result<A
     match load(hub, &row.name).await? {
         Some(at) => Ok(at),
         None => {
-            let spots = facts.spots(row)?;
-            store(hub, None, Record::start(row, &facts.now(&spots))).await
+            let spots = facts.spots(row);
+            store(hub, None, Record::start(row, &facts.now(row, &spots))).await
         }
     }
 }
@@ -135,9 +146,10 @@ pub(super) async fn store(hub: &dyn Hub, old: Option<&At>, mut new: Record) -> R
     let value = serde_json::to_value(&new)?;
     let revision = match old {
         Some((old, revision)) => {
-            // An ask that ends is answered as before when it comes again.
+            // An ask that comes again is answered as before. This document says how only
+            // while it has the ask and the number that the ask got.
             if let Some(asked) = &old.asked
-                && new.asked.as_ref() != Some(asked)
+                && (new.asked.as_ref() != Some(asked) || new.number != old.number)
             {
                 asks::keep(hub, &asked.request, json!({"number":old.number})).await?;
             }
@@ -148,24 +160,27 @@ pub(super) async fn store(hub: &dyn Hub, old: Option<&At>, mut new: Record) -> R
     Ok((new, revision))
 }
 
-/// Publish what may not be out yet, each once by its id, and then say that it is.
+/// Publish what may not be out yet, each once by its id, and then say that it is. Where the
+/// rules name no one controller, the note stays owed and this fails.
 pub(super) async fn tell(hub: &dyn Hub, rules: &Rules, at: At) -> Result<At> {
     if at.0.untold.is_empty() {
         return Ok(at);
     }
+    let controller = dispatch::control(rules, CONTROLLER);
     // A note to the controller of its own place would only start a turn there.
-    let controller = match at.0.role.as_str() {
-        CONTROLLER => None,
-        _ => dispatch::control(rules, CONTROLLER),
-    };
+    let own = matches!(&controller, Some(Seat::Control { name }) if *name == at.0.seat);
+    let own = own || at.0.role == CONTROLLER;
     for tell in &at.0.untold {
         let (id, event, text) = at.0.event(*tell);
         if hub.fetch(&id).await?.is_none() {
             hub.publish(event).await?;
         }
-        if let Some(controller) = &controller {
+        if let Some(controller) = controller.as_ref().filter(|_| !own) {
             note(hub, controller, &at.0.seat, &id, text).await?;
         }
+    }
+    if controller.is_none() && !own {
+        bail!("the rules name no one controller, who is still to be told of its place");
     }
     let told = Record {
         untold: Vec::new(),
@@ -188,25 +203,77 @@ async fn note(hub: &dyn Hub, to: &Seat, seat: &str, event: &str, text: String) -
 async fn settle(hub: &dyn Hub, facts: &mut Facts, row: &Row) -> Result<()> {
     let mut at = current(hub, facts, row).await?;
     for _ in 0..WRITES {
-        at = tell(hub, &facts.rules, at).await?;
+        // At once, also where what follows fails: the next role counts it there.
         facts.serves(&at.0);
-        let spots = facts.spots(row)?;
-        let Some(next) = at.0.next(&facts.now(&spots)) else {
+        facts.judge(&at.0)?;
+        at = tell(hub, &facts.rules, at).await?;
+        let spots = facts.spots(row);
+        let Some(next) = at.0.next(&facts.now(row, &spots)) else {
             return Ok(());
         };
         at = store(hub, Some(&at), next).await?;
     }
+    facts.serves(&at.0);
     tell(hub, &facts.rules, at).await.map(drop)
 }
 
+/// Tell what is still owed of a role that has no row to serve by any more.
+async fn left_over(hub: &dyn Hub, facts: &Facts) -> Result<Vec<String>> {
+    let rows = facts.roles.rows.iter();
+    let served = rows
+        .map(|r| key(&r.name))
+        .collect::<Result<BTreeSet<_>>>()?;
+    let mut faults = Vec::new();
+    for key in hub.doc_keys(PREFIX).await? {
+        if served.contains(&key) {
+            continue;
+        }
+        let told = match load_key(hub, &key).await {
+            Ok(Some(at)) => tell(hub, &facts.rules, at).await.map(drop),
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = told {
+            faults.push(format!("{key}: {e:#}"));
+        }
+    }
+    Ok(faults)
+}
+
+/// Whether another writer was first, so that the same can go well with what is there now.
+fn overtaken(e: &Error) -> bool {
+    matches!(e.downcast_ref(), Some(HubError::Conflict { .. }))
+}
+
 /// Look at each role once. Gives the time at which one can change with no event.
-async fn look(hub: &dyn Hub, reading: dispatch::Reading) -> Result<Option<Time>> {
-    let mut facts = Facts::read(hub, reading).await?;
-    let mut faults = std::mem::take(&mut facts.roles.faults);
-    for row in facts.roles.rows.clone() {
-        // The fault of one holds up no other.
-        if let Err(e) = settle(hub, &mut facts, &row).await {
-            faults.push(format!("{}: {e:#}", row.name));
+async fn look(hub: &dyn Hub, kept: &Kept, tuning: &Live) -> Result<Option<Time>> {
+    let read = || Facts::read(hub, dispatch::Reading::new(kept, tuning.get()));
+    let mut facts = read().await?;
+    let mut faults = left_over(hub, &facts).await?;
+    let wrong = facts
+        .roles
+        .wrong
+        .iter()
+        .map(|why| format!("standing: {why}"));
+    faults.extend(wrong);
+    let rows = facts.roles.faults.iter();
+    faults.extend(rows.map(|(seat, why)| format!("the row {seat}: {why}")));
+    let seats: Vec<_> = facts.roles.rows.iter().map(|r| r.name.clone()).collect();
+    for seat in seats {
+        for left in (0..WRITES).rev() {
+            let Some(row) = facts.roles.of(&seat).cloned() else {
+                break;
+            };
+            let Err(e) = settle(hub, &mut facts, &row).await else {
+                break;
+            };
+            // A write that failed can be there all the same, and the next role counts it.
+            facts = read().await?;
+            if left == 0 || !overtaken(&e) {
+                // The fault of one holds up no other.
+                faults.push(format!("{seat}: {e:#}"));
+                break;
+            }
         }
     }
     ensure!(faults.is_empty(), "{}", faults.join("; "));

@@ -3,13 +3,13 @@
 //! `req.coordinator.move`. Each is taken once, by its id, in the write of the document that
 //! it changes.
 use super::{
-    Asked, CONTROLLER, Pin, Record, Taken,
-    serve::{At, Facts, current, store, tell},
+    Asked, CONTROLLER, Pin, Taken,
+    serve::{At, Facts, current, load, store, tell},
 };
 use crate::{dispatch::Reading, redact::single_line, schema::accepts};
 use anyhow::{Result, bail};
 use hgl_ai_kit::{
-    Hub, HubError, Message, Reply, Revision, Seat,
+    Hub, HubError, Message, Reply, Revision, Seat, State,
     clock::utc_stamp,
     hub::is_host,
     way::{Changed, WayOutcome},
@@ -20,8 +20,6 @@ const PIN: &str = "pin-seat";
 const RELEASE: &str = "release-seat";
 pub(crate) const WAYS: [&str; 2] = [PIN, RELEASE];
 pub(crate) const MOVE: &str = "req.coordinator.move";
-/// Writes that the rules can call for before an ask is taken, at most.
-const WRITES: usize = 4;
 /// The bound of a refusal's text.
 const REFUSAL: usize = 1024;
 
@@ -145,93 +143,65 @@ async fn take(
     ask: &Ask,
     read_at: &mut Option<Revision>,
 ) -> Result<Result<Changed, String>> {
-    let facts = Facts::read(hub, reading).await?;
-    let Some(row) = facts.roles.of(&ask.seat) else {
-        return Ok(Err(no_role(&ask.seat)));
-    };
-    let mut at = current(hub, &facts, row).await?;
-    if let Some(taken) = at.0.taken.iter().find(|t| t.request == ask.request) {
+    let found = load(hub, &ask.seat).await?;
+    // What was taken stays so, whatever the rules say by now.
+    let mut taken = found.iter().flat_map(|(record, _)| &record.taken);
+    if let Some(taken) = taken.find(|t| t.request == ask.request) {
         return Ok(Ok(ask.changed(taken)));
     }
-    if let Some(expected) = *read_at {
-        if at.1 != expected {
-            return Ok(Err(format!(
-                "the place of {} is at revision {} now, not {}: read it again by \
-                 hgl-ai coordinator why --seat {}",
-                ask.seat, at.1.0, expected.0, ask.seat
-            )));
-        }
-        if at.0.pin.is_none() {
-            return Ok(Err(format!("{} is not pinned", ask.seat)));
-        }
-        at = tell(hub, &facts.rules, at).await?;
-        *read_at = Some(at.1);
-    }
-    let now = utc_stamp(hub.clock().now());
-    let next = match &ask.way {
+    let facts = Facts::read(hub, reading).await?;
+    let stamp = utc_stamp(hub.clock().now());
+    let (at, next) = match &ask.way {
+        // It needs no row: a pin can be ended while the list has a fault.
         Way::Release { .. } => {
+            let Some(mut at) = found else {
+                return Ok(Err(no_role(&facts, &ask.seat)));
+            };
+            if let Some(expected) = read_at.filter(|expected| *expected != at.1) {
+                return Ok(Err(format!(
+                    "the place of {} is at revision {} now, not {}: read it again by \
+                     hgl-ai coordinator why --seat {}",
+                    ask.seat, at.1.0, expected.0, ask.seat
+                )));
+            }
+            if at.0.pin.is_none() {
+                return Ok(Err(format!("{} is not pinned", ask.seat)));
+            }
+            at = tell(hub, &facts.rules, at).await?;
+            *read_at = Some(at.1);
             // The rule chooses again at the next look, from where the role is.
             let mut next = at.0.clone();
-            next.taken.push(ask.taken(&now, next.pin.take()));
-            next
+            let before = next.pin.take();
+            next.taken.push(ask.taken(&stamp, before));
+            (at, next)
         }
         Way::Pin { account, model } => {
-            let spots = facts.spots(row)?;
-            let rule = facts.now(&spots);
-            at = follow(hub, &facts, at, &rule, false).await?;
-            let Some(to) = rule.find(account, model) else {
+            let Some(row) = facts.roles.of(&ask.seat) else {
+                return Ok(Err(no_role(&facts, &ask.seat)));
+            };
+            let spots = facts.spots(row);
+            let now = facts.now(row, &spots);
+            let Some(to) = now.find(account, model) else {
                 return Ok(Err(no_place(&spots, &ask.seat, account, model)));
             };
+            let at = current(hub, &facts, row).await?;
+            facts.judge(&at.0)?;
+            let at = tell(hub, &facts.rules, at).await?;
             let mut next = at.0.clone();
-            let before = next.pin.replace(ask.pin(account, model, &now));
-            next.taken.push(ask.taken(&now, before));
-            if next.place.is(account, model) {
-                next.asked = None;
-                next.stays("pin", &ask.reason, &ask.request, rule.rules);
-                if let Some(waits) = &next.waits {
-                    next.waits = Some(rule.wait(next.pin.as_ref(), waits.since.clone()));
-                }
-            } else {
-                let closed = spots[to].closed();
-                next = next.moved(&rule, to, "pin", &ask.reason, closed);
-                next.request = Some(ask.request.clone());
-            }
-            next
+            let before = next.pin.replace(ask.pin(account, model, &stamp));
+            next.taken.push(ask.taken(&stamp, before));
+            let next = next.taken_to(&now, to, "pin", &ask.reason, &ask.request);
+            (at, next)
         }
     };
     let taken = next.taken.last().cloned();
-    at = store(hub, Some(&at), next).await?;
+    let at = store(hub, Some(&at), next).await?;
     // It is taken. What is still to be told is in the document, and the watcher tells it.
     said(tell(hub, &facts.rules, at).await);
     match taken {
         Some(taken) => Ok(Ok(ask.changed(&taken))),
         None => bail!("the override was not added"),
     }
-}
-
-/// Bring the document to what the rules say of the place where the role is, before an ask
-/// changes it: a move that only follows the account has a cause of its own. With `waits`
-/// also end a wait that has room.
-async fn follow(
-    hub: &dyn Hub,
-    facts: &Facts,
-    mut at: At,
-    now: &super::Now<'_>,
-    waits: bool,
-) -> Result<At> {
-    for _ in 0..WRITES {
-        at = tell(hub, &facts.rules, at).await?;
-        let next = at.0.next(now).filter(|next| {
-            let moves = next.number != at.0.number;
-            let ends = at.0.waits.is_some() && (moves || next.waits.is_none());
-            (moves && next.cause == "rules") || (waits && ends)
-        });
-        match next {
-            Some(next) => at = store(hub, Some(&at), next).await?,
-            None => return Ok(at),
-        }
-    }
-    bail!("the place of {} does not settle", at.0.seat)
 }
 
 fn said(told: Result<At>) {
@@ -241,8 +211,11 @@ fn said(told: Result<At>) {
     }
 }
 
-fn no_role(seat: &str) -> String {
-    format!("there is no standing role {seat} in the rules")
+fn no_role(facts: &Facts, seat: &str) -> String {
+    match facts.roles.faults.get(seat) {
+        Some(why) => format!("the row of {seat} in the rules has a fault: {why}"),
+        None => format!("there is no standing role {seat} in the rules"),
+    }
 }
 
 fn no_place(spots: &[super::Spot], seat: &str, account: &str, model: &str) -> String {
@@ -251,16 +224,6 @@ fn no_place(spots: &[super::Spot], seat: &str, account: &str, model: &str) -> St
         "{account} ({model}) is no place of {seat}: its list is {}",
         list.join(", ")
     )
-}
-
-impl Record {
-    /// A pin or an ask took the place where the role is already: no move and no event.
-    fn stays(&mut self, cause: &str, reason: &str, request: &str, rules: u64) {
-        self.cause = cause.into();
-        self.reason = single_line(reason, super::REASON);
-        self.request = Some(request.into());
-        self.rules = rules;
-    }
 }
 
 /// What the controller asks for.
@@ -309,7 +272,14 @@ pub(super) async fn keep(hub: &dyn Hub, request: &str, answer: Value) -> Result<
     }
 }
 
-/// `req.coordinator.move`: the controller asks that a role serve at another place.
+/// Whether the outcome of an ask is not known yet. The kit then gives the request again,
+/// and no answer goes out: a refusal could be of a move that was made.
+pub(crate) fn open(req: &Message, reply: &Reply) -> bool {
+    req.env.kind == MOVE && reply.state == State::Accepted
+}
+
+/// `req.coordinator.move`: the controller asks that a role serve at another place. A reply
+/// `accepted` is for `open` alone.
 pub(crate) async fn request(
     hub: &dyn Hub,
     reading: impl Fn() -> Reading,
@@ -320,17 +290,16 @@ pub(crate) async fn request(
         Ok(ask) => ask,
         Err(why) => return Reply::refused(why),
     };
-    let mut last = String::new();
     for _ in 0..tries {
         match answered(hub, reading(), &ask).await {
             Ok(reply) => return reply,
-            Err(e) => last = single_line(&format!("{e:#}"), REFUSAL),
+            Err(e) => {
+                let why = single_line(&format!("{e:#}"), REFUSAL);
+                eprintln!("coordinator: {} has no outcome yet: {why}", ask.request);
+            }
         }
     }
-    Reply::refused(format!(
-        "no outcome after {tries} tries: {last}. Ask again under the id {}",
-        ask.request
-    ))
+    Reply::accepted()
 }
 
 async fn answered(hub: &dyn Hub, reading: Reading, ask: &Move) -> Result<Reply> {
@@ -368,17 +337,18 @@ async fn serve_at(
     reading: Reading,
     ask: &Move,
 ) -> Result<Result<(u64, bool), String>> {
+    // What was taken stays so, whatever the rules say by now.
+    if let Some((record, _)) = load(hub, &ask.seat).await?
+        && record.asked.is_some_and(|a| a.request == ask.request)
+    {
+        return Ok(Ok((record.number, true)));
+    }
     let facts = Facts::read(hub, reading).await?;
     let Some(row) = facts.roles.of(&ask.seat) else {
-        return Ok(Err(no_role(&ask.seat)));
+        return Ok(Err(no_role(&facts, &ask.seat)));
     };
-    let mut at = current(hub, &facts, row).await?;
-    let mine = |a: &Asked| a.request == ask.request;
-    if at.0.asked.as_ref().is_some_and(mine) {
-        return Ok(Ok((at.0.number, true)));
-    }
-    let spots = facts.spots(row)?;
-    let now = facts.now(&spots);
+    let spots = facts.spots(row);
+    let now = facts.now(row, &spots);
     let (account, model) = (&ask.account, &ask.model);
     let Some(to) = now.find(account, model) else {
         return Ok(Err(no_place(&spots, &ask.seat, account, model)));
@@ -390,27 +360,28 @@ async fn serve_at(
     if !there.over(now.margins.leave_pct) {
         return Ok(Err(format!("it is near its stop: {}", there.figures())));
     }
-    at = follow(hub, &facts, at, &now, true).await?;
-    if let Some(pin) = &at.0.pin {
+    let at = current(hub, &facts, row).await?;
+    facts.judge(&at.0)?;
+    let mut old = at.0.clone();
+    // A pin to a place that the row no longer has is over.
+    old.pin = old.pin.filter(|p| now.find(&p.account, &p.model).is_some());
+    if let Some(pin) = &old.pin {
         return Ok(Err(format!(
             "{} is pinned to {} ({}) by {}",
             ask.seat, pin.account, pin.model, pin.by
         )));
     }
-    let mut next = at.0.clone();
-    if next.place.is(account, model) {
-        next.stays("asked", &ask.reason, &ask.request, now.rules);
-    } else {
-        next = next.moved(&now, to, "asked", &ask.reason, false);
-        next.request = Some(ask.request.clone());
-    }
+    let at = tell(hub, &facts.rules, at).await?;
+    old.untold.clear();
+    old.taken.clone_from(&at.0.taken);
+    let mut next = old.taken_to(&now, to, "asked", &ask.reason, &ask.request);
     next.asked = Some(Asked {
         request: ask.request.clone(),
         at: utc_stamp(hub.clock().now()),
         reason: ask.reason.clone(),
     });
     let number = next.number;
-    at = store(hub, Some(&at), next).await?;
+    let at = store(hub, Some(&at), next).await?;
     said(tell(hub, &facts.rules, at).await);
     Ok(Ok((number, false)))
 }

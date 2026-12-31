@@ -7,18 +7,19 @@
 //! keeps the document true and tells of it, `asks.rs` takes a pin, its release and the
 //! controller's ask, and `show.rs` answers `why --seat`.
 use crate::{
-    Account, Cause, Pool, allowance::Offered, redact::single_line, rotation::Used,
+    Account, Cause, Pool, Rules, allowance::Offered, redact::single_line, rotation::Used,
     standing::Against,
 };
 use hgl_ai_kit::{Draft, Time, clock::utc_stamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 mod asks;
 mod serve;
 mod show;
 
-pub(crate) use asks::{MOVE, WAYS, request, way};
+pub(crate) use asks::{MOVE, WAYS, open, request, way};
 pub use serve::watch_places;
 pub use show::{asked, show};
 
@@ -181,6 +182,24 @@ impl Row {
     fn list(&self) -> impl Iterator<Item = &Entry> {
         std::iter::once(&self.own).chain(&self.then)
     }
+
+    /// The reader checks of `seat[].then` (doc.rules.v2), on the whole list: with a part
+    /// of it left out, another place would be the first.
+    fn check(&self, rules: &Rules) -> Result<(), String> {
+        let mut seen = BTreeSet::new();
+        for Entry { account, model, .. } in self.list() {
+            if !rules.accounts.contains_key(account) {
+                return Err(format!("its place {account} ({model}) has no such account"));
+            }
+            if !rules.models.contains_key(model) {
+                return Err(format!("its place {account} ({model}) has no such model"));
+            }
+            if !seen.insert((account, model)) {
+                return Err(format!("its place {account} ({model}) stands twice"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What the rules say of the standing roles. It is read apart from the rest: a fault in
@@ -190,35 +209,49 @@ struct Roles {
     revision: u64,
     rows: Vec<Row>,
     margins: Margins,
-    faults: Vec<String>,
+    /// By its seat, why a row is not served.
+    faults: BTreeMap<String, String>,
+    /// Why the margins are not those of the rules.
+    wrong: Option<String>,
 }
 
 impl Roles {
-    fn read(rules: &Value, revision: u64) -> Self {
+    fn read(doc: &Value, rules: &Rules, revision: u64) -> Self {
         let mut roles = Self {
             revision,
             ..Self::default()
         };
         // Of the control seats, only one of v3 names an account.
-        let rows = rules["seat"].as_array().into_iter().flatten();
-        for row in rows.filter(|r| r["account"].is_string() && r["model"].is_string()) {
-            match Row::deserialize(row) {
-                Ok(row) if roles.of(&row.name).is_none() => roles.rows.push(row),
-                Ok(row) => roles
-                    .faults
-                    .push(format!("two rows are named {}", row.name)),
-                Err(e) => roles.faults.push(format!("the row {}: {e}", row["name"])),
+        let own = |r: &&Value| r["account"].is_string() && r["model"].is_string();
+        let mut seen = BTreeSet::new();
+        for row in doc["seat"].as_array().into_iter().flatten() {
+            let name = row["name"].as_str().unwrap_or_default().to_owned();
+            let v3 = own(&row);
+            if !v3 && row.get("then").is_none() {
+                continue;
+            }
+            let read = if !v3 {
+                Err("a list of places is only for a control seat with an account".into())
+            } else if !seen.insert(name.clone()) {
+                Err("two rows have this name".into())
+            } else {
+                let row = Row::deserialize(row).map_err(|e| e.to_string());
+                row.and_then(|row| row.check(rules).map(|()| row))
+            };
+            match read {
+                Ok(row) => roles.rows.push(row),
+                Err(why) => {
+                    roles.rows.retain(|r| r.name != name);
+                    roles.faults.insert(name, why);
+                }
             }
         }
-        let margins = &rules["standing"];
+        let margins = &doc["standing"];
         if !margins.is_null() {
             match Margins::deserialize(margins) {
                 Ok(m) if m.leave_pct < m.return_pct => roles.margins = m,
-                Ok(_) => {
-                    let why = "standing: return_pct is not above leave_pct";
-                    roles.faults.push(why.into());
-                }
-                Err(e) => roles.faults.push(format!("standing: {e}")),
+                Ok(_) => roles.wrong = Some("return_pct is not above leave_pct".into()),
+                Err(e) => roles.wrong = Some(e.to_string()),
             }
         }
         roles
@@ -234,22 +267,23 @@ struct Spot {
     place: Serving,
     /// For a person: the account, with the model where the list has the account twice.
     label: String,
-    /// What takes its room.
+    /// What takes its room. That no reading says what is left is no room to go to, and no
+    /// reason to leave.
     against: Vec<Against>,
-    /// No reading says what is left: no room to go to, and no reason to leave.
-    unread: bool,
     windows: Vec<Used>,
 }
 
 impl Spot {
     /// There is a reason to leave it.
     fn closed(&self) -> bool {
-        !self.against.is_empty()
+        self.against
+            .iter()
+            .any(|a| a.cause() != Some(Cause::Unread))
     }
 
     /// It has room to go to.
     fn open(&self) -> bool {
-        !self.closed() && !self.unread
+        self.against.is_empty()
     }
 
     /// Every window has more than this share left.
@@ -296,16 +330,27 @@ impl Spot {
     fn lacks(&self) -> String {
         let of = |cause| self.against.iter().find(|a| a.cause() == Some(cause));
         let first = of(Cause::Spent).or_else(|| of(Cause::Stop));
-        match first.or(self.against.first()) {
+        let mut others = self.against.iter();
+        let first = first.or_else(|| others.find(|a| a.cause() != Some(Cause::Unread)));
+        match first {
             Some(against) => format!("{}: {}", self.label, against.told()),
             None => format!("{}: no reading that is new enough", self.label),
         }
     }
 
-    /// When all that takes its room has ended, if a time is known for each.
+    /// The same for a wait, without the figure that each reading moves.
+    fn full(&self) -> String {
+        match self.cause() {
+            "stop" => format!("{} is at its stop", self.label),
+            _ => self.lacks(),
+        }
+    }
+
+    /// When it has room, if that is known: when what ends last of it does, in the order
+    /// that the state of the accounts goes by.
     fn ends(&self, now: Time) -> Option<Time> {
-        let ends: Option<Vec<_>> = self.against.iter().map(|a| a.ends(now)).collect();
-        ends?.into_iter().max()
+        let last = self.against.iter().max_by_key(|a| a.rank(now));
+        last.and_then(|a| a.ends(now))
     }
 }
 
@@ -332,6 +377,8 @@ fn takes_room(hold: &Value, role: &str, account: &str, host: &str) -> bool {
 /// The places of this role that the rules have, in order.
 fn spots(pool: &Pool<'_>, row: &Row) -> Vec<Spot> {
     let counts = pool.counts_but(&row.name);
+    // The places that no end of a task frees.
+    let seats = pool.seats_but(Some(&row.name));
     let rules = pool.rules;
     let spot = |entry: &Entry| {
         let (login, model) = (&entry.account, &entry.model);
@@ -340,10 +387,7 @@ fn spots(pool: &Pool<'_>, row: &Row) -> Vec<Spot> {
         let holds: Vec<_> = holds
             .filter(|hold| takes_room(hold, &row.role, login, &account.host))
             .collect();
-        let standing = pool.standing(&holds, login, account, model, &counts, &counts);
-        let (unread, against): (Vec<_>, Vec<_>) = standing
-            .all()
-            .partition(|a| a.cause() == Some(Cause::Unread));
+        let standing = pool.standing(&holds, login, account, model, &counts, &seats);
         let twice = row.list().filter(|e| e.account == *login).count() > 1;
         let place = Serving {
             account: login.clone(),
@@ -354,8 +398,7 @@ fn spots(pool: &Pool<'_>, row: &Row) -> Vec<Spot> {
         Some(Spot {
             label: if twice { place.named() } else { login.clone() },
             place,
-            against,
-            unread: !unread.is_empty(),
+            against: standing.all().collect(),
             windows: rules.windows(login, account, model, pool.usage),
         })
     };
@@ -369,6 +412,8 @@ struct Now<'a> {
     margins: Margins,
     at: Time,
     rules: u64,
+    /// What the row says that the seat is.
+    role: &'a str,
 }
 
 impl Now<'_> {
@@ -397,7 +442,7 @@ impl Now<'_> {
             Some((spot, until)) => (spot, Some(utc_stamp(until))),
             None => (&among[0], None),
         };
-        let mut lacks: Vec<_> = among.iter().map(Spot::lacks).collect();
+        let mut lacks: Vec<_> = among.iter().map(Spot::full).collect();
         if pinned.is_some() {
             lacks.push("the role is pinned to it".into());
         }
@@ -469,18 +514,55 @@ impl Record {
         self.untold.push(Tell::Waits);
     }
 
+    fn end_wait(&mut self, now: &Now<'_>, waits: Waits, label: &str) {
+        self.waited = Some(Waited {
+            since: waits.since,
+            ended: utc_stamp(now.at),
+            reason: format!("{label} has room again"),
+        });
+        self.untold.push(Tell::Room);
+    }
+
+    /// A person or the controller has the role serve there. That is one write, whatever
+    /// the rule has not done yet, so no bridge sees a place between the two. The pin is in
+    /// the document already. Nothing may be untold.
+    fn taken_to(&self, now: &Now<'_>, to: usize, cause: &str, reason: &str, request: &str) -> Self {
+        let there = &now.spots[to];
+        let place = &there.place;
+        let mut next = self.clone();
+        now.role.clone_into(&mut next.role);
+        if self.place.is(&place.account, &place.model) && self.place.host == place.host {
+            next.place = place.clone();
+            next.cause = cause.into();
+            next.reason = single_line(reason, REASON);
+            next.rules = now.rules;
+            next.asked = None;
+            match next.waits.take() {
+                Some(waits) if there.open() => next.end_wait(now, waits, &there.label),
+                Some(waits) => next.waits = Some(now.wait(next.pin.as_ref(), waits.since)),
+                None if there.closed() => next.begin_wait(now, utc_stamp(now.at)),
+                None => (),
+            }
+        } else {
+            next = next.moved(now, to, cause, reason, !there.open());
+        }
+        next.request = Some(request.into());
+        next
+    }
+
     /// What the rule makes of it, if that is another document. Nothing may be untold.
     fn next(&self, now: &Now<'_>) -> Option<Self> {
         let leave = now.margins.leave_pct;
+        let own = Self {
+            role: now.role.into(),
+            ..self.clone()
+        };
         let Some(at) = now.find(&self.place.account, &self.place.model) else {
             // The pin was for that place, so it ends.
-            let kept = Self {
-                pin: None,
-                ..self.clone()
-            };
+            let own = Self { pin: None, ..own };
             let why = format!("the row no longer has {}", self.place.named());
             let to = now.choice();
-            return Some(kept.moved(now, to.unwrap_or(0), "rules", &why, to.is_none()));
+            return Some(own.moved(now, to.unwrap_or(0), "rules", &why, to.is_none()));
         };
         let here = &now.spots[at];
         // A role that waits needs room here again. One that serves leaves only for a
@@ -494,17 +576,12 @@ impl Record {
             let why = format!("{} is on {} now", self.place.account, here.place.host);
             if let Some(to) = elsewhere {
                 let why = format!("{why}; {}", here.lacks());
-                return Some(self.moved(now, to, "rules", &why, false));
+                return Some(own.moved(now, to, "rules", &why, false));
             }
             return Some(Self {
                 asked: self.asked.clone(),
-                ..self.moved(now, at, "rules", &why, stuck)
+                ..own.moved(now, at, "rules", &why, stuck)
             });
-        }
-        let mut next = self.clone();
-        if here.place.effort != self.place.effort {
-            next.place.effort.clone_from(&here.place.effort);
-            next.rules = now.rules;
         }
         if let Some(to) = elsewhere {
             let there = &now.spots[to];
@@ -514,37 +591,13 @@ impl Record {
             } else if let Some(w) = there.tightest().filter(|_| !there.over(leave)) {
                 why += &format!("; {} has {:.2}% of its stop left", there.label, w.left());
             }
-            return Some(next.moved(now, to, here.cause(), &why, false));
+            return Some(own.moved(now, to, here.cause(), &why, false));
         }
-        if stuck {
-            match &self.waits {
-                None => {
-                    next.rules = now.rules;
-                    next.begin_wait(now, utc_stamp(now.at));
-                }
-                Some(waits) => {
-                    let new = now.wait(self.pin.as_ref(), waits.since.clone());
-                    // The figures in the reason move with each reading. Only a new first
-                    // place or time is worth a write.
-                    if new.first != waits.first {
-                        next.rules = now.rules;
-                        next.waits = Some(new);
-                    }
-                }
-            }
-        } else if let Some(waits) = next.waits.take() {
-            next.rules = now.rules;
-            next.waited = Some(Waited {
-                since: waits.since,
-                ended: utc_stamp(now.at),
-                reason: format!("{} has room again", here.label),
-            });
-            next.untold.push(Tell::Room);
-        } else if self.pin.is_none() {
-            if !here.unread && !here.over(leave) {
+        if !stuck && self.waits.is_none() && self.pin.is_none() {
+            if here.open() && !here.over(leave) {
                 let more = |s: &Spot| s.open() && s.over(leave);
                 if let Some(to) = now.spots.iter().position(more) {
-                    return Some(next.moved(now, to, "margin", &here.figures(), false));
+                    return Some(own.moved(now, to, "margin", &here.figures(), false));
                 }
             }
             // The controller's ask keeps it from going back, and from nothing else.
@@ -553,10 +606,25 @@ impl Record {
                 && let Some(to) = now.spots[..at].iter().position(back)
             {
                 let why = now.spots[to].figures();
-                return Some(next.moved(now, to, "back", &why, false));
+                return Some(own.moved(now, to, "back", &why, false));
             }
         }
-        (next != *self).then_some(next)
+        // It stays. A move above has the place before as it was, with its old effort.
+        let mut next = own;
+        next.place.effort.clone_from(&here.place.effort);
+        match next.waits.take() {
+            // Also a new explanation, such as after a release. It is no new wait.
+            Some(waits) if stuck => {
+                next.waits = Some(now.wait(self.pin.as_ref(), waits.since));
+            }
+            Some(waits) => next.end_wait(now, waits, &here.label),
+            None if stuck => next.begin_wait(now, utc_stamp(now.at)),
+            None => (),
+        }
+        (next != *self).then(|| Self {
+            rules: now.rules,
+            ..next
+        })
     }
 
     /// The event that says this, by its id, and its line for the controller. All of it is

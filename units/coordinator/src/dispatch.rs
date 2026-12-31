@@ -3756,6 +3756,17 @@ impl Unit for Dispatch {
             .take_step(ctx.hub.as_ref(), req, ov)
             .await
     }
+    async fn answer_or_later(
+        &self,
+        ctx: &Ctx,
+        req: &Message,
+        reply: Reply,
+    ) -> Result<bool, HubError> {
+        if crate::place::open(req, &reply) {
+            return Ok(false);
+        }
+        self.answer(ctx, req, reply).await.map(|()| true)
+    }
     async fn way_or_later(&self, ctx: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
         if !crate::place::WAYS.contains(&ov.way.as_str()) {
             return Some(self.way(ctx, req, ov).await);

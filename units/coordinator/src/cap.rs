@@ -537,7 +537,7 @@ impl Pool<'_> {
     }
 
     /// The same without the place of this one.
-    fn seats_but(&self, without: Option<&str>) -> Counts {
+    pub(crate) fn seats_but(&self, without: Option<&str>) -> Counts {
         let mut counts = Counts::default();
         for seat in &self.rules.seat {
             if let (Some(account), Some(model)) = (&seat.account, &seat.model)

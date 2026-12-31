@@ -691,3 +691,329 @@ async fn the_operators_commands_pin_and_release_a_role() {
     }
     rig.clean();
 }
+
+impl Rig {
+    async fn asked(&self, m: &Message) -> Reply {
+        dispatch().request(&self.ctx, m).await
+    }
+
+    /// Every account is spent, and the first to reset is the architect's own.
+    async fn full(&self) {
+        self.looked(async {
+            self.used(A, 100.0, 10.0, Some(3600)).await;
+            self.used(B, 100.0, 10.0, Some(7200)).await;
+            self.used(C, 100.0, 10.0, Some(9000)).await;
+        })
+        .await;
+    }
+
+    /// The reading of this account is too old to say anything.
+    async fn unread(&self, (_, key): (&str, &str)) {
+        revise(&self.p, "usage", key, |r| {
+            r["observed_at"] = json!("20250101T000000Z");
+            r["collected_at"] = json!("20250101T000000Z");
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_pin_to_a_place_with_no_room_or_no_reading_waits_from_its_own_write() {
+    let rig = Rig::new().await;
+    rig.unread(C).await;
+    done(rig.way(&pin("ov-1", C.0, GPT)).await);
+    let doc = rig.doc(ARCHITECT).await;
+    assert_eq!(rig.at(ARCHITECT).await, is(C.0, 2, "pin"));
+    assert!(doc["waits"].is_object(), "{doc}");
+    assert_eq!(
+        rig.ids("evt.coordinator.place"),
+        ["place-moved-architect-2", "place-waits-architect-1"]
+    );
+    rig.looked(rig.used(C, 10.0, 10.0, None)).await;
+    let doc = rig.doc(ARCHITECT).await;
+    assert!(doc.get("waits").is_none(), "{doc}");
+
+    // Where it is, a stop that no look has seen yet counts too.
+    rig.used(C, 100.0, 10.0, None).await;
+    done(rig.way(&pin("ov-2", C.0, GPT)).await);
+    let doc = rig.doc(ARCHITECT).await;
+    assert_eq!((&doc["number"], &doc["wait"]), (&json!(2), &json!(2)));
+    assert!(doc["waits"].is_object(), "{doc}");
+    rig.clean();
+}
+
+#[tokio::test]
+async fn a_look_with_older_rules_clears_no_pin_that_newer_ones_allowed() {
+    let rig = Rig::new().await;
+    rig.looked(rig.rules(|r| {
+        r["seat"][0]["then"].as_array_mut().unwrap().pop();
+    }))
+    .await;
+    // The look has read the rules, and not yet the place.
+    let gate = rig.p.hub.gate("get:doc.coordinator.allowances");
+    rig.used(A, 11.0, 10.0, None).await;
+    rig.p.clock.advance(seconds(5));
+    gate.reached().await;
+    rig.rules(|r| {
+        let then = r["seat"][0]["then"].as_array_mut().unwrap();
+        then.push(json!({"account":C.0,"model":GPT}));
+    })
+    .await;
+    done(rig.way(&pin("ov-1", C.0, GPT)).await);
+    gate.open();
+    rig.looked(async {}).await;
+    assert_eq!(rig.at(ARCHITECT).await, is(C.0, 2, "pin"));
+    assert_eq!(rig.doc(ARCHITECT).await["pin"]["request"], "ov-1");
+    rig.clean();
+}
+
+#[tokio::test]
+async fn an_ask_whose_answer_is_lost_is_answered_as_it_was_taken() {
+    let rig = Rig::new().await;
+    let m = ask("move-1", B.0, OPUS);
+    for _ in 0..Tuning::default().step_tries {
+        rig.p.hub.cut("doc.coordinator.move.move-1", 0);
+    }
+    // It is taken and has no answer yet, so none goes out.
+    let reply = rig.asked(&m).await;
+    assert_eq!(reply.state, State::Accepted);
+    let given = dispatch().answer_or_later(&rig.ctx, &m, reply).await;
+    assert!(!given.unwrap());
+    assert_eq!(rig.at(ARCHITECT).await, is(B.0, 2, "asked"));
+
+    // The role follows the account to another host, with another number.
+    rig.looked(async {
+        revise(&rig.p, "usage", B.1, |r| r["host"] = json!("host-b")).await;
+        rig.rules(|r| r["accounts"][B.0]["host"] = json!("host-b"))
+            .await;
+    })
+    .await;
+    assert_eq!(rig.at(ARCHITECT).await, is(B.0, 3, "rules"));
+    assert!(rig.doc(ARCHITECT).await["asked"].is_object());
+    let again = rig.asked(&m).await;
+    assert_eq!(again.value, Some(json!({"number":2})));
+    assert_eq!(rig.at(ARCHITECT).await, is(B.0, 3, "rules"));
+    rig.clean();
+}
+
+#[tokio::test]
+async fn what_was_taken_is_answered_done_also_when_the_row_is_gone() {
+    let rig = Rig::new().await;
+    let first = pin("ov-1", C.0, GPT);
+    let changed = done(rig.way(&first).await);
+    rig.rules(|r| {
+        r["seat"].as_array_mut().unwrap().remove(0);
+    })
+    .await;
+    assert_eq!(done(rig.way(&first).await), changed);
+    let why = refused(rig.way(&pin("ov-2", A.0, OPUS)).await);
+    assert!(why.contains("there is no standing role architect"), "{why}");
+    rig.clean();
+}
+
+#[tokio::test]
+async fn an_ask_ends_a_wait_in_one_move_to_the_place_that_it_names() {
+    let rig = Rig::new().await;
+    rig.full().await;
+    // Two places have room, and no look has seen it.
+    rig.used(B, 10.0, 10.0, None).await;
+    rig.used(C, 10.0, 10.0, None).await;
+    let reply = rig.asked(&ask("move-1", C.0, GPT)).await;
+    assert_eq!(reply.value, Some(json!({"number":2})));
+    assert_eq!(rig.at(ARCHITECT).await, is(C.0, 2, "asked"));
+    assert_eq!(rig.doc(ARCHITECT).await["request"], "move-1");
+    let mut moves = rig.ids("evt.coordinator.place");
+    moves.retain(|id| id.starts_with("place-moved-architect"));
+    assert_eq!(moves, ["place-moved-architect-2"]);
+    rig.clean();
+}
+
+#[tokio::test]
+async fn a_pin_over_a_place_that_the_rules_dropped_is_one_move() {
+    let rig = Rig::new().await;
+    rig.rules(|r| {
+        r["seat"][0]["account"] = json!(B.0);
+        r["seat"][0]["then"] = json!([{"account":C.0,"model":GPT}]);
+    })
+    .await;
+    done(rig.way(&pin("ov-1", C.0, GPT)).await);
+    assert_eq!(rig.at(ARCHITECT).await, is(C.0, 2, "pin"));
+    assert_eq!(rig.doc(ARCHITECT).await["from"]["account"], A.0);
+    rig.clean();
+}
+
+#[tokio::test]
+async fn a_pin_alone_changes_the_state_of_the_accounts() {
+    let rig = Rig::new().await;
+    rig.looked(rig.rules(|r| r["accounts"][B.0]["workers"] = json!(1)))
+        .await;
+    let hub = rig.ctx.hub.clone();
+    let watching = tokio::spawn(async move {
+        match hgl_ai_coordinator::watch_accounts(hub, Live::default(), Default::default()).await {}
+    });
+    let open = |hub: &MemoryHub, open: bool| {
+        let key = "doc.coordinator.accounts";
+        let last = hub.writes().into_iter().rfind(|w| w.name == key);
+        last.is_some_and(|w| w.value["accounts"][B.0]["open"] == open)
+    };
+    rig.p.hub.until(|hub| open(hub, true)).await;
+    done(rig.way(&pin("ov-1", B.0, OPUS)).await);
+    rig.p.clock.advance(seconds(5));
+    rig.p.hub.until(|hub| open(hub, false)).await;
+    watching.abort();
+}
+
+#[tokio::test]
+async fn a_move_that_is_not_told_yet_has_its_place_already() {
+    let rig = Rig::new().await;
+    rig.looked(rig.rules(|r| r["accounts"][B.0]["workers"] = json!(1)))
+        .await;
+    rig.p.hub.cut("evt.coordinator.place", 0);
+    rig.looked(async {
+        rig.used(A, 100.0, 10.0, None).await;
+        rig.used(C, 100.0, 10.0, None).await;
+    })
+    .await;
+    // The architect took the one place there, so the controller did not.
+    assert_eq!(rig.at(ARCHITECT).await, is(B.0, 2, "spent"));
+    let doc = rig.doc(CONTROLLER).await;
+    assert_eq!(doc["place"]["account"], C.0);
+    assert!(doc["waits"].is_object(), "{doc}");
+}
+
+#[tokio::test]
+async fn a_note_is_owed_until_there_is_one_controller() {
+    let rig = Rig::new().await;
+    rig.looked(async {
+        rig.rules(|r| r["seat"][1]["role"] = json!("designer"))
+            .await;
+        rig.used(A, 100.0, 10.0, None).await;
+    })
+    .await;
+    assert_eq!(
+        rig.ids("evt.coordinator.place"),
+        ["place-moved-architect-2"]
+    );
+    assert!(rig.sent("note.place").is_empty());
+    assert_eq!(rig.doc(ARCHITECT).await["untold"], json!(["moved"]));
+    assert_eq!(rig.doc(CONTROLLER).await["role"], "designer");
+    rig.looked(rig.rules(|r| r["seat"][1]["role"] = json!("controller")))
+        .await;
+    assert_eq!(rig.ids("note.place"), ["note-place-moved-architect-2"]);
+    assert!(rig.doc(ARCHITECT).await.get("untold").is_none());
+    assert_eq!(rig.doc(CONTROLLER).await["role"], "controller");
+    rig.clean();
+}
+
+#[tokio::test]
+async fn a_move_is_told_after_its_row_is_gone() {
+    let mut rig = Rig::new().await;
+    rig.p.hub.cut("evt.coordinator.place", 0);
+    rig.next_look(rig.used(A, 100.0, 10.0, None)).await;
+    rig.p.hub.until(|hub| numbered(hub, ARCHITECT, 2)).await;
+    rig.stop();
+    rig.rules(|r| {
+        r["seat"].as_array_mut().unwrap().remove(0);
+    })
+    .await;
+    rig.start();
+    rig.looked(async {}).await;
+    rig.looked(async {}).await;
+    assert_eq!(
+        rig.ids("evt.coordinator.place"),
+        ["place-moved-architect-2"]
+    );
+    assert_eq!(rig.ids("note.place"), ["note-place-moved-architect-2"]);
+    assert!(rig.doc(ARCHITECT).await.get("untold").is_none());
+    rig.clean();
+}
+
+#[tokio::test]
+async fn a_list_with_a_fault_leaves_its_role_where_it_is() {
+    let faults: [(fn(&mut Value), &str); 3] = [
+        (
+            |r| r["seat"][0]["account"] = json!("gone"),
+            "no such account",
+        ),
+        (
+            |r| r["seat"][0]["then"][1]["model"] = json!("gone"),
+            "no such model",
+        ),
+        (
+            |r| r["seat"][0]["then"][0]["account"] = json!(A.0),
+            "stands twice",
+        ),
+    ];
+    for (fault, why) in faults {
+        let rig = Rig::new().await;
+        rig.rules(fault).await;
+        // The look goes on to the other role.
+        rig.used(A, 100.0, 10.0, None).await;
+        rig.used(C, 100.0, 10.0, None).await;
+        rig.p.clock.advance(seconds(5));
+        rig.p.hub.until(|hub| numbered(hub, CONTROLLER, 2)).await;
+        assert_eq!(rig.at(ARCHITECT).await, is(A.0, 1, "start"), "{why}");
+        let said = refused(rig.way(&pin("ov-1", B.0, OPUS)).await);
+        assert!(said.contains(why), "{said}");
+    }
+}
+
+#[tokio::test]
+async fn a_move_names_the_place_before_as_it_was() {
+    let rig = Rig::new().await;
+    rig.looked(async {
+        rig.rules(|r| r["seat"][0]["effort"] = json!("low")).await;
+        rig.used(A, 100.0, 10.0, None).await;
+    })
+    .await;
+    assert_eq!(rig.at(ARCHITECT).await, is(B.0, 2, "spent"));
+    assert_eq!(rig.doc(ARCHITECT).await["from"]["effort"], "high");
+    rig.clean();
+}
+
+#[tokio::test]
+async fn a_release_changes_what_the_wait_says_and_begins_no_other() {
+    let rig = Rig::new().await;
+    done(rig.way(&pin("ov-1", A.0, OPUS)).await);
+    rig.full().await;
+    let doc = rig.doc(ARCHITECT).await;
+    assert!(doc["waits"]["reason"].as_str().unwrap().contains("pinned"));
+    let shown = place::show(rig.ctx.hub.as_ref(), "architect")
+        .await
+        .unwrap();
+    let since = doc["waits"]["since"].as_str().unwrap();
+    assert!(shown.text.contains(&format!(" since {since}\n")));
+
+    let read = rig.revision(ARCHITECT).await;
+    done(rig.way(&release("ov-2", read)).await);
+    rig.looked(async {}).await;
+    let after = rig.doc(ARCHITECT).await;
+    let reason = after["waits"]["reason"].as_str().unwrap();
+    assert!(!reason.contains("pinned"), "{reason}");
+    assert_eq!(after["waits"]["first"], doc["waits"]["first"]);
+    assert_eq!(after["waits"]["since"], doc["waits"]["since"]);
+    assert_eq!(after["wait"], 1);
+    rig.clean();
+}
+
+#[tokio::test]
+async fn a_time_is_named_only_where_it_brings_room() {
+    let rig = Rig::new().await;
+    let until = utc_stamp(rig.ctx.hub.clock().now() + seconds(600));
+    // The hold on the first place ends soon, and no reading says what is left there.
+    rig.looked(async {
+        rig.unread(A).await;
+        rig.used(B, 100.0, 10.0, Some(7200)).await;
+        rig.used(C, 100.0, 10.0, None).await;
+        rig.rules(|r| {
+            r["dispatch_hold"]["holds"] = json!([{"id":9,"by":"operator",
+                "at":"20261218T170000Z","reason":"disk check","until":until,
+                "covers":{"kind":"account","account":A.0}}]);
+        })
+        .await;
+    })
+    .await;
+    let first = &rig.doc(ARCHITECT).await["waits"]["first"];
+    assert_eq!(first["account"], B.0, "{first}");
+    rig.clean();
+}
