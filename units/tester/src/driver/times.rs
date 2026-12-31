@@ -238,8 +238,9 @@ mod tests {
         // A synthesized build-only packed test uses timings from the same build only, while a
         // recipe step on another gate build still sees the unit-wide timing.
         let build_only = BTreeSet::from(["probe".into()]);
+        let custom = runs.iter().find(|run| run["kind"] == "custom").unwrap();
         assert_eq!(
-            times.for_recipe(&runs[10], &recipe, &build_only, 1),
+            times.for_recipe(custom, &recipe, &build_only, 1),
             BTreeMap::from([
                 ("probe".into(), 10),
                 ("quick".into(), 60_000),
