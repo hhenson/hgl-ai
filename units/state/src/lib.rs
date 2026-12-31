@@ -727,8 +727,12 @@ struct Picture {
     // The builds that have a result, or whose PR closed while they ran. Progress can
     // be delivered after that, also once the PR is open again.
     ended_builds: BTreeSet<String>,
-    // By place, the builds that ended after that event with no entry that says so.
-    over_at: BTreeMap<u64, BTreeSet<String>>,
+    // The builds whose result a skip leaves out: nothing else may end them. A skip or an
+    // unskip reads everything, which finds them again.
+    skipped_ends: BTreeSet<String>,
+    // By place, the builds that ended after that event with no entry that says so, each
+    // with the time of its end.
+    over_at: BTreeMap<u64, BTreeMap<String, String>>,
     usual: usual::Usual,
     #[serde(skip)]
     days: days::Days,
@@ -1144,14 +1148,18 @@ impl Picture {
                 Arc::make_mut(thread).fold(&t, e, &mut changes);
             }
         }
-        for id in self.over_at.get(&self.through).cloned().unwrap_or_default() {
+        // Also one whose own event this read left out.
+        let later = self.over_at.split_off(&(self.through + 1));
+        let due = std::mem::replace(&mut self.over_at, later);
+        for (id, at) in due.into_values().flatten() {
+            let end = Event::new(e.msg, at.max(e.at.clone()));
             let key = ("builder".to_owned(), id.clone());
             for t in self.running.remove(&key).into_iter().flatten() {
                 if let Some(work) = self.work.get_mut(&t)
                     && let Some(step) =
-                        Arc::make_mut(work).end_build(&t, &id, e, &self.fleet, &mut changes)
+                        Arc::make_mut(work).end_build(&t, &id, &end, &self.fleet, &mut changes)
                 {
-                    self.usual.add(&t.repo, step, e);
+                    self.usual.add(&t.repo, step, &end);
                 }
             }
             self.ended_builds.insert(id);
@@ -1551,7 +1559,12 @@ async fn replay(
     // discover again. Each such pass removes at least one event permanently
     // from this replay. No rows are published until the links agree.
     let mut looked = before.is_some() || picture.writer == 0;
-    let mut over = BTreeMap::<u64, BTreeSet<String>>::new();
+    let mut over = BTreeMap::<u64, BTreeMap<String, String>>::new();
+    let left_out = decisions.iter().filter(|(_, (take, ..))| !take);
+    let skipped_ends: BTreeSet<String> = left_out
+        .filter_map(|(id, _)| id.strip_prefix(builds::RESULT).map(str::to_owned))
+        .collect();
+    picture.skipped_ends.clone_from(&skipped_ends);
     loop {
         let mut heads = pipeline::Heads::default();
         let mut ids = BTreeSet::new();
@@ -1595,17 +1608,20 @@ async fn replay(
                 break;
             }
             for build in ended {
-                if let Some((at, msg)) = build.taken()
-                    && !decisions.contains_key(&msg.env.id)
-                    && let Err(n) =
-                        history.binary_search_by_key(&msg.place.seq, |(_, m, ..)| m.place.seq)
-                    && builds::index(hub, &at, &msg).await?
-                {
-                    history.insert(n, (at, msg, true, None));
-                } else {
-                    let place = build.place(&history);
-                    over.entry(place).or_default().insert(build.id);
+                if let Some(msg) = build.taken() {
+                    let seq = msg.place.seq;
+                    match history.binary_search_by_key(&seq, |(_, m, ..)| m.place.seq) {
+                        Err(n) if builds::index(hub, &build.at, msg).await? => {
+                            history.insert(n, (build.at.clone(), msg.clone(), true, None));
+                            continue;
+                        }
+                        // Its delivery did not commit yet, and comes again.
+                        Ok(n) if !history[n].2 && !excluded.contains_key(&msg.env.id) => continue,
+                        _ => {}
+                    }
                 }
+                let place = build.place(&history);
+                over.entry(place).or_default().insert(build.id, build.at);
             }
             total = history.len();
         }
@@ -1613,6 +1629,14 @@ async fn replay(
             writer: picture.writer,
             epoch: std::mem::take(&mut picture.epoch),
             retry_after: picture.retry_after,
+            // Of a build that ended before every event, all progress is late.
+            ended_builds: over
+                .get(&0)
+                .into_iter()
+                .flat_map(BTreeMap::keys)
+                .cloned()
+                .collect(),
+            skipped_ends: skipped_ends.clone(),
             over_at: over.clone(),
             whole: true,
             ..Default::default()

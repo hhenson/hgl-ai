@@ -1,6 +1,6 @@
 //! Execute packed programs with the builder played over the kit's hub.
 use crate::{
-    examples::Examples,
+    examples::{Examples, asked_build},
     lane::Lane,
     service::{Tester, Worker},
 };
@@ -44,34 +44,14 @@ fn fixture(p: &Player, id: &str, name: &str) -> Value {
 }
 /// The builder's record of the build that `event` reports.
 fn build_doc(p: &Player, event: &Value) -> Value {
-    let (mut doc, ask) = (event["body"].clone(), &event["env"]["about"]["ask"]);
     let of = |name| fixture(p, "doc.builder.build.v2", name)["asked"].clone();
+    if event["env"]["about"]["ask"].is_string() {
+        return asked_build(event, &of("ready-worker.json"));
+    }
+    let mut doc = event["body"].clone();
     doc["asked"] = of("gate-pass-replaced.json");
     if event["env"]["about"].is_object() {
         doc["asked"]["request"]["env"]["about"] = event["env"]["about"].clone();
-    }
-    if ask.is_string() {
-        doc["asked"] = of("ready-worker.json");
-        let body = &mut doc["asked"]["request"]["body"];
-        for k in ["purpose", "unit", "test", "for", "head"] {
-            if let Some(v) = event["body"].get(k) {
-                body[k] = v.clone();
-            }
-        }
-        for k in ["repo", "issue"] {
-            body[k] = event["env"]["about"][k].clone();
-        }
-        let env = doc["asked"]["request"]["env"].as_object_mut().unwrap();
-        env.insert("id".into(), ask.clone());
-        let mut about = event["env"]["about"].clone();
-        about.as_object_mut().unwrap().remove("ask");
-        env.insert("about".into(), about);
-        env.remove("seat_parts");
-        for (seat, at) in [("notify", "seat"), ("notify_parts", "seat_parts")] {
-            if let Some(v) = event["body"].get(seat) {
-                env.insert(at.into(), v.clone());
-            }
-        }
     }
     doc
 }

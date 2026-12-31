@@ -13,10 +13,16 @@ pub(super) type Past = (String, Message, bool, Option<u64>);
 /// until then, by a builder that was stopped.
 const EVT_DAYS: i64 = 14;
 
+/// The builder names a result by its build.
+pub(super) const RESULT: &str = "result-";
+
 /// The builder's record of a build, `doc.builder.build.<id>`.
 pub struct Record {
-    ended: bool,
-    ended_at: Option<String>,
+    /// The build that it is of.
+    id: String,
+    /// When it ended, if it has. The contract lets a record leave that out: then when the
+    /// record was last written, which is not before the end.
+    ended: Option<String>,
 }
 /// `None`: there is none. A record that is not of its contract is an error.
 pub async fn record(hub: &dyn Hub, name: &str) -> Result<Option<Record>> {
@@ -28,41 +34,44 @@ pub async fn record(hub: &dyn Hub, name: &str) -> Result<Option<Record>> {
         schema::accepts("doc.builder.build.v2", &v),
         "{name} is no record of a build"
     );
+    let ended = matches!(text(&v["status"]), "pass" | "fail" | "not-run" | "stopped");
+    let stated = v["ended_at"]
+        .as_str()
+        .filter(|at| parse_stamp(at).is_some());
+    let at = || stated.map_or_else(|| utc_stamp(doc.created), str::to_owned);
     Ok(Some(Record {
-        ended: matches!(text(&v["status"]), "pass" | "fail" | "not-run" | "stopped"),
-        ended_at: v["ended_at"].as_str().map(str::to_owned),
+        id: text(&v["id"]).into(),
+        ended: ended.then(at),
     }))
 }
 
 /// A build that has ended.
 pub(super) struct Ended {
     pub id: String,
-    /// The place of its last progress.
-    told: u64,
-    /// Its result with the hub's time of it, also one that state refuses.
-    result: Option<(String, Message)>,
-    ended_at: Option<String>,
+    /// When: the hub's time of the result, else what the record says.
+    pub at: String,
+    /// Its result, also one that state refuses.
+    result: Option<Message>,
 }
 impl Ended {
     /// The result, where state takes it.
-    pub fn taken(&self) -> Option<(String, Message)> {
-        let (at, msg) = self.result.as_ref()?;
-        let valid = Event::new(msg, at.clone()).valid();
-        valid.then(|| (at.clone(), msg.clone()))
+    pub fn taken(&self) -> Option<&Message> {
+        let msg = self.result.as_ref()?;
+        Event::new(msg, self.at.clone()).valid().then_some(msg)
     }
-    /// The place of the last event before the end, on which the end is folded.
+    /// The place of the last event before the end, after which the end is folded. Progress
+    /// can come later than the end, and does not move it. 0: there is none.
     pub fn place(&self, history: &[Past]) -> u64 {
-        let end = self.ended_at.as_deref().and_then(parse_stamp);
-        let before = |at: &str, msg: &Message| match (&self.result, end) {
-            (Some((_, result)), _) => msg.place.seq <= result.place.seq,
-            (None, Some(end)) => parse_stamp(at).is_some_and(|at| at <= end),
-            (None, None) => false,
+        let end = parse_stamp(&self.at);
+        let before = |at: &str, msg: &Message| match &self.result {
+            Some(result) => msg.place.seq <= result.place.seq,
+            None => parse_stamp(at).is_some_and(|at| Some(at) <= end),
         };
         // The fold can still leave out a notice or a turn.
         let folded = |msg: &Message| msg.env.kind != "evt.bridge.note" && !has_note_evidence(msg);
         let mut late = history.iter().rev();
         let last = late.find(|(at, msg, applied, _)| *applied && folded(msg) && before(at, msg));
-        last.map_or(0, |(_, msg, ..)| msg.place.seq).max(self.told)
+        last.map_or(0, |(_, msg, ..)| msg.place.seq)
     }
 }
 
@@ -78,17 +87,19 @@ pub(super) async fn ended(
     let mut all = Vec::new();
     let gone = hub.clock().now() - chrono::Duration::days(EVT_DAYS);
     for ((unit, id), tasks) in &picture.running {
-        if unit != "builder" || picture.ended_builds.contains(id) {
+        let mut shown = tasks.iter().filter_map(|t| picture.work.get(t));
+        if unit != "builder"
+            || picture.ended_builds.contains(id)
+            || picture.skipped_ends.contains(id)
+            || !shown.any(|work| work.shows_build(id))
+        {
             continue;
         }
-        let shown = tasks.iter().filter_map(|t| picture.work.get(t));
-        let Some(told) = shown.filter_map(|work| work.build_told(id)).max() else {
-            continue;
-        };
         // The rows stay as they were where it cannot be told, which is no reason not
         // to start.
         let known = match record(hub, &format!("doc.builder.build.{id}")).await {
-            Ok(known) => known,
+            // One of another build says nothing of this one.
+            Ok(known) => known.filter(|known| known.id == *id),
             Err(e) if unreachable(&e) => return Err(e),
             Err(error) => {
                 tracing::warn!(%id, %error, "cannot read the record of a build");
@@ -96,7 +107,7 @@ pub(super) async fn ended(
             }
         };
         // Without a record only a result tells. To look for one reads all of EVT.
-        if known.as_ref().map_or(!whole, |known| !known.ended) {
+        if known.as_ref().map_or(!whole, |known| known.ended.is_none()) {
             continue;
         }
         let found = match result(hub, id, last).await {
@@ -107,20 +118,16 @@ pub(super) async fn ended(
                 continue;
             }
         };
-        let ended_at = known.and_then(|known| known.ended_at.or(Some(String::new())));
-        let result = match (found, &ended_at) {
-            (Found::Passed(at, msg), _) => Some((at, *msg)),
-            (Found::Nothing, Some(at)) if whole || parse_stamp(at).is_some_and(|at| at < gone) => {
-                None
+        let ended = known.and_then(|known| known.ended);
+        let (at, result) = match (found, ended) {
+            (Found::Passed(at, msg), _) => (at, Some(*msg)),
+            (Found::Nothing, Some(at)) if whole || parse_stamp(&at).is_some_and(|at| at < gone) => {
+                (at, None)
             }
             _ => continue,
         };
-        all.push(Ended {
-            id: id.clone(),
-            told,
-            result,
-            ended_at,
-        });
+        let id = id.clone();
+        all.push(Ended { id, at, result });
     }
     Ok(all)
 }
@@ -134,9 +141,8 @@ enum Found {
     ToCome,
     Nothing,
 }
-/// The builder names a result by its build.
 async fn result(hub: &dyn Hub, id: &str, last: u64) -> Result<Found> {
-    let Some(msg) = hub.fetch(&format!("result-{id}")).await? else {
+    let Some(msg) = hub.fetch(&format!("{RESULT}{id}")).await? else {
         return Ok(Found::Nothing);
     };
     // One of another build says nothing of this one.

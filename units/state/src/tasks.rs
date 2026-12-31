@@ -606,10 +606,8 @@ impl Work {
             .filter(move |((unit, _), p)| unit == "builder" && p.pr == Some(number))
             .map(|((_, id), _)| id.as_str())
     }
-    /// The place of the last progress of a build.
-    pub fn build_told(&self, id: &str) -> Option<u64> {
-        let progress = self.progress.get(&("builder".into(), id.into()))?;
-        progress.row["place"].as_u64()
+    pub fn shows_build(&self, id: &str) -> bool {
+        self.progress.contains_key(&("builder".into(), id.into()))
     }
     fn block(&mut self, e: &Event, on: &str, detail: &str, fleet: &Fleet) {
         let place = e.msg.place.seq;
@@ -1743,7 +1741,8 @@ impl Work {
         }
         self.publish(t, e, fleet, false, out)
     }
-    // A build ended, and no event of it says so. `e` is the last one before that.
+    // A build ended, and no event of it says so. `e` is the last one before that,
+    // with the time of the end.
     pub fn end_build(
         &mut self,
         t: &Task,

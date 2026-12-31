@@ -491,12 +491,16 @@ impl Begun {
     }
     /// The builder's record of the build.
     async fn record(&self, status: &str) {
+        self.record_with(status, |_| ()).await;
+    }
+    async fn record_with(&self, status: &str, edit: impl Fn(&mut Value)) {
         let mut v = example("doc.builder.build.v2", "ready-worker");
         v["id"] = json!(self.id);
         v["status"] = json!(status);
         if status != "running" {
             v["ended_at"] = json!(hgl_ai_kit::clock::utc_stamp(self.clock.now()));
         }
+        edit(&mut v);
         let name = format!("doc.builder.build.{}", self.id);
         let builder = self.bus.connect("builder");
         match builder.doc_get(&name).await.unwrap() {
@@ -622,4 +626,113 @@ async fn a_start_from_the_saved_picture_takes_a_refused_result() {
     assert_eq!(b.state().await, "QUEUED");
     assert_eq!(get(&b.c, ROW).await["folded"]["place"], 2);
     service.stop().await.unwrap();
+}
+
+/// The contract lets a record leave `ended_at` out. The hub's time of the record stands
+/// for it.
+#[tokio::test]
+async fn a_record_without_the_time_of_its_end_ends_its_build() {
+    let b = Begun::new().await;
+    acknowledge_all(&b.bus, 1).await;
+    b.wait(HOUR);
+    let bare = |v: &mut Value| drop(v.as_object_mut().unwrap().remove("ended_at"));
+    b.record_with("pass", bare).await;
+    for (days, state) in [(13, "BUILDING"), (2, "QUEUED")] {
+        b.wait(days * 24 * HOUR);
+        let service = hgl_ai_state::start_with(b.c.hub.clone(), Projector::saving_every(1));
+        service.await.unwrap().stop().await.unwrap();
+        assert_eq!(b.state().await, state, "{days}");
+    }
+    assert_eq!(b.built().await, HOUR);
+}
+
+#[tokio::test]
+async fn a_record_of_another_build_ends_nothing() {
+    let b = Begun::new().await;
+    acknowledge_all(&b.bus, 1).await;
+    b.record_with("pass", |v| v["id"] = json!(LIVE)).await;
+    b.wait(15 * 24 * HOUR);
+    let service = hgl_ai_state::start(b.c.hub.clone()).await.unwrap();
+    assert_eq!(b.state().await, "BUILDING");
+    service.stop().await.unwrap();
+    let new = Projector::saving_as("newer", 1);
+    b.deliver(&new, &b.other("last")).await;
+    assert_eq!(b.state().await, "BUILDING");
+}
+
+/// The last event before the end is the progress itself, and more of it comes after.
+#[tokio::test]
+async fn an_end_keeps_its_own_time() {
+    for recorded in [false, true] {
+        let mut b = Begun::new().await;
+        // It looks at its start only.
+        let old = Projector::saving_every(1);
+        b.deliver(&old, &b.other("before")).await;
+        b.wait(HOUR);
+        if recorded {
+            b.record("pass").await;
+        } else {
+            b.end["body"]["notify"] = Value::Null;
+            b.give(&b.end);
+        }
+        b.wait(HOUR);
+        let [mut late, _] = operators_builds().remove(0);
+        late["env"]["id"] = json!("late");
+        b.deliver(&old, &b.give(&late)).await;
+        assert_eq!(b.state().await, "BUILDING", "{recorded}");
+        let new = Projector::saving_as("newer", 1);
+        b.deliver(&new, &b.other("last")).await;
+        assert_eq!(b.state().await, "QUEUED", "{recorded}");
+        assert_eq!(b.built().await, HOUR, "{recorded}");
+    }
+}
+
+/// Every event of the build is later than its end.
+#[tokio::test]
+async fn progress_after_a_refused_result_never_shows() {
+    let mut b = Begun::new().await;
+    let (bus, _) = MemoryHub::scripted();
+    b.c.hub = Arc::new(bus.connect("state"));
+    b.bus = bus;
+    b.end["body"]["notify"] = Value::Null;
+    b.give(&b.end);
+    let [start, _] = operators_builds().remove(0);
+    let place = b.give(&start);
+    b.deliver(&Projector::saving_every(1), &place).await;
+    let new = Projector::saving_as("newer", 1);
+    b.deliver(&new, &b.other("last")).await;
+    assert_eq!(b.state().await, "QUEUED");
+    let timeline = get(&b.c, "timeline.hgl-ai.2448").await;
+    let mut all = rows(&timeline["rows"]).iter();
+    assert!(all.all(|row| row["state"] != "BUILDING"), "{timeline}");
+}
+
+/// A skip leaves the result out, so neither the result nor the record ends the build.
+#[tokio::test]
+async fn a_skipped_result_does_not_end_its_build() {
+    for refused in [false, true] {
+        let mut b = Begun::new().await;
+        if refused {
+            b.end["body"]["notify"] = Value::Null;
+        }
+        let p = Projector::saving_every(1);
+        let end = b.give(&b.end);
+        if !refused {
+            b.deliver(&p, &end).await;
+            assert_eq!(b.state().await, "QUEUED");
+        }
+        b.record("pass").await;
+        let mut skip = skip_first();
+        skip["body"]["item"]["id"] = b.end["env"]["id"].clone();
+        skip["body"]["aside"] = b.end["env"]["id"].clone();
+        b.deliver(&p, &b.give(&skip)).await;
+        assert_eq!(b.state().await, "BUILDING", "{refused}");
+        acknowledge_all(&b.bus, 2).await;
+        b.wait(15 * 24 * HOUR);
+        let counted = rejection::RejectOnce::new(b.c.hub.clone());
+        let service = hgl_ai_state::start_with(counted.clone(), Projector::saving_every(1));
+        service.await.unwrap().stop().await.unwrap();
+        assert_eq!(b.state().await, "BUILDING", "{refused}");
+        assert!(!saved::entries(&counted).contains(&1), "{refused}");
+    }
 }

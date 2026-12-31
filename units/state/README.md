@@ -330,10 +330,14 @@ has its result by the ID `result-<id>`:
 - A result that state takes now gets its entry at its own place. At the end of EVT it must
   be one that state's consumer has acknowledged: any other is still to be delivered.
 - Where state refuses the result again, or EVT has none and the record says that the build
-  has ended, there is no entry. The end is then folded on the last event before it: before
-  the place of the result, or before `ended_at` of the record.
-- A result that names another build counts as none. With no result and no record that says
-  that it ended, the build goes on.
+  has ended, there is no entry. The end is then folded after the last event before it, and
+  keeps its own time: the hub's time of the result, or `ended_at` of the record. A record
+  without `ended_at` counts from when it was last written. Progress after the end is late
+  and does not move it.
+- A result or a record that names another build counts as none. With no result and no
+  record that says that it ended, the build goes on.
+- A result that a skip leaves out does not end the build, and then its record does not
+  either. An unskip gives the result again.
 
 The history is then folded once more from memory. After a new entry the saved picture of
 another fold does not fit the index, so a way back reads everything once.
