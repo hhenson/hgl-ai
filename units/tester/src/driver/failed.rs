@@ -210,3 +210,37 @@ fn reporting_reads_only_the_logs_it_uses() {
         }
     }
 }
+
+#[test]
+fn the_complete_failure_including_block_lengths_fits_one_reply() {
+    let limits = Failed {
+        failed_lines: 1000,
+        ..Default::default()
+    };
+    let line = format!("error: {}\n", "x".repeat(78));
+    let log = line.repeat(750);
+    let mut test = of_step("suite", String::new(), 0..log.len() as u64);
+    show(
+        &limits,
+        log.as_bytes(),
+        vec![&mut test],
+        "RUN",
+        "suite",
+        false,
+    );
+
+    let message = &test.message;
+    assert!(message.len() <= 64 << 10, "{} bytes", message.len());
+    let (body, footer) = message.rsplit_once('\n').unwrap();
+    let count = body.lines().count();
+    assert!((1..750).contains(&count));
+    assert_eq!(body, line.repeat(count).trim_end());
+    assert_eq!(
+        footer,
+        format!(
+            "[reasons 750, shown {count}; parser 0; block lines {}; left out: passed lines 0, warnings 0; output: `hgl-ai test log RUN --step suite --bytes 0-64500`]",
+            vec!["1"; count].join(",")
+        )
+    );
+    assert!(message.len() + line.len() + 2 > 64 << 10);
+}

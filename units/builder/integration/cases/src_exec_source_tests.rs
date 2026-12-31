@@ -52,7 +52,7 @@ fn a_real_archive_is_extracted_and_installed() {
             &cancel,
         ),
     };
-    let c = claim(&f.dir.path().join("build/hgl-ai-sources")).unwrap();
+    let c = claim(&f.dir.path().join("build/hgl-ai-sources"), &src.sha256).unwrap();
     let env = stage(
         std::slice::from_ref(&src),
         &Store::PerBuild {

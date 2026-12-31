@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "step.v3: One build step of recipe.toml read as JSON. It accepts every step.v2 value and keeps its reader checks for ordinary needs. A step dependency must name an earlier step.",
+  "type": "object",
+  "properties": {
+    "name": {"$ref": "step.v2.schema.json#/properties/name"},
+    "run": {"$ref": "step.v2.schema.json#/properties/run"},
+    "cwd": {"$ref": "step.v2.schema.json#/properties/cwd"},
+    "env": {"$ref": "step.v2.schema.json#/properties/env"},
+    "platforms": {"$ref": "step.v2.schema.json#/properties/platforms"},
+    "arch": {"$ref": "step.v2.schema.json#/properties/arch"},
+    "on": {"$ref": "step.v2.schema.json#/properties/on"},
+    "paths": {"$ref": "step.v2.schema.json#/properties/paths"},
+    "memcap_gb": {"$ref": "step.v2.schema.json#/properties/memcap_gb"},
+    "parallel_safe": {"$ref": "step.v2.schema.json#/properties/parallel_safe"},
+    "memory_per_job_mib": {"$ref": "step.v2.schema.json#/properties/memory_per_job_mib"},
+    "job_budget_mib": {"$ref": "step.v2.schema.json#/properties/job_budget_mib"},
+    "jobs": {"$ref": "step.v2.schema.json#/properties/jobs"},
+    "min_jobs": {"$ref": "step.v2.schema.json#/properties/min_jobs"},
+    "cargo_group": {"$ref": "step.v2.schema.json#/properties/cargo_group"},
+    "cxx_cache": {"$ref": "step.v2.schema.json#/properties/cxx_cache"},
+    "address_limit": {"$ref": "step.v2.schema.json#/properties/address_limit"},
+    "sockets": {"$ref": "step.v2.schema.json#/properties/sockets"},
+    "terminal": {"$ref": "step.v2.schema.json#/properties/terminal"},
+    "macos_debug": {"$ref": "step.v2.schema.json#/properties/macos_debug"},
+    "time": {"$ref": "step.v2.schema.json#/properties/time"},
+    "parser": {"$ref": "step.v2.schema.json#/properties/parser"},
+    "compile": {"$ref": "step.v2.schema.json#/properties/compile"},
+    "needs": {
+      "description": "In addition to step.v2 needs, accept resource:NAME or resource:NAME/MODE as in file.tester.tests.v3. Select the named mode for the build platform. Without MODE the name must select exactly one mode on that platform. Two modes of one name cannot share a step. Supply the verified directory in HGL_AI_RESOURCE_<NAME> with NAME in uppercase.",
+      "type": "array",
+      "items": {"type": "string", "pattern": "^(((sdk|tool|step|source|git):)?[A-Za-z0-9_.+-]+|resource:[a-z0-9][a-z0-9_]{0,39}(/[a-z0-9][a-z0-9_.-]{0,39})?)$"}
+    },
+    "artifacts": {"$ref": "step.v2.schema.json#/properties/artifacts"},
+    "patterns": {"$ref": "step.v2.schema.json#/properties/patterns"},
+    "target": {"$ref": "step.v2.schema.json#/properties/target"},
+    "package": {"$ref": "step.v2.schema.json#/properties/package"}
+  },
+  "required": ["name", "run"]
+}

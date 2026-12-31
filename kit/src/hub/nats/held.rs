@@ -297,11 +297,6 @@ impl<B: Bucket> Source for Following<B> {
     }
 }
 
-/// How often the connection was made. It is counted before the new one carries anything.
-fn connects(conn: &Conn) -> u64 {
-    conn.client.statistics().connects.load(Ordering::SeqCst)
-}
-
 /// The bucket on the hub.
 struct Kept {
     conn: Arc<Conn>,

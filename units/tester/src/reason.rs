@@ -738,7 +738,7 @@ impl Choice {
                     self.before, self.warnings
                 ));
             }
-            return message.join("\n");
+            return fit(message.join("\n"));
         }
         if !last.is_empty() {
             message.push(LAST.into());
@@ -751,7 +751,7 @@ impl Choice {
             self.passed,
             self.warnings
         ));
-        message.join("\n")
+        fit(message.join("\n"))
     }
 }
 
@@ -777,10 +777,41 @@ static REASONS: LazyLock<Regex> = LazyLock::new(|| {
 static NO_REASON: LazyLock<Regex> =
     LazyLock::new(|| regex(r"^(\[no reason found; lines before these )(\d+)(;.*\])$"));
 
+/// Selection estimates the cost of log lines. Masking, the parser lead and the
+/// footer change it. Only on overflow, find the most lines that fit with their
+/// updated footer. The bounded first line and log command fit on their own.
+pub(crate) fn fit(message: String) -> String {
+    if message.len() <= MAX as usize {
+        return message;
+    }
+    let lines: Vec<_> = message.split('\n').collect();
+    let mut low = 0;
+    let mut high = lines.len().saturating_sub(2);
+    let mut best = None;
+    while low < high {
+        let mid = low.midpoint(high);
+        let Some(candidate) = reduce(&lines, |_| mid) else {
+            break;
+        };
+        if candidate.len() <= MAX as usize {
+            best = Some(candidate);
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    best.unwrap_or_else(|| cut(message, MAX as usize))
+}
+
 /// Keep the first line and footer. Halve the rest from the end for reasons, from the
 /// start for other output. A partial block still counts, with only its remaining lines.
 pub(crate) fn shorten(message: &str) -> Option<String> {
     let lines: Vec<_> = message.split('\n').collect();
+    reduce(&lines, |n| n / 2)
+}
+
+/// `keep` chooses how many of the lines between the first and the footer survive.
+fn reduce(lines: &[&str], keep: impl FnOnce(usize) -> usize) -> Option<String> {
     let (first, rest) = lines.split_first()?;
     let (footer, shown) = rest.split_last()?;
     if let Some(c) = REASONS.captures(footer) {
@@ -788,7 +819,7 @@ pub(crate) fn shorten(message: &str) -> Option<String> {
             return None;
         }
         let parser = c[2].parse::<usize>().ok()?;
-        let mut kept = &lines[..1 + shown.len() / 2];
+        let mut kept = &lines[..1 + keep(shown.len())];
         let mut room = kept.len() - parser;
         let mut lengths = Vec::new();
         for size in c[3].split(',').take_while(|s| *s != "-") {
@@ -810,7 +841,7 @@ pub(crate) fn shorten(message: &str) -> Option<String> {
         if shown.is_empty() {
             return None;
         }
-        let gone = shown.len().div_ceil(2);
+        let gone = shown.len() - keep(shown.len());
         let before = c[2].parse::<usize>().ok()?.checked_add(gone)?;
         let closing = format!("{}{before}{}", &c[1], &c[3]);
         return Some(
@@ -819,7 +850,7 @@ pub(crate) fn shorten(message: &str) -> Option<String> {
                 .join("\n"),
         );
     }
-    let kept = &rest[rest.len().div_ceil(2)..];
+    let kept = &rest[rest.len() - keep(rest.len())..];
     Some([&[*first], kept].concat().join("\n"))
 }
 

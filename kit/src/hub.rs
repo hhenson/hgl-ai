@@ -68,6 +68,26 @@ fn check_message_stream(place: &Place) -> Result<()> {
     Ok(())
 }
 
+/// Zero would be no limit at all.
+fn check_limit(what: &str, limit: std::time::Duration) -> Result<()> {
+    if limit.is_zero() {
+        return Err(HubError::Invalid(format!("{what} of a note reader is 0")));
+    }
+    Ok(())
+}
+
+/// The filters of an inbox of `seat` that ends after `idle`.
+fn expiring_note_filters(seat: &Seat, idle: std::time::Duration) -> Result<Vec<String>> {
+    check_limit("the idle time", idle)?;
+    seat.note_filters().map_err(HubError::Invalid)
+}
+
+/// The filters of an inbox of the control seat `name` that ends after `idle`.
+fn expiring_control_filters(name: &str, idle: std::time::Duration) -> Result<Vec<String>> {
+    check_limit("the idle time", idle)?;
+    control_inbox_filters(name)
+}
+
 fn check_inbox_filters(durable: &str, existing: &[String], wanted: &[String]) -> Result<()> {
     // An inbox has at most three subjects, each distinct.
     if existing.len() != wanted.len() || !wanted.iter().all(|f| existing.contains(f)) {
@@ -79,7 +99,7 @@ fn check_inbox_filters(durable: &str, existing: &[String], wanted: &[String]) ->
 }
 
 /// The note subjects of a control seat and of all its topics.
-fn control_inbox_filters(name: &str) -> Result<Vec<String>> {
+pub fn control_inbox_filters(name: &str) -> Result<Vec<String>> {
     let seat = Seat::Control { name: name.into() };
     let mut filters = seat.note_filters().map_err(HubError::Invalid)?;
     let token = key_token(name).map_err(HubError::Invalid)?;
@@ -1298,6 +1318,72 @@ pub trait Hub: Send + Sync {
         Err(HubError::Invalid("note inboxes are unsupported".into()))
     }
 
+    /// [`Self::note_inbox`] whose durable the hub removes once nothing has pulled from it
+    /// for `idle`. Each open sets the limit, also on a durable that has another or none,
+    /// in place: what it delivered and what is held stay. So one that was retired
+    /// ([`Self::retire_note_reader`]) and is not gone yet is kept. An open by
+    /// [`Self::note_inbox`] takes the limit away. A durable that is gone is made again at
+    /// the start of the stream: it gives every note there again, settled or not.
+    async fn expiring_note_inbox(
+        &self,
+        _durable: &str,
+        _seat: &Seat,
+        _idle: std::time::Duration,
+    ) -> Result<NoteInbox> {
+        Err(HubError::Invalid(
+            "expiring note inboxes are unsupported".into(),
+        ))
+    }
+
+    /// [`Self::control_inbox`] with the limit of [`Self::expiring_note_inbox`].
+    async fn expiring_control_inbox(
+        &self,
+        _durable: &str,
+        _name: &str,
+        _idle: std::time::Duration,
+    ) -> Result<NoteInbox> {
+        Err(HubError::Invalid(
+            "expiring note inboxes are unsupported".into(),
+        ))
+    }
+
+    /// The durables on NOTE of this identity, by name, each with its filters. One that ends
+    /// while the hub lists them can hide another: a caller that sweeps looks again later.
+    async fn note_readers(&self) -> Result<Vec<(String, Vec<String>)>> {
+        Err(HubError::Invalid(
+            "listing note readers is unsupported".into(),
+        ))
+    }
+
+    /// Have the hub remove this identity's note durable `durable` once nothing has pulled
+    /// from it for `after`: not at once, and not by a deletion, which would need a right on
+    /// the readers of every unit. A pull begins that time again, and a delivery with no
+    /// answer puts the end off by up to twice the hub's wait for an acknowledgement. An
+    /// answer begins the time again only for a durable that was made with a limit; the end
+    /// of another can come sooner, or as if there were no answer yet. So look whether it is
+    /// gone, and do not count on a time.
+    ///
+    /// `false`: there is none, or with `empty_only` it has a note that waits or is
+    /// unanswered, and stays as it was. The notes themselves stay: one that the hub does not
+    /// count yet, or that comes meanwhile, is given by the durable made again.
+    ///
+    /// Two bridges of one host share an identity, and the hub cannot tell them apart. The
+    /// caller holds the lock of the seat that the durable is of, so that no other one opens
+    /// it meanwhile: the hub updates a durable by its name and has no condition on which one
+    /// it is. Where one made without that lock took its place between the look and the
+    /// update, this is an error, and that one has got the limit and the subjects of the one
+    /// before it.
+    async fn retire_note_reader(
+        &self,
+        _durable: &str,
+        _after: std::time::Duration,
+        _empty_only: bool,
+    ) -> Result<bool> {
+        Err(HubError::Invalid(
+            "retiring note readers is unsupported".into(),
+        ))
+    }
+
     /// The event or note with the id `id`; `None`: there is none. An identity that writes
     /// notes and reads none is refused where no event has the id, published or not: it may
     /// be of a note that it sent. A unit that looks up what it may not have sent yet needs
@@ -1389,7 +1475,8 @@ pub trait Hub: Send + Sync {
     /// gives [Doc::is_deleted] (revision zero, value null) and the watch stays open.
     /// A purge may discard unread revisions. A bucket that is deleted and made again
     /// counts its revisions anew, so the watch then ends with an error, whatever they are:
-    /// watch and read the document again.
+    /// watch and read the document again. A NATS reconnect also ends the watch
+    /// because restoring server files can reuse a revision.
     async fn doc_watch(&self, name: &str) -> Result<Revisions>;
 
     /// [`Self::doc_watch`] of every document under `prefix`, whole tokens and a last dot

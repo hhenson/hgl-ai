@@ -160,10 +160,7 @@ async fn serve(path: PathBuf) -> Result<()> {
         never = place::watch_places(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
         never = refiller.watch(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
         never = hgl_ai_coordinator::watch_retries(hub.clone()) => match never {},
-        watched = hgl_ai_coordinator::watch(hub, Live::at(path), kept) => {
-            watched?;
-            anyhow::bail!("the wait watch ended");
-        }
+        never = hgl_ai_coordinator::watch(hub, Live::at(path), kept) => match never {},
     }
     Ok(())
 }

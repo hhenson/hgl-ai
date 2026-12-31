@@ -159,6 +159,7 @@ async fn expired_legacy_opening_distinguishes_a_supplement_from_a_move() {
         let restarted = start(&bus, &state);
         if scan {
             restarted.reconcile().await.unwrap();
+            record::anchors::once(&restarted).await;
             // A later mergeability update changes the snapshot digest
             // even when the checked branch hasn't moved.
             state.lock().unwrap().pulls[1]["mergeable"] = json!(true);
