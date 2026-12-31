@@ -16,7 +16,7 @@ Each takes `--json` and `--host-file FILE`.
 The result goes to standard output, and each step to standard error as it begins.
 Exit 0: done, and the pair needs nothing.
 Exit 1: refused, or not done.
-Exit 3: done, and the pair still needs what the text says.
+Exit 3: done, and the pair still needs what the text says. `look` ends so too, also where the journal cannot be read.
 Exit 10: the hub is away.
 
 A pair is two services, slot `a` and slot `b`, of which one is in charge.
@@ -64,23 +64,26 @@ Only where the slot in charge is unhealthy, a `roll` may follow at once.
 Until its end `roll` is refused.
 `back` does not wait: it ends the slot in charge, with its work, and starts it with the version before.
 If that is cut off, `mend` goes on with it.
+From before that end until the slot in charge has started again, it is disabled and the other slot starts at boot. So neither Windows nor a restart of the host starts the rejected version, and a restart starts the version before in the other slot.
 
 ## How a step is done
 
 - **One command at a time** works on a pair, by the file `lock`. `look` takes no lock.
-- **The program** is copied beside that of the idle slot and its SHA-256 is taken from the copy, before anything else changes.
+- **The program** is copied beside that of the idle slot and its SHA-256 is taken from the copy on the disk, before anything else changes. It is compared again just before the copy takes its place.
   A slot has a program only where the text beside it names one with the SHA-256 of the file. A cut between the two files leaves the slot without one.
 - **The start** of the idle slot is on demand. It starts at boot only once it is healthy.
 - **Healthy** means, of one process and within `healthy_seconds`: Windows says that the service runs, an `up` came after the start with this host, the process ID of the service and the commit of the release, and the health answer with the ID of that `up` has no check that fails.
-  An answer of the other process does not count. A process that ends meanwhile has failed, also if Windows starts it again.
+  An answer of the other process does not count. A process that ends meanwhile has failed, also if Windows starts it again. So the service is looked at once more after a good answer. An answer after `healthy_seconds` does not count.
 - **`look`** has no start to go by. It knows a process by the ID that it was found healthy with, or else by its commit. If both slots run the same commit and the ID is not known, or only the other process answers, health is `unknown`. No answer at all once the process is older than `healthy_seconds` is `bad`.
-- **A slot that is not in charge** is disabled, so that Windows does not start it again after a crash.
-- **To end a slot** the command tells it to stop and then kills the process. Windows takes that for a crash. If the slot is in charge, which is so in a `back` beside an old process, Windows can start it again after the restart delay of its failure actions. Set 10 s or more there.
+- **A slot that is not in charge** is disabled, so that Windows does not start it again after a crash. `mend` does that first, if a cut left it on demand.
+- **To end a slot** the command disables it, tells it to stop and then kills the process. Windows takes that for a crash, and starts no disabled service again.
+  Windows vouches for the process ID of a service only while that runs. So the command holds the process before the word to stop. While the service starts or stops, the held process has to run the program of the slot. If that cannot be shown, nothing is ended and the command fails.
 - Each change is on the disk before the next step, also one of the service manager.
 
 No worker on Windows reads the journal at its start (hgl-ai#7355).
 So a host that restarts within a switch starts both slots. The one that gets the lock of the unit takes the work, and `mend` settles the pair.
 A version that failed is disabled right after the journal says so. Only a restart between these two starts it once more.
+Once one does, a slot that the journal does not select has to serve still where the slot in charge is disabled, as in a `back` beside an old process.
 
 ## The setup of a pair
 
@@ -129,7 +132,7 @@ cargo build --release --locked --bin hgl-ai-deploy-windows
 ```
 
 The library of deploy is of Unix. The program takes `image.rs`, `pair.rs`, `slots.rs` and `windows.rs` by their paths, with their tests.
-The tests play the service manager and the hub. Only `src/windows/native.rs` calls Windows, and no test of it does.
+The tests play the service manager and the hub. Only `src/windows/native.rs` calls Windows. Its tests read their own process, and none asks the service manager.
 
 ## The trial
 

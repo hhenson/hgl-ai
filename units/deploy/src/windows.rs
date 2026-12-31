@@ -137,6 +137,7 @@ struct Process {
 #[derive(Clone, Debug)]
 struct Status {
     state: State,
+    /// None also where it cannot be told for sure.
     process: Option<Process>,
     /// It is stopped, and its last process ended with an error or was killed.
     failed: bool,
@@ -150,14 +151,17 @@ struct Status {
 
 /// The service manager. What a call changes is on the disk when it returns.
 trait Manager {
-    fn status(&self, service: &str) -> Result<Status>;
+    /// `program`: what the service starts. It tells its process from any other while Windows
+    /// does not vouch for the process ID.
+    fn status(&self, service: &str, program: &Path) -> Result<Status>;
     fn set_startup(&self, service: &str, startup: Startup) -> Result<()>;
     /// Also if it runs already: Windows can have started it after a crash.
     fn start(&self, service: &str) -> Result<()>;
     /// Tell it to stop. It is no error if it takes no such word now.
     fn stop(&self, service: &str) -> Result<()>;
-    /// End its process, if it has one, and wait for that.
-    fn kill(&self, service: &str) -> Result<()>;
+    /// Tell it to stop, end its process at once and wait for that. The process is known for
+    /// sure and held before the word to stop. It is an error if it cannot be known.
+    fn kill(&self, service: &str, program: &Path) -> Result<()>;
 }
 
 #[cfg(windows)]
@@ -171,7 +175,8 @@ fn manager() -> Result<Box<dyn Manager>> {
 }
 
 enum Proof {
-    Healthy,
+    /// With the ID in the answer.
+    Healthy(Option<String>),
     /// It said so itself.
     Fails(String),
     /// Not known yet, and why.
@@ -203,6 +208,8 @@ struct Pair<'a> {
     files: Files,
     manager: &'a dyn Manager,
     evidence: &'a dyn Evidence,
+    /// The SHA-256 that the program of a `roll` has to have.
+    digest: Option<String>,
     /// For a slot that this run started: the last event before that, or the last one read.
     since: [Option<Place>; 2],
 }
@@ -237,15 +244,16 @@ impl<'a> Pair<'a> {
             config: config.clone(),
             manager,
             evidence,
+            digest: None,
             since: [None, None],
         })
     }
 
     fn status(&self, slot: Slot) -> Result<Status> {
         let name = self.config.service(slot);
-        let status = self.manager.status(name)?;
-        ensure!(status.own, "service {name} shares its process");
         let program = self.files.program(slot);
+        let status = self.manager.status(name, &program)?;
+        ensure!(status.own, "service {name} shares its process");
         ensure!(
             starts(&status.command, &program),
             "service {name} does not start {}",
@@ -314,6 +322,10 @@ impl<'a> Pair<'a> {
                     break;
                 };
                 if self.is_of(&said, slot, process, None)? {
+                    // The answer can be the last word of a process that is gone.
+                    if !self.still_runs(slot, process)? {
+                        return Ok(Health::Unknown);
+                    }
                     return Ok(match said.failing() {
                         None => Health::Good,
                         Some(_) => Health::Bad,
@@ -330,6 +342,11 @@ impl<'a> Pair<'a> {
         Ok(if late { Health::Bad } else { Health::Unknown })
     }
 
+    fn still_runs(&self, slot: Slot, process: Process) -> Result<bool> {
+        let now = self.status(slot)?;
+        Ok(now.state == State::Running && now.process == Some(process))
+    }
+
     /// The instance that this process was found to be.
     fn instance(&self, slot: Slot, process: Process) -> Option<String> {
         let known = self.files.instance(slot)?;
@@ -343,7 +360,7 @@ impl<'a> Pair<'a> {
         if self.instance(slot, process).is_some() {
             return Ok(true);
         }
-        if self.status(slot.other())?.process.is_none() {
+        if self.status(slot.other())?.state == State::Stopped {
             return Ok(true);
         }
         let commit = |slot| {
@@ -411,14 +428,18 @@ impl<'a> Pair<'a> {
             Step::Journal(Selection::Failed(slot)) => self.failed(*slot)?,
             Step::Journal(to) => self.files.write_journal(*to)?,
             // `roll` staged it, checked, before the first step.
-            Step::Put(slot, release) => self.put(*slot, release).await?,
+            Step::Put(slot, release) => {
+                self.fence(*slot)?;
+                let digest = self.digest.as_deref().context("no SHA-256 to expect")?;
+                self.put(*slot, release, digest).await?;
+            }
             Step::Copy(slot) => {
                 let from = slot.other();
                 let whole = self.files.whole(from)?;
                 let whole = whole.context("the other slot has no whole program")?;
                 let program = self.files.program(from);
                 self.files.stage(*slot, &program, &whole.digest)?;
-                self.put(*slot, &whole.release).await?;
+                self.put(*slot, &whole.release, &whole.digest).await?;
             }
             Step::Clear(slot) => self.files.clear(*slot)?,
             Step::Mark(slot, mark) => {
@@ -470,11 +491,21 @@ impl<'a> Pair<'a> {
         Ok(())
     }
 
+    /// The same for the slot that the journal does not let serve. A cut can have come between
+    /// the word that it failed and this.
+    fn settle_fence(&self) -> Result<()> {
+        match self.files.journal()? {
+            // The new slot is healthy, and the old one may have to serve again.
+            None | Some(Selection::Legacy | Selection::Switching(_)) => Ok(()),
+            Some(journal) => self.fence(journal.slot().other()),
+        }
+    }
+
     /// Windows holds the file of a process a little longer than the service.
-    async fn put(&self, slot: Slot, release: &str) -> Result<()> {
+    async fn put(&self, slot: Slot, release: &str, digest: &str) -> Result<()> {
         let until = Instant::now() + SOON;
         loop {
-            match self.files.put(slot, release) {
+            match self.files.put(slot, release, digest) {
                 Err(e) if files::in_use(&e) && Instant::now() < until => {
                     tokio::time::sleep(LOOK).await;
                 }
@@ -484,11 +515,18 @@ impl<'a> Pair<'a> {
     }
 
     async fn start(&mut self, slot: Slot) -> Result<()> {
+        let tail = self.evidence.tail().await?;
+        let status = self.status(slot)?;
+        let known = match status.state {
+            State::Stopped => None,
+            // Windows started it meanwhile, and its `up` can be before the tail.
+            _ => self.files.since(slot)?,
+        };
         // Its `up` comes after this place.
-        let since = self.evidence.tail().await?;
+        let since = known.unwrap_or(tail);
         self.files.note_since(slot, &since)?;
         self.since[at(slot)] = Some(since);
-        if self.status(slot)?.startup == Startup::Never {
+        if status.startup == Startup::Never {
             self.set_startup(slot, Startup::Demand)?;
         }
         self.manager.start(self.config.service(slot))
@@ -531,11 +569,8 @@ impl<'a> Pair<'a> {
     async fn end(&self, slot: Slot) -> Result<()> {
         // To Windows a killed process has crashed, also one that was told to stop.
         self.fence(slot)?;
-        let name = self.config.service(slot);
-        if self.status(slot)?.state == State::Running {
-            self.manager.stop(name)?;
-        }
-        self.manager.kill(name)?;
+        let (name, program) = (self.config.service(slot), self.files.program(slot));
+        self.manager.kill(name, &program)?;
         self.until_stopped(slot, Some(SOON)).await
     }
 
@@ -555,8 +590,25 @@ impl<'a> Pair<'a> {
                     return Err(unhealthy("it ended, and Windows started it again".into()));
                 }
                 if status.state == State::Running {
-                    match self.proof(slot, process, &mut id).await {
-                        Ok(Proof::Healthy) => return Ok(()),
+                    let proof = self.proof(slot, process, &mut id);
+                    let Ok(proof) = tokio::time::timeout_at(until, proof).await else {
+                        // What was known before says more.
+                        return Err(match fails || hub_away(&last) {
+                            true => last,
+                            false => unhealthy("no answer came in time".into()),
+                        });
+                    };
+                    match proof {
+                        Ok(Proof::Healthy(_)) if Instant::now() >= until => {
+                            return Err(unhealthy("its answer came too late".into()));
+                        }
+                        Ok(Proof::Healthy(id)) => {
+                            // The answer can be the last word of a process that is gone.
+                            if self.still_runs(slot, process)? {
+                                return self.found_healthy(slot, process, id);
+                            }
+                            last = unhealthy("it ended after its answer".into());
+                        }
                         Ok(Proof::Fails(why)) => (last, fails) = (unhealthy(why), true),
                         // Its own answer says more.
                         Ok(Proof::Silent(_)) if fails => {}
@@ -571,6 +623,15 @@ impl<'a> Pair<'a> {
             }
             tokio::time::sleep(LOOK).await;
         }
+    }
+
+    /// Keep by which ID `look` knows the process.
+    fn found_healthy(&self, slot: Slot, process: Process, id: Option<String>) -> Result<()> {
+        let Some(id) = id else {
+            return Ok(());
+        };
+        let (pid, began) = (process.pid, process.began.timestamp_millis());
+        self.files.note_instance(slot, &Instance { pid, began, id })
     }
 
     /// One look at whether the process is healthy.
@@ -606,12 +667,7 @@ impl<'a> Pair<'a> {
         if let Some(failing) = said.failing() {
             return Ok(Proof::Fails(failing));
         }
-        if let Some(id) = said.id {
-            let (pid, began) = (process.pid, process.began.timestamp_millis());
-            self.files
-                .note_instance(slot, &Instance { pid, began, id })?;
-        }
-        Ok(Proof::Healthy)
+        Ok(Proof::Healthy(said.id))
     }
 
     /// Mend until nothing is left to mend. A slot that does not get healthy takes another
@@ -619,6 +675,7 @@ impl<'a> Pair<'a> {
     async fn mend(&mut self) -> Result<()> {
         let mut failed = false;
         for _ in 0..4 {
+            self.settle_fence()?;
             let steps = match pair::mend(&self.seen().await?) {
                 // Only a roll helps, and `look` says so.
                 Err(Refused::NoProgram(_)) => return Ok(()),
@@ -666,6 +723,7 @@ impl<'a> Pair<'a> {
         if let Some(slot) = put {
             // Checked before anything changes.
             self.files.stage(slot, file, &digest)?;
+            self.digest = Some(digest);
         } else {
             let journal = self.files.journal()?.context("no journal")?;
             let has = self.files.noted(journal.slot().other())?;
@@ -796,20 +854,20 @@ async fn call(
         Verb::Look => None,
         _ => Some(pair.files.lock()?),
     };
-    let settled = match verb {
-        Verb::Look => false,
+    match verb {
+        Verb::Look => {}
         Verb::Roll {
             release,
             file,
             digest,
-        } => pair.roll(release, file, digest).await.map(|()| true)?,
-        Verb::Back => pair.back().await.map(|()| true)?,
-        Verb::Mend => pair.mend().await.map(|()| true)?,
-    };
+        } => pair.roll(release, file, digest).await?,
+        Verb::Back => pair.back().await?,
+        Verb::Mend => pair.mend().await?,
+    }
     let (seen, look) = pair.look().await?;
     let done = shown(unit, &seen, &look);
-    if settled && look.needs != Needs::Nothing {
-        let why = NotReady(format!("the pair needs {}", needs(&look.needs).1));
+    if look.needs != Needs::Nothing {
+        let why = NotReady(format!("the pair needs: {}", needs(&look.needs).1));
         let error = cli::WithValue::new(why, done.value).text(done.text);
         return Err(error.into());
     }

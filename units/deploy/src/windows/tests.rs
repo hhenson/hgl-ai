@@ -25,6 +25,11 @@ enum Way {
     Silent,
     /// It gets healthy, and Windows starts it again right after.
     Restarts,
+    /// The same, and its last answer is a good one.
+    AnswersAndRestarts,
+    AnswersAndEnds,
+    /// Its good answer comes after the time for it.
+    AnswersLate,
 }
 
 struct Svc {
@@ -34,6 +39,8 @@ struct Svc {
     runs: String,
     failed: bool,
     startup: Startup,
+    /// Windows will start it again after a crash, unless it is disabled then.
+    recovers: bool,
 }
 
 struct Inner {
@@ -63,6 +70,7 @@ impl World {
             runs: String::new(),
             failed: false,
             startup: Startup::Never,
+            recovers: false,
         };
         let world = Self {
             dir: tempfile::tempdir().unwrap(),
@@ -97,7 +105,7 @@ impl World {
     fn proved(&self, slot: Slot, release: &str) {
         let (file, files) = (self.package(release), self.files().unwrap());
         files.stage(slot, &file, &sum(release)).unwrap();
-        files.put(slot, release).unwrap();
+        files.put(slot, release, &sum(release)).unwrap();
         let noted = files.noted(slot).unwrap().unwrap();
         let mark = Mark::Proved;
         files.note(slot, &Program { mark, ..noted }).unwrap();
@@ -174,11 +182,23 @@ impl World {
         (svc.state, svc.process) = (State::Stopped, None);
     }
 
+    /// The restart delay after a crash is over.
+    fn recover(&self, slot: Slot) {
+        let starts = {
+            let svc = &self.inner.lock().unwrap().slots[at(slot)];
+            svc.recovers && svc.state == State::Stopped && svc.startup != Startup::Never
+        };
+        if starts {
+            self.start(["unit-a", "unit-b"][at(slot)]).unwrap();
+        }
+    }
+
     fn reboot(&self) {
         let mut inner = self.inner.lock().unwrap();
         let mut boots = vec![];
         for (svc, name) in inner.slots.iter_mut().zip(["unit-a", "unit-b"]) {
             (svc.state, svc.process, svc.failed) = (State::Stopped, None, false);
+            svc.recovers = false;
             if svc.startup == Startup::Boot {
                 boots.push(name);
             }
@@ -204,10 +224,13 @@ fn index(service: &str) -> usize {
 }
 
 impl Manager for World {
-    fn status(&self, service: &str) -> Result<Status> {
+    fn status(&self, service: &str, program: &Path) -> Result<Status> {
         let inner = self.inner.lock().unwrap();
         let svc = &inner.slots[index(service)];
-        let program = self.path(["a", "b"][index(service)]).join("unit.exe");
+        assert_eq!(
+            program,
+            self.path(["a", "b"][index(service)]).join("unit.exe")
+        );
         Ok(Status {
             state: svc.state,
             process: svc.process,
@@ -239,9 +262,12 @@ impl Manager for World {
         let way = inner.ways.iter().find(|(of, _)| *of == release);
         let way = way.map(|(_, way)| *way);
         let svc = &mut inner.slots[index(service)];
-        assert_eq!(svc.state, State::Stopped);
+        if svc.state != State::Stopped {
+            return Ok(());
+        }
         ensure!(svc.startup != Startup::Never, "disabled");
         (svc.runs, svc.failed) = (release.clone(), way == Some(Way::Crashes));
+        svc.recovers = svc.failed;
         (svc.state, svc.process) = match way {
             Some(Way::Crashes) => (State::Stopped, None),
             Some(Way::Hangs) => (State::Starting, Some(process)),
@@ -264,14 +290,14 @@ impl Manager for World {
         Ok(())
     }
 
-    fn kill(&self, service: &str) -> Result<()> {
+    fn kill(&self, service: &str, _: &Path) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
         inner.log.push(format!("{service} kill"));
         let svc = &mut inner.slots[index(service)];
         if svc.process.take().is_some() {
             // Windows would start it again, and nobody would stop it.
-            assert_ne!(svc.startup, Startup::Demand);
-            (svc.state, svc.failed) = (State::Stopped, true);
+            assert_eq!(svc.startup, Startup::Never);
+            (svc.state, svc.failed, svc.recovers) = (State::Stopped, true, true);
         }
         Ok(())
     }
@@ -311,7 +337,7 @@ impl Evidence for World {
     }
 
     async fn health(&self) -> Result<Option<Said>> {
-        let restarts = {
+        let (answer, way, slot) = {
             let mut inner = self.inner.lock().unwrap();
             gone(&inner)?;
             inner.turn += 1;
@@ -332,25 +358,30 @@ impl Evidence for World {
             let svc = live[turn % live.len()];
             let way = inner.ways.iter().find(|(of, _)| *of == svc.runs);
             let way = way.map(|(_, way)| *way);
-            if way != Some(Way::Restarts) {
-                let level = match way {
-                    Some(Way::FailsACheck) => "fail",
-                    _ => "ok",
-                };
-                let said = json!({
-                    "id": format!("i-{}", svc.process.unwrap().pid),
-                    "running_commit": svc.runs[..40],
-                    "checks": [{"name": "disk", "level": level}],
-                });
-                return Ok(Some(serde_json::from_value(said)?));
-            }
-            inner.slots.iter().position(|s| s.runs == svc.runs).unwrap()
+            let level = match way {
+                Some(Way::FailsACheck) => "fail",
+                _ => "ok",
+            };
+            let said: Said = serde_json::from_value(json!({
+                "id": format!("i-{}", svc.process.unwrap().pid),
+                "running_commit": svc.runs[..40],
+                "checks": [{"name": "disk", "level": level}],
+            }))?;
+            let slot = inner.slots.iter().position(|s| s.process == svc.process);
+            (said, way, slot.unwrap())
         };
-        // It ends before it answers.
-        let name = ["unit-a", "unit-b"][restarts];
-        self.inner.lock().unwrap().slots[restarts].state = State::Stopped;
-        self.start(name)?;
-        Ok(None)
+        if way == Some(Way::AnswersLate) {
+            tokio::time::advance(Duration::from_secs(31)).await;
+        }
+        let restarts = [Some(Way::Restarts), Some(Way::AnswersAndRestarts)].contains(&way);
+        if restarts || way == Some(Way::AnswersAndEnds) {
+            let svc = &mut self.inner.lock().unwrap().slots[slot];
+            (svc.state, svc.process) = (State::Stopped, None);
+            (svc.failed, svc.recovers) = (true, restarts);
+        }
+        self.recover([A, B][slot]);
+        // The first ends before it answers.
+        Ok((way != Some(Way::Restarts)).then_some(answer))
     }
 }
 
@@ -452,6 +483,9 @@ async fn a_version_that_does_not_get_healthy_goes_by_itself() {
         (Way::Hangs, "does not report that it runs"),
         (Way::FailsACheck, "its check disk fails"),
         (Way::Restarts, "Windows started it again"),
+        (Way::AnswersAndRestarts, "Windows started it again"),
+        (Way::AnswersAndEnds, "it ended"),
+        (Way::AnswersLate, "too late"),
     ] {
         let world = World::with(way, V3);
         let old = world.pid(A);
@@ -546,6 +580,7 @@ async fn each_cut_of_a_command_is_mended_by_one_command() {
                 if let What::Roll = what {
                     let file = world.package(V3);
                     pair.files.stage(B, &file, &sum(V3)).unwrap();
+                    pair.digest = Some(sum(V3));
                 }
                 pair.run(&steps[..cut]).await.unwrap();
                 drop(pair);
@@ -574,6 +609,93 @@ async fn each_cut_of_a_command_is_mended_by_one_command() {
     }
 }
 
+/// Windows starts a crashed or killed service again after a delay, which can end at any moment.
+#[tokio::test(start_paused = true)]
+async fn no_restart_by_windows_gets_between_the_end_of_a_slot_and_its_new_program() {
+    for crashed in [false, true] {
+        let world = World::new();
+        world.roll(V3).await.unwrap();
+        if crashed {
+            let svc = &mut world.inner.lock().unwrap().slots[at(B)];
+            (svc.state, svc.process) = (State::Stopped, None);
+            (svc.failed, svc.recovers) = (true, true);
+        }
+        let mut pair = world.pair();
+        let steps = pair::back(&pair.seen().await.unwrap()).unwrap();
+        let place = |step| steps.iter().position(|s| *s == step).unwrap();
+        let (end, start) = (place(Step::End(B)), place(Step::Start(B)));
+        assert!(end < place(Step::Copy(B)) && place(Step::Copy(B)) < start);
+        for (i, step) in steps.iter().enumerate() {
+            pair.step(step).await.unwrap();
+            world.recover(B);
+            if (end..start).contains(&i) {
+                assert_eq!(world.pid(B), None, "{step:?}, crashed {crashed}");
+            }
+        }
+        // From then on Windows starts it again after a crash, and at boot.
+        assert_eq!(world.startup(B), Startup::Boot);
+        assert_eq!(world.startup(A), Startup::Never);
+        let (seen, look) = world.look().await;
+        assert_eq!(
+            (seen.b.release.as_deref(), look.needs),
+            (Some(V2), Needs::Nothing)
+        );
+    }
+}
+
+/// It is on demand until then, so Windows would start it again after its crash.
+#[tokio::test(start_paused = true)]
+async fn a_cut_right_after_the_word_that_a_slot_failed_does_not_let_windows_start_it() {
+    let world = World::with(Way::Crashes, V1);
+    let mut pair = world.pair();
+    let steps = pair::back(&pair.seen().await.unwrap()).unwrap();
+    let start = steps.iter().position(|s| *s == Step::Start(B)).unwrap();
+    pair.run(&steps[..=start]).await.unwrap();
+    pair.files.write_journal(Selection::Failed(B)).unwrap();
+    drop(pair);
+    assert_eq!(world.startup(B), Startup::Demand);
+    let done = world.call(Verb::Mend).await.unwrap();
+    assert_eq!(done.value["in_charge"], "a");
+    // It was proved, so its program stays.
+    assert_eq!(done.value["b"]["release"], V1);
+    assert_eq!(world.startup(B), Startup::Never);
+    world.recover(B);
+    assert_eq!(world.pid(B), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_staged_program_that_changed_is_not_installed() {
+    let world = World::new();
+    let mut pair = world.pair();
+    let file = world.package(V3);
+    pair.files.stage(B, &file, &sum(V3)).unwrap();
+    pair.digest = Some(sum(V3));
+    fs::write(world.path("b/unit.exe.new"), V2).unwrap();
+    let e = pair.step(&Step::Put(B, V3.into())).await.unwrap_err();
+    assert!(e.to_string().contains("has the SHA-256"), "{e:#}");
+    let has = pair.files.whole(B).unwrap().unwrap();
+    assert_eq!(has.release, V1);
+    // The move was done before a failure, and the text beside it was not.
+    pair.files.stage(B, &file, &sum(V3)).unwrap();
+    fs::rename(world.path("b/unit.exe.new"), world.path("b/unit.exe")).unwrap();
+    assert!(pair.files.put(B, V3, &sum(V2)).is_err());
+    pair.files.put(B, V3, &sum(V3)).unwrap();
+    assert_eq!(pair.files.whole(B).unwrap().unwrap().release, V3);
+}
+
+/// A script reads the exit code, so `look` has the same ones.
+#[tokio::test(start_paused = true)]
+async fn look_ends_with_the_exit_code_of_a_pair_that_needs_something() {
+    let world = World::new();
+    world.call(Verb::Look).await.unwrap();
+    for (journal, needs) in [("start b\n", "needs: `mend`"), ("?", "cannot be read")] {
+        fs::write(world.path("journal"), journal).unwrap();
+        let e = world.call(Verb::Look).await.unwrap_err();
+        assert_eq!(cli::exit_code_for(&e), cli::EXIT_NOT_READY);
+        assert!(format!("{e:#}").contains(needs), "{e:#}");
+    }
+}
+
 /// Nobody can tell then whether a version is healthy, so none is judged.
 #[tokio::test(start_paused = true)]
 async fn no_version_goes_because_the_hub_is_away() {
@@ -581,6 +703,7 @@ async fn no_version_goes_because_the_hub_is_away() {
     let mut pair = world.pair();
     let file = world.package(V3);
     pair.files.stage(B, &file, &sum(V3)).unwrap();
+    pair.digest = Some(sum(V3));
     let steps = pair::roll(&pair.seen().await.unwrap(), V3).unwrap();
     let healthy = steps.iter().position(|s| *s == Step::Healthy(B)).unwrap();
     pair.run(&steps[..healthy]).await.unwrap();
@@ -606,6 +729,7 @@ async fn a_version_that_fails_in_the_switch_gives_way_to_the_one_before() {
     let mut pair = world.pair();
     let file = world.package(V3);
     pair.files.stage(B, &file, &sum(V3)).unwrap();
+    pair.digest = Some(sum(V3));
     let steps = pair::roll(&pair.seen().await.unwrap(), V3).unwrap();
     for step in &steps {
         if *step != Step::Healthy(B) {
@@ -645,7 +769,7 @@ async fn a_mend_says_what_it_cannot_do() {
     fs::remove_file(world.path("b/unit.exe")).unwrap();
     let e = world.call(Verb::Mend).await.unwrap_err();
     assert_eq!(cli::exit_code_for(&e), cli::EXIT_NOT_READY, "{e:#}");
-    assert!(format!("{e:#}").contains("needs a `roll`"), "{e:#}");
+    assert!(format!("{e:#}").contains("needs: a `roll`"), "{e:#}");
     fs::write(world.path("journal"), "?").unwrap();
     let e = world.call(Verb::Mend).await.unwrap_err();
     assert!(
@@ -669,7 +793,7 @@ fn a_cut_between_the_two_files_of_a_slot_leaves_no_program() {
     files.stage(A, &new, &sum(V1)).unwrap();
     // The stage alone is no program.
     assert_eq!(files.whole(A).unwrap(), None);
-    files.put(A, V1).unwrap();
+    files.put(A, V1, &sum(V1)).unwrap();
     let program = files.whole(A).unwrap().unwrap();
     assert_eq!((program.release.as_str(), program.mark), (V1, Mark::Fresh));
     assert_eq!(program.commit().unwrap(), V1[..40]);

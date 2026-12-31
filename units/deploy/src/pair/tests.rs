@@ -109,6 +109,8 @@ impl World {
             Stop(at) => self.that(*at, Runs, step).service = Stopping,
             Ended(at) | End(at) => {
                 let found = self.slot(*at);
+                // Windows would start it again after a kill.
+                assert!(*step == Ended(*at) || !found.boots, "{step:?}");
                 (found.service, found.health) = (Stopped, Unknown);
             }
         }
@@ -119,12 +121,16 @@ impl World {
         steps.iter().all(|step| self.step(step))
     }
 
-    /// Windows starts what boots, and a slot that the journal retired ends by itself.
+    /// Windows starts what boots, and a slot that the journal retired ends by itself. But one
+    /// that did not fail serves where the slot in charge does not start.
     fn reboot(&mut self) {
-        let text = self.seen.journal.unwrap().text().unwrap();
+        let journal = self.seen.journal.unwrap();
+        let text = journal.text().unwrap();
+        let starts = |found: &Found| found.boots && found.release.is_some();
+        let alone = matches!(journal, Active(slot) if !starts(self.seen.at(slot)));
         for at in [A, B] {
             let found = self.slot(at);
-            let runs = found.boots && found.release.is_some() && !retired(at, Some(&text));
+            let runs = starts(found) && (alone || !retired(at, Some(&text)));
             found.service = if runs { Runs } else { Stopped };
             found.health = Unknown;
         }
@@ -225,9 +231,13 @@ fn back_leaves_an_old_process_that_still_works_alone() {
     let steps = back(&ending()).unwrap();
     let want = [
         Mark(A, Rejected),
+        Boots(B, true),
+        Boots(A, false),
         End(A),
         Copy(A),
         Start(A),
+        Boots(A, true),
+        Boots(B, false),
         Healthy(A),
         Mark(A, Proved),
     ];

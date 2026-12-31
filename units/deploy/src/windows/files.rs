@@ -170,23 +170,28 @@ impl Files {
             fs::remove_file(&to)?;
             bail!("{} has the SHA-256 {found}, not {digest}", from.display());
         }
-        Ok(())
+        // What the disk has now, and not what was meant for it.
+        same(&to, digest)
     }
 
-    /// The staged program is that of the slot. It can be called again after a failure.
-    pub(super) fn put(&self, slot: Slot, release: &str) -> Result<()> {
-        let staged = self.staged(slot);
-        let digest = copy(File::open(&staged).context("no staged program")?, None)?;
-        publish(&self.dir(slot).join("program"), NONE)?;
-        replace(&staged, &self.program(slot))?;
-        let mark = Mark::Fresh;
-        let release = release.into();
+    /// The staged program is that of the slot, if it still has this digest. It can be called
+    /// again after a failure.
+    pub(super) fn put(&self, slot: Slot, release: &str, digest: &str) -> Result<()> {
+        let (staged, program) = (self.staged(slot), self.program(slot));
+        if staged.try_exists()? {
+            same(&staged, digest)?;
+            publish(&self.dir(slot).join("program"), NONE)?;
+            replace(&staged, &program)?;
+        } else {
+            // It got to its place before the failure.
+            same(&program, digest).context("no staged program")?;
+        }
         self.note(
             slot,
             &Program {
-                release,
-                digest,
-                mark,
+                release: release.into(),
+                digest: digest.into(),
+                mark: Mark::Fresh,
             },
         )
     }
@@ -250,6 +255,17 @@ fn read(path: &Path) -> Result<Option<String>> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
     }
+}
+
+/// An error if the file has another SHA-256.
+fn same(path: &Path, digest: &str) -> Result<()> {
+    let found = copy(File::open(path)?, None)?;
+    let name = path.display();
+    ensure!(
+        found == digest,
+        "{name} has the SHA-256 {found}, not {digest}"
+    );
+    Ok(())
 }
 
 /// The SHA-256 of what is read, and a copy of just that.

@@ -1,5 +1,5 @@
 //! The service manager of Windows, and what else only Windows has.
-use super::{Manager, Process, SOON, Startup, State, Status, Time};
+use super::{Manager, Process, SOON, Startup, State, Status, Time, tell};
 use anyhow::{Context as _, Result, bail, ensure};
 use std::ffi::OsStr;
 use std::io;
@@ -8,8 +8,9 @@ use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
-    ERROR_NOT_ALL_ASSIGNED, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
-    ERROR_SERVICE_NEVER_STARTED, ERROR_SERVICE_NOT_ACTIVE, WAIT_OBJECT_0,
+    ERROR_INVALID_PARAMETER, ERROR_NOT_ALL_ASSIGNED, ERROR_SERVICE_ALREADY_RUNNING,
+    ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_NEVER_STARTED, ERROR_SERVICE_NOT_ACTIVE,
+    FILETIME, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_DEBUG_NAME,
@@ -31,8 +32,9 @@ use windows_sys::Win32::System::Services::{
     SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS, StartServiceW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    TerminateProcess, WaitForSingleObject,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 
 /// The most that `QueryServiceConfigW` gives, in bytes.
@@ -173,7 +175,91 @@ fn config(service: &Handle) -> Result<(u32, String, String)> {
     }
 }
 
-/// From the count of 100 ns since 1601 that the kit gives.
+/// The process of a service.
+enum Holder {
+    /// It has none, or that has ended.
+    Gone,
+    /// Windows gives an ID, and nothing shows that it is still that of the service.
+    Unsure,
+    /// Its ID, and a handle that keeps the ID from going to another process.
+    Known(u32, OwnedHandle),
+}
+
+/// The process of a service, with `access` to it.
+///
+/// Windows vouches for the ID only while the service runs. An ID that it gives then, once the
+/// handle is open, is that of the process which the handle holds. While the service starts or
+/// stops, the held process has to run `program`, which is of this service alone.
+fn held(service: &Handle, program: &Path, access: u32) -> Result<Holder> {
+    // Each round is for a service that changed meanwhile.
+    for _ in 0..3 {
+        let before = status(service)?;
+        let pid = before.dwProcessId;
+        if before.dwCurrentState == SERVICE_STOPPED || pid == 0 {
+            return Ok(Holder::Gone);
+        }
+        let process = open(pid, access);
+        let after = status(service)?;
+        if after.dwProcessId != pid || after.dwCurrentState == SERVICE_STOPPED {
+            continue;
+        }
+        let process = match process {
+            Ok(process) => process,
+            // No process has this ID.
+            Err(e) if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
+                return Ok(Holder::Gone);
+            }
+            Err(e) => return Err(e).with_context(|| format!("cannot open process {pid}")),
+        };
+        let known = after.dwCurrentState == SERVICE_RUNNING
+            || image(&process)
+                .is_ok_and(|image| image.eq_ignore_ascii_case(&program.to_string_lossy()));
+        return Ok(match known {
+            true => Holder::Known(pid, process),
+            false => Holder::Unsure,
+        });
+    }
+    Ok(Holder::Unsure)
+}
+
+fn open(pid: u32, access: u32) -> io::Result<OwnedHandle> {
+    let access = access | PROCESS_QUERY_LIMITED_INFORMATION;
+    // SAFETY: it returns null, or a handle for this process alone.
+    let process = unsafe { OpenProcess(access, 0, pid) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the handle is not null and has no other owner.
+    Ok(unsafe { OwnedHandle::from_raw_handle(process) })
+}
+
+/// The path of the program that a process runs.
+fn image(process: &OwnedHandle) -> io::Result<String> {
+    let mut path = vec![0u16; 32768];
+    let mut length = path.len() as u32;
+    let handle = process.as_raw_handle();
+    // SAFETY: the handle is open, and the buffer has the length that is given.
+    let done = unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut length)
+    };
+    if done == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(String::from_utf16_lossy(&path[..length as usize]))
+}
+
+/// When a process began.
+fn began(process: &OwnedHandle) -> Result<Time> {
+    let mut times = [FILETIME::default(); 4];
+    let [start, end, kernel, user] = &mut times;
+    // SAFETY: the handle is open, and each of the four can be written.
+    if unsafe { GetProcessTimes(process.as_raw_handle(), start, end, kernel, user) } == 0 {
+        return Err(io::Error::last_os_error()).context("cannot read the start of a process");
+    }
+    time(u64::from(start.dwHighDateTime) << 32 | u64::from(start.dwLowDateTime))
+}
+
+/// From the count of 100 ns since 1601 that Windows gives.
 fn time(token: u64) -> Result<Time> {
     const UNIX: u64 = 116_444_736_000_000_000;
     let since = token.checked_sub(UNIX).context("a start before 1970")?;
@@ -182,7 +268,7 @@ fn time(token: u64) -> Result<Time> {
 }
 
 impl Manager for Windows {
-    fn status(&self, name: &str) -> Result<Status> {
+    fn status(&self, name: &str, program: &Path) -> Result<Status> {
         let service = self.service(name, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG)?;
         let (startup, command, account) = config(&service)?;
         let now = status(&service)?;
@@ -193,17 +279,12 @@ impl Manager for Windows {
             SERVICE_STOP_PENDING => State::Stopping,
             other => bail!("service {name} is in the unknown state {other}"),
         };
-        let process = match now.dwProcessId {
-            0 => None,
-            pid => match hgl_ai_kit::windows::start_token(pid) {
-                Ok(token) => Some(Process {
-                    pid,
-                    began: time(token)?,
-                }),
-                // It ended meanwhile.
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e).with_context(|| format!("cannot read process {pid}")),
-            },
+        let process = match held(&service, program, 0)? {
+            Holder::Known(pid, process) => Some(Process {
+                pid,
+                began: began(&process)?,
+            }),
+            Holder::Gone | Holder::Unsure => None,
         };
         let clean = [0, ERROR_SERVICE_NEVER_STARTED].contains(&now.dwWin32ExitCode);
         Ok(Status {
@@ -282,40 +363,32 @@ impl Manager for Windows {
         Ok(())
     }
 
-    fn kill(&self, name: &str) -> Result<()> {
+    fn kill(&self, name: &str, program: &Path) -> Result<()> {
         let service = self.service(name, SERVICE_QUERY_STATUS)?;
-        let pid = status(&service)?.dwProcessId;
-        if pid == 0 {
-            return Ok(());
-        }
-        // SAFETY: it returns null, or a handle for this process alone.
-        let process = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
-        if process.is_null() {
-            let error = io::Error::last_os_error();
-            if status(&service)?.dwProcessId != pid {
-                return Ok(());
+        let access = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+        // Held from here on, so its ID can go to no other process.
+        let process = match held(&service, program, access)? {
+            Holder::Gone => return Ok(()),
+            Holder::Unsure => {
+                bail!("cannot tell for sure which process {name} has, so none is ended")
             }
-            return Err(error).with_context(|| format!("cannot open the process of {name}"));
-        }
-        // SAFETY: the handle is not null and has no other owner.
-        let process = unsafe { OwnedHandle::from_raw_handle(process) };
-        // The ID was given again before the handle held it.
-        if status(&service)?.dwProcessId != pid {
-            return Ok(());
+            Holder::Known(_, process) => process,
+        };
+        // One that hangs does not take the word, and has to end all the same.
+        if let Err(e) = self.stop(name) {
+            tell(&format!("{e:#}"));
         }
         // SAFETY: the handle is open with both rights.
-        let ended = unsafe {
+        let (killed, error, ended) = unsafe {
             let killed = TerminateProcess(process.as_raw_handle(), 1) != 0;
             let error = io::Error::last_os_error();
-            // The kill fails for one that is ending by itself.
-            let ended = WaitForSingleObject(process.as_raw_handle(), SOON.as_millis() as u32);
-            ensure!(
-                killed || ended == WAIT_OBJECT_0,
-                "cannot end {name}: {error}"
-            );
-            ended
+            let most = SOON.as_millis() as u32;
+            let ended = WaitForSingleObject(process.as_raw_handle(), most);
+            (killed, error, ended == WAIT_OBJECT_0)
         };
-        ensure!(ended == WAIT_OBJECT_0, "the process of {name} did not end");
+        // The kill fails for one that is ending by itself.
+        ensure!(killed || ended, "cannot end {name}: {error}");
+        ensure!(ended, "the process of {name} did not end");
         Ok(())
     }
 }
@@ -352,5 +425,18 @@ mod tests {
         let start = time(134_116_128_000_000_000).unwrap();
         assert_eq!(start.timestamp(), 1_767_139_200);
         assert!(time(1).is_err());
+    }
+
+    /// A process is told from another by these two while Windows does not vouch for its ID.
+    #[test]
+    fn a_held_process_gives_its_program_and_its_start() {
+        let own = open(std::process::id(), 0).unwrap();
+        let program = std::env::current_exe().unwrap();
+        let found = image(&own).unwrap();
+        assert!(
+            found.eq_ignore_ascii_case(&program.to_string_lossy()),
+            "{found}"
+        );
+        assert_eq!(began(&own).unwrap(), began(&own).unwrap());
     }
 }
