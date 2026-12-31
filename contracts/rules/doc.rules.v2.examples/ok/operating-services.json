@@ -1,0 +1,90 @@
+{
+  "coordinator": {
+    "document_reads": 1024,
+    "follow": {
+      "demo": {
+        "enabled": true,
+        "interval_seconds": 600
+      }
+    },
+    "failed_turn_tries": 0
+  },
+  "console": {
+    "draw_ms": 0,
+    "sign_in": {
+      "figures": {
+        "session_days": 7
+      }
+    }
+  },
+  "forge": {
+    "risk": {
+      "asks": 64
+    },
+    "standby": {
+      "look_again_ms": 100
+    }
+  },
+  "lander": {
+    "wide": {
+      "demo": {
+        "at_once": 0,
+        "hours": "00:00-24:00"
+      }
+    },
+    "recipe_wait": {
+      "demo": {
+        "max_trains": 0
+      }
+    },
+    "train_repositories": {
+      "demo": true
+    },
+    "figures": {
+      "demo": {
+        "review_search_limit": 100000
+      }
+    }
+  },
+  "notifier": {
+    "gate_speed": {
+      "demo": true
+    },
+    "keep_days": 30
+  },
+  "owner": {
+    "find_rows": 100
+  },
+  "release": {
+    "prepare": {
+      "demo": {
+        "every_days": 30
+      }
+    }
+  },
+  "rules": {
+    "attempts": 8
+  },
+  "scheduler": {
+    "lease_ttl": 60,
+    "lease_refresh_every": 10
+  },
+  "slack": {
+    "timezone": "UTC",
+    "answer_seconds": 15
+  },
+  "state": {
+    "usual_durations": 50
+  },
+  "usage": {
+    "seat_days": 366
+  },
+  "watcher": {
+    "placements": {
+      "build-a": {
+        "builder": "builder-a"
+      }
+    },
+    "largest": 5
+  }
+}
