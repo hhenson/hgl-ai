@@ -1,0 +1,9 @@
+{
+  "lander": {
+    "compile_ahead": {
+      "demo": {
+        "at_once": 2
+      }
+    }
+  }
+}
