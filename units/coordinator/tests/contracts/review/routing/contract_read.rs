@@ -1141,6 +1141,47 @@ async fn an_ordinary_unit_has_no_read_and_an_unserved_area_no_landing() {
     }
 }
 
+#[tokio::test]
+async fn an_unserved_area_alert_is_withdrawn_if_join_becomes_blocked_before_delivery() {
+    for waived in [false, true] {
+        let (p, unit, ctx, ready) = change(14, json!(["units/other/a.rs"])).await;
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &ready).await;
+        let key = "doc.rules.rules";
+        let flow = json!([{"id":"test-first","steps":{"join":{"needs":["reviewed","tested"]}}}]);
+        if waived {
+            revise(&p, "rules", key, |r| {
+                r["flow"] = flow.clone();
+                super::landing::waive_join(r, "tested");
+            })
+            .await;
+        }
+        let original = altered::change_rules_during(
+            &p,
+            &ctx,
+            &reads(),
+            &receipt(&asks(&p)[0], 41, NEON, "clean"),
+            |_, value| value["row"]["routing"]["review"]["intent"]["rule"] == "area-unserved",
+            |r| {
+                if waived {
+                    r.as_object_mut().unwrap().remove("waivers");
+                } else {
+                    r["flow"] = flow;
+                }
+            },
+        )
+        .await;
+        assert!(reasons(&p, "area-unserved").is_empty());
+        assert!(all(&p, "note.escalate").is_empty());
+        revise(&p, "rules", key, |r| *r = original).await;
+        give(&ctx, &changed(42)).await;
+        assert_eq!(reasons(&p, "area-unserved").len(), 1);
+        assert_eq!(all(&p, "note.escalate").len(), 1);
+        assert!(asked(&p).is_empty());
+        assert!(answering.findings().is_empty());
+    }
+}
+
 /// The settings with `read_paths`, in a repository with units or without.
 fn read_paths(units: bool) -> Dispatch {
     let mut file = landing();

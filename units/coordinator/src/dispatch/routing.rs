@@ -45,6 +45,7 @@ mod commit;
 mod contract_read;
 mod dispute;
 pub(super) mod failed;
+pub(super) mod inputs;
 mod landed;
 mod moved;
 mod one_more;
@@ -66,6 +67,8 @@ pub(super) use report::Report;
 pub(super) use rerun::Rerun;
 pub(super) use unbuilt::{RefusedBuilds, Unbuilt};
 pub(super) use unserved::{HandBack, RefusedReady};
+
+const AREA_UNSERVED: &str = "area-unserved";
 
 enum Delivery {
     Sent,
@@ -1013,8 +1016,11 @@ impl Handling<'_> {
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
         let routed = async {
             loop {
-                if let ControlFlow::Break(later) = self.boxed_routed(hub, task, trigger).await? {
-                    return Ok(later);
+                match self.boxed_routed(hub, task, trigger).await {
+                    Ok(ControlFlow::Break(later)) => return Ok(later),
+                    Ok(ControlFlow::Continue(())) => (),
+                    Err(e) if e.is::<inputs::Changed>() => self.reading.end(),
+                    Err(e) => return Err(e),
                 }
             }
         };
@@ -1337,13 +1343,15 @@ impl Handling<'_> {
             work.writers.extend(c.writers.iter().cloned());
             work.risk = Some(c.class.risk);
             snapshot.tasks.insert(task.clone(), work);
+            let policy = inputs::PolicyAt::new(&rules_doc);
             boxed(|| {
-                self.reading.restore(
+                self.reading.restore_with_policy(
                     hub,
                     task,
                     &mut snapshot,
                     &rules,
                     Some((&self.landing, tuning)),
+                    Some(&policy),
                 )
             })
             .await?;
@@ -1575,11 +1583,15 @@ impl Handling<'_> {
                 });
             }
             let doc = if c.assessment.review_receipt {
-                let doc = PolicyDoc::read(hub).await.map_err(anyhow::Error::msg)?;
-                ensure!(
-                    doc.revision() == rules_doc.revision.0,
-                    "rules changed during review"
-                );
+                let doc = policy.get(hub).await?;
+                inputs::check(
+                    hub,
+                    task,
+                    rules_doc.revision,
+                    Some(&rules_doc.value),
+                    &inputs::Step::pick(&snapshot),
+                )
+                .await?;
                 Some(doc)
             } else {
                 None
@@ -1592,7 +1604,7 @@ impl Handling<'_> {
                     .filter_map(|carry| checks.check(base, carry).ok())
                     .find(|facts| {
                         landing::reviewed(
-                            doc.as_ref(),
+                            doc,
                             facts,
                             &tuning,
                             &contract_read::held(read, facts),
@@ -1668,7 +1680,7 @@ impl Handling<'_> {
                         return Ok(Some(dispute::ask(&j.row, c, d, &facts, &pool, &tuning)));
                     }
                     let open = facts.open_finding;
-                    let next = match &doc {
+                    let next = match doc {
                         Some(doc) => plan_item(
                             &j.row,
                             c,
@@ -1715,7 +1727,7 @@ impl Handling<'_> {
                 evidence = None;
                 let why = format!("no landing is asked for: {why}").into();
                 let mut stop = Intent::escalate(c, &rules, why, tuning.escalation_bytes);
-                stop.rule = Some("area-unserved".into());
+                stop.rule = Some(AREA_UNSERVED.into());
                 review = Some(stop);
             }
             // Any account that is back can help, also where a full one is the
@@ -2023,9 +2035,16 @@ impl Handling<'_> {
                 j.row.routing.told_controller();
             }
             rev = j.save(hub, Some(rev)).await?;
-            let revision = rules_doc.revision;
-            let done =
-                boxed(|| self.deliver(hub, &mut j, &order, &mut rev, revision, same)).await?;
+            let step = match slot {
+                Slot::Alert => inputs::Step::Landing,
+                // This takes the place of a land ask once join is allowed.
+                Slot::Review if order.intent.rule.as_deref() == Some(AREA_UNSERVED) => {
+                    inputs::Step::AreaUnserved
+                }
+                _ => inputs::Step::pick(&snapshot),
+            };
+            let by = (rules_doc.revision, &step);
+            let done = boxed(|| self.deliver(hub, &mut j, &order, &mut rev, by, same)).await?;
             match done {
                 Delivery::Sent => {
                     j.row.routing.slot(slot).unwrap().sent = true;
