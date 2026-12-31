@@ -18,7 +18,7 @@ use std::{
 };
 
 mod command;
-pub use command::launcher;
+pub use command::{in_place, launcher};
 
 /// Each unit's protected directory is here, by its name.
 pub const ROOT: &str = "/opt/hgl-v3/units";

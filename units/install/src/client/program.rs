@@ -27,9 +27,40 @@ impl Settings {
         };
         all.into_iter().filter(staged).collect()
     }
+
+    /// A command's record is the digest of its file in `bin`, and a service's of its launcher.
+    fn record_command(&mut self, host: &Host, file: &Path, sha256: &str) {
+        if file.parent() == Some(&host.base.join("bin"))
+            && let Some(name) = file.file_name().and_then(|name| name.to_str())
+            && let Some(record) = self.program.get_mut(name)
+        {
+            *record = sha256.to_owned();
+        }
+    }
 }
 
 impl Host {
+    /// The settings with the side that is on disk of each replacement that was cut off, by
+    /// which [`Host::command`] starts a command also then.
+    pub fn settled(&self) -> Result<Settings> {
+        let mut settings = self.settings()?;
+        let bin = self.base.join("bin");
+        for file in launch::settle(self, &mut settings)? {
+            if file.parent() == Some(&bin) {
+                let sha256 = digest(&installed_program(&file)?);
+                settings.record_command(self, &file, &sha256);
+            }
+        }
+        Ok(settings)
+    }
+
+    /// Whether a move of `files` from or to `launcher` was cut off.
+    pub fn is_moving(&self, settings: &Settings, files: &[PathBuf], launcher: &str) -> bool {
+        let sha256 = digest(launcher.as_bytes());
+        let of = |file: &PathBuf| launch::replaces(self, settings, file, &sha256);
+        files.iter().any(of)
+    }
+
     /// Put the reviewed `program` into each of `places`, which hold a staged one or its
     /// launcher. Other launchers and the settings stay.
     pub fn adopt_program(
@@ -67,13 +98,7 @@ impl Host {
         bundle.replacing(true);
         for place in places {
             add(&mut bundle, place.clone())?;
-            // A command's record is the digest of this file, and a service's of its launcher.
-            if place.parent() == Some(&self.base.join("bin"))
-                && let Some(name) = place.file_name().and_then(|name| name.to_str())
-                && let Some(record) = settings.program.get_mut(name)
-            {
-                *record = sha256.to_owned();
-            }
+            settings.record_command(self, place, sha256);
         }
         let ready = bundle.check(self, &mut settings)?;
         self.preflight(&settings)?;

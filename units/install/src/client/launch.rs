@@ -1027,6 +1027,15 @@ pub(super) fn settle(host: &Host, settings: &mut Settings) -> Result<Vec<PathBuf
     Ok(open)
 }
 
+/// Whether a replacement of the file at `path` is open that began or ends with `sha`.
+pub(super) fn replaces(host: &Host, settings: &Settings, path: &Path, sha: &str) -> bool {
+    let of = |(key, pin): (&String, &Pin)| {
+        let next = pin.next.as_deref();
+        host.home.join(key) == path && next.is_some_and(|next| next == sha || pin.sha == sha)
+    };
+    settings.files.iter().any(of)
+}
+
 /// Whether one of the `known` changes, a file with its digest before and after, was cut
 /// off. Refuse any other: only its own stage may go on with it.
 pub(super) fn interrupted(

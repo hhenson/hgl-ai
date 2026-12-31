@@ -2194,11 +2194,13 @@ and nothing to stop. The steps are those above, with these differences:
   old one, and the next call has the new one.
 - A program that is not the one that root installed goes there first, with
   `--release COMMIT.BUILD`. If the command is cut off, repeat it as it was. Meanwhile each file
-  starts the staged program or the one in the place, and these are the same version.
+  starts the staged program or the one in the place, and these are the same version. A stage that
+  was cut off is no move: repeat it first.
 - `install pair UNIT --back` puts the program that the place has now into those files. Take the
   unit out of the agent's settings first, as for a pair.
 - `install deploy-setup` gives the agent each unit that runs from its place, with
-  `service = false`.
+  `service = false`, once all its launchers start the program in the directory of `--units`. It
+  takes the unit out of `observed`, where the agent had it only to look at.
 - `stage` refuses another program for such a unit. For a new `unit.toml`, such as one with
   another command group, or for the account of `seat-agy`, name the launcher as the program. The
   refusal gives its path. A roll leaves `unit.toml` as it was staged.
@@ -2209,7 +2211,7 @@ It checks two things before it changes a launcher, and a refusal leaves the logi
 
 | Check | Why | Refused today |
 | --- | --- | --- |
-| The program in its place answers `--json health` without a failure, with the agent's host file | The agent asks just that after a roll, and else puts the version back | `cli`, which has no `health` yet (#7334). `tree`, if the agent was staged before #7287: its file lacks `[tree]`. Run `install deploy-setup` and stage its table |
+| The program in its place answers `--json health` without a failure and in less than 128 KiB, with the agent's host file | The agent asks just that after a roll, and else puts the version back | `cli`, which has no `health` yet (#7334). `tree`, if the agent was staged before #7287: its file lacks `[tree]`. Run `install deploy-setup` and stage its table |
 | The staged cap lets a confined run start the program, with the profiles `seat` and `build` | A turn and a step start these commands inside the sandbox | All of them, until a cap with #7333 is staged |
 
 ### Deploy on the hub's host

@@ -1,9 +1,78 @@
 use super::*;
 use hgl_ai_kit::testing::hub_process::OwnedDir;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
 mod commands;
 mod moves;
+
+const OLD: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a.20261218-161000-2b3c4d";
+const NEW: &str = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b.20261219-161000-2b3c4d";
+/// The login of a [`Place`], by its word alone: a unit test starts no process.
+const USER: &str = "svc";
+
+fn put(path: impl AsRef<Path>, text: &str) {
+    let path = path.as_ref();
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn make(dir: &Path) {
+    let mut make = fs::DirBuilder::new();
+    make.recursive(true).mode(0o700).create(dir).unwrap();
+}
+
+/// A hub's host before its first stage, and root's directory of the unit `name` with the
+/// program `one`.
+struct Place {
+    dir: OwnedDir,
+    name: &'static str,
+}
+
+impl Place {
+    fn new(label: &str, name: &'static str) -> Self {
+        let new = Self {
+            dir: OwnedDir::new(label).unwrap(),
+            name,
+        };
+        for name in ["bin", "logins", "bridge", "nats", "services"] {
+            make(&new.base().join(name));
+        }
+        let dir = new.root().join(name);
+        make(&dir.join("bin"));
+        make(&dir.join("stage"));
+        let conf = "server_name: hgl-v3-1\nhttp: \"127.0.0.1:8323\"\n";
+        put(new.base().join("nats/nats.conf"), conf);
+        put(new.protected(), "one");
+        let profile = format!(
+            "deploy_user {USER}\nbinary {}\nstage {}\n",
+            new.protected().display(),
+            dir.join("stage").display()
+        );
+        put(dir.join("profile"), &profile);
+        new
+    }
+    fn top(&self) -> PathBuf {
+        self.dir.path().canonicalize().unwrap()
+    }
+    fn home(&self) -> PathBuf {
+        self.top().join("svc")
+    }
+    fn base(&self) -> PathBuf {
+        self.home().join(".local/share/hgl-v3")
+    }
+    fn root(&self) -> PathBuf {
+        self.top().join("units")
+    }
+    fn protected(&self) -> PathBuf {
+        self.root().join(self.name).join("bin").join(self.name)
+    }
+    /// Each open also proves that every staged file is as it is recorded.
+    fn open(&self) -> Host {
+        let mut host = Host::open_at(self.home(), false).unwrap();
+        host.user = || Ok(USER.into());
+        host
+    }
+}
 
 fn unit(name: &str, apps: &[&'static str], hands_over: bool) -> Unit {
     let dir = Path::new(ROOT).join(name);

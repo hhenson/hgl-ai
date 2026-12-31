@@ -6,24 +6,26 @@ use crate::{
     client::Settings,
     sys::{Cmd, System, shell_quote},
 };
-use hgl_ai_kit::hub::new_id;
-use serde_json::Value;
+use hgl_ai_kit::{hub::new_id, way::Level};
 
 /// By which a launcher is told from a program.
 const HEAD: &str = "#!/bin/sh\n# Written by hgl-ai install pair\n";
 
-/// What the login has in the place of the staged program.
-fn text(host: &Host, unit: &Unit) -> Result<String> {
+/// Deploy's agent takes an answer of a health command only below this many bytes.
+const ANSWER: usize = 128 * 1024;
+
+/// What the login has in the place of the staged program of `name`.
+fn text(host: &Host, name: &str, program: &Path) -> Result<String> {
     let word = |path: &Path| Ok::<_, anyhow::Error>(shell_quote(path.to_str().context("path")?));
     // It looks for the other commands beside its own program, unless it is told where.
-    let root = match unit.name.as_str() {
+    let root = match name {
         "cli" => format!(
             "[ -n \"${{HGL_AI_ROOT-}}\" ] || HGL_AI_ROOT={}\nexport HGL_AI_ROOT\n",
             word(&host.commands())?
         ),
         _ => String::new(),
     };
-    let program = word(&unit.program)?;
+    let program = word(program)?;
     Ok(format!("{HEAD}set -eu\n{root}exec {program} \"$@\"\n"))
 }
 
@@ -45,6 +47,19 @@ pub fn launcher(host: &Host, settings: &Settings, name: &str) -> Result<Option<P
     Ok(None)
 }
 
+/// Whether each file of this login that held `name` starts `program`, so that a roll of just
+/// that one is what the next call has.
+pub fn in_place(host: &Host, settings: &Settings, name: &str, program: &Path) -> Result<bool> {
+    let text = text(host, name, program)?;
+    let copies = settings.copies(host, name);
+    for file in &copies {
+        if installed_program(file)? != text.as_bytes() {
+            return Ok(false);
+        }
+    }
+    Ok(!copies.is_empty())
+}
+
 /// The host file that deploy's agent gives a program which it asks for its health.
 fn host_file(host: &Host) -> PathBuf {
     let agent = host.base.join(format!("services/{AGENT}.toml"));
@@ -61,26 +76,34 @@ pub(super) fn ask_health(host: &Host, program: &Path) -> Result<Output> {
         .env("PATH", host.service_path())
         .env("HOME", host.home.display().to_string())
         .env("HGL_AI_HOST_FILE", host_file(host).display().to_string())
-        .bounded_output(1 << 20);
+        .bounded_output(ANSWER as u64);
     Ok(host.system().run(&cmd)?)
+}
+
+/// The cap that is staged here. It can be the unit whose move was cut off.
+pub(super) fn staged_cap(host: &Host) -> Result<Option<Cmd>> {
+    let settings = host.settled()?;
+    let is_staged = settings.program.contains_key("cap");
+    is_staged
+        .then(|| host.command(&settings, "cap"))
+        .transpose()
 }
 
 /// By the staged cap, for a turn of a seat and for a step of the builder. A shell says 126 of a
 /// program that it may not start.
 pub(super) fn start_confined(host: &Host, program: &Path) -> Result<bool> {
-    let settings = host.settings()?;
-    if !settings.program.contains_key("cap") {
+    let Some(cap) = staged_cap(host)? else {
         return Ok(true);
-    }
+    };
     let dir = host.base.join(format!(".check-{}", new_id()));
     host.managed.mkdir(&dir)?;
     let run = || -> Result<bool> {
         for profile in ["seat", "build"] {
-            let cmd = host.command(&settings, "cap")?.args([
+            let cmd = cap.clone().args([
                 "cap",
                 "2G",
                 "--time",
-                &settings.limits.cap_time(),
+                &host.limits().cap_time(),
                 "--profile",
                 profile,
                 "--writable",
@@ -108,22 +131,17 @@ pub(super) fn start_confined(host: &Host, program: &Path) -> Result<bool> {
 
 /// Whether deploy's agent would keep a version that answers so. If not, why.
 fn healthy(name: &str, out: &Output) -> Result<()> {
-    let said: Value = serde_json::from_str(&out.stdout).unwrap_or_default();
     ensure!(
-        crate::reader::accepts("health.v1", &said)
-            && (said["unit"].is_null() || said["unit"] == name),
-        "it gives no health report"
+        out.stdout.len() < ANSWER,
+        "its health report is too long: {} bytes, and the agent takes fewer than {ANSWER}",
+        out.stdout.len()
     );
-    let checks = said["checks"].as_array().into_iter().flatten();
-    let failed: Vec<_> = checks
-        .filter(|check| check["level"] == "fail")
-        .map(|check| {
-            let of = |key| check[key].as_str().unwrap_or_default();
-            format!("{}: {}", of("name"), of("detail"))
-        })
+    let checks = crate::doctor::command_summary(name, out).context("it gives no health report")?;
+    let failed = checks.iter().filter(|check| check.level == Level::Fail);
+    let failed: Vec<_> = failed
+        .map(|c| format!("{}: {}", c.name, c.detail))
         .collect();
     ensure!(failed.is_empty(), "{}", failed.join(", "));
-    ensure!(out.ok(), "its health command failed");
     Ok(())
 }
 
@@ -131,7 +149,8 @@ fn healthy(name: &str, out: &Output) -> Result<()> {
 fn works(unit: &Unit, host: &Host, io: &impl Io) -> Result<()> {
     let name = &unit.name;
     ready(unit, io, |_| String::new())?;
-    healthy(name, &io.health(host, &unit.program)?).with_context(|| {
+    let said = io.health(host, &unit.program);
+    said.and_then(|said| healthy(name, &said)).with_context(|| {
         format!(
             "deploy's agent would put each version of {name} back, as it asks {} for its health \
              with {}. {name} stays where it is",
@@ -164,14 +183,15 @@ pub(super) fn switch(
     io: &impl Io,
 ) -> Result<()> {
     let name = &unit.name;
-    let text = text(host, unit)?;
+    let text = text(host, name, &unit.program)?;
+    let settings = host.settings()?;
     let mut launched = 0;
     let mut same = true;
     for file in &unit.copies {
         launched += usize::from(launches(file)?);
         same &= installed_program(file)? == text.as_bytes();
     }
-    let whole = host.whole(&host.settings()?).is_ok();
+    let whole = host.whole(&settings).is_ok();
     if same && whole {
         // A run that was cut off at its very end is repeated as it was.
         let now = unit.installed(io)?;
@@ -182,6 +202,10 @@ pub(super) fn switch(
         report!("{name} runs from its place already");
         return ready(unit, io, |_| String::new());
     }
+    ensure!(
+        whole || launched > 0 || host.is_moving(&settings, &unit.copies, &text),
+        "a replacement was interrupted. Repeat its stage first"
+    );
     if launched < unit.copies.len() {
         unit.unserved(host, io, "until it runs from its place")?;
     }
@@ -205,8 +229,11 @@ pub(super) fn switch(
 pub(super) fn back(unit: &Unit, host: &mut Host, io: &impl Io) -> Result<()> {
     let name = &unit.name;
     let settings = host.settings()?;
+    // Without a launcher only a move that was cut off is one of ours. A stage that was is not.
+    let text = text(host, name, &unit.program)?;
     ensure!(
-        launcher(host, &settings, name)?.is_some() || host.whole(&settings).is_err(),
+        launcher(host, &settings, name)?.is_some()
+            || host.is_moving(&settings, &unit.copies, &text),
         "{name} does not run from its place here"
     );
     unit.unserved(host, io, "first")?;

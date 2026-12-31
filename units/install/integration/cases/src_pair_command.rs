@@ -36,17 +36,9 @@ mod fixtures {
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
         let host = Host::open_at(home, false)?;
         for name in ["tree", "cli"] {
-            let unit = Unit {
-                name: name.into(),
-                program: top.join(name),
-                dir: top.clone(),
-                apps: vec![],
-                copies: vec![],
-                hands_over: false,
-                home: host.home.clone(),
-            };
+            let program = top.join(name);
             let launcher = top.join(format!("{name}-launcher"));
-            fs::write(&launcher, text(&host, &unit)?)?;
+            fs::write(&launcher, text(&host, name, &program)?)?;
             let run = |root: Option<&str>| -> Result<(Option<i32>, String)> {
                 let mut cmd = Command::new("/bin/sh");
                 cmd.arg(&launcher).args(["one", "two words"]);
@@ -62,7 +54,7 @@ mod fixtures {
                 _ => "none".into(),
             };
             for version in ["first", "second"] {
-                place(&unit.program, version)?;
+                place(&program, version)?;
                 let said = format!("{version} 2 two words {own}\n");
                 assert_eq!(run(None)?, (Some(7), said));
                 let said = format!("{version} 2 two words /elsewhere\n");

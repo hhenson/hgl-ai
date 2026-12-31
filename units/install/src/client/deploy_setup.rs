@@ -154,9 +154,9 @@ fn place(name: &str, dir: &Path) -> Result<toml::Table> {
 }
 
 /// Whether deploy can roll the unit from here on.
-fn ready(host: &Host, settings: &Settings, name: &str) -> Result<bool> {
+fn ready(host: &Host, settings: &Settings, name: &str, dir: &Path) -> Result<bool> {
     if pair::COMMANDS.contains(&name) {
-        return Ok(pair::launcher(host, settings, name)?.is_some());
+        return pair::in_place(host, settings, name, &dir.join("bin").join(name));
     }
     Ok(paired(host, settings, name))
 }
@@ -227,6 +227,15 @@ fn take_units(agent: &mut toml::Table) -> Result<(toml::Table, toml::Table)> {
         _ => anyhow::bail!("the staged agent of deploy has invalid units"),
     };
     Ok((local, rolled))
+}
+
+/// Put the units back into the host's part. One that the agent rolls is no longer one that it
+/// only observes, or its health fails.
+fn put_units(local: &mut toml::Table, rolled: toml::Table) {
+    if let Some(toml::Value::Table(observed)) = local.get_mut("observed") {
+        observed.retain(|name, _| !rolled.contains_key(name));
+    }
+    local.insert("units".into(), rolled.into());
 }
 
 /// A file of deploy in the unpacked release.
@@ -355,7 +364,7 @@ fn render_mac(host: &Host, settings: &Settings, machine: &str, given: &Given) ->
     if !handed_over && !rolled.contains_key(DEPLOY) {
         rolled.insert(DEPLOY.into(), place(DEPLOY, &units.join(DEPLOY))?.into());
     }
-    local.insert("units".into(), rolled.into());
+    put_units(&mut local, rolled);
     for (key, value) in [
         ("platform", platform().into()),
         ("lock", plain(&host.base.join(LOCK))?),
@@ -434,7 +443,7 @@ fn render_hub(host: &Host, settings: &Settings, machine: &str, given: &Given) ->
         if rolled.contains_key(name) {
             continue;
         }
-        if ready(host, settings, name)? {
+        if ready(host, settings, name, dir)? {
             rolled.insert(name.clone(), place(name, dir)?.into());
         } else {
             let first = if name == DEPLOY && old.iter().any(Option::is_none) {
@@ -452,7 +461,7 @@ fn render_hub(host: &Host, settings: &Settings, machine: &str, given: &Given) ->
             );
         }
     }
-    local.insert("units".into(), rolled.into());
+    put_units(&mut local, rolled);
     for (key, value) in [
         ("platform", platform().into()),
         ("lock", plain(&host.base.join(LOCK))?),
@@ -702,37 +711,79 @@ mod tests {
     #[test]
     fn a_unit_without_a_service_is_the_agents_once_it_runs_from_its_place() {
         let mut p = Place::new(&["deploy", "tree"]);
-        let user = super::super::identity("id", "-un").unwrap();
         write(
             &p.host.base.join("nats/nats.conf"),
             "http: \"127.0.0.1:1\"\n",
             0o600,
         );
-        let settings = Settings::bootstrap("one", &user, "nats://127.0.0.1:4222");
+        p.host.user = || Ok("svc".into());
+        let settings = Settings::bootstrap("one", "svc", "nats://127.0.0.1:4222");
         p.host.save(&settings).unwrap();
         let staged = p.host.home.join("tree");
         write(&staged, "program", 0o700);
         p.host.stage_command("tree", &staged).unwrap();
-        let read = |p: &mut Place| {
+        let left_out = |p: &mut Place, why: &str| {
             p.settings = p.host.settings().unwrap();
-            p.settings.user = "svc".into();
+            let text = p.print().unwrap();
+            assert!(units(&parsed(&text)).is_empty(), "{why}: {text}");
+            let note =
+                "# Left out: tree does not run from its place yet. For it: install pair tree,";
+            assert!(text.contains(note), "{why}: {text}");
         };
-        read(&mut p);
-        let text = p.print().unwrap();
-        assert!(units(&parsed(&text)).is_empty(), "{text}");
-        let note = "# Left out: tree does not run from its place yet. For it: install pair tree,";
-        assert!(text.contains(note), "{text}");
+        left_out(&mut p, "a program");
 
         let copies = p.settings.copies(&p.host, "tree");
-        let launcher = "#!/bin/sh\n# Written by hgl-ai install pair\n";
-        p.host.put_launchers(&copies, launcher).unwrap();
-        read(&mut p);
+        assert!(copies.len() > 1);
+        let root = p.given.units.clone().unwrap();
+        let launcher = |root: &Path| {
+            let program = root.join("tree/bin/tree");
+            let program = crate::sys::shell_quote(program.to_str().unwrap());
+            format!("#!/bin/sh\n# Written by hgl-ai install pair\nset -eu\nexec {program} \"$@\"\n")
+        };
+        let head = "#!/bin/sh\n# Written by hgl-ai install pair\n";
+        p.host.put_launchers(&copies, head).unwrap();
+        left_out(&mut p, "a launcher of nothing");
+        // The agent would roll these places, and each call would start the one in others.
+        let other = launcher(Path::new(pair::ROOT));
+        p.host.put_launchers(&copies, &other).unwrap();
+        left_out(&mut p, "a launcher of another place");
+        p.host
+            .put_launchers(&copies[..1], &launcher(&root))
+            .unwrap();
+        left_out(&mut p, "one of its launchers");
+        p.host.put_launchers(&copies, &launcher(&root)).unwrap();
+        p.settings = p.host.settings().unwrap();
         let tree = units(&parsed(&p.print().unwrap()))["tree"].clone();
         assert_eq!(tree["service"].as_bool(), Some(false));
         assert_eq!(
             tree["artifact"].as_str(),
             Some("artifacts/pack/bin/hgl-ai-tree")
         );
+    }
+
+    /// Deploy's health fails with a unit in both tables.
+    #[test]
+    fn a_unit_that_the_agent_gets_is_no_longer_one_that_it_observes() {
+        let mut p = Place::new(&["deploy", "lander", "rules"]);
+        let first = parsed(&p.print().unwrap());
+        let mut agent = first.program[AGENT].settings.clone();
+        let observed = "[lander]\nbinary = '/x/lander'\n[rules]\nbinary = '/x/rules'\n";
+        let observed: toml::Table = observed.parse().unwrap();
+        let local = agent["agent"].as_table_mut().unwrap();
+        local.insert("observed".into(), observed.clone().into());
+        p.staged(DEPLOY, &first.program[DEPLOY].settings);
+        p.staged(AGENT, &agent);
+        let now = |p: &Place| {
+            let stage = parsed(&p.print().unwrap());
+            let agent = &stage.program[AGENT].settings["agent"];
+            (units(&stage), agent["observed"].as_table().unwrap().clone())
+        };
+        assert_eq!(now(&p), (toml::Table::new(), observed.clone()));
+        p.enable("hgl-v3-lander-a.service");
+        let (rolled, left) = now(&p);
+        assert_eq!(rolled.keys().collect::<Vec<_>>(), ["lander"]);
+        assert_eq!(left.keys().collect::<Vec<_>>(), ["rules"]);
+        assert_eq!(left["rules"], observed["rules"]);
     }
 
     /// The agent asks tree for its health with its own file (hgl-ai#7287).

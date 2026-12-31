@@ -4,20 +4,22 @@ use crate::{managed::CUT, sys::Output};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
 };
-
-const OLD: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a.20261218-161000-2b3c4d";
-const NEW: &str = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b.20261219-161000-2b3c4d";
 
 /// A hub's host with one such unit staged and in root's directory, and its helper.
 struct Played {
-    dir: OwnedDir,
-    name: &'static str,
+    place: Place,
     /// What the helper's `status` begins with.
     journal: RefCell<String>,
     health: RefCell<Output>,
     confined: Cell<bool>,
+}
+
+impl std::ops::Deref for Played {
+    type Target = Place;
+    fn deref(&self) -> &Place {
+        &self.place
+    }
 }
 
 impl Io for Played {
@@ -62,19 +64,16 @@ impl Io for Played {
     }
 
     fn health(&self, _: &Host, program: &Path) -> Result<Output> {
-        assert_eq!(program, self.place());
+        assert_eq!(program, self.protected());
         Ok(self.health.borrow().clone())
     }
 
-    fn confined(&self, _: &Host, program: &Path) -> Result<bool> {
-        assert_eq!(program, self.place());
+    /// It takes the staged cap as the real one does, and does not start it.
+    fn confined(&self, host: &Host, program: &Path) -> Result<bool> {
+        assert_eq!(program, self.protected());
+        assert_eq!(command::staged_cap(host)?.is_some(), self.name == "cap");
         Ok(self.confined.get())
     }
-}
-
-fn put(path: &Path, text: &str) {
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 fn report(unit: &str, level: &str) -> Output {
@@ -87,63 +86,22 @@ impl Played {
     /// The login has the program that root installed.
     fn new(name: &'static str, shared: bool) -> Self {
         let new = Self {
-            dir: OwnedDir::new("repo#1-place").unwrap(),
-            name,
+            place: Place::new("repo#1-place", name),
             journal: RefCell::new(format!("installed {OLD}")),
             health: RefCell::new(report(name, "ok")),
             confined: Cell::new(true),
         };
-        let (base, dir) = (new.base(), new.top().join("units").join(name));
-        for dir in [
-            base.join("bin"),
-            base.join("logins"),
-            base.join("bridge"),
-            base.join("nats"),
-            base.join("services"),
-            dir.join("bin"),
-            dir.join("stage"),
-        ] {
-            let mut make = fs::DirBuilder::new();
-            make.recursive(true).mode(0o700).create(dir).unwrap();
-        }
-        let conf = "server_name: hgl-v3-1\nhttp: \"127.0.0.1:8323\"\n";
-        put(&base.join("nats/nats.conf"), conf);
-        put(&new.place(), "one");
-        let user = crate::client::identity("id", "-un").unwrap();
-        let profile = format!(
-            "deploy_user {user}\nbinary {}\nstage {}\n",
-            new.place().display(),
-            dir.join("stage").display()
-        );
-        put(&dir.join("profile"), &profile);
         let mut host = new.open();
         if shared {
             let table = format!("work_root = {:?}", crate::places::ROOT);
             host.tables
                 .insert("tree".into(), table.parse::<toml::Table>().unwrap().into());
         }
-        let settings = crate::client::Settings::bootstrap("one", &user, "nats://x:1");
+        let settings = crate::client::Settings::bootstrap("one", USER, "nats://x:1");
         host.save(&settings).unwrap();
         drop(host);
         new.stage("one").unwrap();
         new
-    }
-    fn top(&self) -> PathBuf {
-        self.dir.path().canonicalize().unwrap()
-    }
-    fn home(&self) -> PathBuf {
-        self.top().join("svc")
-    }
-    fn base(&self) -> PathBuf {
-        self.home().join(".local/share/hgl-v3")
-    }
-    fn place(&self) -> PathBuf {
-        let unit = self.top().join("units").join(self.name);
-        unit.join("bin").join(self.name)
-    }
-    /// Each open also proves that every staged file is as it is recorded.
-    fn open(&self) -> Host {
-        Host::open_at(self.home(), false).unwrap()
     }
     fn stage(&self, program: &str) -> Result<()> {
         let path = self.top().join("staged");
@@ -151,16 +109,16 @@ impl Played {
         self.open().stage_command(self.name, &path)
     }
     fn go(&self, release: Option<&str>) -> Result<()> {
-        let root = self.top().join("units");
+        let root = self.root();
         switch(&root, &mut self.open(), self.name, release, self)
     }
     fn back(&self) -> Result<()> {
-        let root = self.top().join("units");
+        let root = self.root();
         crate::pair::back(&root, &mut self.open(), self.name, self)
     }
     /// Deploy rolls it.
     fn roll(&self) {
-        put(&self.place(), "two");
+        put(self.protected(), "two");
         *self.journal.borrow_mut() = format!("installed {NEW}");
     }
     fn files(&self) -> BTreeMap<PathBuf, String> {
@@ -186,7 +144,7 @@ impl Played {
     }
     /// Those that start the program in its place.
     fn launchers(&self) -> Vec<PathBuf> {
-        let exec = format!("exec '{}' \"$@\"\n", self.place().display());
+        let exec = format!("exec '{}' \"$@\"\n", self.protected().display());
         let files = self.files().into_iter();
         files
             .filter(|(_, t)| t.starts_with("#!/bin/sh\n") && t.ends_with(&exec))
@@ -246,15 +204,12 @@ fn a_newer_staged_program_goes_to_the_place_with_its_release() {
     assert!(why.ends_with("install pair tree --release COMMIT.BUILD"));
     assert_eq!(host.with("two"), copies);
     host.go(Some(NEW)).unwrap();
-    assert_eq!(fs::read_to_string(host.place()).unwrap(), "two");
+    assert_eq!(fs::read_to_string(host.protected()).unwrap(), "two");
     assert_eq!(host.launchers(), copies);
 }
 
 /// Each write and each word of the helper is once the last one of the run.
-#[test]
-fn a_command_moves_through_any_stop() {
-    // It has the most files.
-    let name = "checks";
+fn moves_through_any_stop(name: &'static str) {
     for (to_place, newer) in [(true, false), (true, true), (false, true)] {
         for onward in [true, false] {
             let mut cuts = 0;
@@ -310,6 +265,50 @@ fn a_command_moves_through_any_stop() {
     }
 }
 
+/// It has the most files.
+#[test]
+fn a_command_moves_through_any_stop() {
+    moves_through_any_stop("checks");
+}
+
+/// The next try starts the cap that is staged, whichever side of the move that is.
+#[test]
+fn cap_moves_through_any_stop() {
+    moves_through_any_stop("cap");
+}
+
+/// Its files are open too, and no launcher is or was to be among them.
+#[test]
+fn a_stage_that_was_cut_off_is_no_move() {
+    let mut open = 0;
+    for cuts in 0.. {
+        let host = Played::new("checks", false);
+        CUT.set(Some(cuts));
+        let end = host.stage("two");
+        CUT.set(None);
+        if end.is_ok() {
+            break;
+        }
+        let settings = host.open().settings().unwrap();
+        if host.open().whole(&settings).is_ok() {
+            continue;
+        }
+        open += 1;
+        let before = host.files();
+        let why = host.back().unwrap_err().to_string();
+        assert!(why.contains("does not run from its place here"), "{why}");
+        for release in [None, Some(NEW)] {
+            let why = host.go(release).unwrap_err().to_string();
+            assert!(why.contains("Repeat its stage first"), "{why}");
+        }
+        assert!(host.files() == before, "{cuts}");
+        assert_eq!(fs::read_to_string(host.protected()).unwrap(), "one");
+        host.stage("two").unwrap();
+        host.go(Some(NEW)).unwrap();
+    }
+    assert!(open > 3, "{open}");
+}
+
 #[test]
 fn a_program_that_a_roll_or_a_turn_could_not_use_stays_where_it_is() {
     let refused = |host: &Played, part: &str| {
@@ -341,8 +340,18 @@ fn a_program_that_a_roll_or_a_turn_could_not_use_stays_where_it_is() {
         *host.health.borrow_mut() = said;
         refused(&host, part);
     }
-    *host.health.borrow_mut() = report("tree", "warn");
+    // Deploy's agent takes an answer only below 128 KiB.
+    let long = |bytes: usize| {
+        let said = report("tree", "ok").stdout;
+        let rest = " ".repeat(bytes - said.len());
+        Output::success(said + &rest)
+    };
+    *host.health.borrow_mut() = long(128 * 1024);
+    refused(&host, "too long: 131072 bytes");
+    *host.health.borrow_mut() = long(128 * 1024 - 1);
     host.confined.set(false);
+    refused(&host, "does not let a confined turn");
+    *host.health.borrow_mut() = report("tree", "warn");
     refused(&host, "does not let a confined turn");
     host.confined.set(true);
     let agent = "[deploy.agent]\nlock='/x'\n";
